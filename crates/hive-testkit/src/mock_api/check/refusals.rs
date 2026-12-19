@@ -21,17 +21,18 @@ use serde_json::Value;
 
 use super::{Answer as Answered, Check, Whole, cursor_of};
 
-/// The codes that no request of a client provokes from a server without faults, each with the
-/// reason. Every other code of [`ErrorCode::ALL`] is asked by a case of the check, and a test of
-/// the check holds it so.
+/// The codes that no case of the check provokes, each with the reason: a code that no request of a
+/// client provokes from a server without faults, and a code that only a command answers, while
+/// every command of this build is a route of a later phase. Every other code of
+/// [`ErrorCode::ALL`] is asked by a case of the check, and a test of the check holds it so.
 pub const UNPROVOKABLE: &[(ErrorCode, &str)] = &[
     (
         ErrorCode::CommandConflict,
-        "no route of this revision runs a command: the first that does names it among its errors, and a case of the check asks it",
+        "only a command answers it, and the commands of this build are the routes of secrets, of phase 2, which the mock does not serve: the check asks them for 501 not_built only",
     ),
     (
         ErrorCode::CommandRefused,
-        "no route of this revision runs a command: the first that does names it among its errors, and a case of the check asks it",
+        "only a command answers it, and the commands of this build are the routes of secrets, of phase 2, which the mock does not serve: the check asks them for 501 not_built only",
     ),
     (
         ErrorCode::Internal,

@@ -24,10 +24,16 @@
 //! The project is decided once, when the ingest opens the run, and the start of the run carries
 //! it: a project file written later, or a folder said later, moves no run. A session is never kept
 //! out for its project.
+//!
+//! The declarations that file a run give the definitions that stood for a run of its project as
+//! well ([`Declarations::defined`]), from the same files, so that the record of what defined the
+//! run (`run.defined`) names the definitions of the files that filed it. Declarations that know no
+//! definitions give none, and the ingest then writes no such record.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 
+use hive_core::event::run;
 use hive_core::id::{NodeId, ProjectId};
 use hive_core::place::{Folder, Spelling, System};
 
@@ -39,6 +45,14 @@ pub trait Declarations: Send + Sync {
     /// The project that this folder of this node declares, by a `.hive/project.toml` in it, or
     /// `None` where it declares none.
     fn declared(&self, node: NodeId, folder: &Spelling) -> Option<ProjectId>;
+
+    /// The definitions that stood for a run of the project `project`, taken from the files that
+    /// give these declarations, as the record of the run's start names them (`run.defined`), or
+    /// `None` where these declarations know nothing of the definitions: the ingest then writes no
+    /// record. `None` unless an implementation gives them, as for [`NoDeclarations`].
+    fn defined(&self, _project: ProjectId) -> Option<run::Defined> {
+        None
+    }
 }
 
 /// No folder declares a project: what the daemon gives until the registry of block B11.

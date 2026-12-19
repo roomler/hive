@@ -152,21 +152,6 @@ impl Growth {
     }
 }
 
-impl Watch {
-    /// Waits until the log grows past the newest position that this watch saw last, and gives
-    /// `true`, or until the daemon stops, and gives `false`: a part of the daemon that follows the
-    /// log waits so (`export.rs`).
-    pub async fn grown(&mut self) -> bool {
-        if *self.ending.borrow_and_update() {
-            return false;
-        }
-        tokio::select! {
-            grew = self.newest.changed() => grew.is_ok(),
-            _ = self.ending.changed() => false,
-        }
-    }
-}
-
 /// Where each open stream is: at the newest position of the log at which it waits for the log to
 /// grow, or busy while it reads the log or its connection writes what it read. A test that grows
 /// the log of a daemon by hand waits on it, so that a release returns once every open stream has

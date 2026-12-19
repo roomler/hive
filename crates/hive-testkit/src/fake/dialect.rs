@@ -146,4 +146,18 @@ pub trait Dialect: Send + Sync {
     /// One line on standard input, as the harness takes it, or `None` for a line that it does
     /// not take.
     fn takes(&self, line: &[u8]) -> Option<Came>;
+
+    /// Why the harness refuses one line on standard input, which ends the session with 1, or
+    /// `None` for a line that it reads, whether or not it takes it. A dialect whose harness reads
+    /// every line keeps the default, `None`.
+    fn refuses(&self, _line: &[u8]) -> Option<String> {
+        None
+    }
+
+    /// What the harness writes on its standard output at once for one line on its standard
+    /// input, before the session takes the line, with its line feed: the answer to a request. A
+    /// dialect whose harness answers no line on its standard input keeps the default, `None`.
+    fn replies(&self, _line: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
 }

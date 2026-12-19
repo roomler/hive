@@ -22,10 +22,14 @@
 //! - The codes `command_conflict` and `command_refused` and the answer `202`
 //!   ([`Answer::Accepted`](crate::contract::routes::Answer::Accepted)) join the contract in
 //!   revision 9, ahead of the first command. A client of an earlier revision reads the codes as
-//!   `other`.
-//! - In phase 1 the two routes of the door are the only ones that take a `POST`. Every other
-//!   `POST` is `405`, or `501` under a reserved resource
-//!   ([`crate::contract::door::Reached::Refused`]).
+//!   `other`. The first commands are those of `secrets` ([`crate::contract::secrets`]),
+//!   in revision 10.
+//! - Beside the two routes of the door, only a command takes a `POST`, and a route is a command
+//!   where it answers `202` ([`crate::contract::routes::Answer::Accepted`]). Every other `POST`
+//!   is `405`, or `501` under a reserved resource and for a command of a resource that the server
+//!   does not serve yet ([`crate::contract::door::Reached::Refused`]).
+//! - The command `use` of `secrets` is the one exception to the rule of the actor: its event
+//!   carries the tree of the grant that it names and no actor ([`crate::contract::secrets`]).
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -36,6 +40,13 @@ use super::cursor::{AnyUuid, Cursor};
 
 /// The header that names a command.
 pub const COMMAND: &str = "Hive-Command";
+
+/// What the header [`COMMAND`] holds, as the document says it.
+pub const COMMAND_ABOUT: &str = "The id of the command: a UUID of version 7 that the client makes once for the command and sends again with the same command. The same id again gives the same answer, and the same id with another body is 409 command_conflict.";
+
+/// The form of the header [`COMMAND`]: a UUID of version 7 in its lower-case hyphenated text, the
+/// text that [`command_id`] reads.
+pub const COMMAND_PATTERN: &str = "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$";
 
 /// The least time, in hours, for which the server keeps the answer of a command by its id.
 pub const KEPT_HOURS: u32 = 24;
@@ -65,6 +76,8 @@ mod tests {
     #[test]
     fn a_command_is_named_by_a_uuid_of_version_7_in_its_one_text() {
         let v7 = "019af463-8f9b-7001-8203-040506070809";
+        let pattern =
+            regex::Regex::new(COMMAND_PATTERN).expect("the form of a command is a pattern");
         assert_eq!(
             command_id(v7)
                 .expect("a v7 id is the id of a command")
@@ -81,7 +94,15 @@ mod tests {
             "",
         ] {
             assert_eq!(command_id(bad), None, "{bad:?} names a command");
+            assert!(
+                !pattern.is_match(bad),
+                "COMMAND_PATTERN takes {bad:?}, which command_id refuses"
+            );
         }
+        assert!(
+            pattern.is_match(v7),
+            "COMMAND_PATTERN refuses {v7}, which command_id reads"
+        );
     }
 
     #[test]

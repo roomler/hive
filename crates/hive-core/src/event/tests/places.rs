@@ -657,6 +657,13 @@ pub(in crate::event) const NAMED: &[(&str, &str, What)] = &[
     ("timer.set", "/job", JOB),
     ("timer.fired", "/job", JOB),
     ("timer.cancelled", "/job", JOB),
+    // The definitions of a run name a role by its name, and each file by an opaque version that
+    // joins no event.
+    ("run.defined", "/definitions/#(project)/version", Label),
+    ("run.defined", "/definitions/#(router)/version", Label),
+    ("run.defined", "/definitions/#(role)/role", ROLE),
+    ("run.defined", "/definitions/#(role)/version", Label),
+    ("run.defined", "/definitions/#(prices)/version", Label),
 ];
 
 /// What a place names, as the file of the references writes it after the place and its type.

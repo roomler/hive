@@ -812,7 +812,7 @@ fn the_diff_names_each_changed_line_with_three_lines_around_it() {
 
 /// What Hive's hooks of the form `http` name is read from the file whatever its layout: the
 /// address and the header of each, none in the form `command`, and nothing of a file that does not
-/// read.
+/// read. Neither form puts one at a point that a rule can close.
 #[test]
 fn the_address_and_the_key_that_the_hooks_of_the_form_http_name_are_read_whatever_the_layout() {
     let planned = plan(None, &http()).expect("setup plans on no file");
@@ -831,4 +831,7 @@ fn the_address_and_the_key_that_the_hooks_of_the_form_http_name_are_read_whateve
     let command = plan(None, &entries()).expect("setup plans on no file");
     assert_eq!(http_named(&command.after), Some(BTreeSet::new()));
     assert_eq!(http_named(b"{ not json"), None);
+    assert_eq!(http_closable(&planned.after), Some(BTreeSet::new()));
+    assert_eq!(http_closable(&command.after), Some(BTreeSet::new()));
+    assert_eq!(http_closable(b"{ not json"), None);
 }

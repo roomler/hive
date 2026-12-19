@@ -424,6 +424,8 @@ kinds! {
     SessionInterrupted(session::Interrupted),
     /// `session.given`
     SessionGiven(session::Given),
+    /// `run.defined`
+    RunDefined(run::Defined),
     ; tests:
     /// `probe.made`, in its second version, which the tests read from its first by its upcast.
     Probe(tests::Probe),
@@ -898,6 +900,9 @@ pub enum EventError {
     Timer,
     /// A change to the vault whose scope names more than the most of a list, or one twice.
     Scope,
+    /// A record of the definitions of a run from a source other than Hive, or that names its
+    /// definitions out of their order or one twice.
+    Defined,
 }
 
 impl fmt::Display for EventError {
@@ -931,6 +936,9 @@ impl fmt::Display for EventError {
             ),
             Self::Import => f.write_str(
                 "only Hive records how far an import read a transcript, with no more whole lines than bytes, bytes only with a whole line, and a head exactly where a whole line was read",
+            ),
+            Self::Defined => f.write_str(
+                "only Hive records the definitions of a run, in the order of their kind, their origin, the name of a role and their version, each once",
             ),
             Self::Timer => f.write_str(
                 "only Hive sets, fires and cancels a timer, and a firing begins no earlier than its timer was due and no later than its event, late by the time between the two",

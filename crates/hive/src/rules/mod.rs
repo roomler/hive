@@ -9,10 +9,15 @@
 //! - [`table`] is the file `<home>/rules/list.json`, which the daemon writes at each change of
 //!   the list in force and which the shim and `hive rules` read.
 //!
-//! The way back from the job of a hook to the harness, the shim's answer where the daemon is not
-//! in time and the ids of the decisions come with the third lane of block B28.
+//! - [`hook`] is the way back: the job of a hook asks the list in force, and its decisions become
+//!   events of the log in the batch of the input that asked, before the reply.
+//! - [`ids`] draws the ids of those decisions from the seed of the hook's stamp.
+//! - [`fallback`] is the shim's answer where the daemon did not answer in time, by the table.
 
+pub mod fallback;
 pub mod file;
+pub mod hook;
+pub mod ids;
 pub mod making;
 pub mod order;
 pub mod table;

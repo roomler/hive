@@ -17,7 +17,7 @@ use super::workspace::workspace_kinds;
 use super::{
     account_ref, actor, agent_started, any_billing_fields, any_proposed_change_fields, body_ref,
     checker, count, dial, every, evidence, exit_status, external_id, finding, id, item, limit,
-    money, name, placement, placement_decided, random_bytes, run_ended, run_started,
+    money, name, placement, placement_decided, random_bytes, run_defined, run_ended, run_started,
     session_launched, session_reported, session_started, step_instance, timestamp, token_counts,
     visit, worker,
 };
@@ -720,7 +720,7 @@ pub fn runner_of(name: &str) -> TestRunner {
 /// the kind, in an order of their families. A test that wants every kind in its run draws from each
 /// with [`event_of`] and a runner of its own, [`runner_of`] the name.
 pub fn generators() -> Vec<Generator> {
-    let mut kinds = vec![kind(run_started()), kind(run_ended())];
+    let mut kinds = vec![kind(run_started()), kind(run_ended()), kind(run_defined())];
     kinds.extend(spine_kinds());
     kinds.extend(work_kinds());
     kinds.extend(rest_kinds());
@@ -765,9 +765,9 @@ pub const ALSO_HIVE: [&str; 3] = ["agent.started", "agent.finished", "session.en
 /// The kinds that only Hive writes, by their stored names, as their doc comments and the pages
 /// say: the one place that names them. Such a kind has no key, and its events name the source
 /// `hive`. This is no check on a source when an event is made, since a source is an open name: the
-/// record of a workspace, the progress of an import and the events of a timer alone hold their
-/// source in their own checks.
-pub const ONLY_HIVE: [&str; 40] = [
+/// record of a workspace, the progress of an import, the events of a timer and the record of the
+/// definitions of a run alone hold their source in their own checks.
+pub const ONLY_HIVE: [&str; 41] = [
     "session.launched",
     "placement.decided",
     "schedule.fired",
@@ -808,6 +808,7 @@ pub const ONLY_HIVE: [&str; 40] = [
     "timer.cancelled",
     "session.prompted",
     "session.interrupted",
+    "run.defined",
 ];
 
 /// The named sources of a harness: every named source but Hive.

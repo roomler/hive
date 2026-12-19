@@ -24,6 +24,7 @@ use hive_core::id::{
 };
 use hive_core::name::{HarnessName, RunName};
 use hive_core::place::Folder;
+use hive_core::plan::DefinitionVersion;
 use hive_core::spine::{EndCause, Hosting};
 use hive_core::time::{Duration, Timestamp};
 use hive_store::contract::{
@@ -1079,6 +1080,218 @@ fn a_project_file_written_later_moves_no_run() {
                 "the name of a run stays claimed in the project of its start alone"
             );
         }
+    }
+    case(memory);
+}
+
+// The record of what defined a run: the definitions that the declarations give for the project
+// that the ingest files the run under, in place of the registry of block B11 that the daemon of
+// block B14 asks.
+
+/// Where a failure of the record of the definitions is mended.
+const DEFINED: &str = "Ingest::open and Ingest::take_given in crates/hive-store/src/ingest/mod.rs";
+
+/// The folders that declare a project, as `Declared` gives them, and the definitions that stood for
+/// a run of each project that it knows.
+struct Defining {
+    declared: Declared,
+    definitions: Vec<(ProjectId, run::Defined)>,
+}
+
+impl Declarations for Defining {
+    fn declared(&self, node: NodeId, folder: &Spelling) -> Option<ProjectId> {
+        self.declared.declared(node, folder)
+    }
+
+    fn defined(&self, project: ProjectId) -> Option<run::Defined> {
+        self.definitions
+            .iter()
+            .find(|(of, _)| *of == project)
+            .map(|(_, defined)| defined.clone())
+    }
+}
+
+/// The definitions of a run whose project file, of the project `project`, has the version of the
+/// hexadecimal digit `digit`, beside the price table that Hive ships.
+fn defined_by(project: ProjectId, digit: char) -> run::Defined {
+    let version = |digit: char| {
+        let text = format!("sha256:{}", String::from(digit).repeat(64));
+        DefinitionVersion::new(ExternalId::try_from(text).expect("an external id"))
+    };
+    run::Defined {
+        definitions: vec![
+            run::Definition::Project {
+                origin: run::DefinitionOrigin::Project { project },
+                version: version(digit),
+            },
+            run::Definition::Prices {
+                origin: run::DefinitionOrigin::Shipped {},
+                version: version('0'),
+            },
+        ],
+    }
+}
+
+/// The record of the definitions of the run of a session, with the start of its run and of its
+/// root agent, held to where the ingest writes it: the one record of the run, in the log right
+/// after the start of the run and before the start of the agent, from Hive, at the time of the
+/// run's start, in the run and by nobody.
+fn defined_of<S: Store>(daemon: &Daemon<S>, session: &ByHand) -> run::Defined {
+    let held = daemon.held();
+    let of_run: Vec<&Event> = held
+        .iter()
+        .map(event)
+        .filter(|event| event.run == Some(session.run()))
+        .collect();
+    let records: Vec<(usize, &run::Defined)> = of_run
+        .iter()
+        .enumerate()
+        .filter_map(|(at, event)| match &event.data {
+            Data::RunDefined(defined) => Some((at, defined)),
+            _ => None,
+        })
+        .collect();
+    let [(at, defined)] = records.as_slice() else {
+        panic!(
+            "the ingest records the definitions of a run once, and the log holds {} records of it: {DEFINED}",
+            records.len()
+        );
+    };
+    assert_eq!(
+        of_run
+            .iter()
+            .map(|event| event.data.name())
+            .take(3)
+            .collect::<Vec<_>>(),
+        ["run.started", "run.defined", "agent.started"],
+        "the record of the definitions comes right after the start of the run, in its batch: {DEFINED}"
+    );
+    let record = of_run[*at];
+    assert_eq!(
+        (
+            record.source.clone(),
+            record.actor.clone(),
+            record.agent,
+            record.at
+        ),
+        (Source::Hive, None, None, of_run[0].at),
+        "Hive records the definitions in the run, by nobody, at the time of the run's start: {DEFINED}"
+    );
+    (*defined).clone()
+}
+
+/// A run that the ingest opens names the definitions that stood for a run of the project that it
+/// is filed under, once, right after its start, and keeps them when the definitions change: a run
+/// opened after the change names the new ones. Declarations that know no definitions give none,
+/// and no record is written.
+#[test]
+fn a_run_names_the_definitions_of_its_project_once_right_after_its_start() {
+    fn case<S: Store>(make: impl Fn() -> S) {
+        let system = System::Linux;
+        let mut daemon = Daemon::new(make());
+        let node = daemon.home.node;
+        let unfiled = daemon.home.unfiled;
+        let shop = project(0xd1);
+        let shopfront = in_home(system, &["src", "shopfront"]);
+        let notes = in_home(system, &["notes"]);
+        daemon.places = Box::new(Answers::new(system, &[]).0);
+        let declared = || {
+            Declared(vec![(
+                node,
+                Spelling::of(system, &folder(&shopfront)),
+                shop,
+            )])
+        };
+        daemon.declarations = Box::new(Defining {
+            declared: declared(),
+            definitions: vec![
+                (shop, defined_by(shop, 'a')),
+                (unfiled, defined_by(unfiled, 'b')),
+            ],
+        });
+        let first = ByHand::new("m1-conversation");
+        let beside = ByHand::new("n2-conversation");
+        let given = Given {
+            events: vec![
+                first.turn(node, 1, "prompt-1"),
+                beside.turn(node, 2, "prompt-1"),
+            ],
+            seen: vec![
+                first.seen(node, Some(shopfront.as_str())),
+                beside.seen(node, Some(notes.as_str())),
+            ],
+        };
+        daemon.take(given.clone());
+        assert_eq!(filed(&daemon, &first), shop, "{FILING}");
+        assert_eq!(
+            defined_of(&daemon, &first),
+            defined_by(shop, 'a'),
+            "a run names the definitions of the project that it is filed under: {DEFINED}"
+        );
+        assert_eq!(
+            defined_of(&daemon, &beside),
+            defined_by(unfiled, 'b'),
+            "a run filed under unfiled names the definitions of unfiled: {DEFINED}"
+        );
+        let before = daemon.held().len();
+        daemon.take(given);
+        assert_eq!(
+            daemon.held().len(),
+            before,
+            "a batch that comes again records no definitions again: {DEFINED}"
+        );
+
+        // The project file changes: the run that stands keeps its record, and a run that opens
+        // after the change names the new version.
+        daemon.declarations = Box::new(Defining {
+            declared: declared(),
+            definitions: vec![(shop, defined_by(shop, 'c'))],
+        });
+        let after = ByHand::new("o3-conversation");
+        daemon.take(Given {
+            events: vec![
+                first.turn(node, 3, "prompt-2"),
+                after.turn(node, 4, "prompt-1"),
+            ],
+            seen: vec![
+                first.seen(node, Some(shopfront.as_str())),
+                after.seen(node, Some(shopfront.as_str())),
+            ],
+        });
+        assert_eq!(
+            defined_of(&daemon, &first),
+            defined_by(shop, 'a'),
+            "a run keeps the definitions of its start: {DEFINED}"
+        );
+        assert_eq!(
+            defined_of(&daemon, &after),
+            defined_by(shop, 'c'),
+            "a run that opens after the change names the new definitions: {DEFINED}"
+        );
+
+        // Declarations that know no definitions give none, and the ingest records none.
+        daemon.declarations = Box::new(declared());
+        let unknown = ByHand::new("p4-conversation");
+        daemon.take(Given {
+            events: vec![unknown.turn(node, 5, "prompt-1")],
+            seen: vec![unknown.seen(node, Some(shopfront.as_str()))],
+        });
+        let kinds_of_run: Vec<&str> = daemon
+            .held()
+            .iter()
+            .map(event)
+            .filter(|event| event.run == Some(unknown.run()))
+            .map(|event| event.data.name())
+            .collect();
+        assert_eq!(
+            kinds_of_run.first().copied(),
+            Some("run.started"),
+            "the run opened"
+        );
+        assert!(
+            !kinds_of_run.contains(&"run.defined"),
+            "declarations that know no definitions give no record: {DEFINED}"
+        );
     }
     case(memory);
 }

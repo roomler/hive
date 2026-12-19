@@ -36,13 +36,18 @@
 //! cannot be written: the answer to `--version`, the question for it or the start of a session in
 //! the journal, the line under `running/` as the session starts, the stream, a line of the
 //! transcript, the count under `said/`, and a line of its standard input in the journal and in
-//! the line under `running/`.
+//! the line under `running/`, and the answer to a line of its standard input. A line of its standard
+//! input that its dialect refuses ends it with 1 as well, and names the line.
 //!
 //! # Standard input, one line at a time
 //!
 //! A thread of the session reads its standard input as it comes and writes each line in the
-//! journal at once, so that the journal holds a line before the session acts on it. The journal
-//! and the line under `running/` are the record of what reached the harness, which a live play
+//! journal at once, so that the journal holds a line before the session acts on it. Where the
+//! dialect of the session refuses a line, as Claude Code refuses a line of its stream that it
+//! cannot read ([`claude::stream::input`]), the thread reads nothing after it, and sends the
+//! refusal in its place, as for a line that cannot be written. Where the dialect answers a line at
+//! once, as Claude Code answers a request on its stream, the thread writes the answer on the
+//! standard output next. The journal and the line under `running/` are the record of what reached the harness, which a live play
 //! waits on and the suite of an adapter reads. So a line that cannot be written in them comes to
 //! the session as that failure, in the place of the line, and the session ends with 1 where it
 //! next looks for a line: where its script waits, or where it waits for the grant of its
@@ -156,13 +161,10 @@ fn refused(code: i32, why: &str) -> i32 {
     code
 }
 
-/// Says where and why a line of standard input could not be written, and gives 1: the end of a
-/// session that looks for a line and finds that failure in its place (the module doc).
+/// Says why a line of standard input could not be written or was refused, and gives 1: the end of
+/// a session that looks for a line and finds that failure in its place (the module doc).
 fn unwritten(why: &str) -> i32 {
-    refused(
-        FAILED,
-        &format!("a line of the standard input could not be written {why}"),
-    )
+    refused(FAILED, why)
 }
 
 /// Writes one line on standard error in one write, and lets it go where the write fails: it is a
@@ -273,13 +275,19 @@ fn session(flags: &[String]) -> i32 {
         0
     };
     // A headless start of Claude Code whose output is the stream plays in the dialect that writes
-    // it, with the source of its key read here, so that no dialect reads the environment.
-    let dialect: Box<dyn Dialect> =
+    // it, with the source of its key read here, so that no dialect reads the environment. The
+    // standard input is read in the same dialect.
+    let (dialect, reader): (Box<dyn Dialect>, Box<dyn Dialect>) =
         if dialect.harness() == claude::HARNESS && claude::stream::speaks(&started) {
             let key = KeySource::of(std::env::var_os(claude::stream::KEY).as_deref());
-            Box::new(claude::stream::Stream::new(started, key))
+            let stream = claude::stream::Stream::new(started, key);
+            let reader = stream.reader();
+            (Box::new(stream), Box::new(reader))
         } else {
-            dialect
+            match self::dialect() {
+                Ok(reader) => (dialect, reader),
+                Err(why) => return refused(USAGE, &why),
+            }
         };
     let mut engine = Engine::new(script, dialect, surfaces).going_on_at(going_on);
     let running = Arc::new(Running {
@@ -313,7 +321,7 @@ fn session(flags: &[String]) -> i32 {
             }
         }
     }
-    read_input(events, &running);
+    read_input(events, &running, reader);
     let code = Session {
         engine: &mut engine,
         wire,
@@ -462,21 +470,20 @@ enum Input {
     Came(Came),
     /// The end of its standard input.
     Ended,
-    /// A line that could not be written in the journal or in the line of the process, and where
-    /// and why: the session ends with 1 where it next looks for a line (the module doc).
+    /// A line that could not be written in the journal, in the line of the process or in its
+    /// answer on the standard output, or that the dialect refuses, and the whole message of why:
+    /// the session ends with 1 where it next looks for a line (the module doc).
     Unwritten(String),
 }
 
-/// Reads the standard input of a session on a thread of its own, as it comes: it writes each line
-/// in the journal, and sends what the dialect takes of it to the session, which takes it where it
-/// waits. A line that it cannot write is the last that it reads, and it sends the failure in its
-/// place.
-fn read_input(events: Sender<Event>, running: &Arc<Running>) {
+/// Reads the standard input of a session on a thread of its own, as it comes, in the dialect of the
+/// session: it writes each line in the journal, writes what the dialect answers to it at once on
+/// the standard output, and sends what the dialect takes of it to the session, which takes it
+/// where it waits. A line that it cannot write, that the dialect refuses, or whose answer it
+/// cannot write, is the last that it reads, and it sends the failure in its place.
+fn read_input(events: Sender<Event>, running: &Arc<Running>, reader: Box<dyn Dialect>) {
     let running = Arc::clone(running);
     thread::spawn(move || {
-        let Ok(reader) = dialect() else {
-            return;
-        };
         let mut input = io::stdin().lock();
         loop {
             let mut line = Vec::new();
@@ -493,9 +500,26 @@ fn read_input(events: Sender<Event>, running: &Arc<Running>) {
             if text.is_empty() {
                 continue;
             }
-            if let Err(why) = running.sent(text) {
+            let not_written =
+                |why: &str| format!("a line of the standard input could not be written {why}");
+            if let Err(why) = running.sent(text.clone()) {
+                let _ = events.send(Event::Input(Input::Unwritten(not_written(&why))));
+                return;
+            }
+            if let Some(why) = reader.refuses(&line) {
+                let why =
+                    format!("a line of the standard input that it cannot read, {text:?}: {why}");
                 let _ = events.send(Event::Input(Input::Unwritten(why)));
                 return;
+            }
+            if let Some(reply) = reader.replies(&line) {
+                let mut out = io::stdout().lock();
+                if let Err(error) = out.write_all(&reply).and_then(|()| out.flush()) {
+                    let why =
+                        not_written(&format!("in its answer on the standard output: {error}"));
+                    let _ = events.send(Event::Input(Input::Unwritten(why)));
+                    return;
+                }
             }
             if let Some(came) = reader.takes(&line)
                 && events.send(Event::Input(Input::Came(came))).is_err()

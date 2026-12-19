@@ -109,6 +109,14 @@ impl Numbers {
         addresses
     }
 
+    /// How many entries it holds: each run that keeps a numbering, and each address given in it.
+    pub(super) fn len(&self) -> usize {
+        self.0
+            .values()
+            .map(|numbering| 1 + numbering.given.len())
+            .sum()
+    }
+
     /// Keeps what the full pass over a run left, or nothing.
     pub(super) fn keep(&mut self, run: RunId, numbering: Option<Numbering>) {
         match numbering {

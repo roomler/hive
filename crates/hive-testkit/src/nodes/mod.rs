@@ -22,6 +22,9 @@
 //!   commands as, the tools it has.
 //! - [`check`]: the check across the landscape, and first the nodes that it refuses before any
 //!   command.
+//! - [`report`]: the report of the selftest, as the runner reads it.
+//! - [`table`]: the table of a check, which names each node by its tags.
+//! - [`cli`]: the program `hive-nodes-check`, which `just nodes-check` runs.
 //! - [`publish`]: the step that refuses a table or a report that holds a name of the landscape or
 //!   of the carrier, an address, a path of a home, or a name of this computer.
 //!
@@ -35,12 +38,15 @@
 pub mod carrier;
 pub mod cells;
 pub mod check;
+pub mod cli;
 pub mod landscape;
 pub mod probe;
 pub mod publish;
 pub mod release;
 pub mod remote;
+pub mod report;
 pub mod shell;
+pub mod table;
 
 #[cfg(test)]
 mod tests;

@@ -444,7 +444,7 @@ pub fn may_start(path: &Path, prefix: &Prefix, env: &Env) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use hive_core::clock::{SeededEntropy, SimulatedClock};
     use hive_core::time::Timestamp;
     use hive_testkit::runner::home::Home;
@@ -592,7 +592,7 @@ mod tests {
     /// Whether the process `id` is gone within `wait`: the system ends a process that was killed,
     /// and its parent's end makes another process reap it, as nothing signals, so the test looks
     /// again after each short pause until a deadline of the real clock.
-    fn gone_within(id: u32, image: &str, wait: Duration) -> bool {
+    pub(in crate::selftest) fn gone_within(id: u32, image: &str, wait: Duration) -> bool {
         let deadline = Deadline::after(wait);
         loop {
             if !runs_as(id, image) {
