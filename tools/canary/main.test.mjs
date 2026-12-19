@@ -458,6 +458,16 @@ const freePort = () =>
   });
 
 /**
+ * The variables of the run that the canary reads to know a re-run of a night. A test that means
+ * that path sets them itself; the environment of the tests holds none of the outer run, so that a
+ * re-run of the job of the tests takes no path of a re-run.
+ */
+const RUN_VARIABLES = ["GITHUB_RUN_ATTEMPT"];
+
+/** An environment without the variables of the run. */
+const ofNoRun = (/** @type {NodeJS.ProcessEnv} */ env) => Object.fromEntries(Object.entries(env).filter(([name]) => !RUN_VARIABLES.includes(name.toUpperCase())));
+
+/**
  * A bench as `install` leaves it, of stand-ins: the harness, Hive and the pseudo-terminal are the
  * programs of fixtures/stand-in/, and the profile holds the settings that setup writes, with the
  * export of telemetry to the daemon's port.
@@ -490,7 +500,7 @@ async function installed(t, mode) {
   fs.writeFileSync(path.join(bench.root, "bench.json"), JSON.stringify({ release: "2.1.348", system: systemOf(process.platform), ...programs }));
   const logs = { harness: path.join(temporary, "stand-in.jsonl"), hive: path.join(temporary, "hive.jsonl") };
   const cost = path.join(here, "fixtures", "cost");
-  const env = { ...process.env, [KEY_VARIABLE]: KEY, CAP: "300000" };
+  const env = { ...ofNoRun(process.env), [KEY_VARIABLE]: KEY, CAP: "300000" };
   // What the stand-ins read, which the canary gives every process of the bench beside its own.
   const given = { STAND_IN_MODE: mode, STAND_IN_LOG: logs.harness, STAND_IN_HIVE_LOG: logs.hive, STAND_IN_HIVE_PORT: String(port), STAND_IN_HIVE_COST: path.join(cost, "filed.json"), STAND_IN_HIVE_CHECK: path.join(cost, "check-unknown.txt"), STAND_IN_HIVE_CHECK_CODE: "1" };
   const io = { fetch: /** @type {typeof fetch} */ (async () => assert.fail("no step of a session asks the network")), root: here, given };
@@ -913,6 +923,19 @@ test("the scrub reads the searched recording alone, and of a night without one m
   await main(["scrub", bench.root], cargo.env);
   assert.equal(JSON.parse(fs.readFileSync(cargo.noted, "utf8")).recording, bench.searched, "the adapter's test is started on the searched recording");
   void env;
+});
+
+test("the bench of the tests takes no attempt of the run from the environment of a re-run of their job", async (t) => {
+  const outer = process.env.GITHUB_RUN_ATTEMPT;
+  process.env.GITHUB_RUN_ATTEMPT = "2";
+  try {
+    const { env } = await installed(t, "script");
+    assert.equal(env.GITHUB_RUN_ATTEMPT, undefined);
+    assert.equal(attemptOf(env), 1, "the step of a session runs it, as on a first attempt");
+  } finally {
+    if (outer === undefined) delete process.env.GITHUB_RUN_ATTEMPT;
+    else process.env.GITHUB_RUN_ATTEMPT = outer;
+  }
 });
 
 test("a re-run of a night starts no session and says so, before it reads the key", async (t) => {
