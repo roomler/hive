@@ -1,8 +1,10 @@
 //! The words of `hive setup`, and its codes.
 //!
-//! `hive setup claude ...` is passed on to block B12's command unread. Every other form is read
-//! here. The command's row in the table of the command line (block B15) is a command that reads
-//! its own words (`Run::Passed`), of the kind `Local`, with the subcommand `claude`.
+//! `hive setup claude ...` is block B12's command. The command's row in the table of the command
+//! line (block B15) is a command that reads its own words (`Run::Passed`), of the kind `Local`,
+//! and names B12's `claude` as the command under it: the engine of the table leads that word to
+//! B12's row, passes the words after it on unread, and answers its help. Every other form is read
+//! here.
 //!
 //! | Code | When |
 //! |---|---|
@@ -22,8 +24,6 @@ use std::process::ExitCode;
 
 use hive_core::place::System;
 
-use crate::cli::words::engine::HELP;
-use crate::cli::words::help;
 use crate::cli::words::{Command, Kind, Run, Streams, Value, Word};
 
 use super::binary;
@@ -62,9 +62,9 @@ pub const USAGE: &str = "usage: hive setup [--prefix <folder>] [--home <folder>]
 pub const ABOUT: &str = "Puts Hive in place for the user, or takes it out again.";
 
 /// The row of `hive setup` in the table of the command line (block B15). It reads its own words
-/// ([`main`]), and passes the words after `claude` to block B12's `hive setup claude` unread.
-/// The engine of the table walks into the subcommands of a group alone, so the row names none:
-/// `hive setup claude --help` is answered here with the help of B12's row ([`claude_help`]).
+/// ([`main`]), and names the command under block B12's group `setup`, `hive setup claude`, as
+/// the one under it: the engine leads a first word `claude` there, so that its help, its
+/// completions and `hive help setup claude` are those of B12's row.
 pub const COMMAND: Command = Command {
     name: NAME,
     phase: 1,
@@ -144,7 +144,7 @@ pub const COMMAND: Command = Command {
         },
     ],
     clashes: &[],
-    subcommands: &[],
+    subcommands: crate::setup::claude::COMMAND.subcommands,
     run: Run::Passed(passed),
 };
 
@@ -183,7 +183,9 @@ impl fmt::Display for Wrong {
 /// What the words ask for.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Asked {
-    /// `hive setup claude ...`: block B12's command, with the words after `claude`.
+    /// `hive setup claude ...`: block B12's command, with the words after `claude`. The command
+    /// line leads these words to B12's row before [`main`] sees them; a caller of [`main`] gets
+    /// the same command.
     Claude(Vec<String>),
     /// Setup or undo.
     Setup(Options),
@@ -284,14 +286,6 @@ pub fn main(
     match asked {
         Asked::Claude(rest) => {
             let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
-            if let ([one], Some(help)) = (rest.as_slice(), claude_help())
-                && HELP.contains(one)
-            {
-                return match output.write_all(help.as_bytes()) {
-                    Ok(()) => ExitCode::SUCCESS,
-                    Err(_) => ExitCode::FAILURE,
-                };
-            }
             setup_claude(&rest, home, output, errors)
         }
         Asked::RemoveAfter {
@@ -301,15 +295,6 @@ pub fn main(
         } => remove_after(process, &program, &made, errors),
         Asked::Setup(options) => setup(home, &options, output, errors),
     }
-}
-
-/// The help of `hive setup claude`, from block B12's row under its group `setup`.
-pub fn claude_help() -> Option<String> {
-    crate::setup::claude::COMMAND
-        .subcommands
-        .iter()
-        .find(|command| command.name == "claude")
-        .map(|claude| help::of_one("setup claude", claude))
 }
 
 /// The hidden step of the removal, which runs from the copy that undo started alone.
@@ -451,6 +436,21 @@ fn setup(
     }
 }
 
+/// The folder of the entry of the start at logon, where setup installs one: on a system that
+/// starts the daemon at logon, without `--no-logon` and `--undo`. The record names what of it
+/// setup made, and undo removes that where it is empty (`steps::missing`).
+fn logon_entries(
+    system: System,
+    logon: bool,
+    options: &Options,
+    env: &dyn Fn(&str) -> Option<OsString>,
+    user: Option<&Path>,
+) -> Option<PathBuf> {
+    (logon && !options.no_logon && !options.undo)
+        .then(|| session::logon_folder(system, env, user))
+        .flatten()
+}
+
 /// What setup finds on the machine before it plans (`steps::Found`).
 fn found(
     options: &Options,
@@ -487,19 +487,21 @@ fn found(
         (true, Some(user)) => path::found(&layout.bin, env, user)?,
         _ => PathDone::NotAsked,
     };
+    let logon = session::logon(
+        layout.system,
+        env,
+        &|path| path.exists(),
+        &session::owner,
+        session::user(),
+    );
+    let entries = logon_entries(layout.system, logon, options, env, user);
     Ok(Found {
         this_is_installed: installed && binary::same_file(&this, &program),
-        logon: session::logon(
-            layout.system,
-            env,
-            &|path| path.exists(),
-            &session::owner,
-            session::user(),
-        ),
+        logon,
         elevated: session::elevated(),
         home_exists: layout.home.is_dir(),
         database: layout.home.join(hive_store::sqlite::FILE).is_file(),
-        missing: steps::missing(&layout),
+        missing: steps::missing(&layout, entries.as_deref()),
         this,
         installed,
         record,
@@ -596,6 +598,59 @@ mod tests {
     }
 
     #[test]
+    fn setup_names_the_folder_of_the_start_at_logon_among_those_that_it_makes() {
+        let home = Home::new("setup-command-logon").expect("a folder of the test");
+        let user = home.folder().join("user");
+        let none = |_: &str| None;
+        for system in [System::Linux, System::MacOs] {
+            let layout =
+                Layout::under(system, &home.folder().join("prefix"), None).expect("a full path");
+            let folder = session::logon_folder(system, &none, Some(&user))
+                .expect("a folder of the start at logon");
+            let named = logon_entries(system, true, &Options::default(), &none, Some(&user));
+            assert_eq!(named.as_deref(), Some(folder.as_path()), "{system:?}");
+            let missing = steps::missing(&layout, named.as_deref());
+            assert!(
+                missing.contains(&folder) && missing.contains(&user),
+                "{system:?}: setup makes the folder of the entry and each above it: {missing:?}"
+            );
+            let not_asked = [
+                Options {
+                    no_logon: true,
+                    ..Options::default()
+                },
+                Options {
+                    undo: true,
+                    ..Options::default()
+                },
+            ];
+            for options in &not_asked {
+                assert_eq!(
+                    logon_entries(system, true, options, &none, Some(&user)),
+                    None,
+                    "{system:?} {options:?}"
+                );
+            }
+            assert_eq!(
+                logon_entries(system, false, &Options::default(), &none, Some(&user)),
+                None,
+                "{system:?}: no start at logon on a system that cannot start one"
+            );
+        }
+        assert_eq!(
+            logon_entries(
+                System::Windows,
+                true,
+                &Options::default(),
+                &none,
+                Some(&user)
+            ),
+            None,
+            "Windows keeps its entry in no folder"
+        );
+    }
+
+    #[test]
     fn claude_is_passed_on_unread() {
         assert_eq!(
             read(&["claude", "--config-dir", "one", "--no-such-word"]),
@@ -607,22 +662,118 @@ mod tests {
         );
     }
 
+    /// A command line of the binary's table, with no home: its code, its output and its errors.
+    fn line(words: &[&str]) -> (ExitCode, String, String) {
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        let code = crate::cli::run_with(
+            crate::cli::COMMANDS,
+            words,
+            None,
+            &|| crate::cli::out::Style::PLAIN,
+            &mut Streams {
+                input: &mut &b""[..],
+                output: &mut output,
+                errors: &mut errors,
+            },
+        );
+        (
+            code,
+            String::from_utf8(output).expect("text"),
+            String::from_utf8(errors).expect("text"),
+        )
+    }
+
+    /// B12's row of `hive setup claude`, under its group `setup`.
+    fn claude_row() -> &'static Command {
+        crate::setup::claude::COMMAND
+            .subcommands
+            .iter()
+            .find(|command| command.name == "claude")
+            .expect("B12's group names claude")
+    }
+
     #[test]
-    fn the_help_of_claude_is_that_of_its_row() {
-        for word in HELP {
-            let (mut output, mut errors) = (Vec::new(), Vec::new());
-            let code = main(
-                Path::new("home"),
-                &["claude", word],
-                &mut output,
-                &mut errors,
-            );
-            assert_eq!(code, ExitCode::SUCCESS, "{word}");
-            let output = String::from_utf8(output).expect("the help is text");
-            assert_eq!(Some(output.clone()), claude_help(), "{word}");
-            assert!(output.contains("--config-dir"), "{output}");
-            assert!(errors.is_empty(), "{word}");
+    fn the_row_names_the_command_of_b12_under_it() {
+        let names: Vec<&str> = COMMAND.subcommands.iter().map(|under| under.name).collect();
+        assert_eq!(names, ["claude"]);
+        assert_eq!(COMMAND.subcommands[0].block, "B12");
+        let help = crate::cli::words::help::of_one(NAME, &COMMAND);
+        assert!(help.contains("\ncommands:\n  claude"), "{help}");
+    }
+
+    #[test]
+    fn the_help_of_setup_claude_is_that_of_its_row_however_it_is_asked() {
+        let expected = crate::cli::words::help::of_one("setup claude", claude_row());
+        assert!(expected.contains("--config-dir"), "{expected}");
+        for words in [
+            &["help", "setup", "claude"][..],
+            &["--help", "setup", "claude"],
+            &["-h", "setup", "claude"],
+            &["setup", "claude", "--help"],
+            &["setup", "claude", "-h"],
+        ] {
+            let (code, output, errors) = line(words);
+            assert_eq!(code, ExitCode::SUCCESS, "{words:?}: {errors}");
+            assert_eq!(output, expected, "{words:?}");
+            assert!(errors.is_empty(), "{words:?}: {errors}");
         }
+    }
+
+    #[test]
+    fn the_completions_offer_setup_claude_and_its_words() {
+        use crate::cli::words::complete::{Shell, script};
+        let about = claude_row().about;
+        for shell in Shell::ALL {
+            let text = script(crate::cli::COMMANDS, shell);
+            let marks = match shell {
+                Shell::Bash => vec![
+                    "hive__subcmd__setup,claude)".to_owned(),
+                    "--http --undo --turn-key\"".to_owned(),
+                ],
+                Shell::Zsh => vec![format!("'claude:{about}'"), "--turn-key[".to_owned()],
+                Shell::Fish => vec![
+                    format!(
+                        "__fish_hive_using_subcommand setup; and not __fish_seen_subcommand_from claude\" -f -a \"claude\" -d '{about}'"
+                    ),
+                    "__fish_seen_subcommand_from claude\" -l turn-key".to_owned(),
+                ],
+                Shell::PowerShell => vec![
+                    format!(
+                        "[CompletionResult]::new('claude', 'claude', [CompletionResultType]::ParameterValue, '{about}')"
+                    ),
+                    "'hive;setup;claude' {".to_owned(),
+                ],
+            };
+            for mark in marks {
+                assert!(text.contains(&mark), "{}: {mark}", shell.name());
+            }
+        }
+    }
+
+    #[test]
+    fn the_words_after_claude_reach_the_row_of_b12_unread() {
+        let words = ["setup", "claude", "--config-dir", "one", "--no-such-word"];
+        match crate::cli::words::engine::read(crate::cli::COMMANDS, &words) {
+            Ok(crate::cli::words::Asked::Passed(command, rest)) => {
+                assert_eq!((command.name, command.block), ("claude", "B12"));
+                assert_eq!(command.about, claude_row().about);
+                assert_eq!(rest, ["--config-dir", "one", "--no-such-word"]);
+            }
+            other => panic!("{other:?}"),
+        }
+        // A word of setup before it keeps the line setup's own, and `claude` there is wrong.
+        match crate::cli::words::engine::read(crate::cli::COMMANDS, &["setup", "--json", "claude"])
+        {
+            Ok(crate::cli::words::Asked::Passed(command, rest)) => {
+                assert_eq!(command.block, "B22");
+                assert_eq!(rest, ["--json", "claude"]);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            read(&["--json", "claude"]),
+            Err(Wrong::Unknown("claude".to_owned()))
+        );
     }
 
     #[test]

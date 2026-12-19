@@ -20,7 +20,7 @@
 //! not in the standard library: the unsafe code is allowed by name in the two inner modules.
 
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use hive_core::place::System;
 
@@ -111,6 +111,29 @@ pub fn logon(
             .filter(|folder| folder.is_absolute())
             .is_some_and(|folder| exists(&folder.join("systemd").join("private"))),
         System::MacOs => user.is_some_and(|user| owner(Path::new(CONSOLE)) == Some(user)),
+    }
+}
+
+/// The folder in which `hive daemon install` (block B14, `daemon/install`) writes the entry of
+/// the start at logon for the user's folder `user`, with `env` a variable of the environment:
+/// `$XDG_CONFIG_HOME/systemd/user` on Linux where that variable is a full path, and else
+/// `~/.config/systemd/user`; `~/Library/LaunchAgents` on macOS. Windows keeps its entry in the
+/// registry, in no folder, and a user whose folder is not known has none either. Setup names the
+/// folders of it that are not there among those that it makes, so that undo removes each that is
+/// then empty, as it removes those of the binary and of the home.
+pub fn logon_folder(
+    system: System,
+    env: &dyn Fn(&str) -> Option<OsString>,
+    user: Option<&Path>,
+) -> Option<PathBuf> {
+    match system {
+        System::Windows => None,
+        System::Linux => env("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|named| named.is_absolute())
+            .or_else(|| user.map(|user| user.join(".config")))
+            .map(|config| config.join("systemd").join("user")),
+        System::MacOs => user.map(|user| user.join("Library").join("LaunchAgents")),
     }
 }
 
@@ -335,5 +358,39 @@ mod tests {
         std::fs::write(&file, b"").expect("a file is written");
         assert_eq!(owner(&file), user());
         assert_eq!(owner(&home.folder().join("missing")), None);
+    }
+
+    #[test]
+    fn the_folder_of_the_start_at_logon_is_that_of_daemon_install() {
+        use crate::daemon::install::{Entry, linux, macos};
+        let user = full(&["home", "dev"]);
+        let config = full(&["configuration"]);
+        let entry = Entry {
+            program: user.join(".local").join("bin").join("hive"),
+            home: user.join(".hive"),
+            default_home: true,
+        };
+        // The folder of the file that daemon install writes, by its own functions.
+        let of_linux = |config: &Path| linux::file(&entry, config).parent().map(Path::to_owned);
+        let of_macos = macos::file(&entry, &user).parent().map(Path::to_owned);
+        let none = |_: &str| None;
+        let named = |name: &str| (name == "XDG_CONFIG_HOME").then(|| config.clone().into());
+        let relative = |name: &str| (name == "XDG_CONFIG_HOME").then(|| "configuration".into());
+        assert_eq!(
+            logon_folder(System::Linux, &none, Some(&user)),
+            of_linux(&user.join(".config"))
+        );
+        assert_eq!(
+            logon_folder(System::Linux, &named, Some(&user)),
+            of_linux(&config)
+        );
+        assert_eq!(
+            logon_folder(System::Linux, &relative, Some(&user)),
+            of_linux(&user.join(".config")),
+            "a variable that is no full path is passed over, as daemon install passes it over"
+        );
+        assert_eq!(logon_folder(System::MacOs, &none, Some(&user)), of_macos);
+        assert_eq!(logon_folder(System::Windows, &named, Some(&user)), None);
+        assert_eq!(logon_folder(System::Linux, &none, None), None);
     }
 }
