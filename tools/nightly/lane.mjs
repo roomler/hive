@@ -1,4 +1,4 @@
-// Usage: node tools/nightly/lane.mjs <measure|tests> --system <name> --night <date> [--scale <n>] [--tries <n>]
+// Usage: node tools/nightly/lane.mjs <measure|tests|schema> --system <name> --night <date> [--scale <n>] [--tries <n>]
 //
 // Runs one lane of the night on one system, and writes a result for each ticket of the lane to
 // nightly-out/<ticket>-<system>.json, beside the report of nextest of each run, which is
@@ -19,6 +19,12 @@
 //   tests     every test of the Cargo workspace, once more, under the nextest profile `nightly`,
 //             which tries a failed test once more: the ticket `tests`, and the flaky tests that
 //             the report names
+//   schema    on Linux x86_64 alone, the exported schema of an event held against its reader: the
+//             tests of the module `nightly::schema` of the kit, the ignored one included, which
+//             writes about 206,000 cases to the file that HIVE_SCHEMA_CASES names in the folder of
+//             the build, then a clean install of tools/nightly/schema from its lock, then its judge
+//             on the cases: the ticket `schema`, which names each fault of the judge. A step
+//             after one that failed does not run.
 //
 // A block adds a test to these lanes by a file or a module of that name, never by a line of the
 // workflow. The filter of a lane names a test binary only where the workspace holds one of that
@@ -67,6 +73,11 @@ export function targetsOf(lane, root, run = (argv, cwd) => execFileSync(argv[0],
   return testTargetsOf(JSON.parse(run(["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"], root)));
 }
 
+/** The tests of the schema lane: the module `nightly::schema` of the kit. */
+export const SCHEMA_TESTS = "test(/^nightly::schema::/)";
+/** The variable that names the file into which the schema lane writes its cases. */
+export const CASES_VAR = "HIVE_SCHEMA_CASES";
+
 /** The variable that names the scale of the simulated week of the soak. */
 export const SCALE_VAR = "HIVE_SOAK_SCALE";
 /** The variable that names the seconds of a load test. */
@@ -81,10 +92,13 @@ export const OUT = "nightly-out";
 /**
  * The runs of a lane, in their order, each with the ticket that it reports to.
  * @param {string} lane
- * @param {{ scale?: number, tries?: number, targets?: Set<string> }} [how] `targets` names the test targets of the workspace
- * @returns {{ ticket: string, argv: string[], env: Record<string, string> }[]}
+ * A run of nextest gives a report; a `step` is a command that gives none and is named by its
+ * step, and the step that holds `judged` writes the judgement of the schema lane there.
+ * @param {string} lane
+ * @param {{ scale?: number, tries?: number, targets?: Set<string>, target?: string }} [how] `targets` names the test targets of the workspace, `target` the folder of the build
+ * @returns {{ ticket: string, argv: string[], env: Record<string, string>, step?: string, judged?: string }[]}
  */
-export function commandsOf(lane, { scale = NIGHT_SCALE, tries = TRIES, targets = new Set() } = {}) {
+export function commandsOf(lane, { scale = NIGHT_SCALE, tries = TRIES, targets = new Set(), target = "target" } = {}) {
   const run = ["cargo", "nextest", "run", "--workspace", "--locked", "--profile", "nightly", "--no-fail-fast"];
   const release = [...run, "--cargo-profile", "release", "--run-ignored", "all", "--test-threads", "1"];
   switch (lane) {
@@ -95,8 +109,17 @@ export function commandsOf(lane, { scale = NIGHT_SCALE, tries = TRIES, targets =
       ];
     case "tests":
       return [{ ticket: "tests", argv: run, env: {} }];
+    case "schema": {
+      const cases = path.join(target, "schema-cases.jsonl");
+      const judged = path.join(target, "schema-judged.json");
+      return [
+        { ticket: "schema", argv: ["cargo", "nextest", "run", "-p", "hive-testkit", "--lib", "--locked", "--profile", "nightly", "--no-fail-fast", "--run-ignored", "all", "-E", SCHEMA_TESTS], env: { [CASES_VAR]: cases } },
+        { ticket: "schema", argv: ["npm", "ci", "--prefix", "tools/nightly/schema", "--ignore-scripts", "--no-audit", "--no-fund"], env: {}, step: "the install of the judge" },
+        { ticket: "schema", argv: [process.execPath, "tools/nightly/schema/judge.mjs", cases, "--out", judged], env: {}, step: "the judge", judged },
+      ];
+    }
     default:
-      throw new Error(`${lane} is no lane of this script. There are: measure, tests.`);
+      throw new Error(`${lane} is no lane of this script. There are: measure, tests, schema.`);
   }
 }
 
@@ -142,21 +165,36 @@ export function casesOf(xml) {
  * The result of one ticket of a lane on a system, from its runs: each the code that nextest ended
  * with and the tests of its report, or null where it left none.
  * @param {{ lane: string, ticket: string, system: string, night: string, image?: string | null }} of
- * @param {{ code: number | null, cases: ReturnType<typeof casesOf> | null, report: string | null }[]} runs
+ * @param {{ code: number | null, cases: ReturnType<typeof casesOf> | null, report: string | null, step?: string, failures?: string[] }[]} runs
  */
 export function resultOf({ lane, ticket, system, night, image = null }, runs) {
   /** @type {Set<string>} */
   const failures = new Set();
   /** @type {Set<string>} */
   const flaky = new Set();
-  for (const { code, cases } of runs) {
+  for (const { code, cases, step, failures: named = [] } of runs) {
     for (const c of cases ?? []) {
       if (c.outcome === "failed") failures.add(`${system}: ${c.test}`);
       if (c.outcome === "flaky") flaky.add(c.test);
     }
-    if (code !== 0 && !(cases ?? []).some((c) => c.outcome === "failed")) failures.add(`${system}: nextest ended with ${code === null ? "a signal" : `code ${code}`}, and its report names no test that failed`);
+    for (const f of named) failures.add(`${system}: ${f}`);
+    const ended = code === null ? "a signal" : `code ${code}`;
+    if (code !== 0 && step !== undefined && !named.length) failures.add(`${system}: ${step} ended with ${ended}`);
+    else if (code !== 0 && step === undefined && !(cases ?? []).some((c) => c.outcome === "failed")) failures.add(`${system}: nextest ended with ${ended}, and its report names no test that failed`);
   }
   return { lane: ticket, of: lane, system, night, image, passed: failures.size === 0, failures: [...failures].sort(), flaky: [...flaky].sort(), reports: runs.map((r) => r.report).filter((r) => r !== null) };
+}
+
+/**
+ * The failures of a judgement of the schema lane, as judge.mjs writes it: each fault that it lists,
+ * by its source, its kind, the place and the way of its change and why, and a line that counts the
+ * faults that it does not list.
+ * @param {{ counts: { fault: number }, faults: { source: string, kind: string | null, path: string | null, change: string | null, why: string }[] }} judged
+ */
+export function faultsOf(judged) {
+  const lines = judged.faults.map((f) => `schema ${f.source} ${f.kind ?? "of no kind"} ${f.path === null ? "as it came" : `${f.path || "/"} ${f.change}`}: ${f.why}`);
+  if (judged.counts.fault > lines.length) lines.push(`schema: ${judged.counts.fault - lines.length} more faults, which the judge counts and does not list`);
+  return lines;
 }
 
 /**
@@ -183,7 +221,15 @@ export function runLane(lane, how, spawn = (argv, env) => spawnSync(argv[0], arg
   for (const command of commands) {
     const ofTicket = runs.get(command.ticket) ?? [];
     runs.set(command.ticket, ofTicket);
-    const tries = commands.filter((c) => c.ticket === command.ticket).length;
+    if (command.step !== undefined) {
+      if (ofTicket.some((r) => r.code !== 0)) continue;
+      if (command.judged) fs.rmSync(command.judged, { force: true });
+      const code = spawn(command.argv, command.env);
+      const judged = command.judged && code === 1 && fs.existsSync(command.judged) ? faultsOf(JSON.parse(fs.readFileSync(command.judged, "utf8"))) : [];
+      ofTicket.push({ code, cases: null, report: null, step: command.step, failures: judged });
+      continue;
+    }
+    const tries = commands.filter((c) => c.ticket === command.ticket && c.step === undefined).length;
     const report = `${command.ticket}-${how.system}${tries > 1 ? `-${ofTicket.length + 1}` : ""}.xml`;
     fs.rmSync(junit, { force: true });
     const code = spawn(command.argv, command.env);
