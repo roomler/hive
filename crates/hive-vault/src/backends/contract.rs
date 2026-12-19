@@ -2,15 +2,15 @@
 //! selftest of a node that runs it on a vault of its own.
 //!
 //! The check writes only the entries of two handles under `vault:contract/` of the vault it is
-//! given, and removes them as it ends, also where a step fails. The values are invented bytes. A
-//! step that fails is said by its name, never with a byte of a value.
+//! given, under the mark of zeros, and removes them as it ends, also where a step fails. The values
+//! are invented bytes. A step that fails is said by its name, never with a byte of a value.
 
 use core::fmt;
 
 use hive_core::handle::Handle;
 
 use super::{Backend, BackendError, Secret};
-use crate::handles::{EntryName, VaultId};
+use crate::handles::{EntryName, Mark, VaultId};
 
 /// The step of the contract that a store broke.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -37,7 +37,7 @@ impl std::error::Error for Broken {}
 pub fn entries(vault: &VaultId) -> [EntryName; 2] {
     ["vault:contract/one", "vault:contract/two"].map(|text| {
         let handle = Handle::try_from(text.to_owned()).expect("a handle of the check");
-        EntryName::new(vault, &handle)
+        EntryName::new(vault, &handle, &Mark::of_bytes([0; Mark::BYTES]))
     })
 }
 
