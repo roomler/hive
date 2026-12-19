@@ -15,6 +15,12 @@
 //   version     0.1.0-rc.2
 //   candidate   true
 //   before      v0.1.0-rc.1
+//   from        v0.1.0-rc.1
+// `from` is the tag that the upgrade starts from: the highest tag below this one that has a
+// published release, which RELEASED_TAGS names, one tag on a line, as `gh release list
+// --exclude-drafts` gives them. A candidate whose run failed has no release, and a release that is
+// still a draft cannot be fetched, so the tag before need not be one. Without RELEASED_TAGS there
+// is none, and the upgrade is not checked.
 // The tag comes from the command line, or else from the run of the workflow: the name of its ref
 // where that ref is a tag. A run by hand on a branch has no tag. It builds the version 0.0.0-dev,
 // which is no candidate, and the tag before it is the highest of all.
@@ -93,10 +99,15 @@ export function stamp(manifest, lock, version) {
   return { manifest: tables.join(""), lock: packages.join("") };
 }
 
-// The version, whether it is a candidate, and the tag before, for a tag or for a run without one.
-export function of(tag, tags) {
-  return tag ? { ...parse(tag), before: before(tags, tag) } : { version: DEV, candidate: false, before: before(tags, null) };
+// The version, whether it is a candidate, the tag before and the tag of the published release that
+// the upgrade starts from, for a tag or for a run without one.
+export function of(tag, tags, released = []) {
+  const found = tag ? { ...parse(tag), before: before(tags, tag) } : { version: DEV, candidate: false, before: before(tags, null) };
+  return { ...found, from: before(released, tag) };
 }
+
+// The tags of the published releases, one on a line, as RELEASED_TAGS names them.
+export const releasedOf = (env) => (env.RELEASED_TAGS ?? "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
 
 // The tag that the run of the workflow names, or none.
 export const tagOfRun = (env) => (env.GITHUB_REF_TYPE === "tag" ? env.GITHUB_REF_NAME || null : null);
@@ -119,8 +130,8 @@ if (isMain(import.meta.url)) {
     } else {
       if (words.length > 1 || words[0]?.startsWith("-")) throw new Error("the command takes one tag, or --stamp and a version");
       const tag = words[0] ?? tagOfRun(process.env);
-      const found = of(tag, tagsOf(root));
-      const lines = `version=${found.version}\ncandidate=${found.candidate}\nbefore=${found.before}\n`;
+      const found = of(tag, tagsOf(root), releasedOf(process.env));
+      const lines = `version=${found.version}\ncandidate=${found.candidate}\nbefore=${found.before}\nfrom=${found.from}\n`;
       if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, lines);
       process.stdout.write(lines);
     }
