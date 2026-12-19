@@ -147,7 +147,7 @@ test("a slow query seeded on a branch regresses the soak", async (t) => {
   const lines = linesOf(written[0].get(trendOf(SYSTEM)) ?? "");
   assert.deepEqual(lines.filter((l) => l.night === NIGHT.night).map((l) => [l.measure, l.verdict, l.value]), [["queries.p99", "regressed", 40], ["seconds", "regressed", 1800]]);
   assert.equal(linesOf(written[0].get(trendOf("macos-arm64")) ?? "").filter((l) => l.night === NIGHT.night).every((l) => l.verdict === "held"), true);
-  assert.deepEqual(linesOf(written[0].get(NIGHTS) ?? "")[0].lanes, { budgets: "passed", soak: "failed", tests: "not run", kill: "not run", fuzz: "not run", mutants: "not run", schema: "not run" });
+  assert.deepEqual(linesOf(written[0].get(NIGHTS) ?? "")[0].lanes, { budgets: "passed", soak: "failed", tests: "not run", kill: "not run", fuzz: "not run", mutants: "not run", schema: "not run", browsers: "not run" });
   assert.ok(printed.includes(`| ${SYSTEM} | soak.week | queries.p99 | 40 ms | 4 | 4.8 | regressed |`), printed.join("\n"));
 });
 
@@ -193,7 +193,7 @@ test("a night whose trend cannot be judged fails the lanes that measured, and cl
     const whole = await record({ folder, ...NIGHT, event: "schedule", lanes: ["measure"], jobs: { measure: { result: "success" } }, act: true }, { history, forge, print: (text) => printed.push(text) });
     assert.equal(whole, false, `${broken}\n${printed.join("\n")}`);
     assert.deepEqual(closed, [], `${broken}: nothing is closed\n${printed.join("\n")}`);
-    assert.deepEqual(linesOf(written[0].get(NIGHTS) ?? "")[0].lanes, { budgets: "failed", soak: "failed", tests: "not run", kill: "not run", fuzz: "not run", mutants: "not run", schema: "not run" }, broken);
+    assert.deepEqual(linesOf(written[0].get(NIGHTS) ?? "")[0].lanes, { budgets: "failed", soak: "failed", tests: "not run", kill: "not run", fuzz: "not run", mutants: "not run", schema: "not run", browsers: "not run" }, broken);
     assert.ok(texts.some((text) => text.includes(UNJUDGED)), `${broken}: the ticket says why\n${printed.join("\n")}`);
   }
 });

@@ -14,7 +14,7 @@
 import { isMain } from "../ci/main.mjs";
 
 /** The lanes that the plan turns on and off, each a job of the nightly workflow. */
-export const LANES = ["measure", "tests", "fuzz", "mutants", "schema"];
+export const LANES = ["measure", "tests", "fuzz", "mutants", "schema", "browsers"];
 
 /**
  * The systems on which the lanes that run on each system run, as the matrix of their jobs names
@@ -25,10 +25,11 @@ export const SYSTEMS = ["linux-x86_64", "linux-aarch64", "windows-x86_64", "maco
 /**
  * The lanes that run on fewer systems: libFuzzer runs on Linux x86_64 alone, and so does mutation
  * testing, whose mutants change no code of one system; the schema lane holds the exported schema
- * against the reader, which is the same on every system, so it runs on one.
+ * against the reader, which is the same on every system, so it runs on one. So do the flows of the
+ * web UI in three engines, which each change runs in Chromium on the three systems.
  * @type {Record<string, string[]>}
  */
-export const ONLY_ON = { fuzz: ["linux-x86_64"], mutants: ["linux-x86_64"], schema: ["linux-x86_64"] };
+export const ONLY_ON = { fuzz: ["linux-x86_64"], mutants: ["linux-x86_64"], schema: ["linux-x86_64"], browsers: ["linux-x86_64"] };
 
 /**
  * The systems of a lane, on which the record reads its results.
