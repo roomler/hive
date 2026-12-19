@@ -300,6 +300,14 @@ B13 = [
   "crates/hive-claude/src/background/**",
   "crates/hive-claude/fixtures/transcripts/**",
   "crates/hive/src/import/**",
+  "crates/hive-claude/tests/transcripts.rs",
+  "crates/hive-claude/tests/telemetry.rs",
+  "crates/hive-claude/tests/telemetry_scrub/**",
+  "crates/hive-claude/fixtures/telemetry/**",
+  "crates/hive/tests/import.rs",
+  "crates/hive/tests/telemetry.rs",
+  "crates/hive/tests/pricing.rs",
+  "crates/hive-claude/fixtures/background/**",
 ]
 
 B14 = [

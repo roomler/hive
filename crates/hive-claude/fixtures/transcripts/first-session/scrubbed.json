@@ -263,7 +263,7 @@
     ["attachment.managedPr", "keep"],
     ["attachment.systemPrompt[]", "text"],
     ["attachment.reminderFold", "keep"],
-    ["attachment.leadingTools[]", "tool"],
+    ["attachment.leadingTools[]", "project"],
     ["attachment.echoWireToolInputs", "keep"],
     ["attachment.contextRendering", "text"],
     ["attachment.tools[].name", "tool"],
@@ -452,7 +452,7 @@
     ["system", "keep"],
     ["surfaces[]", "keep"]
   ],
-  "replaced": {"id": 578, "path": 58, "tool": 15, "person": 18, "text": 1808, "time": 75, "secret": 5},
-  "kept": 1492,
+  "replaced": {"id": 578, "path": 58, "tool": 15, "person": 18, "project": 2, "text": 1808, "time": 75, "secret": 5},
+  "kept": 1490,
   "keys": 1427
 }

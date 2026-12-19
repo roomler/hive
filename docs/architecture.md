@@ -271,7 +271,8 @@ A look asks the daemon through the API and never opens the database. It takes `-
 | `hive hook` | 1 | B12 | yes | The hook that a harness runs: posts its input to the daemon. |
 | `hive statusline` | 1 | B12 | yes | The status line that a harness runs. |
 | `hive setup` | 1 | B22 | yes | Puts Hive in place for the user, or takes it out again. |
-| `hive import` | 1 | B13 | no | Reads the transcripts of past sessions into the log. |
+| `hive import` | 1 | B13 | yes | Reads the transcripts of past sessions into the log. |
+| `hive telemetry` | 1 | B13 | yes | The helper of the headers that a harness runs before it exports. |
 | `hive check` | 1 | B11 | yes | Checks the definitions of the home and of a repository. |
 | `hive db` | 1 | B08 | yes | The event store: its backup and its checks. |
 | `hive tui` | 1 | B16 | yes | The terminal cockpit. |
