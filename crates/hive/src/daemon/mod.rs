@@ -14,6 +14,9 @@
 //!   and scanned on the clock of the daemon.
 //! - [`paths`]: the paths of the daemon's own beside the routes of the API: the hooks, telemetry,
 //!   the stop, the key of the hooks and the pages of the web UI.
+//! - [`holder`]: which processes hold a connection to the daemon, and whether they are a
+//!   session's: a request from a session's process, or from a child of one, is never the
+//!   person's.
 //! - [`hook_key`]: the key that admits the path of a hook alone, for the hooks of the type `http`,
 //!   kept across starts.
 //! - [`keep`]: the one writer of the store, which takes jobs from a queue of a bound.
@@ -64,6 +67,7 @@ pub mod defined;
 pub mod diagnostics;
 pub mod ends;
 pub mod export;
+pub mod holder;
 pub mod home;
 pub mod hook_key;
 pub mod hub;
