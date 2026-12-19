@@ -5,7 +5,7 @@
 //! | Point (hook) | What an answer may do | The reply |
 //! |---|---|---|
 //! | `PromptSubmitted` (`UserPromptSubmit`) | refuse, hold, add context | refused or held: `{"decision":"block","reason":R}`; context: `hookSpecificOutput.additionalContext` |
-//! | `ToolAboutToRun` (`PreToolUse`) | refuse, hold, rewrite, add context | refused: `permissionDecision` `deny` with `permissionDecisionReason`; held: `ask` with the reason; rewrite: `updatedInput` with no decision; context: `additionalContext` |
+//! | `ToolAboutToRun` (`PreToolUse`) | refuse, hold, rewrite, add context | refused: `permissionDecision` `deny` with `permissionDecisionReason`; held: `ask` with the reason; rewrite: `updatedInput` with no decision, and the refusal of [`NOT_AN_INPUT`] where the rewrite is no object; context: `additionalContext` |
 //! | `PermissionRequested` (`PermissionRequest`) | refuse, hold | refused: `decision` `{"behavior":"deny","message":R}`; held: nothing, so the harness asks the person and Hive's item stands |
 //! | `ToolResultBack` (`PostToolUse`) | rewrite, add context | `updatedToolOutput`, `additionalContext` |
 //! | `WorkerAboutToStart` (`SubagentStart`) | add context | `additionalContext` |
@@ -13,6 +13,16 @@
 //!
 //! Every object `hookSpecificOutput` names its point in `hookEventName`, as the page asks. The end
 //! of a session takes no answer, and no other point is declared.
+//!
+//! At the ends of a turn and of a sub-agent, context alone keeps the agent working: Claude Code
+//! goes on with the conversation so that the agent can act on it (the page, `Stop` and
+//! `SubagentStop`). A rule that adds context there makes the agent take one more step.
+//!
+//! `updatedInput` replaces the whole input of the call, so a rewrite that is no JSON object would
+//! leave the call without the input that the rule meant: the call is refused instead. A way to go
+//! that a later contract adds has no form here until this module names it, and it is refused where
+//! the point can refuse ([`UNREAD`]), so an answer that this build cannot give never lets pass what
+//! the list may have stopped.
 //!
 //! The reply is empty bytes, which lets the harness go on, where the input stated no tested version
 //! (no token), where the point takes no answer, and where the answer goes on with nothing to add.
@@ -29,6 +39,12 @@ use serde_json::{Map, Value};
 
 #[cfg(test)]
 mod tests;
+
+/// The reason of the refusal of a rewrite of the input of a call that is no JSON object.
+pub const NOT_AN_INPUT: &str = "a rule of Hive rewrote the input of the call into something that is no object, so the call is refused";
+
+/// The reason of the refusal of an answer whose way to go this build of Hive cannot give.
+pub const UNREAD: &str = "the rule list answered in a way that this build of Hive cannot give to Claude Code, so the step is refused";
 
 /// What each point of Claude Code lets an answer do, as the module doc lists it.
 pub fn points() -> BTreeMap<Point, Can> {
@@ -84,11 +100,21 @@ pub fn reply(point: Point, answer: &Answer, tested: Option<&Tested>) -> Vec<u8> 
         Go::Refused { .. } | Go::Held { .. } => None,
         Go::On => went_on(point, name, can, answer),
         // A way to go that a later contract adds has no form here until this module names it.
-        _ => None,
+        _ => unread(point, name, can),
     };
     value.map_or_else(Vec::new, |value| {
         serde_json::to_vec(&value).unwrap_or_default()
     })
+}
+
+/// The reply of an answer whose way to go this build cannot give: the refusal of [`UNREAD`] where
+/// the point can refuse, and otherwise nothing.
+fn unread(point: Point, name: &str, can: Can) -> Option<Value> {
+    if can.refuse {
+        refused(point, name, UNREAD)
+    } else {
+        None
+    }
 }
 
 /// A JSON object of its members, in their order.
@@ -158,18 +184,24 @@ fn held(point: Point, name: &str, reason: &str) -> Option<Value> {
 }
 
 /// The reply of an answer that goes on: its rewrite and its context where the point takes them,
-/// and nothing where it adds neither.
+/// and nothing where it adds neither. A rewrite of the input of a call that is no object is the
+/// refusal of [`NOT_AN_INPUT`] where the point can refuse, and is left out where it cannot.
 fn went_on(point: Point, name: &str, can: Can, answer: &Answer) -> Option<Value> {
     let mut members = Map::new();
     if can.rewrite
         && let Some(rewritten) = &answer.rewritten
         && let Ok(value) = serde_json::from_str::<Value>(rewritten.get())
     {
-        let key = match point {
-            Point::ToolResultBack => "updatedToolOutput",
-            _ => "updatedInput",
-        };
-        members.insert(key.to_owned(), value);
+        match point {
+            Point::ToolResultBack => {
+                members.insert("updatedToolOutput".to_owned(), value);
+            }
+            _ if value.is_object() => {
+                members.insert("updatedInput".to_owned(), value);
+            }
+            _ if can.refuse => return refused(point, name, NOT_AN_INPUT),
+            _ => {}
+        }
     }
     if can.add_context && !answer.context.is_empty() {
         members.insert(
