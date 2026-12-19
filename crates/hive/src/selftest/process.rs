@@ -268,14 +268,14 @@ fn millis(time: Duration) -> u64 {
 /// `tasklist`, `ps`, `schtasks`, `taskkill` and `kill`. A machine under load answers in seconds.
 pub const SYSTEM_BOUND: Duration = Duration::from_secs(30);
 
-/// Runs a program of the system with no input and its standard output read, within
+/// Runs a program of the system with no input and its standard output and errors read, within
 /// [`SYSTEM_BOUND`], and ends it where it passes that bound (`end` where `ends` is set), so that
 /// a program of the system that hangs holds the selftest no longer than that.
 pub(super) fn ask(mut command: Command, ends: bool) -> io::Result<Output> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

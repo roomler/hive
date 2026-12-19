@@ -387,6 +387,7 @@ B25 = [
   "crates/hive-testkit/src/nodes/**",
   "crates/hive/src/selftest/**",
   "crates/hive/tests/nodes.rs",
+  "crates/hive/tests/selftest.rs",
   "tools/nodes-check/**",
   "docs/testing/landscape.example.toml",
   "justfile (nodes-check)",

@@ -30,6 +30,7 @@
 //! `the_inputs_of_the_session_have_the_keys_of_the_cases_of_the_kit` holds them to the kit, so that
 //! a shape that the canary changes in the kit's cases changes here in the same change.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -43,7 +44,6 @@ use hive_core::id::ProfileKey;
 use hive_core::place::System;
 use serde_json::{Map, Value, json};
 
-use super::Env;
 use super::process::{self, Child, Children, Ran};
 
 /// The points that the session plays, in their order.
@@ -462,20 +462,43 @@ pub enum Shell {
 }
 
 impl Shell {
-    /// The shell of the selftest's own process `env`: off Windows `sh`; on Windows Git Bash where
-    /// the harness would find it, by `CLAUDE_CODE_GIT_BASH_PATH` or where Git for Windows installs
-    /// itself, and PowerShell where it is not.
-    pub fn of(env: &Env) -> Self {
-        if env.system != System::Windows {
+    /// The shell of a status line that setup wrote on `system`, with the variables `vars` of the
+    /// children of the selftest, which setup ran with: off Windows `sh`; on Windows Git Bash where
+    /// setup wrote the line for it, and PowerShell where it did not, by the one rule of setup
+    /// (`crate::setup::claude::shell`): `CLAUDE_CODE_GIT_BASH_PATH` where it names a file,
+    /// `git.exe` in a folder of the `PATH`, or `bash.exe` where Git for Windows installs itself.
+    /// Where `git.exe` is the sign, the selftest runs the `bash.exe` of that Git ([`bash_beside`]);
+    /// where none stands beside it, it runs the first place of it, which does not start, as the
+    /// harness could not run the line either.
+    pub fn of(system: System, vars: &BTreeMap<String, OsString>) -> Self {
+        Self::by(system, vars, &|path| path.is_file())
+    }
+
+    /// [`Shell::of`], where `is_file` says which files there are.
+    pub fn by(
+        system: System,
+        vars: &BTreeMap<String, OsString>,
+        is_file: &dyn Fn(&Path) -> bool,
+    ) -> Self {
+        if system != System::Windows {
             return Shell::Posix(process::unix_program("sh"));
         }
-        let named = env
-            .entry("CLAUDE_CODE_GIT_BASH_PATH")
-            .map(|(_, path)| PathBuf::from(path));
+        let var = |name: &str| {
+            vars.iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value)
+        };
+        let named = var("CLAUDE_CODE_GIT_BASH_PATH").map(PathBuf::from);
+        let beside_git: Vec<PathBuf> = var("PATH")
+            .into_iter()
+            .flat_map(|path| std::env::split_paths(path).collect::<Vec<_>>())
+            .filter(|folder| is_file(&folder.join("git.exe")))
+            .flat_map(|folder| bash_beside(&folder))
+            .collect();
         let installed = ["ProgramFiles", "ProgramW6432", "LOCALAPPDATA"]
             .iter()
-            .filter_map(|name| env.entry(name))
-            .flat_map(|(_, root)| {
+            .filter_map(|name| var(name))
+            .flat_map(|root| {
                 let root = PathBuf::from(root);
                 [
                     root.join("Git").join("bin").join("bash.exe"),
@@ -487,8 +510,10 @@ impl Shell {
             });
         named
             .into_iter()
+            .chain(beside_git.iter().cloned())
             .chain(installed)
-            .find(|path| path.is_absolute() && path.is_file())
+            .find(|path| is_file(path))
+            .or_else(|| beside_git.first().cloned())
             .map_or_else(
                 || {
                     Shell::PowerShell(process::system_program(
@@ -509,6 +534,16 @@ impl Shell {
             ),
         }
     }
+}
+
+/// Where `bash.exe` of Git for Windows stands for a `folder` that holds its `git.exe`: Git puts
+/// `git.exe` in `cmd`, `bin` and `mingw64\bin` of its root, and `bash.exe` in `bin` of the root.
+pub fn bash_beside(folder: &Path) -> Vec<PathBuf> {
+    [folder.parent(), folder.parent().and_then(Path::parent)]
+        .into_iter()
+        .flatten()
+        .map(|root| root.join("bin").join("bash.exe"))
+        .collect()
 }
 
 /// What one run of a handler or of the status line gave.
