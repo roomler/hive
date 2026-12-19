@@ -5,7 +5,7 @@
 //! | `setup` | `hive setup` into the prefix, without the path of the user and without the start at logon, then `hive daemon start` of the prefix's home | nothing | 60 s |
 //! | `doctor` | `hive doctor --json`: no check fails but those of the harness's own program, which the selftest plays | `setup` | 60 s |
 //! | `session` | one session played through the hooks and the status line that setup wrote, then the tree of its run read through the API | `setup` | 60 s |
-//! | `hooks` | a hundred calls of one hook, each timed from its start to its end, against the budget of block B12 | `setup` | 120 s |
+//! | `hooks` | a hundred calls of one hook, each timed from its start to its end in turn with an empty process of the system, timed alike: Hive's share, the round trip less the empty process at the 99th percentile, against the budget of block B12 for a hook of the form `command` | `setup` | 120 s |
 //! | `load` | a thousand calls of hooks a second for ten seconds, over kept connections to the daemon of the prefix, each timed, against the budget of the daemon under load (the load test of block B14) | `setup` | 60 s |
 //! | `restart` | `hive daemon stop`, ten calls of the hook with no daemon, `hive daemon start`, and the ten in the tree | `setup` | 60 s |
 //! | `logon` | `hive daemon install` of the prefix's home, the daemon answering through the entry, and `hive daemon uninstall` | `setup` | 60 s |
@@ -256,5 +256,45 @@ mod tests {
             ["setup", "restart", "undo"],
             "the names that the marker keeps are in the one order"
         );
+    }
+
+    #[test]
+    fn the_cells_of_the_test_kit_name_the_checks_of_the_selftest() {
+        use hive_testkit::nodes::cells::{By, CELLS, DAILY_ONE};
+        let names: Vec<&str> = Check::ALL
+            .iter()
+            .filter(|check| **check != Check::Load)
+            .map(|check| check.name())
+            .collect();
+        assert_eq!(
+            DAILY_ONE,
+            names.as_slice(),
+            "the cell of a node in daily use runs every check of the selftest but load, in its order"
+        );
+        assert!(
+            CELLS
+                .iter()
+                .all(|cell| !matches!(cell.by, By::Selftest(checks) if checks.contains(&"load"))),
+            "no cell asks for load, which the nightly lane of budgets asks for"
+        );
+        let mut read_any = false;
+        for cell in CELLS {
+            if let By::Selftest(checks) = cell.by {
+                let read = Checks::read(&checks.join(",")).unwrap_or_else(|why| {
+                    panic!(
+                        "the checks of the cell {:?} are words of --checks: {why}",
+                        cell.kind
+                    )
+                });
+                assert_eq!(
+                    read.names(),
+                    *checks,
+                    "the cell {:?} names setup and undo and keeps the one order",
+                    cell.kind
+                );
+                read_any = true;
+            }
+        }
+        assert!(read_any, "at least one cell is checked by the selftest");
     }
 }

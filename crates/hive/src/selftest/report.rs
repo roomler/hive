@@ -21,7 +21,8 @@
 //! {"selftest":1,"version":"0.1.0","system":"linux","arch":"x86_64","identity":"user",
 //!  "stand":"stand-in","within_s":240,"took_ms":41210,"outcome":"passed","swept":{...},
 //!  "checks":[{"check":"setup","outcome":"passed","took_ms":3120,"said":null}, ...],
-//!  "tree":{...},"hooks":{...},"load_p99_ms":null,"load_budget_ms":null,"restart":{...},
+//!  "tree":{...},"hooks":{...},"load_p99_ms":null,"load_budget_ms":null,
+//!  "load_floor_p99_ms":null,"restart":{...},
 //!  "watched":{"before":12,"after":12,"changed":[]},"left":[]}
 //! ```
 
@@ -116,6 +117,10 @@ pub struct Tree {
 }
 
 /// The timings of the hundred calls of one hook.
+///
+/// A hook of the form `command` starts a process for each call, so its budget is Hive's share
+/// (block B12): the round trip less the start of an empty process of the system timed in turn with
+/// it, at the 99th percentile, not over the budget.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Hooks {
     /// The point.
@@ -132,7 +137,14 @@ pub struct Hooks {
     pub p99_ms: u64,
     /// See [`Hooks::p50_ms`].
     pub max_ms: u64,
-    /// The budget at the 99th percentile, and whether the calls kept it.
+    /// The empty process at the 99th percentile, in milliseconds.
+    pub empty_p99_ms: u64,
+    /// Hive's share at the 99th percentile, in milliseconds: the round trip at the 99th percentile
+    /// less the empty process at the 99th percentile, as the test of the budget of block B12
+    /// reckons it.
+    pub share_p99_ms: u64,
+    /// The budget of Hive's share at the 99th percentile, and whether the calls kept it: whether
+    /// [`Hooks::share_p99_ms`] is not over it.
     pub budget_ms: u64,
     /// See [`Hooks::budget_ms`].
     pub within: bool,
@@ -141,14 +153,18 @@ pub struct Hooks {
 }
 
 /// What the check `load` timed: the round trip of its calls at the 99th percentile, and the budget
-/// that it held them to, in milliseconds. The report holds the two as `load_p99_ms` and
-/// `load_budget_ms`, both `null` where `load` did not run or measured nothing.
+/// that it held them to, and the floor of the machine at the 99th percentile, in milliseconds.
+/// The report holds the three as `load_p99_ms`, `load_budget_ms` and `load_floor_p99_ms`, each
+/// `null` where `load` did not run or measured nothing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Load {
     /// The 99th percentile.
     pub p99_ms: u64,
     /// The budget at the 99th percentile.
     pub budget_ms: u64,
+    /// The floor of the machine at the 99th percentile, beside the calls and never taken from
+    /// them, where an ask of it was answered.
+    pub floor_p99_ms: Option<u64>,
 }
 
 /// What a stop and a start of the daemon kept.
@@ -242,6 +258,8 @@ pub struct Report {
     pub load_p99_ms: Option<u64>,
     /// See [`Report::load_p99_ms`].
     pub load_budget_ms: Option<u64>,
+    /// See [`Report::load_p99_ms`].
+    pub load_floor_p99_ms: Option<u64>,
     /// What `restart` kept.
     pub restart: Option<Restart>,
     /// The watched places.
@@ -283,6 +301,7 @@ impl Report {
             hooks: None,
             load_p99_ms: None,
             load_budget_ms: None,
+            load_floor_p99_ms: None,
             restart: None,
             watched: Watched::default(),
             left: Vec::new(),
@@ -404,7 +423,7 @@ impl Report {
         if let Some(hooks) = &bounded.hooks {
             let _ = writeln!(
                 table,
-                "hooks: {} of {} calls of {} ended; p50 {} ms, p90 {} ms, p99 {} ms, longest {} ms; budget {} ms at p99, {}; {} in the tree",
+                "hooks: {} of {} calls of {} ended; p50 {} ms, p90 {} ms, p99 {} ms, longest {} ms; an empty process p99 {} ms; Hive's share p99 {} ms, budget {} ms, {}; {} in the tree",
                 hooks.ended,
                 hooks.calls,
                 hooks.point,
@@ -412,6 +431,8 @@ impl Report {
                 hooks.p90_ms,
                 hooks.p99_ms,
                 hooks.max_ms,
+                hooks.empty_p99_ms,
+                hooks.share_p99_ms,
                 hooks.budget_ms,
                 if hooks.within { "kept" } else { "not kept" },
                 hooks.in_tree
@@ -420,8 +441,12 @@ impl Report {
         if let (Some(p99), Some(budget)) = (self.load_p99_ms, self.load_budget_ms) {
             let _ = writeln!(
                 table,
-                "load: p99 {p99} ms; budget {budget} ms at p99, {}",
-                if p99 <= budget { "kept" } else { "not kept" }
+                "load: p99 {p99} ms; budget {budget} ms at p99, {}; floor {}",
+                if p99 <= budget { "kept" } else { "not kept" },
+                self.load_floor_p99_ms.map_or_else(
+                    || "not measured".to_owned(),
+                    |floor| format!("p99 {floor} ms")
+                )
             );
         }
         if let Some(restart) = &self.restart {
@@ -527,6 +552,13 @@ pub fn cut(text: &str) -> String {
 /// home, in each spelling that an output gives them, and the names of the user and of the node, the
 /// domain of a fully qualified name of the node on its own too.
 ///
+/// The domain is replaced whole as `<domain>`, and so is each of its labels where an output says it
+/// alone, such as the name of an organisation in `node.zorbcorp.example`. A label of
+/// [`COMMON_LABELS`] is not replaced, and neither is a domain that is one such label: a top-level
+/// label, a word that names no one, such as `local` or `home`, and the words between `<` and `>`
+/// that the report writes itself. Each is a word of many sentences and names no node, and replacing
+/// it would make the report unreadable.
+///
 /// A name of fewer than [`NAME_LEAST`] characters is not replaced: it is part of many words, and
 /// replacing it would make every sentence unreadable. A report of a user or a node so named may say
 /// that name; the names of the nodes of the landscape are longer.
@@ -545,6 +577,52 @@ pub struct Plain {
 
 /// The least characters of a name that a report replaces: a shorter one is part of many words.
 pub const NAME_LEAST: usize = 3;
+
+/// The labels of a domain that a report does not replace alone: the common top-level labels, the
+/// words that a domain of a home or an office is given and that name no one, and the words that the
+/// report writes between `<` and `>`. Compared without case.
+pub const COMMON_LABELS: &[&str] = &[
+    "app",
+    "arpa",
+    "biz",
+    "cloud",
+    "com",
+    "corp",
+    "dev",
+    "domain",
+    "edu",
+    "example",
+    "gov",
+    "home",
+    "info",
+    "int",
+    "internal",
+    "intranet",
+    "invalid",
+    "lan",
+    "local",
+    "localdomain",
+    "localhost",
+    "mil",
+    "net",
+    "node",
+    "office",
+    "online",
+    "org",
+    "prefix",
+    "private",
+    "site",
+    "test",
+    "user",
+    "work",
+];
+
+/// Whether `label` is one of [`COMMON_LABELS`].
+fn common(label: &str) -> bool {
+    COMMON_LABELS
+        .iter()
+        .any(|common| common.eq_ignore_ascii_case(label))
+}
 
 /// The variables whose values [`Plain`] replaces: the homes, the names of the user, and the names
 /// of the node that [`super::names::nodes`] reads.
@@ -631,7 +709,13 @@ impl Plain {
             let node = node.trim();
             if let Some((first, domain)) = node.split_once('.') {
                 name(first.to_owned(), "<node>");
-                name(domain.to_owned(), "<domain>");
+                let domain = domain.trim_end_matches('.');
+                if !common(domain) {
+                    name(domain.to_owned(), "<domain>");
+                }
+                for label in domain.split('.').filter(|label| !common(label)) {
+                    name(label.to_owned(), "<domain>");
+                }
             }
             name(node.to_owned(), "<node>");
         }
@@ -766,6 +850,8 @@ mod tests {
             p90_ms: u64::MAX,
             p99_ms: u64::MAX,
             max_ms: u64::MAX,
+            empty_p99_ms: u64::MAX,
+            share_p99_ms: u64::MAX,
             budget_ms: 50,
             within: false,
             in_tree: 100,
@@ -778,6 +864,7 @@ mod tests {
         });
         report.load_p99_ms = Some(u64::MAX);
         report.load_budget_ms = Some(u64::MAX);
+        report.load_floor_p99_ms = Some(u64::MAX);
         report.restart = Some(Restart {
             down_calls: u32::MAX,
             down_p99_ms: u64::MAX,
@@ -945,6 +1032,28 @@ mod tests {
                 "{system:?}: the name of the node, its first part and its domain are replaced"
             );
         }
+    }
+
+    /// A label of the domain is replaced where an output says it alone, as the name of an
+    /// organisation may be, and a common label is not: a domain `home` leaves the word and the
+    /// `<home>` of the report as they are.
+    #[test]
+    fn a_label_of_the_domain_is_replaced_alone_unless_it_is_common() {
+        let mut env = env(&[("HOME", "/home/quux"), ("USER", "quux")], System::Linux);
+        env.nodes = vec!["quuxbox.dept.ZorbCorp.lan".to_owned()];
+        assert_eq!(
+            Plain::of(&env, None).said(
+                "zorbcorp and Dept build on lan at home; quuxbox.dept.zorbcorp.lan and zorbcorp.lan"
+            ),
+            "<domain> and <domain> build on lan at home; <node> and <domain>.lan",
+            "each label but the common one, and the fully qualified name and domain whole"
+        );
+        env.nodes = vec!["quuxbox.home".to_owned()];
+        assert_eq!(
+            Plain::of(&env, None).said("held on /home/quux/x at home by quuxbox.home"),
+            "held on <home>/x at home by <node>",
+            "a domain that is a common word is not replaced"
+        );
     }
 
     /// A variable whose value is not UTF-8 cannot be found in an output: `Plain` says it by its
