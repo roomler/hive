@@ -7,16 +7,23 @@
 //! close of runs. Until then each test runs the pass as that tick will ([`tick`]): the runs that
 //! are due, the pass over each (`pass::analyse`), its events (`write::events`), and the texts of
 //! them all appended in one batch, as one job of the keeper writes them.
+//!
+//! The binary ends `hive detect` with the code of each way out against a daemon of this build in
+//! the process of the test, and without one ([`hive_detect_ends_with_the_code_of_each_way_out`]).
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use hive::cli::detect::Listing;
 use hive::daemon::diagnostics::Diagnostics;
-use hive::daemon::hub::{Hub, Parts, Request};
+use hive::daemon::hub::{Given, Hub, Parts, Request};
+use hive::daemon::ids::write_ids;
+use hive::daemon::listen::{Config, serve, start_given};
 use hive_analyse::findings::analysed::{Analysed, marks};
 use hive_analyse::findings::pass::{self, Followed};
+use hive_analyse::findings::rated::FILE;
 use hive_analyse::findings::{Found, words, write};
 use hive_analyse::norms::Measured;
 use hive_api::contract::door::{Door, Token};
@@ -26,7 +33,7 @@ use hive_core::actor::Actor;
 use hive_core::clock::{Clock, Draw, Entropy, SeededEntropy, SimulatedClock, draw};
 use hive_core::event::run::Ended;
 use hive_core::event::{Data, Event, EventFields, EventId, ReadEvent, Source};
-use hive_core::id::{NodeId, RunId};
+use hive_core::id::{NodeId, PersonId, ProjectId, RunId};
 use hive_core::spine::RunOutcome;
 use hive_core::time::{Duration, Timestamp};
 use hive_store::contract::{
@@ -45,6 +52,7 @@ use hive_store::sqlite::moving::Pause;
 use hive_testkit::golden::samples::Sample;
 use hive_testkit::runner::bench;
 use hive_testkit::runner::home::Home as TestHome;
+use hive_testkit::runner::play::HOME_VAR;
 
 /// The port that the door of the hub of a test is told it listens on, which the `Host` of each
 /// request names: the hub holds no socket.
@@ -370,4 +378,165 @@ fn a_daemon_ends_a_run_and_its_findings_are_on_the_api() {
         let entry = format!("{}. {}\n   {}{agent}\n", at + 1, row.statement, row.event);
         assert!(listed.contains(&entry), "{entry} in\n{listed}");
     }
+}
+
+/// What the binary did for `hive detect <words>` in the home `home`, its output in a pipe: its
+/// code, its standard output and its standard error.
+fn detect(home: &Path, words: &[&str]) -> (Option<i32>, String, String) {
+    let ran = Command::new(env!("CARGO_BIN_EXE_hive"))
+        .arg("detect")
+        .args(words)
+        .env(HOME_VAR, home)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|why| panic!("hive detect {} starts: {why}", words.join(" ")));
+    (
+        ran.status.code(),
+        String::from_utf8_lossy(&ran.stdout).into_owned(),
+        String::from_utf8_lossy(&ran.stderr).into_owned(),
+    )
+}
+
+/// Holds that `hive detect <words>` in `home` ends with `code`, and prints `said` where it ends
+/// with 0 or says it on one line of its standard error where it does not.
+fn holds(home: &Path, words: &[&str], code: i32, said: &str) {
+    let (ended, output, errors) = detect(home, words);
+    let line = words.join(" ");
+    assert_eq!(ended, Some(code), "hive detect {line}: {output}{errors}");
+    if code == 0 {
+        assert!(errors.is_empty(), "hive detect {line}: {errors}");
+        assert!(output.contains(said), "hive detect {line}: {output}");
+    } else {
+        assert!(output.is_empty(), "hive detect {line}: {output}");
+        assert!(errors.contains(said), "hive detect {line}: {errors}");
+    }
+}
+
+/// The binary ends `hive detect` with the code that `docs/architecture.md`, section 7, names for
+/// each way out: 2 for words that it does not know, 3 where no daemon of the home answers, 1 where
+/// the file of ratings does not read, and against a daemon of this build whose store holds the
+/// case `cost-unpriced` after the pass: 0 for the findings of its run, by its id and by its name,
+/// and for a rating of one, 4 for a run that the daemon does not have, by its id or by its name,
+/// and 2 for a word that is no name of a run and for a number that names no finding. Once the
+/// daemon stopped, the command ends with 3 again.
+#[test]
+fn hive_detect_ends_with_the_code_of_each_way_out() {
+    let home = TestHome::new("detect-codes").expect("a home of the test");
+    let folder = home.folder();
+    let missing = Draw::given(Timestamp::MIN, [9; 10])
+        .id(RunId::new)
+        .to_string();
+
+    holds(folder, &[], 2, "usage: hive detect ");
+    holds(folder, &["rate", &missing], 2, "usage: hive detect ");
+    holds(
+        folder,
+        &[&missing],
+        3,
+        "hive detect: No daemon runs in the home ",
+    );
+    holds(folder, &["ratings"], 0, "A detector is on where");
+
+    let node = Draw::given(Timestamp::MIN, [8; 10]).id(NodeId::new);
+    let run = {
+        let made = draw(&SimulatedClock::new(Timestamp::MIN), &SeededEntropy::new(3))
+            .expect("a seeded source never fails");
+        let mut store = SqliteStore::open(folder, made, &Roots::of_this_process(), Pause::none())
+            .unwrap_or_else(|why| panic!("the store of {} opens: {why}", folder.display()))
+            .store;
+        store
+            .append(case("cost-unpriced"))
+            .expect("the store appends");
+        let wrote = tick(&mut store, node, &mut draws(13));
+        assert_eq!(wrote.len(), 1, "the one run of the case is due");
+        assert_eq!(wrote[0].1.len(), 2, "the pass finds two unpriced models");
+        store.close().expect("the store closes");
+        wrote[0].0
+    };
+    write_ids(
+        folder,
+        &Home {
+            node,
+            person: Draw::given(Timestamp::MIN, [10; 10]).id(PersonId::new),
+            unfiled: Draw::given(Timestamp::MIN, [11; 10]).id(ProjectId::new),
+        },
+    )
+    .expect("the ids of the home are written");
+    let started = start_given(
+        &Config {
+            home: folder.to_owned(),
+            until_stdin_ends: false,
+            detached: false,
+            dev: None,
+        },
+        Arc::new(SimulatedClock::new(Timestamp::MIN)),
+        Arc::new(SeededEntropy::new(7)),
+        Diagnostics::new().0,
+        Given::default(),
+    )
+    .unwrap_or_else(|why| panic!("the daemon of the test starts: {why}"));
+    let (stop, stops) = tokio::sync::oneshot::channel::<()>();
+    let serving = std::thread::spawn(move || {
+        serve(started, async move {
+            let _ = stops.await;
+        })
+    });
+
+    let id = run.to_string();
+    holds(folder, &[&id, "--all"], 0, "1. unpriced (");
+    holds(folder, &["unpriced", "--all"], 0, "2. unpriced (");
+    holds(folder, &[&missing], 4, "hive detect: No run has this id.");
+    holds(
+        folder,
+        &["rate", &missing, "1", "right"],
+        4,
+        "hive detect: No run has this id.",
+    );
+    holds(
+        folder,
+        &["export-9"],
+        4,
+        "hive detect: No run is named export-9.",
+    );
+    holds(folder, &["Export 9"], 2, "is no id and no name of a run.");
+    holds(
+        folder,
+        &["rate", &id, "3", "right"],
+        2,
+        "The run has 2 findings, and no number 3",
+    );
+    holds(
+        folder,
+        &["rate", &id, "1", "right"],
+        0,
+        "Rated finding 1 of unpriced right.\n",
+    );
+    holds(folder, &["ratings"], 0, "unpriced");
+
+    let _ = stop.send(());
+    serving
+        .join()
+        .expect("the serving thread ends")
+        .unwrap_or_else(|why| panic!("the serving ended badly: {why}"));
+    holds(
+        folder,
+        &[&id],
+        3,
+        "hive detect: No daemon runs in the home ",
+    );
+
+    std::fs::remove_file(folder.join(FILE)).expect("the ratings are removed");
+    std::fs::create_dir(folder.join(FILE)).expect("a folder in the place of the ratings");
+    holds(
+        folder,
+        &["ratings"],
+        1,
+        "hive detect: ratings.jsonl does not read: ",
+    );
+    holds(
+        folder,
+        &[&id],
+        1,
+        "hive detect: ratings.jsonl does not read: ",
+    );
 }
