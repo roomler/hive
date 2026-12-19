@@ -5,10 +5,10 @@
 //!
 //! # What it keeps
 //!
-//! It keeps no value. When a value is stored, or first delivered, the vault takes each of the 13
-//! forms of the table ([`Form::ALL`]) and keeps of each a fingerprint ([`Known::prints_of`]): the
-//! length of the form, the tag of the whole form at its place in the table, and the anchor of the
-//! value. The tag is 128 bits of SHA-256 of a fixed text, the place and the HMAC-SHA-256 of the
+//! It keeps no value. When a value is stored, or `hive secrets check` reads it again, the vault
+//! takes each of the 13 forms of the table ([`Form::ALL`]) and keeps of each a fingerprint
+//! ([`Known::prints_of`]): the length of the form, the tag of the whole form at its place in the
+//! table, and the anchor of the value. The tag is 128 bits of SHA-256 of a fixed text, the place and the HMAC-SHA-256 of the
 //! form under the key of the vault's matcher ([`MatchKey::tag`]), so that two forms of the same
 //! bytes, as the two cases of the hexadecimal form are for a value of digits, have two tags. The
 //! anchor is [`keyed::ANCHOR_BITS`] bits of a keyed mix of the value's window ([`window`]): 86 bits
@@ -62,7 +62,8 @@
 //! Where the key is missing, the prints cannot be read, and no matcher is made: the vault never
 //! gives [`Matcher::empty`] in its place. The sanitizer then holds back every text that it would
 //! have sent, as it does where the matcher cannot run, until `hive secrets check` has made the
-//! prints again under a new key. The delivery of the vault (b29-deliver) builds that.
+//! prints again under a new key. [`crate::vault::Vault::matcher`] builds that: it makes no matcher
+//! either where the prints were taken under another key, or where a guarded value has none.
 //!
 //! # How it finds
 //!
