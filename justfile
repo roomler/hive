@@ -198,3 +198,9 @@ release-archive target version:
 # Write SHA256SUMS of the archives in a folder.
 release-sums folder="dist":
     node tools/release/sums.mjs {{ folder }}
+
+# Check the archive of a release, a full path, on a fresh runner of the forge: setup from it, the doctor, the web UI,
+# undo, and the user as before. It changes the user's own path, start at logon and folder: never run it on a person's machine.
+release-check $HIVE_RELEASE_CHECK:
+    cargo build --locked -p hive-testkit --bin hive-fake-harness
+    cargo test --locked -p hive --test release -- --test-threads=1

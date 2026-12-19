@@ -436,6 +436,21 @@ fn setup(
     }
 }
 
+/// The folder of the entry of the start at logon, where setup installs one: on a system that
+/// starts the daemon at logon, without `--no-logon` and `--undo`. The record names what of it
+/// setup made, and undo removes that where it is empty (`steps::missing`).
+fn logon_entries(
+    system: System,
+    logon: bool,
+    options: &Options,
+    env: &dyn Fn(&str) -> Option<OsString>,
+    user: Option<&Path>,
+) -> Option<PathBuf> {
+    (logon && !options.no_logon && !options.undo)
+        .then(|| session::logon_folder(system, env, user))
+        .flatten()
+}
+
 /// What setup finds on the machine before it plans (`steps::Found`).
 fn found(
     options: &Options,
@@ -472,19 +487,21 @@ fn found(
         (true, Some(user)) => path::found(&layout.bin, env, user)?,
         _ => PathDone::NotAsked,
     };
+    let logon = session::logon(
+        layout.system,
+        env,
+        &|path| path.exists(),
+        &session::owner,
+        session::user(),
+    );
+    let entries = logon_entries(layout.system, logon, options, env, user);
     Ok(Found {
         this_is_installed: installed && binary::same_file(&this, &program),
-        logon: session::logon(
-            layout.system,
-            env,
-            &|path| path.exists(),
-            &session::owner,
-            session::user(),
-        ),
+        logon,
         elevated: session::elevated(),
         home_exists: layout.home.is_dir(),
         database: layout.home.join(hive_store::sqlite::FILE).is_file(),
-        missing: steps::missing(&layout),
+        missing: steps::missing(&layout, entries.as_deref()),
         this,
         installed,
         record,
@@ -578,6 +595,59 @@ mod tests {
             String::from_utf8(output).expect("text"),
             String::from_utf8(errors).expect("text"),
         )
+    }
+
+    #[test]
+    fn setup_names_the_folder_of_the_start_at_logon_among_those_that_it_makes() {
+        let home = Home::new("setup-command-logon").expect("a folder of the test");
+        let user = home.folder().join("user");
+        let none = |_: &str| None;
+        for system in [System::Linux, System::MacOs] {
+            let layout =
+                Layout::under(system, &home.folder().join("prefix"), None).expect("a full path");
+            let folder = session::logon_folder(system, &none, Some(&user))
+                .expect("a folder of the start at logon");
+            let named = logon_entries(system, true, &Options::default(), &none, Some(&user));
+            assert_eq!(named.as_deref(), Some(folder.as_path()), "{system:?}");
+            let missing = steps::missing(&layout, named.as_deref());
+            assert!(
+                missing.contains(&folder) && missing.contains(&user),
+                "{system:?}: setup makes the folder of the entry and each above it: {missing:?}"
+            );
+            let not_asked = [
+                Options {
+                    no_logon: true,
+                    ..Options::default()
+                },
+                Options {
+                    undo: true,
+                    ..Options::default()
+                },
+            ];
+            for options in &not_asked {
+                assert_eq!(
+                    logon_entries(system, true, options, &none, Some(&user)),
+                    None,
+                    "{system:?} {options:?}"
+                );
+            }
+            assert_eq!(
+                logon_entries(system, false, &Options::default(), &none, Some(&user)),
+                None,
+                "{system:?}: no start at logon on a system that cannot start one"
+            );
+        }
+        assert_eq!(
+            logon_entries(
+                System::Windows,
+                true,
+                &Options::default(),
+                &none,
+                Some(&user)
+            ),
+            None,
+            "Windows keeps its entry in no folder"
+        );
     }
 
     #[test]
