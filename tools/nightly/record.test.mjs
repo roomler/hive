@@ -21,12 +21,27 @@ test("a ticket fails where one system failed it, or where its job ended on a sys
   assert.deepEqual(outcomes.get("tests"), { passed: false, failures: ["macos-arm64: hive cli::x"] });
   const failedQuietly = { ...result("tests", "linux-x86_64"), passed: false };
   assert.deepEqual(outcomesOf([failedQuietly], { lanes: ["tests"], jobs: ran }).get("tests")?.failures[0], "linux-x86_64: the lane failed and named no failure");
+  // The schema lane runs on one system, and the record reads a result of that one alone.
+  const schema = { lane: "schema", of: "schema", system: "linux-x86_64", night: NIGHT.night, passed: true, failures: [], flaky: [], reports: [] };
+  const judged = { ...ran, schema: { result: "failure" } };
+  assert.deepEqual(outcomesOf([schema], { lanes: ["schema"], jobs: judged }).get("schema"), { passed: true, failures: [] });
+  assert.deepEqual(outcomesOf([], { lanes: ["schema"], jobs: judged }).get("schema"), { passed: false, failures: ["linux-x86_64: the job of the lane ended before the lane wrote its result"] });
+  const fault = "linux-x86_64: schema generated run.started /data/x retyped: read by the reader and refused by the schema";
+  assert.deepEqual(outcomesOf([{ ...schema, passed: false, failures: [fault] }], { lanes: ["schema"], jobs: judged }).get("schema"), { passed: false, failures: [fault] });
 });
 
 test("a lane that the plan left out, or whose job was cancelled or skipped, did not run, and its tickets are left alone", () => {
   const outcomes = outcomesOf([], { lanes: ["tests"], jobs: { measure: { result: "skipped" }, tests: { result: "cancelled" } } });
-  assert.deepEqual([...outcomes], [["budgets", null], ["soak", null], ["tests", null], ["fuzz", null], ["mutants", null]]);
+  assert.deepEqual([...outcomes], [["budgets", null], ["soak", null], ["tests", null], ["kill", null], ["fuzz", null], ["mutants", null], ["schema", null]]);
   assert.deepEqual(nightLineOf(NIGHT, new Map([["budgets", null], ["soak", { passed: false }], ["tests", { passed: true }]])), { ...NIGHT, lanes: { budgets: "not run", soak: "failed", tests: "passed" } });
+});
+
+test("the kill tests have a line of their own in the record: a step that its bound ended fails the ticket kill, and not tests", () => {
+  const results = [...every("tests"), ...every("kill").filter((r) => r.system !== "macos-arm64")];
+  const outcomes = outcomesOf(results, { lanes: ["tests"], jobs: { tests: { result: "failure" } } });
+  assert.deepEqual(outcomes.get("tests"), { passed: true, failures: [] });
+  assert.deepEqual(outcomes.get("kill"), { passed: false, failures: ["macos-arm64: the job of the lane ended before the lane wrote its result"] });
+  assert.deepEqual(nightLineOf(NIGHT, outcomes).lanes, { budgets: "not run", soak: "not run", tests: "passed", kill: "failed", fuzz: "not run", mutants: "not run", schema: "not run" });
 });
 
 test("the results are read from every folder of the download, and a file that is no result is refused", (t) => {
@@ -57,7 +72,7 @@ function standIns() {
 test("a run that is not on the schedule on the main branch writes its plan and acts on nothing", async (t) => {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), "hive-record-"));
   t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
-  for (const r of [...every("budgets"), ...every("soak"), ...every("tests")]) fs.writeFileSync(path.join(folder, `${r.lane}-${r.system}.json`), JSON.stringify(r.lane === "soak" && r.system === "linux-aarch64" ? result("soak", r.system, ["linux-aarch64: a leak"]) : r));
+  for (const r of [...every("budgets"), ...every("soak"), ...every("tests"), ...every("kill")]) fs.writeFileSync(path.join(folder, `${r.lane}-${r.system}.json`), JSON.stringify(r.lane === "soak" && r.system === "linux-aarch64" ? result("soak", r.system, ["linux-aarch64: a leak"]) : r));
   const given = { folder, ...NIGHT, event: "workflow_dispatch", lanes: ["measure", "tests"], jobs: ran };
   const quiet = standIns();
   /** @type {string[]} */
@@ -70,7 +85,7 @@ test("a run that is not on the schedule on the main branch writes its plan and a
   const acting = standIns();
   assert.equal(await record({ ...given, event: "schedule", act: true }, { history: acting.history, forge: acting.forge, print: () => {} }), true);
   assert.deepEqual(acting.writes.tickets, ["create"]);
-  assert.deepEqual(linesOf(acting.writes.history[0].get(NIGHTS) ?? "")[0].lanes, { budgets: "passed", soak: "failed", tests: "passed", fuzz: "not run", mutants: "not run" });
+  assert.deepEqual(linesOf(acting.writes.history[0].get(NIGHTS) ?? "")[0].lanes, { budgets: "passed", soak: "failed", tests: "passed", kill: "passed", fuzz: "not run", mutants: "not run", schema: "not run" });
   const broken = standIns();
   broken.history.write = async () => {
     throw new Error("the forge is away");
