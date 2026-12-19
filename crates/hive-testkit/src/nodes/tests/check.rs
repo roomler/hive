@@ -584,9 +584,54 @@ fn a_report_of_a_form_the_runner_reads_reads_and_another_is_refused() {
         ("{\"selftest\":2}", "of the form 2"),
         ("{\"selftest\":1,\"version\":\"0.0.9\"}", "no `checks`"),
         ("{not json", "is no JSON"),
+        (
+            "{\"selftest\":1,\"version\":\"0.0.9\",\"identity\":\"user\",\"checks\":[],\"left\":[]}",
+            "has no outcome of the run",
+        ),
     ] {
         let why = ReportRead::read(text).expect_err(text);
         assert!(why.contains(says), "{text}: {why}");
+    }
+}
+
+#[test]
+fn a_report_missing_or_in_part_is_never_a_pass_at_code_0() {
+    let mut partial: serde_json::Value =
+        serde_json::from_str(&report(false)).expect("the report is JSON");
+    partial["identity"] = json!("wren-ostrich-4");
+    partial
+        .as_object_mut()
+        .expect("the report is an object")
+        .remove("outcome");
+    let mut contrary: serde_json::Value =
+        serde_json::from_str(&report(true)).expect("the report is JSON");
+    contrary["outcome"] = json!("passed");
+    for (said, says, read) in [
+        (
+            String::new(),
+            "code 0: the selftest printed no report",
+            false,
+        ),
+        (
+            partial.to_string(),
+            "code 0: the report of the selftest has no outcome of the run",
+            false,
+        ),
+        (contrary.to_string(), "hooks failed", true),
+    ] {
+        let mut stand = Stand::new(None);
+        stand.said = vec![("quillon-7", "selftest", said.clone())];
+        let mut asked = asked(8);
+        asked.nodes = Some(vec!["quillon-7".to_owned()]);
+        let results = run(&stand, &asked, &no_pause).expect("the check runs");
+        let result = &results[0];
+        assert!(
+            matches!(&result.outcome, Outcome::Failed { step: "selftest", why } if why.contains(says) && !why.contains("wren") && !why.contains("quillon")),
+            "{said}: {:?}",
+            result.outcome
+        );
+        assert_eq!(result.report.is_some(), read, "{said}");
+        assert_eq!(exit_code(&results), 1, "{said}");
     }
 }
 
