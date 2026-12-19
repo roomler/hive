@@ -7,7 +7,8 @@
 //!   that may ask the person. It is the one writer of the book: it writes a value into its store,
 //!   under an entry of its own and outside the lock of the folder, as the store may ask the person
 //!   first; then, under the lock, the record; and only then sends the command to the daemon, which
-//!   records it as an event.
+//!   records it as an event. Each change of the book is a [`Change`] that the command finishes once
+//!   the daemon took it, or takes back where the daemon refused it.
 //! - **The daemon**, whose stores never ask: it reads the book, delivers at the start of a session,
 //!   makes and ends grants, and admits each use of the helper with its event. It reads the book
 //!   again at each call, so it watches no file.
@@ -51,8 +52,11 @@ use crate::folder::{Files, Folder, Keys, LockError, VaultLock};
 use crate::handles::{Book, BookError, EntryName, Mark, Record, VaultId};
 use crate::scope::{UseOf, allows};
 
+mod change;
 #[cfg(test)]
 mod tests;
+
+pub use change::Change;
 
 /// What a vault is opened with.
 pub struct Opening {
@@ -116,6 +120,15 @@ pub enum VaultError {
         /// Why the add did not finish.
         error: Box<VaultError>,
         /// The name of the entry left, which holds nothing of the value.
+        entry: String,
+        /// Why the store did not remove it.
+        removal: BackendError,
+    },
+    /// A change finished, or was taken back, and the store did not remove the entry that no
+    /// record names any more ([`Vault::done`], [`Vault::undo`]). No delivery reads it, but the
+    /// value stays there until the person removes the entry with the store's own tool.
+    Stays {
+        /// The name of the entry that stays, which holds nothing of the value.
         entry: String,
         /// Why the store did not remove it.
         removal: BackendError,
