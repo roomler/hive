@@ -5,11 +5,16 @@
 //! |---|---|---|
 //! | probe | says the system, the architecture, who the carrier runs as, the id of the landscape's user, the tools of the other steps, the language mode of PowerShell and the room on the disk, one `key=value` on a line ([`super::probe`]) | 30 s |
 //! | clean | removes every folder `stage-*` under the root of the selftest that an earlier run left | 60 s |
+//! | fetch | makes `stage-<run>` under the root and downloads the release's archive for the node into it over the node's own path: `Invoke-WebRequest -UseBasicParsing` on Windows, which takes the proxy of the system, and `curl -fsSL`, or `wget -q` where curl is missing, elsewhere | 240 s |
+//! | sum | prints `sha256=<sum>` of the archive: `Get-FileHash -Algorithm SHA256` on Windows, or `certutil -hashfile <file> SHA256` where the language mode is not full or the cmdlet is not there, `shasum -a 256` on macOS, `sha256sum` on Linux and WSL | 60 s |
+//! | unpack | unpacks the archive into the stage: on Windows with `$env:SystemRoot\System32\tar.exe` by its full path, which reads the zip of Windows where another `tar` comes first on the path of programs, and with `tar -xzf` elsewhere | 60 s |
 //! | selftest | `<stage>/hive selftest --json --within <s> --checks <c>`, where `<s>` is the limit less 20 s, and on Windows its code after it, or 127 where it did not start, as `sh` gives, with the code of an earlier program, such as one of a profile, cleared before it, so that the code of the step is the selftest's and never 0 where it did not run; a list of no checks, or with an empty name, is refused for every shell | the carrier's own less [`super::carrier::MARGIN`] |
 //! | clean | removes the stage of this run | 60 s |
 //!
-//! The steps that fetch the release's archive for the node, print its sum and unpack it into
-//! `stage-<run>` come with the delivery of a release to the nodes.
+//! The runner holds the printed sum against the release's own, which the home read over its own
+//! path ([`super::release::Release::hold`]): an archive that something on the node's path rewrote
+//! fails there, by its name. A step that fails on the node ends with a code other than 0: a line
+//! for PowerShell stops at its first error, and a line for `sh` joins its commands with `&&`.
 //!
 //! **Who it runs as.** The probe says who the carrier runs commands as:
 //!
@@ -55,7 +60,10 @@ use super::shell::{Shell, Unquotable, quote, through_wsl, word};
 /// The limit of the probe.
 pub const PROBE_LIMIT: Duration = Duration::from_secs(30);
 
-/// The limit of each clean.
+/// The limit of the fetch.
+pub const FETCH_LIMIT: Duration = Duration::from_secs(240);
+
+/// The limit of the sum, the unpack and each clean.
 pub const SHORT_LIMIT: Duration = Duration::from_secs(60);
 
 /// The time between the limit of the selftest's step and its own `--within`: its start and its
@@ -77,6 +85,23 @@ pub enum Step {
     },
     /// The stages of earlier runs.
     CleanBefore,
+    /// The archive from this URL, saved in the stage under this name.
+    Fetch {
+        /// The URL.
+        url: String,
+        /// The name of the file in the stage.
+        file: String,
+    },
+    /// The sum of the file of the stage.
+    Sum {
+        /// The name of the file in the stage.
+        file: String,
+    },
+    /// The archive of the stage unpacked into it.
+    Unpack {
+        /// The name of the file in the stage.
+        file: String,
+    },
     /// The selftest of the stage, with these checks, within this bound.
     Selftest {
         /// The checks, by their names.
@@ -94,6 +119,9 @@ impl Step {
         match self {
             Step::Probe { .. } => "probe",
             Step::CleanBefore => "clean-before",
+            Step::Fetch { .. } => "fetch",
+            Step::Sum { .. } => "sum",
+            Step::Unpack { .. } => "unpack",
             Step::Selftest { .. } => "selftest",
             Step::CleanAfter => "clean-after",
         }
@@ -300,6 +328,57 @@ pub fn line(
                 "{root}; rm -rf -- $r/{stage}",
                 root = root(system),
                 stage = quote(shell, &stage)?,
+            ),
+        },
+        Step::Fetch { url, file } => match shell {
+            Shell::PowerShell => format!(
+                "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; {root}; $s = Join-Path $r {stage}; New-Item -ItemType Directory -Force -Path $s | Out-Null; Invoke-WebRequest -UseBasicParsing -Uri {url} -OutFile (Join-Path $s {file})",
+                root = root(system),
+                stage = quote(shell, &stage)?,
+                url = quote(shell, url)?,
+                file = quote(shell, file)?,
+            ),
+            Shell::Sh => format!(
+                "{root}; s=$r/{stage}; mkdir -p -- $s && if command -v curl >/dev/null 2>&1; then curl -fsSL -o $s/{file} -- {url}; else wget -q -O $s/{file} -- {url}; fi",
+                root = root(system),
+                stage = quote(shell, &stage)?,
+                url = quote(shell, url)?,
+                file = quote(shell, file)?,
+            ),
+        },
+        Step::Sum { file } => match system {
+            NodeSystem::Windows => format!(
+                "$ErrorActionPreference = 'Stop'; {root}; $f = Join-Path (Join-Path $r {stage}) {file}; if ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage' -and (Get-Command -Name Get-FileHash -ErrorAction SilentlyContinue)) {{ $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash }} else {{ $h = (certutil.exe -hashfile $f SHA256)[1] -replace ' ', ''; if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} }}; '{key}' + $h.ToLower()",
+                root = root(system),
+                stage = quote(shell, &stage)?,
+                file = quote(shell, file)?,
+                key = super::release::SUM_KEY,
+            ),
+            NodeSystem::MacOs | NodeSystem::Linux | NodeSystem::Wsl => format!(
+                "{root}; h=$({tool} $r/{stage}/{file}) && printf '{key}%s\\n' ${{h%% *}}",
+                root = root(system),
+                tool = if system == NodeSystem::MacOs {
+                    "shasum -a 256"
+                } else {
+                    "sha256sum"
+                },
+                stage = quote(shell, &stage)?,
+                file = quote(shell, file)?,
+                key = super::release::SUM_KEY,
+            ),
+        },
+        Step::Unpack { file } => match shell {
+            Shell::PowerShell => format!(
+                "$ErrorActionPreference = 'Stop'; {root}; $s = Join-Path $r {stage}; & (Join-Path $env:SystemRoot 'System32\\tar.exe') -xf (Join-Path $s {file}) -C $s; exit $LASTEXITCODE",
+                root = root(system),
+                stage = quote(shell, &stage)?,
+                file = quote(shell, file)?,
+            ),
+            Shell::Sh => format!(
+                "{root}; tar -xzf $r/{stage}/{file} -C $r/{stage}",
+                root = root(system),
+                stage = quote(shell, &stage)?,
+                file = quote(shell, file)?,
             ),
         },
         Step::Selftest { checks, within } => {

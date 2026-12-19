@@ -14,8 +14,10 @@
 //!   Roomler's command line, its failures included, and runs the command on this computer.
 //! - [`shell`]: the quoting that each target shell needs, and the refusal of what it cannot quote.
 //! - [`remote`]: every command that the runner sends to a node, each one line for the shell of
-//!   that node: the probe, the selftest, the clean, and the drop from the superuser to the node's
-//!   user.
+//!   that node: the probe, the fetch, the sum and the unpack of the release, the selftest, the
+//!   clean, and the drop from the superuser to the node's user.
+//! - [`release`]: the release that the nodes fetch, the name of its archive for each target, and
+//!   its checksums, which the home reads over its own path.
 //! - [`probe`]: what the first command of a node says of it: its system, who the carrier runs
 //!   commands as, the tools it has.
 //! - [`check`]: the check across the landscape, and first the nodes that it refuses before any
@@ -36,6 +38,7 @@ pub mod check;
 pub mod landscape;
 pub mod probe;
 pub mod publish;
+pub mod release;
 pub mod remote;
 pub mod shell;
 
