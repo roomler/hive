@@ -67,8 +67,13 @@
 //! An answer or an expiry of a needs-you item names the run, the agent and the session of its item
 //! in its envelope, as the `permission` golden log does, so that it folds and comes back with the
 //! group of its item. One whose envelope names neither a session nor a run is kept by its item
-//! alone. It goes when the session that asked its item as a question folds, it does not come back
-//! with that group, and an answer of that kind to an item that no session asked stays in memory.
+//! alone. It goes when the session that asked its item as a question folds, and it does not come
+//! back with that group. One whose item no question in memory asks, as an answer to an item of no
+//! run such as a limit, moves nothing that stands and is of no group. The end of every fold
+//! forgets it (`Activity::forget_loose`, by `Parted::folded`), whether or not a group folds, so
+//! it goes also in an installation where nothing runs. The daemon writes an answer after the raise that it fits, so
+//! its question does not come later: an answer that a log holds before its question, with a fold
+//! between the two, no longer moves the session of that question.
 //! The sessions that miss a start ([`Activity::unstarted`]) are those of the groups that stand.
 //!
 //! # When a group has ended
@@ -542,6 +547,12 @@ impl Parted for Activity {
         for run in &group.runs {
             self.forget_answers(Part::Run(*run));
         }
+    }
+
+    /// Forgets at the end of every fold each answer of no group whose item no question in memory
+    /// asks, whether or not a group folded.
+    fn folded(&mut self) {
+        self.forget_loose();
     }
 
     /// Whether it holds a move of a session, that an event named it, or an answer whose envelope
