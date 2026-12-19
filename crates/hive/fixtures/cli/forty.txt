@@ -33,6 +33,8 @@ No session.
  No account.
 -- hive cache (0)
  No session runs.
+-- hive jobs (0)
+ No job has a timer. A job runs once jobs.toml in the home switches it on.
 == after 503 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  10:00
@@ -262,6 +264,8 @@ flowchart TB
  15  lead-tiles   forty  running  no cache  -         -            8%
  16  lead-legend  forty  idle     no cache  -         -            7%
  17  coordinator  forty  running  no cache  -         -            8%
+-- hive jobs (0)
+ No job has a timer. A job runs once jobs.toml in the home switches it on.
 == after 568 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  10:04
@@ -495,6 +499,8 @@ flowchart TB
  15  lead-tiles   forty  running  no cache  -         -            8%
  16  lead-legend  forty  idle     no cache  -         -            7%
  17  coordinator  forty  running  no cache  -         -            8%
+-- hive jobs (0)
+ No job has a timer. A job runs once jobs.toml in the home switches it on.
 == after 1154 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  10:40
@@ -784,6 +790,8 @@ flowchart TB
  21  lead-fonts   forty  running  no cache  -         -            8%
  22  lead-tiles   forty  running  no cache  -         -            8%
  23  coordinator  forty  running  no cache  -         -            8%
+-- hive jobs (0)
+ No job has a timer. A job runs once jobs.toml in the home switches it on.
 == after 1438 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  11:00
@@ -1108,6 +1116,8 @@ flowchart TB
  26  lead-fonts   forty  running  no cache  -         -            8%
  27  lead-tiles   forty  running  no cache  -         -            8%
  28  coordinator  forty  running  no cache  -         -            8%
+-- hive jobs (0)
+ No job has a timer. A job runs once jobs.toml in the home switches it on.
 == after 2089 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  12:00
@@ -1440,6 +1450,8 @@ flowchart TB
  23  lead-fonts   forty  running  no cache  -         -            8%
  24  lead-tiles   forty  running  no cache  -         -            8%
  25  coordinator  forty  running  no cache  -         -            8%
+-- hive jobs (0)
+ No job has a timer. A job runs once jobs.toml in the home switches it on.
 == after 2296 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  12:20
@@ -1772,6 +1784,8 @@ flowchart TB
  22  lead-fonts   forty  running  no cache  -         -            8%
  23  lead-tiles   forty  running  no cache  -         -            8%
  24  coordinator  forty  running  no cache  -         -            8%
+-- hive jobs (0)
+ No job has a timer. A job runs once jobs.toml in the home switches it on.
 == after 2481 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  13:03
@@ -2106,3 +2120,5 @@ flowchart TB
  23  lead-fonts   forty  running  no cache  -         -            8%
  24  lead-tiles   forty  running  no cache  -         -            8%
  25  coordinator  forty  running  no cache  -         -            8%
+-- hive jobs (0)
+ No job has a timer. A job runs once jobs.toml in the home switches it on.

@@ -33,6 +33,8 @@ No session.
  No account.
 -- hive cache (0)
  No session runs.
+-- hive jobs (0)
+ No job has a timer. A job runs once jobs.toml in the home switches it on.
 == after 83 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                    Thu 10 Jan  09:50
@@ -162,6 +164,8 @@ flowchart TB
  No account.
 -- hive cache (0)
  No session runs.
+-- hive jobs (0)
+ No job has a timer. A job runs once jobs.toml in the home switches it on.
 == after 175 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                    Thu 10 Jan  11:00
@@ -311,3 +315,5 @@ flowchart TB
  No account.
 -- hive cache (0)
  No session runs.
+-- hive jobs (0)
+ No job has a timer. A job runs once jobs.toml in the home switches it on.

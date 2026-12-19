@@ -33,6 +33,8 @@ No session.
  No account.
 -- hive cache (0)
  No session runs.
+-- hive jobs (0)
+ No job has a timer. A job runs once jobs.toml in the home switches it on.
 == after 54 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Tue 8 Jan  09:15
@@ -123,6 +125,8 @@ flowchart TB
  #  agent     run       state         cache     lifetime  cold start  ctx
  1  designer  banner    running       no cache  -         -            0%
  2  clerk     invoices  idle for you  no cache  -         -            0%
+-- hive jobs (0)
+ No job has a timer. A job runs once jobs.toml in the home switches it on.
 == after 65 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Tue 8 Jan  09:20
@@ -220,6 +224,8 @@ flowchart TB
  #  agent     run       state         cache     lifetime  cold start  ctx
  1  designer  banner    running       no cache  -         -            0%
  2  clerk     invoices  idle for you  no cache  -         -            0%
+-- hive jobs (0)
+ No job has a timer. A job runs once jobs.toml in the home switches it on.
 == after 113 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Tue 8 Jan  09:34
@@ -350,3 +356,5 @@ flowchart TB
  #  agent     run       state         cache     lifetime  cold start  ctx
  1  designer  banner    idle for you  no cache  -         -            0%
  2  clerk     invoices  idle for you  no cache  -         -            0%
+-- hive jobs (0)
+ No job has a timer. A job runs once jobs.toml in the home switches it on.
