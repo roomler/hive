@@ -7,6 +7,11 @@
 //! folder that a project declares files the next run below it: the test reads the first through the
 //! views and the second through the hub of the daemon.
 //!
+//! A run keeps the files that stood when it started (B11's checklist, line 3, and the join of D12
+//! of B11): a hook of a run after a scan changed the files lands in that run, under the project
+//! that the old files declared, and a session that starts after the scan is filed by the new files.
+//! The test posts the hooks to the daemon and reads the runs through the views.
+//!
 //! Each daemon serves on a thread of the test with the simulated clock of the kit. The scan waits
 //! on the timer of the daemon for the time that the registry names on that clock, so the test moves
 //! the clock past that time and waits for the scan within [`WAIT`], through the deadline of the
@@ -25,7 +30,7 @@ use hive::daemon::hub::Hub;
 use hive::daemon::listen::{Config, serve, start};
 use hive::daemon::sources::pause;
 use hive_api::contract::door::ApiFile;
-use hive_api::contract::views::{Page, SessionView};
+use hive_api::contract::views::{Page, RunView, SessionView};
 use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
 use hive_core::id::ProjectId;
 use hive_core::place::{Folder, Spelling};
@@ -182,6 +187,35 @@ impl Serving {
             .iter()
             .map(|item| item["path"].as_str().expect("a path").to_owned())
             .collect()
+    }
+
+    /// Posts the hook of Claude Code `body` and holds it to an answer of 200.
+    fn hook(&self, body: &Value) {
+        let body = body.to_string();
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.file.port))
+            .unwrap_or_else(|why| panic!("no connection to the daemon of the test: {why}"));
+        stream.set_read_timeout(Some(WAIT)).expect("a timeout");
+        stream.set_write_timeout(Some(WAIT)).expect("a timeout");
+        write!(
+            stream,
+            "POST /hooks/claude-code HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            self.file.port,
+            self.file.token.as_str(),
+            body.len()
+        )
+        .expect("the hook is written");
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).expect("the answer is read");
+        let text = String::from_utf8_lossy(&answer);
+        assert!(text.starts_with("HTTP/1.1 200 "), "the hook {body}: {text}");
+    }
+
+    /// The project that the hub files a run in `folder` under, as the snapshot that stands says it.
+    fn declared(&self, folder: &Path) -> Option<ProjectId> {
+        self.hub
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .declared(&spelled(folder))
     }
 
     /// Moves the clock of the daemon past the time of the next scan that the registry names.
@@ -435,5 +469,195 @@ fn a_scan_that_changes_the_prices_and_the_declarations_prices_the_sessions_and_f
         Some(shop),
         "the folder that the new project declares, for the next run"
     );
+    serving.stop();
+}
+
+/// The project file kept in the home under `name`, with the id of its number `n`, declaring the
+/// folder `work` where it is given.
+fn keep_declaring(home: &Path, name: &str, n: u8, work: Option<&Path>) {
+    let declared = work.map_or_else(String::new, |work| {
+        format!("\n[[workspace]]\npath = '{}'\n", work.display())
+    });
+    write(
+        home,
+        &format!("projects/{name}/project.toml"),
+        &format!("id = \"019af463-8f9b-700{n}-8203-040506070809\"\n{declared}"),
+    );
+}
+
+/// The runs of the views, newest first, each with its id, the project that it is filed under and
+/// the number of its agents.
+fn runs(serving: &Serving) -> Vec<(String, ProjectId, String, u32)> {
+    let (status, page) = serving.get("/v1/runs");
+    assert_eq!(status, 200, "{page}");
+    let page: Page<RunView> = serde_json::from_value(page).expect("a page of runs");
+    page.items
+        .iter()
+        .map(|view| {
+            (
+                view.run.id.to_string(),
+                view.run.project,
+                view.project_path.clone(),
+                view.agents,
+            )
+        })
+        .collect()
+}
+
+/// The events of the log that the query `query` of `GET /v1/events` lists, in the order of the
+/// log, each read by the build of the daemon.
+fn events(serving: &Serving, query: &str) -> Vec<Value> {
+    let (status, page) = serving.get(&format!("/v1/events?{query}&limit=1000"));
+    assert_eq!(status, 200, "{page}");
+    page["items"]
+        .as_array()
+        .expect("the items of a page")
+        .iter()
+        .map(|item| {
+            assert_eq!(item["state"], "read", "{item}");
+            item["event"].clone()
+        })
+        .collect()
+}
+
+/// The ids of `events`.
+fn ids(events: &[Value]) -> Vec<String> {
+    events
+        .iter()
+        .map(|event| event["id"].as_str().expect("the id of an event").to_owned())
+        .collect()
+}
+
+/// A run keeps the files that stood when it started, and a run that starts after a scan takes the
+/// new ones (B11's checklist, line 3, through the join of D12). The files of the home declare the
+/// folder of the work for `shop` when the first session starts in it; then they declare it for
+/// `lab`, and a scan on the clock of the daemon takes them. A worker of the first session, posted
+/// after the scan, lands in the first run, which stays under `shop`, and a second session in the
+/// same folder opens a run under `lab`. The test reads it on the views and on the log: each run
+/// starts once, under the project of the files that stood at its start, and every event of the
+/// first run, the start of the worker among them, is listed under `shop` and none under `lab`. A
+/// daemon that filed a run again at a later hook, by the newest files, would write a second start
+/// of the first run; one that kept the old files would file the second run under `shop`.
+#[test]
+fn a_run_keeps_the_files_that_stood_at_its_start_and_a_new_run_takes_the_new_ones() {
+    let home = Home::new("registry-keeps").expect("a home of the test");
+    let work = home.folder().join("work");
+    std::fs::create_dir_all(&work).expect("the folder of the work");
+    keep_declaring(home.folder(), "shop", 1, Some(&work));
+    keep_declaring(home.folder(), "lab", 2, None);
+    let (shop, lab): (ProjectId, ProjectId) = (
+        "019af463-8f9b-7001-8203-040506070809"
+            .parse()
+            .expect("an id"),
+        "019af463-8f9b-7002-8203-040506070809"
+            .parse()
+            .expect("an id"),
+    );
+    let serving = Serving::start(home);
+    assert_eq!(
+        serving.declared(&work),
+        Some(shop),
+        "the files of the start declare the folder for shop"
+    );
+    let cwd = work.display().to_string();
+    serving.hook(&serde_json::json!({
+        "hook_event_name": "SessionStart",
+        "session_id": "first",
+        "cwd": cwd,
+        "source": "startup",
+    }));
+    let opened = runs(&serving);
+    let first = opened
+        .first()
+        .expect("the run of the first session")
+        .0
+        .clone();
+    assert_eq!(
+        opened,
+        [(first.clone(), shop, "shop".to_owned(), 1)],
+        "the first session opens a run under the files of the start"
+    );
+    keep_declaring(serving.home.folder(), "shop", 1, None);
+    keep_declaring(serving.home.folder(), "lab", 2, Some(&work));
+    serving.past_the_next_scan();
+    let said = serving.said.line_with("the definition files changed");
+    assert!(said.contains("(2 of them)"), "{said}");
+    let bound = Deadline::after(WAIT);
+    while serving.declared(&work) != Some(lab) && !bound.passed() {
+        pause(Duration::from_millis(20));
+    }
+    assert_eq!(
+        serving.declared(&work),
+        Some(lab),
+        "the hub takes the files of the scan"
+    );
+    serving.hook(&serde_json::json!({
+        "hook_event_name": "SubagentStart",
+        "session_id": "first",
+        "agent_id": "a1",
+        "agent_type": "Explore",
+    }));
+    serving.hook(&serde_json::json!({
+        "hook_event_name": "SessionStart",
+        "session_id": "second",
+        "cwd": cwd,
+        "source": "startup",
+    }));
+    let filed = runs(&serving);
+    let second = filed.first().expect("the newest run").0.clone();
+    assert_eq!(
+        filed,
+        [
+            (second.clone(), lab, "lab".to_owned(), 1),
+            (first.clone(), shop, "shop".to_owned(), 2)
+        ],
+        "the newest run first: the second session under the new files, and the first run, with \
+         the worker that started after the scan, under the files of its start"
+    );
+    let starts: Vec<(String, String)> = events(&serving, "kind=run.started")
+        .iter()
+        .map(|event| {
+            (
+                event["run"]
+                    .as_str()
+                    .expect("the run of a start")
+                    .to_owned(),
+                event["data"]["project"]
+                    .as_str()
+                    .expect("the project of a start")
+                    .to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        starts,
+        [(first.clone(), shop.to_string()), (second, lab.to_string())],
+        "each run starts once on the log, under the project of the files of its start"
+    );
+    let of_first = events(&serving, &format!("run={first}"));
+    assert_eq!(
+        of_first
+            .iter()
+            .filter(|event| event["kind"] == "agent.started")
+            .count(),
+        2,
+        "the first run holds its root agent and the worker that started after the scan: {of_first:?}"
+    );
+    let (under_shop, under_lab) = (
+        ids(&events(
+            &serving,
+            &format!("project={shop}&installation=false"),
+        )),
+        ids(&events(
+            &serving,
+            &format!("project={lab}&installation=false"),
+        )),
+    );
+    for id in ids(&of_first) {
+        assert!(
+            under_shop.contains(&id) && !under_lab.contains(&id),
+            "the event {id} of the first run is listed under shop alone"
+        );
+    }
     serving.stop();
 }
