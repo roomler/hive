@@ -22,6 +22,7 @@ pub mod retention;
 pub mod settings;
 
 use hive_core::time::Timestamp;
+use hive_store::log::fold::Group;
 use hive_store::log::follow::Followers;
 
 use crate::timers::book::Book;
@@ -56,6 +57,14 @@ pub trait Job: Send {
             outcome: answer.outcome(),
             texts: Vec::new(),
         }
+    }
+
+    /// What it says of a group as the group folds (`hive_store::log::fold`), read before the
+    /// projections forget it: a line for each thing of the group that it gives up, so that
+    /// nothing is given up in silence. None by default.
+    fn folding(&self, group: &Group, book: &Book, seen: &Followers) -> Vec<String> {
+        let _ = (group, book, seen);
+        Vec::new()
     }
 }
 
@@ -109,6 +118,15 @@ impl Jobs {
     /// The names of the jobs that are on.
     pub fn names(&self) -> Vec<JobName> {
         self.on.iter().map(|job| job.name()).collect()
+    }
+
+    /// What the jobs that are on say of a group as it folds, each line in the order of the jobs:
+    /// the report of the fold, which the daemon says once the group folded.
+    pub fn folding(&self, group: &Group, book: &Book, seen: &Followers) -> Vec<String> {
+        self.on
+            .iter()
+            .flat_map(|job| job.folding(group, book, seen))
+            .collect()
     }
 
     /// The job of a name, where it is on.
