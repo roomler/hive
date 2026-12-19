@@ -21,7 +21,8 @@
 //! {"selftest":1,"version":"0.1.0","system":"linux","arch":"x86_64","identity":"user",
 //!  "stand":"stand-in","within_s":240,"took_ms":41210,"outcome":"passed","swept":{...},
 //!  "checks":[{"check":"setup","outcome":"passed","took_ms":3120,"said":null}, ...],
-//!  "tree":{...},"hooks":{...},"load_p99_ms":null,"load_budget_ms":null,"restart":{...},
+//!  "tree":{...},"hooks":{...},"load_p99_ms":null,"load_budget_ms":null,
+//!  "load_floor_p99_ms":null,"restart":{...},
 //!  "watched":{"before":12,"after":12,"changed":[]},"left":[]}
 //! ```
 
@@ -152,14 +153,18 @@ pub struct Hooks {
 }
 
 /// What the check `load` timed: the round trip of its calls at the 99th percentile, and the budget
-/// that it held them to, in milliseconds. The report holds the two as `load_p99_ms` and
-/// `load_budget_ms`, both `null` where `load` did not run or measured nothing.
+/// that it held them to, and the floor of the machine at the 99th percentile, in milliseconds.
+/// The report holds the three as `load_p99_ms`, `load_budget_ms` and `load_floor_p99_ms`, each
+/// `null` where `load` did not run or measured nothing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Load {
     /// The 99th percentile.
     pub p99_ms: u64,
     /// The budget at the 99th percentile.
     pub budget_ms: u64,
+    /// The floor of the machine at the 99th percentile, beside the calls and never taken from
+    /// them, where an ask of it was answered.
+    pub floor_p99_ms: Option<u64>,
 }
 
 /// What a stop and a start of the daemon kept.
@@ -253,6 +258,8 @@ pub struct Report {
     pub load_p99_ms: Option<u64>,
     /// See [`Report::load_p99_ms`].
     pub load_budget_ms: Option<u64>,
+    /// See [`Report::load_p99_ms`].
+    pub load_floor_p99_ms: Option<u64>,
     /// What `restart` kept.
     pub restart: Option<Restart>,
     /// The watched places.
@@ -294,6 +301,7 @@ impl Report {
             hooks: None,
             load_p99_ms: None,
             load_budget_ms: None,
+            load_floor_p99_ms: None,
             restart: None,
             watched: Watched::default(),
             left: Vec::new(),
@@ -433,8 +441,12 @@ impl Report {
         if let (Some(p99), Some(budget)) = (self.load_p99_ms, self.load_budget_ms) {
             let _ = writeln!(
                 table,
-                "load: p99 {p99} ms; budget {budget} ms at p99, {}",
-                if p99 <= budget { "kept" } else { "not kept" }
+                "load: p99 {p99} ms; budget {budget} ms at p99, {}; floor {}",
+                if p99 <= budget { "kept" } else { "not kept" },
+                self.load_floor_p99_ms.map_or_else(
+                    || "not measured".to_owned(),
+                    |floor| format!("p99 {floor} ms")
+                )
             );
         }
         if let Some(restart) = &self.restart {
@@ -852,6 +864,7 @@ mod tests {
         });
         report.load_p99_ms = Some(u64::MAX);
         report.load_budget_ms = Some(u64::MAX);
+        report.load_floor_p99_ms = Some(u64::MAX);
         report.restart = Some(Restart {
             down_calls: u32::MAX,
             down_p99_ms: u64::MAX,
