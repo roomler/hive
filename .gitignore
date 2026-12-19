@@ -18,3 +18,8 @@ node_modules/
 # What the lane fuzz of the night writes: its package, its corpus (tools/nightly/fuzz.mjs)
 /fuzz/made/
 /fuzz/corpus/
+
+# What the lane mutants of the night writes (tools/nightly/mutants.mjs)
+/mutants-out/
+mutants.out/
+mutants.out.old/

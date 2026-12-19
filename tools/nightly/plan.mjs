@@ -6,13 +6,15 @@
 //            hand those that it names, or every lane where it names `all`
 //   week     true on a run on the schedule on a Sunday, and on a run by hand that asks for it
 //   night    the date of the night, as the runner gave it
+//   shards   the shards of the lane mutants, as a list of JSON: one on a night, more in the week,
+//            each a job of its own
 //
 // The date is read once, by the runner, in the step that starts this script, and handed to every
 // lane from here: no script of the lanes reads the clock.
 import { isMain } from "../ci/main.mjs";
 
 /** The lanes that the plan turns on and off, each a job of the nightly workflow. */
-export const LANES = ["measure", "tests", "fuzz"];
+export const LANES = ["measure", "tests", "fuzz", "mutants"];
 
 /**
  * The systems on which the lanes that run on each system run, as the matrix of their jobs names
@@ -20,8 +22,11 @@ export const LANES = ["measure", "tests", "fuzz"];
  */
 export const SYSTEMS = ["linux-x86_64", "linux-aarch64", "windows-x86_64", "macos-arm64"];
 
-/** The lanes that run on fewer systems: libFuzzer runs on Linux x86_64 alone. */
-export const ONLY_ON = { fuzz: ["linux-x86_64"] };
+/**
+ * The lanes that run on fewer systems: libFuzzer runs on Linux x86_64 alone, and so does mutation
+ * testing, whose mutants change no code of one system.
+ */
+export const ONLY_ON = { fuzz: ["linux-x86_64"], mutants: ["linux-x86_64"] };
 
 /**
  * The systems of a lane, on which the record reads its results.
@@ -37,9 +42,18 @@ export const NIGHT_SCALE = 81;
 export const WEEK_SCALE = 162;
 
 /**
+ * The shards of the lane mutants on a night, and in the week, each a job side by side. The week
+ * of the pure cores of hive-store, 329 mutants, did not end in the six hours of one job, and took
+ * from 104 to 144 minutes in each of four shards; in eight, the first of them took 39 minutes. A
+ * shard that comes near half the time of its job is the sign for more shards.
+ */
+export const NIGHT_SHARDS = 1;
+export const WEEK_SHARDS = 8;
+
+/**
  * The plan, from what the workflow says.
  * @param {{ event: string, week?: string, lanes?: string, night: string, weekday: string }} given
- * @returns {{ lanes: string[], week: boolean, scale: number, night: string }}
+ * @returns {{ lanes: string[], week: boolean, scale: number, night: string, shards: number[] }}
  */
 export function outputsOf({ event, week = "", lanes = "all", night, weekday }) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(night ?? "")) throw new Error(`the night is a date of the form YYYY-MM-DD, not ${JSON.stringify(night)}`);
@@ -49,14 +63,14 @@ export function outputsOf({ event, week = "", lanes = "all", night, weekday }) {
   const asked = event === "schedule" || named.length === 0 || named.includes("all") ? LANES : [...new Set(named)];
   const unknown = asked.find((lane) => !LANES.includes(lane));
   if (unknown !== undefined) throw new Error(`${unknown} is no lane of the night. There are: ${LANES.join(", ")}, or all.`);
-  return { lanes: LANES.filter((lane) => asked.includes(lane)), week: isWeek, scale: isWeek ? WEEK_SCALE : NIGHT_SCALE, night };
+  return { lanes: LANES.filter((lane) => asked.includes(lane)), week: isWeek, scale: isWeek ? WEEK_SCALE : NIGHT_SCALE, night, shards: [...Array(isWeek ? WEEK_SHARDS : NIGHT_SHARDS).keys()] };
 }
 
 /**
  * The lines of the outputs of the job.
- * @param {{ lanes: string[], week: boolean, scale: number, night: string }} plan
+ * @param {{ lanes: string[], week: boolean, scale: number, night: string, shards: number[] }} plan
  */
-export const linesOf = (plan) => [`lanes=${JSON.stringify(plan.lanes)}`, `week=${plan.week}`, `scale=${plan.scale}`, `night=${plan.night}`];
+export const linesOf = (plan) => [`lanes=${JSON.stringify(plan.lanes)}`, `week=${plan.week}`, `scale=${plan.scale}`, `night=${plan.night}`, `shards=${JSON.stringify(plan.shards)}`];
 
 /**
  * The value of each `--<name> <value>` of the command line.

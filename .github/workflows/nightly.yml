@@ -4,10 +4,11 @@
 # advisories against the dependencies (block B02). Then the lanes of block B23, each a job of its
 # own that writes its results to nightly-out/ and fails where its lane fails: the performance
 # budgets and the soak on each system, every test once more under the profile that tries a failed
-# test again, and every fuzz target under libFuzzer on Linux x86_64. The job `record` takes in
-# every result, adds the night to the history of the nights on the branch nightly-history, and
-# keeps one ticket for each lane that fails. A run on a Sunday is the week, in which the soak plays
-# a larger week and the fuzz targets run longer. A block adds a test to a lane by a file or a module
+# test again, every fuzz target under libFuzzer on Linux x86_64, and the mutants of the pure cores
+# on Linux x86_64. The job `record` takes in every result, adds the night to the history of the
+# nights on the branch nightly-history, and keeps one ticket for each lane that fails. A run on a
+# Sunday is the week, in which the soak plays a larger week, the fuzz targets run longer and every
+# pure core is mutated whole. A block adds a test to a lane by a file or a module
 # of the lane's name, never by a line here. docs/testing.md says what the night holds and how a
 # failing lane reports. No lane calls a model, and none runs in the checks of a pull request.
 
@@ -23,7 +24,7 @@ on:
         type: boolean
         default: false
       lanes:
-        description: "The lanes of block B23 to run, by name (measure, tests, fuzz), or all"
+        description: "The lanes of block B23 to run, by name (measure, tests, fuzz, mutants), or all"
         type: string
         default: all
 
@@ -119,6 +120,7 @@ jobs:
       week: ${{ steps.plan.outputs.week }}
       scale: ${{ steps.plan.outputs.scale }}
       night: ${{ steps.plan.outputs.night }}
+      shards: ${{ steps.plan.outputs.shards }}
     steps:
       - name: Check out the branch of the run
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -292,12 +294,115 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
+  # The mutants of the pure cores, on Linux x86_64 alone: on a night those of what changed in them
+  # since the last night on the schedule whose lane mutants passed, which the history names, so the
+  # checkout holds every commit and the branch of the history; a night whose diff outgrows the time
+  # of its one shard leaves nothing and fails, and the base stays until the week passes. In the week
+  # it mutates every pure core whole, in the shards of the plan side by side. Each mutant rebuilds
+  # its crate and every crate of the Cargo workspace between it and its tests, so the crates of the
+  # workspace are built without optimisation and without debug information, which took the build of
+  # a mutant from 219 to 322 s down to 29 to 43 s. The dependencies, which the baseline builds once,
+  # keep the optimisation of the dev profile, so that SQLite and proptest do not slow the tests; the
+  # threads of the tests get stacks of 16 MiB, since a test of the store overflows the stack of 2
+  # MiB without optimisation. A shard keeps what it found for the job `mutants`, which judges them
+  # together.
+  mutants-shards:
+    name: mutants, shard ${{ matrix.shard }}
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.lanes), 'mutants')
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ needs.plan.outputs.week == 'true' && 180 || 120 }}
+    env:
+      CARGO_PROFILE_DEV_OPT_LEVEL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      RUST_MIN_STACK: "16777216"
+    steps:
+      - name: Check out the branch of the run, with every commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE }}
+      - name: Install the Rust toolchain that rust-toolchain.toml names
+        run: rustup toolchain install
+      - name: Install cargo-mutants
+        run: cargo install cargo-mutants --version 27.1.0 --locked
+      - name: Build the dependencies with the optimisation of the dev profile
+        run: printf '[profile.dev.package."*"]\nopt-level = 1\n' >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
+      - name: The mutants of the shard
+        env:
+          SHARD: ${{ matrix.shard }}
+          OF: ${{ strategy.job-total }}
+          WEEK: ${{ needs.plan.outputs.week }}
+        run: node tools/nightly/mutants.mjs run --shard "$SHARD/$OF" --week "$WEEK" --out mutants-out
+      - name: Keep what the shard found
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutants-shard-${{ matrix.shard }}
+          path: mutants-out/
+          if-no-files-found: warn
+          retention-days: 30
+
+  # Judges what the shards found, also where one of them failed or ended early: a shard that left
+  # nothing fails the lane.
+  mutants:
+    name: mutants (${{ matrix.system }})
+    needs: [plan, mutants-shards]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.lanes), 'mutants') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: linux-x86_64, runner: ubuntu-24.04 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - name: Check out the branch of the run
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE }}
+      - name: Take what the shards found
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mutants-shard-*
+          path: mutants-in
+      - name: The result of the lane
+        if: ${{ !cancelled() }}
+        env:
+          SYSTEM: ${{ matrix.system }}
+          NIGHT: ${{ needs.plan.outputs.night }}
+          WEEK: ${{ needs.plan.outputs.week }}
+          SHARDS: ${{ needs.plan.outputs.shards }}
+        run: |
+          mkdir -p mutants-in
+          node tools/nightly/mutants.mjs judge mutants-in/* --system "$SYSTEM" --night "$NIGHT" --week "$WEEK" --shards "$SHARDS"
+      - name: Keep the result
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-mutants-${{ matrix.system }}
+          path: nightly-out/
+          if-no-files-found: warn
+          retention-days: 30
+
   # Takes in every result, adds the night to the history of the nights, and keeps one ticket for
   # each lane that fails. Only a run on the schedule on the main branch writes the history and the
   # tickets; any other run writes what it would do to its summary.
   record:
     name: record of the night
-    needs: [plan, measure, tests, fuzz]
+    needs: [plan, measure, tests, fuzz, mutants]
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
