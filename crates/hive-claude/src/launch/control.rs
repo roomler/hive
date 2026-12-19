@@ -21,8 +21,21 @@
 //! 6. the process, and the brief as its first prompt under the id that Hive gave it. A brief that
 //!    does not reach the process ends the process.
 //!
-//! The lines that the session writes go to the stream of the launch, which turns them into what
-//! the sink takes (B32's third part, `launch/stream`). Until it joins, the lines are passed over.
+//! The lines that the session writes go to the stream of the launch ([`super::stream`]), which
+//! turns each into what the sink takes, in the context that the seam [`Observing`] gives. Beside
+//! each line it states the version of the program that the launch read, until the session's own
+//! `init` names one, and from then on the one that the `init` names. So a session that runs
+//! another version than the launch read gives no token of the version read: an untested one is
+//! observed with a warning on every line, and the token of another tested one is refused by every
+//! steer and stop, whose reach holds the version read. A session taken up again
+//! ([`Control::reattach`]) is read the same way, from the first line of its stream, with the
+//! version that its reach holds until its `init`.
+//!
+//! A race is left. The version is read with `--version` before the process starts, and the brief
+//! is sent as soon as it started, before the session's `init` says which version runs. A program
+//! that changes between the two is handed the brief, and a steer that comes before the `init` is
+//! checked against the version read. What it then runs is known from its `init` on, as above.
+//! Ending the process where the two differ would close the race, and is not done here.
 //!
 //! A steer writes one line on the session's standard input ([`crate::steer`]): a follow-up as a
 //! prompt, a prompt under its id as a prompt with that id, and an interrupt as a control request.
@@ -34,13 +47,14 @@ use std::fs;
 use std::hash::BuildHasher;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use hive_adapter::{
-    Capability, CarryOver, Control, ControlError, Declaration, HarnessVersion, Launch, Launched,
-    Reach, Sink, Steer, Tested, Untested,
+    Capability, CarryOver, Control, ControlError, Cx, Declaration, HarnessVersion, Input, Launch,
+    Launched, Reach, Sink, Steer, Tested, Untested,
 };
+use hive_core::event::Source;
 use hive_core::id::ExternalId;
 use hive_core::placement::{AccountRef, Placement, PlacementFields};
 
@@ -48,7 +62,7 @@ use super::args::Definition;
 use super::env::{Login, anthropic_folder, make_anthropic_folder};
 use super::profile::{LOCAL, PROJECT, SETTINGS, Settings, Where};
 use super::spawn::{Held, Lines, Spawn};
-use super::{Refused, Start, plan};
+use super::{Refused, Start, plan, stream};
 use crate::steer;
 
 /// The logins of the placements' accounts: the vault's seam.
@@ -65,6 +79,13 @@ pub trait Definitions: Send + Sync {
     fn definition(&self, launch: &Launch) -> io::Result<Definition>;
 }
 
+/// The context in which the stream of a launched session is observed: the daemon's node, clock and
+/// source of randomness, what it knows of its sessions, and the person of the home.
+pub trait Observing: Send + Sync {
+    /// Runs `observe` with the context as it stands now.
+    fn with(&self, observe: &mut dyn FnMut(&Cx<'_>));
+}
+
 /// What the control of Claude Code is built from: its seams, each of which the daemon gives and a
 /// test gives one of its own.
 pub struct Seams {
@@ -78,6 +99,8 @@ pub struct Seams {
     pub program: PathBuf,
     /// The folder of the launched sessions' own folders, under the home of the daemon.
     pub sessions: PathBuf,
+    /// The context in which the streams of the sessions are observed.
+    pub observing: Arc<dyn Observing>,
 }
 
 /// The control of Claude Code.
@@ -178,7 +201,13 @@ impl ClaudeControl {
         if reported != *tested.version() {
             return Err(untested(reported, &self.declaration));
         }
-        let lines: Arc<dyn Lines> = Arc::new(Stream { _sink: sink });
+        let lines: Arc<dyn Lines> = Arc::new(Reader {
+            declaration: self.declaration.clone(),
+            session: plan.session.clone(),
+            version: Mutex::new(Some(reported)),
+            observing: Arc::clone(&self.seams.observing),
+            sink,
+        });
         let process = self
             .seams
             .spawn
@@ -306,14 +335,38 @@ fn sent_error(error: io::Error) -> ControlError {
     }
 }
 
-/// The stream of a launched session, which turns its lines into what its sink takes once B32's
-/// third part joins. Until then it passes them over.
-struct Stream {
-    _sink: Arc<dyn Sink>,
+/// The reader of the stream of a launched session, which turns each of its lines into what its sink
+/// takes ([`stream::observe`]).
+struct Reader {
+    declaration: Declaration,
+    /// The harness's id of the session.
+    session: ExternalId,
+    /// The version stated beside each line: the one that the launch read from the program until
+    /// the session's own `init` names one, and from then on the one that it names, or none where
+    /// it names none that reads.
+    version: Mutex<Option<HarnessVersion>>,
+    observing: Arc<dyn Observing>,
+    sink: Arc<dyn Sink>,
 }
 
-impl Lines for Stream {
-    fn line(&self, _at: u64, _line: &[u8]) {}
+impl Lines for Reader {
+    fn line(&self, _at: u64, line: &[u8]) {
+        let stated = {
+            let mut version = self.version.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(named) = stream::init_version(line, &self.session) {
+                *version = named;
+            }
+            version.clone()
+        };
+        let input = Input::new(&Source::LaunchStream, line).with_stated(stated.as_ref());
+        let mut observed = None;
+        self.observing.with(&mut |cx: &Cx<'_>| {
+            observed = Some(stream::observe(&self.declaration, input, &self.session, cx));
+        });
+        if let Some(observed) = observed {
+            self.sink.take(observed);
+        }
+    }
 }
 
 impl Control for ClaudeControl {
@@ -400,7 +453,16 @@ impl Control for ClaudeControl {
 
     fn reattach(&self, reach: &Reach, sink: Arc<dyn Sink>) -> Result<(), ControlError> {
         let held = held(reach)?;
-        let lines: Arc<dyn Lines> = Arc::new(Stream { _sink: sink });
+        let session = ExternalId::from_reported(&held.session).map_err(|_| ControlError::Gone)?;
+        let version =
+            HarnessVersion::from_reported(&held.version).map_err(|_| ControlError::Gone)?;
+        let lines: Arc<dyn Lines> = Arc::new(Reader {
+            declaration: self.declaration.clone(),
+            session,
+            version: Mutex::new(Some(version)),
+            observing: Arc::clone(&self.seams.observing),
+            sink,
+        });
         self.seams
             .spawn
             .attach(&held.process, 0, lines)

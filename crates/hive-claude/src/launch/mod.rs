@@ -31,6 +31,7 @@ pub mod control;
 pub mod env;
 pub mod profile;
 pub mod spawn;
+pub mod stream;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
