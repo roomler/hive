@@ -226,7 +226,7 @@ fn replayed() -> (Vec<RouterSessionView>, ProjectId) {
     let mut policy_of = |facts: &hive_router::shadow::decide::Facts| {
         files::policy(&snapshot, facts.project, Some(&own), facts.started_at)
     };
-    let decided = shadow.decide(&ledger_of(&store), &mut policy_of);
+    let decided = shadow.decide(&mut ledger_of(&store), &mut policy_of);
     assert!(
         shadow.refused().is_empty(),
         "the router refuses no session of the sample: {:?}",
@@ -246,9 +246,9 @@ fn replayed() -> (Vec<RouterSessionView>, ProjectId) {
     store
         .append(texts_of(events))
         .expect("the store in memory appends the decisions");
-    let ledger = ledger_of(&store);
+    let mut ledger = ledger_of(&store);
     assert!(
-        shadow.decide(&ledger, &mut policy_of).is_empty(),
+        shadow.decide(&mut ledger, &mut policy_of).is_empty(),
         "a decided session is not decided again"
     );
     assert_eq!(ledger.twice(), 0, "no session has two shadow decisions");
