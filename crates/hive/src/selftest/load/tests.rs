@@ -1,7 +1,9 @@
+use std::collections::HashMap;
 use std::io::{BufRead as _, BufReader};
 use std::net::{Shutdown, TcpListener};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
 
 use hive_core::clock::SimulatedClock;
 use serde_json::Value;
@@ -19,11 +21,71 @@ fn played(session: &str) -> Played {
     }
 }
 
+/// A clock that a [`Fake`] moves by the time that it takes to answer.
+trait Moved: Clock {
+    /// Moves the time that the calling thread reads forward by `by`.
+    fn pass(&self, by: hive_core::time::Duration);
+}
+
+impl Moved for SimulatedClock {
+    fn pass(&self, by: hive_core::time::Duration) {
+        self.advance(by);
+    }
+}
+
+/// A clock with a time of its own for each thread that reads it, each from one start, which a
+/// [`Fake`] moves for the thread that calls it alone.
+///
+/// [`loaded`] makes the asks and the calls of each connection on a thread of its own, and times
+/// each from a reading of its clock before it to one after it. On one [`SimulatedClock`] that two
+/// fakes move at once, an ask is timed with the steps of the other fake that fell between its
+/// two readings, which the order of the threads alone decides. On this clock each ask and each
+/// call is timed with the step of its own fake, whatever the other threads do.
+struct EachThread {
+    start: Timestamp,
+    threads: Mutex<HashMap<ThreadId, SimulatedClock>>,
+}
+
+impl EachThread {
+    fn new(start: Timestamp) -> Self {
+        Self {
+            start,
+            threads: Mutex::default(),
+        }
+    }
+
+    /// The clock of the calling thread, which stands at the start until that thread moves it.
+    fn mine(&self) -> SimulatedClock {
+        self.threads
+            .lock()
+            .expect("the clocks")
+            .entry(thread::current().id())
+            .or_insert_with(|| SimulatedClock::new(self.start))
+            .clone()
+    }
+}
+
+impl Clock for EachThread {
+    fn now(&self) -> Timestamp {
+        self.mine().now()
+    }
+}
+
+impl Moved for EachThread {
+    fn pass(&self, by: hive_core::time::Duration) {
+        self.mine().advance(by);
+    }
+}
+
 /// A connection that answers each of its calls in turn from `answers`, and `200` past them, and
-/// each of its asks of the floor from `floors` in the same way, moving the clock by `step`
+/// each of its asks of the floor from `floors` in the same way, moving its clock by `step`
 /// milliseconds in each, and keeps what each call posted. It panics in the call `panics`.
+///
+/// Fakes that share one [`SimulatedClock`] move one time, so a test of more than one of them
+/// holds what they move together, as the length of the whole run. A test that holds the time of
+/// one ask or one call of them gives them an [`EachThread`].
 struct Fake<'c> {
-    clock: &'c SimulatedClock,
+    clock: &'c dyn Moved,
     step: u64,
     answers: Vec<io::Result<u16>>,
     floors: Vec<io::Result<u16>>,
@@ -45,7 +107,7 @@ struct Seen {
 }
 
 impl<'c> Fake<'c> {
-    fn new(clock: &'c SimulatedClock, step: u64, answers: Vec<io::Result<u16>>) -> Self {
+    fn new(clock: &'c dyn Moved, step: u64, answers: Vec<io::Result<u16>>) -> Self {
         Self {
             clock,
             step,
@@ -77,7 +139,7 @@ impl Post for Fake<'_> {
         self.made += 1;
         assert_ne!(Some(n), self.panics, "the call that panics");
         self.clock
-            .advance(hive_core::time::Duration::from_millis(self.step).expect("a length"));
+            .pass(hive_core::time::Duration::from_millis(self.step).expect("a length"));
         answer(&mut self.answers, n)
     }
 
@@ -91,7 +153,7 @@ impl Post for Fake<'_> {
         let n = self.asked;
         self.asked += 1;
         self.clock
-            .advance(hive_core::time::Duration::from_millis(self.step).expect("a length"));
+            .pass(hive_core::time::Duration::from_millis(self.step).expect("a length"));
         answer(&mut self.floors, n)
     }
 }
@@ -401,13 +463,14 @@ fn a_connection_asks_for_the_floor_before_its_calls_and_makes_none_after_an_ask_
     );
     assert_eq!(one.floor.took, vec![1; FLOOR_EACH as usize]);
 
+    let each = EachThread::new(at(1_000));
     let failing = Fake {
         floors: vec![Ok(200), Ok(500)],
-        ..Fake::new(&clock, 1, Vec::new())
+        ..Fake::new(&each, 1, Vec::new())
     };
-    let fine = Fake::new(&clock, 1, Vec::new());
+    let fine = Fake::new(&each, 1, Vec::new());
     let two = loaded(
-        &clock,
+        &each,
         at(4_000_000_000_000),
         vec![failing, fine],
         &[played("a"), played("b")],
@@ -415,6 +478,11 @@ fn a_connection_asks_for_the_floor_before_its_calls_and_makes_none_after_an_ask_
     assert_eq!(
         (two.floor.calls, two.floor.answered),
         (FLOOR_EACH + 2, FLOOR_EACH + 1)
+    );
+    assert_eq!(
+        two.floor.took,
+        vec![1; FLOOR_EACH as usize + 1],
+        "each ask that was answered is timed by its own answer, while the other connection asks"
     );
     assert_eq!(
         two.floor.first.as_deref(),
