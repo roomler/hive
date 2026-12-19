@@ -365,6 +365,7 @@ B22 = [
   "crates/hive/src/setup/**",
   "crates/hive/src/doctor/**",
   "crates/hive/tests/setup/**",
+  "crates/hive/tests/doctor/**",
   "packaging/archive/**",
   "tools/release/**",
   "justfile (release)",
