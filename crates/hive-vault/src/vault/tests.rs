@@ -19,7 +19,7 @@ use hive_core::time::Timestamp;
 use hive_testkit::canary::Canary;
 
 use super::{Add, Opening, Vault, VaultError};
-use crate::backends::{Backend, BackendError, BackendKind, MOST, Secret};
+use crate::backends::{Backend, BackendError, BackendKind, MATCHER_KEY, MOST, Secret};
 use crate::deliver::{Ask, GrantToken, VariableName};
 use crate::folder::scratch::Scratch;
 use crate::folder::{Files, Folder, PlainFiles, SeededKeys};
@@ -30,7 +30,7 @@ use crate::scope::{Line, Step, Tree, UseOf};
 const SEED: u64 = 29;
 
 /// A store in memory, shared with the test so that it can change a value behind the vault, which
-/// counts its reads.
+/// counts its reads of values: a read of the key of the matcher is not counted.
 #[derive(Default)]
 struct Kept {
     entries: Mutex<BTreeMap<String, Secret>>,
@@ -72,7 +72,9 @@ impl Backend for Shared {
     }
 
     fn get(&self, entry: &EntryName) -> Result<Secret, BackendError> {
-        self.0.reads.fetch_add(1, Ordering::SeqCst);
+        if entry.handle().is_some() {
+            self.0.reads.fetch_add(1, Ordering::SeqCst);
+        }
         let entries = self.0.entries.lock().unwrap();
         let kept = entries.get(&entry.text()).ok_or(BackendError::Missing)?;
         Ok(Secret::new(kept.expose(<[u8]>::to_vec)))
@@ -569,7 +571,11 @@ fn a_revoked_grant_or_one_without_the_handle_gives_nothing_and_is_noted_as_denie
 
     let (events, admitted) = written(kit.vault.admit(&token, &other).unwrap());
     assert!(admitted.is_none());
-    assert_eq!(what(&events[0]), (other, Err(DenyReason::Unknown {})));
+    assert_eq!(
+        what(&events[0]),
+        (other, Err(DenyReason::GrantUnnamed {})),
+        "a grant without the handle is not said: Vault::admit"
+    );
     assert_eq!(events[0].session, coder.tree.session);
 
     kit.vault.revoke(&id).unwrap();
@@ -577,7 +583,8 @@ fn a_revoked_grant_or_one_without_the_handle_gives_nothing_and_is_noted_as_denie
     assert!(admitted.is_none());
     assert_eq!(
         what(&events[0]),
-        (helped.clone(), Err(DenyReason::Unknown {}))
+        (helped.clone(), Err(DenyReason::GrantRevoked {})),
+        "a revoked grant is not said: Vault::admit"
     );
     assert_eq!(events[0].run, coder.tree.run);
 
@@ -1022,7 +1029,7 @@ struct Asking {
 }
 
 impl Asking {
-    /// A store over `kept` that runs `meanwhile` at its first write.
+    /// A store over `kept` that runs `meanwhile` at its first write of a value.
     fn new(kept: &Arc<Kept>, meanwhile: Meanwhile, removes: bool) -> Self {
         Self {
             kept: Arc::clone(kept),
@@ -1042,7 +1049,10 @@ impl Backend for Asking {
     }
 
     fn put(&self, entry: &EntryName, value: &Secret) -> Result<(), BackendError> {
-        let meanwhile = self.meanwhile.lock().unwrap().take();
+        let meanwhile = match entry.handle() {
+            Some(_) => self.meanwhile.lock().unwrap().take(),
+            None => None,
+        };
         if let Some(meanwhile) = meanwhile {
             meanwhile();
         }
@@ -1071,11 +1081,13 @@ fn adding(handle: &Handle) -> Add {
     }
 }
 
-/// The names of the entries that `kept` holds, and the value of each.
+/// The names of the entries of values that `kept` holds, and the value of each: not the key of the
+/// matcher.
 fn entries(kept: &Kept) -> BTreeMap<String, Vec<u8>> {
     let entries = kept.entries.lock().unwrap();
     entries
         .iter()
+        .filter(|(name, _)| !name.ends_with("/matcher"))
         .map(|(name, value)| (name.clone(), bytes(value)))
         .collect()
 }
@@ -1108,6 +1120,79 @@ fn an_add_holds_no_lock_while_its_store_may_ask_the_person() {
         entries(&kept),
         BTreeMap::from([(entry.text(), canary.values()[0].clone())])
     );
+}
+
+/// A store over `kept` that runs `meanwhile` once, after it wrote the key of the matcher, where a
+/// store may ask the person as it may for a value.
+struct AtKey {
+    kept: Arc<Kept>,
+    meanwhile: Mutex<Option<Meanwhile>>,
+}
+
+impl Backend for AtKey {
+    fn kind(&self) -> BackendKind {
+        BackendKind::System
+    }
+
+    fn most(&self) -> usize {
+        MOST
+    }
+
+    fn put(&self, entry: &EntryName, value: &Secret) -> Result<(), BackendError> {
+        let put = Shared(Arc::clone(&self.kept)).put(entry, value);
+        let meanwhile = match entry.handle() {
+            None => self.meanwhile.lock().unwrap().take(),
+            Some(_) => None,
+        };
+        if let Some(meanwhile) = meanwhile {
+            meanwhile();
+        }
+        put
+    }
+
+    fn get(&self, entry: &EntryName) -> Result<Secret, BackendError> {
+        Shared(Arc::clone(&self.kept)).get(entry)
+    }
+
+    fn remove(&self, entry: &EntryName) -> Result<(), BackendError> {
+        Shared(Arc::clone(&self.kept)).remove(entry)
+    }
+}
+
+/// An add reads the key of the matcher, and makes it where it is missing, outside the lock
+/// (decision T88): a second add from another opening of the folder, made while the store of the
+/// first add writes the key, finishes, and so does the first, under the one key.
+#[test]
+fn an_add_reads_and_makes_the_key_of_the_matcher_outside_the_lock() {
+    let scratch = Scratch::new("add-key-asks");
+    let kept = Arc::new(Kept::default());
+    let root = scratch.folder().root().to_path_buf();
+    let canary = Canary::new(SEED, 2);
+    let (first, later) = (handle("acme/first"), handle("acme/later"));
+    let other: Arc<Mutex<Option<Result<(), VaultError>>>> = Arc::new(Mutex::new(None));
+    let meanwhile: Meanwhile = {
+        let (root, kept, later) = (root.clone(), Arc::clone(&kept), later.clone());
+        let (value, other) = (canary.values()[1].clone(), Arc::clone(&other));
+        Box::new(move || {
+            let vault = opened(&root, Box::new(Shared(kept)), Arc::new(PlainFiles), 6);
+            let added = vault.add(adding(&later), Secret::new(value)).map(drop);
+            *other.lock().unwrap() = Some(added);
+        })
+    };
+    let store = AtKey {
+        kept: Arc::clone(&kept),
+        meanwhile: Mutex::new(Some(meanwhile)),
+    };
+    let vault = opened(&root, Box::new(store), Arc::new(PlainFiles), 7);
+    let value = Secret::new(canary.values()[0].clone());
+    vault.add(adding(&first), value).unwrap();
+    assert_eq!(
+        *other.lock().unwrap(),
+        Some(Ok(())),
+        "the lock was held while the store could ask the person for the key: Vault::add"
+    );
+    assert_eq!(found(&vault, &text_of(&canary.values()[0])), [first]);
+    assert_eq!(found(&vault, &text_of(&canary.values()[1])), [later]);
 }
 
 /// Two adds of one handle, the second made while the store of the first asks the person: the
@@ -1205,7 +1290,8 @@ fn an_add_that_does_not_finish_removes_its_entry_or_says_it_is_left() {
 }
 
 /// A folder of the vault, or its folder of grants, that the group or others may change is
-/// refused at the opening, and one that another user owns is refused by the rule.
+/// refused at the opening, and so is a link under its folder of encrypted files; one that another
+/// user owns is refused by the rule.
 #[cfg(unix)]
 #[test]
 fn a_folder_that_another_may_change_is_refused() {
@@ -1256,6 +1342,24 @@ fn a_folder_that_another_may_change_is_refused() {
             "a folder of encrypted files that another may change is opened: Vault::open"
         );
         mode(&wide, 0o700);
+    }
+    assert_eq!(open(), Ok(()));
+    // A link under the folder of encrypted files, to a folder that another may change or to a
+    // file: the reads would follow the first, which no check of the folders reaches.
+    let loose = folder.root().join("loose");
+    PlainFiles.folder(&loose).unwrap();
+    mode(&loose, 0o777);
+    for (link, to) in [
+        (folder.files().join("linked"), loose.clone()),
+        (deep.join("linked.age"), folder.book()),
+    ] {
+        std::os::unix::fs::symlink(&to, &link).unwrap();
+        assert_eq!(
+            open(),
+            Err(VaultError::Folder("a folder of the vault holds a link")),
+            "a link under the folder of encrypted files is opened: Vault::open"
+        );
+        std::fs::remove_file(&link).unwrap();
     }
     assert_eq!(open(), Ok(()));
     // A grant is written only into a folder of grants that the user holds alone.
@@ -1426,4 +1530,282 @@ fn an_add_whose_write_fails_removes_its_entry_or_says_it_is_left() {
             assert_eq!(entries(&kept).keys().collect::<Vec<_>>(), [&entry]);
         }
     }
+}
+
+/// `value` between words, as a session could print it.
+fn text_of(value: &[u8]) -> Vec<u8> {
+    [b"the value is ".as_slice(), value, b" and no more"].concat()
+}
+
+/// The handles whose values the matcher of `vault` finds in `text`, in the order of their spans.
+fn found(vault: &Vault, text: &[u8]) -> Vec<Handle> {
+    let matcher = vault.matcher().unwrap();
+    matcher
+        .find(text)
+        .into_iter()
+        .map(|span| span.handle)
+        .collect()
+}
+
+impl Kit {
+    /// The name of the entry of the key of the matcher.
+    fn key_entry(&self) -> String {
+        EntryName::matcher(self.vault.id()).text()
+    }
+
+    /// The bytes of the key of the matcher in the store, or `None`.
+    fn key(&self) -> Option<Vec<u8>> {
+        let entries = self.kept.entries.lock().unwrap();
+        entries.get(&self.key_entry()).map(bytes)
+    }
+
+    /// The name of the entry of the value of `handle`.
+    fn entry(&self, handle: &Handle) -> String {
+        let record = self.vault.record(handle).unwrap().unwrap();
+        EntryName::new(self.vault.id(), handle, &record.mark).text()
+    }
+
+    /// Takes an entry out of the store, as a person could with the store's own tool.
+    fn take(&self, entry: &str) -> Option<Secret> {
+        self.kept.entries.lock().unwrap().remove(entry)
+    }
+}
+
+/// An add takes the prints of a guarded value under the key of the matcher, which it makes with
+/// the first, and the record says that the value is seen; a value too short to be guarded has no
+/// prints. The matcher finds each guarded value, and `known.json` holds none of them.
+#[test]
+fn the_matcher_finds_each_guarded_value_that_was_added() {
+    let kit = kit("matcher-finds");
+    assert_eq!(kit.vault.matcher().unwrap().handles(), 0);
+    assert_eq!(kit.key(), None, "a key is read or made for an empty vault");
+    let first = kit.add("acme/first", Delivery::Environment, everything(), 0);
+    let helped = kit.add("acme/helped", Delivery::Helper, everything(), 1);
+    let short = handle("acme/short");
+    let add = Add {
+        delivery: None,
+        ..adding(&short)
+    };
+    let added = kit.vault.add(add, Secret::new(b"short".to_vec())).unwrap();
+    assert_eq!(
+        (added.record.guard, added.record.seen),
+        (Guard::TooShort, false)
+    );
+    assert!(kit.vault.record(&first).unwrap().unwrap().seen);
+    assert_eq!(kit.key().map(|key| key.len()), Some(MATCHER_KEY));
+    let values = kit.canary.values();
+    let text = [text_of(&values[0]), text_of(&values[1]), text_of(b"short")].concat();
+    assert_eq!(
+        found(&kit.vault, &text),
+        [first, helped],
+        "an added value is not found: Vault::add"
+    );
+    let known = std::fs::read(kit.scratch.folder().known()).unwrap();
+    assert_eq!(
+        kit.search("known.json", &String::from_utf8(known).unwrap()),
+        0
+    );
+}
+
+/// Where the key of the matcher is missing, no matcher is made, never the empty one in its place,
+/// and no value is added, until `hive secrets check` has made a new key and the prints again
+/// (decision T73).
+#[test]
+fn a_missing_key_of_the_matcher_fails_closed_until_check_makes_the_prints_again() {
+    let kit = kit("matcher-no-key");
+    let first = kit.add("acme/first", Delivery::Environment, everything(), 0);
+    let second = kit.add("acme/second", Delivery::Helper, everything(), 1);
+    let values = kit.canary.values();
+    let old = kit.key().unwrap();
+    kit.take(&kit.key_entry()).unwrap();
+    let missing = Some(VaultError::Matcher("the key of the matcher is missing"));
+    assert_eq!(
+        kit.vault.matcher().err(),
+        missing,
+        "a matcher is made without its key: Vault::matcher"
+    );
+    let third = handle("acme/third");
+    let value = Secret::new(values[2].clone());
+    assert_eq!(
+        kit.vault.add(adding(&third), value).err(),
+        missing,
+        "a value is added without its prints: Vault::add"
+    );
+    assert_eq!(kit.key(), None, "a key is made in place of a lost one");
+    assert_eq!(entries(&kit.kept).len(), 2);
+    let read = |handle: &Handle| super::Checked {
+        handle: handle.clone(),
+        read: Ok(()),
+    };
+    assert_eq!(kit.vault.check().unwrap(), [read(&first), read(&second)]);
+    assert_ne!(kit.key(), Some(old));
+    let text = [text_of(&values[0]), text_of(&values[1])].concat();
+    assert_eq!(found(&kit.vault, &text), [first, second]);
+}
+
+/// Prints taken under another key than the store holds, prints that are missing, and a file of
+/// prints that does not read each close the matcher; an add whose key is not the key of the
+/// prints is refused and removes its entry. `hive secrets check` opens the matcher again.
+#[test]
+fn prints_under_another_key_or_missing_close_the_matcher_until_check() {
+    let kit = kit("matcher-other-key");
+    let first = kit.add("acme/first", Delivery::Environment, everything(), 0);
+    let values = kit.canary.values();
+    let other = Secret::new(vec![7; MATCHER_KEY]);
+    kit.kept
+        .entries
+        .lock()
+        .unwrap()
+        .insert(kit.key_entry(), other);
+    let another = Some(VaultError::Matcher(
+        "the fingerprints were taken under another key",
+    ));
+    assert_eq!(
+        kit.vault.matcher().err(),
+        another,
+        "a matcher is made of prints under another key: Vault::matcher"
+    );
+    let second = handle("acme/second");
+    let value = Secret::new(values[1].clone());
+    assert_eq!(
+        kit.vault.add(adding(&second), value).err(),
+        another,
+        "an add joins prints taken under another key: Vault::add"
+    );
+    assert_eq!(entries(&kit.kept).len(), 1);
+    kit.vault.check().unwrap();
+    assert_eq!(
+        found(&kit.vault, &text_of(&values[0])),
+        core::slice::from_ref(&first)
+    );
+    let known = kit.scratch.folder().known();
+    for (text, words) in [
+        (None, "a guarded value has no fingerprints"),
+        (Some(b"not json".as_slice()), "the fingerprints do not read"),
+    ] {
+        match text {
+            None => std::fs::remove_file(&known).unwrap(),
+            Some(text) => PlainFiles.write(&known, text).unwrap(),
+        }
+        assert_eq!(
+            kit.vault.matcher().err(),
+            Some(VaultError::Matcher(words)),
+            "a matcher is made without the prints of a value: Vault::matcher"
+        );
+        kit.vault.check().unwrap();
+        assert_eq!(
+            found(&kit.vault, &text_of(&values[0])),
+            core::slice::from_ref(&first)
+        );
+    }
+}
+
+/// A check that makes a new key takes every print anew: a value that does not read is then unseen,
+/// and the matcher stays closed until a later check reads it. Under a key that stays, a value that
+/// does not read keeps its prints.
+#[test]
+fn a_value_that_a_check_under_a_new_key_cannot_read_keeps_the_matcher_closed() {
+    let kit = kit("check-unread");
+    let first = kit.add("acme/first", Delivery::Environment, everything(), 0);
+    let second = kit.add("acme/second", Delivery::Environment, everything(), 1);
+    let values = kit.canary.values();
+    let text = [text_of(&values[0]), text_of(&values[1])].concat();
+    kit.take(&kit.key_entry()).unwrap();
+    kit.take(&kit.entry(&second)).unwrap();
+    let checked = kit.vault.check().unwrap();
+    assert_eq!(
+        checked[1].read,
+        Err(VaultError::Backend(BackendError::Missing))
+    );
+    assert!(
+        !kit.vault.record(&second).unwrap().unwrap().seen,
+        "a value that did not read keeps prints under a key that is gone: Vault::check"
+    );
+    assert_eq!(
+        kit.vault.matcher().err(),
+        Some(VaultError::Matcher("a guarded value has no fingerprints"))
+    );
+    kit.kept.put(&kit.vault, &second, &values[1]);
+    assert!(kit.vault.check().unwrap().iter().all(|c| c.read.is_ok()));
+    assert_eq!(found(&kit.vault, &text), [first.clone(), second.clone()]);
+    kit.take(&kit.entry(&second)).unwrap();
+    assert!(kit.vault.check().unwrap()[1].read.is_err());
+    assert!(kit.vault.record(&second).unwrap().unwrap().seen);
+    assert_eq!(found(&kit.vault, &text), [first, second]);
+}
+
+/// A store over `kept` that runs `meanwhile` at its first read of a value, as a store that asks the
+/// person does while the person decides.
+struct SlowRead {
+    kept: Arc<Kept>,
+    meanwhile: Mutex<Option<Meanwhile>>,
+}
+
+impl Backend for SlowRead {
+    fn kind(&self) -> BackendKind {
+        BackendKind::System
+    }
+
+    fn most(&self) -> usize {
+        MOST
+    }
+
+    fn put(&self, entry: &EntryName, value: &Secret) -> Result<(), BackendError> {
+        Shared(Arc::clone(&self.kept)).put(entry, value)
+    }
+
+    fn get(&self, entry: &EntryName) -> Result<Secret, BackendError> {
+        let meanwhile = match entry.handle() {
+            Some(_) => self.meanwhile.lock().unwrap().take(),
+            None => None,
+        };
+        if let Some(meanwhile) = meanwhile {
+            meanwhile();
+        }
+        Shared(Arc::clone(&self.kept)).get(entry)
+    }
+
+    fn remove(&self, entry: &EntryName) -> Result<(), BackendError> {
+        Shared(Arc::clone(&self.kept)).remove(entry)
+    }
+}
+
+/// A check reads the values outside the lock; where another command changed the prints in the
+/// meantime, it writes nothing over them and says that the vault is busy.
+#[test]
+fn a_check_writes_nothing_where_another_command_changed_the_prints_meanwhile() {
+    let scratch = Scratch::new("check-race");
+    let kept = Arc::new(Kept::default());
+    let root = scratch.folder().root().to_path_buf();
+    let canary = Canary::new(SEED, 2);
+    let first = handle("acme/first");
+    let later = handle("acme/later");
+    let before = opened(
+        &root,
+        Box::new(Shared(Arc::clone(&kept))),
+        Arc::new(PlainFiles),
+        5,
+    );
+    let value = Secret::new(canary.values()[0].clone());
+    before.add(adding(&first), value).unwrap();
+    let meanwhile: Meanwhile = {
+        let (root, kept, later) = (root.clone(), Arc::clone(&kept), later.clone());
+        let value = canary.values()[1].clone();
+        Box::new(move || {
+            let other = opened(&root, Box::new(Shared(kept)), Arc::new(PlainFiles), 6);
+            other.add(adding(&later), Secret::new(value)).unwrap();
+        })
+    };
+    let store = SlowRead {
+        kept: Arc::clone(&kept),
+        meanwhile: Mutex::new(Some(meanwhile)),
+    };
+    let vault = opened(&root, Box::new(store), Arc::new(PlainFiles), 7);
+    assert_eq!(
+        vault.check().err(),
+        Some(VaultError::Busy),
+        "a check writes over prints that another command changed: Vault::check"
+    );
+    let text = [text_of(&canary.values()[0]), text_of(&canary.values()[1])].concat();
+    assert_eq!(found(&vault, &text), [first, later]);
 }

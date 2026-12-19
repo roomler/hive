@@ -48,6 +48,10 @@ const MIXING: &[u8] = b"hive-vault anchor mix";
 /// its bytes, so that no digest of them is a digest that the words of the mix or HMAC also take.
 const BINDING: &[u8] = b"hive-vault place tag";
 
+/// The text that the id of a key is taken under, before the HMAC of the same text, so that no
+/// digest of them is a tag, whose text and place come first.
+const NAMING: &[u8] = b"hive-vault key id";
+
 // The text, the place and the HMAC fit one block of SHA-256, which holds 55 bytes of a message
 // beside its padding and its length.
 const _: () = assert!(BINDING.len() + 1 + 32 <= BLOCK - 9, "a tag takes one block");
@@ -92,6 +96,24 @@ impl MatchKey {
         let tag = bind(form.place(), &mac);
         mac.zeroize();
         tag
+    }
+
+    /// The id of the key, which `known.json` keeps beside the prints taken under it, so that prints
+    /// taken under another key are told and never matched: the first 16 bytes of SHA-256 of
+    /// [`NAMING`] and the HMAC of [`NAMING`] under the key. It gives nothing of the key. The HMAC
+    /// and the digest are wiped.
+    pub fn id(&self) -> [u8; 16] {
+        let mut mac = self.mac(NAMING);
+        let mut digest: [u8; 32] = Sha256::new()
+            .chain_update(NAMING)
+            .chain_update(mac)
+            .finalize()
+            .into();
+        mac.zeroize();
+        let mut id = [0; 16];
+        id.copy_from_slice(&digest[..16]);
+        digest.zeroize();
+        id
     }
 
     /// HMAC-SHA-256 of `bytes` under the key, all 32 bytes: the caller's to wipe.

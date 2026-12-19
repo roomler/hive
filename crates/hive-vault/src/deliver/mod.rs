@@ -82,9 +82,10 @@ mod tests;
 /// The variable of the environment of a launched session that holds the token of its grant.
 pub const GRANT_VARIABLE: &str = "HIVE_VAULT_GRANT";
 
-/// The shortest value that the matcher guards, in bytes. A shorter value is delivered `brokered`
-/// alone, never by the environment or the helper, where a model could see it unguarded.
-pub const SHORTEST: usize = 12;
+/// The shortest value that the matcher guards, in bytes, its [`crate::matcher::MIN_LEN`]. A shorter
+/// value is delivered `brokered` alone, never by the environment or the helper, where a model could
+/// see it unguarded.
+pub const SHORTEST: usize = crate::matcher::MIN_LEN;
 
 /// The variables that the system reads for itself, and those that make a shell or an interpreter
 /// run code or read a file at its start, which the vault never fills: a value there could be run,

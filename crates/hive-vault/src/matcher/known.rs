@@ -11,6 +11,9 @@
 //! same bytes. The file holds no value and no byte of one: a test serialises the fingerprints of
 //! planted values and finds none of their forms in the text. What the prints give, within a value
 //! and across values, without the key and with it, is in [`super`].
+//!
+//! It names the key that its prints were taken under by the key's id ([`MatchKey::id`]), so that
+//! the vault tells prints taken under another key, and makes no matcher of them.
 
 use hive_core::handle::Handle;
 use serde::{Deserialize, Serialize};
@@ -35,10 +38,11 @@ pub struct Print {
     pub tag: [u8; 16],
 }
 
-/// The fingerprints of the values of a vault.
+/// The fingerprints of the values of a vault, and the id of the key they were taken under.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Known {
     prints: Vec<Print>,
+    key: Option<[u8; 16]>,
 }
 
 impl Known {
@@ -76,6 +80,20 @@ impl Known {
             .collect())
     }
 
+    /// Fingerprints that hold no print, taken under the key whose id is `key` ([`MatchKey::id`]).
+    pub fn under(key: [u8; 16]) -> Self {
+        Self {
+            key: Some(key),
+            prints: Vec::new(),
+        }
+    }
+
+    /// The id of the key that the prints were taken under, or `None` where the text names none:
+    /// such prints match under no key.
+    pub fn key(&self) -> Option<[u8; 16]> {
+        self.key
+    }
+
     /// Puts the prints of one handle in, in place of those it had.
     pub fn put(&mut self, handle: &Handle, prints: Vec<Print>) {
         self.prints.retain(|print| &print.handle != handle);
@@ -106,6 +124,7 @@ impl Known {
     pub fn to_text(&self) -> Vec<u8> {
         let file = File {
             version: Self::VERSION,
+            key: self.key.map(|key| hex(&key)),
             prints: self.prints.iter().map(Line::of).collect(),
         };
         let mut text = serde_json::to_vec_pretty(&file).expect("fingerprints are always JSON");
@@ -125,7 +144,11 @@ impl Known {
             .into_iter()
             .map(Line::print)
             .collect::<Option<Vec<_>>>()?;
-        Some(Self { prints })
+        let key = match file.key {
+            Some(key) => Some(read_hex(&key)?),
+            None => None,
+        };
+        Some(Self { key, prints })
     }
 }
 
@@ -138,6 +161,8 @@ pub struct TooShort;
 #[serde(deny_unknown_fields)]
 struct File {
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key: Option<String>,
     prints: Vec<Line>,
 }
 
@@ -160,7 +185,7 @@ impl Line {
             form: print.form,
             len: print.len,
             anchor: format!("{:06x}", print.anchor),
-            tag: print.tag.iter().map(|byte| format!("{byte:02x}")).collect(),
+            tag: hex(&print.tag),
         }
     }
 
@@ -205,4 +230,9 @@ fn read_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
         *byte = (digit(*high)? << 4) | digit(*low)?;
     }
     Some(bytes)
+}
+
+/// `bytes` in lower-case hexadecimal, two digits for each.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
