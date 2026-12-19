@@ -30,6 +30,9 @@ toml.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true
+
 [[bin]]
 name = "hive-fake-harness"
 path = "src/fake/program.rs"
