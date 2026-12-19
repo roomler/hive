@@ -158,7 +158,7 @@ pub struct Looked {
 /// A timer is in the log before it is in memory: the driver changes no timer itself, and the book
 /// changes only by the events that the store has committed. A timer leaves the flight when the
 /// book holds what its batch did: a set timer once the book holds it, an ended one once the book
-/// holds its end. An answer of the store that is no commit stops the driver, since the outcome of
+/// holds its end or no longer holds the timer, as a bounded book that let it go. An answer of the store that is no commit stops the driver, since the outcome of
 /// a failed commit is unknown: the daemon reads the book again when the store opens again.
 #[derive(Debug)]
 pub struct Driver {
@@ -196,7 +196,8 @@ impl Driver {
         if self.stopped {
             return Err(Stopped::Before);
         }
-        self.ends.retain(|timer| !book.ended(*timer));
+        self.ends
+            .retain(|timer| book.entry(*timer).is_some() && !book.ended(*timer));
         self.sets
             .retain(|timer, _| book.entry(*timer).is_none() && !book.ended(*timer));
         let wants = runner.wants(book, seen, now);
