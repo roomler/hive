@@ -12,7 +12,8 @@
 //!   in a child (`/usr/bin/xattr`), is a `fail` with the command that takes it off; Windows, a
 //!   stream `Zone.Identifier` on the program, which the doctor opens as the file
 //!   `<program>:Zone.Identifier`, is a `warn`; Linux, `skip`. `skip` where the program is not
-//!   there.
+//!   there. The finding of a mark reads alike on both systems: the program bears the mark of a
+//!   download, and the attribute or the stream that marks it.
 //! - `logon`: block B14's `crate::daemon::install::installed` of the entry of the home names
 //!   this program (`pass`), another program (`fail`, run `hive setup` again), or none (`fail`
 //!   where the record says that setup installed it, `warn` where setup was run with
@@ -198,7 +199,7 @@ fn quarantine(given: &Given<'_>, program: &Path) -> Check {
         Ok(ran) if ran.code == Some(0) => Check::fail(
             Id::Marks,
             format!(
-                "the installed program bears {QUARANTINE}: Gatekeeper stops a program that is not notarised"
+                "the installed program bears the mark of a download ({QUARANTINE}): Gatekeeper stops a program that is not notarised"
             ),
             format!(
                 "take the mark off with xattr -d {QUARANTINE} '{}'",
@@ -427,6 +428,12 @@ mod tests {
         assert_eq!(marked.state, State::Warn, "{marked:?}");
         assert!(
             marked
+                .says
+                .contains(&format!("bears the mark of a download ({ZONE})")),
+            "{marked:?}"
+        );
+        assert!(
+            marked
                 .advice
                 .as_deref()
                 .is_some_and(|advice| advice.contains("Unblock-File")),
@@ -565,6 +572,12 @@ mod tests {
         );
         let marked = marks(&machine.given(&home), &[]);
         assert_eq!(marked.state, State::Fail, "{marked:?}");
+        assert!(
+            marked
+                .says
+                .contains(&format!("bears the mark of a download ({QUARANTINE})")),
+            "{marked:?}"
+        );
         assert!(
             marked
                 .advice

@@ -116,6 +116,7 @@ pub const COMMANDS: &[Command] = &[
     crate::setup::command::COMMAND,
     crate::selftest::COMMAND,
     crate::import::headers::COMMAND,
+    crate::doctor::command::COMMAND,
 ];
 
 /// `hive daemon`, which reads its words in `daemon/command.rs` (B14): its line passes them on.
