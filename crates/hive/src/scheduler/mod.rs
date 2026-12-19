@@ -87,7 +87,8 @@ pub fn answer(ask: &Ask, seams: &dyn Seams) -> Answer {
 /// the hub does not follow already: the book of the timers, the runs analysed, and the turns of
 /// retention once retention may run ([`retention::may_run`]). The tree, the activity and the cost,
 /// which the jobs read too, the hub follows for its views. The book is the bounded one, parted by
-/// the groups of the fold ([`Book::bounded`]): its timers at a place fold with their group.
+/// the groups of the fold ([`Book::bounded`]): its timers at a place fold with their group, and so
+/// do the turns of retention.
 pub fn follow(followers: &mut Followers) -> Result<(), Twice> {
     if followers.get::<Book>().is_none() {
         followers.add_parted(Book::bounded())?;
@@ -96,7 +97,7 @@ pub fn follow(followers: &mut Followers) -> Result<(), Twice> {
         followers.add(Analysed::default())?;
     }
     if retention::may_run() && followers.get::<Turns>().is_none() {
-        followers.add(Turns::default())?;
+        followers.add_parted(Turns::default())?;
     }
     Ok(())
 }
