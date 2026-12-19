@@ -9,12 +9,12 @@
 //! |---|---|
 //! | `user`, a message of the role `user` whose content is the text, and `uuid` where Hive gives the prompt an id | a prompt: the brief, or a follow-up |
 //! | `control_request` `interrupt`, under a `request_id` | an interrupt of the turn, which the session answers under the same `request_id` |
-//!
-//! The answer to a permission or a question that the session asked for joins this module with the
-//! steer (B32's fourth part).
+//! | `control_response` `success` with the `behavior` `allow` and the `updatedInput`, under the `request_id` of a `can_use_tool` | a yes to the permission that the session asked for, with the input of the call as the session asked |
+//! | `control_response` `success` with the `behavior` `deny` and a `message`, under that `request_id` | a no to that permission |
+//! | the yes to the `can_use_tool` of the tool `AskUserQuestion`, whose `updatedInput` adds `answers`, the text by each question | the answer to a question that the agent asked |
 
 use hive_core::id::ExternalId;
-use serde_json::json;
+use serde_json::{Map, Value, json};
 
 /// The subtype of the request to interrupt the turn.
 pub const INTERRUPT: &str = "interrupt";
@@ -41,6 +41,57 @@ pub fn interrupt(request: &str) -> String {
         "type": "control_request",
         "request_id": request,
         "request": { "subtype": INTERRUPT },
+    })
+    .to_string()
+}
+
+/// The message of a no to a permission, which the session gives its model as the reason.
+pub const DENIED: &str = "The person denied this call.";
+
+/// The tool through which the agent asks the person a question, whose permission the answer to
+/// the question allows.
+pub const QUESTION_TOOL: &str = "AskUserQuestion";
+
+/// The line of a yes to the permission asked for under the id of the request, without its line
+/// feed: the call runs with `input`, the input as the session asked for it.
+pub fn allow(request: &str, input: &Value) -> String {
+    answered(
+        request,
+        json!({ "behavior": "allow", "updatedInput": input }),
+    )
+}
+
+/// The line of a no to the permission asked for under the id of the request, without its line
+/// feed ([`DENIED`]).
+pub fn deny(request: &str) -> String {
+    answered(request, json!({ "behavior": "deny", "message": DENIED }))
+}
+
+/// The line of the answer to a question that the agent asked, without its line feed: the yes to
+/// the permission of its call of [`QUESTION_TOOL`] under the id of the request, whose input gains
+/// `answers`, the text by the words of each question that `input` holds. An input that holds no
+/// question gains no answer.
+pub fn answer(request: &str, input: &Value, text: &str) -> String {
+    let mut input = input.clone();
+    let answers: Map<String, Value> = input
+        .get("questions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|question| question.get("question").and_then(Value::as_str))
+        .map(|question| (question.to_owned(), json!(text)))
+        .collect();
+    if let Some(object) = input.as_object_mut() {
+        object.insert("answers".into(), Value::Object(answers));
+    }
+    allow(request, &input)
+}
+
+/// A `control_response` `success` under the id of the request, with what it decided.
+fn answered(request: &str, decided: Value) -> String {
+    json!({
+        "type": "control_response",
+        "response": { "subtype": "success", "request_id": request, "response": decided },
     })
     .to_string()
 }
@@ -80,5 +131,46 @@ mod tests {
         assert_eq!(line["type"], "control_request");
         assert_eq!(line["request_id"], "interrupt-7");
         assert_eq!(line["request"]["subtype"], INTERRUPT);
+    }
+
+    /// A yes and a no are each a `control_response` `success` under the id of the request: a
+    /// yes with the input as the session asked for it, and a no with its message.
+    #[test]
+    fn a_yes_and_a_no_answer_the_request_under_its_id() {
+        let input = json!({ "command": "cargo test", "description": "Run the tests" });
+        let yes = read(&allow("req-3", &input));
+        assert_eq!(yes["type"], "control_response");
+        assert_eq!(yes["response"]["subtype"], "success");
+        assert_eq!(yes["response"]["request_id"], "req-3");
+        assert_eq!(yes["response"]["response"]["behavior"], "allow");
+        assert_eq!(yes["response"]["response"]["updatedInput"], input);
+        let no = read(&deny("req-4"));
+        assert_eq!(no["response"]["request_id"], "req-4");
+        assert_eq!(no["response"]["response"]["behavior"], "deny");
+        assert_eq!(no["response"]["response"]["message"], DENIED);
+        assert_eq!(no["response"]["response"].get("updatedInput"), None);
+    }
+
+    /// The answer to a question allows the call of the question's tool, with the input as asked
+    /// and the text by the words of each question.
+    #[test]
+    fn an_answer_allows_the_question_with_the_text_by_each_question() {
+        let input = json!({ "questions": [
+            { "question": "Which branch?", "header": "Branch", "options": [], "multiSelect": false },
+        ] });
+        let line = read(&answer("req-5", &input, "The release branch."));
+        let decided = &line["response"]["response"];
+        assert_eq!(line["response"]["request_id"], "req-5");
+        assert_eq!(decided["behavior"], "allow");
+        assert_eq!(decided["updatedInput"]["questions"], input["questions"]);
+        assert_eq!(
+            decided["updatedInput"]["answers"],
+            json!({ "Which branch?": "The release branch." })
+        );
+        let none = read(&answer("req-6", &json!({}), "Yes."));
+        assert_eq!(
+            none["response"]["response"]["updatedInput"]["answers"],
+            json!({})
+        );
     }
 }

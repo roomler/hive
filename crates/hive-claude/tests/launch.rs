@@ -11,15 +11,15 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use hive_adapter::{
     AdapterLevel, Capability, CarryOver, Control, ControlError, Cx, HarnessVersion, Known, Launch,
-    Observed, Reach, Sink, Steer, Tested, Tree,
+    Observed, OpenCall, OpenRequest, Reach, Sink, Steer, Tested, Tree,
 };
 use hive_claude::adapter::{declaration, harness};
 use hive_claude::launch::args::{Arg, Asked, Definition, Effect, Mode, Widening, render};
@@ -35,10 +35,14 @@ use hive_claude::launch::spawn::{Held, Lines, Plan as SpawnPlan, Spawn};
 use hive_claude::launch::{COMMAND_LINE_MOST, Refused, Start, command_line_length, is_uuid, plan};
 use hive_claude::render::{RoleDefinition, agents};
 use hive_claude::setup::{Entries, Form, STATUS_WORDS};
+use hive_claude::steer::{DENIED, QUESTION_TOOL};
 use hive_core::clock::{SeededEntropy, SimulatedClock};
+use hive_core::event::permission::PermissionVerdict;
 use hive_core::event::session::CarryHow;
-use hive_core::event::{Data, Source};
-use hive_core::id::{ExternalId, NodeId, RANDOM_BYTES, SessionId, WorkspaceId};
+use hive_core::event::{Data, EventId, EventKey, KindName, Source, permission};
+use hive_core::id::{
+    AgentId, ExternalId, NodeId, RANDOM_BYTES, RunId, SessionId, TurnId, WorkspaceId,
+};
 use hive_core::name::RoleName;
 use hive_core::placement::{AccountRef, DialSetting, Placement, PlacementFields};
 use hive_core::spine::EndCause;
@@ -1232,6 +1236,8 @@ struct Recorder {
     seen: Mutex<Vec<String>>,
     /// Whether a send to it fails, as to a process whose input closed.
     deaf: bool,
+    /// Whether the next send to it fails, once, as a write that the system refuses.
+    refusing: AtomicBool,
     /// Where the lines of the latest process that it started or reached go.
     lines: Mutex<Option<Arc<dyn Lines>>>,
 }
@@ -1242,6 +1248,7 @@ impl Recorder {
             version: version.map(str::to_owned),
             seen: Mutex::default(),
             deaf: false,
+            refusing: AtomicBool::new(false),
             lines: Mutex::default(),
         })
     }
@@ -1252,6 +1259,7 @@ impl Recorder {
             version: version.map(str::to_owned),
             seen: Mutex::default(),
             deaf: true,
+            refusing: AtomicBool::new(false),
             lines: Mutex::default(),
         })
     }
@@ -1266,9 +1274,23 @@ impl Recorder {
 
     /// Writes a line as the latest process that it started or reached writes it.
     fn write(&self, line: &Value) {
-        let lines = self.lines.lock().unwrap().clone().unwrap();
-        lines.line(0, &serde_json::to_vec(line).unwrap());
+        write_to(&self.latest(), line);
     }
+
+    /// Where the lines of the latest process that it started or reached go.
+    fn latest(&self) -> Arc<dyn Lines> {
+        self.lines.lock().unwrap().clone().unwrap()
+    }
+
+    /// Makes the next send fail, once.
+    fn refuse_next(&self) {
+        self.refusing.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Writes a line as the process whose lines go to `lines` writes it.
+fn write_to(lines: &Arc<dyn Lines>, line: &Value) {
+    lines.line(0, &serde_json::to_vec(line).unwrap());
 }
 
 impl Spawn for Recorder {
@@ -1297,6 +1319,9 @@ impl Spawn for Recorder {
         self.see(format!("send {process} {line}"));
         if self.deaf {
             return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        if self.refusing.swap(false, Ordering::SeqCst) {
+            return Err(std::io::ErrorKind::Other.into());
         }
         Ok(())
     }
@@ -1394,15 +1419,44 @@ fn token(version: &str) -> Tested {
 }
 
 /// A control over a recording seam, in a scratch folder that holds a profile set up for Hive and
-/// a workspace, with the capabilities of a launched session that this part steers.
+/// a workspace, with the capabilities of a launched session that the third part steers.
 fn control(scratch: &Scratch, spawn: Arc<Recorder>) -> ClaudeControl {
-    control_over(scratch, spawn, program())
+    control_with(
+        scratch,
+        spawn,
+        &[Capability::FollowUp, Capability::Interrupt],
+    )
 }
 
-/// A control as [`control`] makes it, over this seam and this program.
-fn control_over(scratch: &Scratch, spawn: Arc<dyn Spawn>, program: PathBuf) -> ClaudeControl {
+/// A control as [`control`] makes it, whose declaration names these capabilities.
+fn control_with(
+    scratch: &Scratch,
+    spawn: Arc<Recorder>,
+    capabilities: &[Capability],
+) -> ClaudeControl {
+    control_over(scratch, spawn, program(), capabilities)
+}
+
+/// A control as [`control_with`] makes it, over this seam and this program.
+fn control_over(
+    scratch: &Scratch,
+    spawn: Arc<dyn Spawn>,
+    program: PathBuf,
+    capabilities: &[Capability],
+) -> ClaudeControl {
+    control_seeing(scratch, spawn, program, capabilities, Arc::new(Standing))
+}
+
+/// A control as [`control_over`] makes it, whose lines are observed in this context.
+fn control_seeing(
+    scratch: &Scratch,
+    spawn: Arc<dyn Spawn>,
+    program: PathBuf,
+    capabilities: &[Capability],
+    observing: Arc<dyn Observing>,
+) -> ClaudeControl {
     let mut declared = declaration();
-    for capability in [Capability::FollowUp, Capability::Interrupt] {
+    for &capability in capabilities {
         declared
             .capabilities
             .insert(capability, BTreeSet::from([AdapterLevel::Exec]));
@@ -1422,7 +1476,7 @@ fn control_over(scratch: &Scratch, spawn: Arc<dyn Spawn>, program: PathBuf) -> C
             definitions: Arc::new(NoRole),
             program,
             sessions: scratch.0.join("sessions"),
-            observing: Arc::new(Standing),
+            observing,
         },
     )
 }
@@ -2073,7 +2127,12 @@ fn a_launch_over_the_fake_harness_sends_the_brief_and_its_interrupt_is_answered(
         })
         .unwrap();
     let (spawn, heard) = KitSpawn::new(installed.folder().to_path_buf());
-    let control = control_over(&scratch, Arc::clone(&spawn) as Arc<dyn Spawn>, kit);
+    let control = control_over(
+        &scratch,
+        Arc::clone(&spawn) as Arc<dyn Spawn>,
+        kit,
+        &[Capability::FollowUp, Capability::Interrupt],
+    );
     let tested = token(VERSION);
     let mut launch = launch_in(&scratch);
     launch.brief = "Review the change.".into();
@@ -2296,4 +2355,480 @@ fn a_session_whose_init_names_another_tested_version_is_not_steered_with_its_tok
         Err(ControlError::Untested(_))
     ));
     assert_eq!(spawn.seen().len(), before);
+}
+
+/// A control that answers permissions and questions, with a session launched over the recording
+/// seam: the control, the seam, the token and the reach of the session.
+fn answering(scratch: &Scratch) -> (ClaudeControl, Arc<Recorder>, Tested, Reach) {
+    let spawn = Recorder::reporting(Some(VERSION));
+    let control = control_with(
+        scratch,
+        Arc::clone(&spawn),
+        &[Capability::AnswerPermission, Capability::AnswerQuestion],
+    );
+    let tested = token(VERSION);
+    let reach = control
+        .launch(launch_in(scratch), &tested, Arc::new(Nowhere))
+        .unwrap()
+        .reach;
+    (control, spawn, tested, reach)
+}
+
+/// The `can_use_tool` of the call `call` of the tool `tool`, under the request `request`.
+fn can_use(request: &str, tool: &str, call: &str, input: &Value) -> Value {
+    json!({
+        "type": "control_request",
+        "request_id": request,
+        "request": {
+            "subtype": "can_use_tool",
+            "tool_name": tool,
+            "input": input,
+            "permission_suggestions": [],
+            "tool_use_id": call,
+        },
+    })
+}
+
+/// A yes to a permission.
+fn yes(call: &str) -> Steer {
+    Steer::AnswerPermission {
+        request: id(call),
+        verdict: PermissionVerdict::Allow,
+    }
+}
+
+/// A no to a permission.
+fn no(call: &str) -> Steer {
+    Steer::AnswerPermission {
+        request: id(call),
+        verdict: PermissionVerdict::Deny,
+    }
+}
+
+/// An answer to a question.
+fn reply(call: &str, text: &str) -> Steer {
+    Steer::AnswerQuestion {
+        question: id(call),
+        text: text.into(),
+    }
+}
+
+/// A yes, a no and an answer each go to the request that waits under the id of its call, as the
+/// `control_response` under its `request_id`, and close it: a second answer to it sends nothing
+/// and is refused as `Gone`, as is an answer to a call that never asked and a question's answer to
+/// a request of another tool.
+#[test]
+fn an_answer_goes_to_the_request_of_its_call_and_closes_it() {
+    let scratch = Scratch::new("control-answer");
+    let (control, spawn, tested, reach) = answering(&scratch);
+    let command = json!({ "command": "cargo test", "description": "Run the tests" });
+    let questions = json!({ "questions": [{ "question": "Which branch?", "options": [] }] });
+    spawn.write(&can_use("req-1", "Bash", "toolu_1", &command));
+    spawn.write(&can_use("req-2", QUESTION_TOOL, "toolu_2", &questions));
+    spawn.write(&can_use("req-3", "Bash", "toolu_3", &command));
+    let before = spawn.seen().len();
+    control.steer(&reach, yes("toolu_1"), &tested).unwrap();
+    control
+        .steer(&reach, reply("toolu_2", "The release branch."), &tested)
+        .unwrap();
+    control.steer(&reach, no("toolu_3"), &tested).unwrap();
+    let lines: Vec<Value> = spawn.seen()[before..]
+        .iter()
+        .map(|seen| sent(seen))
+        .collect();
+    let answered: Vec<(&str, &str)> = lines
+        .iter()
+        .map(|line| {
+            (
+                line["response"]["request_id"].as_str().unwrap(),
+                line["response"]["response"]["behavior"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        answered,
+        [("req-1", "allow"), ("req-2", "allow"), ("req-3", "deny")],
+        "each answer goes under the request_id of its call: look at steer in crates/hive-claude/src/launch/control.rs"
+    );
+    assert_eq!(lines[0]["response"]["response"]["updatedInput"], command);
+    assert_eq!(
+        lines[1]["response"]["response"]["updatedInput"]["answers"],
+        json!({ "Which branch?": "The release branch." })
+    );
+    assert_eq!(lines[2]["response"]["response"]["message"], DENIED);
+
+    spawn.write(&can_use("req-4", "Bash", "toolu_4", &command));
+    let sent_before = spawn.seen().len();
+    for steer in [
+        yes("toolu_1"),
+        no("toolu_3"),
+        reply("toolu_2", "Again."),
+        yes("toolu_9"),
+        reply("toolu_4", "A question's answer to a permission."),
+    ] {
+        let said = format!("{steer:?}");
+        assert!(
+            matches!(
+                control.steer(&reach, steer, &tested),
+                Err(ControlError::Gone)
+            ),
+            "{said} answers no request that waits"
+        );
+    }
+    assert_eq!(
+        spawn.seen().len(),
+        sent_before,
+        "an answer to no request that waits sends nothing"
+    );
+    control.steer(&reach, yes("toolu_4"), &tested).unwrap();
+}
+
+/// The result of a call, its denial and the end of the turn close what waits, so that no answer
+/// goes to them; a reattach starts the session with nothing that waits, and the stream read again
+/// from its start opens again what it asks.
+#[test]
+fn what_the_session_closes_waits_no_longer_and_a_reattach_reads_it_again() {
+    let scratch = Scratch::new("control-closed");
+    let (control, spawn, tested, reach) = answering(&scratch);
+    let command = json!({ "command": "ls" });
+    for (request, call) in [
+        ("req-1", "toolu_1"),
+        ("req-2", "toolu_2"),
+        ("req-3", "toolu_3"),
+    ] {
+        spawn.write(&can_use(request, "Bash", call, &command));
+    }
+    spawn.write(&json!({
+        "type": "user",
+        "message": { "role": "user", "content": [
+            { "type": "tool_result", "tool_use_id": "toolu_1", "content": "a", "is_error": false },
+        ] },
+    }));
+    spawn.write(&json!({
+        "type": "system",
+        "subtype": "permission_denied",
+        "session_id": NEW,
+        "tool_name": "Bash",
+        "tool_use_id": "toolu_2",
+    }));
+    for call in ["toolu_1", "toolu_2"] {
+        assert!(
+            matches!(
+                control.steer(&reach, yes(call), &tested),
+                Err(ControlError::Gone)
+            ),
+            "{call} was closed by the session"
+        );
+    }
+    spawn.write(&result());
+    assert!(
+        matches!(
+            control.steer(&reach, yes("toolu_3"), &tested),
+            Err(ControlError::Gone)
+        ),
+        "the end of the turn closes what waits"
+    );
+
+    spawn.write(&can_use("req-5", "Bash", "toolu_5", &command));
+    control.reattach(&reach, Arc::new(Nowhere)).unwrap();
+    assert!(
+        matches!(
+            control.steer(&reach, yes("toolu_5"), &tested),
+            Err(ControlError::Gone)
+        ),
+        "a reattach starts with nothing that waits"
+    );
+    // The stream read again from its start.
+    spawn.write(&can_use("req-5", "Bash", "toolu_5", &command));
+    let before = spawn.seen().len();
+    control.steer(&reach, yes("toolu_5"), &tested).unwrap();
+    assert_eq!(
+        sent(&spawn.seen()[before])["response"]["request_id"],
+        "req-5"
+    );
+}
+
+/// Hive holds the launched session `NEW` with the call `toolu_1` of `Bash` open, and the request
+/// of its permission that the hook `PermissionRequest` opened before the harness asked.
+struct HookAsked;
+
+impl HookAsked {
+    fn tree() -> Tree {
+        let at = Timestamp::from_unix_millis(1_790_000_000_000).unwrap();
+        Tree::new(
+            RunId::new(at, [1; RANDOM_BYTES]),
+            AgentId::new(at, [2; RANDOM_BYTES]),
+            SessionId::derived(&harness(), None, &id(NEW)),
+        )
+    }
+}
+
+impl Known for HookAsked {
+    fn session(&self, harness_id: &ExternalId) -> Option<Tree> {
+        (harness_id.as_str() == NEW).then(Self::tree)
+    }
+
+    fn ended(&self, _: SessionId) -> Option<EndCause> {
+        None
+    }
+
+    fn started(&self, _: SessionId) -> bool {
+        true
+    }
+
+    fn standing(&self, session: SessionId) -> hive_adapter::Standing {
+        let tree = Self::tree();
+        if session != tree.session {
+            return hive_adapter::Standing::default();
+        }
+        let turn = TurnId::derived(tree.session, &id(OLD));
+        hive_adapter::Standing::new(
+            vec![OpenCall::new(
+                Some(id("toolu_1")),
+                id("Bash"),
+                tree.agent,
+                turn,
+            )],
+            vec![OpenRequest::new(id("Bash"), tree.agent, turn)],
+        )
+    }
+}
+
+/// The context of the tests, in which Hive holds what [`HookAsked`] holds.
+struct HookAskedFirst;
+
+impl Observing for HookAskedFirst {
+    fn with(&self, observe: &mut dyn FnMut(&Cx<'_>)) {
+        let at = Timestamp::from_unix_millis(1_790_000_000_000).unwrap();
+        let clock = SimulatedClock::new(at);
+        let entropy = SeededEntropy::new(7);
+        observe(&Cx::new(
+            NodeId::new(at, [7; RANDOM_BYTES]),
+            &clock,
+            &entropy,
+            &HookAsked,
+        ));
+    }
+}
+
+/// A sink that answers yes to each request of a permission as soon as it takes it, through the
+/// control and under the reach that it is given, and keeps what it took and how each answer went.
+#[derive(Default)]
+struct AnswersAtOnce {
+    to: Mutex<Option<(Weak<ClaudeControl>, Reach, Tested)>>,
+    kept: Mutex<Vec<Observed>>,
+    answers: Mutex<Vec<Result<(), String>>>,
+}
+
+impl Sink for AnswersAtOnce {
+    fn take(&self, observed: Observed) {
+        let to = self.to.lock().unwrap().clone();
+        if let Some((control, reach, tested)) = to {
+            let control = control.upgrade().unwrap();
+            for event in &observed.events {
+                if let Data::PermissionRequested(requested) = &event.data {
+                    let call = requested.harness_id.as_ref().unwrap().as_str();
+                    let answer = control.steer(&reach, yes(call), &tested);
+                    self.answers
+                        .lock()
+                        .unwrap()
+                        .push(answer.map_err(|error| format!("{error:?}")));
+                }
+            }
+        }
+        self.kept.lock().unwrap().push(observed);
+    }
+}
+
+/// T130 as amended: where the hook `PermissionRequest` asked for the call first, the stream still
+/// opens its own request, keyed by the call's `tool_use_id` as the hooks key it, and opens it only
+/// once the control holds it: an answer given the moment the request is taken goes back to the
+/// session under the `request_id` that the stream named. The call is released, and nothing is
+/// left waiting.
+#[test]
+fn the_stream_opens_its_keyed_request_though_the_hook_asked_first_and_its_answer_is_never_early() {
+    let scratch = Scratch::new("control-keyed");
+    let spawn = Recorder::reporting(Some(VERSION));
+    let control = Arc::new(control_seeing(
+        &scratch,
+        Arc::clone(&spawn) as Arc<dyn Spawn>,
+        program(),
+        &[Capability::AnswerPermission],
+        Arc::new(HookAskedFirst),
+    ));
+    let tested = token(VERSION);
+    let sink = Arc::new(AnswersAtOnce::default());
+    let reach = control
+        .launch(
+            launch_in(&scratch),
+            &tested,
+            Arc::clone(&sink) as Arc<dyn Sink>,
+        )
+        .unwrap()
+        .reach;
+    *sink.to.lock().unwrap() = Some((Arc::downgrade(&control), reach.clone(), tested.clone()));
+    let before = spawn.seen().len();
+    spawn.write(&can_use(
+        "req-1",
+        "Bash",
+        "toolu_1",
+        &json!({ "command": "cargo test" }),
+    ));
+    {
+        let kept = sink.kept.lock().unwrap();
+        let [observed] = &kept[..] else {
+            panic!("one line taken: {kept:?}");
+        };
+        let [event] = &observed.events[..] else {
+            panic!("the stream opens its request: {observed:?}");
+        };
+        let Data::PermissionRequested(requested) = &event.data else {
+            panic!("a request: {event:?}");
+        };
+        assert_eq!(
+            requested.harness_id.as_ref().map(ExternalId::as_str),
+            Some("toolu_1")
+        );
+        assert_eq!(
+            event.id,
+            EventId::derived(&EventKey {
+                session: HookAsked::tree().session,
+                kind: KindName::of::<permission::Requested>(),
+                harness_id: id("toolu_1"),
+            }),
+            "keyed by the call, as the hooks key it"
+        );
+        assert_eq!(observed.skipped, []);
+    }
+    assert_eq!(
+        *sink.answers.lock().unwrap(),
+        [Ok(())],
+        "the control holds the request before its event is taken: look at Reader::line in crates/hive-claude/src/launch/control.rs"
+    );
+    let answered = sent(&spawn.seen()[before]);
+    assert_eq!(answered["response"]["request_id"], "req-1");
+    assert_eq!(answered["response"]["response"]["behavior"], "allow");
+    assert!(
+        matches!(
+            control.steer(&reach, yes("toolu_1"), &tested),
+            Err(ControlError::Gone)
+        ),
+        "the answer released the call, and nothing waits"
+    );
+}
+
+/// The id of another session, which a second launch on the same control names.
+const OTHER: &str = "3c9a6b2e-8f14-4d07-b5e2-9a1c7d3f0e64";
+
+/// An answer reaches only the requests of its own session: with two sessions launched on one
+/// control, a yes that names a call waiting in the first, under the reach of the second, sends
+/// nothing and is `Gone`, and under the reach of the first it is sent.
+#[test]
+fn an_answer_reaches_only_the_requests_of_its_own_session() {
+    let scratch = Scratch::new("control-two-sessions");
+    let (control, spawn, tested, first) = answering(&scratch);
+    let of_first = spawn.latest();
+    let mut launch = launch_in(&scratch);
+    launch.harness_id = Some(id(OTHER));
+    let second = control
+        .launch(launch, &tested, Arc::new(Nowhere))
+        .unwrap()
+        .reach;
+    write_to(
+        &of_first,
+        &can_use("req-1", "Bash", "toolu_1", &json!({ "command": "ls" })),
+    );
+    let before = spawn.seen().len();
+    assert!(
+        matches!(
+            control.steer(&second, yes("toolu_1"), &tested),
+            Err(ControlError::Gone)
+        ),
+        "the call waits in another session: look at take in crates/hive-claude/src/launch/control.rs"
+    );
+    assert_eq!(
+        spawn.seen().len(),
+        before,
+        "an answer under the reach of another session sends nothing"
+    );
+    control.steer(&first, yes("toolu_1"), &tested).unwrap();
+    assert_eq!(
+        sent(&spawn.seen()[before])["response"]["request_id"],
+        "req-1"
+    );
+}
+
+/// Where the line of an answer does not reach the session, the answer fails and its request
+/// waits again: a second answer goes out under the same `request_id`.
+#[test]
+fn an_answer_whose_line_fails_leaves_its_request_waiting() {
+    let scratch = Scratch::new("control-answer-fails");
+    let (control, spawn, tested, reach) = answering(&scratch);
+    spawn.write(&can_use(
+        "req-1",
+        "Bash",
+        "toolu_1",
+        &json!({ "command": "ls" }),
+    ));
+    spawn.refuse_next();
+    let failed = control.steer(&reach, no("toolu_1"), &tested);
+    assert!(
+        matches!(failed, Err(ControlError::Harness(_))),
+        "{failed:?}"
+    );
+    let before = spawn.seen().len();
+    control.steer(&reach, yes("toolu_1"), &tested).expect(
+        "the request waits again: look at answer in crates/hive-claude/src/launch/control.rs",
+    );
+    let again = sent(&spawn.seen()[before]);
+    assert_eq!(again["response"]["request_id"], "req-1");
+    assert_eq!(again["response"]["response"]["behavior"], "allow");
+}
+
+/// A stop drops what waits in the session, the harness's cancel takes back the request under its
+/// `request_id`, and a request without its input waits for no answer: an answer to any of them
+/// sends nothing and is `Gone`, while what still waits is answered.
+#[test]
+fn a_stop_a_cancel_and_a_request_without_its_input_leave_nothing_to_answer() {
+    let scratch = Scratch::new("control-dropped");
+    let (control, spawn, tested, reach) = answering(&scratch);
+    let command = json!({ "command": "ls" });
+    spawn.write(&can_use("req-1", "Bash", "toolu_1", &command));
+    spawn.write(&can_use("req-2", "Bash", "toolu_2", &command));
+    let mut bare = can_use("req-3", "Bash", "toolu_3", &command);
+    bare["request"].as_object_mut().unwrap().remove("input");
+    spawn.write(&bare);
+    spawn.write(&json!({ "type": "control_cancel_request", "request_id": "req-1" }));
+    let before = spawn.seen().len();
+    for call in ["toolu_1", "toolu_3"] {
+        assert!(
+            matches!(
+                control.steer(&reach, yes(call), &tested),
+                Err(ControlError::Gone)
+            ),
+            "{call} waits for no answer"
+        );
+    }
+    assert_eq!(spawn.seen().len(), before, "nothing is sent");
+    control.steer(&reach, yes("toolu_2"), &tested).unwrap();
+    assert_eq!(
+        sent(&spawn.seen()[before])["response"]["request_id"],
+        "req-2"
+    );
+
+    spawn.write(&can_use("req-4", "Bash", "toolu_4", &command));
+    control.stop(&reach, &tested).unwrap();
+    let stopped = spawn.seen().len();
+    assert!(
+        matches!(
+            control.steer(&reach, yes("toolu_4"), &tested),
+            Err(ControlError::Gone)
+        ),
+        "a stop drops what waits: look at stop in crates/hive-claude/src/launch/control.rs"
+    );
+    assert_eq!(
+        spawn.seen().len(),
+        stopped,
+        "nothing is sent after the stop"
+    );
 }
