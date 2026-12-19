@@ -45,6 +45,7 @@ use super::cost::CostTable;
 use super::door::{CodeView, Credential, OpenRequest};
 use super::error::{ErrorCode, Problem};
 use super::findings::FindingPage;
+use super::launch::{LaunchBody, PromptBody};
 use super::live::{EventItem, EventPage, FRAMES, FrameKind};
 use super::query::{
     AgentsQuery, BadParameter, CostQuery, EventsQuery, FindingsQuery, FromPairs, LiveQuery,
@@ -273,8 +274,8 @@ const COMMAND: &[ErrorCode] = &[
     ErrorCode::CommandConflict,
     ErrorCode::CommandRefused,
 ];
-/// What a command on one handle can be refused with: those of every command, and a handle that
-/// names nothing.
+/// What a command on one handle or one session can be refused with: those of every command, and a
+/// handle or an id of the path that names nothing.
 const COMMAND_ON_ONE: &[ErrorCode] = &[
     ErrorCode::BadParameter,
     ErrorCode::NotFound,
@@ -430,6 +431,58 @@ pub const ROUTES: &[Route] = &[
         answer: Answer::Json(schema::<One<SessionView>>),
         errors: ONE,
         summary: "One session, with its state, its cache and its totals.",
+    },
+    Route {
+        id: "sessions.launch",
+        method: Method::Post,
+        path: "/v1/sessions",
+        resource: Resource::Sessions,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<NoQuery>(),
+        request: Some(schema::<LaunchBody>),
+        answer: Answer::Accepted,
+        errors: COMMAND,
+        summary: "Launches a session of a new agent with a brief, placed by the router, and records it as session.launched. While the installation's setting steer is off, it is refused 422 command_refused, which names the setting.",
+    },
+    Route {
+        id: "sessions.prompt",
+        method: Method::Post,
+        path: "/v1/sessions/{session}/prompt",
+        resource: Resource::Sessions,
+        takes: Takes::Credential,
+        path_params: &[SESSION],
+        query: Query::of::<NoQuery>(),
+        request: Some(schema::<PromptBody>),
+        answer: Answer::Accepted,
+        errors: COMMAND_ON_ONE,
+        summary: "Sends a follow-up prompt into a live session that Hive launched, and records it as session.prompted. While the installation's setting steer is off, it is refused 422 command_refused, which names the setting.",
+    },
+    Route {
+        id: "sessions.interrupt",
+        method: Method::Post,
+        path: "/v1/sessions/{session}/interrupt",
+        resource: Resource::Sessions,
+        takes: Takes::Credential,
+        path_params: &[SESSION],
+        query: Query::of::<NoQuery>(),
+        request: None,
+        answer: Answer::Accepted,
+        errors: COMMAND_ON_ONE,
+        summary: "Interrupts the turn of a live session that Hive launched, which then waits for its next prompt, and records it as session.interrupted. While the installation's setting steer is off, it is refused 422 command_refused, which names the setting.",
+    },
+    Route {
+        id: "sessions.stop",
+        method: Method::Post,
+        path: "/v1/sessions/{session}/stop",
+        resource: Resource::Sessions,
+        takes: Takes::Credential,
+        path_params: &[SESSION],
+        query: Query::of::<NoQuery>(),
+        request: None,
+        answer: Answer::Accepted,
+        errors: COMMAND_ON_ONE,
+        summary: "Stops a live session that Hive launched, with the whole tree of its processes, and records it as session.ended with the end stopped. While the installation's setting steer is off, it is refused 422 command_refused, which names the setting.",
     },
     Route {
         id: "events.list",
@@ -841,6 +894,14 @@ mod tests {
         ("agents.uses", "GET", "/v1/agents/{agent}/uses"),
         ("sessions.list", "GET", "/v1/sessions"),
         ("sessions.get", "GET", "/v1/sessions/{session}"),
+        ("sessions.launch", "POST", "/v1/sessions"),
+        ("sessions.prompt", "POST", "/v1/sessions/{session}/prompt"),
+        (
+            "sessions.interrupt",
+            "POST",
+            "/v1/sessions/{session}/interrupt",
+        ),
+        ("sessions.stop", "POST", "/v1/sessions/{session}/stop"),
         ("events.list", "GET", "/v1/events"),
         ("events.live", "GET", "/v1/events/live"),
         ("events.get", "GET", "/v1/events/{event}"),
@@ -862,9 +923,13 @@ mod tests {
         ("open.redeem", "POST", "/v1/open"),
     ];
 
-    /// The routes that take a `POST`: the commands of the vault, behind the switch of phase 2, and
-    /// the two of the door.
+    /// The routes that take a `POST`: the commands of a session, behind the setting steer, the
+    /// commands of the vault, behind the switch of phase 2, and the two of the door.
     const POSTS: &[&str] = &[
+        "sessions.launch",
+        "sessions.prompt",
+        "sessions.interrupt",
+        "sessions.stop",
         "secrets.store",
         "secrets.rotated",
         "secrets.scope",
