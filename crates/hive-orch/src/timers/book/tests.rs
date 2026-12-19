@@ -258,7 +258,7 @@ fn group() -> Group {
 }
 
 /// The place of the timer of the number `n` in the tests of the fold: of no place, at the run, at
-/// the agent alone, at the session, or at a run of another group.
+/// the agent alone, which never folds, at the session, or at a run of another group.
 fn place_of(n: u8) -> Place {
     match n % 5 {
         0 => Place::default(),
@@ -289,9 +289,10 @@ fn number(timer_id: TimerId) -> u8 {
         .expect("a timer of the tests")
 }
 
-/// Whether the place of the timer of the number `n` is of [`group`].
+/// Whether the place of the timer of the number `n` is of [`group`] and folds with it: at its run
+/// or at its session, and not at its agent alone.
 fn of_group(n: u8) -> bool {
-    matches!(n % 5, 1..=3)
+    matches!(n % 5, 1 | 3)
 }
 
 /// A book of each kind that took the events of a log at the places of [`place_of`].
@@ -309,9 +310,9 @@ fn books(events: &[Arrival]) -> [Book; 2] {
 proptest! {
     #![proptest_config(hive_core::strategy::config())]
 
-    /// A book forgets every timer that stands at a run, an agent or a session of a group that
-    /// folds, and only those, and once the events of the group come back, in any order, it is the
-    /// book that never folded.
+    /// A book forgets every timer that stands at a run or a session of a group that folds, and
+    /// only those: a timer at an agent alone stays. Once the events that the group brings back
+    /// come, those of its runs and of its sessions, in any order, it is the book that never folded.
     #[test]
     fn a_group_that_folds_and_comes_back_leaves_the_book_as_it_was(
         (events, back) in log().prop_flat_map(|events| {
@@ -348,8 +349,8 @@ proptest! {
 
     /// Of the timers of no place, a bounded book shows what the scheduler reads as the book that
     /// keeps every timer does, after each event of a log in its order, where the sets of a timer
-    /// come before its end and a timer ends once, as the drive writes them: the live timers, the next due time, whether a
-    /// timer that it holds has ended, and the latest firing of the job. It holds no more than its
+    /// come before its end and a timer ends once, as the drive writes them: the live timers, the
+    /// next due time, whether a timer that it holds has ended, and the latest firing of the job. It holds no more than its
     /// live timers, the timer whose end came last and that of the latest firing.
     #[test]
     fn a_bounded_book_shows_what_the_scheduler_reads_and_keeps_two_ended_timers(events in log()) {
@@ -361,7 +362,9 @@ proptest! {
         // cancelling takes the place of its firing, and the firing that a bounded book let go for
         // it does not come back.
         let mut ended = BTreeSet::new();
-        events.retain(|(_, _, record)| matches!(record, Record::Set(_)) || ended.insert(record.timer()));
+        events.retain(|(_, _, record)| {
+            matches!(record, Record::Set(_)) || ended.insert(record.timer())
+        });
         let (mut whole, mut bounded) = (Book::new(), Book::bounded());
         for (when, id, record) in events {
             whole.take(when, Place::default(), id, record.clone());
@@ -372,7 +375,9 @@ proptest! {
                 prop_assert_eq!(bounded.ended(held), whole.ended(held));
                 prop_assert_eq!(bounded.entry(held), whole.entry(held));
             }
-            let latest = |book: &Book| book.fired(&job()).iter().map(|(_, fired)| fired.began).max();
+            let latest = |book: &Book| {
+                book.fired(&job()).iter().map(|(_, fired)| fired.began).max()
+            };
             prop_assert_eq!(latest(&bounded), latest(&whole));
             let ended = bounded.timers().iter().filter(|held| bounded.ended(**held)).count();
             prop_assert!(ended <= 2, "{:?}", bounded);

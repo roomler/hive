@@ -18,7 +18,7 @@ use super::book::Book;
 use super::drive::{Answer, Done, Driver, Run, Runner};
 use super::plan::{self, Firing, Want, Wish};
 use super::port::{Over, Port, Sources, turn};
-use super::record::{JobName, Place, TimerId, TimerOutcome};
+use super::record::{JobName, Place, TimerId, TimerKey, TimerOutcome};
 use super::when::{Daily, JobZone, When};
 
 /// One minute, in milliseconds.
@@ -117,8 +117,9 @@ impl Port for Faulty {
     }
 }
 
-/// A daemon of the simulated clock: its book, which keeps what stands as the daemon's does, its store, its driver, the time, and the source of
-/// randomness of its start, which goes on from turn to turn as the daemon's does.
+/// A daemon of the simulated clock: its book, which keeps what stands as the daemon's does, its
+/// store, its driver, the time, and the source of randomness of its start, which goes on from turn
+/// to turn as the daemon's does.
 struct Daemon {
     book: Book,
     port: Faulty,
@@ -507,4 +508,35 @@ fn a_year_of_timers_runs_within_a_minute_across_two_changes_of_summer_time() {
     assert_eq!(daemon.book.twice(), 0);
     assert!(held <= 2 * 3, "the book held {held} timers");
     assert!(daemon.whole().timers().len() > 365 * 288);
+    // A book read again from the log, as at a start, holds what the live book holds.
+    let mut again = Book::bounded();
+    catch_up(&mut again, &daemon.port.over.store.reader(), None).expect("the store is read");
+    assert_eq!(again, daemon.book);
+}
+
+/// Two timers of no place of one job cancelled in one look leave the flight once the bounded book
+/// took their ends, though the book let the first go as the second ended: the driver keeps no id
+/// that the book no longer holds.
+#[test]
+fn a_timer_that_the_bounded_book_let_go_leaves_the_flight() {
+    let wish = |key: &str| Wish {
+        place: Place::default(),
+        key: Some(key.parse::<TimerKey>().expect("a key")),
+        due: at(24 * 60 * MINUTE),
+    };
+    let mut jobs = Fixed(vec![(
+        job("these"),
+        Want::These(vec![wish("a"), wish("b")]),
+    )]);
+    let mut daemon = Daemon::at(at(0));
+    daemon.turn(&mut jobs);
+    assert_eq!(daemon.book.live().len(), 2);
+    let mut off = Fixed(vec![(job("these"), Want::Off)]);
+    daemon.moved(MINUTE);
+    daemon.turn(&mut off);
+    assert_eq!(daemon.book.live().len(), 0);
+    assert_eq!(daemon.book.timers().len(), 1, "{:?}", daemon.book);
+    daemon.moved(MINUTE);
+    daemon.turn(&mut off);
+    assert_eq!(daemon.driver.in_flight_now(), []);
 }
