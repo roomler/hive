@@ -461,7 +461,8 @@ impl Vault {
     /// until a later check reads it. Under a key that stays, a handle whose value does not read
     /// keeps the prints that it had. The values are read and the key is made outside the lock,
     /// which is then taken to write the prints and the records; where another command changed the
-    /// prints in the meantime, nothing is written, and the check says [`VaultError::Busy`].
+    /// prints in the meantime, or switched a record that the check read to another entry, as a
+    /// rotation does, nothing is written, and the check says [`VaultError::Busy`].
     pub fn check(&self) -> Result<Vec<Checked>, VaultError> {
         let book = self.book()?;
         let before = self.known_if_read()?;
@@ -493,6 +494,18 @@ impl Vault {
         if now != before {
             return Err(VaultError::Busy);
         }
+        // A record that another command switched to a new entry since the book was read, as a
+        // rotation from another opening does, holds a value that the check did not read: its
+        // prints would be those of the value before alone.
+        let mut current = self.book()?;
+        let moved = book
+            .records()
+            .iter()
+            .filter(|record| record.node == self.node && record.guard == Guard::Guarded)
+            .any(|record| current.get(&record.handle).map(|now| &now.mark) != Some(&record.mark));
+        if moved {
+            return Err(VaultError::Busy);
+        }
         let mut known = match now {
             Some(known) if known.key() == Some(id) => known,
             _ => Known::under(id),
@@ -501,14 +514,13 @@ impl Vault {
             known.put(&handle, prints);
         }
         self.write_known(&known, &lock)?;
-        let mut book = self.book()?;
-        for record in book.records().to_vec() {
+        for record in current.records().to_vec() {
             if record.node == self.node && record.guard == Guard::Guarded {
                 let seen = known.sees(&record.handle);
-                book.put(Record { seen, ..record });
+                current.put(Record { seen, ..record });
             }
         }
-        self.write_book(&book, &lock)?;
+        self.write_book(&current, &lock)?;
         Ok(checked)
     }
 

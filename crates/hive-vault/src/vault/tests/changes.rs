@@ -3,6 +3,7 @@
 //! back. The store is the test's own, in memory, and the values are the kit's canary values.
 
 use super::*;
+use crate::matcher::Form;
 use crate::vault::Change;
 
 /// A vault in the folder `root` over a store of `kept` that runs `meanwhile` at its first write
@@ -46,8 +47,9 @@ fn delivered(vault: &Vault, handle: &Handle) -> Vec<u8> {
 }
 
 /// A rotation stores the new value under an entry of its own and switches the record to it: a new
-/// mark, `seen` off and the time of the rotation, with the backend, the delivery and the scope
-/// kept. The entry before stays until the change is done, and is then removed.
+/// mark, `seen` on, as the matcher holds the prints of the new value, and the time of the
+/// rotation, with the backend, the delivery and the scope kept. The entry before and the prints of
+/// the value before stay until the change is done, and then go (decision T134).
 #[test]
 fn a_rotation_switches_the_record_and_keeps_the_entry_before_until_done() {
     let kit = kit("rotate");
@@ -62,15 +64,13 @@ fn a_rotation_switches_the_record_and_keeps_the_entry_before_until_done() {
     let value = Secret::new(kit.canary.values()[1].clone());
     let change = kit.vault.rotate(&handle, value).unwrap();
     let after = kit.vault.record(&handle).unwrap().unwrap();
-    assert_eq!(
-        change,
-        Change::Rotated {
-            before: before.clone(),
-            after: after.clone()
-        }
-    );
+    assert!(matches!(
+        &change,
+        Change::Rotated { before: was, after: is, printed: Some(_) }
+            if was == &before && is == &after
+    ));
     assert_ne!(after.mark, before.mark, "a rotation writes over its entry");
-    assert!(!after.seen);
+    assert!(after.seen);
     assert!(after.rotated.is_some());
     assert_eq!(
         (&after.backend, &after.delivery, &after.scope, &after.stored),
@@ -90,12 +90,28 @@ fn a_rotation_switches_the_record_and_keeps_the_entry_before_until_done() {
         ])
     );
     assert_eq!(delivered(&kit.vault, &handle), kit.canary.values()[1]);
+    let both = [
+        text_of(&kit.canary.values()[0]),
+        text_of(&kit.canary.values()[1]),
+    ];
+    for text in &both {
+        assert_eq!(
+            found(&kit.vault, text),
+            core::slice::from_ref(&handle),
+            "the matcher hides the value before and the new value until the rotation is done"
+        );
+    }
     kit.vault.done(change).unwrap();
     assert_eq!(
         entries(&kit.kept),
         BTreeMap::from([(new, kit.canary.values()[1].clone())]),
         "the entry before stays once the rotation is done"
     );
+    assert!(
+        found(&kit.vault, &both[0]).is_empty(),
+        "the prints before stay"
+    );
+    assert_eq!(found(&kit.vault, &both[1]), [handle]);
 }
 
 /// A rotation holds no lock while its store may ask the person (decision T88): another command
@@ -313,10 +329,20 @@ fn a_new_scope_and_a_removal_hold_from_the_next_use() {
         entries(&kit.kept).contains_key(&entry),
         "a removal removes its entry before it is done"
     );
+    let text = text_of(&kit.canary.values()[0]);
+    assert_eq!(
+        found(&kit.vault, &text),
+        core::slice::from_ref(&handle),
+        "the prints of a removed handle stay until the removal is done"
+    );
     kit.vault.done(change).unwrap();
     assert!(
         entries(&kit.kept).is_empty(),
         "a removal that is done keeps its entry"
+    );
+    assert!(
+        found(&kit.vault, &text).is_empty(),
+        "the prints of a removed handle stay once the removal is done"
     );
 }
 
@@ -344,6 +370,47 @@ fn a_change_that_the_daemon_refused_is_taken_back() {
     }
     assert_eq!((kit.vault.records().unwrap(), entries(&kit.kept)), start);
     assert_eq!(delivered(&kit.vault, &kept), kit.canary.values()[0]);
+    let values = kit.canary.values();
+    assert_eq!(
+        found(&kit.vault, &text_of(&values[0])),
+        core::slice::from_ref(&kept),
+        "an undo of a rotation leaves the prints of the value before"
+    );
+    for value in &values[1..3] {
+        assert!(
+            found(&kit.vault, &text_of(value)).is_empty(),
+            "an undo leaves the prints of a value it took back"
+        );
+    }
+}
+
+/// A rotation taken back after a check took the prints anew under a new key, which then hold the
+/// new value alone, brings its record back unseen: the matcher stays closed until the next check
+/// takes the prints of the value before again (decision T134).
+#[test]
+fn an_undo_of_a_rotation_whose_prints_were_taken_anew_closes_the_matcher_until_check() {
+    let kit = kit("undo-rekeyed");
+    let handle = kit.add("acme/rekeyed", Delivery::Environment, everything(), 0);
+    let values = kit.canary.values();
+    let value = Secret::new(values[1].clone());
+    let rotated = kit.vault.rotate(&handle, value).unwrap();
+    kit.take(&kit.key_entry()).unwrap();
+    kit.vault.check().unwrap();
+    assert!(found(&kit.vault, &text_of(&values[0])).is_empty());
+    kit.vault.undo(rotated).unwrap();
+    let record = kit.vault.record(&handle).unwrap().unwrap();
+    assert!(!record.seen, "the value before comes back unseen");
+    assert_eq!(
+        kit.vault.matcher().err(),
+        Some(VaultError::Matcher("a guarded value has no fingerprints")),
+        "a matcher is made without the prints of the value before: Vault::undo"
+    );
+    kit.vault.check().unwrap();
+    assert_eq!(
+        found(&kit.vault, &text_of(&values[0])),
+        core::slice::from_ref(&handle)
+    );
+    assert!(found(&kit.vault, &text_of(&values[1])).is_empty());
 }
 
 /// A change that another command changed again before it was taken back is left to the other:
@@ -404,4 +471,406 @@ fn an_entry_that_the_store_does_not_remove_is_said() {
     };
     assert_eq!(entry, new);
     assert_eq!(vault.record(&stays).unwrap(), None);
+}
+
+/// The slot of what a test runs meanwhile, which it arms after it opened its vault.
+type Slot = Arc<Mutex<Option<Meanwhile>>>;
+
+/// Files that run what is armed in their slot once, at the first read of the file named `at`.
+struct Reading {
+    at: &'static str,
+    slot: Slot,
+}
+
+impl Files for Reading {
+    fn folder(&self, path: &Path) -> std::io::Result<()> {
+        PlainFiles.folder(path)
+    }
+
+    fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        PlainFiles.write(path, bytes)
+    }
+
+    fn create(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        PlainFiles.create(path, bytes)
+    }
+
+    fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        if path.file_name().is_some_and(|name| name == self.at) {
+            let meanwhile = self.slot.lock().unwrap().take();
+            if let Some(meanwhile) = meanwhile {
+                meanwhile();
+            }
+        }
+        PlainFiles.read(path)
+    }
+
+    fn remove(&self, path: &Path) -> std::io::Result<()> {
+        PlainFiles.remove(path)
+    }
+
+    fn list(&self, folder: &Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+        PlainFiles.list(folder)
+    }
+}
+
+/// Files whose write of the file named `at` fails while `armed` holds, as a full disk would.
+struct Full {
+    at: &'static str,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Files for Full {
+    fn folder(&self, path: &Path) -> std::io::Result<()> {
+        PlainFiles.folder(path)
+    }
+
+    fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        if self.armed.load(Ordering::SeqCst) && path.file_name().is_some_and(|name| name == self.at)
+        {
+            return Err(std::io::Error::other("the disk of the test is full"));
+        }
+        PlainFiles.write(path, bytes)
+    }
+
+    fn create(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        PlainFiles.create(path, bytes)
+    }
+
+    fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        PlainFiles.read(path)
+    }
+
+    fn remove(&self, path: &Path) -> std::io::Result<()> {
+        PlainFiles.remove(path)
+    }
+
+    fn list(&self, folder: &Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+        PlainFiles.list(folder)
+    }
+}
+
+/// A store that runs what is armed in its slot once, when the key of the matcher is read, as a
+/// store that asks the person before it gives the key.
+struct KeyAsking {
+    kept: Arc<Kept>,
+    slot: Slot,
+}
+
+impl Backend for KeyAsking {
+    fn kind(&self) -> BackendKind {
+        BackendKind::System
+    }
+
+    fn most(&self) -> usize {
+        MOST
+    }
+
+    fn put(&self, entry: &EntryName, value: &Secret) -> Result<(), BackendError> {
+        Shared(Arc::clone(&self.kept)).put(entry, value)
+    }
+
+    fn get(&self, entry: &EntryName) -> Result<Secret, BackendError> {
+        if entry.handle().is_none() {
+            let meanwhile = self.slot.lock().unwrap().take();
+            if let Some(meanwhile) = meanwhile {
+                meanwhile();
+            }
+        }
+        Shared(Arc::clone(&self.kept)).get(entry)
+    }
+
+    fn remove(&self, entry: &EntryName) -> Result<(), BackendError> {
+        Shared(Arc::clone(&self.kept)).remove(entry)
+    }
+}
+
+/// A check reads the book and then the prints. A rotation from another opening that lands between
+/// the two reads switches a record that the check read to a value that the check never read: the
+/// check says that the vault is busy and writes nothing, and the matcher keeps finding the new
+/// value (decision T139).
+#[test]
+fn a_check_that_a_rotation_overtakes_says_busy_and_the_matcher_finds_the_new_value() {
+    let scratch = Scratch::new("check-overtaken");
+    let kept = Arc::new(Kept::default());
+    let root = scratch.folder().root().to_path_buf();
+    let canary = Canary::new(SEED, 2);
+    let overtaken = handle("acme/overtaken");
+    let first = plain(&root, &kept, 5);
+    first
+        .add(adding(&overtaken), Secret::new(canary.values()[0].clone()))
+        .unwrap();
+    let slot: Slot = Arc::new(Mutex::new(None));
+    let files = Reading {
+        at: "known.json",
+        slot: Arc::clone(&slot),
+    };
+    let checking = opened(
+        &root,
+        Box::new(Shared(Arc::clone(&kept))),
+        Arc::new(files),
+        7,
+    );
+    let pending: Arc<Mutex<Option<Change>>> = Arc::new(Mutex::new(None));
+    {
+        let (root, kept, overtaken, pending) = (
+            root.clone(),
+            Arc::clone(&kept),
+            overtaken.clone(),
+            Arc::clone(&pending),
+        );
+        let new = canary.values()[1].clone();
+        *slot.lock().unwrap() = Some(Box::new(move || {
+            let other = plain(&root, &kept, 6);
+            let rotated = other.rotate(&overtaken, Secret::new(new)).unwrap();
+            *pending.lock().unwrap() = Some(rotated);
+        }));
+    }
+    assert_eq!(
+        checking.check().err(),
+        Some(VaultError::Busy),
+        "a check writes the prints of a value that a rotation replaced: Vault::check"
+    );
+    let rotated = pending.lock().unwrap().take().expect("the rotation ran");
+    assert!(first.record(&overtaken).unwrap().unwrap().seen);
+    assert_eq!(
+        found(&first, &text_of(&canary.values()[1])),
+        core::slice::from_ref(&overtaken)
+    );
+    first.done(rotated).unwrap();
+    checking.check().unwrap();
+    assert_eq!(
+        found(&first, &text_of(&canary.values()[1])),
+        core::slice::from_ref(&overtaken)
+    );
+    assert!(found(&first, &text_of(&canary.values()[0])).is_empty());
+}
+
+/// A rotation to a value that shares prints with the value before, as `abcdefghijkl` and
+/// `1bcdefghijkl` share those of base64 at the offset of one byte, taken back: each print of the
+/// new value is taken out once, so every print of the value before stays, and the matcher finds
+/// each of its forms.
+#[test]
+fn an_undo_keeps_each_print_that_the_value_before_shares_with_the_new_value() {
+    let kit = kit("undo-shared");
+    let shared = handle("acme/shared");
+    let old = b"abcdefghijkl".to_vec();
+    kit.vault
+        .add(adding(&shared), Secret::new(old.clone()))
+        .unwrap();
+    let before = kit.vault.known().unwrap().prints().to_vec();
+    assert_eq!(before.len(), Form::ALL.len());
+    let new = Secret::new(b"1bcdefghijkl".to_vec());
+    let rotated = kit.vault.rotate(&shared, new).unwrap();
+    let joined = kit.vault.known().unwrap().prints().to_vec();
+    assert!(
+        before
+            .iter()
+            .any(|print| joined.iter().filter(|other| *other == print).count() > 1),
+        "the two values share a print"
+    );
+    kit.vault.undo(rotated).unwrap();
+    assert!(kit.vault.record(&shared).unwrap().unwrap().seen);
+    assert_eq!(
+        kit.vault.known().unwrap().prints(),
+        before.as_slice(),
+        "an undo takes a print that the value before shares: Vault::undo"
+    );
+    for form in Form::ALL {
+        assert_eq!(
+            found(&kit.vault, &text_of(&form.encode(&old))),
+            core::slice::from_ref(&shared),
+            "{form:?}"
+        );
+    }
+}
+
+/// A rotation reads the key of the matcher outside the lock, as a store may ask the person for it
+/// (decision T88): another command takes the lock while the key is read.
+#[test]
+fn a_rotation_reads_the_key_of_the_matcher_outside_the_lock() {
+    let scratch = Scratch::new("rotate-key-read");
+    let kept = Arc::new(Kept::default());
+    let folder = scratch.folder();
+    let canary = Canary::new(SEED, 2);
+    let asked = handle("acme/key");
+    plain(folder.root(), &kept, 5)
+        .add(adding(&asked), Secret::new(canary.values()[0].clone()))
+        .unwrap();
+    let slot: Slot = Arc::new(Mutex::new(None));
+    let store = KeyAsking {
+        kept: Arc::clone(&kept),
+        slot: Arc::clone(&slot),
+    };
+    let vault = opened(folder.root(), Box::new(store), Arc::new(PlainFiles), 6);
+    let taken = Arc::new(Mutex::new(None));
+    {
+        let (folder, taken) = (folder.clone(), Arc::clone(&taken));
+        *slot.lock().unwrap() = Some(Box::new(move || {
+            *taken.lock().unwrap() = Some(folder.lock().map(drop).is_ok());
+        }));
+    }
+    let rotated = vault
+        .rotate(&asked, Secret::new(canary.values()[1].clone()))
+        .unwrap();
+    assert_eq!(
+        *taken.lock().unwrap(),
+        Some(true),
+        "the lock is held while the store of the key may ask the person: Vault::rotate"
+    );
+    vault.done(rotated).unwrap();
+}
+
+/// A rotation whose prints cannot be taken is refused as an add is, and removes its entry: where
+/// the key of the matcher is missing, where the prints were taken under another key, and where
+/// `known.json` does not read. The record and the entries stay as they were.
+#[test]
+fn a_rotation_whose_prints_cannot_be_taken_is_refused_and_removes_its_entry() {
+    let kit = kit("rotate-unprinted");
+    let refused = kit.add("acme/refused", Delivery::Environment, everything(), 0);
+    let values = kit.canary.values();
+    let record = kit.vault.record(&refused).unwrap();
+    let known = kit.scratch.folder().known();
+    for words in [
+        "the key of the matcher is missing",
+        "the fingerprints were taken under another key",
+        "the fingerprints do not read",
+    ] {
+        match words {
+            "the key of the matcher is missing" => drop(kit.take(&kit.key_entry()).unwrap()),
+            "the fingerprints were taken under another key" => {
+                let other = Secret::new(vec![7; MATCHER_KEY]);
+                let mut entries = kit.kept.entries.lock().unwrap();
+                entries.insert(kit.key_entry(), other);
+            }
+            _ => PlainFiles.write(&known, b"not json").unwrap(),
+        }
+        let before = entries(&kit.kept);
+        let value = Secret::new(values[1].clone());
+        assert_eq!(
+            kit.vault.rotate(&refused, value).err(),
+            Some(VaultError::Matcher(words)),
+            "a rotation is done without the prints of its value: Vault::rotate"
+        );
+        assert_eq!(kit.vault.record(&refused).unwrap(), record);
+        assert_eq!(entries(&kit.kept), before);
+        kit.vault.check().unwrap();
+    }
+}
+
+/// A `done` after a check took the prints anew under a new key leaves them: the matcher finds the
+/// value that the book delivers.
+#[test]
+fn a_done_after_a_check_under_a_new_key_leaves_the_prints_of_the_check() {
+    let kit = kit("done-rekeyed");
+    let values = kit.canary.values();
+    let rekeyed = kit.add("acme/rekeyed", Delivery::Environment, everything(), 0);
+    let rotated = kit
+        .vault
+        .rotate(&rekeyed, Secret::new(values[1].clone()))
+        .unwrap();
+    kit.take(&kit.key_entry()).unwrap();
+    kit.vault.check().unwrap();
+    kit.vault.done(rotated).unwrap();
+    assert_eq!(
+        found(&kit.vault, &text_of(&values[1])),
+        core::slice::from_ref(&rekeyed),
+        "a done narrows prints taken under another key: Vault::done"
+    );
+}
+
+/// A `done` of a rotation that a later rotation of the handle followed leaves the prints: the
+/// matcher finds the value of the later rotation.
+#[test]
+fn a_stale_done_after_a_later_rotation_leaves_the_prints() {
+    let kit = kit("done-twice");
+    let values = kit.canary.values();
+    let twice = kit.add("acme/twice", Delivery::Environment, everything(), 0);
+    let first = kit
+        .vault
+        .rotate(&twice, Secret::new(values[1].clone()))
+        .unwrap();
+    let second = kit
+        .vault
+        .rotate(&twice, Secret::new(values[2].clone()))
+        .unwrap();
+    kit.vault.done(first).unwrap();
+    assert_eq!(
+        found(&kit.vault, &text_of(&values[2])),
+        core::slice::from_ref(&twice),
+        "a done narrows the prints of a handle that a later rotation changed: Vault::done"
+    );
+    kit.vault.done(second).unwrap();
+}
+
+/// A `done` after a check read a value that the person changed behind the vault, under the same
+/// key, leaves the prints of the check: it puts back no prints of its rotation over them.
+#[test]
+fn a_done_after_a_check_of_a_value_changed_behind_the_vault_leaves_the_prints_of_the_check() {
+    let kit = kit("done-behind");
+    let values = kit.canary.values();
+    let behind = kit.add("acme/behind", Delivery::Environment, everything(), 0);
+    let rotated = kit
+        .vault
+        .rotate(&behind, Secret::new(values[1].clone()))
+        .unwrap();
+    kit.kept.put(&kit.vault, &behind, &values[2]);
+    kit.vault.check().unwrap();
+    kit.vault.done(rotated).unwrap();
+    assert_eq!(
+        found(&kit.vault, &text_of(&values[2])),
+        core::slice::from_ref(&behind),
+        "a done puts back prints that a check replaced: Vault::done"
+    );
+}
+
+/// A write of the prints that fails in a rotation, and a write of the book that fails in an undo,
+/// each leave the matcher finding the value that the book delivers: the prints are widened before
+/// the book is written and narrowed after it.
+#[test]
+fn a_write_that_fails_in_a_rotation_or_an_undo_leaves_the_value_of_the_book_found() {
+    for (at, undo) in [("known.json", false), ("handles.json", true)] {
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let files = Full {
+            at,
+            armed: Arc::clone(&armed),
+        };
+        let kit = kit_with(&format!("write-order-{undo}"), Arc::new(files));
+        let values = kit.canary.values();
+        let faulted = kit.add("acme/faulted", Delivery::Environment, everything(), 0);
+        let (changed, given) = if undo {
+            let rotated = kit
+                .vault
+                .rotate(&faulted, Secret::new(values[1].clone()))
+                .unwrap();
+            armed.store(true, Ordering::SeqCst);
+            (kit.vault.undo(rotated), &values[1])
+        } else {
+            armed.store(true, Ordering::SeqCst);
+            let value = Secret::new(values[1].clone());
+            (kit.vault.rotate(&faulted, value).map(drop), &values[0])
+        };
+        armed.store(false, Ordering::SeqCst);
+        assert!(changed.is_err(), "{at}");
+        assert!(kit.vault.record(&faulted).unwrap().unwrap().seen, "{at}");
+        assert_eq!(&delivered(&kit.vault, &faulted), given, "{at}");
+        assert_eq!(
+            found(&kit.vault, &text_of(given)),
+            core::slice::from_ref(&faulted),
+            "the matcher misses the value of the book after a failed write of {at}"
+        );
+    }
+}
+
+/// The `Debug` of a rotation says how many prints it took, and shows none of them.
+#[test]
+fn the_debug_of_a_rotation_shows_no_print() {
+    let kit = kit("rotate-debug");
+    let shown = kit.add("acme/shown", Delivery::Environment, everything(), 0);
+    let value = Secret::new(kit.canary.values()[1].clone());
+    let rotated = kit.vault.rotate(&shown, value).unwrap();
+    let debug = format!("{rotated:?}");
+    assert!(debug.contains("Printed(13 prints)"), "{debug}");
+    assert!(!debug.contains("Print {"), "{debug}");
+    kit.vault.done(rotated).unwrap();
 }
