@@ -941,13 +941,23 @@ impl Doer for Real {
     fn step(&mut self, step: &Step, output: &mut dyn Write) -> io::Result<Done> {
         match step {
             Step::Guard => match guard::judge(&self.home) {
-                Guarded::Pass if !self.home.join(hive_store::sqlite::FILE).is_file() => {
+                Guarded::Pass
+                    if !std::fs::metadata(self.home.join(hive_store::sqlite::FILE))
+                        .is_ok_and(|file| file.is_file() && file.len() > 0) =>
+                {
                     Ok(Done::NoDatabase)
                 }
                 Guarded::Pass => Ok(Done::Nothing),
                 Guarded::Newer(newer) => Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("{newer}. Setup changes nothing"),
+                )),
+                Guarded::Unread(why) => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{why}. Setup changes nothing, since nothing shows that no newer Hive \
+                         wrote the file"
+                    ),
                 )),
             },
             Step::StopDaemon { program } => self.stop(
