@@ -20,7 +20,7 @@
 //! | `UserPromptSubmit` | `turn.started`; and `turn.reported` with the person as its actor, where the context names the person and the prompt does not begin with the tag of a task's notice | derived from `prompt_id`; the report on the start |
 //! | `UserPromptExpansion` | `skill.loaded` of `command_name` whole, where `expansion_type` is `slash_command` | made |
 //! | `PreToolUse` | `tool.called`, with its class ([`class`]); and, where the turn of the session's own agent ended at or after the time of the input, the closing of that end ([The closings](#the-closings)) | derived from `tool_use_id`; the closing as at that end |
-//! | `PermissionRequest` | `permission.requested`, with the class of its tool | made: the input names no id of its call |
+//! | `PermissionRequest` | `permission.requested`, with the class of its tool, and the call's `tool_use_id` where it is keyed | derived from the `tool_use_id` of its call where Hive launched the session and one call of its agent and tool stands in its turn ([The request of a call](#the-request-of-a-call)); made elsewhere, since the input names no id of its call |
 //! | `PostToolUse` | `tool.finished` as `ok`; `tool.reported` with `duration_ms`; `permission.decided` as `allow`; for `Skill` whose `tool_response.success` is true, `skill.loaded` of `tool_input.skill`; for `TaskCreate` and `TaskUpdate`, the events of a task of the harness's own list ([The task list](#the-task-list)) | derived from `tool_use_id`; the report on the end; the event of a task made, the first draw of its input |
 //! | `PostToolUseFailure` | `tool.finished` as `interrupted` where `is_interrupt` is true and `failed` otherwise; `tool.reported` with `duration_ms`; `permission.decided` as `allow`, since the call ran | derived from `tool_use_id`; the report on the end |
 //! | `PermissionDenied` | `permission.decided` as `deny`, and `tool.finished` as `refused` | derived from `tool_use_id` |
@@ -137,6 +137,34 @@
 //! twice ends twice, and each end stands. The daemon draws the made id from the stamp of the shim,
 //! so a hook that comes again, which the daemon takes once, gives the end of its first time and no
 //! second one.
+//!
+//! # The request of a call
+//!
+//! The input of `PermissionRequest` names no id of the call that asks. In a session that Hive
+//! launched, the session's stream asks for the same call under its `tool_use_id` and opens its
+//! request under the id that it derives (T130), so the hook keys its request by a call where it can
+//! tell the call, and the two are one event: the store holds the stream's, which comes before the
+//! hook's by its source (`held_first` of `hive-store`), in place of the hook's where the hook came
+//! first, and the second source opens no request. It can tell the call where exactly one call of
+//! the agent and the tool of the input stands in the turn of the input
+//! ([`hive_adapter::Known::standing`]): the daemon answers what stands as of the time of the input,
+//! so the call was made at or before the request, and a call that stands has no decision, since
+//! every decision that Hive writes of a call comes with its end. The request is then keyed as the
+//! stream keys it, by the kind and that call's `tool_use_id`, and names that id. Where no call of
+//! the tool stands in the turn, or more than one, or the one that stands names no id, the request
+//! is the request of no call that Hive can tell, and its id is made, as in a session that Hive did
+//! not launch: there no stream asks for the call, and a request keyed by the wrong call would fold
+//! into that call's request and be lost, where one with a made id stands as its own. A writer of a
+//! decision of a call that still runs, as an answer of the person, would need
+//! [`hive_adapter::Known::standing`] to name it, so that such a call no longer counts.
+//!
+//! What stands is what Hive took before the input. A request that reaches Hive before the
+//! `PreToolUse` of its own call, or after the end of its own call, while one other call of the tool
+//! stands, is keyed by that other call. In a session that Hive launched the stream opens the
+//! request of the call that asks all the same, under that call's own id, so the person sees at most
+//! one request more and never one less: the other call's, where that call did not ask itself, which
+//! that call's own end closes. Where it did ask, the hook's request is one event with that call's
+//! own request, and nothing is added.
 //!
 //! # The task list
 //!
@@ -803,11 +831,18 @@ impl Place<'_> {
         let Some((agent, turn)) = self.in_turn(common, observed) else {
             return;
         };
-        let Some(id) = self.made("a request of a permission", observed) else {
-            return;
+        let harness_id = self.asking(agent, turn, &call.tool);
+        let id = match &harness_id {
+            Some(harness_id) => self.keyed::<permission::Requested>(harness_id),
+            None => {
+                let Some(id) = self.made("a request of a permission", observed) else {
+                    return;
+                };
+                id
+            }
         };
         let requested = permission::Requested {
-            harness_id: None,
+            harness_id,
             class: class::class_of(&call.name, server),
             tool: call.tool,
         };
@@ -815,6 +850,23 @@ impl Place<'_> {
             observed,
             self.fields(id, requested.into(), agent, Some(turn), None),
         );
+    }
+
+    /// The harness's id of the call whose permission an input of `PermissionRequest` asks for,
+    /// where Hive can tell it ([The request of a call](self#the-request-of-a-call)): in a session
+    /// that Hive launched, the id of the one call of the agent and the tool that stands in the turn.
+    fn asking(&self, agent: AgentId, turn: TurnId, tool: &ExternalId) -> Option<ExternalId> {
+        self.cx.known.session(&self.session)?;
+        let standing = self.cx.known.standing(self.tree.session);
+        let mut calls = standing
+            .calls
+            .into_iter()
+            .filter(|call| call.agent == agent && call.turn == turn && call.tool == *tool);
+        let call = calls.next()?;
+        if calls.next().is_some() {
+            return None;
+        }
+        call.harness_id
     }
 
     /// The end of a call that ran, as `ok`, `failed` or `interrupted`: its end, the report of how

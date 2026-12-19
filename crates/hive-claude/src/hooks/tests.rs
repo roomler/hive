@@ -3209,3 +3209,189 @@ proptest! {
         prop_assert_eq!(ends, [&tool::ToolOutcome::Ok]);
     }
 }
+
+/// A second call of the tests.
+const OTHER_CALL: &str = "toolu_01Vb2Nk8Rp5Ws3Yd7Lq9Jm4X";
+
+/// A prompt of the tests before [`PROMPT`], whose turn is another.
+const EARLIER_PROMPT: &str = "c4e17a93-2b6d-4f80-9a35-e1d0b7c2f648";
+
+/// Hive launched the session of the tests, in the tree that the session has by hand, and holds of
+/// it what the inner context holds.
+struct LaunchedWith<K>(K);
+
+impl<K: Known> Known for LaunchedWith<K> {
+    fn session(&self, harness_id: &ExternalId) -> Option<Tree> {
+        (harness_id.as_str() == SESSION).then(by_hand)
+    }
+
+    fn ended(&self, session: SessionId) -> Option<EndCause> {
+        self.0.ended(session)
+    }
+
+    fn started(&self, session: SessionId) -> bool {
+        self.0.started(session)
+    }
+
+    fn standing(&self, session: SessionId) -> Standing {
+        self.0.standing(session)
+    }
+
+    fn turn_ends(&self, session: SessionId, turn: TurnId) -> Vec<EndedTurn> {
+        self.0.turn_ends(session, turn)
+    }
+}
+
+/// The id of a request of a permission keyed by this call, as the stream of a launched session
+/// keys the request of the call.
+fn request_keyed(call: &str) -> EventId {
+    keyed(KindName::of::<permission::Requested>(), call)
+}
+
+/// The one event of an input, a request of a permission, with its id.
+fn request_of(observed: &Observed) -> (EventId, &permission::Requested) {
+    let event = one(observed);
+    let Data::PermissionRequested(requested) = &event.data else {
+        panic!("a request: {event:?}");
+    };
+    (event.id, requested)
+}
+
+/// T130: in a session that Hive launched, a request where one call of its agent and tool stands in
+/// its turn is that call's. It is keyed by the kind and the call's `tool_use_id`, as the session's
+/// stream keys the request of the call, and names that id, so that the store holds one event of the
+/// two, the stream's, whichever came first, and the second opens no request. It needs no entropy. A
+/// call of the tool by another agent or in another turn, and a call of another tool, do not count,
+/// and a worker's request is keyed by the worker's call alike.
+#[test]
+fn a_request_where_one_call_of_its_tool_stands_in_a_launched_session_is_keyed_by_that_call() {
+    let worker_call = "toolu_01Qd5Hs8Tc2Mw7Kx4Bv9Rn3Z";
+    let calls = vec![
+        own_call(CALL, "Bash"),
+        own_call(OTHER_CALL, "Read"),
+        OpenCall::new(
+            Some(external(worker_call)),
+            external("Bash"),
+            the_worker_agent(),
+            the_turn(),
+        ),
+        OpenCall::new(
+            Some(external("toolu_01Ge6Lp3Wz8Fy1Nq5Ct7Dj2M")),
+            external("Bash"),
+            by_hand().agent,
+            TurnId::derived(by_hand().session, &external(EARLIER_PROMPT)),
+        ),
+    ];
+    for requests in [Vec::new(), vec![own_request("Bash")]] {
+        let known = LaunchedWith(Open(Standing::new(calls.clone(), requests)));
+        let asked = observed_at(&bytes(&permission_request("Bash")), &known, start(), &Empty);
+        let (id, requested) = request_of(&asked);
+        assert_eq!(id, request_keyed(CALL), "keyed as the stream keys it");
+        assert_eq!(requested.harness_id, Some(external(CALL)));
+        assert_eq!(requested.tool, external("Bash"));
+        let event = one(&asked);
+        assert_eq!(
+            (event.agent, event.turn),
+            (Some(by_hand().agent), Some(the_turn()))
+        );
+        let of_the_worker = observed(&inside_the_worker(permission_request("Bash")), &known);
+        let (id, requested) = request_of(&of_the_worker);
+        assert_eq!(id, request_keyed(worker_call));
+        assert_eq!(requested.harness_id, Some(external(worker_call)));
+    }
+}
+
+/// T130: where Hive cannot tell the call of a request, its id is made and it names no call, as
+/// before: in a session that Hive launched where two calls of its agent and tool stand in its turn,
+/// where none stands, or where the one that stands names no id; and in a session that Hive did not
+/// launch, though one call stands, since no stream there asks for the call under its id.
+#[test]
+fn a_request_whose_call_hive_cannot_tell_is_keyed_by_no_call() {
+    let one_call = Standing::new(vec![own_call(CALL, "Bash")], Vec::new());
+    let cases: Vec<(&str, Box<dyn Known>)> = vec![
+        (
+            "two calls of the tool stand",
+            Box::new(LaunchedWith(Open(Standing::new(
+                vec![own_call(CALL, "Bash"), own_call(OTHER_CALL, "Bash")],
+                vec![own_request("Bash")],
+            )))),
+        ),
+        (
+            "no call of the tool stands",
+            Box::new(LaunchedWith(Open(Standing::new(
+                vec![own_call(OTHER_CALL, "Read")],
+                Vec::new(),
+            )))),
+        ),
+        (
+            "the call that stands names no id",
+            Box::new(LaunchedWith(Open(Standing::new(
+                vec![OpenCall::new(
+                    None,
+                    external("Bash"),
+                    by_hand().agent,
+                    the_turn(),
+                )],
+                Vec::new(),
+            )))),
+        ),
+        ("Hive did not launch the session", Box::new(Open(one_call))),
+    ];
+    for (case, known) in &cases {
+        let asked = observed(&permission_request("Bash"), known.as_ref());
+        let (id, requested) = request_of(&asked);
+        assert_eq!(requested.harness_id, None, "{case}");
+        for call in [CALL, OTHER_CALL] {
+            assert_ne!(id, request_keyed(call), "{case}");
+        }
+        let without_entropy = observed_at(
+            &bytes(&permission_request("Bash")),
+            known.as_ref(),
+            start(),
+            &Empty,
+        );
+        assert_eq!(
+            without_entropy.events,
+            [],
+            "{case}: a made id needs entropy"
+        );
+    }
+}
+
+/// T130 and T115: a call that has its decision before the request is not its call. Hive holds the
+/// inputs of a launched session one after the other: where the one call of the tool ran, with the
+/// decision of its `PostToolUse`, before the request, nothing stands and the request is keyed by no
+/// call; where two calls of the tool start side by side and the second ran before the request, the
+/// first stands alone, and the request is the first's.
+#[test]
+fn a_call_with_its_decision_before_the_request_is_not_its_call() {
+    let other = |input: Value| with(input, &[("tool_use_id", json!(OTHER_CALL))]);
+    let ran = LaunchedWith(Taken::default());
+    for input in [pre_tool_use("Bash"), post_tool_use("Bash")] {
+        ran.0.take(&observed(&input, &ran).events);
+    }
+    let asked = observed(&permission_request("Bash"), &ran);
+    let (id, requested) = request_of(&asked);
+    assert_eq!(
+        requested.harness_id, None,
+        "the call that ran is not its call"
+    );
+    assert_ne!(id, request_keyed(CALL));
+
+    let side_by_side = LaunchedWith(Taken::default());
+    for input in [
+        pre_tool_use("Bash"),
+        other(pre_tool_use("Bash")),
+        other(post_tool_use("Bash")),
+    ] {
+        side_by_side.0.take(&observed(&input, &side_by_side).events);
+    }
+    let asked = observed(&permission_request("Bash"), &side_by_side);
+    let (id, requested) = request_of(&asked);
+    assert_eq!(
+        requested.harness_id,
+        Some(external(CALL)),
+        "the call that stands"
+    );
+    assert_eq!(id, request_keyed(CALL));
+}
