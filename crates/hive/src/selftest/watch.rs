@@ -16,7 +16,11 @@
 //! either.
 //!
 //! A link is listed as a link and never followed. A place that does not read is listed as one
-//! entry of the kind `unread`, so that a place that reads before and not after is a change.
+//! entry of the kind `unread`, with why where the system said it: `schtasks` is asked once more
+//! before its list counts as unread, and its exit code and the first line of its errors are kept.
+//! An unread entry, before or after, is a change, so that a run whose places did not read fails;
+//! it is said as unread and never as an entry added or removed, and the entries at and below it in
+//! the other list are not compared, since the list that holds it does not know them.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -47,7 +51,16 @@ pub struct Entry {
     pub kind: &'static str,
     /// The size of a file, 0 for every other kind.
     pub size: u64,
+    /// Why an entry of the kind `unread` did not read, where the system said it; empty otherwise.
+    pub said: String,
 }
+
+/// The kind of an entry that did not read.
+pub const UNREAD: &str = "unread";
+
+/// The path of the one entry of the place `logon` on Windows that stands for the whole list of
+/// the Task Scheduler where `schtasks` did not answer.
+pub const TASKS: &str = "schtasks";
 
 /// A list of the watched places.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -62,6 +75,7 @@ pub fn list(env: &Env, root: &Path, this: Option<&Path>) -> List {
             path,
             kind,
             size,
+            said: String::new(),
         });
     });
     entries.extend(logon(env));
@@ -134,6 +148,7 @@ fn logon(env: &Env) -> Vec<Entry> {
         path,
         kind,
         size,
+        said: String::new(),
     };
     let full = |name: &str| {
         env.var(name)
@@ -141,13 +156,7 @@ fn logon(env: &Env) -> Vec<Entry> {
             .filter(|path| path.is_absolute())
     };
     match env.system {
-        System::Windows => match tasks() {
-            Some(tasks) => tasks
-                .into_iter()
-                .map(|task| entry(task, "task", 0))
-                .collect(),
-            None => vec![entry("schtasks".to_owned(), "unread", 0)],
-        },
+        System::Windows => listed_tasks(tasks_by(&mut tasks)),
         System::MacOs | System::Linux => {
             let folder = if env.system == System::MacOs {
                 full("HOME").map(|home| home.join("Library").join("LaunchAgents"))
@@ -173,16 +182,55 @@ fn logon(env: &Env) -> Vec<Entry> {
     }
 }
 
+/// The entries of the place `logon` on Windows: each task read, or one entry [`UNREAD`] at
+/// [`TASKS`] that says why they did not read.
+fn listed_tasks(read: Result<Vec<String>, String>) -> Vec<Entry> {
+    let entry = |path: String, kind: &'static str, said: String| Entry {
+        place: "logon",
+        path,
+        kind,
+        size: 0,
+        said,
+    };
+    match read {
+        Ok(tasks) => tasks
+            .into_iter()
+            .map(|task| entry(task, "task", String::new()))
+            .collect(),
+        Err(said) => vec![entry(TASKS.to_owned(), UNREAD, said)],
+    }
+}
+
+/// What `tasks` reads, asked once more where it did not read the first time, since a machine
+/// under load lets `schtasks` fail or pass its bound now and then: the tasks, or why the second
+/// ask did not read them.
+fn tasks_by(tasks: &mut dyn FnMut() -> Result<Vec<String>, String>) -> Result<Vec<String>, String> {
+    tasks().or_else(|_| tasks())
+}
+
 /// The tasks of the root folder of the Task Scheduler whose names start with [`LOGON_START`], or
-/// `None` where `schtasks` does not answer.
-fn tasks() -> Option<Vec<String>> {
+/// why `schtasks` did not give them: it did not start or answer within its bound, or it ended
+/// with another code than 0, which is said with the first line of its errors.
+fn tasks() -> Result<Vec<String>, String> {
     let mut command = Command::new(system_program("schtasks.exe"));
     command.args(["/Query", "/FO", "CSV", "/NH"]);
-    let answer = process::ask(command, true).ok()?;
+    let answer = process::ask(command, true).map_err(|error| format!("{TASKS}: {error}"))?;
     if !answer.status.success() {
-        return None;
+        return Err(ended(answer.status.code(), &answer.stderr));
     }
-    Some(read_tasks(&String::from_utf8_lossy(&answer.stdout)))
+    Ok(read_tasks(&String::from_utf8_lossy(&answer.stdout)))
+}
+
+/// How `schtasks` ended where it did not end with 0: its code and the first line of its errors.
+fn ended(code: Option<i32>, errors: &[u8]) -> String {
+    let code = code.map_or_else(|| "no code".to_owned(), |code| code.to_string());
+    let first = String::from_utf8_lossy(errors)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.chars().take(200).collect::<String>())
+        .unwrap_or_else(|| "nothing".to_owned());
+    format!("{TASKS} ended with {code}: {first}")
 }
 
 /// The names of the tasks of the root folder that start with [`LOGON_START`], in an answer of
@@ -204,14 +252,33 @@ fn read_tasks(answer: &str) -> Vec<String> {
 /// What differs between two lists, as the report says it: each entry that is in one and not the
 /// other, or of another kind or size, as `<place>:<path>` and how it changed, in order.
 pub fn compare(before: &List, after: &List) -> Watched {
+    let unread: Vec<&Entry> = before
+        .0
+        .iter()
+        .chain(&after.0)
+        .filter(|entry| entry.kind == UNREAD)
+        .collect();
     let keyed = |list: &List| -> BTreeMap<(&'static str, String), (&'static str, u64)> {
         list.0
             .iter()
+            .filter(|entry| !unread.iter().any(|place| covers(place, entry)))
             .map(|entry| ((entry.place, entry.path.clone()), (entry.kind, entry.size)))
             .collect()
     };
     let (was, is) = (keyed(before), keyed(after));
     let mut changed = Vec::new();
+    for (when, list) in [("before", before), ("after", after)] {
+        for entry in list.0.iter().filter(|entry| entry.kind == UNREAD) {
+            changed.push(if entry.said.is_empty() {
+                format!("{}:{} (unread {when})", entry.place, entry.path)
+            } else {
+                format!(
+                    "{}:{} (unread {when}: {})",
+                    entry.place, entry.path, entry.said
+                )
+            });
+        }
+    }
     for ((place, path), then) in &was {
         match is.get(&(place, path.clone())) {
             None => changed.push(format!("{place}:{path} (removed)")),
@@ -234,6 +301,20 @@ pub fn compare(before: &List, after: &List) -> Watched {
         after: count(after),
         changed,
     }
+}
+
+/// Whether the entry `unread`, which did not read, stands for `entry`: the same place, and the
+/// same path or one below it; the whole place where it is its root, `.`, or the list of the Task
+/// Scheduler ([`TASKS`]).
+fn covers(unread: &Entry, entry: &Entry) -> bool {
+    unread.place == entry.place
+        && (unread.path == "."
+            || (unread.place == "logon" && unread.path == TASKS)
+            || entry.path == unread.path
+            || entry
+                .path
+                .strip_prefix(unread.path.as_str())
+                .is_some_and(|below| below.starts_with('/')))
 }
 
 #[cfg(test)]
@@ -294,13 +375,15 @@ mod tests {
                     place: "root",
                     path: "stage-1".to_owned(),
                     kind: "folder",
-                    size: 0
+                    size: 0,
+                    said: String::new(),
                 },
                 Entry {
                     place: "root",
                     path: "stage-1/hive".to_owned(),
                     kind: "file",
-                    size: 5
+                    size: 5,
+                    said: String::new(),
                 },
             ],
             "the prefix of this run, other programs and the default home are not listed"
@@ -385,6 +468,96 @@ mod tests {
             read_tasks(answer),
             vec!["hive-daemon-0a1b2c3d".to_owned()],
             "only the root folder, only the homes that are not the default one, each once"
+        );
+    }
+
+    #[test]
+    fn schtasks_is_asked_once_more_and_says_how_it_ended() {
+        let mut asked = 0;
+        let mut once = || {
+            asked += 1;
+            if asked == 1 {
+                Err("schtasks: it did not answer".to_owned())
+            } else {
+                Ok(vec!["hive-daemon-0a1b2c3d".to_owned()])
+            }
+        };
+        assert_eq!(
+            tasks_by(&mut once),
+            Ok(vec!["hive-daemon-0a1b2c3d".to_owned()]),
+            "a list that did not read is asked once more"
+        );
+        assert_eq!(asked, 2);
+        let mut asked = 0;
+        let mut never = || {
+            asked += 1;
+            Err(format!("schtasks ended with {asked}: no"))
+        };
+        assert_eq!(
+            tasks_by(&mut never),
+            Err("schtasks ended with 2: no".to_owned()),
+            "twice unread is unread, as the second ask said it"
+        );
+        assert_eq!(
+            ended(Some(1), b"\r\nERROR: Access is denied.\r\nmore\r\n"),
+            "schtasks ended with 1: ERROR: Access is denied."
+        );
+        assert_eq!(ended(None, b""), "schtasks ended with no code: nothing");
+        assert_eq!(
+            listed_tasks(Err("schtasks ended with 1: ERROR: x".to_owned())),
+            vec![Entry {
+                place: "logon",
+                path: TASKS.to_owned(),
+                kind: UNREAD,
+                size: 0,
+                said: "schtasks ended with 1: ERROR: x".to_owned(),
+            }],
+            "the entry keeps how schtasks ended"
+        );
+    }
+
+    fn one(place: &'static str, path: &str, kind: &'static str, said: &str) -> Entry {
+        Entry {
+            place,
+            path: path.to_owned(),
+            kind,
+            size: 0,
+            said: said.to_owned(),
+        }
+    }
+
+    #[test]
+    fn an_unread_place_is_said_as_unread_and_never_as_an_entry_added_or_removed() {
+        let read = List(vec![
+            one("logon", "hive-daemon-0a1b2c3d", "task", ""),
+            one("root", "stage-1", "folder", ""),
+            one("root", "stage-1/hive", "file", ""),
+            one("root", "stage-10", "folder", ""),
+        ]);
+        let mut unread = listed_tasks(Err("schtasks ended with 1: ERROR: x".to_owned()));
+        unread.push(one("root", "stage-1", UNREAD, ""));
+        let unread = List(unread);
+        assert_eq!(
+            compare(&read, &unread).changed,
+            vec![
+                "logon:schtasks (unread after: schtasks ended with 1: ERROR: x)".to_owned(),
+                "root:stage-1 (unread after)".to_owned(),
+                "root:stage-10 (removed)".to_owned(),
+            ],
+            "what an unread place holds is not known, and a place beside it is compared"
+        );
+        assert_eq!(
+            compare(&unread, &read).changed,
+            vec![
+                "logon:schtasks (unread before: schtasks ended with 1: ERROR: x)".to_owned(),
+                "root:stage-1 (unread before)".to_owned(),
+                "root:stage-10 (added)".to_owned(),
+            ]
+        );
+        assert_eq!(
+            compare(&unread, &unread).changed.len(),
+            4,
+            "a place unread before and after fails the run too, and says so"
         );
     }
 }

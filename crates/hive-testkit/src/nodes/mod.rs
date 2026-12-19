@@ -27,6 +27,8 @@
 //! - [`cli`]: the program `hive-nodes-check`, which `just nodes-check` runs.
 //! - [`publish`]: the step that refuses a table or a report that holds a name of the landscape or
 //!   of the carrier, an address, a path of a home, or a name of this computer.
+//! - [`files`]: the list of every file and folder under a folder, and what differs between two
+//!   lists, with which a test holds that a run left a folder as it found it.
 //!
 //! **Time.** Every command has a limit under the carrier's own for one command, and the runner's
 //! wait for the carrier's program is that limit and a margin, read from the real clock through
@@ -39,6 +41,7 @@ pub mod carrier;
 pub mod cells;
 pub mod check;
 pub mod cli;
+pub mod files;
 pub mod landscape;
 pub mod probe;
 pub mod publish;
