@@ -24,6 +24,8 @@
 //!
 //! The lock is taken with [`std::fs::File::try_lock`] and never waited for: a second writer is
 //! refused with [`LockError::Busy`], and no lock is held across a call of a store that may ask the person.
+//! Its drop lets it go by name before the file closes ([`VaultLock`]), as a child that another
+//! thread starts holds a copy of the file until it runs its program.
 //!
 //! A file that another user owns, or may read or change, is refused, never read: [`Files::read`] says so
 //! with the error [`io::ErrorKind::PermissionDenied`], and the vault does not take its place.
@@ -359,8 +361,8 @@ impl Folder {
     }
 
     /// Takes the lock of the writer of the record, or says that another holds it, at once and
-    /// without waiting. The folder is there already. The lock is let go at the drop, and when the
-    /// process ends.
+    /// without waiting. The folder is there already. The lock is let go at the drop, even while a
+    /// copy of its file lives, and when the process ends.
     pub fn lock(&self) -> Result<VaultLock, LockError> {
         let file = fs::OpenOptions::new()
             .write(true)
@@ -369,18 +371,31 @@ impl Folder {
             .open(self.lock_file())
             .map_err(LockError::Failed)?;
         match file.try_lock() {
-            Ok(()) => Ok(VaultLock { _file: file }),
+            Ok(()) => Ok(VaultLock { file }),
             Err(TryLockError::WouldBlock) => Err(LockError::Busy),
             Err(TryLockError::Error(error)) => Err(LockError::Failed(error)),
         }
     }
 }
 
-/// The lock of the one writer of the record of a vault, held until it drops.
+/// The lock of the one writer of the record of a vault, held until it drops. The drop lets the
+/// lock go by name before the file closes. Closing the file alone does not end the lock while a
+/// copy of its handle lives: the lock belongs to the open file, which a child that another thread
+/// of the process starts on Linux or macOS shares until it runs its program, and which a
+/// duplicated handle shares on Windows. A writer of the same process that came next would then be
+/// refused [`LockError::Busy`] with no other command in the vault. Letting go by name ends the lock
+/// at once for every copy.
 #[derive(Debug)]
 pub struct VaultLock {
     /// The open file whose lock is held.
-    _file: File,
+    file: File,
+}
+
+impl Drop for VaultLock {
+    fn drop(&mut self) {
+        // A failure leaves the lock to the close of the file, which follows.
+        let _ = self.file.unlock();
+    }
 }
 
 /// Why the lock of a vault was not taken.
