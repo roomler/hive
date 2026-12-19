@@ -5,7 +5,7 @@ use std::sync::Arc;
 use hive_core::id::SessionId;
 use hive_core::name::{RuleName, TemplateName};
 use hive_core::time::{Duration, Timestamp};
-use hive_rules::contract::{Answered, ListError, Point, Runner, Unreachable, Wait};
+use hive_rules::contract::{Answered, Ask, ListError, Point, Runner, Unreachable, Verdict, Wait};
 use hive_rules::guard::{self, CacheClocks, CacheNow, GuardSettings};
 use hive_rules::list::Origin;
 use hive_rules::list::asker::Asker;
@@ -49,6 +49,7 @@ impl CacheClocks for NoCaches {
 pub(in crate::rules) fn handles() -> Handles {
     Handles {
         caches: Arc::new(NoCaches),
+        profiles: Arc::new(NoProfiles),
     }
 }
 
@@ -286,4 +287,345 @@ fn a_refused_list_leaves_the_last_good_list_in_force() {
         Some(in_force.table),
         "and the table of the good list stays published"
     );
+}
+
+/// Profiles of a test: what each holds, as the making of a list reads it.
+struct Held(Vec<Holding>);
+
+impl Profiles for Held {
+    fn http_points(&self) -> Vec<Holding> {
+        self.0.clone()
+    }
+}
+
+fn held_at(points: &[Point]) -> Handles {
+    Handles {
+        profiles: Arc::new(Held(vec![Holding::Http(
+            PathBuf::from("profiles").join("an-invented-profile"),
+            points.to_vec(),
+        )])),
+        ..handles()
+    }
+}
+
+/// The definitions of a rule that refuses the prompt and fails closed, and a rule on the call of a
+/// tool that fails as `unreachable` does.
+fn closing(unreachable: Unreachable) -> Definitions {
+    Definitions {
+        settings: Settings::default(),
+        rules: vec![
+            deny(
+                "see-the-prompt",
+                &[Point::PromptSubmitted],
+                Unreachable::Closed,
+            ),
+            deny("no-force-push", &[Point::ToolAboutToRun], unreachable),
+        ],
+    }
+}
+
+/// A rule that closes a point where a profile still holds one of Hive's hooks of the type `http`
+/// would not close it while the daemon is down, so the list is refused, naming the rule, the
+/// point and the profile, and how to mend it. A rule that fails open there, or that closes
+/// another point, makes the list.
+#[test]
+fn a_list_that_closes_a_point_of_an_http_hook_is_refused() {
+    let refused = make(
+        SanitizerRules::of_this_build(),
+        &closing(Unreachable::Closed),
+        &held_at(&[Point::ToolResultBack, Point::ToolAboutToRun]),
+    )
+    .map(|_| ())
+    .unwrap_err();
+    let Refused::Http {
+        rule,
+        point,
+        profile,
+    } = &refused
+    else {
+        panic!("the list is refused for the hook of the profile: {refused}");
+    };
+    assert_eq!(
+        (rule.as_str(), *point),
+        ("no-force-push", Point::ToolAboutToRun)
+    );
+    assert!(profile.ends_with("an-invented-profile"));
+    let said = refused.to_string();
+    for words in [
+        "the rule no-force-push closes tool.before_call",
+        "an-invented-profile",
+        "hive setup claude writes the profile again",
+    ] {
+        assert!(said.contains(words), "{words:?} in {said:?}");
+    }
+    for (unreachable, handles) in [
+        (Unreachable::Open, held_at(&[Point::ToolAboutToRun])),
+        (Unreachable::Closed, held_at(&[Point::ToolResultBack])),
+        (Unreachable::Closed, handles()),
+    ] {
+        assert!(
+            make(
+                SanitizerRules::of_this_build(),
+                &closing(unreachable),
+                &handles
+            )
+            .is_ok(),
+            "{unreachable:?}: no closed point holds a hook of the type http"
+        );
+    }
+}
+
+/// A rule built in, answered on the node, that fails closed on the call of a tool and refuses
+/// nothing when it is asked.
+struct OnTheNode(RuleName);
+
+impl Rule for OnTheNode {
+    fn name(&self) -> &RuleName {
+        &self.0
+    }
+    fn points(&self) -> &[Point] {
+        &[Point::ToolAboutToRun]
+    }
+    fn runs(&self) -> Runner {
+        Runner::Code
+    }
+    fn reports_only(&self) -> bool {
+        false
+    }
+    fn unreachable(&self) -> Unreachable {
+        Unreachable::Closed
+    }
+    fn answered(&self) -> Answered {
+        Answered::Node
+    }
+    fn evaluate(&self, _: &Ask) -> Option<Verdict> {
+        None
+    }
+}
+
+/// A rule answered on the node closes its point as well: the handler finds no daemon behind a
+/// hook of the type `http`, and the call goes on. Every rule of the file is answered at the home,
+/// so the rule is built in.
+#[test]
+fn a_rule_answered_on_the_node_that_closes_a_point_of_an_http_hook_refuses_the_list() {
+    let list = Ordered::of(
+        SanitizerRules::of_this_build(),
+        vec![Arc::new(OnTheNode(name("on-the-node")))],
+        Vec::new(),
+    )
+    .unwrap_or_else(|error| panic!("the list is made: {error}"));
+    let profile = PathBuf::from("profiles").join("an-invented-profile");
+    let held = Held(vec![Holding::Http(
+        profile.clone(),
+        vec![Point::ToolAboutToRun],
+    )]);
+    assert_eq!(
+        guard(&list, &held),
+        Err(Refused::Http {
+            rule: name("on-the-node"),
+            point: Point::ToolAboutToRun,
+            profile,
+        })
+    );
+    let unread = Held(vec![Holding::Unread(Unread::Records(PathBuf::from(
+        "records",
+    )))]);
+    assert_eq!(
+        guard(&list, &unread),
+        Err(Refused::Unread {
+            rule: name("on-the-node"),
+            point: Point::ToolAboutToRun,
+            unread: Unread::Records(PathBuf::from("records")),
+        })
+    );
+}
+
+/// What would say whether a profile holds one of Hive's hooks of the type `http` and does not read
+/// refuses a list that closes a point that a rule can close: whether such a hook stands there is
+/// not known. A list that closes no such point is made.
+#[test]
+fn a_list_is_refused_where_what_would_say_whether_a_hook_stands_does_not_read() {
+    let unread = |what: Unread| Handles {
+        profiles: Arc::new(Held(vec![Holding::Unread(what)])),
+        ..handles()
+    };
+    let record = PathBuf::from("setup").join("an-invented-record");
+    let refused = make(
+        SanitizerRules::of_this_build(),
+        &closing(Unreachable::Closed),
+        &unread(Unread::Record(record.clone())),
+    )
+    .map(|_| ())
+    .unwrap_err();
+    assert_eq!(
+        refused,
+        Refused::Unread {
+            rule: name("see-the-prompt"),
+            point: Point::PromptSubmitted,
+            unread: Unread::Record(record),
+        }
+    );
+    let said = refused.to_string();
+    for words in [
+        "the rule see-the-prompt closes prompt.before_send",
+        "an-invented-record does not read",
+        "is not known: the list is refused until it reads, so mend it, and where a profile then still holds such a hook, hive setup claude writes it again",
+    ] {
+        assert!(said.contains(words), "{words:?} in {said:?}");
+    }
+    let open = Definitions {
+        settings: Settings::default(),
+        rules: vec![
+            deny(
+                "see-the-prompt",
+                &[Point::PromptSubmitted],
+                Unreachable::Open,
+            ),
+            deny(
+                "after-the-call",
+                &[Point::ToolResultBack],
+                Unreachable::Closed,
+            ),
+        ],
+    };
+    assert!(
+        make(
+            SanitizerRules::of_this_build(),
+            &open,
+            &unread(Unread::Records(PathBuf::from("records")))
+        )
+        .is_ok(),
+        "no rule closes a point that setup writes as a command"
+    );
+}
+
+/// Writes a file of a test, with its folders.
+fn write(path: &Path, text: &str) {
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder).unwrap_or_else(|error| panic!("{error}"));
+    }
+    fs::write(path, text).unwrap_or_else(|error| panic!("{error}"));
+}
+
+const HTTP: &str = r#"{"type":"http","url":"http://127.0.0.1:9/hooks/claude-code"}"#;
+
+/// A profile `name` in `home` whose settings file holds `handler` at `point`, with its record of
+/// setup in the form `http`. Its folder.
+fn profile(home: &Path, name: &str, point: &str, handler: &str) -> PathBuf {
+    let folder = home.join(name);
+    write(
+        &folder.join("settings.json"),
+        &format!(r#"{{"hooks":{{"{point}":[{{"hooks":[{handler}]}}]}}}}"#),
+    );
+    let record = home.join("setup").join("claude").join(name);
+    write(&record.join("record.json"), "{}");
+    write(
+        &record.join("http.json"),
+        &serde_json::json!({ "profile": folder }).to_string(),
+    );
+    folder
+}
+
+/// The profiles of a home are those of its records in the form `http`, each read from its
+/// settings file: a hook of the type `http` that is Hive's at a point that a rule can close counts,
+/// a command does not, a settings file that is not there holds none, and one that does not read is
+/// said. A record that does not read is said, and hides no other.
+#[test]
+fn the_profiles_of_a_home_are_read_from_its_records_of_the_form_http() {
+    let home = Home::new("making-profiles");
+    let command = r#"{"type":"command","command":"an-invented-program"}"#;
+    let older = profile(home.path(), "older", "PreToolUse", HTTP);
+    profile(home.path(), "commands", "PreToolUse", command);
+    profile(home.path(), "unclosable", "SessionStart", HTTP);
+    let gone = profile(home.path(), "gone", "PreToolUse", HTTP);
+    fs::remove_file(gone.join("settings.json")).unwrap_or_else(|error| panic!("{error}"));
+    let unread = profile(home.path(), "unread", "PreToolUse", HTTP);
+    write(&unread.join("settings.json"), "not JSON");
+    let found = HomeProfiles(home.path().to_owned()).http_points();
+    assert_eq!(
+        found,
+        vec![
+            Holding::Http(older.clone(), vec![Point::ToolAboutToRun]),
+            Holding::Unread(Unread::Settings(unread.clone())),
+        ],
+        "one profile holds such a hook, and one does not read"
+    );
+    let damaged = home.path().join("setup").join("claude").join("damaged");
+    write(&damaged.join("record.json"), "{}");
+    write(&damaged.join("http.json"), "not JSON");
+    let found = HomeProfiles(home.path().to_owned()).http_points();
+    assert_eq!(
+        found,
+        vec![
+            Holding::Unread(Unread::Record(damaged)),
+            Holding::Http(older, vec![Point::ToolAboutToRun]),
+            Holding::Unread(Unread::Settings(unread)),
+        ],
+        "a record that does not read is said beside the profiles that read"
+    );
+    assert!(
+        HomeProfiles(home.path().join("none"))
+            .http_points()
+            .is_empty(),
+        "a home with no records holds no profile"
+    );
+    let filed = Home::new("making-profiles-filed");
+    let records = filed.path().join("setup").join("claude");
+    write(&records, "a file where the folder of the records stands");
+    assert_eq!(
+        HomeProfiles(filed.path().to_owned()).http_points(),
+        vec![Holding::Unread(Unread::Records(records))],
+        "the folder of the records does not list"
+    );
+}
+
+/// A settings file that is not JSON, or that the system does not give, refuses a list that closes
+/// the point of a hook of the type `http` that it may hold, and a list that only fails open is
+/// made. A folder where the settings file stands is read as a file on no system.
+#[test]
+fn a_list_is_refused_where_a_settings_file_of_a_profile_does_not_read() {
+    for (case, unreadable) in [("not-json", false), ("refused", true)] {
+        let home = Home::new(&format!("making-unread-{case}"));
+        let folder = profile(home.path(), case, "PreToolUse", HTTP);
+        let settings = folder.join("settings.json");
+        if unreadable {
+            fs::remove_file(&settings).unwrap_or_else(|error| panic!("{error}"));
+            fs::create_dir_all(settings.join("in-the-way"))
+                .unwrap_or_else(|error| panic!("{error}"));
+        } else {
+            write(&settings, "{ not JSON");
+        }
+        let handles = Handles {
+            profiles: Arc::new(HomeProfiles(home.path().to_owned())),
+            ..handles()
+        };
+        let refused = make(
+            SanitizerRules::of_this_build(),
+            &closing(Unreachable::Closed),
+            &handles,
+        )
+        .map(|_| ())
+        .unwrap_err();
+        assert_eq!(
+            refused,
+            Refused::Unread {
+                rule: name("see-the-prompt"),
+                point: Point::PromptSubmitted,
+                unread: Unread::Settings(folder),
+            },
+            "{case}"
+        );
+        let open = Definitions {
+            settings: Settings::default(),
+            rules: vec![deny(
+                "see-the-prompt",
+                &[Point::PromptSubmitted],
+                Unreachable::Open,
+            )],
+        };
+        assert!(
+            make(SanitizerRules::of_this_build(), &open, &handles).is_ok(),
+            "{case}: no rule closes a point"
+        );
+    }
 }
