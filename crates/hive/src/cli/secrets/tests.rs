@@ -404,7 +404,10 @@ fn the_list_shows_handles_and_never_a_value() {
         assert!(shown.contains(&format!("vault:acme/handle-{n}")), "{shown}");
     }
     assert!(shown.starts_with(" HANDLE"), "{shown}");
-    assert!(shown.contains("unseen"), "{shown}");
+    assert!(
+        !shown.contains("unseen"),
+        "an added or a rotated value is printed: {shown}"
+    );
     assert_eq!(shown.lines().count(), 4, "{shown}");
 }
 
