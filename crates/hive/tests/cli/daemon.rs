@@ -7,9 +7,10 @@
 //! - [`every_look_runs_against_the_program_of_the_daemon`] starts the program `hive daemon` on a
 //!   home whose store holds a golden log whole, as a person starts it
 //!   (`hive_testkit::runner::server::Daemon`), and runs every command line of the snapshots
-//!   (`snapshot::LINES`) through the binary, as text and as JSON. Each ends with 0, or with 5
+//!   (`snapshot::lines`) through the binary, as text and as JSON. Each ends with 0, or with 5
 //!   where a route that it asks is of a resource that the daemon does not serve yet. The JSON
-//!   reads as its routes, and no line of the text passes 80 columns. Once the daemon stopped,
+//!   reads as its routes, and no line of the text passes 80 columns. The words of each look come
+//!   from the table of commands, and its asks are named in [`code_of`]. Once the daemon stopped,
 //!   `hive daemon status` and every look end with 3.
 //! - [`Serving`] is a daemon of this build in the process of the test, on the simulated clock of
 //!   the kit at the time of a checkpoint and in the world of the log, which the script of the
@@ -52,7 +53,7 @@ use hive_testkit::runner::server::{Daemon, Server as _};
 use serde_json::Value;
 use tokio::sync::oneshot;
 
-use crate::snapshot::{LINES, NOT_JSON};
+use crate::snapshot::{NOT_JSON, lines};
 
 /// The most that a test waits for a daemon to start, to stop and to answer: far past what each
 /// takes, which only a failure reaches.
@@ -241,7 +242,9 @@ pub fn ran(home: &Path, words: &[&str]) -> (Option<i32>, String, String) {
 
 /// The code that a look ends with against a daemon that serves `serves`: 0, or 5 where a route
 /// that it asks is of a resource that the daemon does not serve yet, which it answers
-/// `501 not_built`.
+/// `501 not_built`. The asks of each look are named here by hand, as only its command knows
+/// them: a block that adds a look asks B15 for its line here, and for its route in `contract.rs`,
+/// in the same stack. A look that is not named here fails the test.
 fn code_of(command: &str, serves: &[Resource]) -> i32 {
     let members: Vec<&str> = hive::cli::status::MEMBERS
         .iter()
@@ -257,6 +260,9 @@ fn code_of(command: &str, serves: &[Resource]) -> i32 {
         "cost" => hive::cli::cost::ASKS,
         "accounts" => hive::cli::accounts::ASKS,
         "cache" => hive::cli::cache::ASKS,
+        // The asks of `hive jobs` (block B34), named by their routes: its module is built in the
+        // change that adds the look.
+        "jobs" => &["events.list"],
         other => panic!("hive {other} is no look that this test knows: name its ASKS here"),
     };
     let served = asks
@@ -296,7 +302,7 @@ fn faults_against_the_program(name: &str, folder: &Path) -> Vec<String> {
             Vec::new()
         }
     };
-    for line in LINES {
+    for line in lines() {
         let words: Vec<&str> = line.split_whitespace().collect();
         let want = code_of(words[0], &serves);
         let mut lines = vec![words.clone()];

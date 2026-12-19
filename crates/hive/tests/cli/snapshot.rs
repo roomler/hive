@@ -2,7 +2,7 @@
 //! and in JSON at the last.
 //!
 //! For each golden log the mock server of the kit serves the log held, and releases it to each
-//! checkpoint in turn. Every command line of [`LINES`] runs against it through the dispatcher of
+//! checkpoint in turn. Every command line of [`lines`] runs against it through the dispatcher of
 //! the binary ([`hive::cli::run_with`]), in this process and with the style of a pipe: as text at
 //! every checkpoint, and with `--json` at the last checkpoint of the log, where its JSON holds the
 //! most. What a log gives stands in two files, `<log>.txt` and `<log>.json` under
@@ -49,23 +49,35 @@ use hive_testkit::mock_api::logs as mock_logs;
 use hive_testkit::runner::server::{Mock, Server as _};
 use serde_json::Value;
 
-/// The command lines of the snapshots: every look of the table, and the words that show more of
-/// some of them. Each runs as text, and with `--json` but where its words clash with it.
-pub const LINES: &[&str] = &[
-    "status",
-    "inbox",
-    "runs",
-    "runs --live",
-    "tree",
-    "tree --mermaid",
-    "sessions",
-    "events",
-    "cost",
-    "cost --by tier",
-    "cost --by project,role,day",
-    "accounts",
-    "cache",
+/// The words that show more of some looks, each line after the name of its look: B15's own list.
+/// A look of the table that is named here gets a line of the snapshots for each of its words,
+/// after its own line.
+pub const EXTRA: &[(&str, &[&str])] = &[
+    ("runs", &["--live"]),
+    ("tree", &["--mermaid"]),
+    ("cost", &["--by tier", "--by project,role,day"]),
 ];
+
+/// The command lines of the snapshots: every look of the table of commands ([`COMMANDS`]), in the
+/// order of the table, each followed by the lines of its words in [`EXTRA`]. A block that adds a
+/// look to the table adds no line here: the words of a look come from the table. Its asks and its
+/// route are named by hand in `daemon.rs` and `contract.rs`, as only its command knows them, and a
+/// block that adds a look asks B15 for those two lines in the same stack. Each runs as text, and
+/// with `--json` but where its words clash with it.
+pub fn lines() -> Vec<String> {
+    let mut lines = Vec::new();
+    for command in COMMANDS.iter().filter(|command| command.kind == Kind::Look) {
+        lines.push(command.name.to_owned());
+        for (_, words) in EXTRA.iter().filter(|(look, _)| *look == command.name) {
+            lines.extend(
+                words
+                    .iter()
+                    .map(|words| format!("{} {words}", command.name)),
+            );
+        }
+    }
+    lines
+}
 
 /// The words that clash with `--json`.
 pub const NOT_JSON: &[&str] = &["--mermaid"];
@@ -353,14 +365,34 @@ fn faults_of_text(words: &[&str], output: &str) -> Vec<String> {
 }
 
 #[test]
-fn every_look_of_the_table_has_a_line_of_the_snapshots() {
-    for command in COMMANDS.iter().filter(|command| command.kind == Kind::Look) {
+fn every_look_of_the_table_has_a_line_and_every_extra_names_a_look() {
+    let looks: Vec<&str> = COMMANDS
+        .iter()
+        .filter(|command| command.kind == Kind::Look)
+        .map(|command| command.name)
+        .collect();
+    let lines = lines();
+    for look in &looks {
         assert!(
-            LINES
-                .iter()
-                .any(|line| line.split_whitespace().next() == Some(command.name)),
-            "hive {} has no snapshot",
-            command.name
+            lines.contains(&(*look).to_owned()),
+            "hive {look} has no snapshot"
+        );
+    }
+    for (at, (look, words)) in EXTRA.iter().enumerate() {
+        assert!(
+            looks.contains(look),
+            "the extra words of {look} name no look of the table"
+        );
+        assert!(!words.is_empty(), "the extra words of {look} are empty");
+        assert!(
+            EXTRA[..at].iter().all(|(before, _)| before != look),
+            "{look} stands twice in the extra words"
+        );
+    }
+    for (at, line) in lines.iter().enumerate() {
+        assert!(
+            !lines[..at].contains(line),
+            "hive {line} stands twice in the snapshots"
         );
     }
 }
@@ -373,13 +405,14 @@ fn snapshots_of(name: &str, folder: &Path) -> (Vec<String>, usize) {
     let mut failures = Vec::new();
     let (mut text, mut json) = (String::new(), String::new());
     let checkpoints = &log.views.checkpoints;
+    let lines = lines();
     let mut taken = 0;
     for (at, checkpoint) in checkpoints.iter().enumerate() {
         taken += 1;
         server.api.release(checkpoint.after);
         let head = format!("== after {} ==\n", checkpoint.after);
         text.push_str(&head);
-        for line in LINES {
+        for line in &lines {
             let words: Vec<&str> = line.split_whitespace().collect();
             let shown = ran(server.home(), &words);
             failures.extend(faults_of_text(&words, &shown.1));
@@ -389,7 +422,7 @@ fn snapshots_of(name: &str, folder: &Path) -> (Vec<String>, usize) {
             continue;
         }
         json.push_str(&head);
-        for line in LINES {
+        for line in &lines {
             let mut words: Vec<&str> = line.split_whitespace().collect();
             if words.iter().any(|word| NOT_JSON.contains(word)) {
                 continue;

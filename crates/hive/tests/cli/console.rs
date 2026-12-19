@@ -52,7 +52,7 @@ fn served_beyond_ascii(home: &Home) -> Mock {
 fn in_a_pipe_nothing_is_coloured_and_no_line_passes_80_columns() {
     let home = Home::new("cli-pipe").expect("a temporary home");
     let server = served_beyond_ascii(&home);
-    for line in crate::snapshot::LINES {
+    for line in crate::snapshot::lines() {
         let words: Vec<&str> = line.split_whitespace().collect();
         let output = Command::new(env!("CARGO_BIN_EXE_hive"))
             .args(&words)
@@ -73,7 +73,7 @@ fn in_a_pipe_nothing_is_coloured_and_no_line_passes_80_columns() {
                 "hive {line}: {printed:?} passes {WIDTH} columns"
             );
         }
-        if *line == "runs" {
+        if line == "runs" {
             assert!(
                 text.contains(BEYOND_ASCII),
                 "the path shows in a pipe as UTF-8:\n{text}"
