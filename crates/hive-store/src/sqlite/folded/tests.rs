@@ -1,11 +1,13 @@
 //! The tests of the folded rows on SQLite: migration 0002 on a new store and on a store that holds
-//! the seed log, and the rules of the surface on the writer and its readers.
+//! the seed log, the rules of the surface on the writer and its readers, and the framework's play
+//! on the store.
 
 use hive_core::clock::{Draw, SeededEntropy, SimulatedClock, draw};
 use hive_testkit::runner::home::Home;
 
 use super::*;
 use crate::contract::{Counts, Reader as _, Store as _, Writer as _};
+use crate::log::fold::play::{Bench, fold_and_bring_back};
 use crate::log::fold::tests::{at, every, group, mark, run, run_row, session, surface};
 use crate::log::fold::{Folded, MemoryFolds};
 use crate::sqlite::local::Roots;
@@ -230,5 +232,34 @@ fn a_pinned_reader_reads_the_old_rows_whole_across_a_rewrite() {
         "the pinned reader finds the old mark alone"
     );
     drop(pinned);
+    store.close().expect("the store closes");
+}
+
+impl Bench for SqliteStore {
+    fn push(&mut self, texts: Vec<String>) {
+        crate::contract::Writer::append(self, texts).expect("the store appends");
+    }
+
+    fn log(&self) -> Box<dyn crate::contract::Reader> {
+        Box::new(crate::contract::Store::reader(self))
+    }
+
+    fn folds(&mut self) -> &mut dyn FoldedWrite {
+        self
+    }
+}
+
+#[test]
+fn the_framework_folds_and_brings_back_over_the_store_on_sqlite() {
+    let home = Home::new("folded-play").expect("a home of the kit");
+    let mut store = open_with(&home, schema::MIGRATIONS)
+        .expect("the store opens")
+        .store;
+    fold_and_bring_back(&mut store);
+    assert_eq!(
+        number(&store, "SELECT count(*) FROM pragma_foreign_key_check"),
+        0,
+        "every row names a group of its mark"
+    );
     store.close().expect("the store closes");
 }
