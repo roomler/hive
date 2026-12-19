@@ -1,6 +1,8 @@
 //! The tests of the stream of a launched session.
 
-use hive_adapter::{Cx, Input, Known, Observed, OpenCall, Skipped, Standing, Tree, Warning};
+use hive_adapter::{
+    Cx, Input, Known, Observed, OpenCall, OpenRequest, Skipped, Standing, Tree, Warning,
+};
 use hive_core::clock::{SeededEntropy, SimulatedClock};
 use hive_core::event::{Data, EventId, Source, permission, session, tool};
 use hive_core::id::{AgentId, ExternalId, NodeId, RANDOM_BYTES, RunId, SessionId, TurnId};
@@ -9,7 +11,9 @@ use hive_core::time::Timestamp;
 use proptest::prelude::*;
 use serde_json::{Value, json};
 
-use super::{ANOTHER_SESSION, NO_CALL, NOT_A_LINE, NOT_OPEN, init_version, observe};
+use super::{
+    ANOTHER_SESSION, NO_CALL, NOT_A_LINE, NOT_OPEN, Waiting, Waits, init_version, observe, waits,
+};
 use crate::adapter::{declaration, harness};
 
 const SESSION: &str = "5b1e9c2d-7a40-4f3e-9d61-0c8a2f4b7e15";
@@ -53,6 +57,8 @@ fn turn() -> TurnId {
 struct Launched {
     started: bool,
     calls: Vec<(&'static str, &'static str)>,
+    /// The tools of the requests that stand, of the session's agent at the turn of the tests.
+    requests: Vec<&'static str>,
 }
 
 impl Launched {
@@ -60,6 +66,7 @@ impl Launched {
         Self {
             started: false,
             calls: Vec::new(),
+            requests: Vec::new(),
         }
     }
 
@@ -67,6 +74,17 @@ impl Launched {
         Self {
             started: true,
             calls,
+            requests: Vec::new(),
+        }
+    }
+
+    /// As [`Launched::holding`], with requests of these tools standing, as the hook
+    /// `PermissionRequest` opens them.
+    fn asking(calls: Vec<(&'static str, &'static str)>, requests: Vec<&'static str>) -> Self {
+        Self {
+            started: true,
+            calls,
+            requests,
         }
     }
 }
@@ -95,7 +113,12 @@ impl Known for Launched {
                 OpenCall::new(Some(external(id)), external(tool), tree().agent, turn())
             })
             .collect();
-        Standing::new(calls, Vec::new())
+        let requests = self
+            .requests
+            .iter()
+            .map(|tool| OpenRequest::new(external(tool), tree().agent, turn()))
+            .collect();
+        Standing::new(calls, requests)
     }
 }
 
@@ -358,6 +381,43 @@ fn a_request_of_a_call_that_stands_is_keyed_by_the_call_at_its_turn() {
     let _: &permission::Requested = requested;
 }
 
+/// T130 as amended: in a session that Hive launched, the stream always opens its request under the
+/// id that the call's `tool_use_id` derives, whatever request of the hook `PermissionRequest`
+/// stands. A request of the hook that names no call is never joined to a call by its tool or its
+/// turn: not where it is of the call's tool and the call stands alone, not where it is of another
+/// tool, and not where another call of the tool stands.
+#[test]
+fn the_stream_opens_its_request_under_its_call_whatever_request_of_the_hook_stands() {
+    let alone = observed(
+        &asked("Bash", CALL),
+        &Launched::holding(vec![(CALL, "Bash")]),
+    );
+    let [keyed] = &alone.events[..] else {
+        panic!("one request: {alone:?}");
+    };
+    for known in [
+        Launched::asking(vec![(CALL, "Bash"), ("toolu_01Read", "Read")], vec!["Bash"]),
+        Launched::asking(vec![(CALL, "Bash")], vec!["Read"]),
+        Launched::asking(
+            vec![(CALL, "Bash"), ("toolu_01Other", "Bash")],
+            vec!["Bash"],
+        ),
+    ] {
+        let observed = observed(&asked("Bash", CALL), &known);
+        let [event] = &observed.events[..] else {
+            panic!("the stream opens its request: {observed:?}");
+        };
+        assert!(
+            matches!(&event.data, Data::PermissionRequested(requested)
+                if requested.harness_id.as_ref().map(ExternalId::as_str) == Some(CALL)),
+            "{event:?}"
+        );
+        assert_eq!(event.id, keyed.id, "under the id that the call derives");
+        assert_eq!(observed.skipped, []);
+        assert!(observed.tested.is_some(), "{observed:?}");
+    }
+}
+
 #[test]
 fn a_request_of_a_call_that_hive_does_not_hold_open_gives_nothing() {
     for known in [
@@ -467,4 +527,84 @@ fn a_skip_names_what_it_could_not_read() {
         };
         assert!(what.starts_with("a "), "{what}");
     }
+}
+
+/// A `can_use_tool` opens a request under the id of its call, with the id of the request and the
+/// input that an answer names, and one that lacks its id, its tool, its call or its input opens
+/// none.
+#[test]
+fn a_request_waits_under_its_call_with_its_id_and_its_input() {
+    assert_eq!(
+        waits(&bytes(&asked("Bash", CALL))),
+        Some(Waits::Asked(
+            CALL.into(),
+            Waiting {
+                request: "2a7e4c1b-3d9f-4b8a-a6c5-7e1d0f2b9c38".into(),
+                tool: "Bash".into(),
+                input: json!({ "command": "ls" }),
+            }
+        ))
+    );
+    for field in [
+        "/request_id",
+        "/request/tool_name",
+        "/request/tool_use_id",
+        "/request/input",
+    ] {
+        let mut line = asked("Bash", CALL);
+        let (at, name) = field.rsplit_once('/').unwrap();
+        line.pointer_mut(if at.is_empty() { "" } else { at })
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .remove(name);
+        assert_eq!(waits(&bytes(&line)), None, "{field}");
+    }
+    let mut null = asked("Bash", CALL);
+    null["request"]["input"] = Value::Null;
+    assert_eq!(waits(&bytes(&null)), None, "an input of null is none");
+    let mut other = asked("Bash", CALL);
+    other["request"]["subtype"] = json!("interrupt");
+    assert_eq!(waits(&bytes(&other)), None);
+}
+
+/// The result of a call and its denial close its request, the harness's cancel takes back the
+/// request under its id, the end of the turn closes them all, and every other line says nothing
+/// of them.
+#[test]
+fn a_result_a_denial_and_the_end_of_the_turn_close_what_waits() {
+    let ran = json!({
+        "type": "user",
+        "message": { "role": "user", "content": [
+            { "type": "tool_result", "tool_use_id": CALL, "content": "done", "is_error": false },
+            { "type": "text", "text": "and more" },
+        ] },
+    });
+    assert_eq!(waits(&bytes(&ran)), Some(Waits::Closed(vec![CALL.into()])));
+    assert_eq!(
+        waits(&bytes(&denied("Bash", CALL))),
+        Some(Waits::Closed(vec![CALL.into()]))
+    );
+    assert_eq!(
+        waits(&bytes(&json!({
+            "type": "control_cancel_request",
+            "request_id": "2a7e4c1b-3d9f-4b8a-a6c5-7e1d0f2b9c38",
+        }))),
+        Some(Waits::Cancelled(
+            "2a7e4c1b-3d9f-4b8a-a6c5-7e1d0f2b9c38".into()
+        ))
+    );
+    assert_eq!(
+        waits(&bytes(&json!({ "type": "control_cancel_request" }))),
+        None,
+        "a cancel without its id takes back nothing"
+    );
+    assert_eq!(
+        waits(&bytes(&json!({ "type": "result", "subtype": "success" }))),
+        Some(Waits::Ended)
+    );
+    let prompt = json!({ "type": "user", "message": { "role": "user", "content": "Go on." } });
+    for line in [prompt, init(TESTED)] {
+        assert_eq!(waits(&bytes(&line)), None, "{line}");
+    }
+    assert_eq!(waits(b"not json"), None);
 }
