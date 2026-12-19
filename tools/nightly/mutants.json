@@ -1,0 +1,16 @@
+{
+  "about": "The lane of mutation testing, crate by crate (tools/nightly/mutants.mjs). A crate with a pure core that is not listed here is mutated against its unit tests alone, with a floor of 0. tests: the test targets that run against each mutant beside the unit tests of the crate. floor: the share of the viable mutants that the tests catch, which the lane of the week holds; it is set at the first week that measures the crate, a little under what that week found, and it is only raised. same: the mutants that change nothing a test can see, each with its file, the mutant as cargo-mutants names it without its place, and its reason; the lane passes them and leaves them out of the share.",
+  "crates": {
+    "hive-store": {
+      "tests": [],
+      "floor": 0.97,
+      "same": [
+        {
+          "file": "crates/hive-store/src/projections/cost/day.rs",
+          "mutant": "replace Zone::utc -> Self with Default::default()",
+          "reason": "Zone::utc is Self::default(), so the mutant is the same function."
+        }
+      ]
+    }
+  }
+}

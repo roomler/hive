@@ -19,6 +19,9 @@
 //!   [`seeds`] plays on every change, on every system. The lane runs each under libFuzzer on Linux
 //!   x86_64 (`tools/nightly/fuzz.mjs`), with the dictionary `fuzz/dict/<crate>-<name>.dict` where
 //!   there is one.
+//! - **mutants**: every pure core, a file or a function under the source of a crate whose doc names
+//!   it so, in the words that `tools/nightly/mutants.mjs` reads. The lane mutates it on Linux
+//!   x86_64 and runs the unit tests of its crate against each mutant.
 //!
 //! A test of a lane is ignored on a change where it is slow, with a reason that begins with
 //! `every night:`. It asserts what holds on every machine: every hook answered, no event lost, a

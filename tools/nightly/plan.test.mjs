@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { flagsOf, LANES, linesOf, NIGHT_SCALE, outputsOf, SYSTEMS, systemsOf, WEEK_SCALE } from "./plan.mjs";
+import { flagsOf, LANES, linesOf, NIGHT_SCALE, NIGHT_SHARDS, outputsOf, SYSTEMS, systemsOf, WEEK_SCALE, WEEK_SHARDS } from "./plan.mjs";
 import { TICKETS } from "./record.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -20,6 +20,9 @@ test("a run on the schedule on a Sunday is the week, and so is a run by hand tha
   assert.equal(night("schedule", "", "6").scale, NIGHT_SCALE);
   assert.equal(night("schedule", "", "7").week, true);
   assert.equal(night("schedule", "", "7").scale, WEEK_SCALE);
+  assert.deepEqual(night("schedule", "", "6").shards, [...Array(NIGHT_SHARDS).keys()], "a night mutates in one shard");
+  assert.deepEqual(night("schedule", "", "7").shards, [...Array(WEEK_SHARDS).keys()], "the week mutates in its shards, from 0");
+  assert.ok(WEEK_SHARDS > NIGHT_SHARDS, "the week has more shards than a night");
   assert.equal(night("workflow_dispatch", "true", "3").week, true);
   assert.equal(night("workflow_dispatch", "false", "7").week, false, "a run by hand on a Sunday is the week only where it asks for it");
   assert.deepEqual(night("schedule", "", "1", "tests").lanes, LANES, "a run on the schedule runs every lane, whatever is named");
@@ -33,7 +36,7 @@ test("a run on the schedule on a Sunday is the week, and so is a run by hand tha
 });
 
 test("the plan is written as the outputs of its job, and a flag that the script does not know is refused", () => {
-  assert.deepEqual(linesOf(outputsOf({ event: "schedule", night: "2027-03-07", weekday: "7" })), [`lanes=${JSON.stringify(LANES)}`, "week=true", `scale=${WEEK_SCALE}`, "night=2027-03-07"]);
+  assert.deepEqual(linesOf(outputsOf({ event: "schedule", night: "2027-03-07", weekday: "7" })), [`lanes=${JSON.stringify(LANES)}`, "week=true", `scale=${WEEK_SCALE}`, "night=2027-03-07", `shards=${JSON.stringify([...Array(WEEK_SHARDS).keys()])}`]);
   assert.deepEqual(flagsOf(["--week", "", "--night", "2027-03-07"], ["week", "night"]), { week: "", night: "2027-03-07" });
   assert.throws(() => flagsOf(["--weak", "true"], ["week"]), /no such flag here: --weak/);
   assert.throws(() => flagsOf(["--week"], ["week"]), /--week needs a value/);
@@ -43,10 +46,10 @@ test("each lane of the plan is a job of the workflow on each system of the plan,
   for (const lane of LANES) {
     const body = jobs.get(lane);
     assert.ok(body, `the nightly workflow has a job \`${lane}\``);
-    assert.match(body, new RegExp(`^ {4}if: contains\\(fromJSON\\(needs\\.plan\\.outputs\\.lanes\\), '${lane}'\\)$`, "m"), `the job \`${lane}\` runs where the plan names it`);
+    assert.match(body, new RegExp(`^ {4}if: (?:contains\\(fromJSON\\(needs\\.plan\\.outputs\\.lanes\\), '${lane}'\\)|\\$\\{\\{ !cancelled\\(\\) && needs\\.plan\\.result == 'success' && contains\\(fromJSON\\(needs\\.plan\\.outputs\\.lanes\\), '${lane}'\\) \\}\\})$`, "m"), `the job \`${lane}\` runs where the plan names it`);
     const systems = [...body.matchAll(/^ {10}- \{ system: ([\w-]+), runner: [\w.-]+ \}$/gm)].map((m) => m[1]);
     assert.deepEqual(systems, systemsOf(lane), `the job \`${lane}\` runs on the systems of the plan, which the record reads a result of`);
-    assert.match(body, new RegExp(`node tools/nightly/(?:lane\\.mjs ${lane}|${lane}\\.mjs run) `), `the job \`${lane}\` runs its lane`);
+    assert.match(body, new RegExp(`node tools/nightly/(?:lane\\.mjs ${lane}|${lane}\\.mjs (?:run|judge)) `), `the job \`${lane}\` runs its lane, or judges what its shards ran`);
     assert.ok(Object.hasOwn(TICKETS, lane), `the record knows the tickets of the lane ${lane}`);
   }
   assert.deepEqual(Object.keys(TICKETS), LANES, "the record knows the lanes of the plan and no other");
@@ -57,4 +60,20 @@ test("each lane of the plan is a job of the workflow on each system of the plan,
     if (name === "record") assert.match(body, /^ {4}permissions:\n {6}contents: write\n {6}issues: write\n/m, "the record alone may write the history and the tickets");
     else assert.doesNotMatch(body, /: write$/m, `the job \`${name}\` writes nothing to the repository`);
   }
+});
+
+test("the mutants run in the shards of the plan, and their lane is judged also where a shard failed", () => {
+  const shards = jobs.get("mutants-shards") ?? "";
+  assert.match(shards, /^ {4}if: contains\(fromJSON\(needs\.plan\.outputs\.lanes\), 'mutants'\)$/m, "the shards run where the plan names the lane");
+  assert.match(shards, /^ {8}shard: \$\{\{ fromJSON\(needs\.plan\.outputs\.shards\) \}\}$/m, "a job for each shard of the plan");
+  assert.match(shards, /OF: \$\{\{ strategy\.job-total \}\}\n[\s\S]*mutants\.mjs run --shard "\$SHARD\/\$OF" /, "each job runs its shard of all of them");
+  assert.match(shards, /^ {10}name: mutants-shard-\$\{\{ matrix\.shard \}\}$/m, "each shard keeps what it found under a name that the record does not take in");
+  assert.match(shards, /CARGO_PROFILE_DEV_OPT_LEVEL: "0"\n {6}CARGO_PROFILE_DEV_DEBUG: "0"\n {6}RUST_MIN_STACK: "16777216"\n/, "the crates of the workspace build without optimisation and without debug information, and the tests get the stack that they then need");
+  assert.match(shards, /printf '\[profile\.dev\.package\."\*"\]\\nopt-level = 1\\n' >> "\$\{CARGO_HOME:-\$HOME\/\.cargo\}\/config\.toml"\n[\s\S]*mutants\.mjs run /, "the dependencies keep the optimisation of the dev profile, set before the shard builds");
+  const judge = jobs.get("mutants") ?? "";
+  assert.match(judge, /^ {4}needs: \[plan, mutants-shards\]$/m, "the lane waits for its shards");
+  assert.match(judge, /^ {4}if: \$\{\{ !cancelled\(\) && needs\.plan\.result == 'success' && /m, "and is judged also where a shard failed or ended early");
+  assert.match(judge, /^ {6}- name: Take what the shards found\n[\s\S]*pattern: mutants-shard-\*\n/m, "and takes in what each kept");
+  assert.match(judge, /SHARDS: \$\{\{ needs\.plan\.outputs\.shards \}\}\n[\s\S]*mutants\.mjs judge mutants-in\/\* .*--shards "\$SHARDS"/, "the lane holds what the shards kept to the shards of the plan");
+  assert.match(jobs.get("plan") ?? "", /^ {6}shards: \$\{\{ steps\.plan\.outputs\.shards \}\}$/m, "the plan gives its shards to the lane");
 });
