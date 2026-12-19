@@ -220,6 +220,13 @@ jobs:
         uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: cargo-nextest@0.9.152
+      # The lane runs the store tests of the vault, which on Linux start a secret service of their
+      # own and fail where none can start, so it installs what the job everything installs.
+      - name: Install a secret service for the store tests of the vault
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends gnome-keyring dbus
       - name: Every test, tried once more where it fails
         env:
           SYSTEM: ${{ matrix.system }}

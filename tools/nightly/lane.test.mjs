@@ -291,3 +291,19 @@ test("the job of the lane tests runs the lane kill after it, where the tests fai
   assert.ok(bound > 0 && whole > bound, `the step has its own bound, ${bound} minutes, within the job's ${whole}`);
   assert.ok(at(/upload-artifact/) > kill, "the results of the lane kill are kept with those of the lane tests");
 });
+
+test("the job of the lane tests installs on Linux the secret service that the store tests of the vault start, as the job everything does, before the tests", () => {
+  const workflow = fs.readFileSync(path.join(ROOT, ".github", "workflows", "nightly.yml"), "utf8");
+  const stepsOf = (/** @type {string} */ name) => (new RegExp(`\\n {2}${name}:\\n([\\s\\S]*?)\\n {2}\\S`).exec(workflow)?.[1] ?? "").split(/\n {6}- name: /).slice(1);
+  const installs = (/** @type {string} */ step) => /apt-get install .*\bgnome-keyring\b.*\bdbus\b/.test(step);
+  const everything = stepsOf("everything").find(installs);
+  assert.ok(everything, "the job everything installs gnome-keyring and dbus");
+  const steps = stepsOf("tests");
+  const at = (/** @type {RegExp} */ run) => steps.findIndex((step) => run.test(step));
+  const install = steps.findIndex(installs);
+  assert.ok(install >= 0, "the job of the lane tests installs gnome-keyring and dbus");
+  assert.equal(steps[install], everything, "with the step of the job everything, word for word");
+  assert.match(steps[install], /\n {8}if: runner\.os == 'Linux'\n/, "on Linux alone");
+  assert.ok(install < at(/node tools\/nightly\/lane\.mjs tests /), "before the lane tests");
+  assert.ok(install < at(/node tools\/nightly\/lane\.mjs kill /), "and before the lane kill");
+});
