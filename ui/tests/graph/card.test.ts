@@ -20,7 +20,7 @@ const NAMES: Names = { nodes: [], accounts: [] };
 /** The cards of every agent of a tree, at the time `at`. */
 function cardsOf(tree: RunTree, at: string) {
   const cards = treeOf(tree, []);
-  return tree.agents.map((view) => agentCardOf(tree, view, cards.cards.get(view.agent.id)!, NAMES, at, false));
+  return tree.agents.map((view) => agentCardOf(tree, view, cards.cards.get(view.agent.id)!, NAMES, at));
 }
 
 test("the words of a card match the words of the Cockpit's row of the same agent", () => {

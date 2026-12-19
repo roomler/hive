@@ -106,8 +106,6 @@ export interface AgentCardWords {
   level: string | null;
   /** Where it has children, what its subtree adds up to. */
   below: BelowWords | null;
-  /** Whether its subtree is folded. */
-  folded: boolean;
 }
 
 /** The words of the state of a subtree, the most urgent of its agents. */
@@ -144,7 +142,7 @@ export function runCardOf(view: RunView, zone: string): RunCardWords {
 }
 
 /** The card of an agent of a tree, at the time of its answer `at`. */
-export function agentCardOf(tree: RunTree, view: AgentView, node: CardNode, names: Names, at: string, folded: boolean): AgentCardWords {
+export function agentCardOf(tree: RunTree, view: AgentView, node: CardNode, names: Names, at: string): AgentCardWords {
   const now = Date.parse(at);
   const own = view.agent.hosting === "own_session";
   const session = tree.sessions.find((one) => one.session.id === view.current) ?? null;
@@ -183,7 +181,6 @@ export function agentCardOf(tree: RunTree, view: AgentView, node: CardNode, name
       node.children.length === 0
         ? null
         : { agents: `${count(node.subtree.agents, "agent")} below`, cost: money(node.subtree.cost), state: SUBTREE_WORDS[node.subtree.state] },
-    folded,
   };
 }
 
