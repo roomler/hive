@@ -23,7 +23,11 @@
 //!   read, up to the position of the projections and each id once. The net of
 //!   `Followers::catch_up_folded` brings back the group of an event whose run, agent or session,
 //!   or a key that a parted projection says it names ([`Parted::names`]), no parted projection
-//!   holds, where the keys find it folded at an earlier position. An event that comes again names
+//!   holds, where the keys find it folded at an earlier position. Once a group is back, the net
+//!   reads the keys of the event again over what memory then holds, and brings back what is new,
+//!   until no group comes back: so a key that only a folded group knows, such as the lineage that
+//!   the report of a session states, brings its group back too. No group comes back twice, so the
+//!   rounds are bounded by the groups on disk. An event that comes again names
 //!   its own id, which the key of an event of a folded group finds. A key of an event that no row
 //!   holds finds its group through the event that the log holds of it (`Reader::get`): so a report
 //!   whose envelope names nothing of the group comes to the group of the event it is about. The
@@ -243,7 +247,9 @@ pub trait Parted {
 
     /// What an event names beyond the run, the agent and the session of its envelope, such as the
     /// harness id of a session that a lineage continues, so that the net of the catch-up brings a
-    /// folded group back when a later event names it on every path that folds. None by default.
+    /// folded group back when a later event names it on every path that folds. It is read over
+    /// what memory holds, and read again each time that the net brings a group back, so what it
+    /// names may lean on what a folded group holds. None by default.
     fn names(&self, event: &Stored) -> Vec<Key> {
         let _ = event;
         Vec::new()

@@ -978,3 +978,42 @@ fn the_rows_of_a_group_that_stands_go_once_the_pass_passes_them() {
         );
     }
 }
+
+/// The open case of #602 in a rebuild that folds as it goes: the report of a session folds with
+/// its run, and the start of the session comes later in the log. The net of the pass reads the
+/// keys of the start again once the start's own group is back, brings back the group that the
+/// lineage waits on, and writes it again with the start joined to it: the rows and the
+/// projections equal those of a set that never folded.
+#[test]
+fn a_rebuild_brings_back_the_group_that_a_late_start_names_once_its_own_group_is_back() {
+    let mut store = store(41);
+    let mut texts = play::lineage_log(false);
+    texts.push(event(7, at(1, 15), None, Some(session(2)), "toy.started"));
+    store.append(texts).expect("the store in memory appends");
+    let reader = store.reader();
+    let (mark, mut rows) = (mark("build-1"), MemoryFolds::default());
+    let make = || play::lineage_followers().in_pages(NonZeroUsize::MIN);
+    let mut followers = make();
+    let mut pass = Pass::new(&mark, at(1, 0), &mut rows);
+    followers
+        .refold(
+            &reader,
+            &mut pass,
+            &mut play::lineage_answers,
+            &mut |_, _| {},
+        )
+        .expect("the rebuild folds");
+    assert_eq!(
+        pass.written, 3,
+        "both groups are written, and the group of the lineage again"
+    );
+    let expected = never_folded(&reader, &make, u64::MAX);
+    same_as_never_folded(
+        &followers,
+        &rows,
+        &mark,
+        expected,
+        &play::lineage_answers,
+        "after the rebuild",
+    );
+}
