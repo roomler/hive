@@ -7,7 +7,8 @@
 //! example of the mock serves and reserves and its build, in the places of the placeholders that
 //! the stored output holds for them (`snapshot::filled`).
 //! `hive status --json` holds one member for each route that its loader asked
-//! ([`hive::cli::status::MEMBERS`]), and `trees` as a list of trees.
+//! ([`hive::cli::status::MEMBERS`]), and `trees` as a list of trees. `hive jobs --json` holds a
+//! list of pages of `events.list`, each held as one page ([`PAGED`]).
 
 use std::path::PathBuf;
 
@@ -48,7 +49,13 @@ fn held_to(route: &str, value: &Value) -> Result<(), String> {
     }
 }
 
-/// The route whose answer a command prints with `--json`, by its first word.
+/// The commands whose `--json` is a list of the pages of their route, as the daemon gave them:
+/// each page is held to the type of the route.
+const PAGED: &[&str] = &["jobs"];
+
+/// The route whose answer a command prints with `--json`, by its first word. Only the command
+/// knows it, so it is named here by hand: a block that adds a look asks B15 for its line here, in
+/// the same stack.
 fn route_of(command: &str) -> Option<&'static str> {
     Some(match command {
         "runs" => "runs.list",
@@ -56,7 +63,7 @@ fn route_of(command: &str) -> Option<&'static str> {
         "cost" => "cost.get",
         "accounts" => "accounts.list",
         "cache" | "sessions" | "inbox" => "sessions.list",
-        "events" => "events.list",
+        "events" | "jobs" => "events.list",
         _ => return None,
     })
 }
@@ -97,7 +104,17 @@ pub fn faults_of(command: &str, value: &Value) -> Vec<String> {
     if command == "status" {
         return status_faults(value);
     }
-    match route_of(command).map(|route| held_to(route, value)) {
+    let held = route_of(command).map(|route| {
+        if PAGED.contains(&command) {
+            value.as_array().map_or_else(
+                || Err("it is no list of pages".to_owned()),
+                |pages| pages.iter().try_for_each(|page| held_to(route, page)),
+            )
+        } else {
+            held_to(route, value)
+        }
+    });
+    match held {
         Some(Ok(())) => Vec::new(),
         Some(Err(why)) => vec![why],
         None => vec!["no route is named here for the command".to_owned()],
