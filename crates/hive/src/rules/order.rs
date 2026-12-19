@@ -17,11 +17,14 @@ pub struct Settings {
     pub cache_guard: Option<GuardSettings>,
 }
 
-/// What the rules built into Hive read through the daemon.
+/// What the rules built into Hive, and the making of a list, read through the daemon.
 #[derive(Clone)]
 pub struct Handles {
     /// The caches of the sessions, from the projection of the cache.
     pub caches: Arc<dyn CacheClocks>,
+    /// The profiles of Hive's setups, which a list may not close a point of where they still
+    /// hold a hook of the type `http` (`making.rs`).
+    pub profiles: Arc<dyn super::making::Profiles>,
 }
 
 /// The rules built into Hive that the settings switch on, in order.
