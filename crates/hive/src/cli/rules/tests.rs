@@ -121,6 +121,7 @@ fn a_file_that_makes_no_list_is_said_with_its_line_the_list_in_force_and_the_cod
         &making::Definitions::default(),
         &Handles {
             caches: Arc::new(NoCaches),
+            profiles: Arc::new(making::NoProfiles),
         },
     )
     .unwrap_or_else(|refused| panic!("{refused}"));
@@ -135,6 +136,43 @@ fn a_file_that_makes_no_list_is_said_with_its_line_the_list_in_force_and_the_cod
         )),
         "{errors}"
     );
+}
+
+/// A file that loads but makes a list that is refused is said with the refusal, and the code 1:
+/// here a rule closes `tool.before_call` where a profile of the home's setups still holds one of
+/// Hive's hooks of the type `http`.
+#[test]
+fn a_list_that_is_refused_is_said_with_the_refusal_and_the_code_1() {
+    let home = Home::new("http");
+    let write = |path: PathBuf, text: &str| {
+        if let Some(folder) = path.parent() {
+            fs::create_dir_all(folder).unwrap_or_else(|error| panic!("{error}"));
+        }
+        fs::write(path, text).unwrap_or_else(|error| panic!("{error}"));
+    };
+    let profile = home.0.join("older");
+    write(
+        profile.join("settings.json"),
+        r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"http","url":"http://127.0.0.1:9/hooks/claude-code"}]}]}}"#,
+    );
+    let record = home.0.join("setup").join("claude").join("older");
+    write(record.join("record.json"), "{}");
+    write(
+        record.join("http.json"),
+        &serde_json::json!({ "profile": profile }).to_string(),
+    );
+    let (code, output, errors) = said(&home.0, &with_file(&home.0, FILE));
+    assert_eq!((code, output.as_str()), (Code::Failed, ""));
+    assert!(
+        errors.starts_with("hive rules: no list: the rule no-force-push closes tool.before_call, but the profile ")
+            && errors.contains("hive setup claude writes the profile again")
+            && errors.ends_with("hive rules: no daemon has published a list: where none answers, every point lets everything pass.\n"),
+        "{errors}"
+    );
+    // Where the rule fails open, the same home makes the list.
+    let open = FILE.replace("unreachable = \"closed\"", "unreachable = \"open\"");
+    let (code, _, errors) = said(&home.0, &with_file(&home.0, &open));
+    assert_eq!((code, errors.as_str()), (Code::Done, ""));
 }
 
 #[test]
@@ -198,6 +236,7 @@ fn the_list_that_the_daemon_holds_is_said() {
     let definitions = file::read(&home.0, &files).unwrap_or_else(|unread| panic!("{unread}"));
     let handles = Handles {
         caches: Arc::new(NoCaches),
+        profiles: Arc::new(making::NoProfiles),
     };
     let list = making::make(SanitizerRules::of_this_build(), &definitions, &handles)
         .unwrap_or_else(|refused| panic!("{refused}"));
