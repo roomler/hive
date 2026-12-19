@@ -96,6 +96,10 @@
 //! their phase, `secrets`, as a server with that switch off, so the check holds those routes to
 //! `501 not_built` on it.
 //!
+//! No server of this build turns the setting steer on, so the check holds the four commands of a
+//! session to `422 command_refused`, which the door gives before their path, their query and their
+//! body ([`hive_api::contract::launch`]).
+//!
 //! A server that leaves a resource out passes the check, so the check alone does not hold that a
 //! server serves what it is built to serve. It says what it left out: [`Asked::unserved`] names
 //! each resource that the server did not name, and the test that runs the check against a server
@@ -268,7 +272,7 @@ const UNKNOWN_CURSOR: &str = "check-unknown.0";
 /// connections of a run"): one for each request and stream, which a server that keeps no
 /// connection takes. It stands a route above what a run asks of the mock, and each route that the
 /// check gains raises it by what that route asks.
-pub const RUN_CONNECTIONS_MOST: u64 = 9_315;
+pub const RUN_CONNECTIONS_MOST: u64 = 9_615;
 
 /// The most connections that one run of the check opens against a server of the seed log that
 /// keeps the contract and keeps a connection wherever a request lets it, as the mock does,
@@ -1967,7 +1971,9 @@ impl Check {
             if example.log != seed::NAME {
                 continue;
             }
-            if !self.serves(&example.route) {
+            // A command of a session is refused at the door while the setting steer is off,
+            // before a server answers a route of a resource that it does not serve.
+            if !self.serves(&example.route) && !refusals::off_by_steer(&example.route) {
                 self.example_unserved(whole, &place, &example);
                 continue;
             }
@@ -2727,17 +2733,18 @@ fn filled(value: &Value) -> Value {
 /// Holds the answer of an example to the type of its route: the body, its placeholders filled,
 /// read as that type and written back, is the same value. The frames of the stream are each read
 /// as a frame and written back. The example of a route of a resource that the server does not
-/// serve, `501 not_built`, is held to the body of a problem.
+/// serve, `501 not_built`, and of a command of a session while the setting steer is off,
+/// `422 command_refused`, is held to the body of a problem.
 pub fn held_to_route(example: &Example) -> Result<(), String> {
     let body = filled(&example.answer.body);
-    if example.answer.status == 501 {
+    if matches!(example.answer.status, 422 | 501) {
         let again = through::<Problem>(&body)?;
         return if again == body {
             Ok(())
         } else {
             Err(format!(
-                "the answer 501 of the example of {} is not what a problem writes back: {again}",
-                example.route
+                "the answer {} of the example of {} is not what a problem writes back: {again}",
+                example.answer.status, example.route
             ))
         };
     }
@@ -2968,6 +2975,35 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
         // The tasks of the run ep-7, as the details of a card ask them. The seed log holds no
         // task, so the page is empty.
         ("tasks.list", get(format!("/v1/tasks?run={}", run("ep-7")))),
+        // A launch, a prompt, an interrupt and a stop of a session, which the mock refuses, as a
+        // server with the setting steer off: each example is 422 command_refused.
+        (
+            "sessions.launch",
+            post(
+                "/v1/sessions",
+                Some(serde_json::json!({
+                    "project": project("clips"),
+                    "run": null,
+                    "role": "developer",
+                    "brief": "Write the tests of the parser.",
+                })),
+            ),
+        ),
+        (
+            "sessions.prompt",
+            post(
+                &format!("/v1/sessions/{session}/prompt"),
+                Some(serde_json::json!({ "text": "Go on with the next file." })),
+            ),
+        ),
+        (
+            "sessions.interrupt",
+            post(&format!("/v1/sessions/{session}/interrupt"), None),
+        ),
+        (
+            "sessions.stop",
+            post(&format!("/v1/sessions/{session}/stop"), None),
+        ),
         // The vault, which the mock does not serve, as a server with the switch of phase 2 off: each
         // example is 501 not_built.
         ("secrets.list", get("/v1/secrets".to_owned())),
@@ -3856,15 +3892,19 @@ mod tests {
             );
             // The mock serves no resource of a later phase, so the example of such a route is the
             // 501 of a server with the switch of that phase off.
-            let shown_status = if route.resource.phase() == Some(1) {
-                route.answer.status()
-            } else {
+            // A command of a session is refused by every server of this build, which holds the
+            // setting steer off, so its example is that 422.
+            let shown_status = if route.resource.phase() != Some(1) {
                 501
+            } else if hive_api::contract::launch::needs_setting(route) {
+                422
+            } else {
+                route.answer.status()
             };
             assert_eq!(
                 example.answer.status,
                 shown_status,
-                "{}: an example shows the success of its route, or 501 for a route of a later phase",
+                "{}: an example shows the success of its route, or 501 for a route of a later phase, or 422 for a command of a session",
                 shown(&file)
             );
         }

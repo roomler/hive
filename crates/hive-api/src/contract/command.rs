@@ -23,11 +23,12 @@
 //!   ([`Answer::Accepted`](crate::contract::routes::Answer::Accepted)) join the contract in
 //!   revision 9, ahead of the first command. A client of an earlier revision reads the codes as
 //!   `other`. The first commands are those of `secrets` ([`crate::contract::secrets`]),
-//!   in revision 10.
+//!   in revision 10, and those of a session ([`crate::contract::launch`]), in revision 12.
 //! - Beside the two routes of the door, only a command takes a `POST`, and a route is a command
 //!   where it answers `202` ([`crate::contract::routes::Answer::Accepted`]). Every other `POST`
 //!   is `405`, or `501` under a reserved resource and for a command of a resource that the server
-//!   does not serve yet ([`crate::contract::door::Reached::Refused`]).
+//!   does not serve yet ([`crate::contract::door::Reached::Refused`]). A command of a session
+//!   is `422 command_refused` at the door while the setting steer is off.
 //! - The command `use` of `secrets` is the one exception to the rule of the actor: its event
 //!   carries the tree of the grant that it names and no actor ([`crate::contract::secrets`]).
 

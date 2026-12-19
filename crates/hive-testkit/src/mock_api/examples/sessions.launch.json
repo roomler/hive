@@ -1,0 +1,23 @@
+{
+  "route": "sessions.launch",
+  "log": "seed",
+  "request": {
+    "method": "POST",
+    "target": "/v1/sessions",
+    "body": {
+      "brief": "Write the tests of the parser.",
+      "project": "01a1b016-1680-7003-8002-000000000000",
+      "role": "developer",
+      "run": null
+    }
+  },
+  "answer": {
+    "status": 422,
+    "body": {
+      "cursor": null,
+      "error": "command_refused",
+      "message": "The setting steer of the installation is off, so this server launches, prompts, interrupts and stops no session.",
+      "parameter": null
+    }
+  }
+}
