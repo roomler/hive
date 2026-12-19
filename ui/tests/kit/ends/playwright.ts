@@ -111,11 +111,20 @@ export const launch: Launch = async (engine: Engine): Promise<Browser> => {
     throw error;
   }
   context.setDefaultTimeout(BOUND_MS);
+  let walks: boolean;
+  try {
+    walks = await walksLinks(context);
+  } catch (error) {
+    await context.close();
+    await network.close();
+    rmSync(profile, { recursive: true, force: true, maxRetries: 20 });
+    throw error;
+  }
   const tabs: PlaywrightTab[] = [];
   let first: Page | null = context.pages()[0] ?? null;
   return {
     engine,
-    walksLinks: engine !== "webkit",
+    walksLinks: walks,
     async tab(origin) {
       const page = first ?? (await context.newPage());
       first = null;
@@ -134,6 +143,20 @@ export const launch: Launch = async (engine: Engine): Promise<Browser> => {
     },
   };
 };
+
+/** Whether the key Tab walks the links of a page, asked of the engine on a page of its own that
+ * holds a link and then a button, and that asks nothing of the network. WebKit walks them on
+ * Linux, and passes over them where the system asks for the buttons and the boxes alone. */
+async function walksLinks(context: BrowserContext): Promise<boolean> {
+  const page = await context.newPage();
+  try {
+    await page.setContent('<a href="#walk">a link</a> <button type="button">a button</button>');
+    await page.keyboard.press("Tab");
+    return await page.evaluate(() => document.activeElement?.tagName === "A");
+  } finally {
+    await page.close();
+  }
+}
 
 /** The rows of a table as the page shows them, read in the page. */
 function readInPage(table: Table): Row[] {

@@ -150,8 +150,9 @@ export interface Tab {
  * browser do. */
 export interface Browser {
   engine: Engine;
-  /** Whether the key Tab walks the links of a page, as in Chromium and Firefox. WebKit walks the
-   * buttons and the boxes alone, as Safari does where the person did not ask for every item. */
+  /** Whether the key Tab walks the links of a page, as it does in Chromium, in Firefox and in WebKit
+   * on Linux. WebKit on another system may walk the buttons and the boxes alone, as Safari does
+   * where the person did not ask for every item, so the engine is asked on a page of its own. */
   walksLinks: boolean;
   /** A new tab whose requests to any origin but `origin` are refused and kept. */
   tab(origin: string): Promise<Tab>;

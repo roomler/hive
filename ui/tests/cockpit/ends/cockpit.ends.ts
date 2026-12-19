@@ -444,8 +444,8 @@ test("every control is reached with the keyboard in the order of the page, with 
     const links = (await tab.texts(TAB_LINKS)).map((name) => `link ${name}`);
     assert.equal(links[0], "link Cockpit");
     const controls = ["link Skip to the tab", "button projects: all", ...links, ...ended];
-    // WebKit walks the buttons and the boxes alone, as Safari does where the person did not ask
-    // for every item: its walk holds every control of the page but the links.
+    // WebKit off Linux may walk the buttons and the boxes alone, as Safari does where the person
+    // did not ask for every item: its walk then holds every control of the page but the links.
     const want = browser.walksLinks ? controls : controls.filter((control) => !control.startsWith("link "));
     const walked: string[] = [];
     for (let step = 0; step < want.length; step += 1) {
