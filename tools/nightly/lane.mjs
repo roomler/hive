@@ -28,7 +28,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { isMain } from "../ci/main.mjs";
-import { flagsOf } from "./plan.mjs";
+import { flagsOf, NIGHT_SCALE } from "./plan.mjs";
 
 /** The tests of the soak in a module named `soak`, at any depth. */
 export const SOAK = "test(/(^|::)soak::/)";
@@ -84,7 +84,7 @@ export const OUT = "nightly-out";
  * @param {{ scale?: number, tries?: number, targets?: Set<string> }} [how] `targets` names the test targets of the workspace
  * @returns {{ ticket: string, argv: string[], env: Record<string, string> }[]}
  */
-export function commandsOf(lane, { scale = 16, tries = TRIES, targets = new Set() } = {}) {
+export function commandsOf(lane, { scale = NIGHT_SCALE, tries = TRIES, targets = new Set() } = {}) {
   const run = ["cargo", "nextest", "run", "--workspace", "--locked", "--profile", "nightly", "--no-fail-fast"];
   const release = [...run, "--cargo-profile", "release", "--run-ignored", "all", "--test-threads", "1"];
   switch (lane) {
@@ -207,6 +207,6 @@ if (isMain(import.meta.url)) {
   const target = process.env.CARGO_TARGET_DIR ? path.resolve(process.env.CARGO_TARGET_DIR) : path.join(root, "target");
   const number = (/** @type {string | undefined} */ value, /** @type {number} */ otherwise) => (value === undefined ? otherwise : Number.parseInt(value, 10));
   const image = imageOf(process.env);
-  const passed = runLane(lane ?? "", { system: flags.system ?? "", night: flags.night ?? "", image, scale: number(flags.scale, 16), tries: number(flags.tries, TRIES), targets: targetsOf(lane ?? "", root), root, target });
+  const passed = runLane(lane ?? "", { system: flags.system ?? "", night: flags.night ?? "", image, scale: number(flags.scale, NIGHT_SCALE), tries: number(flags.tries, TRIES), targets: targetsOf(lane ?? "", root), root, target });
   process.exitCode = passed ? 0 : 1;
 }

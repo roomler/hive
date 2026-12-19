@@ -29,9 +29,12 @@ export const ONLY_ON = { fuzz: ["linux-x86_64"] };
  */
 export const systemsOf = (lane) => /** @type {Record<string, string[]>} */ (ONLY_ON)[lane] ?? SYSTEMS;
 
-/** The scale of the simulated week of the soak on a night, and in the week. */
-export const NIGHT_SCALE = 16;
-export const WEEK_SCALE = 64;
+/**
+ * The scale of the simulated week of the soak on a night, the least that holds a million events,
+ * and in the week, twice that. hive_testkit::nightly::week says what each scale was measured to hold.
+ */
+export const NIGHT_SCALE = 81;
+export const WEEK_SCALE = 162;
 
 /**
  * The plan, from what the workflow says.
