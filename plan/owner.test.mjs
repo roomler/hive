@@ -1537,6 +1537,34 @@ test("the map of this repository holds a command in turn only where the plan let
   assert.deepEqual(lint(real, { ...w, joins: (id) => p.byId[id].after }).filter((x) => /puts neither of them first/.test(x)), []);
 });
 
+test("the map of this repository shares the snapshots of every log of the kit, a new one as well, and leaves the rest of their folders to their blocks", () => {
+  const real = parseMap(realMap());
+  // The snapshots of a log that the kit does not hold yet, beside those of one that it holds.
+  const shared = {
+    "crates/hive/fixtures/cli/findings.txt": "crates/hive/fixtures/cli/*",
+    "crates/hive/fixtures/cli/findings.json": "crates/hive/fixtures/cli/*",
+    "crates/hive/fixtures/cli/seed.json": "crates/hive/fixtures/cli/*",
+    "crates/hive/fixtures/tui/findings.80.txt": "crates/hive/fixtures/tui/*",
+    "crates/hive/fixtures/tui/findings.200.txt": "crates/hive/fixtures/tui/*",
+    "crates/hive-analyse/fixtures/detect/findings/findings.txt": "crates/hive-analyse/fixtures/detect/*/findings.txt",
+    "crates/hive-analyse/fixtures/detect/seed/findings.txt": "crates/hive-analyse/fixtures/detect/*/findings.txt",
+  };
+  for (const [f, pattern] of Object.entries(shared)) {
+    const o = ownerOf(real, f);
+    assert.equal(o.kind, "shared", f);
+    assert.equal(o.pattern, pattern, f);
+    assert.deepEqual(o.among, [], `${f} is shared among all blocks, the block of the kit included`);
+  }
+  const own = {
+    "crates/hive/fixtures/cli/completions/hive.bash": "B15",
+    "crates/hive/fixtures/cli/completions/new.sh": "B15",
+    "crates/hive/fixtures/tui/frames/one.txt": "B16",
+    "crates/hive-analyse/fixtures/detect/quiet.yaml": "B20",
+    "crates/hive-analyse/fixtures/detect/quiet/events.jsonl": "B20",
+  };
+  for (const [f, block] of Object.entries(own)) assert.deepEqual(ownerOf(real, f), { kind: "block", pattern: f.split("/").slice(0, 4).join("/") + "/**", blocks: [block] }, f);
+});
+
 test("the check passes a change that adds new ground to its own block in the map", () => {
   const r = withChanges("B08", ["M\tplan/owners.toml", "A\tcrates/hive-store/src/blobs/store.rs"], mapBefore("crates/hive-store/src/blobs/**"));
   assert.equal(r.status, 0, r.stdout + r.stderr);

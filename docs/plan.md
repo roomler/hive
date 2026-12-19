@@ -396,7 +396,7 @@ The file is [`plan/owners.toml`](../plan/owners.toml), the ownership map. A tick
 |---|---|
 | of one block | that block |
 | held in turn by two blocks or more | each of them, one after the other and never side by side. The plan has to put one of them first: the later block starts after the earlier one, or it joins the earlier one and leaves the path alone until that one is merged. The map is refused where the plan does neither |
-| shared among all, such as a page of these docs or a lock file | any block, under the rule the map gives for it |
+| shared among all, such as a page of these docs, a lock file or the snapshot of a log of the test kit | any block, under the rule the map gives for it |
 | shared within a crate: its manifest, and the files that name the modules of a folder which several blocks fill | the blocks that own a path in that crate, under the rule the map gives for it, and B01 for what holds for every crate |
 | that nobody owns, under a folder the map opens for new ground | the block that adds it to its own list in the map, as a part of its own change. It has to own a path in that crate already, or under `ui/` for a path of the web UI. New ground is a folder with a plain name, or a file of source code. A settings file is asked for |
 | where the map has a folder, or under a file of the map | nobody. The map says what is a file and what is a folder, and a change does not make one of the other |
