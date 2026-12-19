@@ -393,7 +393,7 @@ pub fn session(context: &Context<'_>) -> (CheckReport, Option<Tree>) {
         &settings,
         &played,
         context.children,
-        &Shell::of(context.env),
+        &Shell::of(context.env.system, &context.children.vars),
         context.left(),
         context.clock,
     ) {
