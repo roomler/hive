@@ -1,0 +1,470 @@
+//! The tests of the stream of a launched session.
+
+use hive_adapter::{Cx, Input, Known, Observed, OpenCall, Skipped, Standing, Tree, Warning};
+use hive_core::clock::{SeededEntropy, SimulatedClock};
+use hive_core::event::{Data, EventId, Source, permission, session, tool};
+use hive_core::id::{AgentId, ExternalId, NodeId, RANDOM_BYTES, RunId, SessionId, TurnId};
+use hive_core::spine::EndCause;
+use hive_core::time::Timestamp;
+use proptest::prelude::*;
+use serde_json::{Value, json};
+
+use super::{ANOTHER_SESSION, NO_CALL, NOT_A_LINE, NOT_OPEN, init_version, observe};
+use crate::adapter::{declaration, harness};
+
+const SESSION: &str = "5b1e9c2d-7a40-4f3e-9d61-0c8a2f4b7e15";
+const FOLDER: &str = "/work/orchard";
+const TESTED: &str = "2.1.347";
+const CALL: &str = "toolu_01Orchard";
+const PROMPT: &str = "4d2c8e1a-9b7f-4a63-8e05-1f3b6c9d2a47";
+const START_MS: i64 = 1_790_000_000_000;
+
+fn start() -> Timestamp {
+    Timestamp::from_unix_millis(START_MS)
+        .unwrap_or_else(|error| panic!("the start of the tests is a time: {error:?}"))
+}
+
+fn node() -> NodeId {
+    NodeId::new(start(), [7; RANDOM_BYTES])
+}
+
+fn external(text: &str) -> ExternalId {
+    ExternalId::from_reported(text).unwrap_or_else(|error| panic!("{text} is an id: {error:?}"))
+}
+
+fn session_id() -> SessionId {
+    SessionId::derived(&harness(), None, &external(SESSION))
+}
+
+fn tree() -> Tree {
+    Tree::new(
+        RunId::new(start(), [1; RANDOM_BYTES]),
+        AgentId::new(start(), [2; RANDOM_BYTES]),
+        session_id(),
+    )
+}
+
+fn turn() -> TurnId {
+    TurnId::derived(session_id(), &external(PROMPT))
+}
+
+/// Hive launched the session of the tests, in [`tree`], holds its start where `started` says, and
+/// holds open the calls of `calls`, by their harness's id and tool.
+struct Launched {
+    started: bool,
+    calls: Vec<(&'static str, &'static str)>,
+}
+
+impl Launched {
+    fn new() -> Self {
+        Self {
+            started: false,
+            calls: Vec::new(),
+        }
+    }
+
+    fn holding(calls: Vec<(&'static str, &'static str)>) -> Self {
+        Self {
+            started: true,
+            calls,
+        }
+    }
+}
+
+impl Known for Launched {
+    fn session(&self, harness_id: &ExternalId) -> Option<Tree> {
+        (harness_id.as_str() == SESSION).then(tree)
+    }
+
+    fn ended(&self, _: SessionId) -> Option<EndCause> {
+        None
+    }
+
+    fn started(&self, session: SessionId) -> bool {
+        self.started && session == session_id()
+    }
+
+    fn standing(&self, session: SessionId) -> Standing {
+        if session != session_id() {
+            return Standing::default();
+        }
+        let calls = self
+            .calls
+            .iter()
+            .map(|(id, tool)| {
+                OpenCall::new(Some(external(id)), external(tool), tree().agent, turn())
+            })
+            .collect();
+        Standing::new(calls, Vec::new())
+    }
+}
+
+/// What the stream makes of a line of the session of the tests, with this version stated beside it.
+fn observed_with(line: &[u8], known: &dyn Known, stated: Option<&str>) -> Observed {
+    let clock = SimulatedClock::new(start());
+    let entropy = SeededEntropy::new(7);
+    let cx = Cx::new(node(), &clock, &entropy, known);
+    let stated = stated.map(|text| {
+        hive_adapter::HarnessVersion::from_reported(text)
+            .unwrap_or_else(|error| panic!("{text} is a version: {error:?}"))
+    });
+    let input = Input::new(&Source::LaunchStream, line).with_stated(stated.as_ref());
+    observe(&declaration(), input, &external(SESSION), &cx)
+}
+
+fn observed(line: &Value, known: &dyn Known) -> Observed {
+    observed_with(&bytes(line), known, Some(TESTED))
+}
+
+fn bytes(line: &Value) -> Vec<u8> {
+    serde_json::to_vec(line).unwrap_or_else(|error| panic!("a line of the tests is JSON: {error}"))
+}
+
+fn init(version: &str) -> Value {
+    json!({
+        "type": "system",
+        "subtype": "init",
+        "cwd": FOLDER,
+        "session_id": SESSION,
+        "tools": ["Bash", "Read", "Bash", "mcp__notes__find"],
+        "mcp_servers": [{ "name": "notes", "status": "connected" }],
+        "model": "claude-orchard-1",
+        "permissionMode": "default",
+        "apiKeySource": "none",
+        "claude_code_version": version,
+        "skills": ["tidy"],
+        "uuid": "8c3f1d2e-6a5b-4c7d-9e8f-0a1b2c3d4e5f",
+    })
+}
+
+fn asked(tool: &str, id: &str) -> Value {
+    json!({
+        "type": "control_request",
+        "request_id": "2a7e4c1b-3d9f-4b8a-a6c5-7e1d0f2b9c38",
+        "request": {
+            "subtype": "can_use_tool",
+            "tool_name": tool,
+            "input": { "command": "ls" },
+            "permission_suggestions": [],
+            "tool_use_id": id,
+        },
+    })
+}
+
+fn denied(tool: &str, id: &str) -> Value {
+    json!({
+        "type": "system",
+        "subtype": "permission_denied",
+        "session_id": SESSION,
+        "tool_name": tool,
+        "tool_use_id": id,
+    })
+}
+
+/// The data of each event, in order.
+fn data(observed: &Observed) -> Vec<&Data> {
+    observed.events.iter().map(|event| &event.data).collect()
+}
+
+/// What the hooks make of a body, for the session of the tests, with what Hive holds.
+fn hooked(body: &Value, known: &dyn Known) -> Observed {
+    let clock = SimulatedClock::new(start());
+    let entropy = SeededEntropy::new(7);
+    let cx = Cx::new(node(), &clock, &entropy, known);
+    crate::hooks::observe(&declaration(), &bytes(body), &cx)
+}
+
+#[test]
+fn an_init_starts_the_session_under_the_id_that_the_hook_derives() {
+    let known = Launched::new();
+    let stream = observed(&init(TESTED), &known);
+    let hook = hooked(
+        &json!({
+            "hook_event_name": "SessionStart",
+            "session_id": SESSION,
+            "cwd": FOLDER,
+            "source": "startup",
+        }),
+        &known,
+    );
+    let start = |observed: &Observed| -> EventId {
+        observed
+            .events
+            .iter()
+            .find(|event| matches!(&event.data, Data::SessionStarted(_)))
+            .map(|event| event.id)
+            .unwrap_or_else(|| panic!("a start in {observed:?}"))
+    };
+    assert_eq!(start(&stream), start(&hook));
+    assert!(
+        stream
+            .events
+            .iter()
+            .all(|event| event.source == Source::LaunchStream
+                && event.session == Some(session_id())
+                && event.run == Some(tree().run)),
+        "{stream:?}"
+    );
+    assert_eq!(stream.skipped, []);
+    let seen = stream
+        .seen
+        .first()
+        .unwrap_or_else(|| panic!("a session seen"));
+    assert_eq!(seen.session, session_id());
+    assert!(seen.folder.is_some(), "the folder of the init is seen");
+}
+
+#[test]
+fn an_init_reports_the_model_and_what_the_session_was_given() {
+    let observed = observed(&init(TESTED), &Launched::new());
+    let [
+        Data::SessionStarted(_),
+        Data::SessionReported(reported),
+        Data::SessionGiven(given),
+    ] = data(&observed)[..]
+    else {
+        panic!("a start and its two reports: {observed:?}");
+    };
+    let session::ReportOn::Started { model, .. } = &reported.on;
+    assert!(model.is_some(), "the model of the init");
+    let session::GivenOn::Started {
+        tools,
+        servers,
+        skills,
+        permission_mode,
+    } = &given.on;
+    let names = |list: &Option<Vec<ExternalId>>| -> Vec<String> {
+        list.iter()
+            .flatten()
+            .map(|name| name.as_str().to_owned())
+            .collect()
+    };
+    assert_eq!(names(tools), ["Bash", "Read", "mcp__notes__find"]);
+    assert_eq!(names(servers), ["notes"]);
+    assert_eq!(names(skills), ["tidy"]);
+    assert_eq!(
+        permission_mode.as_ref().map(ExternalId::as_str),
+        Some("default")
+    );
+}
+
+#[test]
+fn an_init_of_a_session_whose_start_hive_holds_only_reports() {
+    let observed = observed(&init(TESTED), &Launched::holding(Vec::new()));
+    assert!(
+        matches!(
+            data(&observed)[..],
+            [Data::SessionReported(_), Data::SessionGiven(_)]
+        ),
+        "{observed:?}"
+    );
+}
+
+#[test]
+fn an_init_taken_again_gives_the_same_events() {
+    let known = Launched::new();
+    let first = observed(&init(TESTED), &known);
+    let again = observed(&init(TESTED), &known);
+    let ids = |observed: &Observed| -> Vec<EventId> {
+        observed.events.iter().map(|event| event.id).collect()
+    };
+    assert_eq!(ids(&first), ids(&again));
+}
+
+#[test]
+fn a_tested_init_gives_the_token_of_its_version() {
+    let observed = observed_with(&bytes(&init(TESTED)), &Launched::new(), None);
+    let tested = observed
+        .tested
+        .clone()
+        .unwrap_or_else(|| panic!("a token: {observed:?}"));
+    assert_eq!(tested.version().to_string(), TESTED);
+    assert_eq!(observed.warnings, []);
+}
+
+#[test]
+fn an_untested_init_gives_a_warning_and_no_token() {
+    // The init names its own version, which stands above the one stated beside the line.
+    let observed = observed_with(&bytes(&init("2.0.1")), &Launched::new(), Some(TESTED));
+    assert!(observed.tested.is_none());
+    assert!(
+        matches!(observed.warnings[..], [Warning::Untested(_)]),
+        "{observed:?}"
+    );
+}
+
+#[test]
+fn a_line_with_no_version_stated_gives_no_token() {
+    let observed = observed_with(&bytes(&asked("Bash", CALL)), &Launched::new(), None);
+    assert!(observed.tested.is_none());
+    assert_eq!(observed.warnings, [Warning::NoVersion]);
+}
+
+#[test]
+fn the_version_of_a_session_is_read_from_its_own_init_alone() {
+    let session = external(SESSION);
+    let named = |line: &Value| {
+        init_version(&bytes(line), &session)
+            .map(|version| version.map(|version| version.to_string()))
+    };
+    assert_eq!(named(&init("2.0.1")), Some(Some("2.0.1".to_owned())));
+    let mut unnamed = init("2.0.1");
+    unnamed["session_id"] = Value::Null;
+    assert_eq!(named(&unnamed), Some(Some("2.0.1".to_owned())));
+    assert_eq!(named(&init("not a version")), Some(None));
+    let mut other = init("2.0.1");
+    other["session_id"] = json!("0f9e8d7c-6b5a-4938-8271-605f4e3d2c1b");
+    assert_eq!(named(&other), None);
+    let ended = json!({ "type": "result", "subtype": "success", "session_id": SESSION });
+    assert_eq!(named(&ended), None);
+    assert_eq!(init_version(b"not a line", &session), None);
+}
+
+#[test]
+fn a_line_gives_the_token_of_the_version_stated_beside_it() {
+    let line = json!({ "type": "result", "subtype": "success", "session_id": SESSION });
+    let observed = observed(&line, &Launched::new());
+    assert!(observed.tested.is_some(), "{observed:?}");
+}
+
+#[test]
+fn a_request_of_a_call_that_stands_is_keyed_by_the_call_at_its_turn() {
+    let observed = observed(
+        &asked("Bash", CALL),
+        &Launched::holding(vec![(CALL, "Bash")]),
+    );
+    let [event] = &observed.events[..] else {
+        panic!("one request: {observed:?}");
+    };
+    let Data::PermissionRequested(requested) = &event.data else {
+        panic!("a request: {event:?}");
+    };
+    assert_eq!(
+        requested.harness_id.as_ref().map(ExternalId::as_str),
+        Some(CALL)
+    );
+    assert_eq!(requested.tool.as_str(), "Bash");
+    assert!(requested.class.is_some(), "Bash has a class");
+    assert_eq!(event.turn, Some(turn()));
+    assert_eq!(event.agent, Some(tree().agent));
+    let again = self::observed(
+        &asked("Bash", CALL),
+        &Launched::holding(vec![(CALL, "Bash")]),
+    );
+    assert_eq!(
+        again.events[0].id, event.id,
+        "a request taken again is the same"
+    );
+    let _: &permission::Requested = requested;
+}
+
+#[test]
+fn a_request_of_a_call_that_hive_does_not_hold_open_gives_nothing() {
+    for known in [
+        Launched::holding(Vec::new()),
+        Launched::holding(vec![("toolu_01Other", "Bash")]),
+        Launched::holding(vec![(CALL, "Read")]),
+    ] {
+        let observed = observed(&asked("Bash", CALL), &known);
+        assert_eq!(observed.events, []);
+        assert_eq!(observed.skipped, [NOT_OPEN]);
+    }
+}
+
+#[test]
+fn a_request_that_names_no_call_gives_nothing() {
+    let mut line = asked("Bash", CALL);
+    line["request"]
+        .as_object_mut()
+        .map(|request| request.remove("tool_use_id"));
+    let observed = observed(&line, &Launched::holding(vec![(CALL, "Bash")]));
+    assert_eq!(observed.events, []);
+    assert_eq!(observed.skipped, [NO_CALL]);
+}
+
+#[test]
+fn a_denial_gives_the_events_of_the_hook_under_their_ids() {
+    let known = Launched::holding(vec![(CALL, "Bash")]);
+    let stream = observed(&denied("Bash", CALL), &known);
+    let hook = hooked(
+        &json!({
+            "hook_event_name": "PermissionDenied",
+            "session_id": SESSION,
+            "cwd": FOLDER,
+            "prompt_id": PROMPT,
+            "tool_name": "Bash",
+            "tool_use_id": CALL,
+        }),
+        &known,
+    );
+    let ids = |observed: &Observed| -> Vec<EventId> {
+        observed.events.iter().map(|event| event.id).collect()
+    };
+    assert_eq!(ids(&stream), ids(&hook), "{stream:?} {hook:?}");
+    let [
+        Data::PermissionDecided(decided),
+        Data::ToolFinished(finished),
+    ] = data(&stream)[..]
+    else {
+        panic!("a decision and an end: {stream:?}");
+    };
+    assert_eq!(decided.verdict, permission::PermissionVerdict::Deny);
+    assert_eq!(finished.outcome, tool::ToolOutcome::Refused);
+}
+
+#[test]
+fn a_line_of_another_session_gives_nothing() {
+    let mut line = init(TESTED);
+    line["session_id"] = json!("9e8d7c6b-5a49-4382-a1b0-c9d8e7f6a5b4");
+    let observed = observed(&line, &Launched::new());
+    assert_eq!(observed.events, []);
+    assert_eq!(observed.skipped, [ANOTHER_SESSION]);
+}
+
+#[test]
+fn a_line_that_is_not_json_is_skipped() {
+    let observed = observed_with(b"{\"type\": \"system\"", &Launched::new(), Some(TESTED));
+    assert_eq!(observed.events, []);
+    assert_eq!(observed.skipped, [NOT_A_LINE]);
+    assert!(observed.tested.is_some(), "the stated version stands");
+}
+
+#[test]
+fn the_lines_that_the_hooks_say_give_nothing() {
+    let known = Launched::holding(vec![(CALL, "Bash")]);
+    for line in [
+        json!({ "type": "assistant", "session_id": SESSION, "parent_tool_use_id": null,
+            "message": { "id": "msg_01", "content": [{ "type": "tool_use", "id": CALL, "name": "Bash" }] } }),
+        json!({ "type": "user", "session_id": SESSION, "parent_tool_use_id": null,
+            "message": { "content": [{ "type": "tool_result", "tool_use_id": CALL }] } }),
+        json!({ "type": "result", "subtype": "success", "session_id": SESSION }),
+        json!({ "type": "rate_limit_event", "session_id": SESSION }),
+        json!({ "type": "control_response", "response": { "subtype": "success" } }),
+        json!({ "type": "system", "subtype": "compact_boundary", "session_id": SESSION }),
+        json!({ "type": "control_request", "request_id": "r1", "request": { "subtype": "hook_callback" } }),
+        json!({ "type": "a_type_of_a_later_release" }),
+    ] {
+        let observed = observed(&line, &known);
+        assert_eq!(observed.events, [], "{line}");
+        assert_eq!(observed.skipped, [], "{line}");
+    }
+}
+
+proptest! {
+    #[test]
+    fn any_bytes_are_read_or_skipped(line in proptest::collection::vec(any::<u8>(), 0..256)) {
+        let observed = observed_with(&line, &Launched::holding(vec![(CALL, "Bash")]), Some(TESTED));
+        prop_assert!(observed.tested.is_some());
+        prop_assert!(observed.skipped.len() <= 1);
+    }
+}
+
+#[test]
+fn a_skip_names_what_it_could_not_read() {
+    for skipped in [NOT_A_LINE, ANOTHER_SESSION, NOT_OPEN, NO_CALL] {
+        let Skipped::Unreadable { what } = skipped else {
+            panic!("an unreadable line: {skipped:?}");
+        };
+        assert!(what.starts_with("a "), "{what}");
+    }
+}

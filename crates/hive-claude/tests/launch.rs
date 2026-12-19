@@ -18,13 +18,13 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use hive_adapter::{
-    AdapterLevel, Capability, CarryOver, Control, ControlError, HarnessVersion, Launch, Observed,
-    Reach, Sink, Steer, Tested,
+    AdapterLevel, Capability, CarryOver, Control, ControlError, Cx, HarnessVersion, Known, Launch,
+    Observed, Reach, Sink, Steer, Tested, Tree,
 };
 use hive_claude::adapter::{declaration, harness};
 use hive_claude::launch::args::{Arg, Asked, Definition, Effect, Mode, Widening, render};
 use hive_claude::launch::control::{
-    ClaudeControl, Definitions, Logins, Seams, repository_root, settings,
+    ClaudeControl, Definitions, Logins, Observing, Seams, repository_root, settings,
 };
 use hive_claude::launch::env::{
     ANTHROPIC_CONFIG, CONFIG_DIR, EnvPlan, EnvValue, LOGINS, Login, OVERRIDES, anthropic_folder,
@@ -35,10 +35,13 @@ use hive_claude::launch::spawn::{Held, Lines, Plan as SpawnPlan, Spawn};
 use hive_claude::launch::{COMMAND_LINE_MOST, Refused, Start, command_line_length, is_uuid, plan};
 use hive_claude::render::{RoleDefinition, agents};
 use hive_claude::setup::{Entries, Form, STATUS_WORDS};
+use hive_core::clock::{SeededEntropy, SimulatedClock};
 use hive_core::event::session::CarryHow;
+use hive_core::event::{Data, Source};
 use hive_core::id::{ExternalId, NodeId, RANDOM_BYTES, SessionId, WorkspaceId};
 use hive_core::name::RoleName;
 use hive_core::placement::{AccountRef, DialSetting, Placement, PlacementFields};
+use hive_core::spine::EndCause;
 use hive_core::strategy::config;
 use hive_core::time::Timestamp;
 use hive_testkit::fake::args::{DIALECT, HOME, VARIABLES};
@@ -1229,6 +1232,8 @@ struct Recorder {
     seen: Mutex<Vec<String>>,
     /// Whether a send to it fails, as to a process whose input closed.
     deaf: bool,
+    /// Where the lines of the latest process that it started or reached go.
+    lines: Mutex<Option<Arc<dyn Lines>>>,
 }
 
 impl Recorder {
@@ -1237,6 +1242,7 @@ impl Recorder {
             version: version.map(str::to_owned),
             seen: Mutex::default(),
             deaf: false,
+            lines: Mutex::default(),
         })
     }
 
@@ -1246,6 +1252,7 @@ impl Recorder {
             version: version.map(str::to_owned),
             seen: Mutex::default(),
             deaf: true,
+            lines: Mutex::default(),
         })
     }
 
@@ -1255,6 +1262,12 @@ impl Recorder {
 
     fn see(&self, what: String) {
         self.seen.lock().unwrap().push(what);
+    }
+
+    /// Writes a line as the latest process that it started or reached writes it.
+    fn write(&self, line: &Value) {
+        let lines = self.lines.lock().unwrap().clone().unwrap();
+        lines.line(0, &serde_json::to_vec(line).unwrap());
     }
 }
 
@@ -1274,8 +1287,9 @@ impl Spawn for Recorder {
         Ok(self.version.clone())
     }
 
-    fn start(&self, plan: &SpawnPlan, _lines: Arc<dyn Lines>) -> std::io::Result<String> {
+    fn start(&self, plan: &SpawnPlan, lines: Arc<dyn Lines>) -> std::io::Result<String> {
         self.see(format!("start {}", plan.args.join(" ")));
+        *self.lines.lock().unwrap() = Some(lines);
         Ok("process-1".into())
     }
 
@@ -1292,8 +1306,9 @@ impl Spawn for Recorder {
         Ok(())
     }
 
-    fn attach(&self, process: &str, from: u64, _lines: Arc<dyn Lines>) -> std::io::Result<()> {
+    fn attach(&self, process: &str, from: u64, lines: Arc<dyn Lines>) -> std::io::Result<()> {
         self.see(format!("attach {process} {from}"));
+        *self.lines.lock().unwrap() = Some(lines);
         Ok(())
     }
 }
@@ -1321,6 +1336,51 @@ struct Nowhere;
 
 impl Sink for Nowhere {
     fn take(&self, _observed: Observed) {}
+}
+
+/// A sink that keeps what it takes.
+#[derive(Default)]
+struct Kept(Mutex<Vec<Observed>>);
+
+impl Sink for Kept {
+    fn take(&self, observed: Observed) {
+        self.0.lock().unwrap().push(observed);
+    }
+}
+
+/// Hive knows nothing of any session.
+struct Unknown;
+
+impl Known for Unknown {
+    fn session(&self, _: &ExternalId) -> Option<Tree> {
+        None
+    }
+
+    fn ended(&self, _: SessionId) -> Option<EndCause> {
+        None
+    }
+
+    fn started(&self, _: SessionId) -> bool {
+        false
+    }
+}
+
+/// The context of the tests: a clock that stands at the start of the tests, entropy of a seed, and
+/// a daemon that knows nothing of any session.
+struct Standing;
+
+impl Observing for Standing {
+    fn with(&self, observe: &mut dyn FnMut(&Cx<'_>)) {
+        let at = Timestamp::from_unix_millis(1_790_000_000_000).unwrap();
+        let clock = SimulatedClock::new(at);
+        let entropy = SeededEntropy::new(7);
+        observe(&Cx::new(
+            NodeId::new(at, [7; RANDOM_BYTES]),
+            &clock,
+            &entropy,
+            &Unknown,
+        ));
+    }
 }
 
 /// The version that the tokens of these tests are for.
@@ -1362,6 +1422,7 @@ fn control_over(scratch: &Scratch, spawn: Arc<dyn Spawn>, program: PathBuf) -> C
             definitions: Arc::new(NoRole),
             program,
             sessions: scratch.0.join("sessions"),
+            observing: Arc::new(Standing),
         },
     )
 }
@@ -1570,6 +1631,7 @@ fn a_steer_sends_one_line_and_a_prompt_carries_its_id() {
             definitions: Arc::new(NoRole),
             program: program(),
             sessions: scratch.0.join("sessions"),
+            observing: Arc::new(Standing),
         },
     );
     let prompt = Steer::Prompt {
@@ -2077,4 +2139,161 @@ fn a_launch_over_the_fake_harness_sends_the_brief_and_its_interrupt_is_answered(
     );
     control.stop(&reach, &tested).unwrap();
     assert_eq!(*spawn.ended.lock().unwrap(), [Some(0)]);
+}
+
+// The stream of a launched session, over the recording seam.
+
+/// The `init` line of the session `NEW`, in this folder, as the harness of this version writes it.
+fn init(folder: &Path, version: &str) -> Value {
+    json!({
+        "type": "system",
+        "subtype": "init",
+        "cwd": folder,
+        "session_id": NEW,
+        "tools": ["Bash", "Read"],
+        "mcp_servers": [],
+        "model": "claude-orchard-1",
+        "permissionMode": "default",
+        "apiKeySource": "none",
+        "claude_code_version": version,
+        "skills": [],
+    })
+}
+
+/// The end of a turn, as the stream says it.
+fn result() -> Value {
+    json!({ "type": "result", "subtype": "success", "session_id": NEW })
+}
+
+/// Each line that a launched session writes reaches the sink of its launch as what the stream of
+/// the launch made of it: the `init` starts the session from the stream, and every line has the
+/// token of the version that the launch read from the program.
+#[test]
+fn the_lines_of_a_launched_session_reach_its_sink_with_the_token_of_its_version() {
+    let scratch = Scratch::new("control-stream");
+    let spawn = Recorder::reporting(Some(VERSION));
+    let control = control(&scratch, Arc::clone(&spawn));
+    let kept = Arc::new(Kept::default());
+    control
+        .launch(
+            launch_in(&scratch),
+            &token(VERSION),
+            Arc::clone(&kept) as Arc<dyn Sink>,
+        )
+        .unwrap();
+    spawn.write(&init(&scratch.0.join("workspace"), VERSION));
+    spawn.write(&result());
+    let kept = kept.0.lock().unwrap();
+    let [started, ended] = &kept[..] else {
+        panic!("two lines taken: {kept:?}");
+    };
+    assert!(
+        started
+            .events
+            .iter()
+            .any(|event| matches!(event.data, Data::SessionStarted(_))
+                && event.source == Source::LaunchStream),
+        "{started:?}"
+    );
+    for observed in [started, ended] {
+        assert_eq!(
+            observed
+                .tested
+                .as_ref()
+                .map(|tested| tested.version().to_string()),
+            Some(VERSION.to_owned())
+        );
+    }
+    assert_eq!(ended.events, []);
+}
+
+/// A session taken up again reads its lines with the version that its reach holds, into the sink
+/// that the reattach gives.
+#[test]
+fn a_session_taken_up_again_reads_its_lines_into_the_new_sink() {
+    let scratch = Scratch::new("control-restream");
+    let spawn = Recorder::reporting(Some(VERSION));
+    let control = control(&scratch, Arc::clone(&spawn));
+    let reach = control
+        .launch(launch_in(&scratch), &token(VERSION), Arc::new(Nowhere))
+        .unwrap()
+        .reach;
+    let kept = Arc::new(Kept::default());
+    control
+        .reattach(&reach, Arc::clone(&kept) as Arc<dyn Sink>)
+        .unwrap();
+    spawn.write(&result());
+    let kept = kept.0.lock().unwrap();
+    let [observed] = &kept[..] else {
+        panic!("one line taken: {kept:?}");
+    };
+    assert!(observed.tested.is_some(), "{observed:?}");
+}
+
+/// A session whose own `init` names another version than the launch read gives no token of the
+/// version read, on the `init` and on every line after it: an untested version gives none.
+#[test]
+fn a_session_whose_init_names_an_untested_version_gives_no_token() {
+    let scratch = Scratch::new("control-other-version");
+    let spawn = Recorder::reporting(Some(VERSION));
+    let control = control(&scratch, Arc::clone(&spawn));
+    let kept = Arc::new(Kept::default());
+    control
+        .launch(
+            launch_in(&scratch),
+            &token(VERSION),
+            Arc::clone(&kept) as Arc<dyn Sink>,
+        )
+        .unwrap();
+    spawn.write(&init(&scratch.0.join("workspace"), "2.0.1"));
+    spawn.write(&result());
+    let kept = kept.0.lock().unwrap();
+    let [started, ended] = &kept[..] else {
+        panic!("two lines taken: {kept:?}");
+    };
+    for observed in [started, ended] {
+        assert!(observed.tested.is_none(), "{observed:?}");
+        assert!(!observed.warnings.is_empty(), "{observed:?}");
+    }
+}
+
+/// Where the session's own `init` names another tested version, its lines give that version's
+/// token, and a steer and a stop with it are refused: the reach holds the version read.
+#[test]
+fn a_session_whose_init_names_another_tested_version_is_not_steered_with_its_token() {
+    let scratch = Scratch::new("control-other-tested");
+    let spawn = Recorder::reporting(Some(VERSION));
+    let control = control(&scratch, Arc::clone(&spawn));
+    let kept = Arc::new(Kept::default());
+    let reach = control
+        .launch(
+            launch_in(&scratch),
+            &token(VERSION),
+            Arc::clone(&kept) as Arc<dyn Sink>,
+        )
+        .unwrap()
+        .reach;
+    spawn.write(&init(&scratch.0.join("workspace"), "2.1.346"));
+    spawn.write(&result());
+    let given = {
+        let kept = kept.0.lock().unwrap();
+        let [_, ended] = &kept[..] else {
+            panic!("two lines taken: {kept:?}");
+        };
+        ended
+            .tested
+            .clone()
+            .expect("the token of the version named")
+    };
+    assert_eq!(given.version().to_string(), "2.1.346");
+    let before = spawn.seen().len();
+    assert!(matches!(
+        control.steer(&reach, Steer::FollowUp("Go on.".into()), &given),
+        Err(ControlError::Untested(_))
+    ));
+    assert!(matches!(
+        control.stop(&reach, &given),
+        Err(ControlError::Untested(_))
+    ));
+    assert_eq!(spawn.seen().len(), before);
 }
