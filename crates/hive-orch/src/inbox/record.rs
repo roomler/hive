@@ -6,10 +6,15 @@
 //! question takes the earliest or the latest of them, as the question says. The suite
 //! `hive_store::contract::suite::check_order_of_arrival` holds it to that.
 //!
-//! A decision of the harness is paired with its request by the harness's id of the call, within
-//! the session, where both name one. Where neither does, the requests of one turn for one tool are
-//! paired with the decisions of that turn for that tool one by one, in the order of time and then
-//! of id, as a call is paired with its end.
+//! A decision of the harness is paired with its request by the call: the harness's id of the call,
+//! within the session. A request that names the id is the request of that call. A request that
+//! names none (the PermissionRequest hook of Claude Code never names one) is the request of a call
+//! only where exactly one call stands for it: a call of its tool in its turn, called before it (a
+//! call stamped in the same millisecond counts as before), that had no decision before it. It then
+//! pairs with that call's decision alone, by that call's id. Where no call or more than one stands,
+//! or the one that stands names no id, it pairs with nothing and waits. So a decision of another
+//! call never answers it: not the `allow` that an adapter writes for a call that ran without
+//! asking, and not the decision of a call made beside it. A doubt leaves the person asked.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,6 +39,7 @@ pub const READS: &[&str] = &[
     "permission.requested",
     "permission.reported",
     "permission.decided",
+    "tool.called",
     "turn.started",
     "turn.ended",
     "session.launched",
@@ -67,14 +73,11 @@ pub struct Request {
     pub class: Option<ToolClass>,
 }
 
-/// A decision of the harness, as the inbox keeps it.
+/// A call of a tool, as the inbox keeps it.
 #[derive(Clone, PartialEq, Eq, Debug)]
-struct Decision {
-    session: SessionId,
-    turn: TurnId,
+struct Call {
     harness_id: Option<ExternalId>,
     tool: ExternalId,
-    verdict: PermissionVerdict,
 }
 
 /// An item as one event raised it.
@@ -137,7 +140,8 @@ pub struct Inbox {
     order: BTreeSet<(Timestamp, NeedsYouId)>,
     requests: BTreeMap<EventId, Request>,
     reports: BTreeMap<EventId, BTreeMap<Key, Option<BodyRef>>>,
-    decisions: BTreeMap<Key, Decision>,
+    calls: BTreeMap<TurnId, BTreeMap<Key, Call>>,
+    decisions: BTreeMap<(SessionId, ExternalId), BTreeMap<Key, PermissionVerdict>>,
     asked_by: BTreeMap<EventId, BTreeSet<NeedsYouId>>,
     turns_started: BTreeMap<SessionId, BTreeSet<Key>>,
     turns_ended: BTreeMap<TurnId, BTreeSet<Key>>,
@@ -150,7 +154,7 @@ impl Inbox {
     pub const NAME: &'static str = "inbox";
 
     /// The version of what it computes.
-    pub const VERSION: u32 = 1;
+    pub const VERSION: u32 = 2;
 
     /// An empty inbox.
     pub fn new() -> Self {
@@ -204,26 +208,37 @@ impl Inbox {
     /// The decision of the harness that is paired with a request, as the module says.
     pub fn decided(&self, request: EventId) -> Option<(Key, PermissionVerdict)> {
         let asked = self.requests.get(&request)?;
-        let decisions = self.decisions.iter().filter(|(_, decision)| {
-            decision.session == asked.session && decision.harness_id == asked.harness_id
-        });
-        if asked.harness_id.is_some() {
-            return decisions
-                .map(|(&key, decision)| (key, decision.verdict))
-                .next();
+        let call = match &asked.harness_id {
+            Some(call) => call,
+            None => self.call_of(asked)?,
+        };
+        self.decisions
+            .get(&(asked.session, call.clone()))?
+            .first_key_value()
+            .map(|(&key, &verdict)| (key, verdict))
+    }
+
+    /// The harness's id of the call that a request without one asks for, as the module says.
+    fn call_of(&self, asked: &Request) -> Option<&ExternalId> {
+        let before = (asked.at, asked.event);
+        let mut standing = self
+            .calls
+            .get(&asked.turn)?
+            .iter()
+            .take_while(|((at, _), _)| *at <= asked.at)
+            .filter(|(_, call)| call.tool == asked.tool)
+            .filter(|(_, call)| {
+                call.harness_id.as_ref().is_none_or(|id| {
+                    self.decisions
+                        .get(&(asked.session, id.clone()))
+                        .is_none_or(|decisions| decisions.range(..before).next().is_none())
+                })
+            });
+        let (_, call) = standing.next()?;
+        if standing.next().is_some() {
+            return None;
         }
-        let place = self
-            .requests
-            .values()
-            .filter(|other| {
-                other.turn == asked.turn && other.tool == asked.tool && other.harness_id.is_none()
-            })
-            .filter(|other| (other.at, other.event) < (asked.at, asked.event))
-            .count();
-        decisions
-            .filter(|(_, decision)| decision.turn == asked.turn && decision.tool == asked.tool)
-            .nth(place)
-            .map(|(&key, decision)| (key, decision.verdict))
+        call.harness_id.as_ref()
     }
 
     /// What became of a request.
@@ -337,15 +352,20 @@ impl Inbox {
                 }
             }
             Data::PermissionDecided(decided) => {
-                if let (Some(session), Some(turn)) = (event.session, event.turn) {
-                    self.decisions.insert(
+                if let (Some(session), Some(call)) = (event.session, &decided.harness_id) {
+                    self.decisions
+                        .entry((session, call.clone()))
+                        .or_default()
+                        .insert(key, decided.verdict);
+                }
+            }
+            Data::ToolCalled(called) => {
+                if let Some(turn) = event.turn {
+                    self.calls.entry(turn).or_default().insert(
                         key,
-                        Decision {
-                            session,
-                            turn,
-                            harness_id: decided.harness_id.clone(),
-                            tool: decided.tool.clone(),
-                            verdict: decided.verdict,
+                        Call {
+                            harness_id: called.harness_id.clone(),
+                            tool: called.tool.clone(),
                         },
                     );
                 }

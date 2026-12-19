@@ -3,6 +3,7 @@
 
 use hive_core::clock::Draw;
 use hive_core::event::permission::{PermissionVerdict, Reported, Requested};
+use hive_core::event::tool::Called;
 use hive_core::event::{EventId, EventKey, KindName, ReadEvent, ReportKey, Source};
 use hive_core::id::{AgentId, ExternalId, NodeId, RANDOM_BYTES, RunId, SessionId, TurnId};
 use hive_core::needs::{NeedsYouId, NeedsYouKind};
@@ -200,6 +201,27 @@ fn decided(minute: i64, n: u8, (s, t): (u8, u8), call: Option<&str>, verdict: &s
         Value::Null,
         "permission.decided",
         json!({"harness_id": call, "tool": "Bash", "verdict": verdict}),
+    )
+}
+
+fn called(minute: i64, n: u8, (s, t): (u8, u8), call: Option<&str>, tool: &str) -> String {
+    let id = call.map_or_else(
+        || event_id(minute, 30 + n),
+        |call| {
+            EventId::derived(&EventKey {
+                session: session(s),
+                kind: KindName::of::<Called>(),
+                harness_id: external(call),
+            })
+        },
+    );
+    text(
+        id,
+        minute,
+        At::Turn(s, t),
+        Value::Null,
+        "tool.called",
+        json!({"harness_id": call, "tool": tool, "class": "execute"}),
     )
 }
 
@@ -425,6 +447,11 @@ fn an_item_is_numbered_by_its_earliest_raise() {
     let numbers: Vec<_> = (1..=3).map(|n| inbox.number(item(n))).collect();
     assert_eq!(numbers, [Some(Number(1)), Some(Number(3)), Some(Number(2))]);
     assert_eq!(inbox.by_number(Number(2)), Some(item(3)));
+    assert_eq!(
+        inbox.by_number(Number(1)),
+        Some(item(1)),
+        "the first number is the earliest"
+    );
     assert_eq!(inbox.by_number(Number(0)), None);
     assert_eq!(inbox.by_number(Number(4)), None);
 
@@ -456,11 +483,13 @@ fn a_decision_is_paired_with_its_request() {
         requested(1, 1, (1, 1), Some("call-1"), "Bash"),
         requested(1, 2, (1, 1), Some("call-2"), "Bash"),
         decided(2, 2, (1, 1), Some("call-2"), "deny"),
-        // Without one, one by one in the turn 2 of the session 2, for one tool.
+        // Without one, by the one call of its tool that stands before it, in the session 2.
+        called(2, 3, (2, 2), Some("toolu-3"), "Bash"),
         requested(3, 3, (2, 2), None, "Bash"),
-        requested(4, 4, (2, 2), None, "Bash"),
-        requested(4, 5, (2, 2), None, "Read"),
-        decided(5, 6, (2, 2), None, "allow"),
+        called(4, 4, (2, 2), Some("toolu-4"), "Bash"),
+        requested(5, 4, (2, 2), None, "Bash"),
+        requested(5, 5, (2, 2), None, "Read"),
+        decided(6, 6, (2, 2), Some("toolu-3"), "allow"),
         // The turn 3 of the session 3 ends with its request undecided.
         requested(6, 7, (3, 3), None, "Bash"),
         turn_ended(7, (3, 3)),
@@ -477,14 +506,14 @@ fn a_decision_is_paired_with_its_request() {
         Outcome::Decided(PermissionVerdict::Allow)
     );
     assert_eq!(
-        outcome(4, 4, 2, None),
+        outcome(5, 4, 2, None),
         Outcome::Pending,
-        "one decision decides one request"
+        "two calls stand for it"
     );
     assert_eq!(
-        outcome(4, 5, 2, None),
+        outcome(5, 5, 2, None),
         Outcome::Pending,
-        "a decision of another tool"
+        "no call of its tool came before it"
     );
     assert_eq!(outcome(6, 7, 3, None), Outcome::Undecided);
 
@@ -497,9 +526,203 @@ fn a_decision_is_paired_with_its_request() {
         unasked,
         [
             request_id(1, 1, 1, Some("call-1")),
-            request_id(4, 4, 2, None),
-            request_id(4, 5, 2, None)
+            request_id(5, 4, 2, None),
+            request_id(5, 5, 2, None)
         ]
+    );
+}
+
+#[test]
+fn a_call_that_ran_without_asking_answers_no_request() {
+    // The adapter writes an `allow` for a call that never asked.
+    let probe = [
+        decided(1, 1, (1, 1), Some("toolu-a"), "allow"),
+        requested(2, 2, (1, 1), None, "Bash"),
+    ];
+    let inbox = inbox_of(&probe);
+    assert_eq!(inbox.outcome(request_id(2, 2, 1, None)), Outcome::Pending);
+
+    // Its call came before the request, and so did its decision.
+    let log = [
+        called(1, 1, (1, 1), Some("toolu-a"), "Bash"),
+        decided(2, 1, (1, 1), Some("toolu-a"), "allow"),
+        requested(3, 2, (1, 1), None, "Bash"),
+    ];
+    let inbox = inbox_of(&log);
+    assert_eq!(
+        inbox.outcome(request_id(3, 2, 1, None)),
+        Outcome::Pending,
+        "a call decided before the request is not the call that asks"
+    );
+    assert_eq!(
+        inbox
+            .unasked()
+            .iter()
+            .map(|request| request.event)
+            .collect::<Vec<_>>(),
+        [request_id(3, 2, 1, None)],
+        "the person is asked"
+    );
+
+    // The call that asks is called after the one that ran, and is decided later.
+    let mut later = log.to_vec();
+    later.push(called(2, 3, (1, 1), Some("toolu-b"), "Bash"));
+    later.push(decided(5, 3, (1, 1), Some("toolu-b"), "deny"));
+    let inbox = inbox_of(&later);
+    assert_eq!(
+        inbox.outcome(request_id(3, 2, 1, None)),
+        Outcome::Decided(PermissionVerdict::Deny)
+    );
+}
+
+#[test]
+fn two_calls_side_by_side_pair_the_request_with_its_own_call() {
+    // The call that asks comes first; the other runs without asking and ends while it waits.
+    let log = [
+        called(1, 1, (1, 1), Some("toolu-a"), "Bash"),
+        requested(2, 2, (1, 1), None, "Bash"),
+        called(3, 3, (1, 1), Some("toolu-b"), "Bash"),
+        decided(4, 3, (1, 1), Some("toolu-b"), "allow"),
+    ];
+    let inbox = inbox_of(&log);
+    assert_eq!(
+        inbox.outcome(request_id(2, 2, 1, None)),
+        Outcome::Pending,
+        "a call made after the request is not the call that asks"
+    );
+    let mut answered = log.to_vec();
+    answered.push(decided(5, 1, (1, 1), Some("toolu-a"), "deny"));
+    let inbox = inbox_of(&answered);
+    assert_eq!(
+        inbox.outcome(request_id(2, 2, 1, None)),
+        Outcome::Decided(PermissionVerdict::Deny)
+    );
+
+    // P2: both calls are made before the request; the first asks, and the second runs without
+    // asking and ends with an `allow`. Two calls stand, so the request waits.
+    let log = [
+        called(1, 1, (1, 1), Some("toolu-a"), "Read"),
+        called(2, 2, (1, 1), Some("toolu-b"), "Read"),
+        requested(3, 3, (1, 1), None, "Read"),
+        decided(4, 2, (1, 1), Some("toolu-b"), "allow"),
+    ];
+    let inbox = inbox_of(&log);
+    assert_eq!(
+        inbox.outcome(request_id(3, 3, 1, None)),
+        Outcome::Pending,
+        "the allow of a call made beside it does not answer it"
+    );
+
+    // P10: both calls ask; the person allows one and refuses the other.
+    let log = [
+        called(1, 1, (1, 1), Some("toolu-a"), "Read"),
+        called(2, 2, (1, 1), Some("toolu-b"), "Read"),
+        requested(3, 3, (1, 1), None, "Read"),
+        requested(4, 4, (1, 1), None, "Read"),
+        decided(5, 1, (1, 1), Some("toolu-a"), "allow"),
+        decided(6, 2, (1, 1), Some("toolu-b"), "deny"),
+    ];
+    let inbox = inbox_of(&log);
+    for (minute, n) in [(3, 3), (4, 4)] {
+        assert_eq!(
+            inbox.outcome(request_id(minute, n, 1, None)),
+            Outcome::Pending,
+            "neither request takes a decision that may be of the other call"
+        );
+    }
+}
+
+#[test]
+fn a_call_in_the_same_millisecond_as_its_request_comes_before_it() {
+    let log = [
+        called(1, 1, (1, 1), Some("toolu-a"), "Bash"),
+        requested(1, 2, (1, 1), None, "Bash"),
+        decided(2, 1, (1, 1), Some("toolu-a"), "deny"),
+    ];
+    let inbox = inbox_of(&log);
+    assert_eq!(
+        inbox.outcome(request_id(1, 2, 1, None)),
+        Outcome::Decided(PermissionVerdict::Deny)
+    );
+}
+
+#[test]
+fn a_decision_of_another_session_answers_no_request() {
+    let log = [
+        called(1, 1, (1, 1), Some("toolu-a"), "Bash"),
+        requested(2, 2, (1, 1), None, "Bash"),
+        requested(2, 3, (1, 1), Some("call-3"), "Bash"),
+        // The same ids of the harness, decided in the session 2.
+        decided(3, 4, (2, 1), Some("toolu-a"), "allow"),
+        decided(3, 5, (2, 1), Some("call-3"), "allow"),
+    ];
+    let inbox = inbox_of(&log);
+    assert_eq!(inbox.outcome(request_id(2, 2, 1, None)), Outcome::Pending);
+    assert_eq!(
+        inbox.outcome(request_id(2, 3, 1, Some("call-3"))),
+        Outcome::Pending
+    );
+}
+
+#[test]
+fn a_request_whose_call_cannot_be_found_waits() {
+    let log = [
+        // A call of another tool before it, decided after it.
+        called(1, 1, (1, 1), Some("toolu-a"), "Bash"),
+        requested(2, 2, (1, 1), None, "Read"),
+        decided(3, 1, (1, 1), Some("toolu-a"), "allow"),
+        // Two calls stand, of which the later names no id; the earlier is decided after it.
+        called(0, 5, (3, 3), Some("toolu-e"), "Bash"),
+        called(1, 5, (3, 3), None, "Bash"),
+        requested(2, 6, (3, 3), None, "Bash"),
+        decided(3, 5, (3, 3), Some("toolu-e"), "allow"),
+        decided(3, 6, (3, 3), None, "allow"),
+    ];
+    let inbox = inbox_of(&log);
+    for (n, s) in [(2, 1), (6, 3)] {
+        assert_eq!(
+            inbox.outcome(request_id(2, n, s, None)),
+            Outcome::Pending,
+            "the request {n} pairs with nothing"
+        );
+    }
+
+    // The one call of its tool before it is of another turn, and decided after it.
+    let log = [
+        called(1, 3, (2, 9), Some("toolu-c"), "Bash"),
+        requested(2, 4, (2, 2), None, "Bash"),
+        decided(3, 3, (2, 9), Some("toolu-c"), "allow"),
+    ];
+    let inbox = inbox_of(&log);
+    assert_eq!(
+        inbox.outcome(request_id(2, 4, 2, None)),
+        Outcome::Pending,
+        "a call of another turn is not its call"
+    );
+}
+
+#[test]
+fn a_request_with_an_id_pairs_by_its_id_alone() {
+    let log = [
+        called(1, 1, (1, 1), Some("call-other"), "Bash"),
+        requested(1, 1, (1, 1), Some("call-1"), "Bash"),
+        decided(2, 2, (1, 1), None, "allow"),
+        decided(2, 3, (1, 1), Some("call-other"), "allow"),
+    ];
+    let inbox = inbox_of(&log);
+    assert_eq!(
+        inbox.outcome(request_id(1, 1, 1, Some("call-1"))),
+        Outcome::Pending,
+        "neither a decision without an id nor one of another call decides it"
+    );
+
+    let mut log = log.to_vec();
+    log.push(decided(5, 7, (1, 1), Some("call-1"), "deny"));
+    let inbox = inbox_of(&log);
+    assert_eq!(
+        inbox.outcome(request_id(1, 1, 1, Some("call-1"))),
+        Outcome::Decided(PermissionVerdict::Deny),
+        "the decision of its id decides it"
     );
 }
 
@@ -763,6 +986,11 @@ fn a_log() -> Vec<String> {
         requested(2, 2, (2, 2), None, "Bash"),
         requested(2, 3, (2, 2), None, "Bash"),
         decided(3, 4, (2, 2), None, "deny"),
+        // The requests without an id are of the call before them; another call of the turn ran.
+        called(1, 5, (2, 2), Some("toolu-5"), "Bash"),
+        decided(3, 5, (2, 2), Some("toolu-5"), "allow"),
+        called(3, 6, (2, 2), Some("toolu-6"), "Bash"),
+        decided(3, 6, (2, 2), Some("toolu-6"), "allow"),
         raised(
             2,
             2,
