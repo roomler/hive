@@ -81,6 +81,7 @@ pub fn run(home: &Path, files: &dyn Files, output: &mut dyn Write, errors: &mut 
         .and_then(|definitions| {
             let handles = Handles {
                 caches: Arc::new(NoCaches),
+                profiles: Arc::new(making::HomeProfiles(home.to_owned())),
             };
             making::make(SanitizerRules::of_this_build(), &definitions, &handles)
                 .map(|list| Table::of(&list, &definitions))

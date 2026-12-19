@@ -116,6 +116,8 @@ A hook handler holds no state and makes no decisions. It forwards what it was gi
 
 The handler asks the node agent on its own machine. A rule that needs only what that machine knows is answered there, and the [sanitizer](sanitizer.md) is such a rule: it must work when the home daemon cannot be reached, and its matching must stay on the node where the values are. Everything else is passed on to the home daemon.
 
+Only the handler can answer a point that a rule closes while the daemon is not reached, so setup writes every point that a rule can close as a command through the handler, in every form of setup. A hook that posts to the daemon over `http` and finds it down lets the call go on. A profile set up before that rule may still hold such a hook, so the daemon refuses a list whose rule would close a point where a profile of its setups still holds one, and the refusal names the rule, the point and the profile. `hive setup claude` writes the profile again, with a command at that point. A settings file or a record of setup that does not read refuses such a list as well, since whether such a hook stands there is then not known.
+
 ## Reused, and what Hive adds
 
 | Already exists | Hive adds |
