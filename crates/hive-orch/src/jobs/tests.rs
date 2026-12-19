@@ -239,7 +239,7 @@ fn retention_takes_the_oldest_ended_turns_past_the_kept_days_at_most_a_slice() {
     texts.push(turn_text(count, DAY, true));
     let seen = turns_seen(texts);
     let now = at(2 * DAY);
-    let due = retention.due_turns(&seen, now);
+    let due = retention.due_turns(&seen, now).expect("memory reads");
     let oldest: Vec<TurnId> = (0..u16::try_from(retention::SLICE).unwrap())
         .map(turn_of)
         .collect();
@@ -249,9 +249,9 @@ fn retention_takes_the_oldest_ended_turns_past_the_kept_days_at_most_a_slice() {
         Run::Outside(Ask::RollUp(oldest))
     );
     // At the kept day to the millisecond the first two turns stay, and a millisecond later they go.
-    assert_eq!(retention.due_turns(&seen, at(DAY)), []);
+    assert_eq!(retention.due_turns(&seen, at(DAY)).unwrap(), []);
     assert_eq!(
-        retention.due_turns(&seen, at(DAY + 1)),
+        retention.due_turns(&seen, at(DAY + 1)).unwrap(),
         [turn_of(0), turn_of(1)]
     );
     assert_eq!(
@@ -261,9 +261,9 @@ fn retention_takes_the_oldest_ended_turns_past_the_kept_days_at_most_a_slice() {
     // Thirty days where the settings give none.
     let (settings, _) = Settings::of_home(Some("[retention]\non = true\n"));
     let thirty = Retention::of(&settings).expect("the settings read");
-    assert_eq!(thirty.due_turns(&seen, at(30 * DAY)), []);
+    assert_eq!(thirty.due_turns(&seen, at(30 * DAY)).unwrap(), []);
     assert_eq!(
-        thirty.due_turns(&seen, at(30 * DAY + 1)),
+        thirty.due_turns(&seen, at(30 * DAY + 1)).unwrap(),
         [turn_of(0), turn_of(1)]
     );
 }
@@ -297,10 +297,12 @@ fn retention_never_takes_the_start_of_a_run_or_a_turn_still_open() {
     let seen = turns_seen(texts);
     let (settings, _) = Settings::of_home(Some("[retention]\non = true\nkeep_days = 1\n"));
     let retention = Retention::of(&settings).expect("the settings read");
-    let due = retention.due_turns(
-        &seen,
-        Timestamp::from_unix_millis(4_000_000_000_000).unwrap(),
-    );
+    let due = retention
+        .due_turns(
+            &seen,
+            Timestamp::from_unix_millis(4_000_000_000_000).unwrap(),
+        )
+        .expect("memory reads");
     let due: Vec<String> = due.iter().map(ToString::to_string).collect();
     let sample_turn = ended_in_sample[0]["turn"]
         .as_str()

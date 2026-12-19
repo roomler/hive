@@ -1,9 +1,11 @@
 //! The book of timers: the projection of the events of timers, and the only memory of them.
 //!
 //! It changes only by events that the store has committed, and it is rebuilt from the log at every
-//! start of the daemon. What it holds does not depend on the order in which the events come: an
-//! end that comes before its set ends the timer when the set comes, and of two ends of one timer
-//! the earliest by its time, then by its id, is the one that counts. The other is counted apart in
+//! start of the daemon. What [`Book::new`] holds, and what any book holds of the timers at a
+//! place, does not depend on the order in which the events come: an end that comes before its set
+//! ends the timer when the set comes, and of two ends of one timer the earliest by its time, then
+//! by its id, is the one that counts. A bounded book lets the ended timers of no place go in the
+//! order of the log, as [The fold](#the-fold) says. The other is counted apart in
 //! [`Book::twice`], which a firing made twice with two ids would raise, and the seeded ids of a
 //! firing ([`super::seed`]) keep at 0.
 //!
@@ -13,17 +15,21 @@
 //! (`docs/concepts/storage.md`, under Retention), so the book that the daemon follows
 //! ([`Book::bounded`]) keeps what stands of the timers:
 //!
-//! - **A timer at a place**, a run, an agent or a session, folds with the group of its place: the
-//!   book is a [`Parted`] projection, which forgets every timer whose set or end stands at a run,
-//!   an agent or a session of a group that folds, and holds a key while a timer stands at it. A
+//! - **A timer at a run or a session** folds with the group of its place: the book is a
+//!   [`Parted`] projection, which forgets every timer whose set or end stands at a run or a
+//!   session of a group that folds, and holds a key while a timer stands at it. A
 //!   group that comes back brings the events of its timers back with it, in any order, and the
 //!   book is then as if it had never folded. A live timer of a group that folds goes with it: the
 //!   group ended past the hold, and the job that wished the timer no longer sees its place.
+//! - **A timer at an agent alone**, with no run and no session, which no job sets, never folds: a
+//!   group comes back with the events of its runs and of its sessions alone, so the events of such
+//!   a timer would never come back. The book keeps it as [`Book::new`] does.
 //! - **A timer of no place**, a timer of the installation such as that of `limits`, belongs to no
 //!   group. Of those, a bounded book keeps the live timers of each job, the timer whose end came
 //!   last and the timer of its latest firing, the one that began last, and lets every other ended
-//!   one go as a later one ends. That is what the scheduler reads of them: whether a timer is live, whether one in
-//!   flight has ended, and the latest firing of a job, after which a job that comes again is due.
+//!   one go as a later one ends. That is what the scheduler reads of them: whether a timer is
+//!   live, whether one in flight has ended, and the latest firing of a job, after which a job that
+//!   comes again is due.
 //!   The events of the daemon's book come in the order of the log and each once: an event that
 //!   comes again is not taken in place, and the book is read again from the beginning (the
 //!   contract's `Projection::replace`). The set of a timer comes before its end, since the drive
@@ -94,8 +100,8 @@ pub struct Book {
     live: BTreeSet<(Timestamp, TimerId)>,
     /// The ends past the first of each timer that has more than one.
     twice: BTreeMap<TimerId, u64>,
-    /// The timers that stand at each run, agent and session, by the place of their set and of
-    /// their end: what folds with a group.
+    /// The timers that stand at each run and session, by the place of their set and of their end:
+    /// what folds with a group.
     placed: BTreeMap<Key, BTreeSet<TimerId>>,
     /// Of each job, the timers of no place that a bounded book keeps once they ended: that whose end
     /// came last and that of its latest firing.
@@ -286,15 +292,15 @@ impl Book {
         }
     }
 
-    /// Notes that a timer stands at each run, agent and session of a place.
+    /// Notes that a timer stands at the run and the session of a place.
     fn index(&mut self, place: &Place, timer: TimerId) {
         for key in keys(place) {
             self.placed.entry(key).or_default().insert(timer);
         }
     }
 
-    /// Notes that a timer no longer stands at the run, the agent and the session of a place,
-    /// unless its set or its end still stands there.
+    /// Notes that a timer no longer stands at the run and the session of a place, unless its set
+    /// or its end still stands there.
     fn unindex(&mut self, place: &Place, timer: TimerId) {
         let set = self.sets.get(&timer).map(|(entry, _)| entry.place);
         let end = self.ends.get(&timer).map(|end| end.place);
@@ -347,17 +353,17 @@ impl Book {
     }
 }
 
-/// The keys of the run, the agent and the session of a place.
+/// The keys of the run and the session of a place, by which a group comes back. Its agent is none
+/// of them: a group comes back by its runs and its sessions alone.
 fn keys(place: &Place) -> Vec<Key> {
     let run = place.run.map(Key::Run);
-    let agent = place.agent.map(Key::Agent);
     let session = place.session.map(Key::Session);
-    run.into_iter().chain(agent).chain(session).collect()
+    run.into_iter().chain(session).collect()
 }
 
 /// The book parts its timers at a place by the group of the place. It names no group.
 impl Parted for Book {
-    /// Lets go every timer whose set or end stands at a run, an agent or a session of the group.
+    /// Lets go every timer whose set or end stands at a run or a session of the group.
     fn forget(&mut self, group: &Group) {
         let mut gone = BTreeSet::new();
         for key in group.keys() {
@@ -370,7 +376,7 @@ impl Parted for Book {
         }
     }
 
-    /// Whether a timer stands at the run, the agent or the session.
+    /// Whether a timer stands at the run or the session. It holds no agent.
     fn holds(&self, key: &Key) -> bool {
         self.placed.contains_key(key)
     }
