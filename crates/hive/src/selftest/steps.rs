@@ -30,9 +30,6 @@
 //! named: every child of a check passes [`may_ask`], which refuses `hive daemon install` and
 //! `hive daemon uninstall` to every other check. `setup`, `session`, `hooks`, `restart` and
 //! `undo` start and stop the daemon of the prefix's home and nothing more.
-//!
-//! **Until its body is built**, in a later part of block B25, the check `load` of [`Real`] is
-//! `not_run` with the reason [`UNBUILT`].
 
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -111,14 +108,6 @@ pub const WAITS_FOR_B22: &str = "waits for B22";
 /// of [`LOGON_WORDS`], so that no other check touches the start at logon of the system.
 pub fn may_ask(check: Check, words: &[&str]) -> bool {
     check == Check::Logon || !matches!(words, ["daemon", word, ..] if LOGON_WORDS.contains(word))
-}
-
-/// The reason of a check whose body is not built yet.
-pub const UNBUILT: &str = "its body is built in a later part of block B25";
-
-/// The report of a check whose body is not built yet: `not_run`, with [`UNBUILT`].
-fn unbuilt(check: Check) -> CheckReport {
-    CheckReport::of(check, Outcome::NotRun, Some(UNBUILT.to_owned()))
 }
 
 /// What every check runs with.
@@ -830,11 +819,9 @@ fn code_of(ran: &Ran) -> String {
 }
 
 /// `load`: calls of hooks over kept connections to the daemon of the prefix, as the load test of
-/// block B14 makes them, each timed; it passes where every call was answered and the 99th
-/// percentile kept the budget.
+/// block B14 makes them, each timed against the budget of an answer ([`super::load`]).
 pub fn load(context: &Context<'_>) -> (CheckReport, Option<Load>) {
-    let _ = context;
-    (unbuilt(Check::Load), None)
+    super::load::run(context)
 }
 
 /// `restart`: stop, ten calls with no daemon, start, the port kept and the ten calls in the tree.
