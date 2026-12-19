@@ -427,7 +427,7 @@ mod tests {
     use hive_testkit::runner::home::Home;
     use rusqlite::{Connection, params};
 
-    use super::{Depth, NotCopied, backup, check, checking};
+    use super::{Depth, NotCopied, backup, check, checking, reading};
     use crate::sqlite::local::Roots;
     use crate::sqlite::{FILE, SqliteStore, append, schema};
 
@@ -635,7 +635,10 @@ mod tests {
     /// opened the store after the look and stopped without a close (`checking`), so its
     /// connection syncs as the store's writer does: `synchronous` FULL, and on macOS the flush of
     /// the drive at a commit and at a copy of the journal. This holds on every system the settings
-    /// that it reads back, and on macOS the flags of the drive.
+    /// that it reads back, and on macOS the flags of the drive. The temporary storage is the
+    /// writer's own: in memory on its connection (`temp_store` MEMORY), and the default of SQLite
+    /// on the check's and on the one that a backup copies on (`reading`), which open no savepoint,
+    /// so the setting would gain them nothing.
     #[test]
     fn the_connection_of_a_check_that_may_write_syncs_as_the_store_does() {
         let home = Home::new("db-check").expect("a home of the kit");
@@ -647,8 +650,18 @@ mod tests {
         )
         .expect("a store opens in a home of the kit");
         let store = syncs(&opened.store.connection);
+        let temporary = |connection: &Connection| -> i64 {
+            connection
+                .pragma_query_value(None, "temp_store", |row| row.get(0))
+                .unwrap_or_else(|error| panic!("PRAGMA temp_store: {error}"))
+        };
+        let writer = temporary(&opened.store.connection);
         opened.store.close().expect("a store closes");
-        let connection = checking(&home.folder().join(FILE)).expect("the check opens the store");
+        let file = home.folder().join(FILE);
+        let connection = checking(&file).expect("the check opens the store");
+        // After the check's: a connection that only reads leaves the journal that it made, and
+        // the check would then only read.
+        let backup = temporary(&reading(&file).expect("the connection of a backup opens"));
         assert!(
             !connection
                 .is_readonly("main")
@@ -667,6 +680,16 @@ mod tests {
             store,
             (FULL, macos, macos),
             "the writer syncs each commit, and on macOS the drive flushes its cache too"
+        );
+        /// The number of `temp_store` for the default of SQLite.
+        const DEFAULT: i64 = 0;
+        /// The number of `temp_store` for MEMORY.
+        const MEMORY: i64 = 2;
+        assert_eq!(
+            (writer, temporary(&connection), backup),
+            (MEMORY, DEFAULT, DEFAULT),
+            "the writer keeps its temporary storage in memory, and the check and a backup keep \
+             the default (0 is DEFAULT, 1 FILE, 2 MEMORY)"
         );
     }
 

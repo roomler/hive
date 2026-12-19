@@ -52,7 +52,7 @@ use uuid::Uuid;
 
 use super::checkpoint::Bounds;
 use super::local::Roots;
-use super::{Durability, FILE, Opened, SqliteStore, Syncs, moving, set_up};
+use super::{Durability, FILE, Opened, SqliteStore, Syncs, Temporary, moving, set_up};
 use crate::blobs::{FOLDER, clean};
 use crate::contract::{BlobError, Blobs, Reader as _, Store as _, Writer as _};
 use crate::log::writer::{Log, Running};
@@ -507,6 +507,9 @@ fn opened(home: &Home) -> SqliteStore {
     super::checkpoint::tries_again(&mut through).expect("the writer takes a lock again");
     set_up(&through, &store.file, true)
         .unwrap_or_else(|error| panic!("the connection is set up: {error}"));
+    Temporary::Memory.set(&through).unwrap_or_else(|error| {
+        panic!("the connection keeps its temporary storage in memory: {error}")
+    });
     drop(core::mem::replace(&mut store.connection, through));
     store
 }
