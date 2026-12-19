@@ -1,1 +1,242 @@
-//! Not built yet. `plan/owners.toml` names the block that fills this module in.
+//! Backends: where a value is kept. The store of the system on each system, and a file encrypted
+//! with age for a node that has none (`docs/concepts/vault.md`).
+//!
+//! | System | The store of the system | Where it has none |
+//! |---|---|---|
+//! | Windows | the credential store of the user: a generic credential, kept on this computer, at most 2,560 bytes | a user without a loaded profile |
+//! | macOS | the login keychain, or a keychain file that `vault.toml` names | a process with no keychain, as a LaunchDaemon |
+//! | Linux | the default collection of the secret service on the session bus | a server with no desktop, and no session bus |
+//!
+//! The encrypted file is the backend where the system has no store, and wherever the person asks
+//! for it, as for a value larger than the credential store of Windows takes. Its files are in the
+//! format of age, to the identity in `key.txt` of the folder of the vault, so the person reads one
+//! with `age -d -i <home>/vault/key.txt <file>`, the tool of the backend.
+//!
+//! A backend is asked for one entry at a time, by an [`EntryName`] that the vault made. It lists
+//! nothing and searches for nothing beyond that one name, so it never reads an entry of another
+//! program.
+//!
+//! A store of the system may ask the person for a yes: the keychain of macOS for a binary that
+//! changed since the entry was made, which every update of an unsigned build is, and the secret
+//! service of Linux for a collection that is locked. A vault opened for a person at a terminal lets
+//! the store ask ([`Interaction::Allowed`]). A vault opened in the daemon never does
+//! ([`Interaction::Refused`]): the store answers [`BackendError::Asks`] at once, and the person
+//! gives the yes with `hive secrets check`.
+//!
+//! The calls of a backend block. In the daemon they run on a thread of their own, never on a
+//! worker of its runtime.
+
+pub mod contract;
+pub mod file;
+
+#[cfg(test)]
+mod memory;
+
+use core::fmt;
+
+/// Which store keeps a value: the core's `Backend`, which `secret.stored` carries, named apart from
+/// the trait [`Backend`] of a store.
+pub use hive_core::handle::Backend as BackendKind;
+use zeroize::Zeroize as _;
+
+use crate::folder::Keys;
+use crate::handles::{EntryName, VaultId};
+
+/// The largest value that any backend keeps, in bytes: no credential is larger.
+pub const MOST: usize = 64 * 1024;
+
+/// The length of the key of the fingerprints of the matcher, in bytes.
+pub const MATCHER_KEY: usize = 32;
+
+/// A value, held for the moment it is needed.
+///
+/// It shows nothing of itself: its `Debug` is `Secret(..)`, and it has no `Display`, no
+/// serialisation, no clone and no comparison. [`Secret::expose`] is the one way to its bytes. Its
+/// memory is wiped when it drops, all of what the vector holds, with `zeroize`, which the compiler
+/// does not leave out.
+pub struct Secret(Vec<u8>);
+
+impl Secret {
+    /// A value of these bytes. The vector is taken as it is, so no copy of them is left behind.
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    /// Its length in bytes.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether it has no byte.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Gives its bytes to `use_them`, and nothing of them out but what `use_them` gives back.
+    pub fn expose<R>(&self, use_them: impl FnOnce(&[u8]) -> R) -> R {
+        use_them(&self.0)
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(..)")
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+/// Whether a store may ask the person for a yes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Interaction {
+    /// A person is at the terminal: the store may ask.
+    Allowed,
+    /// Nobody is: a store that would ask answers [`BackendError::Asks`] at once.
+    Refused,
+}
+
+/// A store that keeps values, one entry for each handle.
+pub trait Backend: Send + Sync {
+    /// Which store it is.
+    fn kind(&self) -> BackendKind;
+
+    /// The largest value it keeps, in bytes.
+    fn most(&self) -> usize;
+
+    /// Keeps `value` under `entry`, in place of a value that was there.
+    fn put(&self, entry: &EntryName, value: &Secret) -> Result<(), BackendError>;
+
+    /// The value under `entry`.
+    fn get(&self, entry: &EntryName) -> Result<Secret, BackendError>;
+
+    /// Removes the entry. An entry that is missing is no error.
+    fn remove(&self, entry: &EntryName) -> Result<(), BackendError>;
+}
+
+/// Why a store did not do what it was asked. It never holds a byte of a value.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum BackendError {
+    /// No entry of that name.
+    Missing,
+    /// The value is larger than the store keeps.
+    TooLarge {
+        /// The largest it keeps, in bytes.
+        most: usize,
+    },
+    /// The store would ask the person for a yes, and the vault was opened without a person.
+    Asks,
+    /// No store of this kind answers on this node, and why.
+    Unavailable(String),
+    /// The store refused, with the code and the words of the system.
+    Failed(String),
+}
+
+impl fmt::Display for BackendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing => f.write_str("the store holds no such entry"),
+            Self::TooLarge { most } => {
+                write!(f, "the store keeps at most {most} bytes in one entry")
+            }
+            Self::Asks => {
+                f.write_str("the store asks the person for a yes: run hive secrets check")
+            }
+            Self::Unavailable(why) => write!(f, "no store answers: {why}"),
+            Self::Failed(why) => write!(f, "the store refused: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for BackendError {}
+
+/// The backends of a vault on its node: the store of the system where one answers, and the
+/// encrypted file.
+pub struct Backends {
+    /// The store of the system, or why none answers.
+    pub system: Result<Box<dyn Backend>, BackendError>,
+    /// The encrypted file.
+    pub file: Box<dyn Backend>,
+}
+
+impl Backends {
+    /// The backend of a kind, or why it does not answer.
+    pub fn of(&self, kind: BackendKind) -> Result<&dyn Backend, BackendError> {
+        match kind {
+            BackendKind::File => Ok(self.file.as_ref()),
+            BackendKind::System => self.system.as_deref().map_err(Clone::clone),
+        }
+    }
+
+    /// The key of the fingerprints of the matcher of the vault `vault`, kept as a value is: in the
+    /// entry [`EntryName::matcher`], which no handle names, in the store of the system where one
+    /// answers and in the encrypted file where none does. It is never a plain file.
+    ///
+    /// The store of the system is asked first and the encrypted file next, and the first that holds
+    /// the entry gives it. A store that fails, or would ask the person, is the answer, and no key is
+    /// made in place of one that was not read. Where no store holds the entry, a key of
+    /// [`MATCHER_KEY`] random bytes from `keys` is made in the store of [`Backends::default_kind`]
+    /// when `make` says so, which the vault says only where it holds no fingerprints yet, so that a
+    /// lost key is said and never replaced by one under which no fingerprint matches; where `make`
+    /// does not, the answer is [`BackendError::Missing`]. A key is made by the one writer of the
+    /// vault, under the lock of its folder.
+    ///
+    /// The matcher reads it with `key.expose(|bytes| <[u8; MATCHER_KEY]>::try_from(bytes))`.
+    pub fn matcher_key(
+        &self,
+        vault: &VaultId,
+        keys: &dyn Keys,
+        make: bool,
+    ) -> Result<Secret, BackendError> {
+        let entry = EntryName::matcher(vault);
+        let stores = self
+            .system
+            .as_deref()
+            .into_iter()
+            .chain([self.file.as_ref()]);
+        for store in stores {
+            match store.get(&entry) {
+                Ok(key) if key.len() == MATCHER_KEY => return Ok(key),
+                Ok(_) => {
+                    return Err(BackendError::Failed(format!(
+                        "the key of the matcher is not {MATCHER_KEY} bytes long"
+                    )));
+                }
+                Err(BackendError::Missing) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if !make {
+            return Err(BackendError::Missing);
+        }
+        let mut bytes = vec![0_u8; MATCHER_KEY];
+        if keys.fill(&mut bytes).is_err() {
+            bytes.zeroize();
+            return Err(BackendError::Failed(
+                "the system gave no random bytes for the key of the matcher".to_owned(),
+            ));
+        }
+        let key = Secret::new(bytes);
+        self.of(self.default_kind())?.put(&entry, &key)?;
+        Ok(key)
+    }
+
+    /// The backend of a new handle where the person names none: the store of the system where one
+    /// answers, and the encrypted file where none does.
+    pub fn default_kind(&self) -> BackendKind {
+        if self.system.is_ok() {
+            BackendKind::System
+        } else {
+            BackendKind::File
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod wipe;
