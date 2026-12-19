@@ -7,6 +7,10 @@ use crate::kind::Kinds;
 use crate::problem::Severity;
 use crate::registry::{Origin, Snapshot, load};
 
+// The evidence of the kind of definition `rules` for the coverage ledger: `a_rules_file_reads`
+// loads a file of rules from a home, and the tests after it refuse a wrong one at its line.
+// Ledger: definition: rules
+
 /// The snapshot of a file of rules in a home.
 fn loaded(text: &str) -> Snapshot {
     let memory = Memory::new();
