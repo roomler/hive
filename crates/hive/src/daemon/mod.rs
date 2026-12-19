@@ -56,6 +56,8 @@
 //!   writer of the store, answered `202` once they are kept, and the writer of the parts.
 //! - [`export`]: the export of telemetry, a part of the daemon that `export.toml` in the home
 //!   switches on.
+//! - [`import`]: the importer of transcripts, a part of the daemon that follows the folders on its
+//!   list and writes through the writer of the store.
 //!
 //! `hive daemon` runs in the foreground: it serves until it is interrupted, or with
 //! `--until-stdin-ends` until its standard input ends, which is how a program that started it
@@ -75,6 +77,7 @@ pub mod home;
 pub mod hook_key;
 pub mod hub;
 pub mod ids;
+pub mod import;
 pub mod install;
 pub mod keep;
 pub mod kept;

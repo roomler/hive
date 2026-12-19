@@ -79,8 +79,9 @@ fn a_restart_keeps_the_port_and_takes_what_was_spooled_once_it_serves() {
 
 /// The daemon of a home as its clients find it: at the port and with the token that the `api.json`
 /// of the home names now, which a restart draws anew.
-struct OfTheHome {
-    folder: PathBuf,
+pub(super) struct OfTheHome {
+    /// The folder of the home.
+    pub(super) folder: PathBuf,
 }
 
 impl Server for OfTheHome {

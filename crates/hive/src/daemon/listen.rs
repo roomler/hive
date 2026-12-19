@@ -1104,7 +1104,7 @@ pub fn serve_within(
         let hub = hub.lock().unwrap_or_else(PoisonError::into_inner);
         (hub.takes(), hub.ending(), hub.door_of_the_stop())
     };
-    let mut parts = match started_parts(&home, &diagnostics, port, &hub) {
+    let mut parts = match started_parts(&home, &diagnostics, port, &hub, bounds.grace) {
         Ok(parts) => parts,
         Err(error) => {
             let _ = remove_api_file(&home);
@@ -2515,13 +2515,14 @@ fn drained_line(home: &Path, drained: Result<&Drained, &io::Error>) -> Option<St
 
 /// Starts the parts of the daemon (`parts.rs`) in the order of their list, each given the writer
 /// of the store through `hub`, the clock of the hub, the port on which the daemon serves and the
-/// log as `hub` lends it. A part that does not start stops those that started before it, in the
-/// reverse order, and its error ends the start.
+/// log as `hub` lends it, and the grace of the stop. A part that does not start stops those that
+/// started before it, in the reverse order, and its error ends the start.
 fn started_parts(
     home: &Path,
     diagnostics: &Diagnostics,
     port: u16,
     hub: &Arc<Mutex<Hub<SqliteStore>>>,
+    grace: Duration,
 ) -> io::Result<Vec<Box<dyn Part>>> {
     let writer: Arc<dyn Write> = Arc::new(Through(Arc::clone(hub)));
     let clock = hub.lock().unwrap_or_else(PoisonError::into_inner).clock();
@@ -2532,6 +2533,7 @@ fn started_parts(
         clock: &clock,
         port,
         log: &**hub,
+        grace,
     };
     let mut started: Vec<Box<dyn Part>> = Vec::new();
     for mut part in parts::parts() {

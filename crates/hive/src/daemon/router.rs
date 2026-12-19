@@ -14,18 +14,19 @@
 //! pass of its own: a job of the writer of the store that catches up the ledger as the writer sees
 //! it and appends the shadow decision of every subject that it holds pending ([`decisions`]), so
 //! the next pass decides nothing again (`Hub::decide_shadow`). The hub asks for a pass once a job
-//! that answers a request, or a batch of the scheduler, is kept, and when the policies change
-//! (`Hub::shadow_due`), and a task of the serving runs it, one at a time: what is asked while a
-//! pass runs makes one pass more after it (`listen.rs`, The serving). So the job of a hook holds
-//! no work of the writer, and its answer never waits for a pass: under load one pass decides what
-//! many hooks started, with one read of the log and one append. A start is kept before its
-//! decision, so a daemon that stops between the two leaves the session undecided until the pass of
-//! its next start. At its start the daemon runs one pass over the whole log, which decides the
-//! sessions that ran while no writer ran. Each pass asks only the subjects that came to wait since
-//! the pass before, and after new policies those that the writer refused or found no policy for
-//! (B19's `Shadow::decide`), so what it costs does not grow with the log. A pass whose decisions
-//! are not written gives them back to the writer (B19's `Shadow::unwritten`), and the next pass
-//! asks them again.
+//! that answers a request, or a batch of the scheduler, is kept, once a part asks after the inputs
+//! that it handed, as the importer of transcripts asks once after a tick that handed some
+//! (`Hub::ask_shadow`), and when the policies change (`Hub::shadow_due`), and a task of the
+//! serving runs it, one at a time: what is asked while a pass runs makes one pass more after it
+//! (`listen.rs`, The serving). So the job of a hook holds no work of the writer, and its answer
+//! never waits for a pass: under load one pass decides what many hooks started, with one read of
+//! the log and one append. A start is kept before its decision, so a daemon that stops between the
+//! two leaves the session undecided until the pass of its next start. At its start the daemon runs
+//! one pass over the whole log, which decides the sessions that ran while no writer ran. Each pass
+//! asks only the subjects that came to wait since the pass before, and after new policies those
+//! that the writer refused or found no policy for (B19's `Shadow::decide`), so what it costs does
+//! not grow with the log. A pass whose decisions are not written gives them back to the writer
+//! (B19's `Shadow::unwritten`), and the next pass asks them again.
 //!
 //! **The policy of a session** is the one that the snapshot of the registry that stands gives its
 //! project, with the router file of the checkout of its workspace as its own where the tree knows
