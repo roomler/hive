@@ -34,8 +34,19 @@
 //! A subject with a decision of any level waits for no shadow decision: one that Hive placed at
 //! `enforce` was decided before it started. [`Ledger::twice`] counts the subjects with more than
 //! one decision at the level `shadow`, which no writer writes: a fault, which neither the route
-//! nor the report shows. The tests read the count, and the daemon's diagnostics are to name it
-//! where it rises above nothing, once the daemon keeps the ledger (D19 of B19).
+//! nor the report shows. The ledger keeps the count as it takes each decision, so reading it costs
+//! nothing however long the log is. The tests read the count, and the daemon's diagnostics name it
+//! where it rises above nothing (D19 of B19).
+//!
+//! **What a writer has not taken yet.** A writer of shadow mode decides at each job of the daemon,
+//! so what it reads of the ledger must not grow with the log: it takes from the ledger the
+//! subjects that came to wait for a decision, or whose facts came, since it last took
+//! ([`Ledger::take_fresh`]), and never reads the subjects that wait from before, such as those
+//! that the router refused. The ledger keeps such marks from the first take on, and only then: a
+//! ledger that no writer takes from, as the one the route reads, keeps none. A subject whose facts
+//! are not all taken yet waits under the fact that it lacks, and comes again when that fact comes.
+//! The marks are no part of what the ledger answers, and a rebuild marks every subject that waits
+//! again.
 //!
 //! **A worker hosted in a session**, which a harness started inside the session of another agent,
 //! has an `agent.started` that names the session that hosts it, and no session of its own. It is
@@ -104,8 +115,9 @@ pub struct StartFacts {
     pub workspace: WorkspaceId,
 }
 
-/// The projection of shadow mode.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// The projection of shadow mode. Two ledgers are equal where they hold the same facts and
+/// decisions: what a writer has not taken yet is no part of what a ledger answers (the module doc).
+#[derive(Clone, Debug, Default, Eq)]
 pub struct Ledger {
     /// The project of each run, from the start that stands.
     runs: BTreeMap<RunId, (Point, ProjectId)>,
@@ -123,6 +135,67 @@ pub struct Ledger {
     /// kinds it reads. An event that comes again in place of one of them is left to a rebuild
     /// (the module doc).
     taken: BTreeSet<[u8; 16]>,
+    /// How many subjects hold more than one decision at the level `shadow` ([`Ledger::twice`]),
+    /// kept as each decision is taken.
+    twice: u64,
+    /// What a writer has not taken yet, from its first take on, and `None` before (the module doc,
+    /// What a writer has not taken yet).
+    marks: Option<Marks>,
+}
+
+impl PartialEq for Ledger {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            runs,
+            agents,
+            starts,
+            decisions,
+            undecided,
+            taken,
+            twice,
+            marks: _,
+        } = self;
+        *runs == other.runs
+            && *agents == other.agents
+            && *starts == other.starts
+            && *decisions == other.decisions
+            && *undecided == other.undecided
+            && *taken == other.taken
+            && *twice == other.twice
+    }
+}
+
+/// What a writer has not taken yet of a ledger ([`Ledger::take_fresh`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Marks {
+    /// The subjects that came to wait, or whose facts came, since the writer last took.
+    fresh: BTreeSet<Subject>,
+    /// The subjects decided since the writer last took.
+    decided: BTreeSet<Subject>,
+    /// The subjects whose facts were not all taken when the writer last took, by the fact that
+    /// each lacks.
+    lacking: BTreeMap<Lacked, BTreeSet<Subject>>,
+}
+
+/// A fact that a subject lacks: the start of a run, of an agent or of a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Lacked {
+    Run(RunId),
+    Agent(AgentId),
+    Session(SessionId),
+}
+
+/// What a writer takes from a ledger ([`Ledger::take_fresh`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Fresh {
+    /// The facts of the subjects that came to wait for a decision since the writer last took, or
+    /// whose facts came since, in the order of their session ids and then of their agents.
+    pub pending: Vec<Facts>,
+    /// The subjects that a decision came for since the writer last took, in the same order.
+    pub decided: Vec<Subject>,
+    /// Whether this is the first take from the ledger, which gives every subject that waits and no
+    /// decision: a writer then forgets what it kept of the subjects that the ledger holds decided.
+    pub first: bool,
 }
 
 /// Keeps a fact under its key where no fact of an earlier point stands there.
@@ -263,22 +336,77 @@ impl Ledger {
     }
 
     /// The subjects with more than one decision at the level `shadow`: a fault, which no route
-    /// and no report carries. The tests read it, and the daemon's diagnostics are to name it where
-    /// it rises above nothing (D19 of B19).
+    /// and no report carries. The ledger keeps the count as it takes each decision. The tests read
+    /// it, and the daemon's diagnostics name it where it rises above nothing (D19 of B19).
     pub fn twice(&self) -> u64 {
-        let twice = self
-            .decisions
-            .values()
-            .flat_map(BTreeMap::values)
-            .filter(|decided| {
-                decided
-                    .values()
-                    .filter(|decided| decided.level == Level::Shadow)
-                    .count()
-                    > 1
-            })
-            .count();
-        u64::try_from(twice).unwrap_or(u64::MAX)
+        self.twice
+    }
+
+    /// What a writer has not taken yet (the module doc): the facts of the subjects that came to
+    /// wait for a decision since the writer last took, or whose facts came since, and the subjects
+    /// decided since. The first take gives every subject that waits, and a take after a rebuild
+    /// gives them all again. A subject whose facts are not all taken is kept back, and comes in a
+    /// later take once the fact that it lacks came. What a take costs grows with what it gives,
+    /// and never with the subjects that wait from before.
+    pub fn take_fresh(&mut self) -> Fresh {
+        let first = self.marks.is_none();
+        let mut marks = self.marks.take().unwrap_or_else(|| Marks {
+            fresh: self.undecided.clone(),
+            ..Marks::default()
+        });
+        let mut pending = Vec::new();
+        for subject in core::mem::take(&mut marks.fresh) {
+            if !self.undecided.contains(&subject) {
+                continue;
+            }
+            match self.subject_facts(subject) {
+                Some(facts) => pending.push(facts),
+                None => {
+                    marks
+                        .lacking
+                        .entry(self.lacked(subject))
+                        .or_default()
+                        .insert(subject);
+                }
+            }
+        }
+        let decided = core::mem::take(&mut marks.decided).into_iter().collect();
+        self.marks = Some(marks);
+        Fresh {
+            pending,
+            decided,
+            first,
+        }
+    }
+
+    /// The fact that a waiting subject whose facts are not all taken lacks first: as the session's
+    /// own subject, the start of its agent and then of the agent's run; as a worker hosted in the
+    /// session, the start of the worker that names the session as its host, then of the session,
+    /// then of the run.
+    fn lacked(&self, (session, agent): Subject) -> Lacked {
+        let own = self
+            .starts
+            .get(&session)
+            .is_some_and(|(_, start)| start.agent == agent);
+        match self.agents.get(&agent) {
+            Some((_, facts)) if own || facts.host == Some(session) => {
+                if own || self.starts.contains_key(&session) {
+                    Lacked::Run(facts.run)
+                } else {
+                    Lacked::Session(session)
+                }
+            }
+            _ => Lacked::Agent(agent),
+        }
+    }
+
+    /// Marks again the subjects that lacked `fact`, which came.
+    fn came(&mut self, fact: Lacked) {
+        if let Some(marks) = &mut self.marks
+            && let Some(subjects) = marks.lacking.remove(&fact)
+        {
+            marks.fresh.extend(subjects);
+        }
     }
 
     /// Takes the facts of one event that this build reads. The depth of each kind gives its
@@ -289,6 +417,7 @@ impl Ledger {
         match (&event.data, event.run, event.agent, event.session) {
             (Data::RunStarted(started), Some(run), _, _) => {
                 keep(&mut self.runs, run, point, started.project);
+                self.came(Lacked::Run(run));
             }
             (Data::AgentStarted(started), Some(run), Some(agent), _) => {
                 let host = started
@@ -304,6 +433,7 @@ impl Ledger {
                     host,
                 };
                 keep(&mut self.agents, agent, point, facts);
+                self.came(Lacked::Agent(agent));
                 if let Some(session) = host {
                     self.wait((session, agent));
                 }
@@ -317,25 +447,46 @@ impl Ledger {
                     workspace: started.workspace,
                 };
                 keep(&mut self.starts, session, point, facts);
+                self.came(Lacked::Session(session));
                 self.wait((session, agent));
             }
             (Data::PlacementDecided(decided), _, Some(agent), Some(session)) => {
-                self.decisions
+                let points = self
+                    .decisions
                     .entry(session)
                     .or_default()
                     .entry(agent)
-                    .or_default()
-                    .insert(point, decided.clone());
+                    .or_default();
+                let shadow = |points: &BTreeMap<Point, Decided>| {
+                    points
+                        .values()
+                        .filter(|decided| decided.level == Level::Shadow)
+                        .count()
+                };
+                let before = shadow(points);
+                points.insert(point, decided.clone());
+                // A decision is only added here, so the count of a subject only rises: an event that
+                // comes again in place of one is left to a rebuild (the module doc).
+                if before <= 1 && shadow(points) > 1 {
+                    self.twice = self.twice.saturating_add(1);
+                }
                 self.undecided.remove(&(session, agent));
+                if let Some(marks) = &mut self.marks {
+                    marks.decided.insert((session, agent));
+                }
             }
             _ => {}
         }
     }
 
-    /// Marks a subject whose start the ledger took as waiting, where it has no decision.
+    /// Marks a subject whose start the ledger took as waiting, where it has no decision, and as
+    /// fresh for a writer.
     fn wait(&mut self, subject: Subject) {
         if self.decided(subject).is_none() {
             self.undecided.insert(subject);
+            if let Some(marks) = &mut self.marks {
+                marks.fresh.insert(subject);
+            }
         }
     }
 }
@@ -373,8 +524,14 @@ impl Projection for Ledger {
         true
     }
 
+    /// Forgets every event, and where a writer takes from the ledger, keeps its marks from
+    /// nothing, so that what the rebuild takes marks every subject that waits again.
     fn reset(&mut self) {
-        *self = Self::default();
+        let marks = self.marks.as_ref().map(|_| Marks::default());
+        *self = Self {
+            marks,
+            ..Self::default()
+        };
     }
 }
 
@@ -921,5 +1078,195 @@ mod tests {
             "an event that comes again where the ledger took facts rebuilds it once: {LEDGER}"
         );
         assert_eq!(ledger, built_once(&store), "{LEDGER}");
+    }
+
+    /// The count of the subjects decided twice in shadow, made again from every decision that
+    /// the ledger holds.
+    fn counted(ledger: &Ledger) -> u64 {
+        let twice = ledger
+            .decisions
+            .values()
+            .flat_map(std::collections::BTreeMap::values)
+            .filter(|points| {
+                points
+                    .values()
+                    .filter(|decided| decided.level == Level::Shadow)
+                    .count()
+                    > 1
+            })
+            .count();
+        u64::try_from(twice).expect("a count")
+    }
+
+    /// The ledger keeps the count of the subjects decided twice in shadow as it takes each
+    /// decision: after every event, in the order of the log and in the order turned round, it is
+    /// the count made again from every decision, a third decision of a subject adds nothing, and
+    /// a decision at `enforce` beside one in shadow is no fault until a second in shadow comes.
+    #[test]
+    fn the_ledger_keeps_the_count_of_the_subjects_decided_twice_as_it_takes_each_decision() {
+        let mut log = log();
+        log.push(decided(15, 3, (1, 1, 1), Level::Shadow, Tier::Standard));
+        log.push(decided(16, 3, (2, 2, 2), Level::Shadow, Tier::Fast));
+        for order in [log.clone(), log.iter().rev().cloned().collect()] {
+            for taken in 1..=order.len() {
+                let ledger = ledger_of(&order[..taken]);
+                assert_eq!(
+                    ledger.twice(),
+                    counted(&ledger),
+                    "after {taken} events: {LEDGER}"
+                );
+            }
+        }
+        assert_eq!(ledger_of(&log).twice(), 1, "{LEDGER}");
+        log.push(decided(17, 4, (2, 2, 2), Level::Shadow, Tier::Deep));
+        assert_eq!(ledger_of(&log).twice(), 2, "{LEDGER}");
+    }
+
+    /// The run 1 with its agent 1, and the sessions 1 to `sessions` of that agent, which wait.
+    fn waiting(sessions: u8) -> Vec<String> {
+        let mut log = vec![run_started(1, 0, 1, 1), agent_started(2, 0, 1, 1, None)];
+        log.extend((1..=sessions).map(|session| {
+            session_started(session.saturating_add(2), 10, (1, 1, session), "cli", 1)
+        }));
+        log
+    }
+
+    /// A writer takes from the ledger only what came since it last took (the module doc, What a
+    /// writer has not taken yet): with 8 or 200 sessions that wait from before, one session more
+    /// gives one, and a take with nothing new gives nothing. A decision is given as decided, a
+    /// session whose run has not started is kept back until the run's start comes, and a rebuild
+    /// gives every session that waits again.
+    #[test]
+    fn a_writer_takes_only_what_came_since_it_last_took_however_many_wait_from_before() {
+        let sessions = |fresh: &super::Fresh| -> Vec<SessionId> {
+            fresh.pending.iter().map(|facts| facts.session).collect()
+        };
+        for before in [8_u8, 200] {
+            let mut store = store_of(&waiting(before));
+            let mut ledger = Ledger::new();
+            let at = catch_up(&mut ledger, &store.reader(), None).expect("the store reads");
+            let first = ledger.take_fresh();
+            assert!(first.first, "{LEDGER}");
+            assert_eq!(first.pending.len(), usize::from(before), "{LEDGER}");
+            assert_eq!(ledger.take_fresh().pending, [], "nothing came: {LEDGER}");
+
+            let next = before.saturating_add(1);
+            store
+                .append(vec![session_started(
+                    next.saturating_add(2),
+                    20,
+                    (1, 1, next),
+                    "cli",
+                    1,
+                )])
+                .expect("the store appends");
+            let at = catch_up(&mut ledger, &store.reader(), at.as_ref()).expect("the store reads");
+            let fresh = ledger.take_fresh();
+            assert_eq!(
+                (sessions(&fresh), fresh.first),
+                (vec![session_id(next)], false),
+                "one session more gives one, with {before} that wait from before: {LEDGER}"
+            );
+
+            store
+                .append(vec![
+                    decided(250, 21, (1, 1, 1), Level::Shadow, Tier::Fast),
+                    agent_started(251, 22, 2, 2, None),
+                    session_started(252, 23, (2, 2, 255), "cli", 1),
+                ])
+                .expect("the store appends");
+            let at = catch_up(&mut ledger, &store.reader(), at.as_ref()).expect("the store reads");
+            let fresh = ledger.take_fresh();
+            assert_eq!(
+                (sessions(&fresh), fresh.decided),
+                (Vec::new(), vec![(session_id(1), agent_id(1))]),
+                "a decision is given, and a session whose run has not started is kept back: {LEDGER}"
+            );
+            store
+                .append(vec![run_started(253, 24, 2, 1)])
+                .expect("the store appends");
+            catch_up(&mut ledger, &store.reader(), at.as_ref()).expect("the store reads");
+            assert_eq!(
+                sessions(&ledger.take_fresh()),
+                [session_id(255)],
+                "the run's start came: {LEDGER}"
+            );
+
+            rebuild(&mut ledger, &store.reader()).expect("the store reads");
+            let again = ledger.take_fresh();
+            assert_eq!(
+                (again.pending.len(), again.first),
+                (usize::from(before).saturating_add(1), false),
+                "a rebuild gives every session that waits again, and not the one decided: {LEDGER}"
+            );
+        }
+    }
+
+    /// A subject whose facts come after its own start is kept back under the start that it lacks,
+    /// and comes in the take after that start: a worker hosted in a session whose start comes
+    /// after the worker's, and a session whose agent starts after it (the module doc, What a writer
+    /// has not taken yet).
+    #[test]
+    fn a_subject_is_kept_back_until_the_start_that_it_lacks_comes() {
+        let subjects = |fresh: &super::Fresh| -> Vec<(SessionId, AgentId)> {
+            fresh
+                .pending
+                .iter()
+                .map(|facts| (facts.session, facts.agent))
+                .collect()
+        };
+        let mut store = store_of(&[run_started(1, 0, 1, 1), agent_started(2, 0, 1, 1, None)]);
+        let mut ledger = Ledger::new();
+        let at = catch_up(&mut ledger, &store.reader(), None).expect("the store reads");
+        assert_eq!(ledger.take_fresh().pending, [], "{LEDGER}");
+        store
+            .append(vec![worker_started(11, (1, 1, 1), "worker-1", "Explore")])
+            .expect("the store appends");
+        let at = catch_up(&mut ledger, &store.reader(), at.as_ref()).expect("the store reads");
+        assert_eq!(
+            ledger.take_fresh().pending,
+            [],
+            "the worker waits for the session that hosts it: {LEDGER}"
+        );
+        store
+            .append(vec![session_started(3, 10, (1, 1, 1), "cli", 1)])
+            .expect("the store appends");
+        catch_up(&mut ledger, &store.reader(), at.as_ref()).expect("the store reads");
+        assert_eq!(
+            subjects(&ledger.take_fresh()),
+            [
+                (session_id(1), agent_id(1)),
+                (session_id(1), worker_of(1, "worker-1"))
+            ],
+            "the start of the host gives the session and its worker: {LEDGER}"
+        );
+
+        let mut store = store_of(&[run_started(1, 0, 1, 1)]);
+        let mut ledger = Ledger::new();
+        let at = catch_up(&mut ledger, &store.reader(), None).expect("the store reads");
+        assert_eq!(ledger.take_fresh().pending, [], "{LEDGER}");
+        store
+            .append(vec![session_started(3, 10, (1, 1, 1), "cli", 1)])
+            .expect("the store appends");
+        let at = catch_up(&mut ledger, &store.reader(), at.as_ref()).expect("the store reads");
+        assert_eq!(
+            ledger.take_fresh().pending,
+            [],
+            "the session waits for the start of its agent: {LEDGER}"
+        );
+        store
+            .append(vec![agent_started(2, 0, 1, 1, None)])
+            .expect("the store appends");
+        catch_up(&mut ledger, &store.reader(), at.as_ref()).expect("the store reads");
+        assert_eq!(
+            subjects(&ledger.take_fresh()),
+            [(session_id(1), agent_id(1))],
+            "the start of its agent gives the session: {LEDGER}"
+        );
+        assert_eq!(
+            ledger,
+            built_once(&store),
+            "what a writer took is no part of what the ledger answers: {LEDGER}"
+        );
     }
 }

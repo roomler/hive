@@ -1,10 +1,9 @@
 //! Which sessions, and which workers hosted in them, wait for a shadow decision, and the events
 //! that decide them.
 //!
-//! The daemon calls [`Shadow::decide`] in the job that takes events, after the ingest and before
-//! the job commits, with the ledger caught up on what the job wrote: so a session's start and its
-//! shadow decision are kept together, and the next job sees the decision and decides nothing
-//! again. At its own start the daemon calls it once over the whole log, which decides the sessions
+//! The daemon calls [`Shadow::decide`] in a job of the writer of its store, with the ledger caught
+//! up on what the jobs before it wrote, and writes what it gives in that job: so the next job sees
+//! the decisions and decides nothing again. At its own start the daemon calls it once over the whole log, which decides the sessions
 //! that ran while no router was there. A session whose decision the router refuses (no dial of the
 //! tier on its harness) is kept in memory and tried again only after a restart or a new policy,
 //! and the report counts it with the sessions that have no decision. A session that has no policy,
@@ -15,6 +14,18 @@
 //! A worker that a harness started inside a session is decided as a session is, once, when its
 //! start is taken, and the writer keeps it in memory in the same ways, under its session and its
 //! agent ([`Subject`]).
+//!
+//! **What a decision costs.** Each call asks only the subjects that came to wait since the call
+//! before ([`Ledger::take_fresh`]), and after [`Shadow::forget`] those that it refused or found no
+//! policy for. So a job of the daemon that starts one session asks one, however many sessions the
+//! log holds that wait from before, refused or without a policy, and a refusal of a subject that
+//! the ledger decided since is forgotten as the ledger gives that decision.
+//!
+//! **A decision that is not written.** No take of the ledger gives a subject twice, so a caller
+//! that gets a decision and does not write it, as where its write fails, gives it back
+//! ([`Shadow::unwritten`]): the next call asks that subject again, where the ledger holds no
+//! decision of it by then. A forget does not ask it again, since a decision that is written and not
+//! yet taken by the ledger would then be made twice.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -24,11 +35,13 @@ use crate::contract::{NoPlacement, Policy, Router};
 use crate::rules::Rules;
 
 /// The writer's memory: the subjects the router refused, and why, and the subjects that have no
-/// policy, each a session or a worker hosted in one.
+/// policy, each a session or a worker hosted in one, and those to ask again since the writer last
+/// forgot.
 #[derive(Clone, Debug, Default)]
 pub struct Shadow {
     refused: BTreeMap<Subject, NoPlacement>,
     unplaced: BTreeSet<Subject>,
+    again: BTreeSet<Subject>,
 }
 
 impl Shadow {
@@ -37,26 +50,49 @@ impl Shadow {
         Self::default()
     }
 
-    /// The events that decide every pending subject of the ledger that the router does not refuse,
-    /// sessions and workers hosted in them alike, in the order of their session ids and then of
-    /// their agents. `policy_of` gives the policy of a session's facts, the
-    /// one that the registry snapshot of its run gives its project from the checkout of its
-    /// workspace as its own (D15 of B19), or `None` where there is none, and then the session
-    /// waits. A refused session is not asked again, nor a session without a policy, and a refusal
-    /// of a session that the ledger now holds a decision of, such as one that another writer
-    /// wrote, is forgotten, as is that it had no policy.
+    /// The events that decide each subject of the ledger that came to wait since the call before,
+    /// or that the writer refused or found no policy for before it last forgot, and that the
+    /// router does not refuse, sessions and workers hosted in them alike, in the order of their
+    /// session ids and then of their agents (the module doc, What a decision costs). `policy_of`
+    /// gives the policy of a session's facts, the one that the registry snapshot of its run gives
+    /// its project from the checkout of its workspace as its own (D15 of B19), or `None` where
+    /// there is none, and then the session waits. A refused session is not asked again, nor a
+    /// session without a policy, and a refusal of a session that the ledger now holds a decision
+    /// of, such as one that another writer wrote, is forgotten, as is that it had no policy. A
+    /// caller that does not write what it gets gives it back to [`Shadow::unwritten`], or no call
+    /// asks those subjects again until the ledger is built again (the module doc, A decision that
+    /// is not written).
     pub fn decide(
         &mut self,
-        ledger: &Ledger,
+        ledger: &mut Ledger,
         policy_of: &mut dyn FnMut(&Facts) -> Option<Policy>,
     ) -> Vec<ShadowEvent> {
-        self.refused
-            .retain(|subject, _| ledger.decided(*subject).is_none());
-        self.unplaced
-            .retain(|subject| ledger.decided(*subject).is_none());
+        let fresh = ledger.take_fresh();
+        if fresh.first {
+            let waits = |subject: &Subject| ledger.decided(*subject).is_none();
+            self.refused.retain(|subject, _| waits(subject));
+            self.unplaced.retain(waits);
+            self.again.retain(waits);
+        }
+        for subject in &fresh.decided {
+            self.refused.remove(subject);
+            self.unplaced.remove(subject);
+            self.again.remove(subject);
+        }
+        let mut asked: BTreeMap<Subject, Facts> = fresh
+            .pending
+            .into_iter()
+            .map(|facts| ((facts.session, facts.agent), facts))
+            .collect();
+        for subject in core::mem::take(&mut self.again) {
+            if ledger.decided(subject).is_none()
+                && let Some(facts) = ledger.subject_facts(subject)
+            {
+                asked.entry(subject).or_insert(facts);
+            }
+        }
         let mut decided = Vec::new();
-        for facts in ledger.pending() {
-            let subject = (facts.session, facts.agent);
+        for (subject, facts) in asked {
             if self.refused.contains_key(&subject) || self.unplaced.contains(&subject) {
                 continue;
             }
@@ -76,9 +112,19 @@ impl Shadow {
 
     /// Forgets every refusal and every session without a policy, as when the files of the
     /// registry change: a new snapshot may give a session a policy, or a policy that decides it.
+    /// The next call asks each of them again.
     pub fn forget(&mut self) {
-        self.refused.clear();
-        self.unplaced.clear();
+        self.again
+            .extend(core::mem::take(&mut self.refused).into_keys());
+        self.again.append(&mut self.unplaced);
+    }
+
+    /// Gives back the decisions `events`, which [`Shadow::decide`] gave and the caller did not
+    /// write: the next call asks each of their subjects again, where the ledger holds no decision
+    /// of it by then (the module doc, A decision that is not written).
+    pub fn unwritten(&mut self, events: &[ShadowEvent]) {
+        self.again
+            .extend(events.iter().map(|event| (event.session, event.agent)));
     }
 
     /// The subjects refused, and why: each a session with its own agent, or a worker hosted in a
@@ -93,12 +139,15 @@ mod tests {
     use hive_core::event::placement::Level;
     use hive_core::placement::{Tier, TierSource};
 
-    use super::Shadow;
+    use hive_store::contract::{Store as _, Writer as _, catch_up};
+
+    use super::{Ledger, Shadow};
     use crate::contract::{NoPlacement, Policy};
     use crate::shadow::decide::Facts;
     use crate::shadow::world::{
         agent_id, agent_started, decided, event_id, ledger_of, on_kind, policy, run_started,
-        session_id, session_resumed, session_started, time, worker_of, worker_started, written,
+        session_id, session_resumed, session_started, store_of, time, worker_of, worker_started,
+        written,
     };
 
     /// Where the rules of the writer are stated.
@@ -130,7 +179,7 @@ mod tests {
     fn an_observed_session_gets_one_shadow_decision_at_its_start() {
         let mut log = started();
         let mut shadow = Shadow::new();
-        let events = shadow.decide(&ledger_of(&log), &mut |_| Some(standing()));
+        let events = shadow.decide(&mut ledger_of(&log), &mut |_| Some(standing()));
         assert_eq!(
             events.len(),
             1,
@@ -141,13 +190,13 @@ mod tests {
         assert_eq!(event.decided.level, Level::Shadow);
         log.push(written(event, 20));
 
-        let ledger = ledger_of(&log);
+        let mut ledger = ledger_of(&log);
         assert_eq!(
             ledger.decision(session_id(1)).map(|(id, _)| id),
             Some(event_id(20))
         );
         assert_eq!(
-            shadow.decide(&ledger, &mut |_| Some(standing())),
+            shadow.decide(&mut ledger, &mut |_| Some(standing())),
             [],
             "a decided session is not decided again: {WRITER}"
         );
@@ -158,15 +207,15 @@ mod tests {
     /// not asked again, until the refusals are forgotten, as on a new policy.
     #[test]
     fn a_session_the_router_refuses_gets_no_event() {
-        let ledger = ledger_of(&started());
+        let mut ledger = ledger_of(&started());
         let mut shadow = Shadow::new();
         let mut asked = 0;
         let mut refusing = |_: &Facts| {
             asked += 1;
             Some(no_dial())
         };
-        assert_eq!(shadow.decide(&ledger, &mut refusing), []);
-        assert_eq!(shadow.decide(&ledger, &mut refusing), []);
+        assert_eq!(shadow.decide(&mut ledger, &mut refusing), []);
+        assert_eq!(shadow.decide(&mut ledger, &mut refusing), []);
         assert_eq!(asked, 1, "a refused session is not asked again: {WRITER}");
         assert_eq!(
             shadow.refused().get(&(session_id(1), agent_id(1))),
@@ -179,7 +228,7 @@ mod tests {
 
         shadow.forget();
         assert_eq!(shadow.refused().len(), 0);
-        let events = shadow.decide(&ledger, &mut |_| Some(standing()));
+        let events = shadow.decide(&mut ledger, &mut |_| Some(standing()));
         assert_eq!(events.len(), 1, "a new policy decides it: {WRITER}");
         assert_eq!(shadow.refused().len(), 0);
     }
@@ -191,13 +240,13 @@ mod tests {
         let mut log = started();
         let mut shadow = Shadow::new();
         assert_eq!(
-            shadow.decide(&ledger_of(&log), &mut |_| Some(no_dial())),
+            shadow.decide(&mut ledger_of(&log), &mut |_| Some(no_dial())),
             []
         );
         assert_eq!(shadow.refused().len(), 1);
         log.push(decided(20, 11, (1, 1, 1), Level::Shadow, Tier::Fast));
         assert_eq!(
-            shadow.decide(&ledger_of(&log), &mut |_| Some(no_dial())),
+            shadow.decide(&mut ledger_of(&log), &mut |_| Some(no_dial())),
             []
         );
         assert_eq!(shadow.refused().len(), 0, "{WRITER}");
@@ -209,7 +258,7 @@ mod tests {
     /// (D16 of B19). A policy then decides it.
     #[test]
     fn a_session_without_a_policy_is_asked_again_only_after_the_files_change() {
-        let ledger = ledger_of(&started());
+        let mut ledger = ledger_of(&started());
         let mut shadow = Shadow::new();
         let mut asked = 0;
         let mut none = |_: &Facts| {
@@ -217,7 +266,7 @@ mod tests {
             None
         };
         for _ in 0..3 {
-            assert_eq!(shadow.decide(&ledger, &mut none), []);
+            assert_eq!(shadow.decide(&mut ledger, &mut none), []);
         }
         assert_eq!(
             asked, 1,
@@ -226,7 +275,7 @@ mod tests {
         assert_eq!(shadow.refused().len(), 0, "{WRITER}");
         shadow.forget();
         assert_eq!(
-            shadow.decide(&ledger, &mut |_| Some(standing())).len(),
+            shadow.decide(&mut ledger, &mut |_| Some(standing())).len(),
             1,
             "the files changed, and a policy decides it: {WRITER}"
         );
@@ -245,7 +294,7 @@ mod tests {
         let mut explorers = standing();
         explorers.routes = vec![on_kind("explorers", "explore", Tier::Fast)];
         let mut shadow = Shadow::new();
-        let events = shadow.decide(&ledger_of(&log), &mut |_| Some(explorers.clone()));
+        let events = shadow.decide(&mut ledger_of(&log), &mut |_| Some(explorers.clone()));
         let decided: Vec<_> = events
             .iter()
             .map(|event| {
@@ -289,9 +338,9 @@ mod tests {
                 .zip([20, 21])
                 .map(|(event, id)| written(event, id)),
         );
-        let ledger = ledger_of(&log);
+        let mut ledger = ledger_of(&log);
         assert_eq!(
-            shadow.decide(&ledger, &mut |_| Some(explorers.clone())),
+            shadow.decide(&mut ledger, &mut |_| Some(explorers.clone())),
             [],
             "the worker is decided once: {WRITER}"
         );
@@ -324,13 +373,13 @@ mod tests {
         let mut explorers = standing();
         explorers.routes = vec![on_kind("explorers", "explore", Tier::Fast)];
         assert_eq!(
-            Shadow::new().decide(&ledger_of(&log), &mut |_| Some(explorers.clone())),
+            Shadow::new().decide(&mut ledger_of(&log), &mut |_| Some(explorers.clone())),
             [],
             "no session hosts the worker yet: {WRITER}"
         );
         log.push(session_started(3, 10, (1, 1, 1), "cli", 1));
         let subjects: Vec<_> = Shadow::new()
-            .decide(&ledger_of(&log), &mut |_| Some(explorers.clone()))
+            .decide(&mut ledger_of(&log), &mut |_| Some(explorers.clone()))
             .into_iter()
             .map(|event| (event.session, event.agent, event.decided.placement.tier))
             .collect();
@@ -350,19 +399,19 @@ mod tests {
     fn a_rotation_is_decided_a_resume_is_not() {
         let mut log = started();
         let mut shadow = Shadow::new();
-        let first = shadow.decide(&ledger_of(&log), &mut |_| Some(standing()));
+        let first = shadow.decide(&mut ledger_of(&log), &mut |_| Some(standing()));
         log.extend(first.into_iter().map(|event| written(event, 20)));
 
         log.push(session_started(21, 40, (1, 1, 1), "cli", 1));
         log.push(session_resumed(22, 40, (1, 1, 1)));
         assert_eq!(
-            shadow.decide(&ledger_of(&log), &mut |_| Some(standing())),
+            shadow.decide(&mut ledger_of(&log), &mut |_| Some(standing())),
             [],
             "a resume in place gets no decision: {WRITER}"
         );
 
         log.push(session_started(23, 50, (1, 1, 2), "cli", 1));
-        let rotated = shadow.decide(&ledger_of(&log), &mut |_| Some(standing()));
+        let rotated = shadow.decide(&mut ledger_of(&log), &mut |_| Some(standing()));
         assert_eq!(
             rotated
                 .iter()
@@ -370,6 +419,133 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(session_id(2), time(50))],
             "the next session of a rotation is decided at its own start: {WRITER}"
+        );
+    }
+
+    /// A decision asks only the subjects that came to wait since the one before (the module doc,
+    /// What a decision costs): with 8 or 200 sessions refused from before, a session more is asked
+    /// alone and decided, a second call before its decision is written asks nothing and decides
+    /// nothing again, and once the writer forgets, the refused sessions alone are asked again.
+    #[test]
+    fn a_decision_asks_only_the_subjects_that_came_to_wait_since_the_one_before() {
+        for before in [8_u8, 200] {
+            let mut log = vec![run_started(1, 0, 1, 1), agent_started(2, 0, 1, 1, None)];
+            log.extend((1..=before).map(|session| {
+                session_started(session.saturating_add(2), 10, (1, 1, session), "cli", 1)
+            }));
+            let mut store = store_of(&log);
+            let mut ledger = Ledger::new();
+            let at = catch_up(&mut ledger, &store.reader(), None).expect("the store reads");
+            let mut shadow = Shadow::new();
+            let mut asked = Vec::new();
+            assert_eq!(
+                shadow.decide(&mut ledger, &mut |facts: &Facts| {
+                    asked.push(facts.session);
+                    Some(no_dial())
+                }),
+                []
+            );
+            assert_eq!(asked.len(), usize::from(before));
+            assert_eq!(shadow.refused().len(), usize::from(before));
+
+            let next = before.saturating_add(1);
+            store
+                .append(vec![session_started(
+                    next.saturating_add(2),
+                    20,
+                    (1, 1, next),
+                    "cli",
+                    1,
+                )])
+                .expect("the store appends");
+            catch_up(&mut ledger, &store.reader(), at.as_ref()).expect("the store reads");
+            let mut asked = Vec::new();
+            let mut standing_asked = |facts: &Facts| {
+                asked.push(facts.session);
+                Some(standing())
+            };
+            let events = shadow.decide(&mut ledger, &mut standing_asked);
+            assert_eq!(
+                events.iter().map(|event| event.session).collect::<Vec<_>>(),
+                [session_id(next)],
+                "{WRITER}"
+            );
+            assert_eq!(
+                shadow.decide(&mut ledger, &mut standing_asked),
+                [],
+                "a subject is asked once: {WRITER}"
+            );
+            assert_eq!(
+                asked,
+                [session_id(next)],
+                "a session more is asked alone, with {before} refused from before: {WRITER}"
+            );
+
+            shadow.forget();
+            assert_eq!(
+                shadow.decide(&mut ledger, &mut |_| Some(standing())).len(),
+                usize::from(before),
+                "once the writer forgets, the refused sessions are asked again: {WRITER}"
+            );
+            assert_eq!(shadow.refused().len(), 0, "{WRITER}");
+        }
+    }
+
+    /// A refusal is forgotten once the ledger, kept across the calls as the daemon keeps it, gives
+    /// the subject as decided, as where another writer decided it.
+    #[test]
+    fn a_refusal_is_forgotten_once_the_ledger_kept_across_the_calls_gives_the_subject_decided() {
+        let mut store = store_of(&started());
+        let mut ledger = Ledger::new();
+        let at = catch_up(&mut ledger, &store.reader(), None).expect("the store reads");
+        let mut shadow = Shadow::new();
+        assert_eq!(shadow.decide(&mut ledger, &mut |_| Some(no_dial())), []);
+        assert_eq!(shadow.refused().len(), 1);
+        store
+            .append(vec![decided(20, 11, (1, 1, 1), Level::Shadow, Tier::Fast)])
+            .expect("the store appends");
+        catch_up(&mut ledger, &store.reader(), at.as_ref()).expect("the store reads");
+        assert_eq!(shadow.decide(&mut ledger, &mut |_| Some(no_dial())), []);
+        assert_eq!(shadow.refused().len(), 0, "{WRITER}");
+    }
+
+    /// A decision that the caller does not write is asked again once it is given back, and
+    /// neither before nor after a forget alone; a decision given back whose subject the ledger
+    /// has decided since is not asked again (the module doc, A decision that is not written).
+    #[test]
+    fn a_decision_that_is_not_written_is_asked_again_once_it_is_given_back() {
+        let mut store = store_of(&started());
+        let mut ledger = Ledger::new();
+        let at = catch_up(&mut ledger, &store.reader(), None).expect("the store reads");
+        let mut shadow = Shadow::new();
+        let lost = shadow.decide(&mut ledger, &mut |_| Some(standing()));
+        assert_eq!(lost.len(), 1);
+        shadow.forget();
+        assert_eq!(
+            shadow.decide(&mut ledger, &mut |_| Some(standing())),
+            [],
+            "no take gives it twice, nor does a forget: {WRITER}"
+        );
+        shadow.unwritten(&lost);
+        let again = shadow.decide(&mut ledger, &mut |_| Some(standing()));
+        assert_eq!(
+            again
+                .iter()
+                .map(|event| (event.session, event.agent))
+                .collect::<Vec<_>>(),
+            [(session_id(1), agent_id(1))],
+            "{WRITER}"
+        );
+        shadow.unwritten(&again);
+        let kept = again.into_iter().next().expect("a decision");
+        store
+            .append(vec![written(kept, 20)])
+            .expect("the store appends");
+        catch_up(&mut ledger, &store.reader(), at.as_ref()).expect("the store reads");
+        assert_eq!(
+            shadow.decide(&mut ledger, &mut |_| Some(standing())),
+            [],
+            "the ledger holds its decision now: {WRITER}"
         );
     }
 }
