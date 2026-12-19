@@ -331,10 +331,11 @@ impl Followers {
     /// log went back; other rows stand, since two groups may hold one agent, and the fold of their
     /// own group keeps them or writes them again. A group waits only for its own rows that the log
     /// knows. A group whose answers fail, or whose write the store refuses, stands for the rest of
-    /// the pass and blocks no other. Then the rows met that the pass has passed go, of groups that
-    /// did not fold and had not ended before the hold by the hub's clock at the call: a group that
-    /// had folds on a later page, and keeps its rows where they hold it. On the last page nothing
-    /// waits, and every row met that did not fold goes.
+    /// the pass and blocks no other. Every parted projection is then given the end of the fold,
+    /// whether or not a group folded (`Parted::folded`). Then the rows met that the pass has
+    /// passed go, of groups that did not fold and had not ended before the hold by the hub's clock
+    /// at the call: a group that had folds on a later page, and keeps its rows where they hold it.
+    /// On the last page nothing waits, and every row met that did not fold goes.
     fn fold_page(
         &mut self,
         reader: &dyn Reader,
@@ -407,6 +408,7 @@ impl Followers {
             pass.written += 1;
             pass.settled(run);
         }
+        self.end_fold();
         let spared: BTreeSet<RunId> = self
             .ended(pass.before)
             .into_iter()

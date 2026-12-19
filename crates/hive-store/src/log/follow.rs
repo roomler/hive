@@ -21,8 +21,10 @@
 //!
 //! A projection added with [`Followers::add_parted`] parts its state by group as well
 //! ([`Parted`]): the framework folds the groups that ended past the hold ([`Followers::fold`]),
-//! and brings a group back from the log by run and by session ([`Followers::bring_back`],
-//! [`Followers::back`], and the net of [`Followers::catch_up_folded`]), as `super::fold` says. A
+//! gives each the end of every fold, whether or not a group folded, so that it forgets what it
+//! holds of no group and no longer needs ([`Parted::folded`]), and brings a group back from the
+//! log by run and by session ([`Followers::bring_back`], [`Followers::back`], and the net of
+//! [`Followers::catch_up_folded`]), as `super::fold` says. A
 //! rebuild of them all folds as it goes ([`Followers::rebuild_folded`]), so that it never holds
 //! every group of the log in memory, and [`refolded_as_followed`] holds it to the projections and
 //! the rows kept up.
@@ -311,6 +313,17 @@ impl Followers {
         }
     }
 
+    /// Gives every parted projection the end of a fold (`Parted::folded`).
+    fn end_fold(&mut self) {
+        for reach in &self.parted {
+            if let Some(kept) = self.kept.get_mut(reach.index)
+                && let Some(parted) = (reach.mutable)(kept.as_mut())
+            {
+                parted.folded();
+            }
+        }
+    }
+
     /// Folds the groups that ended before the hold, by the hub's clock, group by group, and gives
     /// what became of them. For each group, `answers` gives its rows from the projections as they
     /// hold it, the fold adds the key of each event of its runs and of its sessions up to the
@@ -318,9 +331,11 @@ impl Followers {
     /// the group under `mark` in a unit of its own, and only then does every parted projection
     /// forget the group. So the answers of one group alone are in memory at a time. A group whose
     /// answers fail, or whose write the store refuses, stands and blocks no other: the next fold
-    /// tries it again. Where a read fails, the groups written before it stay folded, that group
-    /// and those after it stand, and the error is given. The caller runs no catch-up between its
-    /// read of the projections and this call.
+    /// tries it again. At the end, whether or not a group folded, every parted projection forgets
+    /// what it holds of no group and no longer needs ([`Parted::folded`]), so that its memory stays
+    /// bounded where no group folds. Where a read fails, the groups written before it stay folded,
+    /// that group and those after it stand, and the error is given before that end, which the next
+    /// fold gives. The caller runs no catch-up between its read of the projections and this call.
     pub fn fold(
         &mut self,
         clock: &dyn Clock,
@@ -333,6 +348,7 @@ impl Followers {
         let now = clock.now();
         let mut folds = Folds::default();
         let Some(at) = self.at else {
+            self.end_fold();
             folding.folded(now);
             return Ok(folds);
         };
@@ -363,6 +379,7 @@ impl Followers {
             self.forget_group(&folded.group);
             folds.folded.push(run);
         }
+        self.end_fold();
         folding.folded(now);
         Ok(folds)
     }
