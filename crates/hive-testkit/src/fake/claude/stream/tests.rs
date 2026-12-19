@@ -697,8 +697,8 @@ fn the_program_takes_the_stream_of_input_and_answers_a_request_at_once() {
             "result/success"
         ]
     );
-    // An answer to the request of the session is read and taken as nothing, and a request that
-    // the harness does not know is answered with an error at once.
+    // An answer to the request of the session is taken, and changes nothing where no step waits
+    // for it, and a request that the harness does not know is answered with an error at once.
     let asked = first[3]["request_id"]
         .as_str()
         .unwrap_or_else(|| panic!("the request has no id: {}", first[3]));
@@ -755,6 +755,97 @@ fn the_program_takes_the_stream_of_input_and_answers_a_request_at_once() {
         ),
         "the interrupt was not answered, or not taken: the session should answer it and end"
     );
+}
+
+#[test]
+fn the_program_takes_the_answer_to_a_permission_that_its_session_waits_for() {
+    let script = of_claude(vec![
+        (0, Step::Start { resumed_from: None }),
+        (
+            0,
+            Step::Prompt {
+                text: "Push the branch.".into(),
+                nobody: false,
+            },
+        ),
+        (
+            1000,
+            Step::Permission {
+                id: "coordinator.t1".into(),
+                tool: "Bash".into(),
+                input: "git push".into(),
+            },
+        ),
+        (1000, Step::Await(Awaited::Answer)),
+        (
+            1500,
+            Step::Tool {
+                id: "coordinator.t1".into(),
+                name: "Bash".into(),
+                input: "git push".into(),
+                takes_ms: 500,
+                ends: ToolEnd::Result {
+                    text: "Pushed.".into(),
+                },
+            },
+        ),
+        (2500, Step::Stop),
+        (3000, Step::End { exit: 0 }),
+    ]);
+    for (behavior, rest_kinds, error) in [
+        ("allow", vec!["assistant", "user", "result/success"], false),
+        (
+            "deny",
+            vec![
+                "system/permission_denied",
+                "assistant",
+                "user",
+                "result/success",
+            ],
+            true,
+        ),
+    ] {
+        let scratch = Scratch::new();
+        let folder = harness(&scratch, &script);
+        let home = folder.installed().folder().as_os_str().to_owned();
+        let vars: Vec<(&str, OsString)> = vec![(HOME, home), (DIALECT, HARNESS.into())];
+        let mut process = Process::start(HEADLESS, &vars);
+        let first: Vec<Value> = (0..3)
+            .map(|_| {
+                let line = process.line();
+                serde_json::from_str(&line)
+                    .unwrap_or_else(|error| panic!("{line:?} is no JSON: {error}"))
+            })
+            .collect();
+        assert_eq!(kinds(&first), ["system/init", "user", "control_request"]);
+        let answer = json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": first[2]["request_id"],
+                "response": { "behavior": behavior, "updatedInput": {} },
+            },
+        });
+        process.send(&answer.to_string());
+        let (rest, code) = process.rest();
+        let rest: Vec<Value> = rest
+            .iter()
+            .map(|line| serde_json::from_str(line).expect("a line of the stream is JSON"))
+            .collect();
+        let result = rest
+            .iter()
+            .find(|line| line["type"] == "user")
+            .map(|line| line["message"]["content"][0]["is_error"].clone());
+        assert_eq!(
+            (kinds(&rest), result, code),
+            (
+                rest_kinds.iter().map(|kind| (*kind).to_owned()).collect(),
+                Some(json!(error)),
+                0
+            ),
+            "the answer {behavior} was not taken as the decision of the permission that the session waited for: look at takes in crates/hive-testkit/src/fake/claude/stream/input.rs"
+        );
+    }
 }
 
 #[test]

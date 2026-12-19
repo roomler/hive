@@ -14,9 +14,13 @@
 //! - `control_request` of another subtype, with a `request_id`: it answers at once with a
 //!   `control_response` `error` under the same `request_id`, and takes nothing.
 //! - `control_response`, `success` or `error`, under the `request_id` of a request that the
-//!   session wrote and that no answer has come to yet: it takes nothing. A `success` holds a
-//!   `behavior`, `allow` or `deny`, and an `error` its text. The plan of the scenario places what
-//!   the harness decides of it (the doc of [`crate::fake::script::Step::Permission`]).
+//!   session wrote and that no answer has come to yet. A `success` holds a `behavior`, `allow` or
+//!   `deny`, and an `error` its text. A `success` to a permission is taken as the answer to it,
+//!   under the `tool_use_id` of its call ([`Came::Answered`]): the step that waits for it says it
+//!   as the harness's decision, and where no step waits for it, as where the plan of the scenario
+//!   places the decision (the doc of [`crate::fake::script::Step::Permission`]), it is kept and
+//!   changes nothing. A `success` to a question, and an `error`, are taken as nothing. The
+//!   answer closes its request either way.
 //! - a stop or the end of the workers in the kit's own form ([`crate::fake::native`]): it takes
 //!   it, as the dialect of Claude Code does. The kit stops a session and ends its workers so. A
 //!   follow-up or an interrupt of the kit's own form is refused: Hive writes them in the stream.
@@ -30,7 +34,7 @@
 //!
 //! Every line is in the journal of the process, whatever the session takes of it.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 
 use serde_json::{Map, Value, json};
@@ -38,13 +42,20 @@ use serde_json::{Map, Value, json};
 use super::super::Claude;
 use crate::fake::dialect::Dialect;
 use crate::fake::engine::Came;
+use crate::fake::script::Decision;
 
 /// The subtype of the request to interrupt the turn.
 pub const INTERRUPT: &str = "interrupt";
 
+/// The requests that the session wrote and that no answer has come to yet: the `request_id` of
+/// each, with the `tool_use_id` of the call where it asks for a permission, and `None` where it
+/// asks a question.
+pub type Open = Mutex<BTreeMap<String, Option<String>>>;
+
 /// What the session takes of one line on its standard input, or `None`. A line that [`refuses`]
-/// refuses is taken as nothing.
-pub fn takes(line: &[u8]) -> Option<Came> {
+/// refuses is taken as nothing. An answer that it takes closes the request that it answers in
+/// `open`.
+pub fn takes(line: &[u8], open: &Open) -> Option<Came> {
     let object = object(line)?;
     match object.get("type").and_then(Value::as_str) {
         Some("user") => prompt(&object).ok().map(Came::FollowUp),
@@ -52,15 +63,26 @@ pub fn takes(line: &[u8]) -> Option<Came> {
             request(&object).ok()?;
             (subtype(&object) == Some(INTERRUPT)).then_some(Came::Interrupt)
         }
+        Some("control_response") => {
+            let (request, verdict) = answer(&object, open).ok()?;
+            let call = open
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&request)
+                .flatten();
+            Some(Came::Answered {
+                id: call?,
+                verdict: verdict?,
+            })
+        }
         Some(_) => None,
         None => kits(line),
     }
 }
 
 /// Why the session refuses one line on its standard input, or `None` for a line that it reads. An
-/// answer that it reads closes the request that it answers in `open`, the ids of the requests
-/// that the session wrote and that no answer has come to yet.
-pub fn refuses(line: &[u8], open: &Mutex<BTreeSet<String>>) -> Option<String> {
+/// answer is read only to a request in `open`, which it leaves open: [`takes`] closes it.
+pub fn refuses(line: &[u8], open: &Open) -> Option<String> {
     let Some(object) = object(line) else {
         return Some("it is no JSON object".into());
     };
@@ -144,26 +166,30 @@ fn request(object: &Map<String, Value>) -> Result<(), String> {
     Ok(())
 }
 
-/// An answer of Hive to a request of the session, or why it is none, and the request that it
-/// answers closed in `open`.
-fn answer(object: &Map<String, Value>, open: &Mutex<BTreeSet<String>>) -> Result<(), String> {
+/// An answer of Hive to a request of the session in `open`, or why it is none: the `request_id`
+/// of the request, with the decision of a `success` and `None` for an `error`.
+fn answer(object: &Map<String, Value>, open: &Open) -> Result<(String, Option<Decision>), String> {
     let Some(response) = object.get("response").and_then(Value::as_object) else {
         return Err("a `control_response` without its `response`".into());
     };
     let Some(id) = response.get("request_id").and_then(Value::as_str) else {
         return Err("a `control_response` without the `request_id` of the request".into());
     };
-    match response.get("subtype").and_then(Value::as_str) {
+    let verdict = match response.get("subtype").and_then(Value::as_str) {
         Some("success") => {
             let behavior = response
                 .get("response")
                 .and_then(|decided| decided.get("behavior"))
                 .and_then(Value::as_str);
-            if !matches!(behavior, Some("allow" | "deny")) {
-                return Err(format!(
-                    "a `control_response` `success` to `{id}` whose `behavior` is not `allow` or \
-                     `deny`"
-                ));
+            match behavior {
+                Some("allow") => Some(Decision::Allow),
+                Some("deny") => Some(Decision::Deny),
+                _ => {
+                    return Err(format!(
+                        "a `control_response` `success` to `{id}` whose `behavior` is not \
+                         `allow` or `deny`"
+                    ));
+                }
             }
         }
         Some("error") => {
@@ -172,24 +198,25 @@ fn answer(object: &Map<String, Value>, open: &Mutex<BTreeSet<String>>) -> Result
                     "a `control_response` `error` to `{id}` without its `error`"
                 ));
             }
+            None
         }
         _ => {
             return Err(format!(
                 "a `control_response` to `{id}` whose `subtype` is not `success` or `error`"
             ));
         }
-    }
+    };
     if !open
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .remove(id)
+        .contains_key(id)
     {
         return Err(format!(
             "a `control_response` to `{id}`, which is no request of the session that waits for \
              its answer"
         ));
     }
-    Ok(())
+    Ok((id.to_owned(), verdict))
 }
 
 /// The text of a user message: its content where that is a text, or its blocks of text, each on a
@@ -253,7 +280,7 @@ mod tests {
     }
 
     /// No request open.
-    fn none_open() -> Mutex<BTreeSet<String>> {
+    fn none_open() -> Open {
         Mutex::default()
     }
 
@@ -271,7 +298,7 @@ mod tests {
 
     /// Holds that `line` is refused, for a reason that holds `says`, and is taken as nothing and
     /// answered by no line.
-    fn refused(line: &[u8], open: &Mutex<BTreeSet<String>>, says: &str) {
+    fn refused(line: &[u8], open: &Open, says: &str) {
         let shown = String::from_utf8_lossy(line);
         let why = refuses(line, open).unwrap_or_else(|| {
             panic!(
@@ -283,7 +310,7 @@ mod tests {
             "{shown} is refused as {why:?}, which does not say {says:?}"
         );
         assert_eq!(
-            (takes(line), replies(line)),
+            (takes(line, open), replies(line)),
             (None, None),
             "{shown} is taken or answered"
         );
@@ -301,7 +328,7 @@ mod tests {
             (user("user", blocks), "Add the tests.\nThen run them."),
         ] {
             assert_eq!(
-                (refuses(&line, &none_open()), takes(&line)),
+                (refuses(&line, &none_open()), takes(&line, &none_open())),
                 (None, Some(Came::FollowUp(came.into()))),
                 "{} is taken otherwise: look at prompt in crates/hive-testkit/src/fake/claude/stream/input.rs",
                 String::from_utf8_lossy(&line)
@@ -335,7 +362,7 @@ mod tests {
     fn an_interrupt_is_taken_and_answered_at_once_under_its_id() {
         let line = request(INTERRUPT);
         assert_eq!(refuses(&line, &none_open()), None);
-        assert_eq!(takes(&line), Some(Came::Interrupt));
+        assert_eq!(takes(&line, &none_open()), Some(Came::Interrupt));
         assert_eq!(
             reply(&line),
             json!({
@@ -371,7 +398,10 @@ mod tests {
     #[test]
     fn another_request_is_answered_with_an_error_and_taken_as_nothing() {
         let line = request("set_model");
-        assert_eq!((refuses(&line, &none_open()), takes(&line)), (None, None));
+        assert_eq!(
+            (refuses(&line, &none_open()), takes(&line, &none_open())),
+            (None, None)
+        );
         let answer = reply(&line);
         assert_eq!(
             (
@@ -390,8 +420,13 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_to_an_open_request_is_read_once_and_taken_as_nothing() {
-        let open = Mutex::new(BTreeSet::from(["req-2".to_owned(), "req-3".to_owned()]));
+    fn an_answer_to_a_permission_is_taken_under_its_call_once_and_another_answer_as_nothing() {
+        let open = Mutex::new(BTreeMap::from([
+            ("req-2".to_owned(), Some("toolu_1".to_owned())),
+            ("req-3".to_owned(), Some("toolu_2".to_owned())),
+            ("req-4".to_owned(), None),
+            ("req-5".to_owned(), Some("toolu_3".to_owned())),
+        ]));
         let allowed = answer(
             "req-2",
             "success",
@@ -400,12 +435,39 @@ mod tests {
                 json!({ "behavior": "allow", "updatedInput": {} }),
             ),
         );
-        let failed = answer("req-3", "error", ("error", json!("Hive stopped.")));
-        for line in [&allowed, &failed] {
+        let denied = answer(
+            "req-3",
+            "success",
+            (
+                "response",
+                json!({ "behavior": "deny", "message": "Not on the main branch." }),
+            ),
+        );
+        let to_question = answer(
+            "req-4",
+            "success",
+            (
+                "response",
+                json!({ "behavior": "allow", "updatedInput": {} }),
+            ),
+        );
+        let failed = answer("req-5", "error", ("error", json!("Hive stopped.")));
+        let answered = |id: &str, verdict| {
+            Some(Came::Answered {
+                id: id.to_owned(),
+                verdict,
+            })
+        };
+        for (line, came) in [
+            (&allowed, answered("toolu_1", Decision::Allow)),
+            (&denied, answered("toolu_2", Decision::Deny)),
+            (&to_question, None),
+            (&failed, None),
+        ] {
             assert_eq!(
-                (refuses(line, &open), takes(line), replies(line)),
-                (None, None, None),
-                "{} is not read as an answer: look at answer in crates/hive-testkit/src/fake/claude/stream/input.rs",
+                (refuses(line, &open), takes(line, &open), replies(line)),
+                (None, came, None),
+                "{} is not taken as its answer: look at takes in crates/hive-testkit/src/fake/claude/stream/input.rs",
                 String::from_utf8_lossy(line)
             );
         }
@@ -420,7 +482,10 @@ mod tests {
 
     #[test]
     fn an_answer_to_no_open_request_or_of_another_shape_is_refused() {
-        let open = Mutex::new(BTreeSet::from(["req-2".to_owned()]));
+        let open = Mutex::new(BTreeMap::from([(
+            "req-2".to_owned(),
+            Some("toolu_1".to_owned()),
+        )]));
         let allow = (
             "response",
             json!({ "behavior": "allow", "updatedInput": {} }),
@@ -464,7 +529,7 @@ mod tests {
         assert_eq!(
             open.lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .iter()
+                .keys()
                 .collect::<Vec<_>>(),
             ["req-2"],
             "a refused answer closed its request"
@@ -493,7 +558,7 @@ mod tests {
             assert_eq!(
                 (
                     refuses(line.as_bytes(), &open),
-                    takes(line.as_bytes()),
+                    takes(line.as_bytes(), &open),
                     replies(line.as_bytes())
                 ),
                 (None, Some(came), None),
