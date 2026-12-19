@@ -222,7 +222,10 @@ jobs:
     # the documentation, and took 24 to 29 minutes in the runs of 2026-12-19. In four runs of the
     # merge queue it passed every test and was then stopped at 30 minutes in the step of the
     # examples. Running the examples in a job of their own is the cure at the root, and is a later
-    # change. A limit of 45 minutes still stops a run that hangs.
+    # change. A limit of 45 minutes still stops a run that hangs. In the merge queue the last shard
+    # of Linux and Windows also builds and runs the tests of the start at logon. That shard took 17
+    # minutes, and the tests about five and a half more on Windows in a try, well inside 45, so it
+    # needs no limit of its own.
     timeout-minutes: ${{ matrix.system == 'macos-arm64' && 60 || 45 }}
     steps:
       - name: Check out the change
@@ -325,6 +328,59 @@ jobs:
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/browsers
         run: just ui-ends chromium
+      # The tests of the start at logon register an entry with the system, so they run in the merge
+      # queue alone, in the last shard of each system, after everything else of the job. The three
+      # steps before them ready the system and say what it offers; docs/testing.md says more.
+      # On Linux the runner's user has no session of logon and so no manager of its own: lingering
+      # starts one, and XDG_RUNTIME_DIR names its folder for `systemctl --user` in the steps after.
+      - name: Ready the start at logon on Linux, a manager of the runner's user that lingers
+        if: github.event_name == 'merge_group' && matrix.shard == matrix.shards && runner.os == 'Linux'
+        run: |
+          user=$(id -un)
+          folder="/run/user/$(id -u)"
+          sudo loginctl enable-linger "$user"
+          for _ in $(seq 60); do
+            [ -S "$folder/systemd/private" ] && break
+            sleep 1
+          done
+          loginctl show-user "$user" --property=Linger --property=State
+          XDG_RUNTIME_DIR="$folder" systemctl --user show-environment > /dev/null
+          echo "The manager of $user answers in $folder."
+          echo "XDG_RUNTIME_DIR=$folder" >> "$GITHUB_ENV"
+      # An agent of launchd is registered in the domain of the user's session of logon, which a
+      # runner of macOS has while its user is logged on.
+      - name: Ready the start at logon on macOS, the domain of the runner's session answers
+        if: github.event_name == 'merge_group' && matrix.shard == matrix.shards && runner.os == 'macOS'
+        run: |
+          domain="gui/$(id -u)"
+          launchctl print "$domain" > "$RUNNER_TEMP/domain.txt"
+          head -n 12 "$RUNNER_TEMP/domain.txt"
+          echo "The domain $domain answers."
+      # A task of the Task Scheduler that starts at logon runs in the user's session of logon. The
+      # step says in which session, and with which kind of logon, the runner's process runs.
+      - name: Ready the start at logon on Windows, the session of the runner's process
+        if: github.event_name == 'merge_group' && matrix.shard == matrix.shards && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $session = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+          "The runner's process runs in session $session."
+          $kinds = @{ 'S-1-5-2' = 'network'; 'S-1-5-3' = 'batch'; 'S-1-5-4' = 'interactive'; 'S-1-5-6' = 'service'; 'S-1-2-1' = 'console' }
+          $groups = whoami /groups /fo csv | ConvertFrom-Csv
+          $groups | Where-Object { $kinds.ContainsKey($_.SID) } | ForEach-Object { "Its logon is of the kind $($kinds[$_.SID]) ($($_.SID))." }
+          whoami
+      - name: The tests of the start at logon
+        if: github.event_name == 'merge_group' && matrix.shard == matrix.shards
+        env:
+          HIVE_LOGON_TESTS: "1"
+        # The test target `setup` comes with block B22. Where the commit has none, its run is passed
+        # over and said, and the step runs it from the first commit that has it.
+        run: |
+          cargo test --locked -p hive --test daemon -- logon
+          if [ -f crates/hive/tests/setup/main.rs ]; then
+            cargo test --locked -p hive --test setup -- logon
+          else
+            echo "This commit has no test target setup, so its tests of the start at logon do not run."
+          fi
 
   coverage:
     name: coverage
