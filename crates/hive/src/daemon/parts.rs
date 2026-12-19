@@ -10,24 +10,28 @@
 //! `Serve` that names it, and a route that no `Serve` names `501 not_built`, as before. A
 //! `Serve` is given the state of the daemon and the actor of the request, and answers whole or
 //! with a command that runs on the writer of the store and is answered `202` once it is kept
-//! (`served.rs`). A part is given the writer of the store and the clock of the daemon at its start
-//! ([`With`]). The block that adds the first line of [`serves`] names its resource in
-//! `GET /v1/installation`.
+//! (`served.rs`). A part is given at its start the writer of the store, the clock of the daemon,
+//! the port of the daemon and its log ([`With`]). The block that adds the first line of [`serves`]
+//! names its resource in `GET /v1/installation`.
 //!
 //! This file becomes a shared path of the ownership map, by a contract change in the name of B01
 //! once this block merges: a block adds the lines that name its own part or its own resource, and
 //! changes no other line. In phase 1 it names the parts of phase 1 that run in the daemon: the
-//! receiver of telemetry ([`receivers`]) and the importer of transcripts of block B13, which add
-//! their lines. The drain of the spool is no part: the server runs it on a thread of its own once
-//! it serves (`listen.rs`, The start).
+//! receiver of telemetry ([`receivers`]), the export of telemetry of block B21 (`export.rs`) and
+//! the importer of transcripts of block B13, which add their lines. The drain of the spool is no
+//! part: the server runs it on a thread of its own once it serves (`listen.rs`, The start).
 
 use std::io;
 use std::sync::Arc;
 
 use hive_api::contract::resource::Resource;
 use hive_api::server::Asking;
+use hive_api::server::read::World;
 use hive_core::clock::Clock;
+use hive_core::cost::PriceTable;
+use hive_store::contract::Reader;
 
+use super::live::Watch;
 use super::served::{Reply, Serving, Write};
 use super::telemetry::Receiver;
 
@@ -42,6 +46,34 @@ pub struct With<'a> {
     pub writer: &'a Arc<dyn Write>,
     /// The clock of the daemon.
     pub clock: &'a Arc<dyn Clock>,
+    /// The port on which the daemon serves.
+    pub port: u16,
+    /// The log, as a part reads it beside the hub ([`Log`]).
+    pub log: &'a dyn Log,
+}
+
+/// The log of the daemon as a part reads it beside the hub: on a reader of its own, woken as the
+/// log grows, and with what the daemon knows of its installation at the start of the part.
+pub trait Log: Sync {
+    /// A reader of the log of its own, which no other part shares.
+    fn reader(&self) -> io::Result<Box<dyn Reader>>;
+
+    /// A watch of the growth of the log and of the stop of the daemon.
+    fn watch(&self) -> Watch;
+
+    /// What the daemon knows of its installation now.
+    fn known(&self) -> Known;
+}
+
+/// What the daemon knows of its installation at one time ([`Log::known`]).
+#[derive(Clone, Debug)]
+pub struct Known {
+    /// The zone of the installation, as its facts name it.
+    pub zone: String,
+    /// The price table by which the projection of cost counts.
+    pub prices: PriceTable,
+    /// What the files of the person say: the project tree and the names of the nodes among it.
+    pub world: World,
 }
 
 /// A part that runs in the daemon, beside the server.
@@ -69,7 +101,7 @@ pub trait Serve: Send + Sync {
 
 /// The parts of the daemon, in the order of their starts.
 pub fn parts() -> Vec<Box<dyn Part>> {
-    Vec::new()
+    vec![Box::new(super::export::Export::default())]
 }
 
 /// The crates that serve resources beside the server of phase 1.
