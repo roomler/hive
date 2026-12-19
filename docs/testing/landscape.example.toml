@@ -1,5 +1,5 @@
 # A test landscape, with invented names. The real one is kept under ~/.hive/landscapes/test.toml,
-# and its names never enter the repository. `just nodes-check` will read it; the page docs/testing.md
+# and its names never enter the repository. `just nodes-check` reads it; the page docs/testing.md
 # says how a node is named, tagged and switched on.
 
 [carrier]

@@ -215,3 +215,15 @@ release-sample $HIVE_SAMPLE_OUT:
 release-upgrade $HIVE_RELEASE_CHECK $HIVE_UPGRADE_BEFORE $HIVE_UPGRADE_SAMPLE:
     cargo build --locked -p hive-testkit --bin hive-fake-harness
     cargo test --locked -p hive --test release -- upgrade:: --test-threads=1
+
+# The check of the nodes, block B25's. It reaches the real nodes of the test landscape through the carrier's
+# command line, and each node fetches the release over its own network, so no test and no check of CI runs it.
+
+# The selftest on the nodes of the test landscape of the home, side by side, for the cells of a block or of a phase,
+# phase 1 where neither is given: `just nodes-check B25`, `just nodes-check --phase 1`. The program hive-nodes-check of
+# the test kit says its words. It writes the results under the home and prints the table. Its exit code: 0 where every
+# node asked passed and one ran, 1 where a node failed or was refused or none ran, 2 where the words do not read, and 3
+# where the publishing step refused the table. A block that names no cell passes at once.
+[doc("The selftest across the test landscape of the home, for a block or a phase: `just nodes-check B25`, `just nodes-check --phase 1`. Reaches real nodes: needs cargo, the carrier's command line and the network.")]
+nodes-check *words:
+    cargo run --locked --package hive-testkit --bin hive-nodes-check -- {{ words }}
