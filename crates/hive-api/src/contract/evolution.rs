@@ -15,6 +15,7 @@ use schemars::{JsonSchema, SchemaGenerator};
 use serde_json::{Map, Value};
 
 use hive_core::account::{Account, Limit};
+use hive_core::decider::Decider;
 use hive_core::event::Event;
 use hive_core::event::placement::Decided;
 use hive_core::spine::{Agent, Project, Run, Session};
@@ -30,14 +31,14 @@ fn schema<T: JsonSchema>(generator: &mut SchemaGenerator) -> schemars::Schema {
 
 /// The roots of `hive-core`: the event, whose schema reaches most leaf types that an event
 /// carries, the records of the spine, of an account and of a task, which no event carries whole,
-/// and the data of a kind that a view embeds whole, which the schema of the event writes under the
-/// name of the kind.
+/// the data of a kind that a view embeds whole, which the schema of the event writes under the
+/// name of the kind, and the decider of an answer, which the inbox embeds whole.
 fn core_roots() -> Vec<(&'static str, SchemaFn)> {
     macro_rules! roots {
         ($($ty:ty),*) => { vec![$((std::any::type_name::<$ty>(), schema::<$ty> as SchemaFn)),*] };
     }
     roots!(
-        Event, Project, Run, Agent, Session, Account, Limit, Decided, Task
+        Event, Project, Run, Agent, Session, Account, Limit, Decided, Task, Decider
     )
 }
 

@@ -88,6 +88,7 @@ use std::time::Duration as Wait;
 use serde::Serialize;
 use serde_json::value::RawValue;
 
+use hive_api::contract::command::{self, COMMAND, command_id};
 use hive_api::contract::cost::{self, CostBy, CostKey, CostTable};
 use hive_api::contract::cursor::{AnyUuid, Cursor};
 use hive_api::contract::door::{
@@ -96,15 +97,16 @@ use hive_api::contract::door::{
 };
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::findings::FindingView;
+use hive_api::contract::inbox::{InboxItemView, RuleView};
 use hive_api::contract::live::{
     ALIVE_AFTER_MS, CONTENT_TYPE, CUT_OFF_MS, CaughtUp, EventItem, EventPage, Frame, Narrowing,
     Reset, ResetReason, STREAMS_MOST, start_after,
 };
 use hive_api::contract::proof::{ProofKey, proof_header};
 use hive_api::contract::query::{
-    self, AgentsQuery, CostQuery, EventsQuery, FindingsQuery, FromPairs, LiveQuery, MarkedQuery,
-    NoQuery, Paging, PlacementsQuery, ProjectSet, ProjectsQuery, RouterSessionsQuery, RunsQuery,
-    SessionsQuery, TasksQuery,
+    self, AgentsQuery, CostQuery, EventsQuery, FindingsQuery, FromPairs, InboxQuery, LiveQuery,
+    MarkedQuery, NoQuery, Paging, PlacementsQuery, ProjectSet, ProjectsQuery, RouterSessionsQuery,
+    RunsQuery, SessionsQuery, TasksQuery,
 };
 use hive_api::contract::resource::Resource;
 use hive_api::contract::router::{RouterDecision, RouterSessionView, WorkerDecision};
@@ -116,13 +118,16 @@ use hive_api::contract::views::{
 };
 use hive_api::contract::{MAJOR, REVISION};
 use hive_core::actor::Actor;
-use hive_core::event::{Data, ReadEvent, Stated, task};
+use hive_core::event::{Data, EventId, ReadEvent, Stated, task};
 use hive_core::id::{AgentId, NodeId, ProjectId, RunId, SessionId};
+use hive_core::needs::NeedsYouId;
 use hive_core::placement::PlacementFields;
 use hive_core::spine::Project;
 use hive_core::task::{ChecklistItem, ChecklistItemSpec, Task, TaskFields, TaskId, TaskStatus};
 
 use super::golden::{Checkpoint, GoldenLog, LogError};
+
+pub mod inbox;
 use super::http::{self, Body, Framing, JSON, Then, Unread};
 
 /// The most connections that the mock holds at once, its streams among them. It closes one more
@@ -180,10 +185,16 @@ pub struct Options {
     /// The resources that it does not serve, as a server that is not built that far: it leaves
     /// them out of `serves` of `GET /v1/installation` and answers each of their routes
     /// `501 not_built` after the door, before its query and its body. None, unless a test of the
-    /// check names some. A resource of a later phase whose routes are built, `secrets`, is never
-    /// served: the mock is a server with the switch of phase 2 off.
+    /// check names some. Of the resources of a later phase whose routes are built, it serves those
+    /// of [`LATER`], the inbox, and never `secrets`: a server built that far.
     pub without: Vec<Resource>,
 }
+
+/// The resources of a later phase that the mock serves, as a server whose switch of phase 2 is on
+/// and that is built as far as the inbox and not the vault: the inbox, whose commands it answers
+/// from its log ([`inbox`]). The vault (`secrets`) it serves not, and answers its routes
+/// `501 not_built`.
+pub const LATER: &[Resource] = &[Resource::Inbox];
 
 /// How the mock writes what the contract leaves to each server. Each way is right, and a client
 /// reads all of them alike.
@@ -624,6 +635,9 @@ struct State {
     accepted: u64,
     /// The streams whose client ended them by a close and not by a reset, at the least.
     closed_streams: u64,
+    /// What it answered to each command, by the id of the command, with the route, the item and
+    /// the body that it was asked with ([`inbox`]).
+    commands: BTreeMap<AnyUuid, (Vec<u8>, Result<String, Problem>)>,
     /// When the mock notices that the client of a stream is gone, as a test sets it.
     #[cfg(test)]
     notice: Notice,
@@ -779,6 +793,7 @@ impl Shared {
                 connected: 0,
                 accepted: 0,
                 closed_streams: 0,
+                commands: BTreeMap::new(),
                 #[cfg(test)]
                 notice: Notice::AtOnce,
                 #[cfg(test)]
@@ -1051,7 +1066,7 @@ impl Shared {
         let cursor = self.cursor(checkpoint.after);
         let now = checkpoint.at;
         let views = &checkpoint.views;
-        if self.without.contains(&ask.route.resource) || ask.route.resource.phase() != Some(1) {
+        if !self.serves(ask.route.resource) {
             return Err(Problem::new(
                 ErrorCode::NotBuilt,
                 format!(
@@ -1078,9 +1093,7 @@ impl Shared {
                         zone: facts.zone.clone(),
                         serves: Resource::ALL
                             .into_iter()
-                            .filter(|resource| {
-                                resource.phase() == Some(1) && !self.without.contains(resource)
-                            })
+                            .filter(|resource| self.serves(*resource))
                             .collect(),
                         reserved: Resource::ALL
                             .into_iter()
@@ -1381,6 +1394,108 @@ impl Shared {
                 })?;
                 json(200, &page)
             }
+            "inbox.list" => {
+                let query: InboxQuery = ask.query()?;
+                ask.no_body()?;
+                let set = expand(query.project.as_ref(), views)?;
+                let items: Vec<InboxItemView> = inbox::listed(self.inbox(checkpoint))
+                    .into_iter()
+                    .filter(|view| {
+                        view.project
+                            .map_or(set.is_none(), |project| within(set.as_ref(), project))
+                            && query.run.is_none_or(|run| view.run == Some(run))
+                    })
+                    .collect();
+                let page = self.page(checkpoint, set, items, &query.paging, |view| {
+                    Place::oldest_first(Some(inbox::order_key(view)), view.item)
+                })?;
+                json(200, &page)
+            }
+            "inbox.rules" => {
+                let query: ProjectsQuery = ask.query()?;
+                ask.no_body()?;
+                let set = expand(query.project.as_ref(), views)?;
+                json(200, &self.whole::<RuleView>(checkpoint, set, Vec::new()))
+            }
+            "inbox.get" => {
+                let id: NeedsYouId =
+                    path_value(&ask.params, "item").map_err(|why| why.problem())?;
+                ask.query::<NoQuery>()?;
+                ask.no_body()?;
+                let view = self
+                    .inbox(checkpoint)
+                    .into_iter()
+                    .find(|view| view.item == id)
+                    .ok_or_else(|| not_found("item"))?;
+                json(200, &one(&cursor, now, view))
+            }
+            "inbox.answer" | "inbox.defer" => {
+                let id: NeedsYouId =
+                    path_value(&ask.params, "item").map_err(|why| why.problem())?;
+                ask.query::<NoQuery>()?;
+                let bytes = ask.body.bytes();
+                let command = if ask.route.id == "inbox.answer" {
+                    inbox::Command::Answer(read_body(&bytes)?)
+                } else {
+                    inbox::Command::Defer(read_body(&bytes)?)
+                };
+                let commanded = ask
+                    .headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(COMMAND))
+                    .and_then(|(_, value)| command_id(value))
+                    .ok_or_else(|| {
+                        Problem::new(
+                            ErrorCode::BadParameter,
+                            "A command carries the header Hive-Command: a UUID of version 7 that its client made for it.",
+                        )
+                    })?;
+                let items = self.inbox(checkpoint);
+                let item = items
+                    .iter()
+                    .find(|view| view.item == id)
+                    .ok_or_else(|| not_found("item"))?;
+                let asked = [
+                    ask.route.id.as_bytes(),
+                    b"\n",
+                    id.to_string().as_bytes(),
+                    b"\n",
+                    &bytes,
+                ]
+                .concat();
+                let kept = self.lock().commands.get(&commanded).cloned();
+                let decided = match kept {
+                    Some((before, decided)) if before == asked => decided,
+                    Some(_) => Err(Problem::new(
+                        ErrorCode::CommandConflict,
+                        "The id of this command names another command: make a new id for a new command.",
+                    )),
+                    None => {
+                        let decided = match inbox::refused(item, &command, actor.as_ref(), now) {
+                            Some(problem) => Err(problem),
+                            None => {
+                                let event: EventId =
+                                    commanded.0.to_string().parse().map_err(|_| {
+                                        Problem::new(ErrorCode::Internal, "the event of a command")
+                                    })?;
+                                let accepted = command::Accepted {
+                                    command: commanded,
+                                    event,
+                                    cursor: cursor.clone(),
+                                };
+                                serde_json::to_string(&accepted).map_err(|_| {
+                                    Problem::new(ErrorCode::Internal, "the answer of a command")
+                                })
+                            }
+                        };
+                        self.lock()
+                            .commands
+                            .insert(commanded, (asked, decided.clone()));
+                        decided
+                    }
+                };
+                decided.map(|text| Reply::Json(202, text))
+            }
             "events.list" => {
                 let query: EventsQuery = ask.query()?;
                 ask.no_body()?;
@@ -1446,6 +1561,24 @@ impl Shared {
                 format!("The mock server serves no route {other}: add it to serve.rs."),
             )),
         }
+    }
+
+    /// Whether it serves `resource`: every resource of phase 1 and those of [`LATER`], less those
+    /// of [`Options::without`].
+    fn serves(&self, resource: Resource) -> bool {
+        (resource.phase() == Some(1) || LATER.contains(&resource))
+            && !self.without.contains(&resource)
+    }
+
+    /// Every needs-you item of the log at `checkpoint` ([`inbox::items`]).
+    fn inbox(&self, checkpoint: &Checkpoint) -> Vec<InboxItemView> {
+        inbox::items(
+            &self.log.texts,
+            &self.taken,
+            checkpoint.after,
+            &checkpoint.views,
+            checkpoint.at,
+        )
     }
 
     /// The refusal of a cursor that is not of this log, or of a position not released.

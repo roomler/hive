@@ -58,7 +58,8 @@ pub enum Resource {
     Findings,
     /// The tasks of the runs: those that Hive keeps, and those mirrored from a harness's own list.
     Tasks,
-    /// Reserved: the inbox of needs-you items, with answers (phase 2).
+    /// The inbox of needs-you items, with answers and standing rules (phase 2): built, and served
+    /// behind the switch of phase 2.
     Inbox,
     /// Reserved: schedules (phase 3).
     Schedules,
@@ -142,9 +143,10 @@ impl Resource {
     }
 
     /// Whether this build holds the routes of the resource: every resource of phase 1, and those of
-    /// later phases that are built behind the switch of their phase, `secrets` of phase 2.
+    /// later phases that are built behind the switch of their phase, `inbox` and `secrets` of
+    /// phase 2.
     pub fn built(self) -> bool {
-        self.phase() == Some(1) || matches!(self, Self::Secrets)
+        self.phase() == Some(1) || matches!(self, Self::Inbox | Self::Secrets)
     }
 
     /// Whether the resource is reserved: named now, served by a later phase, and with no route in
@@ -248,13 +250,13 @@ mod tests {
             .filter(|r| r.reserved())
             .map(|r| r.name())
             .collect();
-        assert_eq!(reserved, ["inbox", "schedules", "proposals", "search"]);
+        assert_eq!(reserved, ["schedules", "proposals", "search"]);
         let later_and_built: Vec<&str> = Resource::ALL
             .iter()
             .filter(|r| r.built() && r.phase().is_some_and(|phase| phase > 1))
             .map(|r| r.name())
             .collect();
-        assert_eq!(later_and_built, ["secrets"]);
+        assert_eq!(later_and_built, ["inbox", "secrets"]);
         assert!(
             !Resource::Other.built(),
             "the name other is built by no build"

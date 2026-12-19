@@ -92,9 +92,10 @@
 //! `installation`, `events`, `codes` and `open`, and each other resource joins the check when the
 //! server names it. The mock serves every resource of phase 1, and leaves out those of
 //! `Options::without`, by which a test of this module shows the check a server that is not built
-//! that far. It serves no resource of a later phase whose routes are built behind the switch of
-//! their phase, `secrets`, as a server with that switch off, so the check holds those routes to
-//! `501 not_built` on it.
+//! that far. Of the resources of a later phase whose routes are built behind the switch of their
+//! phase, it serves the inbox (`LATER` of `serve.rs`) and not `secrets`, as a server with that
+//! switch on that is built as far as the inbox, so the check asks the inbox as any resource that
+//! a server names and holds the routes of `secrets` to `501 not_built` on it.
 //!
 //! A server that leaves a resource out passes the check, so the check alone does not hold that a
 //! server serves what it is built to serve. It says what it left out: [`Asked::unserved`] names
@@ -143,20 +144,19 @@
 //!
 //! # The connections of a run
 //!
-//! A run asks 8,815 requests and streams of the mock, 1,948 of them on the path of the stream. It
-//! asks its requests over a connection that it keeps while the server keeps it (the module doc of
-//! `client.rs`, The connection that a check keeps), and opens a connection of its own for each
-//! stream, for each request whose case frames its body itself, for its first request, and for the
-//! request after each answer that ended its connection. Its first request, `GET /v1/installation`,
-//! says `Connection: close`, as each stream and each request whose case frames its body itself says
-//! it, so that a run holds a server to the close that a request asks for on a plain request as
-//! well: a server that keeps such a connection open stops the check there. It ends the connection
-//! that it keeps, and every stream, with a reset, which leaves no place waiting on either side, and
-//! waits for the server's close after an answer that ends a connection, so that the place that a
-//! closed connection keeps for minutes (`TIME_WAIT`) lies on the server's port. Either way a place
-//! in `TIME_WAIT` holds a port of the machine of both sides of the loopback, and a run that opened
-//! one connection for each request left thousands of them: several runs on one machine at once took
-//! every free port that it had.
+//! A run asks 10,106 requests and streams of the mock. It asks its requests over a connection that
+//! it keeps while the server keeps it (the module doc of `client.rs`, The connection that a check
+//! keeps), and opens a connection of its own for each stream, for each request whose case frames
+//! its body itself, for its first request, and for the request after each answer that ended its
+//! connection. Its first request, `GET /v1/installation`, says `Connection: close`, as each stream
+//! and each request whose case frames its body itself says it, so that a run holds a server to the
+//! close that a request asks for on a plain request as well: a server that keeps such a connection
+//! open stops the check there. It ends the connection that it keeps, and every stream, with a
+//! reset, which leaves no place waiting on either side, and waits for the server's close after an
+//! answer that ends a connection, so that the place that a closed connection keeps for minutes
+//! (`TIME_WAIT`) lies on the server's port. Either way a place in `TIME_WAIT` holds a port of the
+//! machine of both sides of the loopback, and a run that opened one connection for each request
+//! left thousands of them: several runs on one machine at once took every free port that it had.
 //!
 //! Against a server of the seed log that keeps the contract, a run opens at most
 //! [`RUN_CONNECTIONS_MOST`], and one more for each time that it asks for a stream again (below):
@@ -164,13 +164,12 @@
 //! takes. The test of the mock holds what a run sends to it ([`Asked::sent`]) to this bound, as it
 //! holds what a run opens to the next. Against a server that keeps a connection wherever a request
 //! lets it, as the mock does, it opens at most [`KEPT_RUN_CONNECTIONS_MOST`], and one more for each
-//! stream that it asks again. Against the mock it opens 1,906, of which 1,876 ask the path of the
-//! stream.
+//! stream that it asks again. Against the mock it opens 2,111.
 //!
-//! Each bound stands a route above its count. The first, 8,941, stands 126 above 8,815: a list that
+//! Each bound stands a route above its count. The first, 10,232, stands 126 above 10,106: a list that
 //! pages and narrows asks about as many as the route of the router, which asks 126 by a count of
 //! the requests of a run on its path and on the paths near it, 21 of them pages of the walks of its
-//! narrowed lists. The second, 2,032, stands the same 126 above 1,906: a route opens at most one
+//! narrowed lists. The second, 2,237, stands the same 126 above 2,111: a route opens at most one
 //! connection for each request that it asks, where each of its answers ends its connection, though
 //! the route of the router opens 1 against the mock. The route of the findings asks 111 and opens
 //! 1, and the route of the tasks asks 149 and opens 1, by what each adds to the counts of a run, on
@@ -178,7 +177,8 @@
 //! can gain one such route before the test of the mock meets a bound, and the change that gives the
 //! check a route raises each bound by what that route asks and opens, so that it keeps its margin.
 //! A change that makes the seed log longer raises them in the same way, by what the follower and
-//! the walks of the check ask and open more on the longer log.
+//! the walks of the check ask and open more on the longer log. The inbox, with the five events of
+//! its items in the seed log and the cases of its commands, raised the two counts by 917 and 205.
 //!
 //! # The place of an ended stream
 //!
@@ -232,11 +232,12 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use hive_api::contract::command::Accepted;
+use hive_api::contract::command::{Accepted, COMMAND};
 use hive_api::contract::cost::CostTable;
 use hive_api::contract::door::{self, CodeView, Credential, Token};
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::findings::{FindingPage, FindingView};
+use hive_api::contract::inbox::{InboxItemView, InboxPage, RulePage};
 use hive_api::contract::live::{
     self as live, CONTENT_TYPE, CaughtUp, EventItem, EventPage, Frame, LAST_EVENT_ID, Reset,
     ResetReason, STREAMS_MOST,
@@ -244,7 +245,7 @@ use hive_api::contract::live::{
 use hive_api::contract::proof::{NONCE, Nonce, PROOF, ProofKey};
 use hive_api::contract::resource::Resource;
 use hive_api::contract::router::{RouterSessionPage, RouterSessionView};
-use hive_api::contract::routes::{Method, ROUTES, Route};
+use hive_api::contract::routes::{Answer as RouteAnswer, Method, ROUTES, Route};
 use hive_api::contract::secrets::{SecretOne, SecretPage};
 use hive_api::contract::tasks::{TaskPage, TaskView};
 use hive_api::contract::views::{
@@ -268,14 +269,14 @@ const UNKNOWN_CURSOR: &str = "check-unknown.0";
 /// connections of a run"): one for each request and stream, which a server that keeps no
 /// connection takes. It stands a route above what a run asks of the mock, and each route that the
 /// check gains raises it by what that route asks.
-pub const RUN_CONNECTIONS_MOST: u64 = 9_315;
+pub const RUN_CONNECTIONS_MOST: u64 = 10_232;
 
 /// The most connections that one run of the check opens against a server of the seed log that
 /// keeps the contract and keeps a connection wherever a request lets it, as the mock does,
 /// besides those that ask for a stream again (the module doc, "The connections of a run"). It
 /// stands a route above what a run opens against the mock, and each route that the check gains
 /// raises it by what that route opens.
-pub const KEPT_RUN_CONNECTIONS_MOST: u64 = 2_032;
+pub const KEPT_RUN_CONNECTIONS_MOST: u64 = 2_237;
 
 /// How long one run of [`run`] or [`run_asking`] asks: ten minutes, where a run against the mock
 /// takes seconds. When it runs out, the check asks nothing more and stops with what it found and a
@@ -865,6 +866,29 @@ fn allow_of(method: &str, target: &str) -> Option<String> {
         .map(Method::name)
         .collect();
     Some(methods.join(", "))
+}
+
+/// Every needs-you item of the seed log at its last checkpoint, waiting or closed, as the mock
+/// reads them (`serve/inbox.rs`), since the views hold no item.
+pub(super) fn seed_items(seed: &GoldenLog) -> Vec<InboxItemView> {
+    let Some(last) = seed.views.checkpoints.last() else {
+        return Vec::new();
+    };
+    let taken = super::golden::taken(&seed.texts);
+    super::serve::inbox::items(&seed.texts, &taken, last.after, &last.views, last.at)
+}
+
+/// The id of the command that the check names in the example of the command `route`, so that
+/// the answer of the example names it as well: each command its own, by the place of its route in
+/// [`ROUTES`], since a server answers an id that it took for another body `409 command_conflict`.
+/// A route put before a command route in [`ROUTES`] moves the id of that command, and the
+/// example of that route is then written again, as every example is when its answer changes.
+pub fn example_command(route: &str) -> String {
+    let place = ROUTES
+        .iter()
+        .position(|known| known.id == route)
+        .unwrap_or(ROUTES.len());
+    format!("019af463-8f9b-7c00-8abc-{place:012x}")
 }
 
 /// The seed log, as the check reads it from the files of the test kit.
@@ -1894,6 +1918,7 @@ impl Check {
             "router.sessions",
             "findings.list",
             "tasks.list",
+            "inbox.list",
         ] {
             if !self.serves(route) {
                 continue;
@@ -1909,7 +1934,8 @@ impl Check {
                 }
                 "router.sessions" => self.walk::<RouterSessionView>("/v1/router/sessions"),
                 "findings.list" => self.walk::<FindingView>("/v1/findings"),
-                _ => self.walk::<TaskView>("/v1/tasks"),
+                "tasks.list" => self.walk::<TaskView>("/v1/tasks"),
+                _ => self.walk::<InboxItemView>("/v1/inbox"),
             }
         }
     }
@@ -2063,7 +2089,13 @@ impl Check {
             .transpose()
             .map_err(|why| why.to_string())?
             .unwrap_or_default();
-        let passing = self.passing();
+        let mut passing = self.passing();
+        if ROUTES
+            .iter()
+            .any(|known| known.id == route && matches!(known.answer, RouteAnswer::Accepted))
+        {
+            passing.push((COMMAND, example_command(route)));
+        }
         let answer = self.exchange(&request.method, &target, &passing, &bytes)?;
         if route == "events.list" && answer.status == 200 {
             let from = after_in(&target)
@@ -2765,7 +2797,10 @@ pub fn held_to_route(example: &Example) -> Result<(), String> {
         "secrets.list" => through::<SecretPage>(&body),
         "secrets.get" => through::<SecretOne>(&body),
         "secrets.store" | "secrets.rotated" | "secrets.scope" | "secrets.remove"
-        | "secrets.use" => through::<Accepted>(&body),
+        | "secrets.use" | "inbox.answer" | "inbox.defer" => through::<Accepted>(&body),
+        "inbox.list" => through::<InboxPage>(&body),
+        "inbox.get" => through::<One<InboxItemView>>(&body),
+        "inbox.rules" => through::<RulePage>(&body),
         "codes.make" => through::<CodeView>(&body),
         "open.redeem" => through::<Credential>(&body),
         "events.live" => {
@@ -2888,6 +2923,16 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
         target,
         body: None,
     };
+    // The first item that waits in the seed log: the permission that editor-1 asks for.
+    let waiting = seed_log()
+        .ok()
+        .and_then(|log| {
+            seed_items(&log)
+                .into_iter()
+                .find(super::serve::inbox::waits)
+        })
+        .map(|view| view.item.to_string())
+        .unwrap_or_default();
     let post = |target: &str, body: Option<Value>| ExampleRequest {
         method: "POST".to_owned(),
         target: target.to_owned(),
@@ -2968,6 +3013,26 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
         // The tasks of the run ep-7, as the details of a card ask them. The seed log holds no
         // task, so the page is empty.
         ("tasks.list", get(format!("/v1/tasks?run={}", run("ep-7")))),
+        // The inbox, which the mock serves as a server built as far as the inbox: the items that
+        // wait, the rules (the mock holds none), the item of the permission that editor-1 waits
+        // for, and an answer to it and a putting aside of it, each taken.
+        ("inbox.list", get("/v1/inbox".to_owned())),
+        ("inbox.rules", get("/v1/inbox/rules".to_owned())),
+        ("inbox.get", get(format!("/v1/inbox/{waiting}"))),
+        (
+            "inbox.answer",
+            post(
+                &format!("/v1/inbox/{waiting}/answer"),
+                Some(serde_json::json!({ "choice": 0, "text": null, "seen": null })),
+            ),
+        ),
+        (
+            "inbox.defer",
+            post(
+                &format!("/v1/inbox/{waiting}/defer"),
+                Some(serde_json::json!({ "until": "2026-12-06T11:00:00.000Z" })),
+            ),
+        ),
         // The vault, which the mock does not serve, as a server with the switch of phase 2 off: each
         // example is 501 not_built.
         ("secrets.list", get("/v1/secrets".to_owned())),
@@ -3240,12 +3305,16 @@ mod tests {
         );
         let switched_off: BTreeSet<&str> = Resource::ALL
             .into_iter()
-            .filter(|resource| resource.built() && resource.phase() != Some(1))
+            .filter(|resource| {
+                resource.built()
+                    && resource.phase() != Some(1)
+                    && !crate::mock_api::LATER.contains(resource)
+            })
             .map(Resource::name)
             .collect();
         assert_eq!(
             asked.unserved, switched_off,
-            "the check left out resources that the mock does not name under serves: the mock serves every resource of phase 1, and leaves one out only where a test starts it with Options::without, and those of a later phase that are built behind its switch (mock_api/serve.rs)"
+            "the check left out resources that the mock does not name under serves: the mock serves every resource of phase 1 and those of LATER, and leaves one out only where a test starts it with Options::without, and the other resources of a later phase that are built behind its switch (mock_api/serve.rs)"
         );
         every_code_that_a_client_can_provoke_is_asked_by_a_case(&asked);
         every_parameter_of_every_route_is_asked_by_a_case(&asked);
@@ -3854,9 +3923,11 @@ mod tests {
                 "{}: an example asks by the method of its route",
                 shown(&file)
             );
-            // The mock serves no resource of a later phase, so the example of such a route is the
-            // 501 of a server with the switch of that phase off.
-            let shown_status = if route.resource.phase() == Some(1) {
+            // The mock serves no resource of a later phase but those of LATER, so the example of
+            // another such route is the 501 of a server that does not serve it.
+            let shown_status = if route.resource.phase() == Some(1)
+                || crate::mock_api::LATER.contains(&route.resource)
+            {
                 route.answer.status()
             } else {
                 501
