@@ -206,8 +206,8 @@ pub struct Activity {
     /// else its run, so that each folds with its group (`super::fold`).
     answered: BTreeMap<Part, BTreeSet<(NeedsYouId, Move)>>,
     /// The answers of [`Activity::answers`] whose envelope names neither a session nor a run, by
-    /// their item. No group holds them, so each fold that forgets a group forgets each whose item
-    /// no question in memory asks ([`Activity::forget_loose`]), and they stay while no group folds.
+    /// their item. No group holds them, so the end of every fold forgets each whose item no
+    /// question in memory asks ([`Activity::forget_loose`]), whether or not a group folds.
     loose: BTreeMap<NeedsYouId, BTreeSet<Move>>,
     /// The last report of each node.
     reports: BTreeMap<NodeId, Timestamp>,
@@ -400,7 +400,8 @@ impl Activity {
     /// Forgets each answer whose envelope names neither a session nor a run and whose item no
     /// question in memory asks: an answer to an item of no run, such as a limit, or to a question
     /// whose session folded. It moves nothing that stands, and no group holds it (`super::fold`).
-    /// The activity calls it as it forgets a group, so these answers stay while no group folds.
+    /// The activity calls it at the end of every fold, so these answers go also where nothing runs
+    /// and no group folds.
     pub(super) fn forget_loose(&mut self) {
         let (questions, answers) = (&self.questions, &mut self.answers);
         self.loose.retain(|item, moves| {
