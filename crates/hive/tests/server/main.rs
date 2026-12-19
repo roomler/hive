@@ -18,6 +18,7 @@ use hive_api::contract::cost::{self, CostTable};
 use hive_api::contract::cursor::AnyUuid;
 use hive_api::contract::door::{Asked, CodeView, Credential, Door, Token, admit};
 use hive_api::contract::error::{ErrorCode, Problem};
+use hive_api::contract::findings::FindingView;
 use hive_api::contract::live::{EventItem, EventPage};
 use hive_api::contract::query::CostQuery;
 use hive_api::contract::resource::Resource;
@@ -39,7 +40,7 @@ use hive_testkit::mock_api::{MockApi, Options};
 use hive_testkit::runner::home::Home;
 use proptest::prelude::*;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use golden::{Golden, Logged};
 
@@ -392,6 +393,161 @@ fn the_runs_that_ended_since_a_time_are_those_that_ended_at_it_or_after_it() {
     );
 }
 
+/// The list of the findings holds the findings of one run alone where it is asked for one, and
+/// those of the projects asked for alone, page after page: a request for one run gives no finding
+/// of another, nor does a request for projects that hold the other run, and the walk of a page of
+/// one item gives the list whole, newest first. The findings are those of the test, in two runs of
+/// the seed in projects apart, where the sample of the kit holds its two runs in one project.
+#[test]
+fn the_findings_are_narrowed_to_the_run_and_the_projects_asked_for() {
+    let folder = hive_testkit::mock_api::seed::folder();
+    let log = GoldenLog::read(&folder).unwrap_or_else(|why| panic!("{why}"));
+    let lines = log.len();
+    let mut served = Served::new(Logged::new(Arc::new(log), store_id(), lines));
+    let runs = served.views.runs();
+    let first = runs.first().expect("the seed holds a run").run.clone();
+    let narrowed: Page<RunView> =
+        served.get(&format!("/v1/runs?project={}&limit=1000", first.project));
+    let other = runs
+        .iter()
+        .map(|view| &view.run)
+        .find(|run| narrowed.items.iter().all(|view| view.run.id != run.id))
+        .expect("the seed holds a run outside the projects of its first run")
+        .clone();
+    let finding = |n: u32, run: &hive_core::spine::Run, minute: u32| -> FindingView {
+        serde_json::from_value(json!({
+            "event": format!("019af463-8f9b-7{n:03x}-8203-040506070809"),
+            "at": format!("2026-12-06T10:{minute:02}:00.000Z"),
+            "run": run.id,
+            "project": run.project,
+            "detector": "made-up-detector",
+            "about": "time",
+            "agent": null,
+            "session": null,
+            "subject": null,
+            "numbers": [],
+            "rests_on": 0,
+            "statement": "made-up-detector",
+            "shown": false
+        }))
+        .expect("a finding of the test")
+    };
+    let mut findings = vec![
+        finding(1, &first, 10),
+        finding(2, &other, 20),
+        finding(3, &first, 30),
+        finding(4, &other, 30),
+        finding(5, &first, 50),
+    ];
+    findings.sort_by_key(|item| core::cmp::Reverse((item.at, item.event)));
+    served.views = served.views.clone().with_findings(findings.clone());
+    let events = |items: &[FindingView]| items.iter().map(|item| item.event).collect::<Vec<_>>();
+    let walked = |served: &mut Served, query: &str| -> Vec<_> {
+        walk(
+            Listed::Findings,
+            &format!("/v1/findings?limit=1&{query}"),
+            |target| {
+                let answer = served.ask("GET", target, b"");
+                (answer.status, answer.body)
+            },
+        )
+        .items
+        .into_iter()
+        .map(|item| {
+            serde_json::from_value::<FindingView>(item)
+                .expect("a finding")
+                .event
+        })
+        .collect()
+    };
+    let whole: Page<FindingView> = served.get("/v1/findings?limit=1000");
+    assert_eq!(
+        events(&whole.items),
+        events(&findings),
+        "the list whole, newest first"
+    );
+    for run in [&first, &other] {
+        let of_run: Vec<FindingView> = findings
+            .iter()
+            .filter(|item| item.run == run.id)
+            .cloned()
+            .collect();
+        assert_eq!(
+            walked(&mut served, &format!("run={}", run.id)),
+            events(&of_run),
+            "the findings about the run {} alone, page after page",
+            run.id
+        );
+    }
+    assert_eq!(
+        walked(&mut served, &format!("project={}", first.project)),
+        events(
+            &findings
+                .iter()
+                .filter(|item| item.run == first.id)
+                .cloned()
+                .collect::<Vec<_>>()
+        ),
+        "the findings of the projects of the first run alone"
+    );
+    assert_eq!(
+        walked(
+            &mut served,
+            &format!("project={}&run={}", first.project, other.id)
+        ),
+        Vec::new(),
+        "no finding of a run outside the projects asked for"
+    );
+}
+
+/// Over the sample of the kit with findings in two runs of one project (`findings`), the list of
+/// one run holds the findings of that run alone, page after page. Both runs are of the same
+/// project, so only the narrowing by run keeps out the findings of the other, and the list whole
+/// holds those of both, newest first.
+#[test]
+fn the_findings_of_one_run_of_the_sample_leave_out_those_of_the_other() {
+    let folder = hive_testkit::golden::samples::Sample::Findings.folder();
+    let log = GoldenLog::read(&folder).unwrap_or_else(|why| panic!("{why}"));
+    let lines = log.len();
+    let mut served = Served::new(Logged::new(Arc::new(log), store_id(), lines));
+    let whole: Page<FindingView> = served.get("/v1/findings?limit=1000");
+    let runs: BTreeSet<_> = whole.items.iter().map(|item| item.run).collect();
+    let projects: BTreeSet<_> = whole.items.iter().map(|item| item.project).collect();
+    assert_eq!(
+        (whole.items.len(), runs.len(), projects.len()),
+        (5, 2, 1),
+        "the sample holds five findings in two runs of one project"
+    );
+    for run in runs {
+        let of_run: Vec<_> = whole
+            .items
+            .iter()
+            .filter(|item| item.run == run)
+            .map(|item| item.event)
+            .collect();
+        let walked: Vec<_> = walk(
+            Listed::Findings,
+            &format!("/v1/findings?limit=1&run={run}"),
+            |target| {
+                let answer = served.ask("GET", target, b"");
+                (answer.status, answer.body)
+            },
+        )
+        .items
+        .into_iter()
+        .map(|item| {
+            serde_json::from_value::<FindingView>(item)
+                .expect("a finding")
+                .event
+        })
+        .collect();
+        assert_eq!(
+            walked, of_run,
+            "the findings of the run {run} alone, page after page"
+        );
+    }
+}
+
 /// A route that a test walks page by page.
 #[derive(Clone, Copy, Debug)]
 enum Listed {
@@ -401,6 +557,7 @@ enum Listed {
     Sessions,
     Placements,
     Router,
+    Findings,
     Accounts,
     Nodes,
     Cost,
@@ -408,13 +565,14 @@ enum Listed {
 }
 
 impl Listed {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Projects,
         Self::Runs,
         Self::Agents,
         Self::Sessions,
         Self::Placements,
         Self::Router,
+        Self::Findings,
         Self::Accounts,
         Self::Nodes,
         Self::Cost,
@@ -429,6 +587,7 @@ impl Listed {
             Self::Sessions => "/v1/sessions",
             Self::Placements => "/v1/placements",
             Self::Router => "/v1/router/sessions",
+            Self::Findings => "/v1/findings",
             Self::Accounts => "/v1/accounts",
             Self::Nodes => "/v1/nodes",
             Self::Cost => "/v1/cost",
@@ -439,7 +598,12 @@ impl Listed {
     fn pages(self) -> bool {
         matches!(
             self,
-            Self::Runs | Self::Agents | Self::Sessions | Self::Placements | Self::Router
+            Self::Runs
+                | Self::Agents
+                | Self::Sessions
+                | Self::Placements
+                | Self::Router
+                | Self::Findings
         )
     }
 }
@@ -668,10 +832,12 @@ fn servers(folder: &std::path::Path) -> (MockApi, Served, Home) {
     (mock, Served::new(Logged::new(log, store_id(), lines)), home)
 }
 
-/// The folder of the log of the property for a list.
+/// The folder of the log of the property for a list. The seed holds no finding, so the findings
+/// are walked over the sample of the kit with findings in two runs (`findings`).
 fn log_of(listed: Listed) -> std::path::PathBuf {
     match listed {
         Listed::Events => hive_testkit::golden::logs().join(EVENTS_LOG),
+        Listed::Findings => hive_testkit::golden::samples::Sample::Findings.folder(),
         _ => hive_testkit::mock_api::seed::folder(),
     }
 }
@@ -702,11 +868,10 @@ fn the_store_holds_every_line_of_the_log_of_the_events_of_the_property() {
 
 /// A page token that no page of the server made, on every list that pages, and a project that
 /// names nothing on every route that takes a project: each is `400 bad_parameter`, named. A route
-/// of a resource that this build does not serve, as the findings' until the daemon follows the
-/// findings of the analyser (#248), is `501 not_built` whatever its query, as the check expects of
-/// such a server. Those resources are every one that is neither served nor reserved, as the
-/// server's list of what it serves gives them, so that a resource that a contract change adds
-/// before the server serves it is held here as the findings' are. The set follows `SERVES` and
+/// of a resource that this build does not serve is `501 not_built` whatever its query, as the
+/// check expects of such a server. Those resources are every one that is neither served nor
+/// reserved, as the server's list of what it serves gives them, so that a resource that a contract
+/// change adds before the server serves it is held here. The set follows `SERVES` and
 /// holds no floor of what is served: `every_route_answers_the_golden_views_of_each_checkpoint`
 /// asks every resource of `SERVES` for an answer.
 #[test]

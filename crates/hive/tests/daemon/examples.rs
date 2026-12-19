@@ -12,9 +12,8 @@
 //! the daemon's own views, in the world of the seed (`seed_world`), whose log states the model and
 //! the account of its sessions (#269). Each run holds that the check left out exactly the resources
 //! that this build does not serve and that are not reserved, as the server's list of what it serves
-//! and the crates that the daemon names give them: the findings' among them until the daemon
-//! follows the findings of the analyser (#248). The views of the daemon's own projections are held
-//! to the golden views at every checkpoint of every golden log and of the seed
+//! and the crates that the daemon names give them, and that none of them is of phase 1. The views of the daemon's own projections are held to
+//! the golden views at every checkpoint of every golden log and of the seed
 //! (`views_match_the_golden_views_at_every_checkpoint`).
 
 use std::io::{Read as _, Write as _};
@@ -30,6 +29,8 @@ use hive::daemon::hub::{Given, ONLINE_AFTER_REPORT_MS};
 use hive::daemon::ids::write_ids;
 use hive::daemon::listen::{Config, Started, serve, start_given};
 use hive::daemon::parts;
+use hive_analyse::findings::rated::{FILE, LEAST_RATED};
+use hive_api::contract::findings::FindingView;
 use hive_api::contract::resource::Resource;
 use hive_api::contract::router::RouterSessionView;
 use hive_api::contract::tasks::TaskView;
@@ -55,7 +56,7 @@ use hive_testkit::runner::process::Deadline;
 use serde::de::DeserializeOwned;
 use tokio::sync::oneshot;
 
-use crate::golden::{Golden, router_items};
+use crate::golden::{Golden, finding_items, router_items};
 
 /// The most that a test waits for each step: a socket and channel timeout far past what a step
 /// takes, which only a failure reaches.
@@ -259,14 +260,20 @@ fn of_the_log(mut item: RouterSessionView) -> RouterSessionView {
     item
 }
 
+/// A finding without the words of its detector and whether its detector is shown, which the mock
+/// does not make as a build does (`finding_items`).
+fn found(mut item: FindingView) -> FindingView {
+    item.statement.clear();
+    item.shown = false;
+    item
+}
+
 /// The resources of the contract that this build does not serve and that are not reserved: those
-/// that the check leaves out of a server of this build. The findings' is one until the daemon
-/// follows the findings of the analyser (#248), and so is a resource that a contract change adds
-/// before the daemon serves it, so the set comes from what the server serves ([`SERVES`]) and from
-/// the resources of the crates that the daemon names ([`parts::serves`]), and not from a list of
-/// names. The set follows what the build serves and holds no floor of it: a build that serves one
-/// resource fewer passes here, and `every_route_answers_the_golden_views_of_each_checkpoint` in
-/// the tests of the server asks every resource of `SERVES` for an answer.
+/// that the check would leave out of a server of this build, from what the server serves
+/// ([`SERVES`]) and from the resources of the crates that the daemon names ([`parts::serves`]),
+/// and not from a list of names. It holds no resource of phase 1, as the build serves every one:
+/// what it holds is of a later phase that the contract builds before the daemon serves it, as
+/// `secrets` behind the switch of phase 2.
 fn not_served() -> std::collections::BTreeSet<&'static str> {
     let wired: Vec<Resource> = parts::serves()
         .iter()
@@ -284,7 +291,7 @@ fn not_served() -> std::collections::BTreeSet<&'static str> {
 /// Runs the whole check of the examples against the daemon of a test under the bounds that end it
 /// well within the three minutes of nextest (#164), stops the daemon, and holds that the check
 /// found no failure and left out exactly the resources that this build does not serve
-/// ([`not_served`]).
+/// ([`not_served`]), none of them of phase 1.
 fn checked(serving: Serving) {
     let (failures, asked) = run_bounded_asking(
         &format!("127.0.0.1:{}", serving.port),
@@ -304,9 +311,19 @@ fn checked(serving: Serving) {
             .collect::<Vec<_>>()
             .join("\n")
     );
+    let unserved = not_served();
     assert_eq!(
-        asked.unserved,
-        not_served(),
+        Resource::ALL
+            .into_iter()
+            .filter(|resource| resource.phase() == Some(1))
+            .map(Resource::name)
+            .filter(|name| unserved.contains(name))
+            .collect::<std::collections::BTreeSet<_>>(),
+        std::collections::BTreeSet::new(),
+        "the resources of phase 1 that this build does not serve"
+    );
+    assert_eq!(
+        asked.unserved, unserved,
         "the resources that the check left out, as this build does not serve them"
     );
 }
@@ -455,6 +472,7 @@ fn tasks_of(log: &GoldenLog, checkpoint: &Checkpoint) -> Vec<TaskView> {
 /// log of the kit, answers the golden views of the checkpoint over its socket: the projects, the
 /// runs and the agents with their counts of tasks, the sessions, the placements, the list of the
 /// router as the mock makes it but for what the server makes of the requests (`of_the_log`), the
+/// findings as the mock makes them but for their words and whether they are shown (`found`), the
 /// accounts with their limits, and the nodes, and the tasks as the kit reads them from the log.
 /// The store of its home grows by the lines of each checkpoint while the daemon is stopped, and the
 /// daemon rebuilds its projections from it at its start, in the world of the bench and with its
@@ -480,11 +498,12 @@ fn views_match_the_golden_views_at_every_checkpoint() {
         let home = Home::new("views").expect("a home of the test");
         write_ids(home.folder(), &own_ids(&log)).expect("the ids of the home are written");
         let mut appended = 0;
+        let mut positions = Vec::new();
         for checkpoint in &log.views.checkpoints {
             let case = format!("{name} after {} events", checkpoint.after);
             within(&case);
             let to = checkpoint.after as usize;
-            append(home.folder(), &log, appended..to);
+            positions.extend(append(home.folder(), &log, appended..to));
             appended = to;
             let serving = Serving::start(
                 home.folder(),
@@ -514,6 +533,15 @@ fn views_match_the_golden_views_at_every_checkpoint() {
                 router.into_iter().map(of_the_log).collect::<Vec<_>>(),
                 router_items(views),
                 "the router of {case}"
+            );
+            let findings: Vec<FindingView> = serving.all("/v1/findings");
+            assert_eq!(
+                findings.into_iter().map(found).collect::<Vec<_>>(),
+                finding_items(&log.texts[..to], &positions, views)
+                    .into_iter()
+                    .map(found)
+                    .collect::<Vec<_>>(),
+                "the findings of {case}"
             );
             let mut accounts: Page<AccountView> = serving.get("/v1/accounts");
             for account in &mut accounts.items {
@@ -581,4 +609,78 @@ fn views_match_the_golden_views_at_every_checkpoint() {
         serving.stop();
     }
     assert!(placed > 0, "the seed decides placements");
+}
+
+/// The list of the findings that the daemon serves shows a detector as the ratings of its home put
+/// it, read at each answer: over the sample of the kit with findings (`findings`), no detector is
+/// shown while the home holds no rating, as no detector is on by default, and once the file of
+/// ratings holds [`LEAST_RATED`] ratings right of one detector, the next answer shows that detector
+/// and no other. The test of the views leaves out whether a detector is shown (`found`), so this
+/// test holds it.
+#[test]
+fn the_findings_show_a_detector_that_the_ratings_of_the_home_put_on() {
+    let folder = hive_testkit::golden::samples::Sample::Findings.folder();
+    let log = GoldenLog::read(&folder).unwrap_or_else(|why| panic!("{why}"));
+    let last = log.views.checkpoints.last().expect("a last checkpoint");
+    let home = Home::new("findings-rated").expect("a home of the test");
+    write_ids(home.folder(), &own_ids(&log)).expect("the ids of the home are written");
+    append(home.folder(), &log, 0..log.texts.len());
+    let serving = Serving::start(
+        home.folder(),
+        last.at,
+        false,
+        Given {
+            world: bench_world(&log, last),
+            ..Given::default()
+        },
+    );
+    let shown = |serving: &Serving| -> Vec<(String, bool)> {
+        serving
+            .all::<FindingView>("/v1/findings")
+            .into_iter()
+            .map(|item| (item.detector.as_str().to_owned(), item.shown))
+            .collect()
+    };
+    let before = shown(&serving);
+    assert_eq!(
+        before.len(),
+        5,
+        "the sample holds five findings: {before:?}"
+    );
+    assert!(
+        before.iter().all(|(_, shown)| !shown),
+        "no detector is shown without a rating: {before:?}"
+    );
+    let rated = "tree-idle";
+    let lines: String = (1..=LEAST_RATED)
+        .map(|n| {
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "finding": format!("finding-{n}"),
+                    "detector": rated,
+                    "run": "",
+                    "verdict": "right",
+                })
+            )
+        })
+        .collect();
+    std::fs::write(home.folder().join(FILE), lines).expect("the file of ratings is written");
+    let after = shown(&serving);
+    serving.stop();
+    assert_eq!(
+        after
+            .iter()
+            .map(|(detector, shown)| (detector.as_str(), *shown))
+            .collect::<Vec<_>>(),
+        before
+            .iter()
+            .map(|(detector, _)| (detector.as_str(), detector == rated))
+            .collect::<Vec<_>>(),
+        "the detector rated right {LEAST_RATED} times is shown, and no other"
+    );
+    assert!(
+        after.iter().any(|(detector, _)| detector == rated),
+        "the sample holds a finding of {rated}: {after:?}"
+    );
 }
