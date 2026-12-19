@@ -4,12 +4,13 @@
 # advisories against the dependencies (block B02). Then the lanes of block B23, each a job of its
 # own that writes its results to nightly-out/ and fails where its lane fails: the performance
 # budgets and the soak on each system, every test once more under the profile that tries a failed
-# test again, every fuzz target under libFuzzer on Linux x86_64, and the mutants of the pure cores
-# on Linux x86_64. The job `record` takes in every result, adds the night to the history of the
-# nights on the branch nightly-history, and keeps one ticket for each lane that fails. A run on a
-# Sunday is the week, in which the soak plays a larger week, the fuzz targets run longer and every
-# pure core is mutated whole. A block adds a test to a lane by a file or a module
-# of the lane's name, never by a line here. docs/testing.md says what the night holds and how a
+# test again, every fuzz target under libFuzzer on Linux x86_64, the mutants of the pure cores on
+# Linux x86_64, and the flows of the web UI in Chromium, Firefox and WebKit on Linux x86_64. The
+# job `record` takes in every result, adds the night to the history of the nights on the branch
+# nightly-history, and keeps one ticket for each lane that fails. A run on a Sunday is the week, in
+# which the soak plays a larger week, the fuzz targets run longer and every pure core is mutated
+# whole. A block adds a test to a lane by a file or a module of the lane's name, never by a line
+# here. docs/testing.md says what the night holds and how a
 # failing lane reports. No lane calls a model, and none runs in the checks of a pull request.
 
 name: nightly
@@ -24,7 +25,7 @@ on:
         type: boolean
         default: false
       lanes:
-        description: "The lanes of block B23 to run, by name (measure, tests, fuzz, mutants), or all"
+        description: "The lanes of block B23 to run, by name (measure, tests, fuzz, mutants, browsers), or all"
         type: string
         default: all
 
@@ -397,12 +398,72 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+  # The flows of the web UI in the three engines, Chromium, Firefox and WebKit, on Linux x86_64,
+  # where each change runs them in Chromium alone. The engines go into a folder of the runner
+  # outside the checkout, and the libraries of the system that Firefox and WebKit need come from
+  # the program of playwright-core, which installs them with apt. An engine that fails does not stop
+  # the next one, and the result names each engine that failed. Each engine checks and builds the
+  # web UI again before its flows, and the flows took about 35 minutes in each of Firefox and WebKit
+  # on a loaded machine: the job is given 90 minutes.
+  browsers:
+    name: browser flows in three engines (${{ matrix.system }})
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.lanes), 'browsers')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: linux-x86_64, runner: ubuntu-24.04 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - name: Check out the branch of the run
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE }}
+      - name: Install the Rust toolchain that rust-toolchain.toml names, for the mock of the API
+        run: rustup toolchain install
+      - name: Install just
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        with:
+          tool: just@1.59.0
+      - name: The three engines
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/browsers
+        run: |
+          just ui-browsers chromium
+          just ui-browsers firefox
+          just ui-browsers webkit
+      # No recipe installs libraries of the system, so this step runs the program of playwright-core
+      # that `just ui-browsers` installed, which asks apt for them through sudo.
+      - name: The libraries of the system that Firefox and WebKit need
+        working-directory: ui
+        run: node node_modules/playwright-core/cli.js install-deps firefox webkit
+      - name: The flows in each engine
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/browsers
+          SYSTEM: ${{ matrix.system }}
+          NIGHT: ${{ needs.plan.outputs.night }}
+        run: node tools/nightly/browsers.mjs run --system "$SYSTEM" --night "$NIGHT"
+      - name: Keep the result
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-browsers-${{ matrix.system }}
+          path: nightly-out/
+          if-no-files-found: warn
+          retention-days: 30
+
   # Takes in every result, adds the night to the history of the nights, and keeps one ticket for
   # each lane that fails. Only a run on the schedule on the main branch writes the history and the
   # tickets; any other run writes what it would do to its summary.
   record:
     name: record of the night
-    needs: [plan, measure, tests, fuzz, mutants]
+    needs: [plan, measure, tests, fuzz, mutants, browsers]
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
