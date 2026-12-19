@@ -45,3 +45,7 @@ path = "src/pty/program.rs"
 [[bin]]
 name = "hive-fake-carrier"
 path = "src/nodes/carrier/program.rs"
+
+[[bin]]
+name = "hive-nodes-check"
+path = "src/nodes/program.rs"

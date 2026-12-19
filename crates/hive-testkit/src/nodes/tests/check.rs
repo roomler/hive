@@ -1,0 +1,748 @@
+//! The check across the landscape, with a carrier written here that answers each step at once,
+//! as a node that passes would, and answers busy past one command at a time on a node.
+
+use std::collections::HashMap;
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use serde_json::json;
+
+use crate::nodes::carrier::{Carrier, Device, Failure, Ran, Target};
+use crate::nodes::cells::{self, DAILY_ONE, Kind};
+use crate::nodes::check::{
+    self, Asked, NodeResult, Outcome, SAME_DEVICE, exit_code, next_folder, run, write,
+};
+use crate::nodes::cli;
+use crate::nodes::landscape::Landscape;
+use crate::nodes::publish::Names;
+use crate::nodes::release::{Release, TARGETS, archive_name};
+use crate::nodes::report::ReportRead;
+use crate::nodes::shell::Shell;
+use crate::nodes::table::{row_names, table};
+use crate::runner::home::Home;
+
+/// A landscape of invented names: a locked-down laptop of Windows with its WSL, two servers of
+/// Linux with the same tags, and a Mac.
+const LANDSCAPE: &str = r#"
+[carrier]
+kind = "roomler"
+program = "roomler"
+
+[[node]]
+name = "lattice-3"
+kind = "execution"
+tags = ["hive-test", "system:windows", "arch:x86_64", "session:desktop", "network:proxy", "managed:yes", "use:daily"]
+
+[[node]]
+name = "lattice-3-wsl"
+kind = "execution"
+tags = ["hive-test", "system:wsl", "arch:x86_64", "session:none", "network:proxy", "managed:yes", "use:daily"]
+through = "lattice-3"
+distribution = "Ubuntu"
+
+[[node]]
+name = "quillon-7"
+kind = "execution"
+tags = ["hive-test", "system:linux", "arch:x86_64", "session:desktop", "network:open", "managed:no", "use:daily"]
+
+[[node]]
+name = "quillon-8"
+kind = "execution"
+tags = ["hive-test", "system:linux", "arch:x86_64", "session:desktop", "network:open", "managed:no", "use:daily"]
+
+[[node]]
+name = "mesa-9"
+kind = "execution"
+tags = ["hive-test", "system:macos", "arch:aarch64", "session:desktop", "network:open", "managed:no", "use:daily"]
+"#;
+
+/// The sum of every archive of the release of the tests.
+const SUM: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// How many times a probe of the side-by-side test yields, once another command is in flight with
+/// it, to give a third room to come in: [`Stand::enter`].
+const ROOM: u32 = 100_000;
+
+/// The bound of the wait of a probe of the side-by-side test for another command beside it:
+/// [`Stand::enter`]. A run that is not side by side fails the test in it, and does not hang it.
+const TOGETHER: Duration = Duration::from_secs(60);
+
+/// One command as the carrier got it: the name it was sent to, whether through WSL, its step and
+/// the whole line.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Got {
+    name: String,
+    wsl: bool,
+    step: &'static str,
+    command: String,
+}
+
+/// The commands in flight: how many now, the most at once, how many times a command came in to
+/// find another in flight, and how many probes came in.
+#[derive(Default)]
+struct Flight {
+    now: usize,
+    most: usize,
+    met: u64,
+    probes: usize,
+}
+
+/// The carrier of these tests.
+struct Stand {
+    devices: Vec<Device>,
+    /// The step that fails, with a code of 1, on the node of this name.
+    fails: Option<(&'static str, &'static str)>,
+    /// What a step prints on the node of a name, in place of what a node that passes prints.
+    said: Vec<(&'static str, &'static str, String)>,
+    /// Where set, the probes of the run: each probe waits until another command is in flight
+    /// with it, or until every probe of the run came in, so that nodes that may run side by side
+    /// do. A condition, bounded by [`TOGETHER`], whose failure names what did not come. Then it
+    /// gives a third command [`ROOM`].
+    together: Option<usize>,
+    on: Mutex<HashMap<String, u32>>,
+    flight: Mutex<Flight>,
+    turn: Condvar,
+    journal: Mutex<Vec<Got>>,
+}
+
+fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Stand {
+    fn new(fails: Option<(&'static str, &'static str)>) -> Self {
+        let landscape = landscape();
+        let mut devices: Vec<Device> = landscape
+            .nodes
+            .iter()
+            .filter(|node| node.through.is_none())
+            .map(|node| device(&node.name, false))
+            .collect();
+        devices.push(device("home-z", true));
+        Stand {
+            devices,
+            fails,
+            said: Vec::new(),
+            together: None,
+            on: Mutex::new(HashMap::new()),
+            flight: Mutex::new(Flight::default()),
+            turn: Condvar::new(),
+            journal: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn journal(&self) -> Vec<Got> {
+        held(&self.journal).clone()
+    }
+
+    /// The commands sent to the node of `name`, directly or through WSL, in their order.
+    fn sent_to(&self, name: &str) -> Vec<Got> {
+        self.journal()
+            .into_iter()
+            .filter(|got| got.name == name)
+            .collect()
+    }
+
+    /// A command comes in, and a probe waits as [`Stand::together`] says.
+    fn enter(&self, probe: bool) {
+        let mut flight = held(&self.flight);
+        let met = flight.met;
+        flight.now += 1;
+        flight.most = flight.most.max(flight.now);
+        if flight.now >= 2 {
+            flight.met += 1;
+        }
+        flight.probes += usize::from(probe);
+        self.turn.notify_all();
+        if let Some(probes) = self.together.filter(|_| probe) {
+            let (flight, waited) = self
+                .turn
+                .wait_timeout_while(flight, TOGETHER, |flight| {
+                    flight.met == met && flight.probes < probes
+                })
+                .unwrap_or_else(PoisonError::into_inner);
+            drop(flight);
+            assert!(
+                !waited.timed_out(),
+                "no other command came in beside a probe, and not every probe of the run came in, within {} s: the run is not side by side",
+                TOGETHER.as_secs()
+            );
+            // Then the probe gives a third command room to come in beside it, which only a cap
+            // that does not hold lets in. A run that holds the cap passes without it: it is no
+            // wait for the test to pass, only room for a broken cap to show.
+            for _ in 0..ROOM {
+                if held(&self.flight).now > 2 {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    fn leave(&self) {
+        held(&self.flight).now -= 1;
+    }
+}
+
+fn device(name: &str, this: bool) -> Device {
+    Device {
+        id: format!("id-{name}"),
+        name: name.to_owned(),
+        aliases: Vec::new(),
+        os: "linux".to_owned(),
+        online: true,
+        tags: vec!["hive-test".to_owned()],
+        this,
+    }
+}
+
+/// The step of a line, by what only that step's line holds.
+fn step_of(command: &str) -> &'static str {
+    if command.contains("free_mb") {
+        "probe"
+    } else if command.contains("--json") {
+        "selftest"
+    } else if command.contains("sha256=") {
+        "sum"
+    } else if command.contains("Invoke-WebRequest") || command.contains("curl -fsSL") {
+        "fetch"
+    } else if command.contains("tar") {
+        "unpack"
+    } else {
+        "clean"
+    }
+}
+
+/// A report of the selftest of every check of a daily node, in which each passed, or all but
+/// `hooks` where `failed`.
+fn report(failed: bool) -> String {
+    let outcome = |check: &str| {
+        if failed && check == "hooks" {
+            "failed"
+        } else {
+            "passed"
+        }
+    };
+    let checks: Vec<_> = DAILY_ONE
+        .iter()
+        .map(|check| json!({ "check": check, "outcome": outcome(check), "took_ms": 5, "said": null }))
+        .collect();
+    json!({
+        "selftest": 1, "version": "0.0.9", "identity": "user",
+        "outcome": if failed { "failed" } else { "passed" },
+        "checks": checks, "hooks": { "p99_ms": 41, "budget_ms": 50 }, "left": [],
+    })
+    .to_string()
+}
+
+impl Carrier for Stand {
+    fn devices(&self) -> Result<Vec<Device>, Failure> {
+        Ok(self.devices.clone())
+    }
+
+    fn run(&self, target: &Target<'_>, command: &str, _limit: Duration) -> Result<Ran, Failure> {
+        let wsl = command.starts_with("wsl.exe");
+        let got = Got {
+            name: target.name.to_owned(),
+            wsl,
+            step: step_of(command),
+            command: command.to_owned(),
+        };
+        {
+            let mut on = self.on.lock().expect("the commands in flight");
+            let count = on.entry(target.name.to_ascii_lowercase()).or_insert(0);
+            if *count >= 1 {
+                self.journal.lock().expect("the journal").push(Got {
+                    step: "busy",
+                    ..got
+                });
+                return Err(Failure::Busy);
+            }
+            *count += 1;
+        }
+        self.enter(got.step == "probe");
+        let fails = self
+            .fails
+            .is_some_and(|(name, step)| name == target.name && !wsl && step == got.step);
+        let said = self
+            .said
+            .iter()
+            .find(|(name, step, _)| *name == target.name && !wsl && *step == got.step);
+        let output = match got.step {
+            _ if said.is_some() => said.map(|(_, _, text)| text.clone()).unwrap_or_default(),
+            "probe" if target.shell == Shell::PowerShell && !wsl => {
+                "system=windows\r\narch=AMD64\r\nwindows_identity=user\r\nfree_mb=900\r\n"
+                    .to_owned()
+            }
+            "probe" if target.name == "mesa-9" => {
+                "system=darwin\narch=arm64\nuid=501\nfree_mb=900\n".to_owned()
+            }
+            "probe" => "system=linux\narch=x86_64\nuid=1000\nfree_mb=900\n".to_owned(),
+            // A sum that fails is one that something on the path rewrote: the step itself ran.
+            "sum" if fails => format!("sha256={}\n", SUM.replace('0', "f")),
+            "sum" => format!("sha256={SUM}\n"),
+            "selftest" => report(fails),
+            _ => String::new(),
+        };
+        let got_step = got.step;
+        self.journal.lock().expect("the journal").push(got);
+        self.leave();
+        *self
+            .on
+            .lock()
+            .expect("the commands in flight")
+            .entry(target.name.to_ascii_lowercase())
+            .or_insert(1) -= 1;
+        Ok(Ran {
+            code: i32::from(fails && got_step != "sum"),
+            output,
+            errors: String::new(),
+            truncated: false,
+            took_ms: 1,
+        })
+    }
+
+    fn limit(&self) -> Duration {
+        Duration::from_secs(300)
+    }
+}
+
+fn landscape() -> Landscape {
+    Landscape::parse(LANDSCAPE).expect("the landscape of the tests reads")
+}
+
+fn release() -> Release {
+    let sums: String = TARGETS
+        .iter()
+        .map(|target| format!("{SUM}  {}\n", archive_name("0.0.9", target)))
+        .collect();
+    Release::of("http://127.0.0.1:9/", &sums).expect("the release of the tests reads")
+}
+
+fn asked(side_by_side: usize) -> Asked {
+    Asked {
+        landscape: landscape(),
+        release: release(),
+        cells: cells::of_phase(1).collect(),
+        nodes: None,
+        side_by_side,
+        run: "1".to_owned(),
+    }
+}
+
+fn no_pause(_: Duration) {}
+
+/// The steps of a result, by their names, one space apart.
+fn steps(result: &NodeResult) -> String {
+    let names: Vec<&str> = result.steps.iter().map(|step| step.step).collect();
+    names.join(" ")
+}
+
+/// Holds that every node passed.
+fn all_passed(results: &[NodeResult]) {
+    for result in results {
+        assert_eq!(result.outcome, Outcome::Passed, "{}", result.node.name);
+    }
+}
+
+#[test]
+fn nodes_check_runs_side_by_side_and_one_command_at_a_time_per_node() {
+    // Each probe waits for another command in flight, so the first two lanes surely run side by
+    // side, and then gives a third room, which a cap that does not hold lets in.
+    let mut stand = Stand::new(None);
+    stand.together = Some(5);
+    let results = run(&stand, &asked(2), &no_pause).expect("the check runs");
+    all_passed(&results);
+    let journal = stand.journal();
+    assert!(journal.iter().all(|got| got.step != "busy"), "{journal:?}");
+    assert_eq!(held(&stand.flight).most, 2, "two nodes side by side");
+    for result in &results {
+        let all = "probe clean-before fetch sum unpack selftest clean-after";
+        assert_eq!(steps(result), all, "{}", result.node.name);
+        assert!(result.report.is_some(), "{}", result.node.name);
+    }
+}
+
+#[test]
+fn a_wsl_node_runs_after_its_windows_node() {
+    // The node of WSL first in the order asked as well: it still runs after its node of Windows.
+    for order in [
+        None,
+        Some(vec!["lattice-3-wsl".to_owned(), "lattice-3".to_owned()]),
+    ] {
+        let stand = Stand::new(None);
+        let mut asked = asked(8);
+        asked.nodes = order.clone();
+        let results = run(&stand, &asked, &no_pause).expect("the check runs");
+        all_passed(&results);
+        let journal = stand.journal();
+        assert!(journal.iter().all(|got| got.step != "busy"), "{journal:?}");
+        let of_lattice: Vec<&Got> = journal
+            .iter()
+            .filter(|got| got.name == "lattice-3")
+            .collect();
+        assert_eq!(of_lattice.len(), 14, "{order:?}: {of_lattice:?}");
+        assert!(
+            of_lattice[..7].iter().all(|got| !got.wsl) && of_lattice[7..].iter().all(|got| got.wsl),
+            "{order:?}: {of_lattice:?}"
+        );
+    }
+}
+
+#[test]
+fn a_step_that_fails_stops_the_node_and_its_stage_is_cleaned() {
+    let stand = Stand::new(Some(("quillon-7", "unpack")));
+    let results = run(&stand, &asked(8), &no_pause).expect("the check runs");
+    let failed = &results[2];
+    assert_eq!(
+        failed.outcome,
+        Outcome::Failed {
+            step: "unpack",
+            why: "code 1".to_owned()
+        }
+    );
+    let cleaned = "probe clean-before fetch sum unpack clean-after";
+    assert_eq!(steps(failed), cleaned);
+    assert_eq!(exit_code(&results), 1);
+
+    let stand = Stand::new(Some(("quillon-8", "probe")));
+    let results = run(&stand, &asked(8), &no_pause).expect("the check runs");
+    assert_eq!(steps(&results[3]), "probe", "no fetch, so no clean");
+
+    let stand = Stand::new(Some(("mesa-9", "sum")));
+    let results = run(&stand, &asked(8), &no_pause).expect("the check runs");
+    assert!(
+        matches!(&results[4].outcome, Outcome::Failed { step: "sum", why } if why.contains("rewrote")),
+        "{:?}",
+        results[4].outcome
+    );
+}
+
+#[test]
+fn a_node_of_no_kind_asked_runs_nothing() {
+    let stand = Stand::new(None);
+    let mut asked = asked(8);
+    asked.cells = vec![cells::cell(Kind::LockedDown, 1).expect("the cell")];
+    let results = run(&stand, &asked, &no_pause).expect("the check runs");
+    let not_asked: Vec<&str> = results
+        .iter()
+        .filter(|result| result.outcome == Outcome::NotAsked)
+        .map(|result| result.node.name.as_str())
+        .collect();
+    assert_eq!(
+        not_asked,
+        ["lattice-3-wsl", "quillon-7", "quillon-8", "mesa-9"]
+    );
+    let journal = stand.journal();
+    assert!(
+        journal
+            .iter()
+            .all(|got| got.name == "lattice-3" && !got.wsl),
+        "{journal:?}"
+    );
+    assert_eq!(exit_code(&results), 0);
+}
+
+#[test]
+fn the_results_are_written_under_the_home_and_the_table_only_once_it_passed() {
+    let home = Home::new("nodes-check-write").expect("a home");
+    let stand = Stand::new(None);
+    let asked = asked(8);
+    let mut results = run(&stand, &asked, &no_pause).expect("the check runs");
+    let (first, run) = next_folder(home.folder()).expect("a folder");
+    assert_eq!(run, "1");
+    assert_eq!(first, home.folder().join(check::FOLDER).join("1"));
+    let findings = write(
+        &first,
+        &results,
+        &asked.cells,
+        &Names(vec!["quillon-7".to_owned()]),
+    )
+    .expect("the results are written");
+    assert_eq!(findings, Vec::new());
+    let whole = std::fs::read_to_string(first.join("results.json")).expect("the results");
+    assert!(
+        whole.contains("quillon-7"),
+        "the results at home name the nodes"
+    );
+    let text = std::fs::read_to_string(first.join(check::TABLE)).expect("the table");
+    assert_eq!(text, table(&results, &asked.cells));
+
+    results[2].outcome = Outcome::Refused("quillon-7 said no".to_owned());
+    let (second, run) = next_folder(home.folder()).expect("a second folder");
+    assert_eq!(run, "2");
+    let findings = write(
+        &second,
+        &results,
+        &asked.cells,
+        &Names(vec!["quillon-7".to_owned()]),
+    )
+    .expect("the results are written");
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(second.join("results.json").is_file());
+    assert!(
+        !second.join(check::TABLE).exists(),
+        "no table where a name is in it"
+    );
+}
+
+#[test]
+fn the_table_names_each_node_by_its_tags_and_numbers_twins() {
+    let stand = Stand::new(None);
+    let asked = asked(8);
+    let results = run(&stand, &asked, &no_pause).expect("the check runs");
+    let linux = "linux x86_64 desktop open unmanaged daily";
+    assert_eq!(
+        row_names(&results),
+        [
+            "windows x86_64 desktop proxy managed daily".to_owned(),
+            "wsl x86_64 no-session proxy managed daily".to_owned(),
+            format!("{linux} (1)"),
+            format!("{linux} (2)"),
+            "macos aarch64 desktop open unmanaged daily".to_owned(),
+        ]
+    );
+    let text = table(&results, &asked.cells);
+    for node in &asked.landscape.nodes {
+        assert!(!text.contains(&node.name), "{text}");
+    }
+    assert!(
+        text.contains(&format!("| {linux} (2) | passed |  | 41 of 50 ms |")),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_untested_cell_says_untested() {
+    let stand = Stand::new(Some(("lattice-3", "selftest")));
+    let mut asked = asked(8);
+    asked.nodes = Some(vec!["Quillon-7".to_owned(), "lattice-3".to_owned()]);
+    let results = run(&stand, &asked, &no_pause).expect("the check runs");
+    let text = table(&results, &asked.cells);
+    let row = |kind: Kind| row_of(&text, kind);
+    // The columns: windows, macos, linux, wsl.
+    assert!(
+        row(Kind::Unmanaged).ends_with("| untested | untested | green | untested |"),
+        "{text}"
+    );
+    assert!(
+        row(Kind::LockedDown).ends_with("| failed | untested | untested | untested |"),
+        "{text}"
+    );
+    assert!(text.contains("| failed | selftest: hooks |"), "{text}");
+    let missing = Asked {
+        nodes: Some(vec!["nobody-1".to_owned()]),
+        ..asked
+    };
+    assert_eq!(
+        run(&stand, &missing, &no_pause).map(|_| ()),
+        Err("the landscape has no node of a name asked".to_owned())
+    );
+}
+
+#[test]
+fn the_exit_code_says_whether_every_node_passed() {
+    let stand = Stand::new(None);
+    let mut results = run(&stand, &asked(8), &no_pause).expect("the check runs");
+    assert_eq!(exit_code(&results), 0);
+    results[4].outcome = Outcome::Refused("the probe says another system".to_owned());
+    assert_eq!(exit_code(&results), 1);
+    results
+        .iter_mut()
+        .for_each(|result| result.outcome = Outcome::NotAsked);
+    assert_eq!(exit_code(&results), 1, "no node ran");
+    let words = |line: &str| {
+        line.split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let wrongs = "--release http://127.0.0.1:9|B25 --phase 1|B25 B26|--side-by-side 9|--phase|--phase 9|--nodes a --nodes b|-x|B2S|run|B250|B";
+    for wrong in wrongs.split('|') {
+        assert_eq!(cli::main(&words(wrong)), 2, "{wrong}");
+    }
+    assert_eq!(
+        cli::main(&words("B07")),
+        0,
+        "a block that names no cell passes at once"
+    );
+    let read = cli::read(&words("b25 --nodes a,,b")).expect("it reads");
+    assert_eq!(read.release, cli::LATEST);
+    assert_eq!(read.cells, cells::of_block("B25").expect("its cells"));
+    assert_eq!(read.nodes, Some(vec!["a".to_owned(), "b".to_owned()]));
+    assert_eq!(read.side_by_side, 8);
+}
+
+#[test]
+fn a_report_of_a_form_the_runner_reads_reads_and_another_is_refused() {
+    let read =
+        ReportRead::read(&format!("a line of the shell\n{}\n", report(false))).expect("it reads");
+    assert_eq!(read.form, 1);
+    assert_eq!(read.checks.len(), DAILY_ONE.len());
+    assert_eq!(read.hook_p99_ms, Some(41));
+    for (text, says) in [
+        ("no JSON at all", "printed no report"),
+        ("{\"selftest\":2}", "of the form 2"),
+        ("{\"selftest\":1,\"version\":\"0.0.9\"}", "no `checks`"),
+        ("{not json", "is no JSON"),
+    ] {
+        let why = ReportRead::read(text).expect_err(text);
+        assert!(why.contains(says), "{text}: {why}");
+    }
+}
+
+/// The row of the cell of `kind` in phase 1 in the table `text`.
+fn row_of(text: &str, kind: Kind) -> String {
+    let start = format!("| {} | 1 |", kind.row());
+    text.lines()
+        .find(|line| line.starts_with(&start))
+        .unwrap_or_else(|| panic!("no row {start}: {text}"))
+        .to_owned()
+}
+
+#[test]
+fn a_root_node_drops_to_its_user_on_every_step_after_the_probe() {
+    let mut stand = Stand::new(None);
+    stand.said = vec![
+        (
+            "quillon-7",
+            "probe",
+            "system=linux\narch=x86_64\nuid=0\nuser_uid=1000\ntools=runuser,curl,tar,sha256sum\nfree_mb=900\n"
+                .to_owned(),
+        ),
+        (
+            "mesa-9",
+            "probe",
+            "system=darwin\narch=arm64\nuid=0\nuser_uid=501\ntools=launchctl,sudo,curl,tar,shasum\nfree_mb=900\n"
+                .to_owned(),
+        ),
+    ];
+    let mut asked = asked(8);
+    for node in &mut asked.landscape.nodes {
+        if node.name == "quillon-7" || node.name == "mesa-9" {
+            node.user = Some("tamsin".to_owned());
+        }
+    }
+    asked.nodes = Some(vec!["quillon-7".to_owned(), "mesa-9".to_owned()]);
+    let results = run(&stand, &asked, &no_pause).expect("the check runs");
+    all_passed(&results);
+    for (name, drop) in [
+        ("quillon-7", "runuser -u 'tamsin' -- /bin/sh -c "),
+        (
+            "mesa-9",
+            "launchctl asuser 501 sudo -u 'tamsin' -H /bin/sh -c ",
+        ),
+    ] {
+        let sent = stand.sent_to(name);
+        assert_eq!(sent.len(), 7, "{name}: {sent:?}");
+        assert_eq!(sent[0].step, "probe", "{name}");
+        assert!(
+            !sent[0].command.starts_with("runuser") && !sent[0].command.starts_with("launchctl"),
+            "{name}: the probe is never sent through the drop: {}",
+            sent[0].command
+        );
+        for got in &sent[1..] {
+            assert!(
+                got.command.starts_with(drop),
+                "{name}: {} without the drop: {}",
+                got.step,
+                got.command
+            );
+        }
+    }
+}
+
+#[test]
+fn one_device_is_one_lane_and_a_second_name_for_it_is_refused() {
+    // `id-quillon-7` is the carrier's id of the device that `quillon-7` names.
+    let twice = format!(
+        "{LANDSCAPE}\n[[node]]\nname = \"id-quillon-7\"\nkind = \"execution\"\ntags = [\"hive-test\", \"system:linux\", \"arch:x86_64\", \"session:desktop\", \"network:open\", \"managed:no\", \"use:daily\"]\n"
+    );
+    let stand = Stand::new(None);
+    let mut asked = asked(8);
+    asked.landscape = Landscape::parse(&twice).expect("the landscape reads");
+    let results = run(&stand, &asked, &no_pause).expect("the check runs");
+    assert_eq!(results[2].node.name, "quillon-7");
+    assert_eq!(results[2].outcome, Outcome::Passed);
+    assert_eq!(results[5].node.name, "id-quillon-7");
+    assert_eq!(results[5].outcome, Outcome::Refused(SAME_DEVICE.to_owned()));
+    assert!(results[5].steps.is_empty());
+    let journal = stand.journal();
+    assert!(
+        journal.iter().all(|got| got.name != "id-quillon-7"),
+        "{journal:?}"
+    );
+    assert_eq!(exit_code(&results), 1);
+
+    // The order of the landscape decides which name runs.
+    asked.nodes = Some(vec!["id-quillon-7".to_owned(), "quillon-7".to_owned()]);
+    let stand = Stand::new(None);
+    let results = run(&stand, &asked, &no_pause).expect("the check runs");
+    assert_eq!(results[0].outcome, Outcome::Passed);
+    assert_eq!(results[1].outcome, Outcome::Refused(SAME_DEVICE.to_owned()));
+    assert!(stand.journal().iter().all(|got| got.name == "id-quillon-7"));
+}
+
+#[test]
+fn the_table_says_where_in_the_runner_s_words_alone() {
+    let mut said: serde_json::Value =
+        serde_json::from_str(&report(true)).expect("the report is JSON");
+    said["checks"]
+        .as_array_mut()
+        .expect("the checks")
+        .push(json!({ "check": "wren-ostrich-2", "outcome": "failed", "took_ms": 1, "said": "wren-ostrich-3" }));
+    let mut stand = Stand::new(None);
+    stand.said = vec![
+        ("quillon-7", "selftest", said.to_string()),
+        (
+            "quillon-8",
+            "probe",
+            "system=linux\narch=x86_64\nuid=wren-ostrich-1\nfree_mb=900\n".to_owned(),
+        ),
+    ];
+    let asked = asked(8);
+    let results = run(&stand, &asked, &no_pause).expect("the check runs");
+    assert!(
+        matches!(&results[3].outcome, Outcome::Failed { step: "probe", why } if why.contains("wren-ostrich-1")),
+        "the results at home keep what the node said: {:?}",
+        results[3].outcome
+    );
+    let text = table(&results, &asked.cells);
+    assert!(!text.contains("wren"), "{text}");
+    let linux = "linux x86_64 desktop open unmanaged daily";
+    assert!(
+        text.contains(&format!("| {linux} (1) | failed | selftest: hooks |")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("| {linux} (2) | failed | probe |")),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_refused_node_shows_as_refused() {
+    let mut stand = Stand::new(None);
+    stand.said = vec![(
+        "mesa-9",
+        "probe",
+        "system=linux\narch=x86_64\nuid=501\nfree_mb=900\n".to_owned(),
+    )];
+    let asked = asked(8);
+    let results = run(&stand, &asked, &no_pause).expect("the check runs");
+    assert!(
+        matches!(&results[4].outcome, Outcome::Refused(why) if why.contains("another system")),
+        "{:?}",
+        results[4].outcome
+    );
+    assert_eq!(steps(&results[4]), "probe");
+    let text = table(&results, &asked.cells);
+    assert!(
+        text.contains("| macos aarch64 desktop open unmanaged daily | refused | the probe says another system than the tag `system:macos` of the node |"),
+        "{text}"
+    );
+    // The columns: windows, macos, linux, wsl.
+    assert!(
+        row_of(&text, Kind::Unmanaged).ends_with("| untested | refused | green | untested |"),
+        "{text}"
+    );
+}
