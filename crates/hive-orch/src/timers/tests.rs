@@ -9,7 +9,7 @@ use hive_core::clock::{Draw, SeededEntropy, SimulatedClock};
 use hive_core::id::{AgentId, NodeId, RANDOM_BYTES, RunId, SessionId};
 use hive_core::strategy::config;
 use hive_core::time::{Duration, Timestamp};
-use hive_store::contract::{Appended, MemoryStore, StoreError, StoreId};
+use hive_store::contract::{Appended, MemoryStore, Store as _, StoreError, StoreId, catch_up};
 use hive_store::log::follow::Followers;
 use hive_testkit::runner::process::Deadline;
 use proptest::prelude::*;
@@ -117,7 +117,7 @@ impl Port for Faulty {
     }
 }
 
-/// A daemon of the simulated clock: its book, its store, its driver, the time, and the source of
+/// A daemon of the simulated clock: its book, which keeps what stands as the daemon's does, its store, its driver, the time, and the source of
 /// randomness of its start, which goes on from turn to turn as the daemon's does.
 struct Daemon {
     book: Book,
@@ -138,7 +138,7 @@ impl Daemon {
     fn at(now: Timestamp) -> Self {
         let store = MemoryStore::new(StoreId::new(Draw::given(now, [3; RANDOM_BYTES])));
         Self {
-            book: Book::new(),
+            book: Book::bounded(),
             port: Faulty {
                 over: Over::new(store),
                 fail: None,
@@ -156,7 +156,7 @@ impl Daemon {
     fn restart(&mut self) {
         self.starts += 1;
         self.entropy = SeededEntropy::new(self.starts);
-        self.book = Book::new();
+        self.book = Book::bounded();
         self.port.over.read_again();
         self.port
             .catch_up(&mut self.book)
@@ -224,15 +224,23 @@ impl Daemon {
         }
     }
 
-    /// The due times of the firings of a job, at a place where it is given, earliest first.
+    /// The book of every timer of its store, which keeps those that the daemon's book let go.
+    fn whole(&self) -> Book {
+        let mut whole = Book::new();
+        catch_up(&mut whole, &self.port.over.store.reader(), None).expect("the store is read");
+        whole
+    }
+
+    /// The due times of the firings of a job, at a place where it is given, earliest first, as
+    /// the store holds them.
     fn fired(&self, name: &str, place: Option<Place>) -> Vec<Timestamp> {
-        let mut dues: Vec<Timestamp> = self
-            .book
+        let whole = self.whole();
+        let mut dues: Vec<Timestamp> = whole
             .fired(&job(name))
             .into_iter()
             .filter(|(_, fired)| {
                 place.is_none_or(|place| {
-                    self.book
+                    whole
                         .entry(fired.timer)
                         .is_some_and(|entry| entry.place == place)
                 })
@@ -354,7 +362,7 @@ fn a_clock_moved_back_fires_nothing_twice_and_holds_no_job_back() {
     let mut daemon = Daemon::at(at(0));
     daemon.run_until(&mut jobs, at(30 * MINUTE), 30_000);
     let before: Vec<_> = daemon
-        .book
+        .whole()
         .fired(&job("limits"))
         .into_iter()
         .map(|(_, fired)| fired.timer)
@@ -364,7 +372,7 @@ fn a_clock_moved_back_fires_nothing_twice_and_holds_no_job_back() {
     daemon.run_until(&mut jobs, at(40 * MINUTE), 30_000);
     assert_eq!(daemon.book.twice(), 0);
     let mut after: Vec<(Timestamp, Timestamp)> = daemon
-        .book
+        .whole()
         .fired(&job("limits"))
         .into_iter()
         .filter(|(_, fired)| !before.contains(&fired.timer))
@@ -469,6 +477,9 @@ fn a_year_of_timers_runs_within_a_minute_across_two_changes_of_summer_time() {
     let mut daemon = Daemon::at(start);
     // A check reads every timer of the year, so the year checks its index once, at its end.
     daemon.check_every = u64::MAX;
+    // The book holds what stands: the live timer of each job, and of each the timer of its latest
+    // end and of its latest firing, the same on the last day as on the first.
+    let mut held = 0;
     while daemon.now < end {
         assert!(
             !deadline.passed(),
@@ -476,6 +487,7 @@ fn a_year_of_timers_runs_within_a_minute_across_two_changes_of_summer_time() {
             daemon.now
         );
         daemon.turn(&mut jobs);
+        held = held.max(daemon.book.timers().len());
         let wait = plan::wait(&daemon.book, daemon.now);
         daemon.moved(i64::try_from(wait.as_millis()).unwrap_or(i64::MAX).max(1));
     }
@@ -493,4 +505,6 @@ fn a_year_of_timers_runs_within_a_minute_across_two_changes_of_summer_time() {
         limits.len()
     );
     assert_eq!(daemon.book.twice(), 0);
+    assert!(held <= 2 * 3, "the book held {held} timers");
+    assert!(daemon.whole().timers().len() > 365 * 288);
 }

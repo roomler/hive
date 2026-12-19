@@ -162,3 +162,57 @@ fn the_scheduler_follows_the_book_and_the_runs_analysed_and_the_turns_only_once_
     assert!(seen.get::<Analysed>().is_some());
     assert_eq!(seen.get::<Turns>().is_some(), retention::may_run());
 }
+
+#[test]
+fn the_book_that_the_scheduler_follows_keeps_what_stands_and_folds_with_the_group_of_its_place() {
+    use hive_orch::timers::plan::Wish;
+    use hive_orch::timers::record::Place;
+    use hive_orch::timers::write::{self, Writing};
+    use hive_store::log::fold::{Group, Key};
+
+    let (sample, end) = seen();
+    let run = sample
+        .get::<Tree>()
+        .and_then(|tree| tree.runs().first().map(|run| run.id))
+        .expect("the run of the sample");
+    // A timer at the run of the sample, set at its end.
+    let place = Place {
+        run: Some(run),
+        ..Place::default()
+    };
+    let wish = Wish {
+        place,
+        key: None,
+        due: end,
+    };
+    let writing = Writing {
+        node: NodeId::new(end, [6; RANDOM_BYTES]),
+        at: end,
+    };
+    let (clock, entropy) = (SimulatedClock::new(end), SeededEntropy::new(7));
+    let name = "analysis".parse().expect("the name of a job");
+    let (_, text) = write::set(writing, &name, &wish, &clock, &entropy).expect("a set");
+    let mut store = MemoryStore::new(StoreId::new(Draw::given(Timestamp::MIN, [5; RANDOM_BYTES])));
+    store
+        .append(vec![text])
+        .expect("the store in memory appends");
+    let mut seen = Followers::new();
+    follow(&mut seen).expect("the projections of the scheduler");
+    assert_eq!(
+        seen.get::<Book>(),
+        Some(&Book::bounded()),
+        "the bounded book"
+    );
+    seen.rebuild(&store.reader())
+        .expect("the store in memory reads");
+    // The framework sees the timer at the run through the book, and the fold of its group lets
+    // it go.
+    assert!(seen.holds(&Key::Run(run)));
+    seen.forget_group(&Group::of(run));
+    assert!(!seen.holds(&Key::Run(run)));
+    let book = seen.get::<Book>().expect("the book is followed");
+    assert!(
+        book.live().is_empty() && book.timers().is_empty(),
+        "{book:?}"
+    );
+}

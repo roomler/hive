@@ -1,6 +1,6 @@
 //! The tests of the book of timers.
 
-use hive_core::id::{RANDOM_BYTES, SessionId};
+use hive_core::id::{AgentId, RANDOM_BYTES, RunId, SessionId};
 use hive_core::time::Duration;
 use proptest::prelude::*;
 
@@ -232,6 +232,207 @@ proptest! {
         }
         prop_assert_eq!(shown(&first), shown(&again));
     }
+}
+
+/// The run of the group that folds in the tests of the fold.
+fn run() -> RunId {
+    RunId::new(at(0), [41; RANDOM_BYTES])
+}
+
+/// The agent of that group.
+fn agent() -> AgentId {
+    AgentId::new(at(0), [42; RANDOM_BYTES])
+}
+
+/// The session of that group.
+fn session() -> SessionId {
+    SessionId::new(at(0), [43; RANDOM_BYTES])
+}
+
+/// The group that folds: [`run`], [`agent`] and [`session`].
+fn group() -> Group {
+    let mut group = Group::of(run());
+    group.agents.insert(agent());
+    group.sessions.insert(session());
+    group
+}
+
+/// The place of the timer of the number `n` in the tests of the fold: of no place, at the run, at
+/// the agent alone, at the session, or at a run of another group.
+fn place_of(n: u8) -> Place {
+    match n % 5 {
+        0 => Place::default(),
+        1 => Place {
+            run: Some(run()),
+            ..Place::default()
+        },
+        2 => Place {
+            agent: Some(agent()),
+            ..Place::default()
+        },
+        3 => Place {
+            run: Some(run()),
+            agent: Some(agent()),
+            session: Some(session()),
+        },
+        _ => Place {
+            run: Some(RunId::new(at(0), [44; RANDOM_BYTES])),
+            ..Place::default()
+        },
+    }
+}
+
+/// The number of a timer of the tests.
+fn number(timer_id: TimerId) -> u8 {
+    (0..8)
+        .find(|n| timer(*n) == timer_id)
+        .expect("a timer of the tests")
+}
+
+/// Whether the place of the timer of the number `n` is of [`group`].
+fn of_group(n: u8) -> bool {
+    matches!(n % 5, 1..=3)
+}
+
+/// A book of each kind that took the events of a log at the places of [`place_of`].
+fn books(events: &[Arrival]) -> [Book; 2] {
+    let mut books = [Book::new(), Book::bounded()];
+    for book in &mut books {
+        for (when, id, record) in events.iter().cloned() {
+            let place = place_of(number(record.timer()));
+            book.take(when, place, id, record);
+        }
+    }
+    books
+}
+
+proptest! {
+    #![proptest_config(hive_core::strategy::config())]
+
+    /// A book forgets every timer that stands at a run, an agent or a session of a group that
+    /// folds, and only those, and once the events of the group come back, in any order, it is the
+    /// book that never folded.
+    #[test]
+    fn a_group_that_folds_and_comes_back_leaves_the_book_as_it_was(
+        (events, back) in log().prop_flat_map(|events| {
+            let back: Vec<Arrival> = events
+                .iter()
+                .filter(|(_, _, record)| of_group(number(record.timer())))
+                .cloned()
+                .collect();
+            (Just(events), Just(back).prop_shuffle())
+        }),
+    ) {
+        for whole in books(&events) {
+            let mut folded = whole.clone();
+            folded.forget(&group());
+            for key in group().keys() {
+                prop_assert!(!folded.holds(&key), "{:?}", key);
+            }
+            for n in 0..6 {
+                let gone = of_group(n);
+                prop_assert_eq!(folded.entry(timer(n)).is_none() || !gone, true);
+                prop_assert_eq!(folded.end(timer(n)).is_none() || !gone, true);
+                if !gone {
+                    prop_assert_eq!(folded.entry(timer(n)), whole.entry(timer(n)));
+                    prop_assert_eq!(folded.end(timer(n)), whole.end(timer(n)));
+                }
+            }
+            for (when, id, record) in back.iter().cloned() {
+                let place = place_of(number(record.timer()));
+                folded.take(when, place, id, record);
+            }
+            prop_assert_eq!(&folded, &whole);
+        }
+    }
+
+    /// Of the timers of no place, a bounded book shows what the scheduler reads as the book that
+    /// keeps every timer does, after each event of a log in its order, where the sets of a timer
+    /// come before its end and a timer ends once, as the drive writes them: the live timers, the next due time, whether a
+    /// timer that it holds has ended, and the latest firing of the job. It holds no more than its
+    /// live timers, the timer whose end came last and that of the latest firing.
+    #[test]
+    fn a_bounded_book_shows_what_the_scheduler_reads_and_keeps_two_ended_timers(events in log()) {
+        let mut events = events;
+        events.sort_by_key(|(_, _, record)| {
+            (number(record.timer()), !matches!(record, Record::Set(_)))
+        });
+        // A timer that ends twice is counted apart (`Book::twice`): of its two ends, an earlier
+        // cancelling takes the place of its firing, and the firing that a bounded book let go for
+        // it does not come back.
+        let mut ended = BTreeSet::new();
+        events.retain(|(_, _, record)| matches!(record, Record::Set(_)) || ended.insert(record.timer()));
+        let (mut whole, mut bounded) = (Book::new(), Book::bounded());
+        for (when, id, record) in events {
+            whole.take(when, Place::default(), id, record.clone());
+            bounded.take(when, Place::default(), id, record);
+            prop_assert_eq!(bounded.live(), whole.live());
+            prop_assert_eq!(bounded.next(), whole.next());
+            for held in bounded.timers() {
+                prop_assert_eq!(bounded.ended(held), whole.ended(held));
+                prop_assert_eq!(bounded.entry(held), whole.entry(held));
+            }
+            let latest = |book: &Book| book.fired(&job()).iter().map(|(_, fired)| fired.began).max();
+            prop_assert_eq!(latest(&bounded), latest(&whole));
+            let ended = bounded.timers().iter().filter(|held| bounded.ended(**held)).count();
+            prop_assert!(ended <= 2, "{:?}", bounded);
+        }
+    }
+}
+
+/// Of a job of no place that fired, fired again and was cancelled, a bounded book keeps the live
+/// timer, the timer of the latest end and that of the latest firing, and lets the first go; the
+/// book that keeps every timer keeps it.
+#[test]
+fn a_bounded_book_keeps_the_latest_end_and_the_latest_firing_of_a_job_of_no_place() {
+    let events = [
+        (at(0), event(1), set(1, 100)),
+        (at(150), event(2), fired(1, 100, 110)),
+        (at(150), event(3), set(2, 200)),
+        (at(250), event(4), fired(2, 200, 210)),
+        (at(250), event(5), set(3, 300)),
+        (at(260), event(6), cancelled(3)),
+        (at(260), event(7), set(4, 400)),
+    ];
+    let (mut whole, mut bounded) = (Book::new(), Book::bounded());
+    for (when, id, record) in events.clone() {
+        whole.take(when, Place::default(), id, record.clone());
+        bounded.take(when, Place::default(), id, record);
+    }
+    assert_eq!(whole.timers(), [timer(1), timer(2), timer(3), timer(4)]);
+    assert_eq!(bounded.timers(), [timer(2), timer(3), timer(4)]);
+    assert_eq!(bounded.live(), whole.live());
+    let fired: Vec<TimerId> = bounded
+        .fired(&job())
+        .iter()
+        .map(|(_, fired)| fired.timer)
+        .collect();
+    assert_eq!(fired, [timer(2)]);
+    // A timer at a place is never let go so: it folds with its group.
+    let mut placed = Book::bounded();
+    for (when, id, record) in events {
+        placed.take(when, place_of(1), id, record);
+    }
+    assert_eq!(placed.timers(), whole.timers());
+    assert!(placed.holds(&Key::Run(run())));
+    // A reset keeps the kind of the book.
+    bounded.reset();
+    assert_eq!(bounded, Book::bounded());
+}
+
+/// A bounded book keeps the timer whose end came last, even where the clock was moved back and its
+/// time comes before an earlier end: the drive, which waits for the end of a firing that it wrote,
+/// finds it ended.
+#[test]
+fn a_bounded_book_keeps_the_end_that_came_last_after_the_clock_moved_back() {
+    let mut book = Book::bounded();
+    book.take(at(0), Place::default(), event(1), set(1, 400));
+    book.take(at(500), Place::default(), event(2), fired(1, 400, 450));
+    // The clock moved back: the next timer is set, and fires, before the time of the first end.
+    book.take(at(100), Place::default(), event(3), set(2, 150));
+    book.take(at(200), Place::default(), event(4), fired(2, 150, 160));
+    assert!(book.ended(timer(2)), "{book:?}");
+    assert!(book.live().is_empty());
 }
 
 /// A record reads only what the core reads: the canonical text of a UUID of version 7 or 8,
