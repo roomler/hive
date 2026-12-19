@@ -31,11 +31,33 @@ pub fn nodes(vars: &BTreeMap<String, OsString>, hosts: Vec<String>) -> Vec<Strin
     nodes
 }
 
-/// The names that the system gives this node: `gethostname` on macOS and Linux, and on Windows the
-/// DNS host name and the fully qualified DNS name of `GetComputerNameExW`. None where a call fails.
+/// A form of the name of a node that the system may give.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Form {
+    /// The name of the node alone.
+    Host,
+    /// The name of the node with its domain, which may name an organisation.
+    FullyQualified,
+}
+
+/// The forms that [`hosts`] asks the system for, in that order.
+const FORMS: [Form; 2] = [Form::Host, Form::FullyQualified];
+
+/// The names that `source` gives of each of [`FORMS`], in that order, without the forms it does not
+/// give. [`hosts`] gives the system as the source, and a test gives one of its own.
+fn hosts_of(source: impl FnMut(Form) -> Option<String>) -> Vec<String> {
+    FORMS.into_iter().filter_map(source).collect()
+}
+
+/// The names that the system gives this node: `gethostname` on macOS and Linux, which gives no
+/// fully qualified form of its own, and on Windows the DNS host name and the fully qualified DNS
+/// name of `GetComputerNameExW`. None where a call fails.
 #[cfg(unix)]
 pub fn hosts() -> Vec<String> {
-    host().into_iter().collect()
+    hosts_of(|form| match form {
+        Form::Host => host(),
+        Form::FullyQualified => None,
+    })
 }
 
 /// The name of `gethostname`, or `None` where it fails.
@@ -66,10 +88,12 @@ pub fn hosts() -> Vec<String> {
         ComputerNameDnsFullyQualified, ComputerNameDnsHostname,
     };
 
-    [ComputerNameDnsHostname, ComputerNameDnsFullyQualified]
-        .into_iter()
-        .filter_map(computer_name)
-        .collect()
+    hosts_of(|form| {
+        computer_name(match form {
+            Form::Host => ComputerNameDnsHostname,
+            Form::FullyQualified => ComputerNameDnsFullyQualified,
+        })
+    })
 }
 
 /// The name of the node of the form `format` that `GetComputerNameExW` gives, or `None` where it
@@ -111,7 +135,7 @@ fn computer_name(
 /// See the Unix one.
 #[cfg(not(any(unix, windows)))]
 pub fn hosts() -> Vec<String> {
-    Vec::new()
+    hosts_of(|_| None)
 }
 
 /// The short form of `path` that Windows gives where its folders have one, or `None` where it is
@@ -161,7 +185,11 @@ mod tests {
     use std::collections::BTreeMap;
     use std::ffi::OsString;
 
-    use super::nodes;
+    use std::path::PathBuf;
+
+    use super::{Form, hosts_of, nodes};
+    use crate::selftest::report::Plain;
+    use crate::selftest::{Env, System};
 
     #[test]
     fn the_names_of_the_node_come_from_the_variables_and_the_system() {
@@ -184,18 +212,64 @@ mod tests {
         );
     }
 
+    /// The fully qualified name that the system gives is a name of the node, and a report replaces
+    /// it, its domain and the organisation that the domain names. A source of its own stands in for
+    /// the system, which gives no domain on a node that has none.
+    #[test]
+    fn the_fully_qualified_name_of_the_node_is_asked_for_and_replaced() {
+        let asked = hosts_of(|form| {
+            Some(match form {
+                Form::Host => "quuxbox".to_owned(),
+                Form::FullyQualified => "quuxbox.zorbcorp.example.test".to_owned(),
+            })
+        });
+        assert_eq!(
+            asked,
+            ["quuxbox", "quuxbox.zorbcorp.example.test"],
+            "the name of the node and its fully qualified name, in that order"
+        );
+        assert_eq!(
+            hosts_of(|form| (form == Form::FullyQualified).then(|| "quuxbox.lan".to_owned())),
+            ["quuxbox.lan"],
+            "a form that the source does not give is left out"
+        );
+        let vars: BTreeMap<String, OsString> = [("HOSTNAME", "quuxbox")]
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), OsString::from(value)))
+            .collect();
+        let env = Env {
+            program: PathBuf::from("hive"),
+            system: System::Linux,
+            nodes: nodes(&vars, asked),
+            vars,
+            identity: None,
+            short_homes: Vec::new(),
+        };
+        assert_eq!(
+            Plain::of(&env, None).said(
+                "quuxbox.zorbcorp.example.test refused; zorbcorp.example.test and ZorbCorp said"
+            ),
+            "<node> refused; <domain> and <domain> said",
+            "the fully qualified name, its domain and the organisation alone are replaced"
+        );
+    }
+
     /// macOS and Linux give the name of the node from the system, where no variable holds it.
     #[cfg(unix)]
     #[test]
     fn the_system_names_this_node() {
         let host = super::host().expect("the system gives the name of this node");
-        assert!(!host.is_empty() && !host.contains('\0'), "{host:?}");
+        assert!(
+            !host.is_empty() && !host.contains('\0'),
+            "the system gives a name with no zero character"
+        );
         assert!(
             crate::selftest::Env::of_this_process()
                 .expect("this process says what it runs")
                 .nodes
-                .contains(&host),
-            "the environment of this process holds the name that the system gives"
+                .iter()
+                .any(|node| node.eq_ignore_ascii_case(&host)),
+            "the environment of this process holds the name that the system gives, in any case"
         );
     }
 
