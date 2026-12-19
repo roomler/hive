@@ -1,8 +1,9 @@
 use std::sync::Mutex;
 
 use hive_core::clock::{Draw, SeededEntropy, SimulatedClock};
-use hive_core::id::RANDOM_BYTES;
+use hive_core::id::{RANDOM_BYTES, RunId};
 use hive_store::contract::{MemoryStore, Store as _, StoreId, Writer as _};
+use hive_store::log::fold::Key;
 use hive_store::projections::cost::Cost;
 use hive_store::projections::cost::day::Zone;
 use hive_store::projections::tree::Tree;
@@ -161,4 +162,50 @@ fn the_scheduler_follows_the_book_and_the_runs_analysed_and_the_turns_only_once_
     assert!(seen.get::<Book>().is_some());
     assert!(seen.get::<Analysed>().is_some());
     assert_eq!(seen.get::<Turns>().is_some(), retention::may_run());
+}
+
+/// The runs analysed that the scheduler follows fold with the group of their run, and a scheduler
+/// whose analysis is on names, in what it says of a group as it folds, the run of the group that
+/// has no pass; with analysis off it says nothing.
+#[test]
+fn the_runs_analysed_fold_with_their_group_and_the_fold_names_a_run_given_up() {
+    let run = RunId::new(Timestamp::MIN, [8; RANDOM_BYTES]);
+    let node = NodeId::new(Timestamp::MIN, [9; RANDOM_BYTES]);
+    let took = hive_core::time::Duration::from_millis(250).expect("a length");
+    let made = Draw::given(Timestamp::MIN, [10; RANDOM_BYTES]);
+    let marker = hive_analyse::findings::write::marker(run, Timestamp::MIN, node, made, took)
+        .expect("the marker is an event");
+    let mut store = MemoryStore::new(StoreId::new(Draw::given(Timestamp::MIN, [5; RANDOM_BYTES])));
+    store
+        .append(vec![
+            serde_json::to_string(&marker).expect("an event is JSON"),
+        ])
+        .expect("the store in memory appends");
+    let mut marked = Followers::new();
+    follow(&mut marked).expect("the projections of the scheduler");
+    marked
+        .rebuild(&store.reader())
+        .expect("the store in memory reads");
+    assert!(marked.holds(&Key::Run(run)));
+    marked.forget_group(&Group::of(run));
+    assert!(!marked.holds(&Key::Run(run)));
+    let analysed = marked
+        .get::<Analysed>()
+        .expect("the runs analysed are followed");
+    assert!(!analysed.has(run));
+    // The run of the sample has no pass: a scheduler whose analysis is on gives it up by name.
+    let (seen, end) = seen();
+    let ended = seen.get::<Tree>().expect("the tree is followed").runs()[0].id;
+    let book = seen.get::<Book>().expect("the book is followed");
+    let on = home("analysis-folds", Some("[analysis]\non = true\n"));
+    let scheduler = Scheduler::open(on.folder(), end, node);
+    let said = scheduler.folding(&Group::of(ended), book, &seen);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains(&ended.to_string()), "{said:?}");
+    let off = home("analysis-off", None);
+    let quiet = Scheduler::open(off.folder(), end, node);
+    assert_eq!(
+        quiet.folding(&Group::of(ended), book, &seen),
+        Vec::<String>::new()
+    );
 }
