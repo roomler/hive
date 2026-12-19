@@ -271,6 +271,10 @@ impl Asked {
 
 /// The words of a launch's flags, where every flag that widens was asked for and every value is
 /// one word that reads as no flag. The first flag that fails refuses the whole list.
+///
+/// Then `--agent` and `--agents` come together or not at all ([`Refused::Unpaired`]): `--agent` alone
+/// would run the session as an agent of that name from the profile or the workspace, which Hive
+/// did not render, and `--agents` alone would hand the session a role that it does not run as.
 pub fn render(args: &[Arg], asked: &Asked) -> Result<Vec<String>, Refused> {
     let mut words = Vec::new();
     for arg in args {
@@ -280,6 +284,11 @@ pub fn render(args: &[Arg], asked: &Asked) -> Result<Vec<String>, Refused> {
             return Err(Refused::Widens(widening));
         }
         words.extend(arg.words()?);
+    }
+    let agent = args.iter().any(|arg| matches!(arg, Arg::Agent(_)));
+    let agents = args.iter().any(|arg| matches!(arg, Arg::Agents(_)));
+    if agent != agents {
+        return Err(Refused::Unpaired);
     }
     Ok(words)
 }

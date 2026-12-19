@@ -18,6 +18,7 @@ use hive_core::event::Source;
 use hive_core::name::HarnessName;
 use hive_rules::contract::{Answer, Point};
 
+use crate::launch::control::{ClaudeControl, Seams};
 use crate::{hooks, statusline, versions};
 
 #[cfg(test)]
@@ -51,6 +52,7 @@ pub fn declaration() -> Declaration {
 /// The adapter of Claude Code.
 pub struct ClaudeCode {
     declaration: Declaration,
+    control: Option<ClaudeControl>,
 }
 
 impl ClaudeCode {
@@ -58,6 +60,17 @@ impl ClaudeCode {
     pub fn observing() -> Self {
         Self {
             declaration: declaration(),
+            control: None,
+        }
+    }
+
+    /// An adapter that observes and controls the sessions that it launches over these seams
+    /// (block B32).
+    pub fn controlling(seams: Seams) -> Self {
+        let declaration = declaration();
+        Self {
+            control: Some(ClaudeControl::new(declaration.clone(), seams)),
+            declaration,
         }
     }
 }
@@ -80,6 +93,6 @@ impl Adapter for ClaudeCode {
     }
 
     fn control(&self) -> Option<&dyn Control> {
-        None
+        self.control.as_ref().map(|control| control as &dyn Control)
     }
 }

@@ -22,9 +22,12 @@
 //!   ([`args::render`]).
 //!
 //! [`plan`] decides all of it before anything starts, and refuses a launch that would break one of
-//! these rules ([`Refused`]).
+//! these rules ([`Refused`]). The control ([`control::ClaudeControl`]) reads what the plan needs,
+//! makes the session's folder of Anthropic profiles, holds the version of the program against the
+//! token, and starts the process through its seam ([`spawn::Spawn`]).
 
 pub mod args;
+pub mod control;
 pub mod env;
 pub mod profile;
 pub mod spawn;
@@ -113,6 +116,9 @@ pub enum Refused {
     Helper(Where),
     /// A flag widens what the session may do in a way that no definition of the person asked for.
     Widens(Widening),
+    /// `--agent` is given without `--agents`, or `--agents` without `--agent`
+    /// ([`args::render`]).
+    Unpaired,
     /// The value of this flag is empty, is not text, or begins with `-`, and could be read as
     /// another flag.
     Value(&'static str),
@@ -147,6 +153,9 @@ impl fmt::Display for Refused {
             Self::Widens(widening) => write!(
                 f,
                 "the launch would widen what the session may do ({widening:?}), and no definition of the person asks for it"
+            ),
+            Self::Unpaired => f.write_str(
+                "`--agent` and `--agents` come together: the session runs as the role that the launch renders, and as no other",
             ),
             Self::Value(flag) => write!(
                 f,
