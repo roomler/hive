@@ -458,3 +458,43 @@ fn the_tasks_are_the_same_whatever_the_order_of_arrival() {
     assert_eq!(whole.task(mirrored(session(1), "4")), None);
     check_order_of_arrival(store, Tasks::default, Tasks::clone, &log.texts);
 }
+
+/// The cards of a list: the counts of each run and of each agent read the tasks of that card and
+/// no other, so the counts of a list of runs or of agents read each task once. The facts read are
+/// counted, so the bound holds on every machine: counts that read every task for each card, as
+/// they once did, read the square of the tasks.
+#[test]
+fn the_counts_of_a_card_read_the_tasks_of_that_card_alone() {
+    const CARDS: u8 = 120;
+    let mut log = Log::default();
+    for number in 1..=CARDS {
+        log.hive_task(
+            u64::from(number),
+            of_run(number),
+            hive_task(number),
+            Some(agent(number)),
+        );
+    }
+    // A task that another agent takes and finishes counts under that agent alone.
+    log.moved(200, in_session(1, 2, 1), hive_task(1), TaskStatus::Done);
+    let tasks = log.tasks();
+    tasks_read();
+    for number in 1..=CARDS {
+        let (of_run, of_agent) = match number {
+            1 => (progress(1, 1), None),
+            2 => (progress(0, 1), progress(1, 2)),
+            _ => (progress(0, 1), progress(0, 1)),
+        };
+        assert_eq!(tasks.progress(run(number)), of_run, "the run {number}");
+        assert_eq!(
+            tasks.progress_of(agent(number)),
+            of_agent,
+            "the agent {number}"
+        );
+    }
+    assert_eq!(
+        tasks_read(),
+        2 * u64::from(CARDS),
+        "each card reads its own tasks: Tasks::progress and Tasks::progress_of in crates/hive-store/src/projections/tasks/mod.rs"
+    );
+}

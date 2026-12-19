@@ -54,6 +54,10 @@ pub struct Spine<'t> {
     sessions: BTreeMap<SessionId, Counted<'t>>,
     /// Each agent whose run started, with that run.
     agents: BTreeMap<AgentId, (&'t Agent, &'t Run)>,
+    /// The sessions that count, by the agent that the record of each names: the sessions in which
+    /// an event whose envelope names no agent whose run started counts under that agent
+    /// ([`Spine::counts_under`]).
+    of_agent: BTreeMap<AgentId, Vec<SessionId>>,
 }
 
 impl<'t> Spine<'t> {
@@ -76,10 +80,15 @@ impl<'t> Spine<'t> {
                 }
             }
         }
+        let mut of_agent: BTreeMap<AgentId, Vec<SessionId>> = BTreeMap::new();
+        for (id, counted) in &sessions {
+            of_agent.entry(counted.session.agent).or_default().push(*id);
+        }
         Self {
             tree,
             sessions,
             agents,
+            of_agent,
         }
     }
 
@@ -105,6 +114,12 @@ impl<'t> Spine<'t> {
     /// An agent whose run started, with that run.
     pub fn agent(&self, agent: AgentId) -> Option<(&'t Agent, &'t Run)> {
         self.agents.get(&agent).copied()
+    }
+
+    /// The sessions that count whose record names an agent, by id: those in which an event counts
+    /// under it where its envelope names no agent whose run started.
+    pub fn sessions_named(&self, agent: AgentId) -> &[SessionId] {
+        self.of_agent.get(&agent).map_or(&[], Vec::as_slice)
     }
 
     /// The placements that a session ran with, in order, each from the point of the session's
@@ -149,7 +164,17 @@ impl<'t> Spine<'t> {
 
     /// The runs, newest first.
     pub fn runs(&self) -> Vec<&'t Run> {
-        self.tree.runs()
+        let runs = self.tree.runs();
+        read(runs.len());
+        runs
+    }
+
+    /// One of [`Spine::runs`] by its id: `None` for a run whose start has not come, and for a run
+    /// that another absorbed, which that list leaves out. It is a lookup in the tree, so a reading
+    /// of one run reads no other.
+    pub fn run(&self, run: RunId) -> Option<&'t Run> {
+        read(1);
+        self.tree.run(run).filter(|record| record.id == run)
     }
 
     /// Where a run that Hive opened around a session started by hand went quiet: the `since` of
@@ -162,4 +187,27 @@ impl<'t> Spine<'t> {
     pub fn counted(&self) -> impl Iterator<Item = (&SessionId, &Counted<'t>)> {
         self.sessions.iter()
     }
+}
+
+// The records of runs that the spine gives out, counted for the tests alone, which hold that a
+// reading of one run, as the card of each run of a list reads it, reads no other run.
+#[cfg(test)]
+thread_local! {
+    static READ: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// Counts records of runs given out, for the tests.
+#[cfg(test)]
+fn read(count: usize) {
+    READ.with(|read| read.set(read.get() + u64::try_from(count).unwrap_or(u64::MAX)));
+}
+
+/// Counts nothing outside the tests.
+#[cfg(not(test))]
+fn read(_count: usize) {}
+
+/// The records of runs that the spines of this thread gave out since the last call, for the tests.
+#[cfg(test)]
+pub(crate) fn runs_read() -> u64 {
+    READ.with(|read| read.replace(0))
 }

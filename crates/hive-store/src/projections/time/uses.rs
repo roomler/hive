@@ -15,7 +15,7 @@ use hive_core::id::AgentId;
 use hive_core::id::ExternalId;
 use hive_core::time::{Duration, Timestamp};
 
-use super::{Time, Used, between, duration};
+use super::{Time, Used, between, duration, visited};
 use crate::projections::cost::spine::Spine;
 
 /// What an agent used of one tool of one class (`ToolUse` of the API).
@@ -34,10 +34,12 @@ pub struct ToolUsed {
 }
 
 impl Time {
-    /// What an agent used, at `at`: nothing for an agent that called no tool.
+    /// What an agent used, at `at`: nothing for an agent that called no tool. It reads the sessions
+    /// in which an event may count under the agent (`Time::counting`) and no other.
     pub fn uses(&self, spine: &Spine<'_>, agent: AgentId, at: Timestamp) -> Vec<ToolUsed> {
         let mut tools: BTreeMap<(ExternalId, Option<ToolClass>), Used> = BTreeMap::new();
-        for (session, track) in &self.sessions {
+        for (session, track) in self.counting(spine, agent) {
+            visited();
             let Some(counted) = spine.session(*session) else {
                 continue;
             };
