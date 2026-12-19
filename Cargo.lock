@@ -1023,6 +1023,7 @@ version = "0.0.0"
 dependencies = [
  "hive-analyse",
  "hive-core",
+ "hive-registry",
  "hive-store",
  "hive-testkit",
  "jiff",
