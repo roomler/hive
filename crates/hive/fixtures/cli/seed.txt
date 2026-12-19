@@ -20,7 +20,7 @@ Nothing needs you.
 -- hive sessions (0)
 No session.
 -- hive events (0)
---after m1-6eb573c129de701e.0 goes on from here.
+--after m1-57f4e6ed8f36115f.0 goes on from here.
 -- hive cost (0)
         cost   requests  cold starts
  total  $0.00         0            0  $0.00
@@ -86,7 +86,7 @@ flowchart TB
 2026-12-06T09:20:00Z  permission.requested       run 01a24a94  session 01a24a9f
 2026-12-06T09:21:00Z  account.limit_observed
 2026-12-06T09:22:00Z  account.limit_observed
---after m1-6eb573c129de701e.17 goes on from here.
+--after m1-57f4e6ed8f36115f.17 goes on from here.
 -- hive cost (0)
         cost   requests  cold starts
  total  $0.51         2            2  $0.51
@@ -108,7 +108,7 @@ flowchart TB
  #  agent        run   state    cache     lifetime  cold start  ctx
  1  coordinator  ep-7  running  warm 40m  1h00m     $0.30        6%
  2  editor-1     ep-7  waiting  warm 50m  1h00m     $0.06        3%
-== after 51 ==
+== after 56 ==
 -- hive status (0)
  HIVE  laptop, 2 nodes online, projects: all                    Sun 6 Dec  10:00
  needs you  1  editor-1     media/ep-7  waiting 40m      cold in 15m
@@ -191,7 +191,12 @@ flowchart TB
 2026-12-06T09:53:00Z  (unread: kind)
 2026-12-06T09:54:00Z  run.ended                  run 01a24abb
 2026-12-06T09:55:00Z  session.compacted          run 01a24a94  session 01a24a96
---after m1-6eb573c129de701e.51 goes on from here.
+2026-12-06T09:56:00Z  needs_you.raised           run 01a24a94  session 01a24a9f
+2026-12-06T09:57:00Z  needs_you.raised
+2026-12-06T09:58:00Z  needs_you.answered
+2026-12-06T09:58:00Z  needs_you.raised           run 01a24a94  session 01a24a96
+2026-12-06T09:59:00Z  needs_you.deferred         run 01a24a94
+--after m1-57f4e6ed8f36115f.56 goes on from here.
 -- hive cost (0)
         cost               requests  cold starts
  total  $0.51 +1 unpriced         3            2  $0.51

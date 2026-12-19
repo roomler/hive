@@ -45,11 +45,12 @@ use super::cost::CostTable;
 use super::door::{CodeView, Credential, OpenRequest};
 use super::error::{ErrorCode, Problem};
 use super::findings::FindingPage;
+use super::inbox::{AnswerRequest, DeferRequest, InboxItemView, InboxPage, RulePage};
 use super::live::{EventItem, EventPage, FRAMES, FrameKind};
 use super::query::{
-    AgentsQuery, BadParameter, CostQuery, EventsQuery, FindingsQuery, FromPairs, LiveQuery,
-    MarkedQuery, NoQuery, Pairs, Param, PlacementsQuery, ProjectsQuery, RouterSessionsQuery,
-    RunsQuery, SessionsQuery, TasksQuery,
+    AgentsQuery, BadParameter, CostQuery, EventsQuery, FindingsQuery, FromPairs, InboxQuery,
+    LiveQuery, MarkedQuery, NoQuery, Pairs, Param, PlacementsQuery, ProjectsQuery,
+    RouterSessionsQuery, RunsQuery, SessionsQuery, TasksQuery,
 };
 use super::resource::Resource;
 use super::router::RouterSessionPage;
@@ -253,6 +254,12 @@ const SESSION: PathParam = PathParam {
     example: "019af463-8f9b-7004-8203-040506070809",
 };
 
+const ITEM: PathParam = PathParam {
+    name: "item",
+    what: "the id of a needs-you item",
+    example: "019af463-8f9b-7005-8203-040506070809",
+};
+
 const EVENT: PathParam = PathParam {
     name: "event",
     what: "the id of an event: a UUID of any version, in its lower-case hyphenated form",
@@ -273,8 +280,8 @@ const COMMAND: &[ErrorCode] = &[
     ErrorCode::CommandConflict,
     ErrorCode::CommandRefused,
 ];
-/// What a command on one handle can be refused with: those of every command, and a handle that
-/// names nothing.
+/// What a command on one thing, a handle or an item, can be refused with: those of every command,
+/// and a path that names nothing.
 const COMMAND_ON_ONE: &[ErrorCode] = &[
     ErrorCode::BadParameter,
     ErrorCode::NotFound,
@@ -661,6 +668,71 @@ pub const ROUTES: &[Route] = &[
         summary: "Admits one use of the value of a handle by the session of a grant before the helper of the vault reads it, and records it as secret.used with the tree of the grant and no actor: the one command whose event does not carry the actor of its credential. A use that the scope does not allow is refused, 422 command_refused, and recorded as secret.denied.",
     },
     Route {
+        id: "inbox.list",
+        method: Method::Get,
+        path: "/v1/inbox",
+        resource: Resource::Inbox,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<InboxQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<InboxPage>),
+        errors: LIST,
+        summary: "The needs-you items that wait for the person, in the order of what their wait costs at the time of the answer, then those put aside, each with the agents it blocks and the way an answer goes back.",
+    },
+    Route {
+        id: "inbox.rules",
+        method: Method::Get,
+        path: "/v1/inbox/rules",
+        resource: Resource::Inbox,
+        takes: Takes::Credential,
+        path_params: &[],
+        query: Query::of::<ProjectsQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<RulePage>),
+        errors: LIST,
+        summary: "The standing rules in force, the installation's first and then those of each project's file, each with the items it answered or will take.",
+    },
+    Route {
+        id: "inbox.get",
+        method: Method::Get,
+        path: "/v1/inbox/{item}",
+        resource: Resource::Inbox,
+        takes: Takes::Credential,
+        path_params: &[ITEM],
+        query: Query::of::<NoQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<One<InboxItemView>>),
+        errors: ONE,
+        summary: "One needs-you item, waiting or closed, with the answer in force.",
+    },
+    Route {
+        id: "inbox.answer",
+        method: Method::Post,
+        path: "/v1/inbox/{item}/answer",
+        resource: Resource::Inbox,
+        takes: Takes::Credential,
+        path_params: &[ITEM],
+        query: Query::of::<NoQuery>(),
+        request: Some(schema::<AnswerRequest>),
+        answer: Answer::Accepted,
+        errors: COMMAND_ON_ONE,
+        summary: "Answers an item as the person of the credential: an option, words, or both. An answer that does not fit its question, to an item that is closed, or from the processes of a session is refused, and one whose seen is not the answer in force is a conflict.",
+    },
+    Route {
+        id: "inbox.defer",
+        method: Method::Post,
+        path: "/v1/inbox/{item}/defer",
+        resource: Resource::Inbox,
+        takes: Takes::Credential,
+        path_params: &[ITEM],
+        query: Query::of::<NoQuery>(),
+        request: Some(schema::<DeferRequest>),
+        answer: Answer::Accepted,
+        errors: COMMAND_ON_ONE,
+        summary: "Puts an item aside until a time, after which it waits again in its place. A time that has passed, or an item that is closed, is refused.",
+    },
+    Route {
         id: "codes.make",
         method: Method::Post,
         path: "/v1/codes",
@@ -858,18 +930,25 @@ mod tests {
         ("secrets.scope", "POST", "/v1/secrets/{handle}/scope"),
         ("secrets.remove", "POST", "/v1/secrets/{handle}/remove"),
         ("secrets.use", "POST", "/v1/secrets/{handle}/use"),
+        ("inbox.list", "GET", "/v1/inbox"),
+        ("inbox.rules", "GET", "/v1/inbox/rules"),
+        ("inbox.get", "GET", "/v1/inbox/{item}"),
+        ("inbox.answer", "POST", "/v1/inbox/{item}/answer"),
+        ("inbox.defer", "POST", "/v1/inbox/{item}/defer"),
         ("codes.make", "POST", "/v1/codes"),
         ("open.redeem", "POST", "/v1/open"),
     ];
 
-    /// The routes that take a `POST`: the commands of the vault, behind the switch of phase 2, and
-    /// the two of the door.
+    /// The routes that take a `POST`: the commands of the vault and of the inbox, behind the switch
+    /// of phase 2, and the two of the door.
     const POSTS: &[&str] = &[
         "secrets.store",
         "secrets.rotated",
         "secrets.scope",
         "secrets.remove",
         "secrets.use",
+        "inbox.answer",
+        "inbox.defer",
         "codes.make",
         "open.redeem",
     ];
