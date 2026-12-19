@@ -34,8 +34,9 @@ use hive_api::contract::views::{Page, RunView, SessionView};
 use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
 use hive_core::id::ProjectId;
 use hive_core::place::{Folder, Spelling};
+use hive_core::plan::DefinitionVersion;
 use hive_core::time::Timestamp;
-use hive_registry::version::SCAN_EVERY_MS;
+use hive_registry::version::{SCAN_EVERY_MS, version_of};
 use hive_store::contract::Writer as _;
 use hive_store::ingest::places::{Disk, Resolve as _};
 use hive_store::sqlite::SqliteStore;
@@ -538,6 +539,13 @@ fn ids(events: &[Value]) -> Vec<String> {
 /// first run, the start of the worker among them, is listed under `shop` and none under `lab`. A
 /// daemon that filed a run again at a later hook, by the newest files, would write a second start
 /// of the first run; one that kept the old files would file the second run under `shop`.
+///
+/// Each run's log names, by their hashes, the versions of the definitions that stood at its start
+/// (`run.defined`): the first run the project file of `shop` and the role of the home as they were
+/// before the scan, and the second run the project file of `lab` and the role as they are after
+/// it. A role of the home stands for both runs, so the change of its file shows the first run kept
+/// on the old version and the second on the new one. Neither run names the project file of the
+/// other's project, and both name the files that Hive ships alike.
 #[test]
 fn a_run_keeps_the_files_that_stood_at_its_start_and_a_new_run_takes_the_new_ones() {
     let home = Home::new("registry-keeps").expect("a home of the test");
@@ -545,6 +553,7 @@ fn a_run_keeps_the_files_that_stood_at_its_start_and_a_new_run_takes_the_new_one
     std::fs::create_dir_all(&work).expect("the folder of the work");
     keep_declaring(home.folder(), "shop", 1, Some(&work));
     keep_declaring(home.folder(), "lab", 2, None);
+    write(home.folder(), "roles/reviewer.md", ROLE_BEFORE);
     let (shop, lab): (ProjectId, ProjectId) = (
         "019af463-8f9b-7001-8203-040506070809"
             .parse()
@@ -577,11 +586,14 @@ fn a_run_keeps_the_files_that_stood_at_its_start_and_a_new_run_takes_the_new_one
         [(first.clone(), shop, "shop".to_owned(), 1)],
         "the first session opens a run under the files of the start"
     );
+    let shop_before = version_in(serving.home.folder(), "projects/shop/project.toml");
     keep_declaring(serving.home.folder(), "shop", 1, None);
     keep_declaring(serving.home.folder(), "lab", 2, Some(&work));
+    write(serving.home.folder(), "roles/reviewer.md", ROLE_AFTER);
+    let lab_after = version_in(serving.home.folder(), "projects/lab/project.toml");
     serving.past_the_next_scan();
     let said = serving.said.line_with("the definition files changed");
-    assert!(said.contains("(2 of them)"), "{said}");
+    assert!(said.contains("(3 of them)"), "{said}");
     let bound = Deadline::after(WAIT);
     while serving.declared(&work) != Some(lab) && !bound.passed() {
         pause(Duration::from_millis(20));
@@ -631,7 +643,10 @@ fn a_run_keeps_the_files_that_stood_at_its_start_and_a_new_run_takes_the_new_one
         .collect();
     assert_eq!(
         starts,
-        [(first.clone(), shop.to_string()), (second, lab.to_string())],
+        [
+            (first.clone(), shop.to_string()),
+            (second.clone(), lab.to_string())
+        ],
         "each run starts once on the log, under the project of the files of its start"
     );
     let of_first = events(&serving, &format!("run={first}"));
@@ -659,5 +674,98 @@ fn a_run_keeps_the_files_that_stood_at_its_start_and_a_new_run_takes_the_new_one
             "the event {id} of the first run is listed under shop alone"
         );
     }
+    let records: Vec<(String, Vec<Value>)> = events(&serving, "kind=run.defined")
+        .iter()
+        .map(|event| {
+            (
+                event["run"]
+                    .as_str()
+                    .expect("the run of a record")
+                    .to_owned(),
+                event["data"]["definitions"]
+                    .as_array()
+                    .expect("the definitions of a record")
+                    .clone(),
+            )
+        })
+        .collect();
+    let [(first_run, of_first), (second_run, of_second)] = records.as_slice() else {
+        panic!(
+            "each run's log names the definitions of its start once: {records:?}. The ingest writes run.defined from Declarations::defined, which Declared gives in crates/hive/src/daemon/defined.rs"
+        );
+    };
+    assert_eq!(
+        (first_run, second_run),
+        (&first, &second),
+        "the records of the two runs"
+    );
+    let role = |text: &str| {
+        serde_json::json!({
+            "kind": "role",
+            "origin": {"kind": "installation"},
+            "role": "reviewer",
+            "version": version_of(text).as_str(),
+        })
+    };
+    let project_file = |project: ProjectId, version: &DefinitionVersion| {
+        serde_json::json!({
+            "kind": "project",
+            "origin": {"kind": "project", "project": project.to_string()},
+            "version": version.as_str(),
+        })
+    };
+    for (record, named, not_named, of) in [
+        (
+            of_first,
+            [project_file(shop, &shop_before), role(ROLE_BEFORE)],
+            [lab],
+            "the first run, which keeps the versions of its start after the scan",
+        ),
+        (
+            of_second,
+            [project_file(lab, &lab_after), role(ROLE_AFTER)],
+            [shop],
+            "the second run, which names the versions after the scan",
+        ),
+    ] {
+        for definition in &named {
+            assert!(
+                record.contains(definition),
+                "{of} names {definition}: {record:?}. Definitions::for_run_of in crates/hive/src/daemon/defined.rs gives the files of the snapshot that filed the run"
+            );
+        }
+        assert!(
+            record
+                .iter()
+                .all(|definition| definition["origin"]["project"] != not_named[0].to_string()),
+            "{of} names no file of the other project: {record:?}"
+        );
+    }
+    let shipped = |record: &[Value]| -> Vec<Value> {
+        record
+            .iter()
+            .filter(|definition| definition["origin"]["kind"] == "shipped")
+            .cloned()
+            .collect()
+    };
+    assert!(
+        !shipped(of_first).is_empty() && shipped(of_first) == shipped(of_second),
+        "both runs name the files that Hive ships alike: {of_first:?} {of_second:?}"
+    );
+    assert_ne!(
+        version_of(ROLE_BEFORE),
+        version_of(ROLE_AFTER),
+        "the role changed"
+    );
     serving.stop();
+}
+
+/// The role of the home before the scan, and after it.
+const ROLE_BEFORE: &str = "---\ntier: fast\n---\nYou review a change.\n";
+const ROLE_AFTER: &str = "---\ntier: deep\n---\nYou review a change.\n";
+
+/// The version of the file at `path` below `folder`, as the registry gives it.
+fn version_in(folder: &Path, path: &str) -> DefinitionVersion {
+    let text = std::fs::read_to_string(folder.join(path)).expect("the file of a definition");
+    version_of(&text)
 }
