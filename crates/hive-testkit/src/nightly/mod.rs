@@ -32,6 +32,7 @@
 //! from outside, by the lane, as the time that the runner gives the whole test.
 
 pub mod budget;
+pub mod schema;
 pub mod seeds;
 pub mod usage;
 pub mod week;
