@@ -1655,7 +1655,7 @@ mod tests {
                 line(
                     0,
                     Step::Prompt {
-                        text: "read the notes of someone in /home/someone/notes.md\nand at someone@mail.place.zz".to_owned(),
+                        text: "read the notes of someone in /home/someone/notes.md\nand at someone@mail.place.zz".to_owned(), nobody: false,
                     }
                 ),
                 line(1, Step::Stop)

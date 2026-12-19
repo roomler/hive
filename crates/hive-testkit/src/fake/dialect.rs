@@ -51,6 +51,12 @@ pub enum Verdict {
     Refused(String),
     /// It does what it asked for with this input in place of its own.
     Rewritten(String),
+    /// It does not do what it asked for until the person answers, and tells its model why. The
+    /// fake harness has nobody to answer, so what was held never happens in its session: a held
+    /// tool call is said as one refused with this reason, and a held prompt begins no turn.
+    Held(String),
+    /// It goes on, and gives its model these texts beside what it asked for, in this order.
+    Context(Vec<String>),
     /// The answer does not read. The harness goes on, as a harness does.
     Unread,
 }

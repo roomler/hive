@@ -62,7 +62,7 @@ use hive_core::name::{AgentName, HarnessName};
 use hive_core::placement::{AccountRef, DialSetting, Placement, PlacementFields};
 use hive_core::spine::{AgentRole, EndCause, Hosting, TurnEndCause};
 use hive_core::time::{Duration, Timestamp};
-use hive_rules::contract::{Answer, Ask, Can, Go, Point, Subject, Through};
+use hive_rules::contract::{Answer, Ask, Can, Go, Point, Subject, Through, Typed};
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 
@@ -150,7 +150,9 @@ pub fn kit_harness() -> HarnessName {
 ///
 /// It reaches the harness on one level, a process per session with its stream, its hooks and its
 /// standard input. Its hooks wait for their answer, and the answer to a tool call about to run can
-/// refuse it or rewrite its input. A permission asked for passes a point that lets an answer do
+/// refuse it, hold it, rewrite its input or add context. A prompt that nobody typed passes a point
+/// before it begins its turn, where an answer can refuse it, hold it or add context: the harness
+/// asks no hook before a prompt that the person typed. A permission asked for passes a point that lets an answer do
 /// nothing: the native harness reads no answer to one, and decides each permission by its script,
 /// which it says as a step of its own. It answers no permission and no question on its standard
 /// input, so it declares neither.
@@ -179,7 +181,8 @@ pub fn declaration(harness: HarnessName) -> Declaration {
     .map(|capability| (capability, exec()))
     .collect();
     declaration.points = BTreeMap::from([
-        (Point::ToolAboutToRun, Can::new(true, false, true, false)),
+        (Point::PromptSubmitted, Can::new(true, true, false, true)),
+        (Point::ToolAboutToRun, Can::new(true, true, true, true)),
         (Point::PermissionRequested, Can::default()),
     ]);
     declaration.writers.unkeyed = BTreeMap::from([
@@ -374,6 +377,11 @@ impl NativeAdapter {
         match &line.step {
             Step::Start { resumed_from } => {
                 self.start(line, &session, resumed_from.as_deref(), &place, observed);
+            }
+            Step::Prompt { text, .. } if line.moment == Moment::Before => {
+                if *source == Source::Hook {
+                    self.ask_prompt(text, tested, &place, observed);
+                }
             }
             Step::Prompt { .. } => Self::prompt(&place, observed),
             Step::Spawn { session, role } => {
@@ -780,6 +788,22 @@ impl NativeAdapter {
         write(observed, place.fields(id, Some(*turn), decided.into()));
     }
 
+    /// The ask of the hook before a prompt that nobody typed, under a tested version. It is asked
+    /// before the prompt begins its turn, so it names the turn that is open then, where one is.
+    fn ask_prompt(
+        &self,
+        text: &str,
+        tested: Option<&Tested>,
+        place: &Place<'_>,
+        observed: &mut Observed,
+    ) {
+        let subject = Subject::Prompt {
+            text: text.to_owned(),
+            typed: Typed::Nobody,
+        };
+        self.asked(Point::PromptSubmitted, subject, tested, place, observed);
+    }
+
     /// The ask of a hook that waits, at a point that the declaration names, under a tested version:
     /// a tool call with its input as the harness gave it.
     fn ask(
@@ -791,9 +815,6 @@ impl NativeAdapter {
         place: &Place<'_>,
         observed: &mut Observed,
     ) {
-        let (Some(_), Some(can)) = (tested, self.declaration.points.get(&point)) else {
-            return;
-        };
         let Ok(input) = to_raw_value(input) else {
             return;
         };
@@ -801,6 +822,22 @@ impl NativeAdapter {
             tool,
             class: None,
             input,
+        };
+        self.asked(point, subject, tested, place, observed);
+    }
+
+    /// The ask of a hook that waits about a subject, at a point that the declaration names, under
+    /// a tested version.
+    fn asked(
+        &self,
+        point: Point,
+        subject: Subject,
+        tested: Option<&Tested>,
+        place: &Place<'_>,
+        observed: &mut Observed,
+    ) {
+        let (Some(_), Some(can)) = (tested, self.declaration.points.get(&point)) else {
+            return;
         };
         let mut ask = Ask::new(point, Through::Hook, place.at, place.cx.node, subject);
         ask.harness = Some(self.declaration.harness.clone());
@@ -1152,9 +1189,9 @@ impl Adapter for NativeAdapter {
         Ok(observed)
     }
 
-    /// A [`Reply`] of the native dialect: a refusal with its reason, or the input of a tool call
-    /// rewritten, where the point can take it; and otherwise the reply that goes on. The native
-    /// harness has no hold and reads no context, so the point takes neither, and a hold goes on.
+    /// A [`Reply`] of the native dialect: the first of a refusal with its reason, a hold with its
+    /// reason, the input of a tool call rewritten, and the context added, that the point can take;
+    /// and otherwise the reply that goes on.
     fn reply(&self, point: Point, answer: &Answer, tested: Option<&Tested>) -> Vec<u8> {
         let steered = tested.is_some_and(|tested| self.declaration.gives(tested));
         let can = if steered {
@@ -1171,9 +1208,15 @@ impl Adapter for NativeAdapter {
             Go::Refused { reason, .. } if can.refuse => Reply::Refused {
                 why: reason.clone(),
             },
+            Go::Held { reason, .. } if can.hold => Reply::Held {
+                why: reason.clone(),
+            },
             _ => match answer.rewritten.as_deref().filter(|_| can.rewrite) {
                 Some(rewritten) => Reply::Rewritten {
                     input: rewritten_input(rewritten),
+                },
+                None if can.add_context && !answer.context.is_empty() => Reply::Context {
+                    texts: answer.context.clone(),
                 },
                 None => Reply::GoOn,
             },
@@ -1528,7 +1571,7 @@ pub fn controls() -> Controls<NativeAdapter> {
 }
 
 /// The script that a recording of the suite plays: every step that a script can hold, once, and
-/// every end of a tool call, in a session of the take's version and id with one worker. It works
+/// every end of a tool call, with a brief that nobody typed and a follow-up that the person typed, in a session of the take's version and id with one worker. It works
 /// in a folder, runs a command on a host and reads a file of a user: the places of a machine that
 /// [`recording`] names.
 pub fn suite_script(take: &Take) -> Script {
@@ -1553,6 +1596,7 @@ pub fn suite_script(take: &Take) -> Script {
             0,
             Step::Prompt {
                 text: "Deliver the ticket.".into(),
+                nobody: true,
             },
         ),
         (
@@ -1751,6 +1795,7 @@ mod tests {
         let telemetry = *source == Source::Telemetry;
         match &line.step {
             Step::Start { .. } => vec!["session.started", "session.reported"],
+            Step::Prompt { .. } if line.moment == Moment::Before => vec![],
             Step::Prompt { .. } => vec!["turn.started"],
             Step::Spawn { .. } if hook => vec!["agent.started"],
             Step::Request(_) if telemetry => {
@@ -1816,6 +1861,9 @@ mod tests {
                 Step::Tool { .. } if one.line.moment == Moment::Before => {
                     Some(Point::ToolAboutToRun)
                 }
+                Step::Prompt { .. } if one.line.moment == Moment::Before => {
+                    Some(Point::PromptSubmitted)
+                }
                 Step::Permission { .. } if source == Source::Hook => {
                     Some(Point::PermissionRequested)
                 }
@@ -1865,6 +1913,7 @@ mod tests {
             0,
             Step::Prompt {
                 text: "Deliver the ticket.".into(),
+                nobody: false,
             },
         );
         let end = (1000, Step::End { exit: 0 });
@@ -2044,6 +2093,7 @@ mod tests {
                 0,
                 Step::Prompt {
                     text: "Deliver the ticket.".into(),
+                    nobody: false,
                 },
             ),
             (1000, Step::Await(Awaited::FollowUp)),
@@ -2511,6 +2561,22 @@ mod tests {
                 declaration.points.keys().copied().collect(),
                 "under {version} the recording of the suite did not ask at every point that the declaration names: look at NativeAdapter::ask in crates/hive-testkit/src/fake/adapter.rs"
             );
+            let prompt = asks
+                .first()
+                .unwrap_or_else(|| panic!("under {version} nothing was asked"));
+            assert_eq!(
+                (prompt.point, &prompt.subject, prompt.turn),
+                (
+                    Point::PromptSubmitted,
+                    &Subject::Prompt {
+                        text: "Deliver the ticket.".to_owned(),
+                        typed: Typed::Nobody,
+                    },
+                    None
+                ),
+                "under {version} the first ask is not of the brief that nobody typed, before its turn"
+            );
+            let asks = &asks[1..];
             let subjects: Vec<(Point, String, String)> = asks
                 .iter()
                 .map(|ask| match &ask.subject {
@@ -2529,7 +2595,7 @@ mod tests {
                 "under {version} the recording of the suite asked about other tool calls than its script makes"
             );
             let turn = asks.first().and_then(|ask| ask.turn);
-            for ask in &asks {
+            for ask in asks.iter().chain([prompt]) {
                 let named = (
                     ask.through,
                     Some(ask.can),
@@ -2546,7 +2612,11 @@ mod tests {
                         Some(&declaration.harness),
                         node(),
                         (Some(tree.run), Some(tree.agent), Some(tree.session)),
-                        turn,
+                        if ask.point == Point::PromptSubmitted {
+                            None
+                        } else {
+                            turn
+                        },
                     ),
                     "under {version} the ask at {:?} names another asker, Can, harness, node, tree or turn than the one of its step",
                     ask.point
@@ -2554,7 +2624,7 @@ mod tests {
             }
             assert!(
                 turn.is_some(),
-                "under {version} the asks name no turn, though each is of a step of the first turn"
+                "under {version} the asks of the tool calls name no turn, though each is of a step of the first turn"
             );
         }
         for version in [Some(version_of("2.0.0")), Some(version_of("0.9")), None] {

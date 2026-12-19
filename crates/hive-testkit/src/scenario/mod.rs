@@ -332,6 +332,8 @@ pub struct SessionOf {
 pub enum Play {
     /// A prompt begins a turn.
     Prompt(String),
+    /// A prompt that nobody typed: Hive, an agent, a schedule or a replay put it in.
+    Put(PutOf),
     /// The session starts the worker session of this name.
     Spawn(String),
     /// One model request.
@@ -364,6 +366,26 @@ pub enum Play {
     Stop,
     /// The process ends.
     End,
+}
+
+/// A prompt that nobody typed, and the answer that its hook gives.
+#[derive(Clone, PartialEq, Eq, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PutOf {
+    pub text: String,
+    /// The answer that the hook before the prompt gives, where it keeps the prompt out: `held`.
+    /// A prompt that names none is one that its hook lets in.
+    #[serde(default)]
+    pub answer: Option<PutAnswer>,
+}
+
+/// The answer to a prompt that nobody typed, where it keeps the prompt out.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PutAnswer {
+    /// The hook holds it, as the cache guard holds a prompt for a large cold session: the prompt
+    /// begins no turn.
+    Held,
 }
 
 /// The tokens of one request.

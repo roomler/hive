@@ -312,6 +312,12 @@ const REFUSAL: &str = "not in this workspace";
 /// The input that the suite rewrites a tool call to.
 const REWRITE: &str = "git status";
 
+/// The reason of the hold that the suite answers a hook with.
+const HOLD: &str = "waits for the person";
+
+/// The context that the suite adds for the agent.
+const CONTEXT: &str = "the cache of this session is cold";
+
 /// The harness's id of the session of the script of the suite, which the person started by hand.
 const BY_HAND: &str = "by-hand";
 
@@ -345,6 +351,7 @@ fn waits_for(awaited: &[Awaited]) -> Vec<Step> {
         Step::Start { resumed_from: None },
         Step::Prompt {
             text: BRIEF.to_owned(),
+            nobody: false,
         },
     ];
     steps.extend(awaited.iter().map(|awaited| Step::Await(*awaited)));
@@ -923,9 +930,13 @@ pub fn an_interrupt_ends_the_turn_and_not_the_session(fixture: Fixture) {
 ///
 /// The answer of the rule list to a hook goes back as the adapter's reply: at each point that the
 /// declaration names, the dialect reads the reply to an answer that goes on, one that refuses
-/// with a reason and one that rewrites the input of a tool, under the token of a tested version,
-/// as what the point can take of it (by the declaration and by [`Point::most`]), and under no
-/// token as the answer that goes on. Where the declaration says that the harness has hooks that
+/// with a reason, one that holds with a reason, one that rewrites the input of a tool and one that
+/// adds context, under the token of a tested version, as what the point can take of it (by the
+/// declaration and by [`Point::most`]), and under no token as the answer that goes on. A hold
+/// reads as a hold with its reason, or as a refusal with it where the harness's form of a hold at
+/// that point is its refusal; and at [`Point::PermissionRequested`] also as going on, where the
+/// harness's form of a hold is to ask the person, which grants nothing. A hold never reads as a
+/// rewrite or as context, and a refusal reads as nothing but itself. Where the declaration says that the harness has hooks that
 /// can block or rewrite, it names a point at which an answer can refuse, hold or rewrite what
 /// passes, and a declaration of such hooks at no point fails.
 ///
@@ -957,6 +968,20 @@ pub fn an_answer_reaches_the_harness_as_the_answer_it_expects(fixture: Fixture) 
         },
         ..Answer::go_on()
     };
+    let hold = Answer {
+        go: Go::Held {
+            by: "suite-holds"
+                .parse()
+                .unwrap_or_else(|error| panic!("suite-holds is the name of a rule: {error:?}")),
+            reason: HOLD.to_owned(),
+            item: None,
+        },
+        ..Answer::go_on()
+    };
+    let context = Answer {
+        context: vec![CONTEXT.to_owned()],
+        ..Answer::go_on()
+    };
     let rewrite = Answer {
         rewritten: Some(
             to_raw_value(REWRITE)
@@ -977,25 +1002,40 @@ pub fn an_answer_reaches_the_harness_as_the_answer_it_expects(fixture: Fixture) 
     }
     for (point, can) in &declaration.points {
         let can = can.and(point.most());
+        let or_on = |taken: bool, verdicts: Vec<Verdict>| {
+            if taken { verdicts } else { vec![Verdict::GoOn] }
+        };
+        let mut held = vec![
+            Verdict::Held(HOLD.to_owned()),
+            Verdict::Refused(HOLD.to_owned()),
+        ];
+        if *point == Point::PermissionRequested {
+            held.push(Verdict::GoOn);
+        }
         let answers = [
-            ("an answer that goes on", Answer::go_on(), Verdict::GoOn),
+            (
+                "an answer that goes on",
+                Answer::go_on(),
+                vec![Verdict::GoOn],
+            ),
             (
                 "a refusal",
                 refusal.clone(),
-                if can.refuse {
-                    Verdict::Refused(REFUSAL.to_owned())
-                } else {
-                    Verdict::GoOn
-                },
+                or_on(can.refuse, vec![Verdict::Refused(REFUSAL.to_owned())]),
             ),
+            ("a hold", hold.clone(), or_on(can.hold, held)),
             (
                 "a rewrite",
                 rewrite.clone(),
-                if can.rewrite {
-                    Verdict::Rewritten(REWRITE.to_owned())
-                } else {
-                    Verdict::GoOn
-                },
+                or_on(can.rewrite, vec![Verdict::Rewritten(REWRITE.to_owned())]),
+            ),
+            (
+                "context",
+                context.clone(),
+                or_on(
+                    can.add_context,
+                    vec![Verdict::Context(vec![CONTEXT.to_owned()])],
+                ),
             ),
         ];
         for (what, answer, expected) in answers {
@@ -1005,14 +1045,14 @@ pub fn an_answer_reaches_the_harness_as_the_answer_it_expects(fixture: Fixture) 
                     expected,
                     "under the token of a tested version",
                 ),
-                (None, Verdict::GoOn, "under no token"),
+                (None, vec![Verdict::GoOn], "under no token"),
             ] {
                 let reply = adapter.reply(*point, &answer, token);
                 for surface in [Surface::HookHttp, Surface::HookCommand] {
                     let read = dialect.reads(surface, &reply);
-                    assert_eq!(
-                        read, expected,
-                        "The reply to {what} at {point:?}, {under}, reads in the dialect of the harness on {surface:?} as {read:?}, where the point can take {can:?} of it. Next: give in Adapter::reply what the point can take of the answer, in the harness's own form"
+                    assert!(
+                        expected.contains(&read),
+                        "The reply to {what} at {point:?}, {under}, reads in the dialect of the harness on {surface:?} as {read:?}, where the point can take {can:?} of it and the harness reads it as one of {expected:?}. Next: give in Adapter::reply what the point can take of the answer, in the harness's own form"
                     );
                 }
             }
@@ -1025,6 +1065,7 @@ pub fn an_answer_reaches_the_harness_as_the_answer_it_expects(fixture: Fixture) 
         Step::Start { resumed_from: None },
         Step::Prompt {
             text: BRIEF.to_owned(),
+            nobody: false,
         },
         Step::Permission {
             id: "ask-1".to_owned(),

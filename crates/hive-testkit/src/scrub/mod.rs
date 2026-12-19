@@ -255,6 +255,7 @@ const NATIVE_LINE: &[(&str, Class)] = &[
     ("step", Class::Keep),
     ("step.start.resumed_from", Class::Id),
     ("step.prompt.text", Class::Text),
+    ("step.prompt.nobody", Class::Keep),
     ("step.spawn.session", Class::Id),
     ("step.spawn.role", Class::Text),
     ("step.request.input", Class::Keep),
@@ -306,6 +307,8 @@ impl Rules {
                 ("answer", Class::Keep),
                 ("answer.refused.why", Class::Text),
                 ("answer.rewritten.input", Class::Text),
+                ("answer.held.why", Class::Text),
+                ("answer.context.texts[]", Class::Text),
             ]
             .map(|(path, class)| (path.to_owned(), class)),
         );
@@ -2794,6 +2797,7 @@ mod tests {
         };
         let prompt = Step::Prompt {
             text: format!("read {file}, {}", planted("prompt")),
+            nobody: false,
         };
         // A release adds an object keyed by the paths of the files that the session edited.
         let mut line: Value =
@@ -3155,7 +3159,10 @@ mod tests {
             Step::Start {
                 resumed_from: Some(text("s")),
             },
-            Step::Prompt { text: text("p") },
+            Step::Prompt {
+                text: text("p"),
+                nobody: true,
+            },
             Step::Spawn {
                 session: text("s"),
                 role: Some(text("r")),
@@ -3226,11 +3233,19 @@ mod tests {
             Reply::GoOn,
             Reply::Refused { why: text("w") },
             Reply::Rewritten { input: text("x") },
+            Reply::Held { why: text("h") },
+            Reply::Context {
+                texts: vec![text("c"), text("d")],
+            },
         ];
         // An answer that the dialect gains is an answer that this list and the rules gain.
         for answer in &answers {
             match answer {
-                Reply::GoOn | Reply::Refused { .. } | Reply::Rewritten { .. } => {}
+                Reply::GoOn
+                | Reply::Refused { .. }
+                | Reply::Rewritten { .. }
+                | Reply::Held { .. }
+                | Reply::Context { .. } => {}
             }
         }
         for step in steps {

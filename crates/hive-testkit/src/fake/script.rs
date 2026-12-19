@@ -58,8 +58,15 @@ pub struct Timed {
 pub enum Step {
     /// The session starts, new or taken up again from an earlier session of the harness.
     Start { resumed_from: Option<String> },
-    /// A prompt begins a turn.
-    Prompt { text: String },
+    /// A prompt begins a turn, where the answers to the hooks that the harness asks before it let
+    /// it in.
+    Prompt {
+        text: String,
+        /// Whether nobody typed it: Hive, an agent, a schedule or a replay put it in. A script
+        /// that leaves it out has a prompt that the person typed, as every script did before.
+        #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+        nobody: bool,
+    },
     /// The session starts a worker, the harness's own way.
     Spawn {
         session: String,
@@ -299,6 +306,7 @@ pub(crate) mod example {
                 0,
                 Step::Prompt {
                     text: "Deliver the ticket.".into(),
+                    nobody: false,
                 },
             ),
             (

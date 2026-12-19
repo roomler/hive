@@ -75,6 +75,7 @@ fn one_turn() -> Script {
             0,
             Step::Prompt {
                 text: "Review the change.".into(),
+                nobody: false,
             },
         ),
         (1000, request(100, 20, 800)),
@@ -307,6 +308,7 @@ fn each_step_writes_its_lines_of_the_stream() {
             0,
             Step::Prompt {
                 text: "Deliver the ticket.".into(),
+                nobody: false,
             },
         ),
         (1000, request(1200, 900, 4000)),
@@ -495,6 +497,7 @@ fn without_a_replay_or_the_prompt_tool_a_prompt_and_a_request_write_no_line() {
             0,
             Step::Prompt {
                 text: "Review the change.".into(),
+                nobody: false,
             },
         ),
         (
@@ -555,6 +558,7 @@ fn a_worker_writes_no_line_and_a_process_that_goes_on_says_init_first() {
     };
     let go_on = Step::Prompt {
         text: "Go on.".into(),
+        nobody: false,
     };
     later.steps.extend([
         after(8000, 6, go_on),
