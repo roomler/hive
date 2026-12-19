@@ -28,6 +28,12 @@
 //! What passes stands for one actor: the actor of its credential. In phase 1 every credential is
 //! the person's. A request never names its actor, and no header changes it.
 //!
+//! A request that passes the four rules to a command of a session, launch, prompt, interrupt or
+//! stop, is refused `422 command_refused` while the installation's setting steer is off
+//! ([`Door::steer`], [`super::launch::off`]): after its credential, and before the values of its
+//! path, its query and its body, as a route of a resource that the server does not serve is
+//! answered `501` before them. The door holds the setting off unless the server turns it on.
+//!
 //! A server may take paths of its own outside `/v1`, such as the daemon's `POST /hooks/<harness>`,
 //! whose body and answer are a harness's own (B07). Each passes the four rules as a route does,
 //! takes a credential as a route does, and is answered after the door by the server, in the order
@@ -121,6 +127,7 @@ use hive_core::actor::Actor;
 use hive_core::time::{Duration, Timestamp};
 
 use super::error::{ErrorCode, Problem};
+use super::launch;
 use super::proof::ProofKey;
 use super::resource::Resource;
 use super::routes::{Found, Method, ROUTES, Route, Takes, find};
@@ -407,6 +414,10 @@ pub struct Door {
     pub origins: Vec<String>,
     /// The one-time codes that wait to be used.
     pub codes: Codes,
+    /// Whether the installation's setting steer is on. While it is off, the commands of a
+    /// session ([`super::launch::COMMANDS`]) are refused `422 command_refused`. Off, unless the
+    /// server turns it on.
+    pub steer: bool,
     /// The token of `api.json`, with the actor it stands for, which never gives way.
     token: (Token, Actor),
     /// The credentials of pages, each with the actor it stands for, the oldest first, at most
@@ -421,6 +432,7 @@ impl Door {
             port,
             origins,
             codes: Codes::default(),
+            steer: false,
             token: (token, actor),
             pages: Vec::new(),
         }
@@ -540,8 +552,9 @@ pub enum Reached<'a> {
         params: Vec<(&'static str, &'a str)>,
     },
     /// No route: a path of no route (`404`), a method that the path does not take (`405`), or a
-    /// path under a reserved resource (`501`). The request brought a credential, since a request
-    /// that reaches no route takes one as every route but the one of the code does.
+    /// path under a reserved resource (`501`). Or a command of a session while the setting steer
+    /// is off (`422`), which its route does not reach. The request brought a credential, since a
+    /// request that reaches no route takes one as every route but the one of the code does.
     Refused {
         /// The body of the answer, whose code gives its status.
         problem: Problem,
@@ -568,11 +581,21 @@ pub fn admit<'a>(door: &Door, asked: &Asked<'a>) -> Admitted<'a> {
     let reached = match find(method, asked.path) {
         Found::Route(route, params) => match route.takes {
             Takes::Code => Reached::Code { route, params },
-            Takes::Credential => Reached::Credential {
-                route,
-                params,
-                actor: credential(door, asked)?.0,
-            },
+            Takes::Credential => {
+                let actor = credential(door, asked)?.0;
+                if launch::needs_setting(route) && !door.steer {
+                    Reached::Refused {
+                        problem: launch::off(),
+                        allow: Vec::new(),
+                    }
+                } else {
+                    Reached::Credential {
+                        route,
+                        params,
+                        actor,
+                    }
+                }
+            }
             Takes::Installation => match credential(door, asked)? {
                 (actor, true) => Reached::Credential {
                     route,
@@ -1304,6 +1327,19 @@ mod tests {
             {
                 reached[1] += 1;
             }
+            (Reached::Refused { problem, allow }, Some(expected))
+                if launch::needs_setting(expected) =>
+            {
+                assert_eq!(
+                    (problem, allow),
+                    (launch::off(), Vec::new()),
+                    "the case \"{}\" on {} {}: a command of a session is refused while the setting steer is off, and the door of the test holds it off",
+                    case.name,
+                    case.method,
+                    case.target
+                );
+                reached[2] += 1;
+            }
             (Reached::Refused { problem, allow }, None) => {
                 assert!(
                     matches!(problem.status(), 404 | 405 | 501),
@@ -1324,6 +1360,72 @@ mod tests {
                 case.name, case.method, case.target
             ),
         }
+    }
+
+    #[test]
+    fn a_command_of_a_session_is_refused_after_the_credential_while_steer_is_off() {
+        let (mut door, page) = door();
+        let own = format!("127.0.0.1:{PORT}");
+        let ask = |door: &Door, path: &str, credential: Option<&Token>| {
+            let bearer = credential.map(|token| format!("Bearer {}", token.as_str()));
+            let mut headers = vec![("Host", own.as_str())];
+            if let Some(bearer) = bearer.as_deref() {
+                headers.push(("Authorization", bearer));
+            }
+            let asked = Asked {
+                method: "POST",
+                path,
+                headers: &headers,
+            };
+            admit(door, &asked).map(|passed| match passed.reach() {
+                Reached::Credential { route, .. } => Ok(route.id),
+                Reached::Refused { problem, .. } => Err(problem),
+                Reached::Code { .. } => Err(refusal(ErrorCode::Internal)),
+            })
+        };
+        assert!(
+            !door.steer,
+            "a door holds the setting steer off until its server turns it on"
+        );
+        for id in launch::COMMANDS {
+            let path = route_by_id(id).example_path();
+            assert_eq!(
+                ask(&door, &path, None),
+                Err(ErrorCode::TokenMissing),
+                "{id} with no credential: the door asks the credential before the setting"
+            );
+            for credential in [&token(), &page] {
+                assert_eq!(
+                    ask(&door, &path, Some(credential)),
+                    Ok(Err(launch::off())),
+                    "{id} while the setting steer is off"
+                );
+            }
+        }
+        assert_eq!(
+            ask(&door, "/v1/codes", Some(&token())),
+            Ok(Ok("codes.make")),
+            "the setting steer holds back a route that is no command of a session"
+        );
+        door.steer = true;
+        for id in launch::COMMANDS {
+            let path = route_by_id(id).example_path();
+            for credential in [&token(), &page] {
+                assert_eq!(
+                    ask(&door, &path, Some(credential)),
+                    Ok(Ok(*id)),
+                    "{id} while the setting steer is on: a page and the token of api.json reach it"
+                );
+            }
+        }
+    }
+
+    /// The route of the table with the id `id`.
+    fn route_by_id(id: &str) -> &'static Route {
+        ROUTES
+            .iter()
+            .find(|route| route.id == id)
+            .unwrap_or_else(|| panic!("{id} is no route of the table"))
     }
 
     #[test]

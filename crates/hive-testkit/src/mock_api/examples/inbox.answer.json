@@ -13,9 +13,9 @@
   "answer": {
     "status": 202,
     "body": {
-      "command": "019af463-8f9b-7c00-8abc-00000000001f",
+      "command": "019af463-8f9b-7c00-8abc-000000000023",
       "cursor": "$cursor:newest",
-      "event": "019af463-8f9b-7c00-8abc-00000000001f"
+      "event": "019af463-8f9b-7c00-8abc-000000000023"
     }
   }
 }
