@@ -86,10 +86,11 @@ pub fn answer(ask: &Ask, seams: &dyn Seams) -> Answer {
 /// Adds to the projections that the hub follows those that the scheduler and its jobs read and
 /// the hub does not follow already: the book of the timers, the runs analysed, and the turns of
 /// retention once retention may run ([`retention::may_run`]). The tree, the activity and the cost,
-/// which the jobs read too, the hub follows for its views.
+/// which the jobs read too, the hub follows for its views. The book is the bounded one, parted by
+/// the groups of the fold ([`Book::bounded`]): its timers at a place fold with their group.
 pub fn follow(followers: &mut Followers) -> Result<(), Twice> {
     if followers.get::<Book>().is_none() {
-        followers.add(Book::new())?;
+        followers.add_parted(Book::bounded())?;
     }
     if followers.get::<Analysed>().is_none() {
         followers.add(Analysed::default())?;
