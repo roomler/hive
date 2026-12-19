@@ -30,9 +30,10 @@
 //! 120 s and `restart` 60 s, and each starts only where that much is left. A profile of nextest
 //! that stops a test sooner stops this one on a slow machine.
 //!
-//! **The report as the runner reads it.** The reader of the node runner, `nodes::report` of the
-//! kit, is a part of its own of this block. The test that holds its reading of the report that the
-//! selftest writes comes with it.
+//! **The report as the runner reads it.** The node runner reads the report through a reader of its
+//! own, [`hive_testkit::nodes::report`], since the kit is never a dependency of the binary.
+//! [`the_runner_reads_the_report_that_the_selftest_writes`] holds that it reads what a real run
+//! printed, with lines of a shell before it, as the selftest wrote it.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -45,6 +46,7 @@ use hive::selftest::process::runs as runs_process;
 use hive::selftest::steps::DOWN_CALLS;
 use hive_testkit::nodes::carrier::pause_between_tries;
 use hive_testkit::nodes::files::{differ, list};
+use hive_testkit::nodes::report::{FORMS, Outcome, ReportRead};
 use hive_testkit::runner::home::Home;
 use hive_testkit::runner::process::Deadline;
 use serde_json::Value;
@@ -533,6 +535,63 @@ fn a_killed_selftest_is_swept_by_the_next() {
         [] as [PathBuf; 0],
         "no run is left under the root"
     );
+}
+
+#[test]
+fn the_runner_reads_the_report_that_the_selftest_writes() {
+    let profile = Profile::new("selftest-read");
+    let output = profile
+        .selftest(&["--checks", "session"])
+        .output()
+        .unwrap_or_else(|error| panic!("the binary runs: {error}"));
+    let run = Ran::of(&output);
+    assert_eq!(run.outcome("session"), "passed", "{}", run.said());
+    let printed = String::from_utf8_lossy(&output.stdout).into_owned();
+    let through_a_shell = format!("Last login: never\n{{not the report\n{printed}");
+    for text in [printed.as_str(), through_a_shell.as_str()] {
+        let read = ReportRead::read(text)
+            .unwrap_or_else(|why| panic!("the runner reads the report: {why}\n{}", run.said()));
+        assert!(FORMS.contains(&read.form), "{}", run.said());
+        assert_eq!(read.whole, run.report, "the runner keeps the report whole");
+        assert_eq!(read.version, env!("CARGO_PKG_VERSION"), "{}", run.said());
+        assert_eq!(
+            Some(read.identity.as_str()),
+            run.report["identity"].as_str()
+        );
+        assert_eq!(read.outcome, Outcome::Passed, "{}", run.said());
+        assert_eq!(read.outcome_of("session"), Some(Outcome::Passed));
+        assert_eq!(
+            read.outcome_of("hooks"),
+            Some(Outcome::Skipped),
+            "a check not asked"
+        );
+        let written: Vec<(String, String)> = run.report["checks"]
+            .as_array()
+            .unwrap_or_else(|| panic!("the report has its checks: {}", run.said()))
+            .iter()
+            .map(|check| {
+                (
+                    check["check"].as_str().unwrap_or_default().to_owned(),
+                    check["outcome"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect();
+        let read_back: Vec<(String, String)> = read
+            .checks
+            .iter()
+            .map(|check| (check.check.clone(), check.outcome.name().to_owned()))
+            .collect();
+        assert_eq!(
+            read_back, written,
+            "every check, in its order and its outcome"
+        );
+        assert_eq!(
+            (read.hook_p99_ms, read.hook_budget_ms),
+            (None, None),
+            "hooks was not asked"
+        );
+        assert!(read.left.is_empty(), "{}", run.said());
+    }
 }
 
 #[test]
