@@ -278,6 +278,7 @@ A look asks the daemon through the API and never opens the database. It takes `-
 | `hive open` | 1 | B17 | yes | Opens the web UI in the browser. |
 | `hive router` | 1 | B19 | yes | The router in shadow mode, and its report. |
 | `hive detect` | 1 | B20 | yes | The findings of the analyser. |
+| `hive rules` | 1 | B28 | yes | The interceptor's rules, in the order in which they are asked. |
 | `hive doctor` | 1 | B22 | no | Checks an installation and says what to fix. |
 | `hive answer` | 2 | B33 | no | Answers an item of the inbox. |
 | `hive proposals` | 2 | B37 | no | The proposals of the optimizer, by the saving they expect. |

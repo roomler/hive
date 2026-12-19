@@ -1,0 +1,240 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use hive_registry::file::Memory;
+
+use super::*;
+
+/// A home of its own for a test, new and empty, removed at its end.
+struct Home(PathBuf);
+
+impl Home {
+    fn new(name: &str) -> Self {
+        let home = std::env::temp_dir()
+            .join(format!("hive-cli-rules-test-{}", std::process::id()))
+            .join(name);
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap_or_else(|error| panic!("the home of the test: {error}"));
+        Self(home)
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The files of `home` with this file of rules.
+fn with_file(home: &Path, text: &str) -> Memory {
+    let memory = Memory::new();
+    memory.write(&home.join(file::FILE), text.as_bytes());
+    memory
+}
+
+/// What `hive rules` said: its code, its output and its errors.
+fn said(home: &Path, files: &Memory) -> (Code, String, String) {
+    let (mut output, mut errors) = (Vec::new(), Vec::new());
+    let code = run(home, files, &mut output, &mut errors);
+    let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap_or_else(|error| panic!("{error}"));
+    (code, text(output), text(errors))
+}
+
+/// The guard and two rules of the file, one of which fails closed.
+const FILE: &str = r#"[cache_guard]
+large = 150000
+
+[[rule]]
+name = "no-force-push"
+at = ["tool.before_call"]
+when = { tool = ["Bash"], input = ["push --force"] }
+do = "deny"
+reason = "not from a session"
+unreachable = "closed"
+
+[[rule]]
+name = "review-when-done"
+at = ["agent.says_done", "run.after_end"]
+do = "template"
+template = "review"
+runs = "agent"
+limit = "30m"
+reports = true
+"#;
+
+#[test]
+fn the_list_is_printed_in_the_order_in_which_it_is_asked() {
+    let home = Home::new("order");
+    let (code, output, errors) = said(&home.0, &with_file(&home.0, FILE));
+    assert_eq!((code, errors.as_str()), (Code::Done, ""));
+    assert_eq!(
+        output,
+        "\
+The rules, in the order in which they are asked:
+   1. cache-guard  from built_in  at prompt.before_send  runs code  fails open  answered on the home
+   2. no-force-push  from file  at tool.before_call  runs code  fails closed  answered on the home
+   3. review-when-done  from file  at agent.says_done,run.after_end  runs agent  fails open  answered on the home  reports only
+Where the node cannot be reached, these points refuse:
+      tool.before_call by no-force-push
+Where the home cannot be reached, these points refuse:
+      tool.before_call by no-force-push
+No daemon has published a list: where none answers, every point lets everything pass.
+"
+    );
+    // No file: no rule.
+    let (code, output, _) = said(&home.0, &Memory::new());
+    assert_eq!(code, Code::Done);
+    assert!(
+        output.starts_with("No rule: every point lets everything pass.\n"),
+        "{output}"
+    );
+}
+
+#[test]
+fn a_file_that_makes_no_list_is_said_with_its_line_the_list_in_force_and_the_code_1() {
+    let home = Home::new("refused");
+    let none = "hive rules: no daemon has published a list: where none answers, every point lets everything pass.\n";
+    // A rule of the file takes the name of the guard: the file is refused at the name.
+    let taken = FILE.replace("no-force-push", "cache-guard");
+    let (code, output, errors) = said(&home.0, &with_file(&home.0, &taken));
+    assert_eq!((code, output.as_str()), (Code::Failed, ""));
+    assert!(
+        errors.starts_with("hive rules: no list: the file of rules does not load\n")
+            && errors.contains("rules.toml:5:1: error: each rule has a name of its own")
+            && errors.ends_with(none),
+        "{errors}"
+    );
+    // A file that does not load is said with the line of its problem.
+    let hot = FILE.replace("\"agent.says_done\", ", "\"tool.before_call\", ");
+    let (code, output, errors) = said(&home.0, &with_file(&home.0, &hot));
+    assert_eq!((code, output.as_str()), (Code::Failed, ""));
+    assert!(
+        errors.starts_with("hive rules: no list: the file of rules does not load\n")
+            && errors
+                .contains("rules.toml:14:7: error: an agent stands only on a point of minutes")
+            && errors.ends_with(none),
+        "{errors}"
+    );
+    // The list that the daemon holds stays in force, and is said by its version.
+    let held = making::make(
+        SanitizerRules::of_this_build(),
+        &making::Definitions::default(),
+        &Handles {
+            caches: Arc::new(NoCaches),
+        },
+    )
+    .unwrap_or_else(|refused| panic!("{refused}"));
+    let held = Table::of(&held, &making::Definitions::default());
+    table::publish(&home.0, &held).unwrap_or_else(|error| panic!("{error}"));
+    let (code, output, errors) = said(&home.0, &with_file(&home.0, &hot));
+    assert_eq!((code, output.as_str()), (Code::Failed, ""));
+    assert!(
+        errors.ends_with(&format!(
+            "\nhive rules: the daemon holds the list of the version {}, which stays in force.\n",
+            held.version
+        )),
+        "{errors}"
+    );
+}
+
+#[test]
+fn the_points_closed_where_the_node_is_lost_and_where_the_home_is_lost_are_printed_apart() {
+    let rule = |name: &str| {
+        name.parse::<hive_core::name::RuleName>()
+            .unwrap_or_else(|error| panic!("{error:?}"))
+    };
+    let table = Table {
+        version: "0".repeat(64),
+        said: "0".repeat(64),
+        rules: Vec::new(),
+        closed_node: vec![(hive_rules::contract::Point::ToolAboutToRun, rule("on-node"))],
+        closed_home: vec![
+            (
+                hive_rules::contract::Point::PromptSubmitted,
+                rule("on-home"),
+            ),
+            (hive_rules::contract::Point::RunEnded, rule("at-the-end")),
+        ],
+    };
+    let mut output = Vec::new();
+    print(&table, &InForce::None, &mut output).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(
+        String::from_utf8(output).unwrap_or_else(|error| panic!("{error}")),
+        "\
+No rule: every point lets everything pass.
+Where the node cannot be reached, these points refuse:
+      tool.before_call by on-node
+Where the home cannot be reached, these points refuse:
+      prompt.before_send by on-home
+      run.after_end by at-the-end
+No daemon has published a list: where none answers, every point lets everything pass.
+"
+    );
+    // A list that closes nothing where the node is lost says so.
+    let home_only = Table {
+        closed_node: Vec::new(),
+        ..table
+    };
+    let mut output = Vec::new();
+    print(&home_only, &InForce::None, &mut output).unwrap_or_else(|error| panic!("{error}"));
+    let output = String::from_utf8(output).unwrap_or_else(|error| panic!("{error}"));
+    assert!(
+        output.contains("Where the node cannot be reached, every point lets everything pass.\nWhere the home cannot be reached, these points refuse:\n"),
+        "{output}"
+    );
+}
+
+#[test]
+fn the_list_that_the_daemon_holds_is_said() {
+    let home = Home::new("held");
+    let files = with_file(&home.0, FILE);
+    let last = |output: &str| output.lines().last().unwrap_or_default().to_owned();
+    let (_, output, _) = said(&home.0, &files);
+    assert_eq!(
+        last(&output),
+        "No daemon has published a list: where none answers, every point lets everything pass."
+    );
+    // The daemon holds the list of the file.
+    let definitions = file::read(&home.0, &files).unwrap_or_else(|unread| panic!("{unread}"));
+    let handles = Handles {
+        caches: Arc::new(NoCaches),
+    };
+    let list = making::make(SanitizerRules::of_this_build(), &definitions, &handles)
+        .unwrap_or_else(|refused| panic!("{refused}"));
+    table::publish(&home.0, &Table::of(&list, &definitions))
+        .unwrap_or_else(|error| panic!("{error}"));
+    let (_, output, _) = said(&home.0, &files);
+    assert_eq!(last(&output), "The daemon holds this list.");
+    // A file whose action alone was edited makes another list than the one the daemon holds.
+    let edited = with_file(
+        &home.0,
+        &FILE.replace("not from a session", "not from any session"),
+    );
+    let (_, output, _) = said(&home.0, &edited);
+    assert!(
+        last(&output).starts_with("The daemon holds another list"),
+        "{output}"
+    );
+    // The daemon holds the list of another file.
+    let other = making::make(
+        SanitizerRules::of_this_build(),
+        &making::Definitions::default(),
+        &handles,
+    )
+    .unwrap_or_else(|refused| panic!("{refused}"));
+    let other = Table::of(&other, &making::Definitions::default());
+    table::publish(&home.0, &other).unwrap_or_else(|error| panic!("{error}"));
+    let (code, output, _) = said(&home.0, &files);
+    assert_eq!(code, Code::Done);
+    assert_eq!(
+        last(&output),
+        format!(
+            "The daemon holds another list, of the version {}: it takes this one at its next scan of the file, or refuses it.",
+            other.version
+        )
+    );
+    // A table that does not read is none.
+    fs::write(table::path(&home.0), b"{}").unwrap_or_else(|error| panic!("{error}"));
+    let (_, output, _) = said(&home.0, &files);
+    assert!(last(&output).starts_with("No daemon has published a list"));
+}
