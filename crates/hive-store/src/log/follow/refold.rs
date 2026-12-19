@@ -41,10 +41,10 @@ use hive_core::clock::Clock;
 use hive_core::id::RunId;
 use hive_core::time::Timestamp;
 
-use super::{Followers, PAGE, Unequal, events_of};
+use super::{Followers, PAGE, Unequal};
 use crate::contract::{Entry, Position, ReadError, Reader, Scope, Store, StoreError, Stored};
 use crate::log::fold::{
-    Folded, FoldedAt, FoldedRead, FoldedWrite, Folding, Group, Key, Mark, Narrow, Order, Place, Row,
+    FoldedAt, FoldedRead, FoldedWrite, Folding, Group, Key, Mark, Narrow, Order, Place, Row,
 };
 
 /// What a rebuild that folds as it goes did ([`Followers::rebuild_folded`]).
@@ -202,7 +202,8 @@ fn follows(reader: &dyn Reader, group: &Group, rows: &FoldedAt) -> Result<bool, 
 /// The answers of a group, as the fold asks them.
 type Answers<'a> = dyn FnMut(&Followers, &Group) -> Result<Vec<Row>, StoreError> + 'a;
 
-/// What a pass shows after each page, for a test that holds it at every step.
+/// What a pass shows after the net of each page and after its fold, for a test that holds it at
+/// every step.
 type Observe<'a> = dyn FnMut(&Followers, &dyn FoldedRead) + 'a;
 
 impl Followers {
@@ -240,7 +241,7 @@ impl Followers {
     }
 
     /// The pass of [`Followers::rebuild_folded`], which shows the projections and the rows to
-    /// `observe` after each page.
+    /// `observe` after the net and the events of each page, and again after its fold.
     fn refold(
         &mut self,
         reader: &dyn Reader,
@@ -268,6 +269,7 @@ impl Followers {
             }
             at = page.until.or(at);
             self.at = at;
+            observe(self, &*pass.store);
             if let Some(at) = at {
                 self.fold_page(reader, pass, at, !page.more, answers)?;
             }
@@ -309,13 +311,24 @@ impl Followers {
                         pass.met.entry(found.group).or_insert(found.change.get());
                         continue;
                     }
+                    // A group with a record that the events of this one name comes back first,
+                    // and its rows go with this one's.
+                    let mut back = vec![found.group];
                     if let Some(group) = pass.store.group_under(pass.mark, found.group)?
                         && !followers.stands(&group)
                     {
-                        followers.bring_back_to(reader, &group, change - 1)?;
+                        let (store, mark) = (&*pass.store, pass.mark);
+                        followers.bring_back_from(
+                            reader,
+                            store,
+                            mark,
+                            &group,
+                            change - 1,
+                            &mut back,
+                        )?;
                         brought = true;
                     }
-                    pass.unfold(&[found.group])?;
+                    pass.unfold(&back)?;
                 }
             }
             Ok(brought)
@@ -371,6 +384,7 @@ impl Followers {
                 && own.change.get() <= until
                 && stale.is_empty()
                 && pass.store.group_under(pass.mark, group.run)?.as_ref() == Some(&group)
+                && self.records_hold(&*pass.store, pass.mark, &group)?
                 && !follows(reader, &group, &own)?
             {
                 self.forget_group(&group);
@@ -378,7 +392,7 @@ impl Followers {
                 pass.settled(group.run);
                 continue;
             }
-            let mut rows = match answers(self, &group) {
+            let rows = match answers(self, &group) {
                 Ok(rows) => rows,
                 Err(error) => {
                     pass.failed.insert(group.run, error);
@@ -386,18 +400,8 @@ impl Followers {
                 }
             };
             pass.unfold(&stale)?;
-            let mut events = BTreeSet::new();
-            events_of(reader, &group, until, self.page, &mut |event| {
-                events.insert(event.event.id());
-            })?;
-            rows.extend(events.into_iter().map(|id| Row::key(&Key::Event(id))));
             let run = group.run;
-            let folded = Folded {
-                group,
-                mark: *pass.mark,
-                at,
-                rows,
-            };
+            let folded = self.folded_of(reader, group, *pass.mark, at, rows)?;
             if let Err(error) = pass.store.fold(core::slice::from_ref(&folded)) {
                 pass.failed.insert(run, error);
                 continue;
