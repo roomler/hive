@@ -210,15 +210,31 @@ fn found(connection: &Connection, key: &Key) -> Result<Vec<FoldedAt>, StoreError
     )
 }
 
-/// [`FoldedRead::group`] on a connection.
-fn group(connection: &Connection, run: RunId) -> Result<Option<Group>, StoreError> {
-    let keys = all(
-        connection,
-        "SELECT DISTINCT key FROM folded_rows WHERE family = ?1 AND \"group\" = ?2 \
-         AND mark IN (SELECT mark FROM folded_groups WHERE \"group\" = ?2)",
-        params![KEYS, run.as_bytes().as_slice()],
-        |row| row.get::<_, String>(0).map_err(StoreError::new),
-    )?;
+/// [`FoldedRead::group`] on a connection, or [`FoldedRead::group_under`] where a mark is given.
+fn group(
+    connection: &Connection,
+    run: RunId,
+    mark: Option<&Mark>,
+) -> Result<Option<Group>, StoreError> {
+    let text = |row: &rusqlite::Row<'_>| row.get::<_, String>(0).map_err(StoreError::new);
+    let held = run.as_bytes().as_slice();
+    let keys = match mark {
+        None => all(
+            connection,
+            "SELECT DISTINCT key FROM folded_rows WHERE family = ?1 AND \"group\" = ?2 \
+             AND mark IN (SELECT mark FROM folded_groups WHERE \"group\" = ?2)",
+            params![KEYS, held],
+            text,
+        )?,
+        Some(mark) => all(
+            connection,
+            "SELECT DISTINCT key FROM folded_rows WHERE family = ?1 AND \"group\" = ?2 \
+             AND mark = ?3 AND EXISTS \
+             (SELECT 1 FROM folded_groups WHERE \"group\" = ?2 AND mark = ?3)",
+            params![KEYS, held, mark.as_bytes().as_slice()],
+            text,
+        )?,
+    };
     if keys.is_empty() {
         return Ok(None);
     }
@@ -268,7 +284,11 @@ macro_rules! folded_read {
             }
 
             fn group(&self, run: RunId) -> Result<Option<Group>, StoreError> {
-                self.reading(|connection| group(connection, run))
+                self.reading(|connection| group(connection, run, None))
+            }
+
+            fn group_under(&self, mark: &Mark, run: RunId) -> Result<Option<Group>, StoreError> {
+                self.reading(|connection| group(connection, run, Some(mark)))
             }
 
             fn folded(&self) -> Result<Vec<FoldedAt>, StoreError> {
@@ -361,6 +381,26 @@ impl FoldedWrite for SqliteStore {
                         "DELETE FROM folded_groups WHERE \"group\" = ?1",
                     ] {
                         connection.execute(sql, [run]).map_err(StoreError::new)?;
+                    }
+                }
+                Ok(())
+            })
+        })
+    }
+
+    fn unfold_under(&mut self, mark: &Mark, groups: &[RunId]) -> Result<(), StoreError> {
+        self.unit(core::convert::identity, |connection, _| {
+            savepoint(connection, "unfold", |connection| {
+                let mark = mark.as_bytes().as_slice();
+                for run in groups {
+                    let run = run.as_bytes().as_slice();
+                    for sql in [
+                        "DELETE FROM folded_rows WHERE mark = ?1 AND \"group\" = ?2",
+                        "DELETE FROM folded_groups WHERE mark = ?1 AND \"group\" = ?2",
+                    ] {
+                        connection
+                            .execute(sql, params![mark, run])
+                            .map_err(StoreError::new)?;
                     }
                 }
                 Ok(())

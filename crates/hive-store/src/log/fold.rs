@@ -536,6 +536,10 @@ pub trait FoldedRead {
     /// whose text names nothing is an error.
     fn group(&self, run: RunId) -> Result<Option<Group>, StoreError>;
 
+    /// The group that a run names, as its keys hold it under one mark, where it is folded under
+    /// that mark: a group that two marks hold may hold other keys under each.
+    fn group_under(&self, mark: &Mark, run: RunId) -> Result<Option<Group>, StoreError>;
+
     /// Every folded group, under each mark, in the order of the mark and the run.
     fn folded(&self) -> Result<Vec<FoldedAt>, StoreError>;
 }
@@ -549,6 +553,11 @@ pub trait FoldedWrite: FoldedRead {
 
     /// Removes the rows of groups under every mark: they stand in memory again.
     fn unfold(&mut self, groups: &[RunId]) -> Result<(), StoreError>;
+
+    /// Removes the rows of groups under one mark, and leaves those of every other mark: a rebuild
+    /// under a new mark removes the rows that it finds stale under its own mark, while answers may
+    /// still read the old one.
+    fn unfold_under(&mut self, mark: &Mark, groups: &[RunId]) -> Result<(), StoreError>;
 
     /// Removes every group and row of a mark, once the rows of the mark that replaces it are
     /// whole.
@@ -564,6 +573,28 @@ pub struct MemoryFolds {
 }
 
 impl MemoryFolds {
+    /// The group that a run names, as its keys hold it under the marks that `under` takes.
+    fn keys_of(
+        &self,
+        run: RunId,
+        under: impl Fn(&Mark) -> bool,
+    ) -> Result<Option<Group>, StoreError> {
+        let mut group: Option<Group> = None;
+        for (mark, family, key, held) in self.rows.keys() {
+            if family == KEYS
+                && *held == run
+                && under(mark)
+                && self.groups.contains_key(&(*mark, run))
+            {
+                let key = Key::parse(key).ok_or_else(|| {
+                    StoreError::new(format!("a folded key `{key}` names nothing"))
+                })?;
+                group.get_or_insert_with(|| Group::of(run)).add(key);
+            }
+        }
+        Ok(group)
+    }
+
     /// Removes the rows of a group under a mark.
     fn clear(&mut self, mark: Mark, group: RunId) {
         self.groups.remove(&(mark, group));
@@ -641,26 +672,32 @@ impl FoldedRead for MemoryFolds {
     }
 
     fn found(&self, key: &Key) -> Result<Vec<FoldedAt>, StoreError> {
+        // Every row belongs to a folded group, so no row stands before the least of their runs,
+        // and the rows of a key under a mark are read as a range, as an index of SQLite reads them.
+        let Some(least) = self.groups.keys().map(|(_, run)| *run).min() else {
+            return Ok(Vec::new());
+        };
+        let marks: BTreeSet<Mark> = self.groups.keys().map(|(mark, _)| *mark).collect();
         let text = key.text();
-        Ok(self
-            .rows
-            .keys()
-            .filter(|(_, family, held, _)| family == KEYS && *held == text)
-            .filter_map(|(mark, _, _, group)| self.groups.get(&(*mark, *group)).copied())
-            .collect())
+        let mut found = Vec::new();
+        for mark in marks {
+            let from = (mark, KEYS.to_owned(), text.clone(), least);
+            for (of, family, held, group) in self.rows.range(from..).map(|(held, _)| held) {
+                if *of != mark || family != KEYS || *held != text {
+                    break;
+                }
+                found.extend(self.groups.get(&(mark, *group)).copied());
+            }
+        }
+        Ok(found)
     }
 
     fn group(&self, run: RunId) -> Result<Option<Group>, StoreError> {
-        let mut group: Option<Group> = None;
-        for (mark, family, key, held) in self.rows.keys() {
-            if family == KEYS && *held == run && self.groups.contains_key(&(*mark, run)) {
-                let key = Key::parse(key).ok_or_else(|| {
-                    StoreError::new(format!("a folded key `{key}` names nothing"))
-                })?;
-                group.get_or_insert_with(|| Group::of(run)).add(key);
-            }
-        }
-        Ok(group)
+        self.keys_of(run, |_| true)
+    }
+
+    fn group_under(&self, mark: &Mark, run: RunId) -> Result<Option<Group>, StoreError> {
+        self.keys_of(run, |of| of == mark)
     }
 
     fn folded(&self) -> Result<Vec<FoldedAt>, StoreError> {
@@ -682,6 +719,13 @@ impl FoldedWrite for MemoryFolds {
         self.groups.retain(|(_, group), _| !groups.contains(group));
         self.rows
             .retain(|(_, _, _, group), _| !groups.contains(group));
+        Ok(())
+    }
+
+    fn unfold_under(&mut self, mark: &Mark, groups: &[RunId]) -> Result<(), StoreError> {
+        for group in groups {
+            self.clear(*mark, *group);
+        }
         Ok(())
     }
 
