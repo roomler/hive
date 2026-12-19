@@ -36,7 +36,8 @@
 //!
 //! - A command is read only from the tools whose input is a shell command, and only where each of
 //!   its characters is a letter, a digit, whitespace, a quote, one of `-_./=:,+@`, or a separator
-//!   (`;`, `&`, `|`, a line feed or a carriage return). Every other character expands,
+//!   (`;`, `&`, `|`, a line feed, or a carriage return before a line feed, as bash under Cygwin
+//!   may drop a carriage return and join what stands around it). Every other character expands,
 //!   substitutes, groups, redirects, globs, escapes or comments in bash, sh, PowerShell or cmd,
 //!   and a character beyond ASCII may be read as one of them. The words `2>&1`, `1>&2` and `>&2`,
 //!   which join two streams and name no file, are the one redirection it reads.
@@ -67,7 +68,10 @@
 //!   It reads the flags of a program in each piece of a word after a `,` too, which PowerShell
 //!   may hand over as a word of its own, and a flag that gives code to any program in each piece
 //!   between `=`, `,` and whitespace, as Go reads the flags in the value of `-ldflags`. So a
-//!   message that names such a flag, as `-m "drop -exec"`, is asked.
+//!   message that names such a flag, as `-m "drop -exec"`, is asked. A short flag of git is read
+//!   where git reads it: `-c` with a value before the subcommand or after `clone`, `-x` after
+//!   `rebase`, `-u` after `clone` and `ls-remote`. A dashed command of git, as `git-push`, is read
+//!   as git and its subcommand, and the words after `--` of gh as the flags of `git clone`.
 //! - A path is read when it holds no wildcard, no `..`, no name that ends in a dot or a space, no
 //!   colon after the drive, no short name (`~` and a digit), no run of whitespace, and no
 //!   character beyond ASCII. It lies under the folder of the pattern that matches it.
@@ -81,6 +85,9 @@
 //! What the guard does not read is the data that a program it lets through reads: a build or a
 //! test runs the code of the session, and a program that writes the files that an archive, a
 //! patch or a checkout names may write any file. A pattern that names such a program allows that.
+//! Nor does it read the settings that a repository holds: an alias of git, `help.autocorrect`,
+//! which runs the command that a mistyped word is nearest to, and `--git-dir` or `-C` that names
+//! a repository the session wrote, make git run what its words do not name.
 //! A `yes` with the pattern `*` allows any code: the guard reads the names of programs and not
 //! the programs, so a session that copies a shell under another name, or writes a script and runs
 //! it, runs what it likes under `*`.
@@ -451,10 +458,11 @@ const JOINS: &[&str] = &["2>&1", "1>&2", ">&2"];
 const SEPARATORS: [char; 5] = [';', '&', '|', '\n', '\r'];
 
 /// The parts of a command as the guard reads them, or `None` where it cannot read the command
-/// whole.
+/// whole. A carriage return that no line feed follows is not read: bash under Cygwin with
+/// `igncr` drops it and joins what stands around it, as `r\rm` runs `rm`.
 fn parts(command: &str) -> Option<Vec<Part>> {
     let command = without_joins(command);
-    if !command.chars().all(plain) {
+    if !command.chars().all(plain) || lone_return(&command) {
         return None;
     }
     let mut parts = Vec::new();
@@ -470,6 +478,12 @@ fn parts(command: &str) -> Option<Vec<Part>> {
         parts.push(Part { written, readings });
     }
     Some(parts)
+}
+
+/// Whether a text holds a carriage return that no line feed follows.
+fn lone_return(text: &str) -> bool {
+    text.match_indices('\r')
+        .any(|(at, _)| !text[at + 1..].starts_with('\n'))
 }
 
 /// A run of a word: the characters that one quote holds, or that no quote holds.
@@ -640,31 +654,48 @@ fn unquoted(word: &str) -> String {
 /// Whether the words of a part, in one reading, run only what they say: see the module's "What
 /// the guard reads whole".
 fn readable(words: &[String]) -> bool {
-    let Some((first, rest)) = words.split_first() else {
+    let Some(first) = words.first() else {
         return false;
     };
     if first.contains(['=', ',']) {
         return false;
     }
-    let read_as = programs(first);
-    if read_as[0].is_empty() || read_as.iter().any(|program| runs_another(program)) {
+    if programs(first)[0].is_empty() || programs(first).iter().any(|one| runs_another(one)) {
         return false;
     }
+    let words = &undashed(words);
+    let Some((first, rest)) = words.split_first() else {
+        return false;
+    };
+    let read_as = programs(first);
+    let is = |name: &str| read_as.iter().any(|program| program == name);
+    let has = |name: &str| rest.iter().any(|word| word == name);
     let launches = LAUNCHERS
         .iter()
-        .filter(|(launcher, _)| read_as.iter().any(|program| program == launcher))
+        .filter(|(launcher, _)| is(launcher))
         .any(|(_, runs)| {
             rest.iter()
                 .any(|word| runs.contains(&word.to_ascii_lowercase().as_str()))
         });
+    // `go run` of a module at a version fetches its code and runs it.
+    let fetches = is("go") && has("run") && rest.iter().any(|word| word.contains('@'));
+    // gh hands the words after `--` to `git clone`, which reads them as its own flags.
+    let passed: Vec<String> = match rest.iter().position(|word| word == "--") {
+        Some(at) if is("gh") => ["git", "clone"]
+            .into_iter()
+            .map(str::to_owned)
+            .chain(rest[at + 1..].iter().cloned())
+            .collect(),
+        _ => Vec::new(),
+    };
     !launches
-        && words.iter().all(|word| {
+        && !fetches
+        && (2..passed.len()).all(|at| !gives_code("git", at, &passed))
+        && words.iter().enumerate().all(|(at, word)| {
             !word.starts_with('@')
                 && !defines(word)
                 && !word.to_ascii_lowercase().contains("ext::")
-                && !read_as
-                    .iter()
-                    .any(|program| gives_code(program, word, words))
+                && !read_as.iter().any(|program| gives_code(program, at, words))
                 && !word
                     .split(|character: char| {
                         matches!(character, '/' | '=' | ',' | ':')
@@ -677,6 +708,45 @@ fn readable(words: &[String]) -> bool {
                     .flat_map(|value| value.split(','))
                     .all(|value| !programs(value).iter().any(|program| runs_another(program)))
         })
+}
+
+/// The words of a part with a dashed command of git, as `git-push`, read as git and its
+/// subcommand, `git push`, as git runs it.
+fn undashed(words: &[String]) -> Vec<String> {
+    let Some((first, rest)) = words.split_first() else {
+        return Vec::new();
+    };
+    match program(first).strip_prefix("git-") {
+        Some(subcommand) if !subcommand.is_empty() => ["git", subcommand]
+            .into_iter()
+            .map(str::to_owned)
+            .chain(rest.iter().cloned())
+            .collect(),
+        _ => words.to_vec(),
+    }
+}
+
+/// Where the subcommand of git stands in the words of a part whose first word is git: the first
+/// word after the program that is no flag of git itself nor the value of one. The length of the
+/// words where none stands.
+fn git_subcommand(words: &[String]) -> usize {
+    let mut at = 1;
+    while let Some(word) = words.get(at) {
+        if !word.starts_with('-') {
+            return at;
+        }
+        let valued = matches!(
+            word.as_str(),
+            "-c" | "-C"
+                | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--super-prefix"
+                | "--config-env"
+        );
+        at += if valued { 2 } else { 1 };
+    }
+    words.len()
 }
 
 /// The drives of PowerShell through which a word defines what a later word runs: an alias, a
@@ -745,6 +815,7 @@ fn runs_another(program: &str) -> bool {
 /// the programs that start another later or elsewhere. In lower case.
 const RUNNERS: &str = "\
     sh ash dash ksh mksh yash csh tcsh fish rc nu xonsh elvish busybox toybox cmd command wsl \
+    rbash rksh trace-command trcm pcalua \
     wslhost git-bash mintty conhost wt powershell_ise - noglob nocorrect py ipython deno bun \
     bunx npx uvx pnpx tsx ts-node irb php expect r rscript julia osascript jshell dc m4 \
     java groovy scala kotlin swift guile sbcl clisp racket elixir iex erl escript ghci runghc \
@@ -804,6 +875,7 @@ const LAUNCHERS: &[(&str, &[&str])] = &[
     ("pre-commit", &["install"]),
     ("lefthook", &["install", "add"]),
     ("corepack", &["enable", "install"]),
+    ("bitsadmin", &["/setnotifycmdline"]),
     ("gh", &["alias", "extension", "ext", "config"]),
     (
         "systemctl",
@@ -845,7 +917,8 @@ const LAUNCHERS: &[(&str, &[&str])] = &[
 /// The flags that give code or a program to run, for any program, by their names.
 const CODE_FLAGS: &str = "\
     --eval --exec --exec-path --execute -exec -execdir -ok -okdir --command --config \
-    --config-env --call -toolexec --toolexec -vettool --vettool -extld --extld --upload-pack \
+    --config-env --call -toolexec --toolexec -vettool --vettool -extld --extld -extldflags \
+    --extldflags --hostname-bin --upload-pack \
     --receive-pack --extcmd --open-files-in-pager --script-shell --node-options --shell --rcfile \
     --init-file --to-command --use-compress-program --compress-program --checkpoint-action \
     --rsh-command --info-script --new-volume-script --template --pager --pre --preview \
@@ -860,7 +933,7 @@ const CODE_FLAGS: &str = "\
 const PROGRAM_FLAGS: &[(&str, &str, &str, &str)] = &[
     (
         "git",
-        "xO",
+        "O",
         "",
         "--exec --upload-pack --receive-pack --open-files-in-pager --extcmd --config \
          --template --sendmail-cmd",
@@ -880,23 +953,27 @@ const PROGRAM_FLAGS: &[(&str, &str, &str, &str)] = &[
     ("printf", "v", "", ""),
     ("fd", "xX", "", ""),
     ("fdfind", "xX", "", ""),
+    ("split", "", "", "--filter"),
+    ("sdiff", "", "", "--diff-program"),
+    ("diff3", "", "", "--diff-program"),
 ];
 
 /// The long flags of npm and pnpm that give code, a program or settings that name one.
 const NPM_FLAGS: &str = "--script-shell --node-options --call --userconfig --globalconfig \
-    --editor --browser --shell";
+    --editor --browser --shell --git";
 
 /// The long flags of tar that give a program to run.
 const TAR_FLAGS: &str = "--to-command --use-compress-program --checkpoint-action --rsh-command \
     --info-script --new-volume-script";
 
-/// Whether a word of a part is a flag that gives code or a program to run, in any form that a
-/// shell or the program takes it: see the module's "What the guard reads whole". A flag of
+/// Whether the word at `at` of a part is a flag that gives code or a program to run, in any form
+/// that a shell or the program takes it: see the module's "What the guard reads whole". A flag of
 /// [`CODE_FLAGS`] is read in each piece of the word between `=`, `,` and whitespace, as a program
 /// such as Go splits the value of `-ldflags` at whitespace and reads the flags in it; and the
 /// flags of the program itself in the word and in each piece after a `,`, which PowerShell hands
 /// over as a word of its own.
-fn gives_code(program: &str, word: &str, words: &[String]) -> bool {
+fn gives_code(program: &str, at: usize, words: &[String]) -> bool {
+    let word = words[at].as_str();
     let named = word
         .split(|character: char| matches!(character, '=' | ',') || character.is_ascii_whitespace())
         .filter(|piece| piece.starts_with('-'))
@@ -904,21 +981,21 @@ fn gives_code(program: &str, word: &str, words: &[String]) -> bool {
     named
         || std::iter::once(word)
             .chain(word.split(',').skip(1))
-            .any(|piece| program_gives_code(program, piece, words))
+            .any(|piece| program_gives_code(program, piece, at, words))
 }
 
-/// Whether a word, or a piece of one, gives code by a flag of `program` itself, beyond
-/// [`CODE_FLAGS`]. For git, `-c` gives a setting where a value follows it, and `-u` a program
-/// beside `clone` and `ls-remote`.
-fn program_gives_code(program: &str, word: &str, words: &[String]) -> bool {
+/// Whether a word at `at`, or a piece of one, gives code by a flag of `program` itself, beyond
+/// [`CODE_FLAGS`]. Git reads its short flags where it reads them (see [`git_gives_code`]); for gh,
+/// `-u` beside `clone` and `ls-remote` is asked as git's.
+fn program_gives_code(program: &str, word: &str, at: usize, words: &[String]) -> bool {
     let group = short_group(word);
     let beside = |subcommands: &[&str]| words.iter().any(|one| subcommands.contains(&one.as_str()));
     let old_style_key = !word.starts_with('-')
         && !word.is_empty()
         && word.chars().all(|letter| letter.is_ascii_alphabetic())
         && word.contains(['I', 'F']);
-    (matches!(program, "git" | "gh") && group.contains('u') && beside(&["clone", "ls-remote"]))
-        || (program == "git" && group.contains('c') && (group.ends_with('c') || word.contains('=')))
+    (program == "gh" && group.contains('u') && beside(&["clone", "ls-remote"]))
+        || (program == "git" && git_gives_code(word, at, words))
         || (matches!(program, "tar" | "bsdtar") && old_style_key)
         || PROGRAM_FLAGS
             .iter()
@@ -932,6 +1009,22 @@ fn program_gives_code(program: &str, word: &str, words: &[String]) -> bool {
                         .split_ascii_whitespace()
                         .any(|flag| long_flag(program, word, flag))
             })
+}
+
+/// Whether a word at `at` of a part of git, or a piece of one, gives code by a short flag of git,
+/// read where git reads it: `-c` with a value before the subcommand, where it sets a setting for
+/// the call, and after `clone`, where it sets one in the new repository; `-x` after `rebase`,
+/// where it runs a command after each commit; and `-u` after `clone` and `ls-remote`, where it
+/// names the program of the other side. So `git switch -c topic` and `git cherry-pick -x` are no
+/// code.
+fn git_gives_code(word: &str, at: usize, words: &[String]) -> bool {
+    let group = short_group(word);
+    let subcommand = git_subcommand(words);
+    let named = words.get(subcommand).map_or("", String::as_str);
+    let setting = group.contains('c') && (group.ends_with('c') || word.contains('='));
+    (setting && (at < subcommand || named == "clone"))
+        || (group.contains('x') && named == "rebase")
+        || (group.contains('u') && matches!(named, "clone" | "ls-remote"))
 }
 
 // The reader of flags, through which every check reads a flag: see the module's "What the guard
@@ -985,6 +1078,9 @@ const CUTS: &[(&str, &str)] = &[
     ("make", ""),
     ("gmake", ""),
     ("sort", ""),
+    ("split", ""),
+    ("sdiff", ""),
+    ("diff3", ""),
 ];
 
 /// Whether a word gives the long flag `long` as `program` reads it: by its whole name, or by a
@@ -1059,14 +1155,39 @@ const DELETERS: &str = "\
     rm rmdir del erase rd remove-item ri unlink shred rimraf trash srm wipe clc cli truncate \
     mkswap wipefs fdisk sfdisk parted sgdisk format-volume initialize-disk diskpart";
 
+/// The programs that stop or restart the machine, which ends the work of every session on it, and
+/// so is read as a delete.
+const STOPPERS: &str = "shutdown reboot poweroff halt stop-computer restart-computer";
+
+/// The programs that list the items of a drive of PowerShell, which print the environment where
+/// they list `env:`.
+const LISTERS: &str = "get-childitem gci dir ls get-item gi";
+
 /// The tools of the package managers that publish with the word `publish`, `upload` or `push`.
 const PUBLISHERS: &str = "\
     npm pnpm yarn cargo twine gem dotnet nuget poetry docker podman helm uv flit hatch pdm";
 
 /// The words of other programs that publish, merge or delete, or that print a secret, which
-/// publishes it: `kubectl delete`, `svn commit`, `gcloud auth print-access-token`.
+/// publishes it: `kubectl delete`, `svn commit`, `gcloud auth print-access-token`. A change of
+/// what runs on a cluster or in a cloud (`kubectl apply`, `terraform apply`, `helm install`)
+/// publishes, and a stop of the machine deletes.
 const SUBCOMMANDS: &[(&str, &str, Consequence)] = &[
     ("kubectl", "delete", Consequence::Deletes),
+    ("kubectl", "apply", Consequence::Publishes),
+    ("kubectl", "patch", Consequence::Publishes),
+    ("kubectl", "replace", Consequence::Publishes),
+    ("kubectl", "scale", Consequence::Publishes),
+    ("kubectl", "rollout", Consequence::Publishes),
+    ("kubectl", "create", Consequence::Publishes),
+    ("kubectl", "edit", Consequence::Publishes),
+    ("kubectl", "label", Consequence::Publishes),
+    ("kubectl", "annotate", Consequence::Publishes),
+    ("terraform", "apply", Consequence::Publishes),
+    ("terraform", "import", Consequence::Publishes),
+    ("tofu", "apply", Consequence::Publishes),
+    ("tofu", "import", Consequence::Publishes),
+    ("helm", "install", Consequence::Publishes),
+    ("helm", "upgrade", Consequence::Publishes),
     ("terraform", "destroy", Consequence::Deletes),
     ("terraform", "-destroy", Consequence::Deletes),
     ("tofu", "destroy", Consequence::Deletes),
@@ -1097,11 +1218,13 @@ const SUBCOMMANDS: &[(&str, &str, Consequence)] = &[
 /// reading and in lower case. Each word is also cut into its pieces at `=` and `,` and at
 /// whitespace inside quotes, as a value that a program hands to a shell names a program too
 /// (`make CC=rm`). The quotes that a word still holds are taken off, and the one word of a path,
-/// an address or the input of another tool, which may name a command, is cut at the separators
-/// of a command too. Each piece is read as a program, as bash and PowerShell read its last name
-/// and as cmd reads its first, with the pieces after it, whose flags the reader of flags reads.
+/// an address or the input of another tool, which may name commands, is read as the commands it
+/// names ([`commands_in`]). Each piece is read as a program, as bash and PowerShell read its last
+/// name and as cmd reads its first, with the pieces after it, whose flags the reader of flags
+/// reads.
 fn consequences(tool: &str, parts: &[Part]) -> Vec<Consequence> {
     let mut seen = Vec::new();
+    let shell = SHELL_TOOLS.contains(&tool);
     let tool = tool.to_lowercase();
     for (word, consequence) in [
         ("publish", Consequence::Publishes),
@@ -1115,27 +1238,42 @@ fn consequences(tool: &str, parts: &[Part]) -> Vec<Consequence> {
             seen.push(consequence);
         }
     }
-    for read in parts.iter().flat_map(Part::reads) {
-        // A word of a command holds no separator, as its part is cut at each; only the one word
-        // of a path or an address may hold one.
-        let lower = unquoted(&read.to_lowercase());
-        for command in lower.split(SEPARATORS) {
-            let pieces: Vec<&str> = command
-                .split(|character: char| {
-                    matches!(character, '=' | ',') || character.is_ascii_whitespace()
-                })
-                .filter(|piece| !piece.is_empty())
-                .collect();
-            for (at, piece) in pieces.iter().enumerate() {
-                for program in programs(piece) {
-                    read_consequences(&program, &pieces[at + 1..], at == 0, &mut seen);
-                }
+
+    for words in parts.iter().flat_map(|part| commands_in(shell, part)) {
+        let lower = unquoted(&words.join(" ").to_lowercase());
+        let pieces: Vec<&str> = lower
+            .split(|character: char| {
+                matches!(character, '=' | ',') || character.is_ascii_whitespace()
+            })
+            .filter(|piece| !piece.is_empty())
+            .collect();
+        for (at, piece) in pieces.iter().enumerate() {
+            for program in programs(piece) {
+                read_consequences(&program, &pieces[at + 1..], at == 0, &mut seen);
             }
         }
     }
     seen.sort_unstable();
     seen.dedup();
     seen
+}
+
+/// The commands that a part may hold, each as its words in one reading. A part of a shell tool
+/// is one command, in the readings of the reader of words. The one word of a path, an address or
+/// the input of another tool may name commands: it is cut at the separators of a command, and
+/// each piece is read by the reader of words, as bash and as PowerShell hand it over, or, where
+/// that reader cannot settle a word, as its words between whitespace with their quotes taken off.
+fn commands_in(shell: bool, part: &Part) -> Vec<Vec<String>> {
+    if shell {
+        return part.readings.clone();
+    }
+    part.written
+        .split(SEPARATORS)
+        .flat_map(|command| {
+            readings(&without_joins(command))
+                .unwrap_or_else(|| vec![command.split_ascii_whitespace().map(unquoted).collect()])
+        })
+        .collect()
 }
 
 /// The consequences of one program with the pieces after it, `first` where it is the program of
@@ -1158,22 +1296,47 @@ fn read_consequences(program: &str, rest: &[&str], first: bool, seen: &mut Vec<C
             Some(flag) => names(flag),
             None => has(word),
         };
-        if *named == program && given {
+        // `terraform apply -destroy` destroys and publishes nothing.
+        let destroys = *word == "apply" && names("destroy");
+        if *named == program && given && !destroys {
             seen.push(*consequence);
         }
     }
+    if program == "printenv"
+        || (first
+            && matches!(program, "env" | "set")
+            && rest.iter().all(|one| one.starts_with('-')))
+        || (listed(LISTERS, program) && rest.iter().any(|one| one.starts_with("env:")))
+    {
+        seen.push(Consequence::Publishes);
+    }
+    if listed(STOPPERS, program)
+        || (program == "robocopy"
+            && ["/mir", "/purge", "/mov", "/move"]
+                .iter()
+                .any(|one| has(one)))
+    {
+        seen.push(Consequence::Deletes);
+    }
+    if program == "curl"
+        && rest
+            .iter()
+            .any(|one| gives_flag("curl", one, 't', "--upload-file"))
+    {
+        seen.push(Consequence::Publishes);
+    }
+    if matches!(program, "gh" | "glab") {
+        forge_consequences(program, rest, seen);
+    }
     match program {
         "git" => git_consequences(rest, seen),
+        _ if program.starts_with("git-") => {
+            let words: Vec<&str> = std::iter::once(&program[4..])
+                .chain(rest.iter().copied())
+                .collect();
+            git_consequences(&words, seen);
+        }
         "gh" => {
-            if has("merge") {
-                seen.push(Consequence::Merges);
-            }
-            if (has("release") || has("gist")) && (has("create") || has("upload")) {
-                seen.push(Consequence::Publishes);
-            }
-            if has("delete") {
-                seen.push(Consequence::Deletes);
-            }
             if has("auth")
                 && (has("token")
                     || has("git-credential")
@@ -1195,14 +1358,66 @@ fn read_consequences(program: &str, rest: &[&str], first: bool, seen: &mut Vec<C
             }
         }
         _ if listed(PUBLISHERS, program) => {
-            if has("publish") || has("upload") || has("push") {
+            // npm and pnpm take a subcommand cut short, as `npm pub` for `npm publish`.
+            let cut = |whole: &str, least: usize| {
+                matches!(program, "npm" | "pnpm")
+                    && rest
+                        .iter()
+                        .any(|one| one.len() >= least && whole.starts_with(one))
+            };
+            if has("publish") || has("upload") || has("push") || cut("publish", 2) {
                 seen.push(Consequence::Publishes);
             }
-            if has("unpublish") || has("yank") || has("clean") || has("uninstall") || has("prune") {
+            if has("unpublish")
+                || has("yank")
+                || has("clean")
+                || has("uninstall")
+                || has("prune")
+                || cut("unpublish", 3)
+            {
                 seen.push(Consequence::Deletes);
             }
         }
         _ => {}
+    }
+}
+
+/// The subcommands of the command lines of the forges, gh and glab, that post to the forge, by
+/// the noun that each acts on.
+const FORGE_POSTS: &[(&str, &str)] = &[
+    ("pr", "create comment review close edit"),
+    ("mr", "create note close update approve"),
+    ("issue", "create comment note close edit update"),
+    ("release", "create upload delete"),
+    ("gist", "create upload"),
+    ("repo", "create delete edit sync"),
+    ("workflow", "run"),
+    ("secret", "set delete"),
+    ("variable", "set delete"),
+];
+
+/// The consequences of gh or glab with the pieces after it: a post to the forge publishes, a
+/// merge merges, and a merge that deletes its branch, a delete and `repo sync`, which may reset
+/// a branch to another, delete.
+fn forge_consequences(program: &str, rest: &[&str], seen: &mut Vec<Consequence>) {
+    let has = |word: &str| rest.contains(&word);
+    if FORGE_POSTS
+        .iter()
+        .any(|(noun, verbs)| has(noun) && verbs.split_ascii_whitespace().any(&has))
+    {
+        seen.push(Consequence::Publishes);
+    }
+    if has("merge") {
+        seen.push(Consequence::Merges);
+        if rest.iter().any(|one| {
+            gives_flag(program, one, 'd', "--delete-branch")
+                || long_flag(program, one, "--remove-source-branch")
+        }) {
+            seen.push(Consequence::Deletes);
+        }
+    }
+    if has("delete") || (has("repo") && has("sync")) {
+        seen.push(Consequence::Deletes);
     }
 }
 
@@ -1322,6 +1537,7 @@ const GRANTING: &str = "\
     /documents/powershell/ /hkcu/ /hklm/ /hkey_ /startup/ /launchagents/ /.config/autostart/ \
     /.config/systemd/ /.config/environment.d/ /.pam_environment /.xprofile /.xinitrc \
     /.local/bin/ /.cargo/bin/ /usr/local/bin/ /windowsapps/ /.cargo/config /.cargo/credentials \
+    /opt/homebrew/bin/ \
     /.vscode/ /.config/go/ /appdata/roaming/go/ /.config/gh/ /.aws/ \
     /.docker/config.json /.kube/ /.pypirc /.gnupg/ /.config/gcloud/ /.azure/";
 
