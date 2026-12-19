@@ -9,7 +9,10 @@
 //! A pass that failed, or that did nothing, as where the daemon answers that the seam of the
 //! analyser is not built, leaves its run without a pass, and the run is asked again: its timer is
 //! due [`AGAIN_MS`] after the last such firing at the run began, twice as long after each such
-//! firing that follows, and at most [`AGAIN_AT_MOST_MS`] after it.
+//! firing that follows, and at most [`AGAIN_AT_MOST_MS`] after it. A run is asked [`ASKED_AT_MOST`]
+//! times at most: a run whose every pass so failed or did nothing is asked no more, which `hive jobs`
+//! shows in the outcomes of the firings of the job, and the analyser's own tick or `hive detect`
+//! takes it from there.
 //!
 //! It reads two projections that the daemon follows: the tree (`hive_store`), for the runs and
 //! their ends, and the runs analysed (`hive_analyse`), the markers of the passes. Where the daemon
@@ -37,6 +40,10 @@ pub const AGAIN_MS: u64 = 15 * 60_000;
 /// The longest a run without a pass waits to be asked again: a day.
 pub const AGAIN_AT_MOST_MS: u64 = 24 * 60 * 60_000;
 
+/// The most times the job asks for the pass of one run: the first, and seven after passes that
+/// failed or did nothing, the last of them about 32 hours after the run ended.
+pub const ASKED_AT_MOST: usize = 8;
+
 /// The job `analysis`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Analysis;
@@ -44,7 +51,7 @@ pub struct Analysis;
 impl Analysis {
     /// A timer for each run that has ended and that the analyser has not run on, in the order of
     /// the ids of the runs: due at its end, or again after the passes that failed or did nothing,
-    /// and none where a pass ran.
+    /// and none where a pass ran or the run was asked [`ASKED_AT_MOST`] times.
     pub fn wishes(book: &Book, seen: &Followers) -> Vec<Wish> {
         let (Some(tree), Some(analysed)) = (seen.get::<Tree>(), seen.get::<Analysed>()) else {
             return Vec::new();
@@ -75,13 +82,14 @@ impl Analysis {
                 {
                     return None;
                 }
+                let times = at_run.clone().count();
+                if times >= ASKED_AT_MOST {
+                    return None;
+                }
                 let end = run.end.as_ref()?.at;
                 let due = match at_run.map(|(_, began, _)| *began).max() {
                     None => end,
-                    Some(last) => {
-                        let times = fired.iter().filter(|(at, _, _)| *at == place).count();
-                        last.checked_add(again(times))?
-                    }
+                    Some(last) => last.checked_add(again(times))?,
                 };
                 Some(Wish {
                     place,

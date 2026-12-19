@@ -8,7 +8,8 @@
 //! batches of the look go to the keeper, as every write of the daemon does, and the asks of the
 //! jobs go to [`Seams`], whose answer ends the firing ([`Scheduler::finish`]). The keeper's answer
 //! to each batch goes back to [`Scheduler::written`]. An answer that is no commit stops the
-//! scheduler until the daemon opens its store again. Joining the tick to the daemon is the
+//! scheduler, and the daemon opens it again before its next look, over the book that it reads
+//! again from the log and with `jobs.toml` read again. Joining the tick to the daemon is the
 //! contract change #336, in the name of the block of the daemon.
 //!
 //! Every job is off until `jobs.toml` in the home switches it on, so the scheduler of a home
@@ -173,7 +174,7 @@ impl Scheduler {
         self.driver.written(answer)
     }
 
-    /// Whether the scheduler stopped, until the daemon opens its store again.
+    /// Whether the scheduler stopped: the daemon opens it again before its next look.
     pub fn stopped(&self) -> bool {
         self.driver.stopped()
     }

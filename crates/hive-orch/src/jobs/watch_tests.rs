@@ -298,11 +298,35 @@ fn a_turn_that_comes_cancels_the_idle_timer_as_unwanted() {
             if set.key == Handoff::key(last.since) && set.due == plus(last.since, IDLE_MS))),
         "{steps:?}"
     );
+    // A handoff that fired for the first idle time holds back that idle time alone: the second
+    // is still set.
+    let mut fired = book;
+    let ran = Record::Fired(Fired {
+        timer: timer(1),
+        job: name.clone(),
+        due: wish.due,
+        began: wish.due,
+        late: None,
+        outcome: TimerOutcome::Ran,
+    });
+    fired.take(wish.due, wish.place, [4; 16], ran);
+    let steps = look(
+        &fired,
+        &jobs.wants(&fired, &all, now),
+        Look { now, opened: now },
+    );
+    assert!(
+        steps
+            .iter()
+            .any(|step| matches!(step, Step::Set { wish: set, .. }
+            if set.key == Handoff::key(last.since) && set.due == plus(last.since, IDLE_MS))),
+        "{steps:?}"
+    );
 }
 
 #[test]
 fn cache_wants_a_timer_shortly_before_each_warm_cache_goes_cold() {
-    let (jobs, name) = on("[cache]\non = true\n", cache::NAME);
+    let (jobs, name) = on("[cache]\non = true\nkeep_warm = true\n", cache::NAME);
     // At three minutes the cache is warm from the read of the second request.
     let now = plus(start(), 180_000);
     let seen = seen_of(cache_until(now));
@@ -324,6 +348,17 @@ fn cache_wants_a_timer_shortly_before_each_warm_cache_goes_cold() {
         wants_of(&jobs, &name, &book, &seen, now),
         Want::These(vec![wish.clone()])
     );
+    // Where the settings do not allow it to keep a cache warm, it wants no timer at all.
+    for text in [
+        "[cache]\non = true\n",
+        "[cache]\non = true\nkeep_warm = false\n",
+    ] {
+        let (off, _) = on(text, cache::NAME);
+        assert_eq!(
+            wants_of(&off, &name, &book, &seen, now),
+            Want::These(Vec::new())
+        );
+    }
     // Once it has gone cold, no timer is wanted, and the live one is cancelled as unwanted.
     let book = book_with(&name, &wish, timer(2));
     let later = plus(warm.cold_at, 1_000);
@@ -394,9 +429,14 @@ fn asks_permission(place: Place, at: Timestamp, like: &str) -> String {
     serde_json::to_string(&event).expect("an event is JSON")
 }
 
-/// The texts of `n` firings of the job `cache` at a place, each of which kept the cache warm,
+/// The texts of `n` firings of the job `cache` at a place, each with the outcome `outcome`,
 /// from `from` on, a second apart.
-fn pings(name: &JobName, place: Place, from: Timestamp, n: u8) -> Vec<String> {
+fn pings(
+    name: &JobName,
+    place: Place,
+    from: Timestamp,
+    (n, outcome): (u8, TimerOutcome),
+) -> Vec<String> {
     let mut texts = Vec::new();
     for i in 0..n {
         let at = plus(from, 1_000 * u64::from(i));
@@ -420,8 +460,8 @@ fn pings(name: &JobName, place: Place, from: Timestamp, n: u8) -> Vec<String> {
             due: at,
             late: None,
         };
-        let batch = write::firing(writing, &firing, at, (TimerOutcome::Ran, Vec::new()), None)
-            .expect("a firing");
+        let batch =
+            write::firing(writing, &firing, at, (outcome, Vec::new()), None).expect("a firing");
         texts.extend(batch.texts);
     }
     texts
@@ -475,7 +515,12 @@ fn cache_never_keeps_warm_where_the_settings_do_not_allow_it() {
     let mut made = 1;
     while made < 64 {
         let mut texts = waiting.clone();
-        texts.extend(pings(&name, place, plus(now, 1_000), made));
+        texts.extend(pings(
+            &name,
+            place,
+            plus(now, 1_000),
+            (made, TimerOutcome::Ran),
+        ));
         if keep.run(&fires(&name), &seen_of(texts), plus(now, 70_000)) == idle {
             break;
         }
@@ -485,9 +530,25 @@ fn cache_never_keeps_warm_where_the_settings_do_not_allow_it() {
         (2..64).contains(&made),
         "the pings for one wait end after {made}"
     );
+    // Nor do the firings that did not keep it warm: as many that failed or did nothing as end
+    // the pings above count for nothing.
+    for outcome in [TimerOutcome::Failed, TimerOutcome::Idle] {
+        let mut texts = waiting.clone();
+        texts.extend(pings(&name, place, plus(now, 1_000), (made, outcome)));
+        assert_eq!(
+            keep.run(&fires(&name), &seen_of(texts), plus(now, 70_000)),
+            Run::Outside(Ask::KeepWarm(session)),
+            "{outcome:?}"
+        );
+    }
     // The pings before the wait count for nothing.
     let mut before = texts;
-    before.extend(pings(&name, place, plus(start(), 1_000), 64));
+    before.extend(pings(
+        &name,
+        place,
+        plus(start(), 1_000),
+        (64, TimerOutcome::Ran),
+    ));
     before.push(asks_permission(place, now, &like));
     let seen = seen_of(before);
     assert_eq!(
