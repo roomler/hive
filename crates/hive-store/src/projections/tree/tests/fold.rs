@@ -593,6 +593,61 @@ fn answer(
     log.push(second, tree, Some(person), data.into());
 }
 
+/// An event of no run that Hive writes at the level of the installation, as an item of no run and
+/// its answer.
+fn of_no_run(log: &mut Log, second: u64, actor: Option<Actor>, data: Data) {
+    log.made += 1;
+    let at = time(second);
+    let fields = EventFields {
+        id: EventId::new(at, wide(7, log.made)),
+        at,
+        node: log.node,
+        source: Source::Hive,
+        run: None,
+        agent: None,
+        session: None,
+        turn: None,
+        actor,
+        data,
+    };
+    let event = Event::new(fields).expect("the event keeps the rules of its kind");
+    log.texts
+        .push(serde_json::to_string(&event).expect("an event is written as JSON"));
+}
+
+/// The answer of the person to an item, written by Hive at the level of the installation: its
+/// envelope names neither a session nor a run.
+fn answer_of_no_run(log: &mut Log, second: u64, item: NeedsYouId) {
+    let data = needs::Answered {
+        item,
+        choice: None,
+        text: Some(BodyRef::try_from(format!("sha256:{}", "cd".repeat(32))).expect("a body")),
+    };
+    let person = Actor::Person { person: log.person };
+    of_no_run(log, second, Some(person), data.into());
+}
+
+/// A limit seen while nothing runs, by its number: an item of no run, raised and answered at the
+/// level of the installation, as the seed log of the mock server holds one.
+fn limit(log: &mut Log, second: u64, number: u8) {
+    let id = NeedsYouId::new(time(0), random(15, number));
+    let item = RaisedItem::new(RaisedItemFields {
+        id,
+        kind: NeedsYouKind::Limit {
+            used_up: None,
+            move_to: None,
+            window: None,
+        },
+        question: BodyRef::try_from(format!("sha256:{}", "ef".repeat(32))).expect("a body"),
+        options: Vec::new(),
+        recommended: None,
+        deadline: None,
+    })
+    .expect("an item of the test");
+    of_no_run(log, second, None, item.into());
+    answer_of_no_run(log, second + 1, id);
+}
+
 /// A run that Hive made, by its number: its lead and a worker each in a session of their own, a
 /// permission item raised in the session of the lead and answered there, as the `permission`
 /// golden log does, and a plan of the run answered at the run. Each session ends, each agent
@@ -630,8 +685,9 @@ fn made(log: &mut Log, second: u64, number: u8) -> RunId {
 
 /// A play of days: each day, a session by hand that takes a turn, ends and whose run closes an
 /// hour later, with a decision for it, in one workspace; a run that Hive made with a worker, a
-/// permission item and a plan of the run answered ([`made`]); and a fold at the end of the day.
-/// The three hold no more on the seventh day than on the second.
+/// permission item and a plan of the run answered ([`made`]); a limit of no run answered at the
+/// level of the installation ([`limit`]); and a fold at the end of the day. The three hold no
+/// more on the seventh day than on the second.
 #[test]
 fn the_three_hold_no_more_on_the_seventh_day_than_on_the_second() {
     let mut log = Log::new();
@@ -644,6 +700,7 @@ fn the_three_hold_no_more_on_the_seventh_day_than_on_the_second() {
         let chosen = log.chosen(None, None, "model-one");
         log.decided(second, ids, chosen, Level::Shadow);
         made(&mut log, second, u8::try_from(day).expect("a day"));
+        limit(&mut log, second + 20, u8::try_from(day).expect("a day"));
         folds.take(&log.texts[from..]);
         folds.fold(time((day + 1) * DAY - 1), hold());
         counts.push(held(&folds.followers));
@@ -655,6 +712,50 @@ fn the_three_hold_no_more_on_the_seventh_day_than_on_the_second() {
     assert_eq!(
         folds.folded, 12,
         "each day but the first folds the two groups of the day before"
+    );
+}
+
+/// An answer whose envelope names neither a session nor a run is of no group. Where no question
+/// in memory asks its item, as for a limit of no run, the next fold that forgets a group forgets
+/// it; where a session that stands asked its item as a question, it stays, and moves that session
+/// as it moves it in projections that never fold.
+#[test]
+fn an_answer_of_no_group_leaves_memory_at_a_fold_once_no_question_asks_its_item() {
+    let mut log = Log::new();
+    let (first, other) = (workspace(1), workspace(2));
+    log.record(0, first, ("/home/a/one", "/srv/one"));
+    log.record(0, other, ("/home/a/two", "/srv/one"));
+    let ended = done(&mut log, 10, "ended", first);
+    let start = log.texts.len();
+    let stays = log.by_hand_in(100, "stays", other);
+    log.turn(110, stays);
+    let at_stays = (stays.0, Some(stays.1), Some(stays.2));
+    let question = raise(&mut log, 120, at_stays, (1, NeedsYouKind::Question {}));
+    answer_of_no_run(&mut log, 130, question);
+    let mut alone = log.texts[..2].to_vec();
+    alone.extend_from_slice(&log.texts[start..]);
+    limit(&mut log, 140, 2);
+
+    let (mut folds, mut never) = (Daemon::new(true), Daemon::new(false));
+    take_both(&log, 0, &mut folds, &mut never);
+    let past = time(12 + 3600 + DAY + 1);
+    assert_eq!(
+        folds.fold(past, hold()),
+        [ended.0],
+        "the group that ended past the hold folds: {FOLD}"
+    );
+    assert_eq!(
+        of(&folds.followers).1.moved(stays.2),
+        of(&never.followers).1.moved(stays.2),
+        "the answer to the question of a session that stands still moves it: {FOLD}"
+    );
+    let mut only = Daemon::new(true);
+    only.take(&alone);
+    let [tree, activity, decisions] = held(&only.followers);
+    assert_eq!(
+        held(&folds.followers),
+        [tree + 1, activity, decisions],
+        "the activity holds the answer to the question that stands and nothing of the limit: {FOLD}"
     );
 }
 
