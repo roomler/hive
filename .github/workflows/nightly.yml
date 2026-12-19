@@ -4,11 +4,12 @@
 # advisories against the dependencies (block B02). Then the lanes of block B23, each a job of its
 # own that writes its results to nightly-out/ and fails where its lane fails: the performance
 # budgets and the soak on each system, every test once more under the profile that tries a failed
-# test again, every fuzz target under libFuzzer on Linux x86_64, and the mutants of the pure cores
-# on Linux x86_64. The job `record` takes in every result, adds the night to the history of the
-# nights on the branch nightly-history, and keeps one ticket for each lane that fails. A run on a
-# Sunday is the week, in which the soak plays a larger week, the fuzz targets run longer and every
-# pure core is mutated whole. A block adds a test to a lane by a file or a module
+# test again, every fuzz target under libFuzzer on Linux x86_64, the mutants of the pure cores on
+# Linux x86_64, and on one system the exported schema of an event against its reader. The job
+# `record` takes in every result, adds the night to the history of the nights on the branch
+# nightly-history, and keeps one ticket for each lane that fails. A run on a Sunday is the week, in
+# which the soak plays a larger week, the fuzz targets run longer and every pure core is mutated
+# whole. A block adds a test to a lane by a file or a module
 # of the lane's name, never by a line here. docs/testing.md says what the night holds and how a
 # failing lane reports. No lane calls a model, and none runs in the checks of a pull request.
 
@@ -24,7 +25,7 @@ on:
         type: boolean
         default: false
       lanes:
-        description: "The lanes of block B23 to run, by name (measure, tests, fuzz, mutants), or all"
+        description: "The lanes of block B23 to run, by name (measure, tests, fuzz, mutants, schema), or all"
         type: string
         default: all
 
@@ -397,12 +398,57 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+  # The exported schema of an event held against its reader, on one system, since both are the same
+  # on every system: the cases that the kit writes, about 206,000, judged by a validator from
+  # outside, Ajv, installed from the lock of tools/nightly/schema with no script. A case that the
+  # reader reads and the schema refuses, or that the schema takes and no rule across fields
+  # explains, is a fault, and fails the lane.
+  schema:
+    name: the schema against its reader (${{ matrix.system }})
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.lanes), 'schema')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: linux-x86_64, runner: ubuntu-24.04 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - name: Check out the branch of the run
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE }}
+      - name: Install the Rust toolchain that rust-toolchain.toml names
+        run: rustup toolchain install
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: The cases of the schema, judged against the reader
+        env:
+          SYSTEM: ${{ matrix.system }}
+          NIGHT: ${{ needs.plan.outputs.night }}
+        run: node tools/nightly/lane.mjs schema --system "$SYSTEM" --night "$NIGHT"
+      - name: Keep the result and the report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-schema-${{ matrix.system }}
+          path: nightly-out/
+          if-no-files-found: warn
+          retention-days: 30
+
   # Takes in every result, adds the night to the history of the nights, and keeps one ticket for
   # each lane that fails. Only a run on the schedule on the main branch writes the history and the
   # tickets; any other run writes what it would do to its summary.
   record:
     name: record of the night
-    needs: [plan, measure, tests, fuzz, mutants]
+    needs: [plan, measure, tests, fuzz, mutants, schema]
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15

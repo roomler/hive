@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { casesOf, commandsOf, filterOf, imageOf, LOAD, LOAD_SECONDS, OUT, resultOf, runLane, SCALE_VAR, SECONDS_VAR, SOAK, targetsOf, testTargetsOf } from "./lane.mjs";
+import { CASES_VAR, casesOf, commandsOf, faultsOf, filterOf, imageOf, LOAD, LOAD_SECONDS, OUT, resultOf, runLane, SCALE_VAR, SCHEMA_TESTS, SECONDS_VAR, SOAK, targetsOf, testTargetsOf } from "./lane.mjs";
 
 /** A report of nextest, in its form of JUnit, with invented tests. */
 const REPORT = `<?xml version="1.0" encoding="UTF-8"?>
@@ -138,4 +138,80 @@ test("the result names the image of a hosted runner, and none on a machine that 
   const of = { lane: "measure", ticket: "budgets", system: "linux-x86_64", night: "2027-03-07" };
   assert.equal(resultOf({ ...of, image: "ubuntu24-20270301.1" }, []).image, "ubuntu24-20270301.1");
   assert.equal(resultOf(of, []).image, null);
+});
+
+test("the schema lane writes the cases into the folder of the build, installs its judge from the lock, and judges them", () => {
+  const target = path.join("w", "target");
+  const [cases, install, judge] = commandsOf("schema", { target });
+  assert.deepEqual(cases, {
+    ticket: "schema",
+    argv: ["cargo", "nextest", "run", "-p", "hive-testkit", "--lib", "--locked", "--profile", "nightly", "--no-fail-fast", "--run-ignored", "all", "-E", SCHEMA_TESTS],
+    env: { [CASES_VAR]: path.join(target, "schema-cases.jsonl") },
+  });
+  assert.equal(SCHEMA_TESTS, "test(/^nightly::schema::/)");
+  assert.deepEqual([install.ticket, install.step, install.argv], ["schema", "the install of the judge", ["npm", "ci", "--prefix", "tools/nightly/schema", "--ignore-scripts", "--no-audit", "--no-fund"]]);
+  assert.deepEqual([judge.ticket, judge.step, judge.argv, judge.judged], [
+    "schema",
+    "the judge",
+    [process.execPath, "tools/nightly/schema/judge.mjs", path.join(target, "schema-cases.jsonl"), "--out", path.join(target, "schema-judged.json")],
+    path.join(target, "schema-judged.json"),
+  ]);
+  assert.throws(() => commandsOf("fuzz"), /There are: measure, tests, schema\./);
+  // The faults of a judgement, each by where it came from and what changed, and a count of those it does not list.
+  const faults = [
+    { source: "generated", kind: "run.started", path: "/data/x", change: "retyped", why: "read by the reader and refused by the schema" },
+    { source: "golden", kind: null, path: null, change: null, why: "taken by the schema and not an event" },
+    { source: "golden", kind: "run.ended", path: "", change: "added", why: "w" },
+  ];
+  assert.deepEqual(faultsOf({ counts: { fault: 5 }, faults }), [
+    "schema generated run.started /data/x retyped: read by the reader and refused by the schema",
+    "schema golden of no kind as it came: taken by the schema and not an event",
+    "schema golden run.ended / added: w",
+    "schema: 2 more faults, which the judge counts and does not list",
+  ]);
+  assert.deepEqual(faultsOf({ counts: { fault: 0 }, faults: [] }), []);
+});
+
+test("the schema lane fails on each fault of its judge, on a step that failed, and runs no step after one that failed", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hive-lane-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const target = path.join(root, "target");
+  const junit = path.join(target, "nextest", "nightly", "junit.xml");
+  const quiet = '<testsuites name="nextest-run"><testsuite name="hive-testkit"><testcase name="nightly::schema::tests::the_cases_of_the_schema" classname="hive-testkit" time="50"/></testsuite></testsuites>';
+  const fault = { source: "generated", kind: "run.started", path: "/data/x", change: "retyped", why: "read by the reader and refused by the schema" };
+  /** Runs the lane with the codes that its three commands end with, the judge writing its judgement. */
+  const lane = (/** @type {(number | null)[]} */ codes, judged = { counts: { fault: 1 }, faults: [fault] }) => {
+    /** @type {string[]} */
+    const ran = [];
+    const spawn = (/** @type {string[]} */ argv, /** @type {Record<string, string>} */ env) => {
+      const at = ran.length;
+      ran.push(argv[0] === "cargo" ? `cargo ${env[CASES_VAR]}` : argv[0] === "npm" ? "npm" : "judge");
+      if (at === 0) {
+        fs.mkdirSync(path.dirname(junit), { recursive: true });
+        fs.writeFileSync(junit, quiet);
+      }
+      if (at === 2 && judged !== null) fs.writeFileSync(argv.at(-1) ?? "", JSON.stringify(judged));
+      return codes[at];
+    };
+    const passed = runLane("schema", { system: "linux-x86_64", night: "2027-03-07", root, target }, spawn);
+    return { passed, ran, result: JSON.parse(fs.readFileSync(path.join(root, OUT, "schema-linux-x86_64.json"), "utf8")) };
+  };
+  const clean = lane([0, 0, 0], { counts: { fault: 0 }, faults: [] });
+  assert.equal(clean.passed, true);
+  assert.deepEqual(clean.ran, [`cargo ${path.join(target, "schema-cases.jsonl")}`, "npm", "judge"]);
+  assert.deepEqual([clean.result.lane, clean.result.of, clean.result.passed, clean.result.failures, clean.result.reports], ["schema", "schema", true, [], ["schema-linux-x86_64.xml"]]);
+  const faulty = lane([0, 0, 1]);
+  assert.equal(faulty.passed, false);
+  assert.deepEqual(faulty.result.failures, ["linux-x86_64: schema generated run.started /data/x retyped: read by the reader and refused by the schema"]);
+  const crashed = lane([0, 0, 1], null);
+  assert.deepEqual(crashed.result.failures, ["linux-x86_64: the judge ended with code 1"], "a judge that wrote nothing names no fault of an earlier night");
+  const unread = lane([0, 0, 2], null);
+  assert.deepEqual(unread.result.failures, ["linux-x86_64: the judge ended with code 2"], "a judge that could not judge names no fault of an earlier night");
+  const install = lane([0, 1, 0]);
+  assert.deepEqual(install.ran, [`cargo ${path.join(target, "schema-cases.jsonl")}`, "npm"], "no judge after an install that failed");
+  assert.deepEqual(install.result.failures, ["linux-x86_64: the install of the judge ended with code 1"]);
+  const cases = lane([100, 0, 0]);
+  assert.equal(cases.ran.length, 1, "no install and no judge after the cases failed");
+  assert.deepEqual(cases.result.failures, ["linux-x86_64: nextest ended with code 100, and its report names no test that failed"]);
+  assert.equal(lane([0, null, 0]).result.failures[0], "linux-x86_64: the install of the judge ended with a signal");
 });
