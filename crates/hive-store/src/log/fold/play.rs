@@ -826,7 +826,12 @@ fn a_parted_projection_is_never_rebuilt_alone() {
                 let caught = followers
                     .catch_up_folded(reader.as_ref(), bench.folds())
                     .expect("the projections catch up");
-                assert_eq!(caught.back, [], "no folded group is named");
+                assert_eq!(
+                    caught.back,
+                    [run(1)],
+                    "no folded group is named, but the rebuild brought back the one folded"
+                );
+                bench.folds().unfold(&caught.back).expect("the rows go");
             }
         }
         same_as_never_folded(&followers, &bench, way);
@@ -1003,10 +1008,10 @@ fn report(n: u64, when: Timestamp, about: Uuid) -> String {
 }
 
 /// A group in memory whose rows stayed is never brought back again, whatever brings it into
-/// memory and whatever key then finds its rows: a restart, which rebuilds every projection, then
-/// a report about one of its events or the key of that event given to `back`; and a rebuild of
-/// one parted projection, which rebuilds them all, then the report. Each lists the group, for its
-/// rows to go, and gives no projection an event twice.
+/// memory and whatever key then finds its rows: a restart, which rebuilds every projection and
+/// lists every folded group, then a report about one of its events or the key of that event given
+/// to `back`; and a rebuild of one parted projection, which rebuilds them all, then the report.
+/// Each lists the group, for its rows to go, and gives no projection an event twice.
 #[test]
 fn a_group_in_memory_whose_rows_stayed_takes_none_of_its_events_again() {
     for way in [
@@ -1021,7 +1026,11 @@ fn a_group_in_memory_whose_rows_stayed_takes_none_of_its_events_again() {
             let caught = followers
                 .catch_up_folded(reader.as_ref(), bench.folds())
                 .expect("the projections catch up");
-            assert_eq!(caught.back, [], "{way}: a rebuild has no net");
+            assert_eq!(
+                caught.back,
+                [run(1)],
+                "{way}: a rebuild from the whole log lists every folded group"
+            );
         } else {
             followers
                 .rebuild_one("seen", reader.as_ref())
