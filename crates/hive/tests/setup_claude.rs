@@ -402,7 +402,7 @@ fn spooled_points(home: &Path) -> BTreeMap<String, usize> {
         .unwrap_or_default()
         .iter()
         .map(|spooled| {
-            serde_json::from_slice(&std::fs::read(&spooled.file).unwrap())
+            serde_json::from_slice(&hive::daemon::spool::read(spooled).unwrap())
                 .unwrap_or_else(|why| panic!("{} reads: {why}", spooled.file.display()))
         })
         .collect();
