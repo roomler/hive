@@ -19,6 +19,20 @@
 //! findings (`hive_analyse::findings::view`). The command reads no clock and
 //! writes nothing but the file of ratings.
 //!
+//! The command asks the daemon as a look asks it (the module doc of [`super::look`]): it finds the
+//! daemon through `api.json`, reads `GET /v1/installation` first, and asks each route through the
+//! look, so that it ends with the code that every command ends with for the same reason
+//! (`cli/code.rs`, and `docs/architecture.md`, section 7):
+//!
+//! | Code | Where |
+//! |---|---|
+//! | 0 | it printed the findings of the run, or that there are none, rated a finding, or printed the ratings |
+//! | 1 | the file of ratings does not read or a rating does not write, the `api.json` of the home is not the user's own, the daemon took a request and did not answer within its wait, an answer does not read, the daemon gave a cursor twice, or the daemon refused for a reason that no other code names |
+//! | 2 | the words are not those of [`USAGE`], the run is no id and no name of a run, several runs of several projects hold its name, the number of a rating names no finding of the run, or the daemon refused a parameter |
+//! | 3 | no daemon of the home answers: no `api.json`, nothing at its port, or a server there that is not the daemon of the home |
+//! | 4 | the daemon has no run of the id, or no run holds the name |
+//! | 5 | the daemon speaks another major version of the API, does not serve the resource yet, or gave an answer of a later revision that this build does not read |
+//!
 //! The daemon runs the pass on its tick once a change in the name of B14 wires it in. Until then no
 //! marker of the analyser stands in a run, and the command says that the analyser has not run.
 
@@ -27,30 +41,30 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::Duration;
 
 use hive_analyse::detectors::all;
 use hive_analyse::findings::analysed::marks;
 use hive_analyse::findings::rated::{self, FILE, Rating, Verdict};
 use hive_analyse::findings::view::{self, Row};
-use hive_api::contract::error::{ErrorCode, Problem};
+use hive_api::contract::error::ErrorCode;
 use hive_api::contract::live::{EventItem, EventPage};
 use hive_api::contract::views::{One, Page, RunView};
 use hive_core::event::{Event, ReadEvent};
 use hive_core::id::{ProjectId, RunId};
 use hive_core::name::RunName;
 
-use super::client::{Client, NotTheDaemon};
-use crate::daemon::home::NotOwn;
+use super::client::{Api, Client};
+use super::code::Code;
+use super::look::{self, Fault, Look};
 
 /// What `hive detect` prints where it does not know its words.
 pub const USAGE: &str = "usage: hive detect <run> [--all] | hive detect rate <run> <n> right|wrong | hive detect ratings\n";
 
-/// The most that the command waits for each step of a request.
-pub const WAIT: Duration = Duration::from_secs(10);
-
 /// The events that one page of the log gives the command at most.
 const PAGE: u32 = 1_000;
+
+/// The kinds of the events that the command reads of a run.
+const KINDS: &str = "analysis.finding_recorded,template.ran";
 
 /// What the words of the command ask for.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -104,166 +118,210 @@ pub fn asked(words: &[&str]) -> Option<Asked> {
     }
 }
 
-/// Runs `hive detect` with the words after `detect`. It ends with the code 1 and a sentence on
-/// standard error where the words are not known, where the run is no id and no name of a run,
-/// where there is no daemon, where `api.json` of the home is not the user's own, where the server
-/// at its port is not the daemon of the home, where the daemon refuses, and where the file of
-/// ratings cannot be read or written.
+/// Why the command did not do what it was asked: the code that it ends with, and the sentence that
+/// it writes on the standard error after `hive detect: `.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct NotDone {
+    /// The code.
+    pub code: Code,
+    /// The sentence.
+    pub why: String,
+}
+
+impl NotDone {
+    /// The command ends with `code`, and says `why`.
+    pub fn new(code: Code, why: impl Into<String>) -> Self {
+        Self {
+            code,
+            why: why.into(),
+        }
+    }
+}
+
+impl From<Fault> for NotDone {
+    /// A fault of the look, with its code and its sentence, as every look ends with it.
+    fn from(fault: Fault) -> Self {
+        Self::new(fault.code(), fault.sentence())
+    }
+}
+
+/// Runs `hive detect` with the words after `detect`. It ends with a code of `cli/code.rs`, as the
+/// table of the module doc gives it for each way out, and on any but 0 with one sentence on
+/// standard error, or with [`USAGE`] where the words are not known.
 pub fn run(
     home: &Path,
     words: &[&str],
     output: &mut dyn Write,
     errors: &mut dyn Write,
 ) -> ExitCode {
+    run_with(home, words, Client::find, output, errors).into()
+}
+
+/// Runs `hive detect` as [`run`] does, with `find` as the way that it finds the daemon of the home.
+fn run_with<A: Api>(
+    home: &Path,
+    words: &[&str],
+    find: impl FnOnce(&Path) -> io::Result<A>,
+    output: &mut dyn Write,
+    errors: &mut dyn Write,
+) -> Code {
     let Some(asked) = asked(words) else {
         let _ = errors.write_all(USAGE.as_bytes());
-        return ExitCode::FAILURE;
+        return Code::Words;
     };
-    let done = match asked {
-        Asked::Findings { run, all } => known(home).and_then(|known| {
-            Daemon::find(home)
-                .and_then(|daemon| daemon.listing(&run, &known))
-                .map(|listed| listed.text(&run, all))
+    let done = match &asked {
+        Asked::Ratings => ratings_text(home),
+        Asked::Findings { .. } | Asked::Rate { .. } => known(home).and_then(|known| {
+            find(home)
+                .map_err(|error| NotDone::from(look::found(home, &error)))
+                .and_then(|api| answer(&api, home, &asked, &known, errors))
         }),
-        Asked::Rate {
-            run,
-            number,
-            verdict,
-        } => known(home)
-            .and_then(|known| Daemon::find(home).and_then(|daemon| daemon.listing(&run, &known)))
-            .and_then(|listed| {
-                let rating = listed.rating(number, verdict).ok_or_else(|| {
-                    format!(
-                        "The run has {} findings, and no number {number}: hive detect {run} --all lists them.",
-                        listed.rows.len()
-                    )
-                })?;
-                rate(home, &rating)
-                    .map_err(|why| format!("The rating was not written to {FILE}: {why}."))?;
-                Ok(format!(
-                    "Rated finding {number} of {} {}.\n",
-                    rating.detector.as_str(),
-                    match verdict {
-                        Verdict::Right => "right",
-                        Verdict::Wrong => "wrong",
-                    }
-                ))
-            }),
-        Asked::Ratings => ratings(home)
-            .map(|(ratings, unread)| {
-                let mut text = tally_text(&ratings);
-                match unread {
-                    0 => {}
-                    1 => text.push_str(&format!("1 line of {FILE} does not read.\n")),
-                    n => text.push_str(&format!("{n} lines of {FILE} do not read.\n")),
-                }
-                text
-            })
-            .map_err(|why| format!("{FILE} does not read: {why}.")),
     };
     match done {
         Ok(text) => {
             let _ = output.write_all(text.as_bytes());
-            ExitCode::SUCCESS
+            Code::Done
         }
-        Err(why) => {
-            let _ = writeln!(errors, "hive detect: {why}");
-            ExitCode::FAILURE
+        Err(not) => {
+            let _ = writeln!(errors, "hive detect: {}", not.why);
+            not.code
         }
     }
 }
 
-/// The daemon of the home, as the command asks it.
-struct Daemon {
-    client: Client,
+/// The text of `hive detect ratings`, or why the file of ratings does not read.
+fn ratings_text(home: &Path) -> Result<String, NotDone> {
+    let (ratings, unread) = ratings(home)
+        .map_err(|why| NotDone::new(Code::Failed, format!("{FILE} does not read: {why}.")))?;
+    let mut text = tally_text(&ratings);
+    match unread {
+        0 => {}
+        1 => text.push_str(&format!("1 line of {FILE} does not read.\n")),
+        n => text.push_str(&format!("{n} lines of {FILE} do not read.\n")),
+    }
+    Ok(text)
 }
 
-impl Daemon {
-    /// The daemon of a home, or why there is none to ask.
-    fn find(home: &Path) -> Result<Self, String> {
-        let client = Client::find(home).map_err(|error| match NotOwn::of(&error) {
-            Some(why) => format!(
-                "The api.json of {} is not this user's own: {why}.",
-                home.display()
-            ),
-            None => "No daemon runs in this home.".to_owned(),
-        })?;
-        Ok(Self { client })
+/// What the command prints for the findings of a run or a rating of one, asked of the daemon
+/// `api`, with the ratings `known` of the home: the look opened, then the run and its findings.
+/// Where the daemon is of a later revision of the API, it says so once on `errors`, as a look does.
+fn answer(
+    api: &dyn Api,
+    home: &Path,
+    asked: &Asked,
+    known: &[Rating],
+    errors: &mut dyn Write,
+) -> Result<String, NotDone> {
+    let look = Look::open(api, None)?;
+    if let Some(newer) = look.newer() {
+        let _ = writeln!(errors, "hive detect: {newer}");
     }
-
-    /// The body of a `GET` that the daemon answered with `200`, or why there is none.
-    fn get(&self, target: &str) -> Result<Vec<u8>, String> {
-        let answered = self
-            .client
-            .ask("GET", target, b"", WAIT)
-            .map_err(|error| match NotTheDaemon::of(&error) {
-                Some(NotTheDaemon { port }) => format!(
-                    "The server at 127.0.0.1:{port} is not the daemon of this home: its answer does not carry the proof of api.json."
-                ),
-                None => format!("The daemon did not answer: {error}."),
+    match asked {
+        Asked::Findings { run, all } => Ok(listing(&look, run, known)?.text(run, *all)),
+        Asked::Rate {
+            run,
+            number,
+            verdict,
+        } => {
+            let listed = listing(&look, run, known)?;
+            let rating = listed.rating(*number, *verdict).ok_or_else(|| {
+                NotDone::new(
+                    Code::Words,
+                    format!(
+                        "The run has {} findings, and no number {number}: hive detect {run} --all lists them.",
+                        listed.rows.len()
+                    ),
+                )
             })?;
-        if answered.status == 200 {
-            return Ok(answered.body);
+            rate(home, &rating).map_err(|why| {
+                NotDone::new(
+                    Code::Failed,
+                    format!("The rating was not written to {FILE}: {why}."),
+                )
+            })?;
+            Ok(format!(
+                "Rated finding {number} of {} {}.\n",
+                rating.detector.as_str(),
+                match verdict {
+                    Verdict::Right => "right",
+                    Verdict::Wrong => "wrong",
+                }
+            ))
         }
-        Err(match serde_json::from_slice::<Problem>(&answered.body) {
-            Ok(problem) if problem.error == ErrorCode::NotFound => "No run has this id.".to_owned(),
-            Ok(problem) => format!(
-                "The daemon refused with {}: {}",
-                problem.error, problem.message
-            ),
-            Err(_) => format!("The daemon answered {}.", answered.status),
-        })
+        Asked::Ratings => ratings_text(home),
     }
+}
 
-    /// The run that the words name, by its id or by its name, with its project.
-    fn run_of(&self, named: &str) -> Result<(RunId, ProjectId), String> {
-        if let Ok(run) = named.parse::<RunId>() {
-            let one: One<RunView> = serde_json::from_slice(&self.get(&format!("/v1/runs/{run}"))?)
-                .map_err(|_| "The run does not read.".to_owned())?;
-            return Ok((one.item.run.id, one.item.run.project));
-        }
-        let name: RunName = named
-            .parse()
-            .map_err(|_| format!("{named:?} is no id and no name of a run."))?;
-        let runs: Page<RunView> =
-            serde_json::from_slice(&self.get(&format!("/v1/runs?name={}", name.as_str()))?)
-                .map_err(|_| "The list of runs does not read.".to_owned())?;
-        match runs.items.as_slice() {
-            [one] => Ok((one.run.id, one.run.project)),
-            [] => Err(format!("No run is named {named}.")),
-            _ => Err(format!(
+/// The run that the words name, by its id or by its name, with its project.
+fn run_of(look: &Look<'_>, named: &str) -> Result<(RunId, ProjectId), NotDone> {
+    if let Ok(run) = named.parse::<RunId>() {
+        let one: One<RunView> = look
+            .get("runs.get", &format!("/v1/runs/{run}"), &[])
+            .map_err(|fault| match &fault {
+                Fault::Refused { problem, .. } if problem.error == ErrorCode::NotFound => {
+                    NotDone::new(Code::NotThere, "No run has this id.")
+                }
+                _ => NotDone::from(fault),
+            })?
+            .typed;
+        return Ok((one.item.run.id, one.item.run.project));
+    }
+    let name: RunName = named.parse().map_err(|_| {
+        NotDone::new(
+            Code::Words,
+            format!("{named:?} is no id and no name of a run."),
+        )
+    })?;
+    let runs: Page<RunView> = look
+        .get(
+            "runs.list",
+            "/v1/runs",
+            &[("name", name.as_str().to_owned())],
+        )?
+        .typed;
+    match runs.items.as_slice() {
+        [one] => Ok((one.run.id, one.run.project)),
+        [] => Err(NotDone::new(
+            Code::NotThere,
+            format!("No run is named {named}."),
+        )),
+        _ => Err(NotDone::new(
+            Code::Words,
+            format!(
                 "{} runs are named {named}, in several projects: name the run by its id.",
                 runs.items.len()
-            )),
-        }
+            ),
+        )),
     }
+}
 
-    /// The findings of the run that the words name, and whether the analyser ran on it, read page
-    /// by page.
-    fn listing(&self, named: &str, ratings: &[Rating]) -> Result<Listing, String> {
-        let (run, project) = self.run_of(named)?;
-        let items = pages(&mut |after| {
-            let mut target = format!(
-                "/v1/events?run={run}&kind=analysis.finding_recorded,template.ran&limit={PAGE}"
-            );
-            if let Some(cursor) = after {
-                target.push_str("&after=");
-                target.push_str(cursor);
-            }
-            serde_json::from_slice(&self.get(&target)?)
-                .map_err(|_| "The page of events does not read.".to_owned())
-        })?;
-        Ok(Listing::of(run, project, &items, ratings))
-    }
+/// The findings of the run that the words name, and whether the analyser ran on it, read page by
+/// page.
+fn listing(look: &Look<'_>, named: &str, ratings: &[Rating]) -> Result<Listing, NotDone> {
+    let (run, project) = run_of(look, named)?;
+    let items = pages(&mut |after| {
+        let mut params = vec![
+            ("run", run.to_string()),
+            ("kind", KINDS.to_owned()),
+            ("limit", PAGE.to_string()),
+        ];
+        if let Some(cursor) = after {
+            params.push(("after", cursor.to_owned()));
+        }
+        Ok(look
+            .get::<EventPage>("events.list", "/v1/events", &params)?
+            .typed)
+    })?;
+    Ok(Listing::of(run, project, &items, ratings))
 }
 
 /// The items of every page of a read, in their order: `page` gives the first page for `None` and
 /// the page after a cursor for that cursor. It reads until a page gives no next cursor, and stops
-/// with an error where a page gives a cursor that an earlier page gave, so that a daemon whose
-/// cursor does not move cannot keep the command reading.
+/// with an error of the code 1 where a page gives a cursor that an earlier page gave, so that a
+/// daemon whose cursor does not move cannot keep the command reading.
 pub fn pages(
-    page: &mut dyn FnMut(Option<&str>) -> Result<EventPage, String>,
-) -> Result<Vec<EventItem>, String> {
+    page: &mut dyn FnMut(Option<&str>) -> Result<EventPage, NotDone>,
+) -> Result<Vec<EventItem>, NotDone> {
     let mut items = Vec::new();
     let mut given: BTreeSet<String> = BTreeSet::new();
     let mut after: Option<String> = None;
@@ -275,9 +333,10 @@ pub fn pages(
         };
         let next = next.as_str().to_owned();
         if !given.insert(next.clone()) {
-            return Err(
-                "The daemon gave a cursor twice, so its pages of the run do not end.".to_owned(),
-            );
+            return Err(NotDone::new(
+                Code::Failed,
+                "The daemon gave a cursor twice, so its pages of the run do not end.",
+            ));
         }
         after = Some(next);
     }
@@ -285,10 +344,10 @@ pub fn pages(
 
 /// The ratings of the home, or why its file does not read. A line that does not read is passed
 /// over: `hive detect ratings` says how many.
-fn known(home: &Path) -> Result<Vec<Rating>, String> {
+fn known(home: &Path) -> Result<Vec<Rating>, NotDone> {
     ratings(home)
         .map(|(ratings, _)| ratings)
-        .map_err(|why| format!("{FILE} does not read: {why}."))
+        .map_err(|why| NotDone::new(Code::Failed, format!("{FILE} does not read: {why}.")))
 }
 
 /// The findings of one run that the daemon gave, in the order of the log.
@@ -501,8 +560,12 @@ mod tests {
 
     use hive_analyse::findings::write;
     use hive_core::event::EventId;
+    use serde_json::json;
 
     use super::*;
+    use crate::cli::client::{Answered, NotTheDaemon, NothingListens, Silent};
+    use crate::cli::look::fake::{self, Fake};
+    use crate::daemon::home::NotOwn;
 
     /// A home of its own for a test, new and empty.
     fn home(name: &str) -> PathBuf {
@@ -862,7 +925,10 @@ mod tests {
         let stuck = pages(&mut |after| {
             reads += 1;
             if reads > 10 {
-                return Err("The read went on after the cursor came again.".to_owned());
+                return Err(NotDone::new(
+                    Code::Failed,
+                    "The read went on after the cursor came again.",
+                ));
             }
             Ok(match after {
                 None => page_of(&[10], Some("c10")),
@@ -872,12 +938,19 @@ mod tests {
         });
         assert_eq!(
             stuck,
-            Err("The daemon gave a cursor twice, so its pages of the run do not end.".to_owned())
+            Err(NotDone::new(
+                Code::Failed,
+                "The daemon gave a cursor twice, so its pages of the run do not end."
+            ))
         );
         assert_eq!(reads, 3, "the read stops at the first cursor given again");
 
-        let refused = pages(&mut |_| Err("The daemon refused.".to_owned()));
-        assert_eq!(refused, Err("The daemon refused.".to_owned()));
+        let refused = pages(&mut |_| Err(NotDone::new(Code::NotThere, "The daemon refused.")));
+        assert_eq!(
+            refused,
+            Err(NotDone::new(Code::NotThere, "The daemon refused.")),
+            "an error of a page is the error of the read, with its code"
+        );
     }
 
     #[test]
@@ -908,27 +981,397 @@ mod tests {
         }
     }
 
+    /// A daemon of a test whose every request ends with the error that `error` makes, as a
+    /// connection to the port of `api.json` ends.
+    struct Broken(fn() -> io::Error);
+
+    impl Api for Broken {
+        fn get(&self, _: &str) -> io::Result<Answered> {
+            Err((self.0)())
+        }
+    }
+
+    /// The run of the daemon of [`daemon`], of the id 7 and the name `export-7`.
+    fn run_7() -> RunId {
+        fake::id(7)
+    }
+
+    /// A daemon of a test that holds the run `export-7` of the id 7, by its id and by its name,
+    /// whose log holds two findings of two detectors.
+    fn daemon() -> Fake {
+        let run = run_7();
+        let items: Vec<serde_json::Value> = [
+            finding_text(run, 10, Some("made-up-detector")).1,
+            finding_text(run, 11, Some("another-made-up")).1,
+        ]
+        .iter()
+        .zip(1u8..)
+        .map(|(text, n)| {
+            serde_json::from_str(&format!(
+                r#"{{"state":"read","cursor":"c{n}","again":false,"event":{text},"stored_version":1}}"#
+            ))
+            .expect("an item of a page")
+        })
+        .collect();
+        let view = fake::run_view(7, "export-7", "media", 1, (0, 0), 1, 0, None);
+        Fake::new()
+            .with(&format!("/v1/runs/{run}"), fake::one(view.clone()))
+            .with("/v1/runs?name=export-7", fake::page(json!([view])))
+            .with("/v1/events", fake::page(json!(items)))
+    }
+
+    /// What `hive detect` did with `words` in `home`, where finding the daemon gave `found`: its
+    /// code, its output and its standard error.
+    fn ran<A: Api>(home: &Path, words: &[&str], found: io::Result<A>) -> (Code, String, String) {
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        let code = run_with(home, words, |_| found, &mut output, &mut errors);
+        (
+            code,
+            String::from_utf8_lossy(&output).into_owned(),
+            String::from_utf8_lossy(&errors).into_owned(),
+        )
+    }
+
+    /// Holds that `hive detect` with `words` in `home`, where finding the daemon gave `found`,
+    /// ends with `code`, and says `said` on its standard error, or prints it where it ends with 0.
+    fn holds<A: Api>(home: &Path, words: &[&str], found: io::Result<A>, code: Code, said: &str) {
+        let (ended, output, errors) = ran(home, words, found);
+        assert_eq!(
+            ended,
+            code,
+            "hive detect {}: {output}{errors}",
+            words.join(" ")
+        );
+        if code == Code::Done {
+            assert!(
+                errors.is_empty(),
+                "hive detect {}: {errors}",
+                words.join(" ")
+            );
+            assert!(
+                output.contains(said),
+                "hive detect {}: {output}",
+                words.join(" ")
+            );
+        } else {
+            assert!(
+                output.is_empty(),
+                "hive detect {}: {output}",
+                words.join(" ")
+            );
+            assert!(
+                errors.contains(said),
+                "hive detect {}: {errors}",
+                words.join(" ")
+            );
+            assert_eq!(errors.lines().count(), 1, "one line: {errors}");
+        }
+    }
+
+    /// Words that the command does not know end with 2 and the usage, and nothing is asked of a
+    /// daemon.
     #[test]
-    fn detect_without_a_daemon_says_so_and_ends_with_1() {
-        let home = std::env::temp_dir()
-            .join(format!("hive-detect-test-{}", std::process::id()))
-            .join("no-home");
-        assert!(!home.exists(), "the home of the test is new");
-        for words in [&["run-7"][..], &["rate", "run-7", "1", "right"]] {
-            let (mut output, mut errors) = (Vec::new(), Vec::new());
-            let code = run(&home, words, &mut output, &mut errors);
-            assert_eq!(code, ExitCode::FAILURE);
-            assert!(output.is_empty(), "nothing is printed");
-            assert_eq!(
-                String::from_utf8_lossy(&errors),
-                "hive detect: No daemon runs in this home.\n"
+    fn words_that_the_command_does_not_know_end_with_2() {
+        let home = home("words");
+        let id = run_7().to_string();
+        for words in [
+            &[][..],
+            &["rate", &id],
+            &[&id, "--some"],
+            &["rate", &id, "0", "right"],
+            &["rate", &id, "1", "maybe"],
+            &["ratings", &id],
+        ] {
+            let (code, output, errors) = ran(
+                &home,
+                words,
+                Err::<Fake, _>(io::Error::other("the daemon is not asked")),
+            );
+            assert_eq!((code, output.as_str()), (Code::Words, ""), "{words:?}");
+            assert_eq!(errors, USAGE, "{words:?}");
+        }
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Where no daemon of the home answers, the command ends with 3; where the `api.json` of the
+    /// home is not the user's own, or the daemon could not be asked for another reason, with 1.
+    #[test]
+    fn no_daemon_ends_with_3_and_a_daemon_that_could_not_be_asked_with_1() {
+        let home = home("no-daemon");
+        let id = run_7().to_string();
+        for words in [&[id.as_str()][..], &["rate", &id, "1", "right"]] {
+            holds(
+                &home,
+                words,
+                Err::<Fake, _>(io::Error::from(io::ErrorKind::NotFound)),
+                Code::NoDaemon,
+                "hive detect: No daemon runs in the home ",
+            );
+            holds(
+                &home,
+                words,
+                Err::<Fake, _>(io::Error::from(NotOwn::Owner)),
+                Code::Failed,
+                "is not this user's own: its owner is another user.",
+            );
+            holds(
+                &home,
+                words,
+                Err::<Fake, _>(io::Error::from(io::ErrorKind::PermissionDenied)),
+                Code::Failed,
+                "hive detect: The daemon could not be asked: ",
+            );
+            holds(
+                &home,
+                words,
+                Ok(Broken(|| io::Error::other(NothingListens { port: 4317 }))),
+                Code::NoDaemon,
+                "hive detect: No daemon answers at the port of the api.json of this home",
+            );
+            holds(
+                &home,
+                words,
+                Ok(Broken(|| io::Error::other(NotTheDaemon { port: 4317 }))),
+                Code::NoDaemon,
+                "hive detect: The server at 127.0.0.1:4317 is not the daemon of this home",
+            );
+            holds(
+                &home,
+                words,
+                Ok(Broken(|| {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        Silent {
+                            port: 4317,
+                            wait: crate::cli::client::WAIT,
+                        },
+                    )
+                })),
+                Code::Failed,
+                "hive detect: The daemon at 127.0.0.1:4317 did not answer within ",
             );
         }
-        let (mut output, mut errors) = (Vec::new(), Vec::new());
-        assert_eq!(
-            run(&home, &["rate", "run-7"], &mut output, &mut errors),
-            ExitCode::FAILURE
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// A daemon of another major version of the API ends the command with 5 before it asks for
+    /// the run, and an installation that does not read with 1.
+    #[test]
+    fn a_daemon_of_another_version_ends_with_5() {
+        let home = home("version");
+        let id = run_7().to_string();
+        let mut other = fake::installation("UTC");
+        other["api"]["major"] = json!(hive_api::contract::MAJOR + 1);
+        holds(
+            &home,
+            &[&id],
+            Ok(daemon().with("/v1/installation", other)),
+            Code::Version,
+            "hive detect: The daemon speaks version ",
         );
-        assert_eq!(String::from_utf8_lossy(&errors), USAGE);
+        holds(
+            &home,
+            &[&id],
+            Ok(daemon().with("/v1/installation", json!({"build": "0.1.0"}))),
+            Code::Failed,
+            "hive detect: The answer of installation.get does not read.",
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// A run that the daemon does not have ends with 4, by its id or by its name, and a word that
+    /// is no name of a run, or a name that several runs hold, with 2.
+    #[test]
+    fn a_run_that_the_daemon_does_not_have_ends_with_4() {
+        let home = home("not-there");
+        let other: RunId = fake::id(8);
+        let other = other.to_string();
+        let twins = json!([
+            fake::run_view(8, "twin", "media", 1, (0, 0), 1, 0, None),
+            fake::run_view(9, "twin", "clips", 1, (0, 0), 1, 0, None),
+        ]);
+        let cases: [(&[&str], Fake, Code, &str); 7] = [
+            (
+                &[&other],
+                daemon().refusing(&format!("/v1/runs/{other}"), 404, "not_found"),
+                Code::NotThere,
+                "hive detect: No run has this id.",
+            ),
+            (
+                &["rate", &other, "1", "right"],
+                daemon().refusing(&format!("/v1/runs/{other}"), 404, "not_found"),
+                Code::NotThere,
+                "hive detect: No run has this id.",
+            ),
+            (
+                &["export-8"],
+                daemon(),
+                Code::NotThere,
+                "hive detect: No run is named export-8.",
+            ),
+            (
+                &["Export 7"],
+                daemon(),
+                Code::Words,
+                "hive detect: \"Export 7\" is no id and no name of a run.",
+            ),
+            (
+                &["twin"],
+                daemon().with("/v1/runs?name=twin", fake::page(twins)),
+                Code::Words,
+                "hive detect: 2 runs are named twin, in several projects: name the run by its id.",
+            ),
+            (
+                &[&other],
+                daemon().refusing(&format!("/v1/runs/{other}"), 503, "busy"),
+                Code::Failed,
+                "hive detect: The daemon refused with 503 busy: ",
+            ),
+            (
+                &[&other],
+                daemon().with(&format!("/v1/runs/{other}"), json!({"item": 7})),
+                Code::Failed,
+                "hive detect: The answer of runs.get does not read.",
+            ),
+        ];
+        for (words, fake, code, said) in cases {
+            holds(&home, words, Ok(fake), code, said);
+        }
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// A refusal of the read of the log ends with the code of its error code (`Code::of`), an
+    /// answer that does not read with 1, and a cursor given twice with 1.
+    #[test]
+    fn a_refused_or_failed_read_of_the_log_ends_with_its_code() {
+        let home = home("read");
+        let id = run_7().to_string();
+        let stuck = json!({"cursor": "store.1", "at": fake::AT, "narrowed": null, "items": [], "next": "c1"});
+        let cases: [(Fake, Code, &str); 5] = [
+            (
+                daemon().refusing("/v1/events", 400, "bad_parameter"),
+                Code::Words,
+                "hive detect: The daemon refused with 400 bad_parameter: ",
+            ),
+            (
+                daemon().refusing("/v1/events", 501, "not_built"),
+                Code::Version,
+                "hive detect: The daemon refused with 501 not_built: ",
+            ),
+            (
+                daemon().refusing("/v1/events", 500, "internal"),
+                Code::Failed,
+                "hive detect: The daemon refused with 500 internal: ",
+            ),
+            (
+                daemon().with("/v1/events", json!({"items": 7})),
+                Code::Failed,
+                "hive detect: The answer of events.list does not read.",
+            ),
+            (
+                daemon().with("/v1/events", stuck),
+                Code::Failed,
+                "hive detect: The daemon gave a cursor twice, so its pages of the run do not end.",
+            ),
+        ];
+        for (fake, code, said) in cases {
+            holds(&home, &[&id, "--all"], Ok(fake), code, said);
+        }
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// The findings of a run, by its id or by its name, end with 0, and so does a run with none.
+    #[test]
+    fn findings_present_or_not_end_with_0() {
+        let home = home("findings");
+        let id = run_7().to_string();
+        for words in [&[id.as_str(), "--all"][..], &["export-7", "--all"]] {
+            holds(
+                &home,
+                words,
+                Ok(daemon()),
+                Code::Done,
+                "1. made-up-detector\n",
+            );
+            holds(
+                &home,
+                words,
+                Ok(daemon()),
+                Code::Done,
+                "2. another-made-up\n",
+            );
+        }
+        holds(
+            &home,
+            &[&id],
+            Ok(daemon().with("/v1/events", fake::page(json!([])))),
+            Code::Done,
+            "The analyser has not run on this run yet",
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// A rating ends with 0 and is written; a number that names no finding of the run ends with
+    /// 2, and a rating that is not written with 1.
+    #[test]
+    fn a_rating_ends_with_0_and_a_number_of_no_finding_with_2() {
+        let home = home("rate");
+        let id = run_7().to_string();
+        holds(
+            &home,
+            &["rate", &id, "3", "right"],
+            Ok(daemon()),
+            Code::Words,
+            "hive detect: The run has 2 findings, and no number 3: hive detect ",
+        );
+        assert!(!home.join(FILE).exists(), "nothing is written");
+        holds(
+            &home,
+            &["rate", &id, "2", "wrong"],
+            Ok(daemon()),
+            Code::Done,
+            "Rated finding 2 of another-made-up wrong.\n",
+        );
+        let (rated, unread) = ratings(&home).expect("the file reads");
+        assert_eq!((rated.len(), unread), (1, 0));
+        holds(
+            &home.join("gone"),
+            &["rate", &id, "2", "wrong"],
+            Ok(daemon()),
+            Code::Failed,
+            "hive detect: The rating was not written to ratings.jsonl: ",
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// The ratings end with 0, and with 1 where their file does not read, as where it is a folder,
+    /// whether the command asks a daemon or not.
+    #[test]
+    fn ratings_that_do_not_read_end_with_1() {
+        let home = home("ratings");
+        let id = run_7().to_string();
+        holds(
+            &home,
+            &["ratings"],
+            Err::<Fake, _>(io::Error::other("the daemon is not asked")),
+            Code::Done,
+            "A detector is on where",
+        );
+        fs::create_dir_all(home.join(FILE)).expect("a folder in the place of the file");
+        holds(
+            &home,
+            &["ratings"],
+            Err::<Fake, _>(io::Error::other("the daemon is not asked")),
+            Code::Failed,
+            "hive detect: ratings.jsonl does not read: ",
+        );
+        holds(
+            &home,
+            &[&id],
+            Ok(daemon()),
+            Code::Failed,
+            "hive detect: ratings.jsonl does not read: ",
+        );
+        let _ = fs::remove_dir_all(&home);
     }
 }
