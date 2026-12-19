@@ -77,64 +77,117 @@ fn held(followers: &Followers) -> [usize; 3] {
     [tree.held(), activity.held(), decisions.held()]
 }
 
-/// What the three answer of a run that no other absorbed, as a row of a folded group holds it:
-/// the run and the runs absorbed into it, each agent in the order of the tree with its start, its
-/// end and the agent it stands as, and each session of each with its record, its states, its
-/// placements, what it continues, the session of its id of the harness, and its decisions.
-fn answers(followers: &Followers, run: RunId, at: Timestamp) -> String {
+/// The lines of an answer, by the key under which the lines of a part join them.
+type Lines = BTreeMap<String, String>;
+
+/// What the three answer of a run that no other absorbed, line by line under a key, as a row of
+/// a folded group holds it: the run, each run absorbed into it, each agent in the order of the
+/// tree with its start, its end and the agent it stands as, and each session of each by its
+/// generation ([`session_line`]). The lines of a session that folded as a part, and of the run
+/// that it alone absorbed, are in the row of the part, and join the others under their keys as a
+/// read of a run joins its parts with what stands.
+fn lines(followers: &Followers, run: RunId, at: Timestamp) -> Lines {
+    let tree = of(followers).0;
+    let mut lines = Lines::new();
+    lines.insert("0".to_owned(), format!("{:?}", tree.run(run)));
+    for absorbed in tree.runs_absorbed_into(run) {
+        lines.insert(format!("1 {absorbed}"), String::new());
+    }
+    for (index, node) in tree.agents(run).into_iter().enumerate() {
+        let agent = node.agent.id;
+        lines.insert(
+            format!("2 {index:04} {agent}"),
+            format!(
+                "{node:?} {:?} {:?} {:?}",
+                tree.started_at(agent),
+                tree.end(agent),
+                tree.joined(agent)
+            ),
+        );
+        for session in tree.sessions(agent) {
+            let (key, line) = session_line(followers, agent, session, at);
+            lines.insert(key, line);
+        }
+    }
+    lines
+}
+
+/// The line of a session under an agent, with its key: its record, its states, its placements,
+/// what it continues, where it stands, the host of its agent, the session of its id of the
+/// harness, and its decisions.
+fn session_line(
+    followers: &Followers,
+    agent: AgentId,
+    session: &Session,
+    at: Timestamp,
+) -> (String, String) {
     let (tree, activity, decisions) = of(followers);
     let online = Online {
         after_report: Duration::from_millis(3_600_000).expect("an hour"),
         here: None,
     };
-    let mut out = format!("{:?} {:?}\n", tree.run(run), tree.runs_absorbed_into(run));
-    for node in tree.agents(run) {
-        let agent = node.agent.id;
-        out.push_str(&format!(
-            "{node:?} {:?} {:?} {:?}\n",
-            tree.started_at(agent),
-            tree.end(agent),
-            tree.joined(agent)
-        ));
-        for session in tree.sessions(agent) {
-            let id = session.id;
-            let stating = session
-                .harness_id
-                .as_ref()
-                .map(|harness_id| tree.session_of(session.placement.harness(), harness_id));
-            let decided: Vec<&decisions::Decision> = decisions
-                .newest_first()
-                .into_iter()
-                .filter(|decision| decision.session == id)
-                .collect();
-            out.push_str(&format!(
-                "  {session:?} {:?} {:?} {:?} {:?} {:?} {:?} {stating:?} {decided:?}\n",
-                tree.state(id, activity, at, online),
-                tree.states(id, activity),
-                tree.placements(id),
-                tree.continues(id),
-                tree.run_and_agent(id),
-                tree.host(agent).map(|host| host.id),
-            ));
-        }
-    }
-    out
+    let id = session.id;
+    let stating = session
+        .harness_id
+        .as_ref()
+        .map(|harness_id| tree.session_of(session.placement.harness(), harness_id));
+    let decided: Vec<&decisions::Decision> = decisions
+        .newest_first()
+        .into_iter()
+        .filter(|decision| decision.session == id)
+        .collect();
+    let line = format!(
+        "{session:?} {:?} {:?} {:?} {:?} {:?} {:?} {stating:?} {decided:?}",
+        tree.state(id, activity, at, online),
+        tree.states(id, activity),
+        tree.placements(id),
+        tree.continues(id),
+        tree.run_and_agent(id),
+        tree.host(agent).map(|host| host.id),
+    );
+    (format!("3 {agent} {:08}", session.generation.get()), line)
+}
+
+/// The text of lines, as a row holds them.
+fn text(lines: &Lines) -> String {
+    let lines: Vec<String> = lines
+        .iter()
+        .map(|(key, line)| format!("{key}\t{line}"))
+        .collect();
+    lines.join("\n")
+}
+
+/// The lines of the text of a row.
+fn read(text: &str) -> Lines {
+    text.lines()
+        .map(|line| {
+            let (key, line) = line.split_once('\t').expect("a line holds its key");
+            (key.to_owned(), line.to_owned())
+        })
+        .collect()
 }
 
 /// The answers of every run that memory holds, by run.
-fn standing(followers: &Followers, at: Timestamp) -> BTreeMap<RunId, String> {
+fn standing(followers: &Followers, at: Timestamp) -> BTreeMap<RunId, Lines> {
     of(followers)
         .0
         .runs()
         .iter()
-        .map(|run| (run.id, answers(followers, run.id, at)))
+        .map(|run| (run.id, lines(followers, run.id, at)))
         .collect()
 }
 
-/// The rows of a group as it folds: the answers of each of its runs that no other absorbed.
+/// The family of the rows of the parts of these tests: the lines of a session that folded as a
+/// part of its own.
+const PARTS: &str = "part";
+
+/// The rows of a group as it folds: the answers of each of its runs that no other absorbed, and
+/// for each of its sessions that stands under an agent of another group, a part, the line of the
+/// session and of each run of the group absorbed into that agent's run, under that run, that
+/// agent and the session.
 fn rows_of(followers: &Followers, group: &Group, at: Timestamp) -> Vec<Row> {
     let tree = of(followers).0;
-    group
+    let mut rows: Vec<Row> = group
         .runs
         .iter()
         .filter(|run| tree.run(**run).is_some_and(|record| record.id == **run))
@@ -145,10 +198,34 @@ fn rows_of(followers: &Followers, group: &Group, at: Timestamp) -> Vec<Row> {
             };
             let mut row = Row::new(RUNS, run.to_string(), place);
             row.run = Some(*run);
-            row.data = Some(answers(followers, *run, at));
+            row.data = Some(text(&lines(followers, *run, at)));
             row
         })
-        .collect()
+        .collect();
+    for session in &group.sessions {
+        let Some((run, agent)) = tree.run_and_agent(*session) else {
+            continue;
+        };
+        let record = tree.sessions(agent).into_iter().find(|s| s.id == *session);
+        let Some(record) = record.filter(|_| !group.agents.contains(&agent)) else {
+            continue;
+        };
+        let mut part = Lines::from([session_line(followers, agent, record, at)]);
+        for absorbed in &group.runs {
+            if *absorbed != run && tree.run(*absorbed).is_some_and(|shown| shown.id == run) {
+                part.insert(format!("1 {absorbed}"), String::new());
+            }
+        }
+        let place = Spot {
+            at: None,
+            id: Uuid::from_bytes(*session.as_bytes()),
+        };
+        let mut row = Row::new(PARTS, session.to_string(), place);
+        (row.run, row.agent, row.session) = (Some(run), Some(agent), Some(*session));
+        row.data = Some(text(&part));
+        rows.push(row);
+    }
+    rows
 }
 
 /// A daemon of the three, with its store and its rows.
@@ -243,41 +320,64 @@ impl Daemon {
     }
 
     /// What the daemon answers of every run: from memory where memory holds the run, and from its
-    /// row otherwise. No run is in both.
-    fn answers(&self, at: Timestamp) -> BTreeMap<RunId, String> {
+    /// row otherwise, joined with the lines of the parts that folded from it. No run and no line
+    /// is in both.
+    fn answers(&self, at: Timestamp) -> BTreeMap<RunId, Lines> {
         let mut answers = standing(&self.followers, at);
+        for row in self.rows_of(RUNS) {
+            let run = row.run.expect("a row of a run names it");
+            let data = row.data.expect("a row of a run holds its answers");
+            assert!(
+                answers.insert(run, read(&data)).is_none(),
+                "the run {run} stands in memory and in the rows: {FOLD}"
+            );
+        }
+        for row in self.rows_of(PARTS) {
+            let run = row.run.expect("a row of a part names its run");
+            let data = row.data.expect("a row of a part holds its lines");
+            let lines = answers.entry(run).or_default();
+            for (key, line) in read(&data) {
+                assert!(
+                    lines.insert(key.clone(), line).is_none(),
+                    "the line {key} of the run {run} stands in memory and in a part: {FOLD}"
+                );
+            }
+        }
+        answers
+    }
+
+    /// Every row of a family.
+    fn rows_of(&self, family: &str) -> Vec<Row> {
         let all = NonZeroUsize::new(usize::MAX).expect("not zero");
-        let rows = self
-            .rows
+        self.rows
             .page(
                 &mark(),
-                RUNS,
+                family,
                 Order::OldestFirst,
                 None,
                 &Narrow::default(),
                 all,
             )
-            .expect("the rows in memory read");
-        for row in rows {
-            let run = row.run.expect("a row of a run names it");
-            let data = row.data.expect("a row of a run holds its answers");
-            assert!(
-                answers.insert(run, data).is_none(),
-                "the run {run} stands in memory and in the rows: {FOLD}"
-            );
-        }
-        answers
+            .expect("the rows in memory read")
     }
 
     /// What the three answer of the world: the place of each workspace, the last report of each
-    /// node, the sessions whose start is missing but those of a group that `folded` holds, and the
-    /// runs to close. A session whose start is missing folds with its group, and is asked for no
-    /// more.
+    /// node, the sessions whose start is missing but those of a group that `folded` holds, the
+    /// last life of each agent but those of a group that `folded` holds, and the runs to close. A
+    /// session whose start is missing folds with its group, and is asked for no more.
     fn world(&self, log: &World, at: Timestamp, folded: &MemoryFolds) -> String {
         let (tree, activity, _) = of(&self.followers);
         let places: Vec<Option<Place>> = log.workspaces.iter().map(|w| tree.place(*w)).collect();
         let reports: Vec<Option<Timestamp>> =
             log.nodes.iter().map(|n| activity.last_report(*n)).collect();
+        let lives: Vec<(AgentId, Option<Timestamp>)> = log
+            .agents
+            .iter()
+            .filter(|agent| {
+                (folded.found(&Key::Agent(**agent))).is_ok_and(|groups| groups.is_empty())
+            })
+            .map(|agent| (*agent, tree.live(*agent)))
+            .collect();
         let unstarted: Vec<SessionId> = activity
             .unstarted()
             .into_iter()
@@ -286,16 +386,17 @@ impl Daemon {
             })
             .collect();
         format!(
-            "{places:?}\n{reports:?}\n{unstarted:?}\n{:?}",
+            "{places:?}\n{reports:?}\n{unstarted:?}\n{lives:?}\n{:?}",
             tree.to_close(at)
         )
     }
 }
 
-/// The workspaces and the nodes that the events of a log name.
+/// The workspaces, the nodes and the agents that the events of a log name.
 struct World {
     workspaces: BTreeSet<WorkspaceId>,
     nodes: BTreeSet<NodeId>,
+    agents: BTreeSet<AgentId>,
 }
 
 impl World {
@@ -303,9 +404,11 @@ impl World {
         let mut world = Self {
             workspaces: BTreeSet::new(),
             nodes: BTreeSet::new(),
+            agents: BTreeSet::new(),
         };
         for event in texts.iter().filter_map(|text| event_of(text)) {
             world.nodes.insert(event.node);
+            world.agents.extend(event.agent);
             match &event.data {
                 Data::SessionStarted(started) => {
                     world.workspaces.insert(started.workspace);
@@ -369,43 +472,62 @@ fn every_answer_at_each_checkpoint_of_a_golden_log_is_that_of_projections_that_n
     let (mut folded, mut back) = (0, 0);
     for folder in golden() {
         let log = GoldenLog::read(&folder).unwrap_or_else(|why| panic!("{why}"));
-        let world = World::of(&log.texts);
-        let name = folder.display();
-        let (mut folds, mut never) = (Daemon::new(true), Daemon::new(false));
-        let mut from = 0;
-        for checkpoint in &log.views.checkpoints {
-            let until = checkpoint.after as usize;
-            for batch in log.texts[from..until].chunks(BATCH) {
-                folds.take(batch);
-                never.take(batch);
-            }
-            from = until;
-            let at = checkpoint.at;
-            same(&folds, &never, &world, at, &format!("of {name} at {until}"));
-            folds.fold(at, Duration::ZERO);
-            let when = format!("of {name} right after the fold at {until}");
-            same(&folds, &never, &world, at, &when);
-        }
-        let log_of = (&log.texts[..], &*name.to_string());
-        late(&log.texts[from..], log_of, (&mut folds, &mut never), &world);
-        let (tree, activity, _) = of(&folds.followers);
-        assert!(tree.runs().is_empty(), "every run of {name} folded: {FOLD}");
-        let mut nodes = world.nodes.clone();
-        nodes.insert(Log::new().node);
-        let reports = nodes.iter().filter(|n| activity.last_report(**n).is_some());
-        assert_eq!(
-            held(&folds.followers),
-            [tree.world(), reports.count(), 0],
-            "once every run of {name} folded, the tree holds the places alone, the activity the \
-             last report of each node, and the decisions nothing: {FOLD}"
-        );
-        folded += folds.folded;
-        back += folds.back;
+        let checkpoints: Vec<(usize, Timestamp)> = (log.views.checkpoints.iter())
+            .map(|checkpoint| (checkpoint.after as usize, checkpoint.at))
+            .collect();
+        let (one, two) = golden_play(&log.texts, &checkpoints, &folder.display().to_string());
+        folded += one;
+        back += two;
     }
     assert!(
         folded > 0 && back > 0,
         "the golden logs fold groups ({folded}) and bring some back ({back})"
     );
+}
+
+/// Takes a log in the golden form in batches as a hub takes them, with every group that ended
+/// before a checkpoint folded at it, holds the answers at each checkpoint before and after the
+/// fold, plays the late events ([`late`]), and holds that every run then folded. Gives how many
+/// groups folded and how many came back.
+fn golden_play(texts: &[String], checkpoints: &[(usize, Timestamp)], name: &str) -> (usize, usize) {
+    let world = World::of(texts);
+    let (mut folds, mut never) = (Daemon::new(true), Daemon::new(false));
+    let mut from = 0;
+    for (until, at) in checkpoints {
+        for batch in texts[from..*until].chunks(BATCH) {
+            folds.take(batch);
+            never.take(batch);
+        }
+        from = *until;
+        same(
+            &folds,
+            &never,
+            &world,
+            *at,
+            &format!("of {name} at {until}"),
+        );
+        folds.fold(*at, Duration::ZERO);
+        let when = format!("of {name} right after the fold at {until}");
+        same(&folds, &never, &world, *at, &when);
+    }
+    late(
+        &texts[from..],
+        (texts, name),
+        (&mut folds, &mut never),
+        &world,
+    );
+    let (tree, activity, _) = of(&folds.followers);
+    assert!(tree.runs().is_empty(), "every run of {name} folded: {FOLD}");
+    let mut nodes = world.nodes.clone();
+    nodes.insert(Log::new().node);
+    let reports = nodes.iter().filter(|n| activity.last_report(**n).is_some());
+    assert_eq!(
+        held(&folds.followers),
+        [tree.world(), reports.count(), 0],
+        "once every run of {name} folded, the tree holds the places alone, the activity the last \
+         report of each node, and the decisions nothing: {FOLD}"
+    );
+    (folds.folded, folds.back)
 }
 
 /// The late events of a golden log, after the rest of its texts and after its last event: every
@@ -1459,4 +1581,552 @@ fn only_the_tree_names_groups() {
         tree.ended(time(2 + 3600)).is_empty(),
         "the end is not before it"
     );
+}
+
+/// How a play of days gives the events of one day that it works: the day, the day it worked
+/// before, and the second at which the day's work starts.
+type Play = fn(&mut Log, u8, Option<u8>, u64);
+
+/// A run that Hive made with one agent that works each day that it is given, in a session of its
+/// own each time, and never ends: the sessions of one agent grow by day.
+fn daily(log: &mut Log, day: u8, _: Option<u8>, second: u64) {
+    let (run, agent) = (run_id(1), agent_id(1));
+    if day == 0 {
+        log.run(second, run, "daily");
+        log.agent(second, (run, agent), None, "daily", Hosting::OwnSession);
+    }
+    let ids = (run, agent, session_id(100 + day));
+    log.session(second + 1, (run, agent), ids.2);
+    log.turn(second + 2, ids);
+    log.end(second + 3, ids, EndCause::Closed {}, Source::Hook);
+}
+
+/// The agent of [`daily`] as a lead, which starts a worker in a run of its own each day that it
+/// works, hosted in its session, and the worker finishes with its run that day: the children of
+/// one lead grow by day.
+fn lead(log: &mut Log, day: u8, before: Option<u8>, second: u64) {
+    daily(log, day, before, second);
+    let (run, worker) = (run_id(100 + day), agent_id(100 + day));
+    log.run(second + 2, run, &format!("worker-{day}"));
+    let parent = Some(agent_id(1));
+    log.agent(
+        second + 2,
+        (run, worker),
+        parent,
+        "worker",
+        Hosting::InSession,
+    );
+    log.finished(second + 3, (run, worker));
+    log.run_ended(second + 4, run, RunOutcome::Met);
+}
+
+/// A conversation that a person resumes by hand each day that it is given, under a new id of the
+/// harness whose lineage names the id of the day before, and whose run the ingest closes an hour
+/// after each end: a lineage grows by day, and so do the closes of its run.
+fn chain(log: &mut Log, day: u8, before: Option<u8>, second: u64) {
+    let ids = log.by_hand_in(second, &format!("chain-{day}"), workspace(1));
+    if let Some(before) = before {
+        let before = format!("chain-{before}");
+        let resumed = [(DerivedHow::Resumed, before.as_str())];
+        log.report(
+            second + 1,
+            ids,
+            Source::Hook,
+            on(None, None, Some(&resumed)),
+        );
+    }
+    log.turn(second + 2, ids);
+    log.end(second + 3, ids, EndCause::Closed {}, Source::Hook);
+    let first = ExternalId::from_reported("chain-0").expect("an id");
+    let root = RunId::derived(SessionId::derived(&log.harness, None, &first));
+    log.run_ended(second + 3 + 3600, root, RunOutcome::Closed);
+}
+
+/// Plays fifty-six days, worked every `gap` days from the first, through the hub or the net
+/// alone, and folds at the end of each day with a hold of one day: at the end of each day, before
+/// and after the fold, every answer equals that of projections that never fold. Gives what the
+/// three hold at the end of each day right after the fold, and right after the day's events came
+/// in, before it.
+fn days(play: Play, gap: u8, hub: bool, name: &str) -> (Vec<[usize; 3]>, Vec<[usize; 3]>) {
+    let mut log = Log::new();
+    let (mut folds, mut never) = (Daemon::new(true), Daemon::new(false));
+    let (mut folded, mut taken) = (Vec::new(), Vec::new());
+    let mut before = None;
+    for day in 0..56 {
+        let from = log.texts.len();
+        if day % gap == 0 {
+            play(&mut log, day, before, u64::from(day) * DAY + 100);
+            before = Some(day);
+        }
+        if from < log.texts.len() {
+            give(&mut folds, &log.texts[from..], hub);
+            give(&mut never, &log.texts[from..], hub);
+        }
+        taken.push(held(&folds.followers));
+        let end = time((u64::from(day) + 1) * DAY - 1);
+        let world = World::of(&log.texts);
+        same(
+            &folds,
+            &never,
+            &world,
+            end,
+            &format!("of {name} at the end of day {day}"),
+        );
+        folds.fold(end, hold());
+        let when = format!("of {name} after the fold of day {day}");
+        same(&folds, &never, &world, end, &when);
+        folded.push(held(&folds.followers));
+    }
+    (folded, taken)
+}
+
+/// Holds that what the three hold on the fifty-sixth day is no more than on the same day of the
+/// fourth turn of the play, worked every `gap` days: by then a part has folded, so the count that
+/// the parts leave to their agent, the session that a later one keeps, the floor of a run and the
+/// earliest start that a place keeps stand, which the second day does not hold yet. So does the
+/// last day that the play worked against the day that it worked in the fourth turn, since on a
+/// day that it does not work no event comes and nothing comes back.
+fn flat(counts: &[[usize; 3]], gap: u8, what: &str) {
+    let gap = usize::from(gap);
+    for day in [55, 55 - 55 % gap] {
+        let early = day % gap + 3 * gap;
+        let (early, last) = (counts[early], counts[day]);
+        assert!(
+            (0..3).all(|at| last[at] <= early[at]),
+            "{what} holds {last:?} on the day {day}, more than {early:?} on the same day of the \
+             fourth turn: {FOLD}"
+        );
+    }
+}
+
+/// The three growing shapes of a durable identity, an agent that works daily, a lead whose
+/// workers come over days, and a chain of resumed sessions, worked every day and every third
+/// day: each holds no more on the fifty-sixth day than in the fourth turn ([`flat`]), and every
+/// answer at each day's end equals that of projections that never fold. A session that ended past
+/// the hold folds as a part of its own while its agent stands, and so does a worker in a run of
+/// its own while its lead stands.
+#[test]
+fn the_growing_shapes_hold_no_more_on_the_fifty_sixth_day_than_in_the_fourth_turn() {
+    let plays: [(&str, Play); 3] = [
+        ("an agent that works daily", daily),
+        ("a lead whose workers come over days", lead),
+        ("a chain of resumed sessions", chain),
+    ];
+    for (what, play) in plays {
+        for gap in [1, 3] {
+            let what = format!("{what}, worked every {gap} days,");
+            let (folded, _) = days(play, gap, true, &what);
+            flat(&folded, gap, &what);
+        }
+    }
+}
+
+/// #641's measure of memory on the tree, with a chain of resumed sessions taken through the net
+/// of the fold alone, as the start pass and a refold take a batch: each day's start names the id
+/// of the day before, which the net finds folded with the lineage's group, and memory right after
+/// the net, before the day's fold, holds no more on the fifty-sixth day than in the fourth turn. A
+/// lineage that the net walked whole would show here.
+#[test]
+fn a_chain_of_resumed_sessions_through_the_net_holds_no_more_on_the_fifty_sixth_day() {
+    for gap in [1, 3] {
+        let what =
+            format!("a chain of resumed sessions, worked every {gap} days, through the net,");
+        let (folded, taken) = days(chain, gap, false, &what);
+        flat(&taken, gap, &format!("{what} right after the net"));
+        flat(&folded, gap, &what);
+    }
+}
+
+/// The agent of [`daily`], whose session of the third day has no end until the seventh day: so
+/// that session may not fold, and the sessions after it stand with it in memory until it ends.
+fn daily_with_a_late_end(log: &mut Log, day: u8, before: Option<u8>, second: u64) {
+    let (run, agent) = (run_id(1), agent_id(1));
+    if day == 2 {
+        let ids = (run, agent, session_id(102));
+        log.session(second + 1, (run, agent), ids.2);
+        log.turn(second + 2, ids);
+        return;
+    }
+    daily(log, day, before, second);
+    if day == 6 {
+        let open = (run, agent, session_id(102));
+        log.end(second + 4, open, EndCause::Closed {}, Source::Hook);
+    }
+}
+
+/// The sessions of an agent fold in the order of their generations: a session that may not fold,
+/// because it has not ended, holds every later one in memory, so the generation of each session
+/// that stands is read from the count of those that folded before it. Every answer equals that of
+/// projections that never fold at the end of each day, before and after the fold, and memory is
+/// flat once the session has ended.
+#[test]
+fn a_session_that_may_not_fold_holds_the_later_sessions_of_its_agent() {
+    for hub in [true, false] {
+        let what = format!("an agent whose third session ends on the seventh day, hub {hub},");
+        let (folded, _) = days(daily_with_a_late_end, 1, hub, &what);
+        let (early, last) = (folded[10], folded[55]);
+        assert!(
+            (0..3).all(|at| last[at] <= early[at]),
+            "{what} holds {last:?} on the fifty-sixth day, more than {early:?} on the eleventh: \
+             {FOLD}"
+        );
+    }
+}
+
+/// The ids of the session by hand of an id of the harness of the tests, with the run and the
+/// agent that the ingest opened around it.
+fn by_hand_of(log: &Log, harness_id: &str) -> Ids {
+    let id = ExternalId::from_reported(harness_id).expect("an id");
+    let session = SessionId::derived(&log.harness, None, &id);
+    (RunId::derived(session), AgentId::derived(session), session)
+}
+
+/// The agent of [`daily`] for four days, and on the sixth day a worker in a run of its own that
+/// it starts hosted in its session: the start names the lead's agent and nothing of its sessions.
+fn a_late_worker(log: &mut Log, day: u8, before: Option<u8>, second: u64) {
+    if day < 4 {
+        daily(log, day, before, second);
+    } else if day == 5 {
+        let (run, worker) = (run_id(105), agent_id(105));
+        log.run(second, run, "worker-late");
+        let parent = Some(agent_id(1));
+        log.agent(second, (run, worker), parent, "worker", Hosting::InSession);
+        log.finished(second + 1, (run, worker));
+        log.run_ended(second + 2, run, RunOutcome::Met);
+    }
+}
+
+/// The latest session of an agent stays in memory while the agent stands, with the first: a
+/// worker that the agent starts two days after its latest session ended is hosted in that
+/// session, and its start, which names the agent alone, brings back no part. Every answer equals
+/// that of projections that never fold at the end of each day, before and after the fold.
+#[test]
+fn the_latest_session_of_an_agent_stays_for_a_worker_that_it_starts_later() {
+    for hub in [true, false] {
+        let what = format!("an agent that starts a worker after its last session, hub {hub},");
+        days(a_late_worker, 1, hub, &what);
+    }
+}
+
+/// The agent of [`daily`], whose sessions of the second and the fourth day state one id of the
+/// harness, from two nodes: the first of them is the session of that id.
+fn daily_stating_one_id(log: &mut Log, day: u8, _: Option<u8>, second: u64) {
+    let (run, agent) = (run_id(1), agent_id(1));
+    if day == 0 {
+        log.run(second, run, "daily");
+        log.agent(second, (run, agent), None, "daily", Hosting::OwnSession);
+    }
+    let session = match day {
+        1 => log.named(second + 1, (run, agent), "one-id", false),
+        3 => log.named(second + 1, (run, agent), "one-id", true),
+        _ => {
+            let session = session_id(100 + day);
+            log.session(second + 1, (run, agent), session);
+            session
+        }
+    };
+    let ids = (run, agent, session);
+    log.turn(second + 2, ids);
+    log.end(second + 3, ids, EndCause::Closed {}, Source::Hook);
+}
+
+/// A session does not fold as a part while a session outside it states an id of the harness that
+/// it states: the first session of an id stays where the session of that id is read. The second
+/// day's session folds, comes back when the fourth day's states its id, and stays. Every answer
+/// equals that of projections that never fold at the end of each day, before and after the fold.
+#[test]
+fn a_session_whose_id_a_later_session_states_does_not_fold_as_a_part() {
+    for hub in [true, false] {
+        let what = format!("an agent whose sessions state one id, hub {hub},");
+        days(daily_stating_one_id, 1, hub, &what);
+    }
+}
+
+/// The chain of [`chain`] for four days, whose session of the third day goes on after the
+/// session of the fourth day ended and its run closed, and ends last: the latest life and end of
+/// the chain are then those of a session between its first and its latest, which folds as a part
+/// after one that folded before it.
+fn chain_with_a_late_life(log: &mut Log, day: u8, before: Option<u8>, second: u64) {
+    if day > 3 {
+        return;
+    }
+    chain(log, day, before, second);
+    if day == 3 {
+        let open = by_hand_of(log, "chain-2");
+        log.turn(second + 3700, open);
+        log.end(second + 3800, open, EndCause::Closed {}, Source::Hook);
+    }
+}
+
+/// What the sessions that folded as parts leave to their agent is the latest life and the latest
+/// end among them, whichever folded first: the life of the agent and the close of its run read as
+/// in projections that never fold where a session that folded went on and ended after every
+/// session that stands. Every answer equals that of projections that never fold at the end of
+/// each day, before and after the fold.
+#[test]
+fn the_latest_life_and_end_of_the_parts_stay_with_their_agent() {
+    for hub in [true, false] {
+        let what = format!("a chain whose third session ends last, hub {hub},");
+        days(chain_with_a_late_life, 1, hub, &what);
+    }
+}
+
+/// The agent of [`daily`] in sessions that name their ids, which finishes with its run on the
+/// fourth day, and on the seventh day a session by hand that resumes the id of its second session.
+fn daily_resumed_by_hand(log: &mut Log, day: u8, _: Option<u8>, second: u64) {
+    let (run, agent) = (run_id(1), agent_id(1));
+    if day == 0 {
+        log.run(second, run, "daily");
+        log.agent(second, (run, agent), None, "daily", Hosting::OwnSession);
+    }
+    if day < 4 {
+        let session = log.named(second + 1, (run, agent), &format!("daily-{day}"), false);
+        let ids = (run, agent, session);
+        log.turn(second + 2, ids);
+        log.end(second + 3, ids, EndCause::Closed {}, Source::Hook);
+    }
+    if day == 3 {
+        log.finished(second + 4, (run, agent));
+        log.run_ended(second + 5, run, RunOutcome::Met);
+    }
+    if day == 6 {
+        let ids = log.by_hand_in(second, "by-hand", workspace(1));
+        let resumed = [(DerivedHow::Resumed, "daily-1")];
+        log.report(
+            second + 1,
+            ids,
+            Source::Hook,
+            on(None, None, Some(&resumed)),
+        );
+        log.turn(second + 2, ids);
+        log.end(second + 3, ids, EndCause::Closed {}, Source::Hook);
+    }
+}
+
+/// The tree holds an agent by its own facts, not by the start of a session that names it: a part
+/// whose session's start names its agent comes back by the id that a later lineage names, and
+/// the net then brings back the group of the agent, which folded after the part. Every answer
+/// equals that of projections that never fold at the end of each day, before and after the fold.
+#[test]
+fn a_part_that_comes_back_brings_back_the_group_of_its_agent() {
+    for hub in [true, false] {
+        let what = format!("an agent whose second session a person resumes, hub {hub},");
+        days(daily_resumed_by_hand, 1, hub, &what);
+    }
+}
+
+/// A log in the golden form in which only the key of an agent joins a group: a session by hand
+/// that ends and whose run closes, folded at a checkpoint two days on, and then a worker in a run
+/// of its own whose start names that session's agent as its parent and nothing else of it, hosted
+/// in its session. No golden log of the kit holds the case. The start brings the lead's group
+/// back by the agent's key alone, and every answer at each checkpoint and through the late
+/// events equals that of projections that never fold.
+#[test]
+fn a_log_in_the_golden_form_where_only_the_key_of_an_agent_joins_a_group() {
+    let mut log = Log::new();
+    let lead = done(&mut log, 10, "lead", workspace(1));
+    let mut checkpoints = vec![(log.texts.len(), time(2 * DAY))];
+    let worker: Ids = (run_id(7), agent_id(7), session_id(7));
+    log.run(2 * DAY + 10, worker.0, "made");
+    let parent = Some(lead.1);
+    log.agent(
+        2 * DAY + 10,
+        (worker.0, worker.1),
+        parent,
+        "worker",
+        Hosting::InSession,
+    );
+    log.session(2 * DAY + 11, (worker.0, worker.1), worker.2);
+    log.turn(2 * DAY + 12, worker);
+    log.ended(2 * DAY + 13, (worker.0, worker.1), worker.2);
+    log.finished(2 * DAY + 13, (worker.0, worker.1));
+    log.run_ended(2 * DAY + 14, worker.0, RunOutcome::Met);
+    checkpoints.push((log.texts.len(), time(4 * DAY)));
+    let (folded, back) = golden_play(&log.texts, &checkpoints, "the log of an agent's key");
+    assert!(
+        folded >= 2 && back >= 1,
+        "the lead's group folded and came back by the key of its agent ({folded}, {back}): {FOLD}"
+    );
+}
+
+/// The agent of [`daily`] for the days before `sessions`, which starts a worker in a run of its own
+/// on the day `host`, hosted in that day's session, with no end of its own, and whose run ends that
+/// day; where `ends` names a day, the agent finishes with its run on that day after its session.
+fn a_hosted_worker(log: &mut Log, day: u8, second: u64, sessions: u8, host: u8, ends: Option<u8>) {
+    if day < sessions {
+        daily(log, day, None, second);
+    }
+    let (run, worker) = (run_id(50), agent_id(50));
+    if day == host {
+        log.run(second + 2, run, "worker");
+        let parent = Some(agent_id(1));
+        log.agent(
+            second + 2,
+            (run, worker),
+            parent,
+            "worker",
+            Hosting::InSession,
+        );
+        log.run_ended(second + 4, run, RunOutcome::Met);
+    }
+    if ends == Some(day) {
+        log.finished(second + 5, (run_id(1), agent_id(1)));
+        log.run_ended(second + 6, run_id(1), RunOutcome::Met);
+    }
+}
+
+/// The worker of [`a_hosted_worker`], hosted in the second of five sessions of its lead, and on the
+/// eighth day a second end of its run, which names the run alone.
+fn a_worker_back_by_its_run(log: &mut Log, day: u8, _: Option<u8>, second: u64) {
+    a_hosted_worker(log, day, second, 5, 1, None);
+    if day == 7 {
+        log.run_ended(second, run_id(50), RunOutcome::Met);
+    }
+}
+
+/// The worker of [`a_hosted_worker`], hosted in the second of five sessions of its lead, and on the
+/// eighth day its own end, which names the worker.
+fn a_worker_back_by_its_end(log: &mut Log, day: u8, _: Option<u8>, second: u64) {
+    a_hosted_worker(log, day, second, 5, 1, None);
+    if day == 7 {
+        log.finished(second, (run_id(50), agent_id(50)));
+    }
+}
+
+/// A worker in a run of its own folds as a part while its lead stands, and the session of the lead
+/// that hosts it, between the lead's first and latest, then folds as a part of its own. An event on
+/// the eighth day that names the worker's run alone, or the worker, brings the worker back, and in
+/// the next round of the net the session that hosts it, which the record of the worker names: the
+/// end of the worker, which reads the end of that session where it has none of its own or that
+/// session ended earlier, is that of projections that never fold. Every answer equals theirs at the
+/// end of each day, before and after the fold, through the hub and through the net.
+#[test]
+fn a_worker_that_comes_back_brings_back_the_session_that_hosts_it() {
+    let plays: [(&str, Play); 2] = [
+        ("an end of its run", a_worker_back_by_its_run),
+        ("its own end", a_worker_back_by_its_end),
+    ];
+    for (by, play) in plays {
+        for hub in [true, false] {
+            let what = format!("a worker whose host folded, back by {by}, hub {hub},");
+            days(play, 1, hub, &what);
+        }
+    }
+}
+
+/// The worker of [`a_hosted_worker`], hosted in the latest of two sessions of its lead, which
+/// finishes with its run on the third day, and on the eighth day a second end of the worker's run.
+fn a_worker_of_a_lead_that_ended(log: &mut Log, day: u8, _: Option<u8>, second: u64) {
+    a_hosted_worker(log, day, second, 2, 1, Some(2));
+    if day == 7 {
+        log.run_ended(second, run_id(50), RunOutcome::Met);
+    }
+}
+
+/// The worker of [`a_hosted_worker`], hosted in the second of three sessions of its lead, which
+/// finishes with its run on the third day, and on the eighth day a second end of the worker's run.
+fn a_worker_between_of_a_lead_that_ended(log: &mut Log, day: u8, _: Option<u8>, second: u64) {
+    a_hosted_worker(log, day, second, 3, 1, Some(2));
+    if day == 7 {
+        log.run_ended(second, run_id(50), RunOutcome::Met);
+    }
+}
+
+/// A worker in a run of its own folds as a part, and then the group of its lead, which finished
+/// with its run. An event on the eighth day that names the worker's run alone brings the worker
+/// back, and in the next round of the net the group of its lead, on which the start of each agent
+/// of the run leans by its parent, with the session that hosts the worker: the latest session of
+/// the lead, which folded with the lead's group, or a session between its first and its latest,
+/// which folded as a part of its own. Every answer equals that of projections that never fold at
+/// the end of each day, before and after the fold, through the hub and through the net.
+#[test]
+fn a_worker_that_comes_back_by_its_run_alone_brings_back_its_lead() {
+    let plays: [(&str, Play); 2] = [
+        ("the lead's latest session", a_worker_of_a_lead_that_ended),
+        (
+            "a session between the lead's first and latest",
+            a_worker_between_of_a_lead_that_ended,
+        ),
+    ];
+    for (host, play) in plays {
+        for hub in [true, false] {
+            let what = format!("a worker of a lead that ended, hosted in {host}, hub {hub},");
+            days(play, 1, hub, &what);
+        }
+    }
+}
+
+/// The agent of [`daily`], two hours into each day, beside the chain of [`chain`] for five days,
+/// which a person resumes again on the eleventh day from its last session; a turn of the agent's
+/// session of the second day names the run of the chain. So the agent and the chain are one
+/// group, and the piece of that session holds every session of the chain that stands.
+fn daily_beside_a_chain(log: &mut Log, day: u8, before: Option<u8>, second: u64) {
+    match day {
+        0..=4 => chain(log, day, before, second),
+        10 => chain(log, day, Some(4), second),
+        _ => {}
+    }
+    daily(log, day, before, second + 7200);
+    if day == 1 {
+        let first = ExternalId::from_reported("chain-0").expect("an id");
+        let root = RunId::derived(SessionId::derived(&log.harness, None, &first));
+        log.turn(second + 7202, (root, agent_id(1), session_id(101)));
+    }
+}
+
+/// A session folds as a part only where no other session of its piece keeps what a part that
+/// folded left it (`Kept`), which the record of a part does not hold: the piece of the agent's
+/// session of the second day holds the latest session of the chain, which keeps the session that
+/// it continues and stands under the agent of the chain, to which the parts of the chain left
+/// their count, so it stays. The chain resumed on the eleventh day reads its generations and what
+/// its sessions continue as in projections that never fold. Every answer equals theirs at the end
+/// of each day, before and after the fold, through the hub and through the net.
+#[test]
+fn a_session_whose_piece_holds_a_session_that_keeps_a_folded_one_does_not_fold() {
+    for hub in [true, false] {
+        let what = format!("an agent beside a chain that a turn joins, hub {hub},");
+        days(daily_beside_a_chain, 1, hub, &what);
+    }
+}
+
+/// The agent of [`daily`], two hours into each day, beside a session by hand of the first day
+/// whose agent starts a session of its own in the run of that session on each of the next four
+/// days and on the eleventh day, none continuing another, and whose run the ingest closes an hour
+/// after each ends; a turn of the daily agent's session of the second day names that run. So the
+/// two agents are one group, and the piece of that session holds the agent by hand.
+fn daily_beside_an_agent_by_hand(log: &mut Log, day: u8, before: Option<u8>, second: u64) {
+    let (run, agent, _) = by_hand_of(log, "by-hand");
+    let session = match day {
+        0 => Some(log.by_hand_in(second, "by-hand", workspace(1)).2),
+        1..=4 | 10 => {
+            let session = session_id(200 + day);
+            log.session(second + 1, (run, agent), session);
+            Some(session)
+        }
+        _ => None,
+    };
+    if let Some(session) = session {
+        let ids = (run, agent, session);
+        log.turn(second + 2, ids);
+        log.end(second + 3, ids, EndCause::Closed {}, Source::Hook);
+        log.run_ended(second + 3 + 3600, run, RunOutcome::Closed);
+    }
+    daily(log, day, before, second + 7200);
+    if day == 1 {
+        log.turn(second + 7202, (run, agent_id(1), session_id(101)));
+    }
+}
+
+/// A session folds as a part only where no other agent of its piece holds what its sessions that
+/// folded as parts left it (`Left`), which the record of a part does not hold: the piece of the
+/// daily agent's session of the second day holds the agent by hand, whose sessions between its
+/// first and its latest folded, so it stays. The session of the eleventh day reads its generation
+/// as in projections that never fold. Every answer equals theirs at the end of each day, before
+/// and after the fold, through the hub and through the net.
+#[test]
+fn a_session_whose_piece_holds_an_agent_that_parts_left_to_does_not_fold() {
+    for hub in [true, false] {
+        let what = format!("an agent beside an agent by hand that a turn joins, hub {hub},");
+        days(daily_beside_an_agent_by_hand, 1, hub, &what);
+    }
 }
