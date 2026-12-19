@@ -11,14 +11,18 @@ use super::memory::MemoryStore;
 use super::*;
 use crate::folder::scratch::Scratch;
 use crate::folder::{Files, PlainFiles, SeededKeys};
-use crate::handles::VaultId;
+use crate::handles::{Mark, VaultId};
 
 fn vault() -> VaultId {
     VaultId::of_bytes([29; VaultId::BYTES])
 }
 
 fn entry(text: &str) -> EntryName {
-    EntryName::new(&vault(), &Handle::try_from(text.to_owned()).unwrap())
+    EntryName::new(
+        &vault(),
+        &Handle::try_from(text.to_owned()).unwrap(),
+        &Mark::of_bytes([7; Mark::BYTES]),
+    )
 }
 
 /// An invented value, which no store holds before a test puts it.
@@ -142,7 +146,10 @@ fn the_encrypted_file_reads_with_the_age_library_and_its_key_file() {
     let entry = entry("vault:client/reports-db");
     store.put(&entry, &value).unwrap();
 
-    let path = folder.files().join("client").join("reports-db.age");
+    let path = folder
+        .files()
+        .join("client")
+        .join("reports-db.0707070707070707.age");
     assert_eq!(entry.file(&folder.files()), path);
     let encrypted = std::fs::read(&path).unwrap();
     assert!(encrypted.starts_with(b"age-encryption.org/v1\n"));

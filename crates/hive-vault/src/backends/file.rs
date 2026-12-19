@@ -12,16 +12,18 @@
 //! the new one. A value is read by decrypting its file, and nothing is kept: the key is read from
 //! its file at each call, and its text is wiped when the call ends.
 //!
-//! The key is made by the one writer of the vault, under the lock of its folder, and it fails
-//! closed where that is broken: a key file is written only where none is ([`Files::create`]), so a
-//! key never replaces a key, and a second writer that finds one made reads it. A key is made only
+//! The key is made by the one writer of the vault at the first value that the file keeps, outside
+//! the lock of its folder, as every write of a store is since decision T88, and it fails closed
+//! where two writers meet: a key file is written only where none is ([`Files::create`]), so a key
+//! never replaces a key, and a second writer that finds one made reads it. A key is made only
 //! where the folder `files` holds no file: a value kept under a key file that is lost is said, and
 //! no key is made under which it would never be read again.
 //!
 //! The value is wiped wherever this crate holds it, but not everywhere the age library does: age
 //! 0.11.5 encrypts through a buffer of the plain chunk that it does not wipe
-//! (`StreamWriter::chunk`), so each `put` leaves a copy of the value in memory that is freed and
-//! not cleared, until the allocator gives it out again.
+//! (`StreamWriter::chunk`), and decrypts through a buffer of its own as well, so each `put` and
+//! each read leave a copy of the value in memory that is freed and not cleared, until the allocator
+//! gives it out again.
 
 use std::fs;
 use std::io::{self, Read as _};

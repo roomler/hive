@@ -5,7 +5,9 @@
 
 pub mod backends;
 pub mod broker;
+pub mod deliver;
 pub mod folder;
 pub mod handles;
 pub mod matcher;
 pub mod scope;
+pub mod vault;

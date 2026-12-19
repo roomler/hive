@@ -14,11 +14,12 @@
 //!
 //! # Names of entries
 //!
-//! A store of the system is asked for an entry by a name that the vault makes from its own id and
-//! a handle, and from nothing else ([`EntryName`]). So no code of the vault can name an entry that
-//! it did not make: not the credential of a harness, not a key of another program, and not an
-//! entry of another home on the same machine. A test of the vault, and the selftest of a node,
-//! run in a home of their own, whose vault has an id of its own, and touch no entry of the person.
+//! A store of the system is asked for an entry by a name that the vault makes from its own id, a
+//! handle and a mark that the vault drew for that entry, and from nothing else ([`EntryName`]). So
+//! no code of the vault can name an entry that it did not make: not the credential of a harness,
+//! not a key of another program, and not an entry of another home on the same machine. A test of
+//! the vault, and the selftest of a node, run in a home of their own, whose vault has an id of its
+//! own, and touch no entry of the person.
 
 use std::path::{Path, PathBuf};
 
@@ -78,6 +79,64 @@ impl From<VaultId> for String {
     }
 }
 
+/// The mark of the entry that keeps the value of a handle: 8 random bytes in lower-case
+/// hexadecimal, drawn anew for each value that the vault stores and kept in the record of the
+/// handle. So each value goes into an entry that no other add or rotation names, and a command that
+/// stores a value outside the lock of the folder never writes over the entry of another.
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Mark(String);
+
+impl Mark {
+    /// The number of random bytes of a mark.
+    pub const BYTES: usize = 8;
+
+    /// A new mark of 8 random bytes from `keys`.
+    pub fn made(keys: &dyn Keys) -> Result<Self, NoEntropy> {
+        let mut bytes = [0_u8; Self::BYTES];
+        keys.fill(&mut bytes)?;
+        Ok(Self::of_bytes(bytes))
+    }
+
+    /// The mark of these 8 bytes.
+    pub fn of_bytes(bytes: [u8; Self::BYTES]) -> Self {
+        Self(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// The mark as text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for Mark {
+    type Error = NotAMark;
+
+    fn try_from(text: String) -> Result<Self, NotAMark> {
+        let fits = text.len() == 2 * Self::BYTES
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if fits { Ok(Self(text)) } else { Err(NotAMark) }
+    }
+}
+
+impl From<Mark> for String {
+    fn from(mark: Mark) -> Self {
+        mark.0
+    }
+}
+
+/// A text that is no mark of an entry.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NotAMark;
+
+impl core::fmt::Display for NotAMark {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("the mark of an entry is 16 lower-case hexadecimal digits")
+    }
+}
+
 /// A text that is no id of a vault.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct NotAnId;
@@ -88,9 +147,11 @@ impl core::fmt::Display for NotAnId {
     }
 }
 
-/// The name of an entry in a store, made from the id of a vault and a handle, and from nothing
-/// else: `hive/<vault id>/vault:client/reports-db`. One more entry of each vault is named by no
-/// handle: the key of the matcher, `hive/<vault id>/matcher` ([`EntryName::matcher`]).
+/// The name of an entry in a store, made from the id of a vault, a handle and the mark of the
+/// entry, and from nothing else: `hive/<vault id>/vault:client/reports-db.<mark>`. No name of a
+/// handle holds a dot, so the mark is told from the handle, and two adds of one handle name two
+/// entries. One more entry of each vault is named by no handle: the key of the matcher,
+/// `hive/<vault id>/matcher` ([`EntryName::matcher`]).
 ///
 /// Each store reads its parts as it names an entry: on Windows the target of a generic
 /// credential is [`EntryName::text`]; on macOS the service is [`EntryName::service`] and the
@@ -106,8 +167,15 @@ pub struct EntryName {
 /// What an entry keeps.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 enum Of {
-    /// The value of a handle.
-    Handle(Handle),
+    /// The value of a handle, and the account `<handle>.<mark>`.
+    Handle {
+        /// The handle.
+        handle: Handle,
+        /// The mark of the entry.
+        mark: Mark,
+        /// The account, `<handle>.<mark>`.
+        account: String,
+    },
     /// The key of the fingerprints of the matcher.
     Matcher,
 }
@@ -120,17 +188,22 @@ impl EntryName {
     /// handle is this account.
     pub const MATCHER: &'static str = "matcher";
 
-    /// The name of the entry of `handle` in the vault `vault`.
-    pub fn new(vault: &VaultId, handle: &Handle) -> Self {
+    /// The name of the entry of `handle` under `mark` in the vault `vault`.
+    pub fn new(vault: &VaultId, handle: &Handle, mark: &Mark) -> Self {
         Self {
             vault: vault.clone(),
-            of: Of::Handle(handle.clone()),
+            of: Of::Handle {
+                handle: handle.clone(),
+                mark: mark.clone(),
+                account: format!("{}.{}", handle.as_str(), mark.as_str()),
+            },
         }
     }
 
     /// The name of the entry that keeps the key of the fingerprints of the matcher of the vault
     /// `vault`, which no handle names: `hive/<vault id>/matcher`, and the file
-    /// `matcher.key.age` of the encrypted file, since no name of a handle holds a dot.
+    /// `matcher.key.age` of the encrypted file, which no value is in: the file of a value ends in
+    /// a mark of 16 hexadecimal digits and `.age`.
     pub fn matcher(vault: &VaultId) -> Self {
         Self {
             vault: vault.clone(),
@@ -141,7 +214,7 @@ impl EntryName {
     /// The handle, or none for the entry of the key of the matcher.
     pub fn handle(&self) -> Option<&Handle> {
         match &self.of {
-            Of::Handle(handle) => Some(handle),
+            Of::Handle { handle, .. } => Some(handle),
             Of::Matcher => None,
         }
     }
@@ -151,10 +224,11 @@ impl EntryName {
         &self.vault
     }
 
-    /// The account of the entry in its service: the handle, or [`EntryName::MATCHER`].
+    /// The account of the entry in its service: the handle and the mark, or
+    /// [`EntryName::MATCHER`].
     pub fn account(&self) -> &str {
         match &self.of {
-            Of::Handle(handle) => handle.as_str(),
+            Of::Handle { account, .. } => account,
             Of::Matcher => Self::MATCHER,
         }
     }
@@ -170,17 +244,21 @@ impl EntryName {
     }
 
     /// The path of the encrypted file under the folder `files`: each name of the handle a folder,
-    /// the last a file with the ending `.age`. A name of a handle is safe as the name of a file on
-    /// the three systems, so the path never leaves the folder. The key of the matcher is the file
-    /// `matcher.key.age`, whose name holds a dot, which no name of a handle holds.
+    /// the last a file of that name, the mark and the ending `.age`, as
+    /// `client/reports-db.<mark>.age`.
+    /// A name of a handle is safe as the name of a file on the three systems, so the path never
+    /// leaves the folder. The key of the matcher is the file `matcher.key.age`, whose middle name
+    /// is no mark.
     pub fn file(&self, files: &Path) -> PathBuf {
         let mut file = files.to_path_buf();
         match &self.of {
-            Of::Handle(handle) => {
-                for name in handle.as_str().trim_start_matches("vault:").split('/') {
+            Of::Handle { handle, mark, .. } => {
+                let mut names = handle.as_str().trim_start_matches("vault:").split('/');
+                let last = names.next_back().unwrap_or_default();
+                for name in names {
                     file.push(name);
                 }
-                file.set_extension("age");
+                file.push(format!("{last}.{}.age", mark.as_str()));
             }
             Of::Matcher => file.push("matcher.key.age"),
         }
@@ -197,6 +275,8 @@ pub struct Record {
     pub handle: Handle,
     /// The store that keeps the value.
     pub backend: Backend,
+    /// The mark of the entry that keeps the value in its store.
+    pub mark: Mark,
     /// The node where the value is, the only node that delivers it and matches it.
     pub node: NodeId,
     /// How the value is delivered.
