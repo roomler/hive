@@ -3,6 +3,7 @@ docs/concepts/account.md #2 toml ~/.hive/accounts.toml: loads, accounts
 docs/concepts/account.md #3 toml: not built yet, B31
 docs/concepts/agent.md #1 markdown .hive/roles/reviewer.md: loads, role
 docs/concepts/cost.md #1 toml ~/.hive/prices.toml: loads, prices
+docs/concepts/interceptor.md #1 toml ~/.hive/rules.toml: loads, rules
 docs/concepts/loop.md #1 yaml: not built yet, B47
 docs/concepts/mcp-and-connector.md #1 toml ~/.hive/connectors.toml: waits for B55, connector
 docs/concepts/model-and-effort.md #1 toml ~/.hive/router.toml: loads, router

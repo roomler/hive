@@ -74,6 +74,36 @@ An agent is never put on the first row. Every session would wait for it and pay 
 
 A rule's code returns, and soon. The rule list neither catches a rule that fails nor bounds one that takes too long, because it reads no clock. Whoever asks the list does both, and treats an ask whose answer did not come as one whose daemon cannot be reached: for the whole ask, by what each rule on the point does when it cannot be asked.
 
+## The file of rules
+
+The rules of an installation stand in one file of its home, `rules.toml`. The list asks them in the order of the file, after the rules of the sanitizer and those built into Hive.
+
+```toml
+# ~/.hive/rules.toml
+[cache_guard]
+large = 150000
+
+[[rule]]
+name = "no-force-push"
+at = ["tool.before_call"]
+when = { tool = ["Bash"], input = ["push --force"] }
+do = "deny"
+reason = "a force push is not made from a session"
+unreachable = "closed"
+
+[[rule]]
+name = "review-when-done"
+at = ["agent.says_done"]
+do = "template"
+template = "review"
+runs = "agent"
+limit = "30m"
+```
+
+`[cache_guard]` switches the cache guard on, with the tokens of context from which a session is large. A rule names its points, what it matches, its action (`allow`, `deny` and `hold` with a reason, `add_context` with a text, or a template), and what it does when it cannot be asked, `open` or `closed`. `hive check` says a problem of the file at its line.
+
+The daemon makes the list at its start and again whenever the file changes. A file that makes no list, such as one that puts an agent on a point of milliseconds, is refused, and the refusal names its rule. The list before it then stays in force. At the start of the daemon there is no list before it, and a list that failed open would let pass what the file forbids, so the rules fail closed instead: until a file makes a list, what the rules of the refused file would decide is held and asked of the person, at the points where they stand, and at every point where the file does not load. A held call of a tool is asked of the person by the harness, and a held prompt is not sent, with the reason. The ends of a turn and of a worker are never held: all that Claude Code lets a hook do there is refuse, and a refusal at an end makes the agent work on rather than ask anyone, so the rules of the refused file pass there. The daemon says that its start was refused, why, the points that are held and that the ends pass. The hold stands at the points of the file that the daemon started with: a later file that is refused as well leaves the hold as it is, and its rules at points that the hold does not hold are not held.
+
 ## How a permission is answered
 
 A hook never grants a permission. At the point where a permission is requested, a rule can refuse it, or hold it with a [needs-you item](needs-you.md). An answer that lets it go on says only that the rules did not decide, and the harness asks as it would without Hive. A rewrite is no answer there either: a rewritten request is a yes in the harness's own form, so the point takes none, whatever the harness lets a hook do.
