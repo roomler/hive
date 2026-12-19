@@ -221,6 +221,20 @@ The topology diagram is on the [Node and landscape](concepts/node-and-landscape.
 - A node keeps working when the home is unreachable. It queues events and forwards them later.
 - Nothing is replicated and nothing fails over. If the home is off, the cockpit is off. The agents are not.
 
+### The install
+
+Hive is installed for one user, with no rights of an administrator, by the binary itself: `hive setup` run from the download puts Hive in place, and `hive setup --undo` takes it out again. Setup refuses a process that runs as root, as SYSTEM or elevated as an administrator, before it changes anything. It writes nothing outside the user's own folders, the user's own keys of the registry and the user's own entries of the system's start at logon, and it starts no shell and no script.
+
+| Part | Setup | Undo |
+|---|---|---|
+| The guard | a home whose database a newer Hive wrote stops setup before it changes anything, with the store's message | |
+| The binary | the program writes its own bytes into `~/.local/bin` on macOS and Linux, or `%LOCALAPPDATA%\Programs\Hive\bin` on Windows, so a download's marks stay on the download. An upgrade stops the daemon through the installed binary first | removed, with the folders that setup made; on Windows, by a copy of the program once undo has ended |
+| The path | the value `Path` of `HKCU\Environment`, with its type kept, or one marked block in each start file of a shell that the user has | the value as it was, or the blocks taken out |
+| The start at logon | `hive daemon install`, or `hive daemon start` with `--no-logon` or in a session that reaches no start at logon | `hive daemon uninstall`, or `hive daemon stop` |
+| The harness | `hive setup claude` for each profile of Claude Code that is named or found, which is the one code of Hive that writes its configuration | `hive setup claude --undo` for each |
+
+Each part that ran is written in the record of the home, `setup/install.json`, before and after each step, so a setup that stopped says where, and undo takes back what the record names. Undo keeps the home, with its database and logs, unless `--remove-home` is given. `--prefix <folder>` puts the binary and the home under one folder, as the selftest of a release does, and `--json` prints what each step did. `hive doctor` reads the record, and reads the parts of the install without changing them.
+
 ## 7. Surfaces
 
 All surfaces read and write the same API.
@@ -256,7 +270,7 @@ A look asks the daemon through the API and never opens the database. It takes `-
 | `hive completions` | 1 | B15 | yes | Completions of the commands, for bash, zsh, fish or PowerShell. |
 | `hive hook` | 1 | B12 | yes | The hook that a harness runs: posts its input to the daemon. |
 | `hive statusline` | 1 | B12 | yes | The status line that a harness runs. |
-| `hive setup` | 1 | B12 | yes | Sets a harness up to report to Hive. |
+| `hive setup` | 1 | B22 | yes | Puts Hive in place for the user, or takes it out again. |
 | `hive import` | 1 | B13 | no | Reads the transcripts of past sessions into the log. |
 | `hive check` | 1 | B11 | yes | Checks the definitions of the home and of a repository. |
 | `hive db` | 1 | B08 | yes | The event store: its backup and its checks. |
