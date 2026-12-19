@@ -10,22 +10,30 @@
 //! of the week it asks each route of [`QUERIES`] [`ASKS`] times and takes the spread of the
 //! answers.
 //!
-//! What holds on every machine it asserts: every hook answered with 200 or kept in the spool, every
-//! session of the week in the store, the memory and the handles level by the rule of a leak
-//! (`hive_testkit::nightly::usage::level`), the store within [`MOST_BYTES_AN_EVENT`] bytes an
-//! event, and no answer of a query slower than [`MOST_QUERY`]. What depends on the machine it
+//! What holds on every machine it asserts: every hook answered with 200 or kept in the spool, and
+//! no more than one in [`KEPT_ONE_IN`] kept, every session of the week in the store, the memory and
+//! the handles level by the rule of a leak (`hive_testkit::nightly::usage::level`), the file of the
+//! store within [`MOST_BYTES_AN_EVENT`] bytes an event, and no answer of a query slower than
+//! [`MOST_QUERY`]. The measures of the play and the rule of a leak come before any route is asked,
+//! so that a route that does not answer takes nothing from them. What depends on the machine it
 //! prints as lines of the budget [`BUDGET`], and the lane judges them against the trend of the
 //! nights: the hooks a second, the resident memory and the handles of the last day, the bytes an
-//! event, and the percentiles of each query.
+//! event, the journal of the store at the end of the week, and the percentiles of each query. The
+//! hooks kept are bounded by [`KEPT_ONE_IN`] and not by the trend: a week keeps none, so the median
+//! of their nights is 0, and the trend would fail a night that kept a single hook.
 //!
 //! The day of the week at scale 1 runs on every change, so that the soak cannot rot between two
-//! nights: the same play, one day long, asserts the answers, the sessions and the queries.
+//! nights: the same play, one day long, asserts the answers, the sessions and the queries. Beside
+//! it, the play and the judgement of a week run against stand-ins for the daemon ([`Mode`]): one
+//! whose routes give no answer, which is what a daemon that grows slow does to the soak, one that
+//! answers, and one that answers every hook 503, which the rule of [`KEPT_ONE_IN`] fails.
 
 use std::collections::BTreeSet;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -36,8 +44,9 @@ use hive_core::time::Timestamp;
 use hive_testkit::nightly::budget::{Measure, Spread, Unit};
 use hive_testkit::nightly::usage::{self, Usage};
 use hive_testkit::nightly::week::{self, DAY, STEPS, Week};
+use hive_testkit::runner::home::Home;
 use hive_testkit::runner::process::{Deadline, Ended};
-use hive_testkit::runner::server::{Daemon, Server as _};
+use hive_testkit::runner::server::{Daemon, Server};
 use serde_json::Value;
 
 /// The binary under test.
@@ -76,8 +85,16 @@ const DAY_ASKS: usize = 10;
 const HANDLE_SLACK: u64 = 2 * CONNECTIONS as u64 + 16;
 
 /// The bound of the store, in bytes an event. The ep-7 of block B08 measures 786 bytes an event
-/// with its indexes, and a busy week of many short sessions writes smaller events.
+/// with its indexes, and a busy week of many short sessions writes smaller events. It bounds the
+/// file of the store without its journal, which a checkpoint empties into the file: the journal of
+/// each day is printed beside it as context.
 const MOST_BYTES_AN_EVENT: u64 = 1_200;
+
+/// A daemon that answers more than one hook in this many with 503, which the test keeps in the
+/// spool, fails the week: a week on every hosted system kept none of 702,612 hooks, and a daemon
+/// that answered every hook 503 would otherwise pass, its hooks all taken by the drain. The trend
+/// does not judge the hooks kept (the module doc): this bound does, on every machine.
+const KEPT_ONE_IN: usize = 10;
 
 /// The slowest answer of a query that any machine gives, at the scale of the night. A slow query
 /// that stays under it is caught by the trend.
@@ -91,6 +108,24 @@ const WEEK_MOST: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// The name of the harness in the route of a hook and in the spool.
 const HARNESS: &str = "claude-code";
+
+/// What the soak plays into: the daemon, or the stand-in of a test of the soak itself.
+trait Under: Server {
+    /// The process whose resident memory and handles are measured.
+    fn process(&self) -> u32;
+
+    /// Waits until the hooks kept in the spool are taken: the daemon's passes of the drain take
+    /// them.
+    fn drain(&self) {
+        drained(self.home());
+    }
+}
+
+impl Under for Daemon {
+    fn process(&self) -> u32 {
+        self.pid()
+    }
+}
 
 /// A span of real time: what is left of a deadline set at its start, read through the kit's
 /// deadline, the one reader of the real clock that the test has.
@@ -242,6 +277,9 @@ struct Played {
     days: Vec<Usage>,
     /// The bytes of the file of the store and of its journal at the end of each day.
     bytes: Vec<(u64, u64)>,
+    /// The hooks posted on each day, and the real time of their posting, without the time of the
+    /// measures at the ends of the days.
+    posted: Vec<(usize, Duration)>,
     /// The real time of the posting, without the time of the measures at the ends of the days.
     posting: Duration,
     /// The harness's id of each session that fired a `SessionStart`, as its input names it.
@@ -261,8 +299,14 @@ fn store_bytes(home: &Path) -> (u64, u64) {
     (bytes, size(&journal))
 }
 
-/// Plays the steps `0..steps` of `week` into the daemon, and measures at the end of each day.
-fn play(daemon: &Daemon, week: Week, steps: u32) -> Played {
+/// The hooks a second of a posting.
+fn rate(hooks: usize, took: Duration) -> f64 {
+    hooks as f64 / took.as_secs_f64().max(f64::EPSILON)
+}
+
+/// Plays the steps `0..steps` of `week` into the daemon, and measures at the end of each day,
+/// with `print` for each measure of a day as the day ends.
+fn play(daemon: &impl Under, week: Week, steps: u32, print: &mut dyn FnMut(&Measure)) -> Played {
     let (address, token) = (daemon.address(), daemon.token());
     let home = daemon.home().to_path_buf();
     let (report, reports) = mpsc::channel::<Posted>();
@@ -314,6 +358,7 @@ fn play(daemon: &Daemon, week: Week, steps: u32) -> Played {
         refused_count: 0,
         days: Vec::new(),
         bytes: Vec::new(),
+        posted: Vec::new(),
         posting: Duration::ZERO,
         started: BTreeSet::new(),
         sessions: BTreeSet::new(),
@@ -354,9 +399,10 @@ fn play(daemon: &Daemon, week: Week, steps: u32) -> Played {
                 heard += 1;
                 tally(&mut played, posted);
             }
-            let rate = posted_today as f64 / today.took().as_secs_f64().max(f64::EPSILON);
+            let took = today.took();
+            played.posted.push((posted_today, took));
             let measure = Span::within(WAIT * 10);
-            let usage = usage::of(daemon.pid())
+            let usage = usage::of(daemon.process())
                 .unwrap_or_else(|why| panic!("the usage of the daemon: {why}"));
             let bytes = store_bytes(&home);
             played.days.push(usage);
@@ -364,8 +410,8 @@ fn play(daemon: &Daemon, week: Week, steps: u32) -> Played {
             measuring += measure.took();
             // The measures of a day are printed as it ends, so that a week that the runner stops
             // still tells how far it came and how its rate went as the daemon grew.
-            for measure in day_measures(played.days.len(), rate, usage, bytes) {
-                measure.print();
+            for measure in day_measures(played.days.len(), rate(posted_today, took), usage, bytes) {
+                print(&measure);
             }
             (today, posted_today) = (Span::within(WEEK_MOST), 0);
         }
@@ -424,11 +470,11 @@ fn tally(played: &mut Played, posted: Posted) {
     played.refused.extend(posted.refused.into_iter().take(room));
 }
 
-/// Waits until the passes of the drain have emptied the spool.
-fn drained(daemon: &Daemon) {
+/// Waits until the passes of the drain have emptied the spool of `home`.
+fn drained(home: &Path) {
     let emptied = Deadline::after(WAIT);
     let left = loop {
-        let left = spool::waiting(daemon.home()).map(|hooks| hooks.len());
+        let left = spool::waiting(home).map(|hooks| hooks.len());
         if matches!(left, Ok(0)) || emptied.passed() {
             break left;
         }
@@ -448,7 +494,7 @@ struct Held {
 }
 
 /// Reads every event of the daemon, page after page, over one kept connection.
-fn held(daemon: &Daemon) -> Held {
+fn held(daemon: &impl Server) -> Held {
     let mut kept = Kept::open(daemon.address(), &daemon.token());
     let mut held = Held {
         events: 0,
@@ -489,7 +535,7 @@ struct Asked {
 /// the answers of each, by the name of the route. A route that gives no answer within [`WAIT`]
 /// is a slow route: the time that it was waited for is one of its times, it is asked no more, and
 /// the next route is asked over a new connection.
-fn asked(daemon: &Daemon, asks: usize) -> Vec<Asked> {
+fn asked(daemon: &impl Server, asks: usize) -> Vec<Asked> {
     let mut kept = Kept::open(daemon.address(), &daemon.token());
     QUERIES
         .iter()
@@ -527,7 +573,7 @@ fn asked(daemon: &Daemon, asks: usize) -> Vec<Asked> {
 
 /// What holds of every play: each hook answered, each session in the store, and the store holds
 /// what it holds.
-fn checked(daemon: &Daemon, played: &Played) -> Held {
+fn checked(daemon: &impl Under, played: &Played) -> Held {
     assert!(
         played.refused_count == 0,
         "every hook is answered 200, or 503 and kept in the spool: {} of {} were not, the first: {:?}",
@@ -535,7 +581,7 @@ fn checked(daemon: &Daemon, played: &Played) -> Held {
         played.hooks,
         played.refused
     );
-    drained(daemon);
+    daemon.drain();
     let held = held(daemon);
     let missing: Vec<&String> = played.started.difference(&held.started).take(5).collect();
     assert!(
@@ -572,35 +618,49 @@ fn stopped(mut daemon: Daemon) -> Option<String> {
     })
 }
 
-#[test]
-#[ignore = "every night: a busy simulated week through a real daemon, at the scale of HIVE_SOAK_SCALE"]
-fn a_busy_week_through_a_real_daemon_stays_level() {
-    let week = Week::at(week::scale());
-    let daemon = Daemon::start(Path::new(HIVE), START)
-        .unwrap_or_else(|why| panic!("the daemon does not start: {why}"));
-    let played = play(&daemon, week, STEPS);
-    // The measures of the play, and the rule of a leak, come before any route is asked, so that a
-    // route that does not answer takes neither from the trend.
-    let seconds = played.posting.as_secs_f64().max(f64::EPSILON);
+/// What the answers of a play say: more than one hook in [`KEPT_ONE_IN`] answered 503 and kept in
+/// the spool fails the week.
+fn answered(hooks: usize, kept: usize) -> Option<String> {
+    (kept.saturating_mul(KEPT_ONE_IN) > hooks).then(|| {
+        format!("the daemon answers no more than one hook in {KEPT_ONE_IN} with 503: it answered {kept} of {hooks} so")
+    })
+}
+
+/// Plays the steps `0..steps` of `week` into the daemon, asks each route `asks` times, and gives
+/// what fails of what holds on every machine, each found in turn, with `print` for each measure.
+/// The measures of the play, and the rule of a leak, come before any route is asked, so that a
+/// route that does not answer takes neither from the trend.
+fn judged(
+    daemon: &impl Under,
+    week: Week,
+    steps: u32,
+    asks: usize,
+    print: &mut dyn FnMut(&Measure),
+) -> Vec<String> {
+    let played = play(daemon, week, steps, print);
     let last = played.days.last().copied().expect("a week has days");
+    let (_, journal) = played.bytes.last().copied().expect("a week has days");
+    // The journal at the end of the week is judged, so that a store that stops emptying it into
+    // its file is a regression; the hooks kept are bounded by `answered` alone (the module doc).
     let measures = [
         Measure::new(
             BUDGET,
             "hooks.per_second",
             Unit::PerSecond,
-            played.hooks as f64 / seconds,
+            rate(played.hooks, played.posting),
         )
         .higher(),
         Measure::new(BUDGET, "resident.last", Unit::Bytes, last.resident as f64),
         Measure::new(BUDGET, "handles.last", Unit::Count, last.handles as f64),
+        Measure::new(BUDGET, "journal.last", Unit::Bytes, journal as f64),
         Measure::new(BUDGET, "hooks", Unit::Count, played.hooks as f64).context(),
         Measure::new(BUDGET, "kept", Unit::Count, played.kept as f64).context(),
     ];
     for measure in &measures {
-        measure.print();
+        print(measure);
     }
-    // What holds on every machine, each found in turn and all named at the end.
     let mut failures = Vec::new();
+    failures.extend(answered(played.hooks, played.kept));
     if let Err(grew) = usage::level(&played.days, HANDLE_SLACK) {
         let leak = format!(
             "the daemon leaks over a week at scale {}: {grew}; each day: {:?}",
@@ -609,24 +669,26 @@ fn a_busy_week_through_a_real_daemon_stays_level() {
         println!("{leak}");
         failures.push(leak);
     }
-    let held = checked(&daemon, &played);
+    let held = checked(daemon, &played);
     let (bytes, _) = played.bytes.last().copied().unwrap_or_default();
     let per_event = bytes / held.events.max(1);
-    Measure::new(BUDGET, "bytes_per_event", Unit::Bytes, per_event as f64).print();
-    Measure::new(BUDGET, "events", Unit::Count, held.events as f64)
-        .context()
-        .print();
+    print(&Measure::new(
+        BUDGET,
+        "bytes_per_event",
+        Unit::Bytes,
+        per_event as f64,
+    ));
+    print(&Measure::new(BUDGET, "events", Unit::Count, held.events as f64).context());
     if per_event > MOST_BYTES_AN_EVENT {
         failures.push(format!(
-            "the store holds {per_event} bytes an event, where {MOST_BYTES_AN_EVENT} may: {bytes} bytes for {} events",
+            "the file of the store holds {per_event} bytes an event, where {MOST_BYTES_AN_EVENT} may: {bytes} bytes for {} events",
             held.events
         ));
     }
-    let queries = asked(&daemon, ASKS);
-    failures.extend(stopped(daemon));
+    let queries = asked(daemon, asks);
     for query in &queries {
         for measure in query.spread.measures(BUDGET, query.name) {
-            measure.print();
+            print(&measure);
         }
     }
     let slow: Vec<String> = queries
@@ -642,6 +704,17 @@ fn a_busy_week_through_a_real_daemon_stays_level() {
             "no query is slower than {MOST_QUERY:?} at the 99th percentile: {slow:?}"
         ));
     }
+    failures
+}
+
+#[test]
+#[ignore = "every night: a busy simulated week through a real daemon, at the scale of HIVE_SOAK_SCALE"]
+fn a_busy_week_through_a_real_daemon_stays_level() {
+    let week = Week::at(week::scale());
+    let daemon = Daemon::start(Path::new(HIVE), START)
+        .unwrap_or_else(|why| panic!("the daemon does not start: {why}"));
+    let mut failures = judged(&daemon, week, STEPS, ASKS, &mut Measure::print);
+    failures.extend(stopped(daemon));
     assert!(
         failures.is_empty(),
         "the week at scale {} fails what holds on every machine:\n{}",
@@ -654,8 +727,9 @@ fn a_busy_week_through_a_real_daemon_stays_level() {
 fn a_day_of_the_week_at_scale_one_is_answered() {
     let daemon = Daemon::start(Path::new(HIVE), START)
         .unwrap_or_else(|why| panic!("the daemon does not start: {why}"));
-    let played = play(&daemon, Week::at(1), DAY);
+    let played = play(&daemon, Week::at(1), DAY, &mut Measure::print);
     assert_eq!(played.days.len(), 1, "a day is measured once");
+    assert_eq!(answered(played.hooks, played.kept), None);
     let held = checked(&daemon, &played);
     assert!(
         held.events >= played.hooks as u64 / 2,
@@ -676,4 +750,317 @@ fn a_day_of_the_week_at_scale_one_is_answered() {
     if let Some(why) = stopped(daemon) {
         panic!("{why}");
     }
+}
+
+/// What a stand-in for the daemon does with what it is asked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// It answers every hook 200 and every route.
+    Answering,
+    /// It answers every hook 200, and closes the connection of a route other than the events
+    /// unanswered, as a daemon that grew slow is given up on.
+    Slow,
+    /// It answers every hook 503, as a daemon that is always busy, and its drain takes the hooks
+    /// that the play kept in the spool.
+    Busy,
+}
+
+/// A stand-in for the daemon, for the tests of the soak itself: it keeps the session of each
+/// `SessionStart` that it takes, serves those sessions as the events of its store, and counts the
+/// asks of the other routes, which it answers with an empty list, each as its [`Mode`] says.
+struct StandIn {
+    address: SocketAddr,
+    home: Home,
+    mode: Mode,
+    asked: Arc<AtomicUsize>,
+    started: Arc<Mutex<Vec<String>>>,
+}
+
+/// The token of the stand-in.
+const STAND_IN_TOKEN: &str = "stand-in";
+
+impl StandIn {
+    fn start(mode: Mode) -> Self {
+        let home = Home::new("soak").expect("a home");
+        // A store of a few bytes, which the play measures.
+        std::fs::write(home.folder().join(hive_store::sqlite::FILE), [0u8; 64]).expect("a store");
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+        let address = listener.local_addr().expect("an address");
+        let asked = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (counted, serving) = (Arc::clone(&asked), Arc::clone(&started));
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { return };
+                let (asked, started) = (Arc::clone(&counted), Arc::clone(&serving));
+                thread::spawn(move || serve(stream, mode, &asked, &started));
+            }
+        });
+        Self {
+            address,
+            home,
+            mode,
+            asked,
+            started,
+        }
+    }
+
+    /// How many times a route other than the events was asked.
+    fn asked(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
+    }
+}
+
+impl Server for StandIn {
+    fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    fn token(&self) -> String {
+        STAND_IN_TOKEN.to_owned()
+    }
+
+    fn home(&self) -> &Path {
+        self.home.folder()
+    }
+}
+
+impl Under for StandIn {
+    fn process(&self) -> u32 {
+        std::process::id()
+    }
+
+    /// A busy stand-in takes the hooks of the spool itself, in one drain, as the daemon's passes
+    /// would once it is free; the others take none, and the spool is empty.
+    fn drain(&self) {
+        if self.mode == Mode::Busy {
+            let taken = spool::drain(self.home(), |_, body| {
+                took(body, &self.started);
+                Ok(())
+            });
+            assert!(
+                matches!(&taken, Ok(drained) if drained.unread == 0 && drained.left.is_empty()),
+                "the stand-in takes every hook of the spool: {taken:?}"
+            );
+        }
+        drained(self.home());
+    }
+}
+
+/// Keeps the session of the hook `body` where it is a `SessionStart`.
+fn took(body: &[u8], started: &Mutex<Vec<String>>) {
+    let input: Value = serde_json::from_slice(body).expect("a hook is JSON");
+    if input["hook_event_name"] == "SessionStart" {
+        let id = input["session_id"].as_str().unwrap_or_default().to_owned();
+        started.lock().expect("the sessions").push(id);
+    }
+}
+
+/// Serves one connection of the stand-in, request after request, until it closes. Each answer is
+/// written whole in one write, on a connection that does not hold back small writes, as a real
+/// server writes: an answer in several small writes waits on Linux for the delayed acknowledgement
+/// of the first, about 40 ms a hook.
+fn serve(stream: TcpStream, mode: Mode, asked: &AtomicUsize, started: &Mutex<Vec<String>>) {
+    stream.set_nodelay(true).expect("no delay");
+    let stream = Arc::new(stream);
+    let mut answers = BufReader::new(ReadHalf(Arc::clone(&stream)));
+    loop {
+        let mut line = String::new();
+        if !matches!(answers.read_line(&mut line), Ok(read) if read > 0) {
+            return;
+        }
+        let target = line.split(' ').nth(1).unwrap_or_default().to_owned();
+        let mut length = 0;
+        loop {
+            let mut header = String::new();
+            if answers.read_line(&mut header).is_err() {
+                return;
+            }
+            let header = header.trim_end();
+            if header.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = header.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut body = vec![0; length];
+        if answers.read_exact(&mut body).is_err() {
+            return;
+        }
+        let (status, answer) = if target.starts_with("/hooks/") {
+            if mode == Mode::Busy {
+                ("503 Service Unavailable", "{}".to_owned())
+            } else {
+                took(&body, started);
+                ("200 OK", "{}".to_owned())
+            }
+        } else if target.starts_with("/v1/events") {
+            let items: Vec<Value> = started
+                .lock()
+                .expect("the sessions")
+                .iter()
+                .map(|id| {
+                    serde_json::json!({ "event": { "kind": "session.started", "data": { "harness_id": id } } })
+                })
+                .collect();
+            (
+                "200 OK",
+                serde_json::json!({ "items": items, "next": null }).to_string(),
+            )
+        } else {
+            asked.fetch_add(1, Ordering::SeqCst);
+            if mode == Mode::Slow {
+                return;
+            }
+            ("200 OK", r#"{"items":[]}"#.to_owned())
+        };
+        let whole = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{answer}",
+            answer.len()
+        );
+        if (&*stream).write_all(whole.as_bytes()).is_err() {
+            return;
+        }
+    }
+}
+
+/// The names of the measures that a week prints before it asks any route.
+const MEASURED_FIRST: &[&str] = &[
+    "hooks.per_second",
+    "resident.last",
+    "handles.last",
+    "journal.last",
+    "hooks",
+    "kept",
+    "bytes_per_event",
+    "events",
+];
+
+#[test]
+fn a_week_is_measured_before_a_route_is_asked_and_a_route_that_gives_no_answer_fails_it() {
+    let stand_in = StandIn::start(Mode::Slow);
+    let mut printed = Vec::new();
+    let failures = judged(&stand_in, Week::at(1), 2 * DAY, 3, &mut |measure| {
+        printed.push((measure.measure.clone(), stand_in.asked()));
+    });
+    for name in MEASURED_FIRST {
+        let found: Vec<usize> = printed
+            .iter()
+            .filter(|(measure, _)| measure == name)
+            .map(|(_, asked)| *asked)
+            .collect();
+        assert_eq!(
+            found,
+            [0],
+            "{name} is printed once, before any route is asked"
+        );
+    }
+    // Each route that gives no answer is asked once, and the next over a new connection.
+    assert_eq!(
+        stand_in.asked(),
+        3,
+        "sessions, runs and cost are each asked once"
+    );
+    assert!(
+        printed
+            .iter()
+            .any(|(measure, asked)| measure == "cost.p99" && *asked == 3),
+        "the spread of a slow route is printed after it was asked: {printed:?}"
+    );
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    for name in ["sessions", "runs", "cost"] {
+        assert!(
+            failures[0].contains(&format!("{name} gave no answer")),
+            "{failures:?}"
+        );
+    }
+    assert!(
+        !failures[0].contains("events gave no answer"),
+        "{failures:?}"
+    );
+    // A stand-in whose routes answer passes.
+    let answering = StandIn::start(Mode::Answering);
+    let failures = judged(&answering, Week::at(1), 2 * DAY, 3, &mut |_| {});
+    assert!(failures.is_empty(), "{failures:?}");
+    assert_eq!(
+        answering.asked(),
+        9,
+        "sessions, runs and cost are each asked three times"
+    );
+}
+
+#[test]
+fn the_rate_of_a_day_counts_its_hooks_over_its_posting_alone() {
+    let stand_in = StandIn::start(Mode::Answering);
+    let week = Week::at(1);
+    let mut rates = Vec::new();
+    let played = play(&stand_in, week, 2 * DAY, &mut |measure| {
+        if measure.measure.starts_with("hooks.per_second.day") {
+            rates.push((measure.measure.clone(), measure.value));
+        }
+    });
+    let each: Vec<usize> = (0..2)
+        .map(|day| {
+            (day * DAY..(day + 1) * DAY)
+                .map(|step| week.step(step).len())
+                .sum()
+        })
+        .collect();
+    let posted: Vec<usize> = played.posted.iter().map(|(hooks, _)| *hooks).collect();
+    assert_eq!(posted, each, "each day counts the hooks of its own steps");
+    assert_eq!(each.iter().sum::<usize>(), played.hooks);
+    let expected: Vec<(String, f64)> = played
+        .posted
+        .iter()
+        .enumerate()
+        .map(|(at, (hooks, took))| {
+            (
+                format!("hooks.per_second.day{}", at + 1),
+                rate(*hooks, *took),
+            )
+        })
+        .collect();
+    assert_eq!(rates, expected);
+    assert!(
+        played
+            .posted
+            .iter()
+            .map(|(_, took)| *took)
+            .sum::<Duration>()
+            <= played.posting,
+        "the time of the measures at the ends of the days is left out of each day: {:?} against {:?}",
+        played.posted,
+        played.posting
+    );
+}
+
+#[test]
+fn a_daemon_that_keeps_more_than_one_hook_in_ten_fails_the_week() {
+    assert_eq!(answered(702_612, 0), None);
+    assert_eq!(answered(100, 10), None);
+    assert!(answered(100, 11).is_some());
+    assert_eq!(
+        answered(100, 100).as_deref(),
+        Some("the daemon answers no more than one hook in 10 with 503: it answered 100 of 100 so")
+    );
+}
+
+/// The steps that the busy stand-in is played: an hour of the week. Each hook that it answers 503
+/// is kept in the spool with the syncs of the shim, which take tens of milliseconds a hook on some
+/// Linux file systems, so a whole day of them would take minutes.
+const BUSY_STEPS: u32 = 6;
+
+#[test]
+fn a_daemon_that_answers_every_hook_503_fails_the_week_though_its_drain_takes_them_all() {
+    let busy = StandIn::start(Mode::Busy);
+    let failures = judged(&busy, Week::at(1), BUSY_STEPS, 1, &mut |_| {});
+    assert!(
+        failures.iter().any(|failure| failure
+            .starts_with("the daemon answers no more than one hook in 10 with 503: it answered")),
+        "the rule of no more than one hook in {KEPT_ONE_IN} kept fails a daemon that answers every hook 503: {failures:?}"
+    );
+    assert_eq!(failures.len(), 1, "{failures:?}");
 }

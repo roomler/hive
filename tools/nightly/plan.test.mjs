@@ -35,6 +35,13 @@ test("a run on the schedule on a Sunday is the week, and so is a run by hand tha
   assert.throws(() => outputsOf({ event: "schedule", night: "2027-03-07", weekday: "0" }), /1 to 7/);
 });
 
+test("the scales of the soak in the plan are the ones that the kit's week names and was measured at", () => {
+  const week = fs.readFileSync(path.join(root, "crates", "hive-testkit", "src", "nightly", "week.rs"), "utf8");
+  const scale = (/** @type {string} */ name) => Number(new RegExp(`^pub const ${name}: u32 = (\\d+);$`, "m").exec(week)?.[1]);
+  assert.equal(NIGHT_SCALE, scale("NIGHT"), "hive_testkit::nightly::week::NIGHT");
+  assert.equal(WEEK_SCALE, scale("WEEK"), "hive_testkit::nightly::week::WEEK");
+});
+
 test("the plan is written as the outputs of its job, and a flag that the script does not know is refused", () => {
   assert.deepEqual(linesOf(outputsOf({ event: "schedule", night: "2027-03-07", weekday: "7" })), [`lanes=${JSON.stringify(LANES)}`, "week=true", `scale=${WEEK_SCALE}`, "night=2027-03-07", `shards=${JSON.stringify([...Array(WEEK_SHARDS).keys()])}`]);
   assert.deepEqual(flagsOf(["--week", "", "--night", "2027-03-07"], ["week", "night"]), { week: "", night: "2027-03-07" });
