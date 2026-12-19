@@ -1,0 +1,9 @@
+# The releases of Claude Code that the adapter was tested against, one line each, from the oldest
+# to the newest. A line "<version> fixtures" names a release whose recorded fixtures map to their
+# expected events. A line "<version> canary <version>" names a release whose shapes the canary of
+# block B24 found equal to those of the fixtures of the release that it names; the canary proposes
+# that line after a green night. Each line names a range of `TESTED` in `mod.rs`, which takes the
+# release in the same change.
+2.1.332 fixtures
+2.1.346 fixtures
+2.1.347 fixtures

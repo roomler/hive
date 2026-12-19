@@ -8,6 +8,10 @@
 //! The ranges grow by a recording: a session of the new release is recorded with the person's
 //! consent, the scrubber of the test kit makes it a fixture, and the range takes the release in the
 //! same change.
+//!
+//! The tested file, `tested.txt` beside this module, names the same releases, one line each, for the
+//! canary of block B24 (`tools/canary/release.mjs`), which plans each night against it. A line that
+//! a green night of the canary proposes lands with its range here.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -102,6 +106,27 @@ mod tests {
                 "{recorded:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_tested_file_names_the_releases_of_the_ranges() {
+        // The canary reads the tested file, and the adapter the ranges: the two name the same
+        // releases, in the same order, so that neither is tested against a release that the other
+        // does not know.
+        let named: Vec<&str> = include_str!("tested.txt")
+            .lines()
+            .map(|line| line.trim_end_matches('\r'))
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(|line| line.split(' ').next().unwrap_or(line))
+            .collect();
+        let ranges: Vec<&str> = TESTED
+            .iter()
+            .map(|(first, last)| {
+                assert_eq!(first, last, "each range is one version, as B04 asks");
+                *first
+            })
+            .collect();
+        assert_eq!(named, ranges);
     }
 
     #[test]
