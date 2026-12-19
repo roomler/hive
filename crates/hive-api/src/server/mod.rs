@@ -13,11 +13,13 @@
 //! answer.
 //!
 //! Every resource of phase 1 is served ([`SERVES`]). `GET /v1/installation` names the resources
-//! served from that list and from nothing else. The views come from [`read::Views`], unnarrowed
-//! and in the order of each route, the list of the router and the list of the findings among them,
-//! which the daemon makes from the ledger of shadow mode of block B19 and from the findings that
-//! the analyser of block B20 recorded ([`read::Made`]), and the server filters, narrows and pages
-//! them itself (`lists.rs`). The events come from the store's reader (`events.rs`), the stream
+//! served from that list and from nothing else. The views come from [`read::Views`]: each list a
+//! page at a time, after the place of its cursor and kept to the filters and the projects of the
+//! request, and each run, agent and session by its id, so that a request builds the views that it
+//! answers and no other (`lists.rs`). The list of the router and the list of the findings, which
+//! the daemon makes from the ledger of shadow mode of block B19 and from the findings that the
+//! analyser of block B20 recorded ([`read::Made`]), come whole, and the server pages them itself.
+//! The events come from the store's reader (`events.rs`), the stream
 //! from `stream.rs`, and the two routes that change the door from `codes.rs`. A route of a
 //! resource that a build does not serve, such as one that a contract change adds before the daemon
 //! serves it, is answered `501 not_built` as soon as the door has found it, before its values, its
@@ -55,6 +57,7 @@ use crate::contract::views::{ActorView, ApiVersion, Installation, One, Page, Use
 use crate::contract::{MAJOR, REVISION};
 
 use lists::{Order, Place, within};
+use read::Keep;
 
 /// The resources that this build serves, which are every resource of phase 1.
 pub const SERVES: &[Resource] = &[
@@ -287,26 +290,18 @@ fn served(
             let query: RunsQuery = read(route, query)?;
             no_body(body)?;
             let set = lists::expanded(query.project.as_ref(), views.projects())?;
-            let items = views
-                .runs()
-                .into_iter()
-                .filter(|view| {
-                    within(set.as_ref(), view.run.project)
-                        && query
-                            .ended
-                            .is_none_or(|ended| view.run.end.is_some() == ended)
-                        && query.ended_since.is_none_or(|since| {
-                            view.run.end.as_ref().is_some_and(|end| end.at >= since)
-                        })
-                        && query
-                            .name
-                            .as_ref()
-                            .is_none_or(|name| *name == view.run.name)
-                })
-                .collect();
-            let (items, next) = lists::page(items, &query.paging, Order::NewestFirst, |view| {
-                Place::of(Some(view.run.started_at), view.run.id.as_bytes())
-            })?;
+            let keep = Keep {
+                projects: set.clone(),
+                ended: query.ended,
+                ended_since: query.ended_since,
+                name: query.name.as_ref().map(|name| name.as_str().to_owned()),
+                ..Keep::default()
+            };
+            let (items, next) = lists::paged(
+                &query.paging,
+                |after, most| views.runs(&keep, after, most),
+                lists::run_place,
+            )?;
             Ok(ok(&Page {
                 next,
                 ..whole(state, set, items)
@@ -316,39 +311,31 @@ fn served(
             let run: RunId = path_value(params, "run").map_err(|why| why.problem())?;
             read::<NoQuery>(route, query)?;
             no_body(body)?;
-            let view = views
-                .runs()
-                .into_iter()
-                .find(|view| view.run.id == run)
-                .ok_or_else(|| not_found("run"))?;
+            let view = views.run(run)?.ok_or_else(|| not_found("run"))?;
             Ok(ok(&one(state, view)))
         }
         "runs.tree" => {
             let run: RunId = path_value(params, "run").map_err(|why| why.problem())?;
             read::<NoQuery>(route, query)?;
             no_body(body)?;
-            let tree = views.run_tree(run).ok_or_else(|| not_found("run"))?;
+            let tree = views.run_tree(run)?.ok_or_else(|| not_found("run"))?;
             Ok(ok(&one(state, tree)))
         }
         "agents.list" => {
             let query: AgentsQuery = read(route, query)?;
             no_body(body)?;
             let set = lists::expanded(query.project.as_ref(), views.projects())?;
-            let items = views
-                .agents()
-                .into_iter()
-                .filter(|view| {
-                    within(set.as_ref(), view.project)
-                        && query.run.is_none_or(|run| run == view.agent.run)
-                        && query
-                            .name
-                            .as_ref()
-                            .is_none_or(|name| *name == view.agent.name)
-                })
-                .collect();
-            let (items, next) = lists::page(items, &query.paging, Order::OldestFirst, |view| {
-                Place::of(view.started_at, view.agent.id.as_bytes())
-            })?;
+            let keep = Keep {
+                projects: set.clone(),
+                run: query.run,
+                name: query.name.as_ref().map(|name| name.as_str().to_owned()),
+                ..Keep::default()
+            };
+            let (items, next) = lists::paged(
+                &query.paging,
+                |after, most| views.agents(&keep, after, most),
+                lists::agent_place,
+            )?;
             Ok(ok(&Page {
                 next,
                 ..whole(state, set, items)
@@ -358,43 +345,31 @@ fn served(
             let agent: AgentId = path_value(params, "agent").map_err(|why| why.problem())?;
             read::<NoQuery>(route, query)?;
             no_body(body)?;
-            let view = views
-                .agents()
-                .into_iter()
-                .find(|view| view.agent.id == agent)
-                .ok_or_else(|| not_found("agent"))?;
+            let view = views.agent(agent)?.ok_or_else(|| not_found("agent"))?;
             if route.id == "agents.get" {
                 return Ok(ok(&one(state, view)));
             }
-            let uses = views.uses(agent).unwrap_or(Uses { tools: Vec::new() });
+            let uses = views.uses(agent)?.unwrap_or(Uses { tools: Vec::new() });
             Ok(ok(&one(state, uses)))
         }
         "sessions.list" => {
             let query: SessionsQuery = read(route, query)?;
             no_body(body)?;
             let set = lists::expanded(query.project.as_ref(), views.projects())?;
-            let items = views
-                .sessions()
-                .into_iter()
-                .filter(|view| {
-                    within(set.as_ref(), view.project)
-                        && query.run.is_none_or(|run| run == view.run)
-                        && query.agent.is_none_or(|agent| agent == view.session.agent)
-                        && query
-                            .node
-                            .is_none_or(|node| node == view.session.placement.node())
-                        && query
-                            .state
-                            .as_ref()
-                            .is_none_or(|states| states.contains(&view.state))
-                        && query
-                            .needs_you
-                            .is_none_or(|needs| needs == view.needs_you())
-                })
-                .collect();
-            let (items, next) = lists::page(items, &query.paging, Order::NewestFirst, |view| {
-                Place::of(Some(view.session.started_at), view.session.id.as_bytes())
-            })?;
+            let keep = Keep {
+                projects: set.clone(),
+                run: query.run,
+                agent: query.agent,
+                node: query.node,
+                states: query.state.clone(),
+                needs_you: query.needs_you,
+                ..Keep::default()
+            };
+            let (items, next) = lists::paged(
+                &query.paging,
+                |after, most| views.sessions(&keep, after, most),
+                lists::session_place,
+            )?;
             Ok(ok(&Page {
                 next,
                 ..whole(state, set, items)
@@ -405,9 +380,7 @@ fn served(
             read::<NoQuery>(route, query)?;
             no_body(body)?;
             let view = views
-                .sessions()
-                .into_iter()
-                .find(|view| view.session.id == session)
+                .session(session)?
                 .ok_or_else(|| not_found("session"))?;
             Ok(ok(&one(state, view)))
         }
@@ -415,18 +388,17 @@ fn served(
             let query: PlacementsQuery = read(route, query)?;
             no_body(body)?;
             let set = lists::expanded(query.project.as_ref(), views.projects())?;
-            let items = views
-                .placements()
-                .into_iter()
-                .filter(|view| {
-                    within(set.as_ref(), view.project)
-                        && query.run.is_none_or(|run| run == view.run)
-                        && query.session.is_none_or(|session| session == view.session)
-                })
-                .collect();
-            let (items, next) = lists::page(items, &query.paging, Order::NewestFirst, |view| {
-                Place::of(Some(view.at), view.event.as_bytes())
-            })?;
+            let keep = Keep {
+                projects: set.clone(),
+                run: query.run,
+                session: query.session,
+                ..Keep::default()
+            };
+            let (items, next) = lists::paged(
+                &query.paging,
+                |after, most| views.placements(&keep, after, most),
+                lists::placement_place,
+            )?;
             Ok(ok(&Page {
                 next,
                 ..whole(state, set, items)
@@ -476,25 +448,18 @@ fn served(
             let query: TasksQuery = read(route, query)?;
             no_body(body)?;
             let set = lists::expanded(query.project.as_ref(), views.projects())?;
-            let items = views
-                .tasks()
-                .into_iter()
-                .filter(|view| {
-                    views
-                        .project_of(view.task.run)
-                        .is_some_and(|project| within(set.as_ref(), project))
-                        && query.run.is_none_or(|run| run == view.task.run)
-                        && query
-                            .agent
-                            .is_none_or(|agent| Some(agent) == view.task.owner)
-                        && query
-                            .session
-                            .is_none_or(|session| Some(session) == view.session)
-                })
-                .collect();
-            let (items, next) = lists::page(items, &query.paging, Order::OldestFirst, |view| {
-                Place::of(Some(view.created_at), view.task.id.as_bytes())
-            })?;
+            let keep = Keep {
+                projects: set.clone(),
+                run: query.run,
+                agent: query.agent,
+                session: query.session,
+                ..Keep::default()
+            };
+            let (items, next) = lists::paged(
+                &query.paging,
+                |after, most| views.tasks(&keep, after, most),
+                lists::task_place,
+            )?;
             Ok(ok(&Page {
                 next,
                 ..whole(state, set, items)
@@ -504,7 +469,7 @@ fn served(
             let query: MarkedQuery = read(route, query)?;
             no_body(body)?;
             let set = lists::expanded(query.project.as_ref(), views.projects())?;
-            let mut items = views.accounts();
+            let mut items = views.accounts()?;
             if let Some(set) = &set {
                 let today = CostQuery {
                     by: vec![CostBy::Account],
@@ -513,7 +478,8 @@ fn served(
                     ..CostQuery::default()
                 };
                 let projects: Vec<ProjectId> = set.iter().copied().collect();
-                let (rows, _) = cost::table(&views.cost_lines(), &today, Some(&projects))
+                let lines = views.cost_lines(today.from.as_ref(), today.to.as_ref())?;
+                let (rows, _) = cost::table(&lines, &today, Some(&projects))
                     .map_err(|why| Problem::new(ErrorCode::Internal, why.to_string()))?;
                 for item in &mut items {
                     let account = [CostKey::Account {
@@ -529,18 +495,7 @@ fn served(
             let query: MarkedQuery = read(route, query)?;
             no_body(body)?;
             let set = lists::expanded(query.project.as_ref(), views.projects())?;
-            let mut items = views.nodes();
-            if let Some(set) = &set {
-                let sessions = views.sessions();
-                for item in &mut items {
-                    let live = sessions.iter().filter(|view| {
-                        view.session.end.is_none()
-                            && view.session.placement.node() == item.node
-                            && set.contains(&view.project)
-                    });
-                    item.narrowed_sessions = Some(u32::try_from(live.count()).unwrap_or(u32::MAX));
-                }
-            }
+            let items = views.nodes(set.as_ref())?;
             Ok(ok(&whole(state, set, items)))
         }
         "cost.get" => {
@@ -549,7 +504,8 @@ fn served(
             let set = lists::expanded(query.project.as_ref(), views.projects())?;
             let projects: Option<Vec<ProjectId>> =
                 set.as_ref().map(|set| set.iter().copied().collect());
-            let (rows, total) = cost::table(&views.cost_lines(), &query, projects.as_deref())
+            let lines = views.cost_lines(query.from.as_ref(), query.to.as_ref())?;
+            let (rows, total) = cost::table(&lines, &query, projects.as_deref())
                 .map_err(|why| Problem::new(ErrorCode::Internal, why.to_string()))?;
             Ok(ok(&CostTable {
                 cursor: state.cursor.clone(),

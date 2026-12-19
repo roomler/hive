@@ -1,11 +1,13 @@
 //! The server without a socket, against the golden views of the test kit: each route over the views
 //! of a checkpoint, the project filter and paging of every list, and the events with their `left`.
 //!
-//! A type of this test implements `server::read::Views` over `golden::Views` (`golden.rs`), so the
+//! A type of this test implements `server::read::Whole` over `golden::Views` (`golden.rs`), so the
 //! server answers as the mock of the kit answers, from the same views. The mock itself answers over
 //! the loopback address, on a port that the system picks, for the test that holds the two alike.
 
+mod absorbed;
 mod golden;
+mod pages;
 mod projected;
 
 use std::collections::BTreeSet;
@@ -404,7 +406,7 @@ fn the_findings_are_narrowed_to_the_run_and_the_projects_asked_for() {
     let log = GoldenLog::read(&folder).unwrap_or_else(|why| panic!("{why}"));
     let lines = log.len();
     let mut served = Served::new(Logged::new(Arc::new(log), store_id(), lines));
-    let runs = served.views.runs();
+    let runs = hive_api::server::read::Whole::runs(&served.views);
     let first = runs.first().expect("the seed holds a run").run.clone();
     let narrowed: Page<RunView> =
         served.get(&format!("/v1/runs?project={}&limit=1000", first.project));

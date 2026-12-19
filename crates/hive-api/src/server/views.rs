@@ -20,6 +20,12 @@
 //!
 //! A figure that a sum of the projections holds past what a number of the API holds is shown as
 //! the largest that it holds ([`MAX_EXACT`]).
+//!
+//! A list reads the records of the tree that its filters keep after the place of its page, in its
+//! order, and builds the views of its page alone ([`run_records`], [`agent_records`],
+//! [`session_records`], [`placement_records`]); one item is found by its id among the records of
+//! its run ([`listed_agent`], [`listed_session`]). The lists of every view (`every_run` and the
+//! like) are what the tests hold those reads to: no route builds them.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -41,8 +47,10 @@ use hive_store::projections::time::split::Split;
 use hive_store::projections::time::uses::ToolUsed;
 use hive_store::projections::tree::AgentNode;
 use hive_store::projections::tree::activity::{Idle, Online, State, StateAt};
+use hive_store::projections::tree::decisions::Decision;
 
-use super::read::Projected;
+use super::lists::{Order, Place};
+use super::read::{Keep, Projected};
 use crate::contract::cost::{CostAmounts, CostLine};
 use crate::contract::query::Day;
 use crate::contract::tasks::TaskView;
@@ -90,8 +98,8 @@ impl<'a> Reading<'a> {
     }
 }
 
-/// The runs, newest first.
-pub fn runs(state: &Projected<'_>) -> Vec<RunView> {
+/// Every run, newest first: what the tests hold the pages to.
+pub(crate) fn every_run(state: &Projected<'_>) -> Vec<RunView> {
     let reading = Reading::of(state);
     state
         .tree
@@ -101,17 +109,50 @@ pub fn runs(state: &Projected<'_>) -> Vec<RunView> {
         .collect()
 }
 
-/// One run, or `None` where the log holds no start of it.
+/// The runs of the tree that `keep` keeps, newest first, after `after`, at most `most`: their
+/// records, of which no view is built.
+pub(crate) fn run_records<'t>(
+    state: &Projected<'t>,
+    keep: &Keep,
+    after: Option<Place>,
+    most: usize,
+) -> Vec<&'t Run> {
+    state
+        .tree
+        .runs()
+        .into_iter()
+        .filter(|run| keep.run_record(run) && is_after(after, Order::NewestFirst, run_place(run)))
+        .take(most)
+        .collect()
+}
+
+/// One run of the list of the runs, or `None` where the list holds none of this id: an absorbed
+/// run stands in the run that absorbed it, under that run's id.
 pub fn run(state: &Projected<'_>, run: RunId) -> Option<RunView> {
-    let record = state.tree.run(run)?;
+    let record = state.tree.run(run).filter(|record| record.id == run)?;
     Some(run_view(state, &Reading::of(state), record))
+}
+
+/// The place of a run in the list of the runs.
+fn run_place(run: &Run) -> Place {
+    Place::of(Some(run.started_at), run.id.as_bytes())
+}
+
+/// Whether a place comes after `after` in `order`, where a place is named.
+fn is_after(after: Option<Place>, order: Order, place: Place) -> bool {
+    after.is_none_or(|after| order.after(place, after))
 }
 
 /// The tree of one run, or `None` where the log holds no start of it: its agents in the order of
 /// the tree, and their sessions by agent in that order and then by generation.
 pub fn run_tree(state: &Projected<'_>, run: RunId) -> Option<RunTree> {
+    state.tree.run(run)?;
+    run_tree_with(state, &Reading::of(state), run)
+}
+
+/// [`run_tree`], with what the answer read of cost.
+fn run_tree_with(state: &Projected<'_>, reading: &Reading<'_>, run: RunId) -> Option<RunTree> {
     let record = state.tree.run(run)?;
-    let reading = Reading::of(state);
     let nodes = state.tree.agents(run);
     let sessions = nodes
         .iter()
@@ -119,10 +160,10 @@ pub fn run_tree(state: &Projected<'_>, run: RunId) -> Option<RunTree> {
         .map(|session| session_view(state, record, session))
         .collect();
     Some(RunTree {
-        run: run_view(state, &reading, record),
+        run: run_view(state, reading, record),
         agents: nodes
             .iter()
-            .map(|node| agent_view(state, &reading, record, node))
+            .map(|node| agent_view(state, reading, record, node))
             .collect(),
         sessions,
     })
@@ -140,9 +181,60 @@ pub fn projects(state: &Projected<'_>) -> Vec<ProjectView> {
         .collect()
 }
 
-/// The agents of every run, by their starts: the earliest first, an agent without a start last,
-/// then by id.
-pub fn agents(state: &Projected<'_>) -> Vec<AgentView> {
+/// The agents of every run that `keep` keeps, by their starts, after `after`, at most `most`:
+/// their records with their runs, of which no view is built.
+pub(crate) fn agent_records<'t>(
+    state: &Projected<'t>,
+    keep: &Keep,
+    after: Option<Place>,
+    most: usize,
+) -> Vec<(&'t Run, &'t AgentNode)> {
+    let tree = state.tree;
+    let mut agents: Vec<(Place, &Run, &AgentNode)> = tree
+        .runs()
+        .into_iter()
+        .filter(|run| keep.projects_hold(run.project))
+        .flat_map(|run| {
+            tree.agents(run.id).into_iter().filter_map(move |node| {
+                let place = Place::of(tree.started_at(node.agent.id), node.agent.id.as_bytes());
+                (keep.agent_record(run.project, &node.agent)
+                    && is_after(after, Order::OldestFirst, place))
+                .then_some((place, run, node))
+            })
+        })
+        .collect();
+    agents.sort_by_key(|(place, _, _)| place.key());
+    agents
+        .into_iter()
+        .take(most)
+        .map(|(_, run, node)| (run, node))
+        .collect()
+}
+
+/// An agent of the list of the agents with its run, or `None` where the list holds none of this
+/// id: an absorbed agent stands in the agent that absorbed it, under that agent's id.
+pub(crate) fn listed_agent<'t>(
+    state: &Projected<'t>,
+    agent: AgentId,
+) -> Option<(&'t Run, &'t AgentNode)> {
+    let tree = state.tree;
+    let node = tree.agent(agent).filter(|node| node.agent.id == agent)?;
+    let run = tree.run(node.agent.run)?;
+    tree.agents(run.id)
+        .into_iter()
+        .any(|listed| listed.agent.id == agent)
+        .then_some((run, node))
+}
+
+/// One agent of the list of the agents, or `None` where the list holds none of this id.
+pub fn agent(state: &Projected<'_>, agent: AgentId) -> Option<AgentView> {
+    let (run, node) = listed_agent(state, agent)?;
+    Some(agent_view(state, &Reading::of(state), run, node))
+}
+
+/// Every agent of every run, by their starts: the earliest first, an agent without a start last,
+/// then by id. What the tests hold the pages to.
+pub(crate) fn every_agent(state: &Projected<'_>) -> Vec<AgentView> {
     let reading = Reading::of(state);
     let mut agents: Vec<AgentView> = state
         .tree
@@ -178,14 +270,71 @@ pub fn uses(state: &Projected<'_>, agent: AgentId) -> Option<Uses> {
     (!tools.is_empty()).then_some(Uses { tools })
 }
 
-/// The sessions of every run, newest first: by their starts, then by id, both descending.
-pub fn sessions(state: &Projected<'_>) -> Vec<SessionView> {
+/// Every session of every run, newest first: by their starts, then by id, both descending. What
+/// the tests hold the pages to.
+pub(crate) fn every_session(state: &Projected<'_>) -> Vec<SessionView> {
     let mut sessions: Vec<SessionView> = records(state)
         .into_iter()
         .map(|(run, session)| session_view(state, run, session))
         .collect();
     sessions.sort_by_key(|view| core::cmp::Reverse((view.session.started_at, view.session.id)));
     sessions
+}
+
+/// The sessions of every run that `keep` keeps, newest first, after `after`, at most `most`:
+/// their records with their runs, of which no view is built. A filter of the state reads the
+/// state of the session at the time of the answer.
+pub(crate) fn session_records<'t>(
+    state: &Projected<'t>,
+    keep: &Keep,
+    after: Option<Place>,
+    most: usize,
+) -> Vec<(&'t Run, &'t Session)> {
+    let tree = state.tree;
+    let mut sessions: Vec<(&Run, &Session)> = tree
+        .runs()
+        .into_iter()
+        .filter(|run| keep.projects_hold(run.project) && keep.run.is_none_or(|id| id == run.id))
+        .flat_map(|run| {
+            tree.agents(run.id)
+                .into_iter()
+                .flat_map(move |node| tree.sessions(node.agent.id))
+                .map(move |session| (run, session))
+        })
+        .filter(|(run, session)| {
+            let place = Place::of(Some(session.started_at), session.id.as_bytes());
+            is_after(after, Order::NewestFirst, place)
+                && keep.session_record(run.project, run.id, session, || {
+                    let (shown, _, idle_for) = session_state(state, session);
+                    (shown, needs(shown, idle_for))
+                })
+        })
+        .collect();
+    sessions.sort_by_key(|(_, session)| core::cmp::Reverse((session.started_at, session.id)));
+    sessions.truncate(most);
+    sessions
+}
+
+/// A session of the list of the sessions with the run that shows it, or `None` where the list
+/// holds none of this id: the sessions of the agents of its run, as the list reads them.
+pub(crate) fn listed_session<'t>(
+    state: &Projected<'t>,
+    session: SessionId,
+) -> Option<(&'t Run, &'t Session)> {
+    let tree = state.tree;
+    let (run, _) = tree.run_and_agent(session)?;
+    let run = tree.run(run)?;
+    tree.agents(run.id)
+        .into_iter()
+        .flat_map(|node| tree.sessions(node.agent.id))
+        .find(|record| record.id == session)
+        .map(|record| (run, record))
+}
+
+/// One session of the list of the sessions, or `None` where the list holds none of this id.
+pub fn session(state: &Projected<'_>, session: SessionId) -> Option<SessionView> {
+    let (run, record) = listed_session(state, session)?;
+    Some(session_view(state, run, record))
 }
 
 /// Every placement that the router decided, whatever its level, newest first: by their times, then
@@ -200,34 +349,48 @@ pub fn sessions(state: &Projected<'_>) -> Vec<SessionView> {
 /// in no run and no project, and the list gives it once they start.
 ///
 /// [`Decisions`]: hive_store::projections::tree::decisions::Decisions
-pub fn placements(state: &Projected<'_>) -> Vec<PlacementView> {
-    let records: BTreeMap<SessionId, &Session> = records(state)
-        .into_iter()
-        .map(|(_, session)| (session.id, session))
-        .collect();
-    let mut views: Vec<PlacementView> = state
+pub(crate) fn every_placement(state: &Projected<'_>) -> Vec<PlacementView> {
+    placement_records(state, &Keep::default(), None, usize::MAX)
+}
+
+/// The placements that `keep` keeps, newest first, after `after`, at most `most`
+/// ([`every_placement`]).
+pub(crate) fn placement_records(
+    state: &Projected<'_>,
+    keep: &Keep,
+    after: Option<Place>,
+    most: usize,
+) -> Vec<PlacementView> {
+    let mut decided: Vec<(&Decision, AgentId, &Run, EventId)> = state
         .decisions
         .newest_first()
         .into_iter()
         .filter_map(|decision| {
             let agent = decision.agent?;
             let run = state.tree.run(state.tree.agent(agent)?.agent.run)?;
-            Some(PlacementView {
-                event: EventId::try_from(decision.id.to_string()).ok()?,
-                at: decision.at,
-                session: decision.session,
-                agent,
-                run: run.id,
-                project: run.project,
-                decided: decision.decided.clone(),
-                runs_with: records
-                    .get(&decision.session)
-                    .map(|session| session.placement.clone()),
-            })
+            let event = EventId::try_from(decision.id.to_string()).ok()?;
+            let place = Place::of(Some(decision.at), event.as_bytes());
+            (keep.placement_record(run.project, run.id, decision.session)
+                && is_after(after, Order::NewestFirst, place))
+            .then_some((decision, agent, run, event))
         })
         .collect();
-    views.sort_by_key(|view| core::cmp::Reverse((view.at, view.event)));
-    views
+    decided.sort_by_key(|(decision, _, _, event)| core::cmp::Reverse((decision.at, *event)));
+    decided.truncate(most);
+    decided
+        .into_iter()
+        .map(|(decision, agent, run, event)| PlacementView {
+            event,
+            at: decision.at,
+            session: decision.session,
+            agent,
+            run: run.id,
+            project: run.project,
+            decided: decision.decided.clone(),
+            runs_with: listed_session(state, decision.session)
+                .map(|(_, session)| session.placement.clone()),
+        })
+        .collect()
 }
 
 /// The counts of the tasks of a card, as the projection of tasks holds them.
@@ -242,22 +405,22 @@ fn progress(counted: tasks::Progress) -> Progress {
 /// record whole: every task whose creation the projection of tasks holds in a run that the tree
 /// holds. A task that only a change names has no record, and a task in a run that the log has not
 /// started stands in no project, so neither is listed until its creation or its run comes, as the
-/// reading of the test kit leaves them out (`hive_testkit::mock_api::tasks`).
-pub fn tasks(state: &Projected<'_>) -> Vec<TaskView> {
+/// reading of the test kit leaves them out (`hive_testkit::mock_api::tasks`): `keep` keeps those
+/// whose run the answer knows, and those of the list that it narrows to.
+pub fn tasks(state: &Projected<'_>, keep: impl Fn(&TaskView) -> bool) -> Vec<TaskView> {
     state
         .tasks
         .tasks(&Narrowed::default())
         .into_iter()
         .filter_map(|task| {
-            let record = task.record?;
-            state.tree.run(record.run)?;
             Some(TaskView {
-                task: record,
+                task: task.record?,
                 session: task.session,
                 created_at: task.created_at,
                 changed_at: task.changed_at,
             })
         })
+        .filter(keep)
         .collect()
 }
 
@@ -345,12 +508,34 @@ pub fn accounts(state: &Projected<'_>) -> Vec<AccountView> {
         .collect()
 }
 
+/// What a session says of its node: the list of the nodes reads it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Seen {
+    /// The node that it runs on.
+    pub node: NodeId,
+    /// Its harness.
+    pub harness: HarnessName,
+    /// Whether it has not ended.
+    pub live: bool,
+    /// The project of its run.
+    pub project: ProjectId,
+}
+
 /// The nodes that the home knows and those that a session runs on: the home first, then by name,
 /// a node without a name last, then by id. A node is online for the time of the world after its
 /// last report, and the node of the daemon that answers for as long as it answers. Each with its
-/// sessions that have not ended and the harnesses of its sessions, by name.
-pub fn nodes(state: &Projected<'_>) -> Vec<NodeView> {
-    let records = records(state);
+/// sessions that have not ended and the harnesses of its sessions, by name, and, where `narrowed`
+/// chooses projects, with its sessions that have not ended in them.
+pub fn nodes(state: &Projected<'_>, narrowed: Option<&BTreeSet<ProjectId>>) -> Vec<NodeView> {
+    let seen: Vec<Seen> = records(state)
+        .into_iter()
+        .map(|(run, session)| Seen {
+            node: session.placement.node(),
+            harness: session.placement.harness().clone(),
+            live: session.end.is_none(),
+            project: run.project,
+        })
+        .collect();
     let home = state.world.nodes.first().map(|(node, _)| *node);
     let mut nodes: BTreeMap<NodeId, Option<String>> = state
         .world
@@ -358,8 +543,8 @@ pub fn nodes(state: &Projected<'_>) -> Vec<NodeView> {
         .iter()
         .map(|(node, name)| (*node, name.clone()))
         .collect();
-    for (_, session) in &records {
-        nodes.entry(session.placement.node()).or_insert(None);
+    for session in &seen {
+        nodes.entry(session.node).or_insert(None);
     }
     let mut views: Vec<NodeView> = nodes
         .into_iter()
@@ -369,18 +554,17 @@ pub fn nodes(state: &Projected<'_>) -> Vec<NodeView> {
                 seen.checked_add(state.world.online_after)
                     .is_none_or(|until| until >= state.at)
             });
-            let on_node: Vec<&Session> = records
-                .iter()
-                .map(|(_, session)| *session)
-                .filter(|session| session.placement.node() == node)
-                .collect();
+            let on_node: Vec<&Seen> = seen.iter().filter(|seen| seen.node == node).collect();
             let harnesses: BTreeMap<&str, &HarnessName> = on_node
                 .iter()
-                .map(|session| {
-                    let harness = session.placement.harness();
-                    (harness.as_str(), harness)
-                })
+                .map(|seen| (seen.harness.as_str(), &seen.harness))
                 .collect();
+            let live = |set: Option<&BTreeSet<ProjectId>>| {
+                let live = on_node
+                    .iter()
+                    .filter(|seen| seen.live && set.is_none_or(|set| set.contains(&seen.project)));
+                u32::try_from(live.count()).unwrap_or(u32::MAX)
+            };
             NodeView {
                 node,
                 name: name.as_deref().and_then(|name| name.parse().ok()),
@@ -391,14 +575,8 @@ pub fn nodes(state: &Projected<'_>) -> Vec<NodeView> {
                     NodeState::Offline
                 },
                 seen_at,
-                live_sessions: u32::try_from(
-                    on_node
-                        .iter()
-                        .filter(|session| session.end.is_none())
-                        .count(),
-                )
-                .unwrap_or(u32::MAX),
-                narrowed_sessions: None,
+                live_sessions: live(None),
+                narrowed_sessions: narrowed.map(|set| live(Some(set))),
                 harnesses: harnesses
                     .into_values()
                     .map(|harness| HarnessSeen {
@@ -423,9 +601,100 @@ pub fn nodes(state: &Projected<'_>) -> Vec<NodeView> {
     views
 }
 
+/// The first `most` records of a page, which the records read hold one more than where more
+/// follow, built into their views, and whether more follow.
+fn page_of<R, T>(mut records: Vec<R>, most: usize, build: impl FnMut(R) -> T) -> (Vec<T>, bool) {
+    let more = records.len() > most;
+    records.truncate(most);
+    (records.into_iter().map(build).collect(), more)
+}
+
+/// The runs of a page ([`super::read::Views::runs`]): the views of the first `most` runs that
+/// `keep` keeps after the place, and whether more follow.
+pub(crate) fn runs_page(
+    state: &Projected<'_>,
+    keep: &Keep,
+    after: Option<Place>,
+    most: usize,
+) -> (Vec<RunView>, bool) {
+    let records = run_records(state, keep, after, most.saturating_add(1));
+    let mut reading = None;
+    page_of(records, most, |run| {
+        run_view(
+            state,
+            reading.get_or_insert_with(|| Reading::of(state)),
+            run,
+        )
+    })
+}
+
+/// The agents of a page ([`super::read::Views::agents`]), as [`runs_page`] reads the runs.
+pub(crate) fn agents_page(
+    state: &Projected<'_>,
+    keep: &Keep,
+    after: Option<Place>,
+    most: usize,
+) -> (Vec<AgentView>, bool) {
+    let records = agent_records(state, keep, after, most.saturating_add(1));
+    let mut reading = None;
+    page_of(records, most, |(run, node)| {
+        agent_view(
+            state,
+            reading.get_or_insert_with(|| Reading::of(state)),
+            run,
+            node,
+        )
+    })
+}
+
+/// The sessions of a page ([`super::read::Views::sessions`]), as [`runs_page`] reads the runs.
+pub(crate) fn sessions_page(
+    state: &Projected<'_>,
+    keep: &Keep,
+    after: Option<Place>,
+    most: usize,
+) -> (Vec<SessionView>, bool) {
+    let records = session_records(state, keep, after, most.saturating_add(1));
+    page_of(records, most, |(run, session)| {
+        session_view(state, run, session)
+    })
+}
+
+/// The placements of a page ([`super::read::Views::placements`]), as [`runs_page`] reads the
+/// runs.
+pub(crate) fn placements_page(
+    state: &Projected<'_>,
+    keep: &Keep,
+    after: Option<Place>,
+    most: usize,
+) -> (Vec<PlacementView>, bool) {
+    let records = placement_records(state, keep, after, most.saturating_add(1));
+    page_of(records, most, |view| view)
+}
+
 /// The lines of cost, as the projection of cost reads them against the tree of the moment.
 pub fn cost_lines(state: &Projected<'_>) -> Vec<CostLine> {
     Reading::of(state).lines.iter().map(cost_line).collect()
+}
+
+/// The lines of cost of the days from `from` to `to`, each where it is given, as [`cost_lines`]
+/// gives them: a line of another day is not mapped into the answer.
+pub(crate) fn cost_lines_within(
+    state: &Projected<'_>,
+    from: Option<&Day>,
+    to: Option<&Day>,
+) -> Vec<CostLine> {
+    let within = |line: &&Line| {
+        let day = line.day.to_string();
+        from.is_none_or(|from| day.as_str() >= from.as_str())
+            && to.is_none_or(|to| day.as_str() <= to.as_str())
+    };
+    Reading::of(state)
+        .lines
+        .iter()
+        .filter(within)
+        .map(cost_line)
+        .collect()
 }
 
 /// A day of the projection of cost as the API writes it.
@@ -472,15 +741,36 @@ fn between(from: Timestamp, to: Timestamp) -> Duration {
     to.since(from).unwrap_or(Duration::ZERO)
 }
 
+/// Whether a session in a state needs the person, as `SessionView::needs_you` says.
+fn needs(shown: SessionState, idle_for: Option<IdleFor>) -> bool {
+    shown == SessionState::Waiting
+        || (shown == SessionState::Idle && idle_for == Some(IdleFor::Person))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The views of runs, agents and sessions built on this thread, which a test counts.
+    pub(crate) static BUILT: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    /// The lines of cost mapped into an answer on this thread, which a test counts.
+    pub(crate) static MAPPED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// Counts a view built, in a test.
+fn built() {
+    #[cfg(test)]
+    BUILT.with(|built| built.set(built.get() + 1));
+}
+
+/// The view of a run.
 fn run_view(state: &Projected<'_>, reading: &Reading<'_>, run: &Run) -> RunView {
+    built();
     let nodes = state.tree.agents(run.id);
     let needs_you = nodes
         .iter()
         .flat_map(|node| state.tree.sessions(node.agent.id))
         .filter(|session| {
             let (shown, _, idle_for) = session_state(state, session);
-            shown == SessionState::Waiting
-                || (shown == SessionState::Idle && idle_for == Some(IdleFor::Person))
+            needs(shown, idle_for)
         })
         .count();
     // A run that Hive opened around a session started by hand says when it went quiet and when it
@@ -508,12 +798,14 @@ fn run_view(state: &Projected<'_>, reading: &Reading<'_>, run: &Run) -> RunView 
     }
 }
 
+/// The view of an agent of a run.
 fn agent_view(
     state: &Projected<'_>,
     reading: &Reading<'_>,
     run: &Run,
     node: &AgentNode,
 ) -> AgentView {
+    built();
     let sessions: Vec<Session> = state
         .tree
         .sessions(node.agent.id)
@@ -585,6 +877,7 @@ fn session_state(
 
 /// A session with its state, its cache, its context, its compactions and what its requests cost.
 fn session_view(state: &Projected<'_>, run: &Run, session: &Session) -> SessionView {
+    built();
     let (shown, since, idle_for) = session_state(state, session);
     let windows = &state.world.windows;
     let window = |model: &DialSetting| {
@@ -626,6 +919,8 @@ fn account_of(placement: &Placement) -> Option<&AccountRef> {
 /// A line of the projection of cost as the API's line: the model as the harness reported it, and
 /// the day as its text.
 fn cost_line(line: &Line) -> CostLine {
+    #[cfg(test)]
+    MAPPED.with(|mapped| mapped.set(mapped.get() + 1));
     CostLine {
         project: line.project,
         run: line.run,
@@ -857,8 +1152,7 @@ mod tests {
         };
         let at = time("2030-01-07T08:00:00.000Z");
         let states = |here: Option<NodeId>| {
-            views(&tree, &unfollowed, &world, here, at)
-                .nodes()
+            nodes(&views(&tree, &unfollowed, &world, here, at), None)
                 .into_iter()
                 .map(|view| (view.node, view.home, view.state, view.seen_at))
                 .collect::<Vec<_>>()
@@ -896,11 +1190,11 @@ mod tests {
             ..World::default()
         };
         let at = time("2030-01-07T08:00:00.000Z");
-        let order: Vec<(NodeId, Option<String>)> = views(&tree, &unfollowed, &world, None, at)
-            .nodes()
-            .into_iter()
-            .map(|view| (view.node, view.name.map(|name| name.as_str().to_owned())))
-            .collect();
+        let order: Vec<(NodeId, Option<String>)> =
+            nodes(&views(&tree, &unfollowed, &world, None, at), None)
+                .into_iter()
+                .map(|view| (view.node, view.name.map(|name| name.as_str().to_owned())))
+                .collect();
         let named = |n: u32, name: &str| (node(n), Some(name.to_owned()));
         assert_eq!(
             order,
@@ -938,14 +1232,14 @@ mod tests {
             ..World::default()
         };
         let at = time("2030-01-07T08:00:00.000Z");
-        let order: Vec<(String, Option<u32>)> = views(&tree, &unfollowed, &world, None, at)
-            .accounts()
-            .into_iter()
-            .map(|view| {
-                let name = view.account.map(|account| account.name.as_str().to_owned());
-                (name.unwrap_or_default(), view.order)
-            })
-            .collect();
+        let order: Vec<(String, Option<u32>)> =
+            accounts(&views(&tree, &unfollowed, &world, None, at))
+                .into_iter()
+                .map(|view| {
+                    let name = view.account.map(|account| account.name.as_str().to_owned());
+                    (name.unwrap_or_default(), view.order)
+                })
+                .collect();
         assert_eq!(
             order,
             [
@@ -980,6 +1274,316 @@ mod tests {
         assert_eq!(
             (today(&utc), today(&ahead)),
             ("2030-01-07".to_owned(), "2030-01-08".to_owned())
+        );
+    }
+
+    /// A log of 150 runs: the golden log `permission` of the kit 150 times over, the ids of its
+    /// runs, agents and sessions in each copy its own.
+    fn hundred_and_fifty() -> (Tree, Unfollowed) {
+        use hive_store::contract::{MemoryStore, Writer as _};
+
+        let log = hive_testkit::golden::logs()
+            .join("permission")
+            .join(hive_testkit::golden::format::EVENTS);
+        let text = std::fs::read_to_string(log).expect("the golden log reads");
+        let mut store = MemoryStore::new(crate::server::read::fixture::store_id());
+        for copy in 0..150_u32 {
+            let ids = format!("01b8fb63-{:04x}-", 0x6000 + copy);
+            for line in text.lines() {
+                store
+                    .append(vec![line.replace("01b8fb63-5000-", &ids)])
+                    .expect("the store takes a line");
+            }
+        }
+        rebuilt(&store)
+    }
+
+    /// The tree and the projections of a store in memory, rebuilt from its log.
+    fn rebuilt(store: &hive_store::contract::MemoryStore) -> (Tree, Unfollowed) {
+        use hive_store::contract::{Projection, Store as _, rebuild};
+
+        let reader = store.reader();
+        let rebuilt = |projection: &mut dyn Projection| {
+            rebuild(projection, &reader).expect("the store in memory reads");
+        };
+        let (mut tree, mut unfollowed) = (Tree::default(), Unfollowed::default());
+        rebuilt(&mut tree);
+        rebuilt(&mut unfollowed.activity);
+        rebuilt(&mut unfollowed.decisions);
+        rebuilt(&mut unfollowed.cost);
+        rebuilt(&mut unfollowed.time);
+        rebuilt(&mut unfollowed.limits);
+        rebuilt(&mut unfollowed.tasks);
+        (tree, unfollowed)
+    }
+
+    /// The golden logs `permission`, `nightly-import` and `cache` of the kit in one store,
+    /// whose lines of cost lie on three days, one a log.
+    fn three_days() -> (Tree, Unfollowed) {
+        use hive_store::contract::{MemoryStore, Writer as _};
+
+        let mut store = MemoryStore::new(crate::server::read::fixture::store_id());
+        for name in ["permission", "nightly-import", "cache"] {
+            let log = hive_testkit::golden::logs()
+                .join(name)
+                .join(hive_testkit::golden::format::EVENTS);
+            let text = std::fs::read_to_string(log).expect("the golden log reads");
+            for line in text.lines() {
+                store
+                    .append(vec![line.to_owned()])
+                    .expect("the store takes a line");
+            }
+        }
+        rebuilt(&store)
+    }
+
+    /// The views built on this thread while `read` runs.
+    fn counted<T>(read: impl FnOnce() -> T) -> (T, usize) {
+        BUILT.with(|built| built.set(0));
+        let read = read();
+        (read, BUILT.with(core::cell::Cell::get))
+    }
+
+    /// A page of 100 runs, agents or sessions of a log that holds more builds the views of its
+    /// items and no other, and so does each page after it and one run, agent or session by its
+    /// id, where the log holds 150 runs and more than 100 agents and sessions.
+    #[test]
+    fn a_page_of_a_hundred_builds_at_most_a_hundred_views() {
+        let (tree, unfollowed) = hundred_and_fifty();
+        let world = World::default();
+        let at = time("2030-01-08T08:00:00.000Z");
+        let state = views(&tree, &unfollowed, &world, None, at);
+        let (every, built) = counted(|| every_run(&state).len());
+        assert_eq!((every, built), (150, 150), "every view of the runs");
+        let (every, built) = counted(|| every_session(&state).len());
+        assert!(
+            every > 100 && built == every,
+            "every view of the sessions: {every}"
+        );
+        let (every, built) = counted(|| every_agent(&state).len());
+        assert!(
+            every > 100 && built == every,
+            "every view of the agents: {every}"
+        );
+        let keep = Keep::default();
+        let (page, built) = counted(|| Views::runs(&state, &keep, None, 100).expect("a page"));
+        assert_eq!((page.0.len(), page.1, built), (100, true, 100), "the runs");
+        let last = page.0.last().map(crate::server::lists::run_place);
+        let (rest, built) = counted(|| Views::runs(&state, &keep, last, 100).expect("a page"));
+        assert_eq!(
+            (rest.0.len(), rest.1, built),
+            (50, false, 50),
+            "the runs after"
+        );
+        let (page, built) = counted(|| Views::agents(&state, &keep, None, 100).expect("a page"));
+        assert_eq!(
+            (page.0.len(), page.1, built),
+            (100, true, 100),
+            "the agents"
+        );
+        let (page, built) = counted(|| Views::sessions(&state, &keep, None, 100).expect("a page"));
+        assert_eq!(
+            (page.0.len(), page.1, built),
+            (100, true, 100),
+            "the sessions"
+        );
+        let first = &page.0[0];
+        let (run, agent, session) = (first.run, first.session.agent, first.session.id);
+        let shown = Keep {
+            states: Some([first.state].into()),
+            ..Keep::default()
+        };
+        let (page, built) = counted(|| Views::sessions(&state, &shown, None, 7).expect("a page"));
+        assert_eq!((page.0.len(), built), (7, 7), "the sessions in a state");
+        let (_, built) = counted(|| Views::run(&state, run).expect("a run"));
+        assert_eq!(built, 1, "one run");
+        let (_, built) = counted(|| Views::agent(&state, agent).expect("an agent"));
+        assert_eq!(built, 1, "one agent");
+        let (_, built) = counted(|| Views::session(&state, session).expect("a session"));
+        assert_eq!(built, 1, "one session");
+    }
+
+    /// Through each list route, a page of 100 builds the views of its items and no other, and the
+    /// walk from its first page to its last gives every item once, as every view gives it; one
+    /// run, agent or session by its id builds one view.
+    #[test]
+    fn each_list_route_builds_the_views_of_its_page_alone() {
+        use crate::contract::cursor::Cursor;
+        use crate::contract::routes::ROUTES;
+        use crate::server::{InstallationFacts, State, served};
+        use hive_store::contract::{MemoryStore, Store as _};
+
+        let (tree, unfollowed) = hundred_and_fifty();
+        let world = World::default();
+        let at = time("2030-01-08T08:00:00.000Z");
+        let projected = views(&tree, &unfollowed, &world, None, at);
+        let store = MemoryStore::new(crate::server::read::fixture::store_id());
+        let reader = store.reader();
+        let installation = InstallationFacts {
+            node: id(1),
+            person: id(2),
+            zone: "UTC".to_owned(),
+        };
+        let cursor = Cursor::of("test", "1").expect("a cursor");
+        let state = State {
+            installation: &installation,
+            views: &projected,
+            reader: &reader,
+            store: crate::server::read::fixture::store_id(),
+            cursor: &cursor,
+            at,
+        };
+        let route = |id: &str| {
+            ROUTES
+                .iter()
+                .find(|route| route.id == id)
+                .unwrap_or_else(|| panic!("the route {id}"))
+        };
+        let every = |items: serde_json::Value| items.as_array().cloned().expect("a list");
+        let lists = [
+            ("runs.list", every(serde_json::json!(every_run(&projected)))),
+            (
+                "agents.list",
+                every(serde_json::json!(every_agent(&projected))),
+            ),
+            (
+                "sessions.list",
+                every(serde_json::json!(every_session(&projected))),
+            ),
+        ];
+        for (id, all) in lists {
+            assert!(all.len() > 100, "{id} holds more than a page");
+            let (mut walked, mut next) = (Vec::new(), None::<String>);
+            loop {
+                let query = next.map_or_else(
+                    || "limit=100".to_owned(),
+                    |next| format!("limit=100&next={next}"),
+                );
+                BUILT.with(|built| built.set(0));
+                let answer = served(route(id), &[], None, &query, b"", &state).expect("a page");
+                let built = BUILT.with(core::cell::Cell::get);
+                let page: serde_json::Value = serde_json::from_slice(&answer.body).expect("a page");
+                let items = page["items"].as_array().expect("the items of a page");
+                assert_eq!(
+                    built,
+                    items.len(),
+                    "{id} {query} built the views of its page alone"
+                );
+                walked.extend(items.iter().cloned());
+                next = page["next"].as_str().map(ToOwned::to_owned);
+                if next.is_none() {
+                    break;
+                }
+            }
+            assert_eq!(
+                walked, all,
+                "{id} walked gives every item once, as every view gives it"
+            );
+        }
+        let session = &every_session(&projected)[0];
+        let items = [
+            ("runs.get", "run", session.run.to_string()),
+            ("agents.get", "agent", session.session.agent.to_string()),
+            ("sessions.get", "session", session.session.id.to_string()),
+        ];
+        for (id, name, value) in &items {
+            BUILT.with(|built| built.set(0));
+            let answer =
+                served(route(id), &[(name, value)], None, "", b"", &state).expect("an item");
+            assert_eq!(answer.status, 200, "{id}");
+            assert_eq!(BUILT.with(core::cell::Cell::get), 1, "{id} built one view");
+        }
+    }
+
+    /// The lines of cost of a window of days are those of every line that fall in it, and a line
+    /// of another day is not mapped into the answer.
+    #[test]
+    fn the_lines_of_cost_of_a_window_map_the_lines_of_its_days_alone() {
+        let (tree, unfollowed) = hundred_and_fifty();
+        let world = World::default();
+        let at = time("2030-01-08T08:00:00.000Z");
+        let state = views(&tree, &unfollowed, &world, None, at);
+        let every = cost_lines(&state);
+        let days: BTreeSet<String> = every
+            .iter()
+            .map(|line| line.day.as_str().to_owned())
+            .collect();
+        assert!(!every.is_empty(), "the log costs");
+        let day = |text: &str| -> Day { text.parse().expect("a day") };
+        for asked in days
+            .iter()
+            .map(String::as_str)
+            .chain(["2000-01-01", "2100-01-01"])
+        {
+            let (from, to) = (day(asked), day(asked));
+            MAPPED.with(|mapped| mapped.set(0));
+            let within = cost_lines_within(&state, Some(&from), Some(&to));
+            let mapped = MAPPED.with(core::cell::Cell::get);
+            let expected: Vec<CostLine> = every
+                .iter()
+                .filter(|line| line.day.as_str() == asked)
+                .cloned()
+                .collect();
+            assert_eq!(within, expected, "the lines of {asked}");
+            assert_eq!(mapped, expected.len(), "the lines mapped for {asked}");
+        }
+        MAPPED.with(|mapped| mapped.set(0));
+        assert_eq!(cost_lines_within(&state, None, None), every, "no window");
+        assert_eq!(MAPPED.with(core::cell::Cell::get), every.len());
+    }
+
+    /// Over a log whose lines of cost lie on three days, each window of those days, open at
+    /// either end or at both, holds the lines of every day from its first to its last, and maps
+    /// those alone; a window whose first day is after its last holds none.
+    #[test]
+    fn a_window_of_several_days_holds_the_lines_of_each_of_its_days() {
+        let (tree, unfollowed) = three_days();
+        let world = World::default();
+        let at = time("2030-01-10T08:00:00.000Z");
+        let state = views(&tree, &unfollowed, &world, None, at);
+        let every = cost_lines(&state);
+        let days: BTreeSet<String> = every
+            .iter()
+            .map(|line| line.day.as_str().to_owned())
+            .collect();
+        assert_eq!(
+            days.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["2030-01-07", "2030-01-08", "2030-01-09"],
+            "the days of the lines of cost"
+        );
+        let day = |text: &str| -> Day { text.parse().expect("a day") };
+        let ends: Vec<Option<Day>> = core::iter::once(None)
+            .chain(days.iter().map(|text| Some(day(text))))
+            .collect();
+        let mut empty = 0_usize;
+        for from in &ends {
+            for to in &ends {
+                MAPPED.with(|mapped| mapped.set(0));
+                let within = cost_lines_within(&state, from.as_ref(), to.as_ref());
+                let mapped = MAPPED.with(core::cell::Cell::get);
+                let expected: Vec<CostLine> = every
+                    .iter()
+                    .filter(|line| {
+                        from.as_ref()
+                            .is_none_or(|from| line.day.as_str() >= from.as_str())
+                            && to
+                                .as_ref()
+                                .is_none_or(|to| line.day.as_str() <= to.as_str())
+                    })
+                    .cloned()
+                    .collect();
+                assert_eq!(within, expected, "the lines from {from:?} to {to:?}");
+                assert_eq!(
+                    mapped,
+                    expected.len(),
+                    "the lines mapped from {from:?} to {to:?}"
+                );
+                empty += usize::from(expected.is_empty());
+            }
+        }
+        assert_eq!(
+            empty, 3,
+            "a window whose first day is after its last holds none"
         );
     }
 }

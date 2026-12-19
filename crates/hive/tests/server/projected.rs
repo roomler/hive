@@ -31,7 +31,7 @@ use hive_api::contract::views::{
     AccountView, CostSum, IdleFor, NodeState, NodeView, Page, Progress, SessionState, SessionView,
 };
 use hive_api::server::Answered;
-use hive_api::server::read::{Projected, Unmade, Views, World};
+use hive_api::server::read::{Every, Projected, Unmade, Whole, World};
 use hive_core::cost::{Count, PriceTable};
 use hive_core::event::placement::Level;
 use hive_core::id::{AgentId, ExternalId, NodeId, RunId, SessionId};
@@ -186,6 +186,12 @@ impl Rebuilt {
             at,
         }
     }
+
+    /// Every view over these projections as whole lists ([`Every`]), as the server read them
+    /// before it read pages.
+    pub fn every<'a>(&'a self, world: &'a World, here: Option<NodeId>, at: Timestamp) -> Every<'a> {
+        Every(self.projected(world, here, at))
+    }
 }
 
 /// A projection rebuilt from every event that a reader reads.
@@ -260,7 +266,7 @@ fn the_daemon_s_views_are_the_golden_views_at_every_checkpoint() {
             let case = format!("{name} after {} events: {VIEWS}", checkpoint.after);
             let world = world_of(&log, checkpoint);
             let rebuilt = bench_at(&log, checkpoint.after);
-            let projected = rebuilt.projected(&world, None, checkpoint.at);
+            let projected = rebuilt.every(&world, None, checkpoint.at);
             let views = &checkpoint.views;
             assert_eq!(projected.today(), checkpoint.today, "the day of {case}");
             assert_eq!(
@@ -377,7 +383,7 @@ fn a_node_is_online_for_the_time_of_the_world_after_its_last_report() {
         .checked_add(Duration::from_millis(1).expect("a millisecond"))
         .expect("a time");
     let node = |here: Option<NodeId>, at: Timestamp| {
-        let view = rebuilt.projected(&world, here, at).nodes()[0].clone();
+        let view = rebuilt.every(&world, here, at).nodes()[0].clone();
         (view.state, view.seen_at)
     };
     assert_eq!(
@@ -414,7 +420,7 @@ fn a_session_is_lost_where_its_node_no_longer_reports_but_not_on_the_node_that_a
         .checked_add(Duration::from_millis(1).expect("a millisecond"))
         .expect("a time");
     let states = |here: Option<NodeId>, at: Timestamp| {
-        states_of(&rebuilt.projected(&world, here, at).sessions())
+        states_of(&rebuilt.every(&world, here, at).sessions())
     };
     let golden = states_of(&end.views.sessions);
     assert!(
@@ -479,7 +485,7 @@ fn accounts_known_by_a_fingerprint_follow_the_list_by_fingerprint() {
         Zone::utc(),
     );
     let order: Vec<String> = rebuilt
-        .projected(&world, None, end.at)
+        .every(&world, None, end.at)
         .accounts()
         .iter()
         .map(|view| serde_json::to_string(&view.reference).expect("a reference"))
@@ -520,7 +526,7 @@ fn the_views_of_the_seed_are_its_golden_views() {
             stated.prices.clone(),
             zone.clone(),
         );
-        let projected = rebuilt.projected(&world, None, checkpoint.at);
+        let projected = rebuilt.every(&world, None, checkpoint.at);
         let views = &checkpoint.views;
         assert_eq!(
             projected.project_views(),
@@ -561,7 +567,7 @@ fn the_views_of_the_seed_are_its_golden_views() {
 }
 
 /// The world that the seed log of the mock states, in which it plays.
-fn world_of_seed(stated: &Stated) -> World {
+pub fn world_of_seed(stated: &Stated) -> World {
     World {
         projects: vec![(None, stated.projects.clone())],
         accounts: stated.accounts.clone(),
@@ -750,7 +756,7 @@ fn a_mirrored_list_is_counted_and_listed_as_the_kit_reads_it() {
     last.after = u32::try_from(texts.len()).expect("a few lines");
     last.views = standing.views(last.at);
     let rebuilt = Rebuilt::of(&store_of(&texts), stated.prices.clone(), zone);
-    let projected = rebuilt.projected(&world, None, last.at);
+    let projected = rebuilt.every(&world, None, last.at);
     assert_eq!(projected.runs(), last.views.runs, "the runs: {VIEWS}");
     assert_eq!(projected.agents(), last.views.agents, "the agents: {VIEWS}");
     let counted = |of: Option<Progress>| of.map(|progress| (progress.done, progress.of));
@@ -864,7 +870,7 @@ fn an_account_spent_today_what_the_requests_of_the_day_of_the_answer_cost() {
     let rebuilt = bench_at(&log, end.after);
     let spent = |at: Timestamp| {
         rebuilt
-            .projected(&world, None, at)
+            .every(&world, None, at)
             .accounts()
             .into_iter()
             .map(|view| view.today.money.micros())
@@ -891,7 +897,7 @@ fn an_account_spent_today_what_the_requests_of_the_day_of_the_answer_cost() {
         "a day later, nothing was spent that day: {VIEWS}"
     );
     assert_eq!(
-        as_set(&rebuilt.projected(&world, None, day_after).cost_lines()),
+        as_set(&rebuilt.every(&world, None, day_after).cost_lines()),
         as_set(&end.views.cost_lines),
         "the lines of cost stay"
     );
@@ -899,7 +905,11 @@ fn an_account_spent_today_what_the_requests_of_the_day_of_the_answer_cost() {
 
 /// The body of a `GET` that the server of a test answered `200`, read as `T`, the server reading
 /// `over` where it is given and the golden views where it is not.
-fn get_over<T: DeserializeOwned>(served: &mut Served, over: Option<&dyn Views>, target: &str) -> T {
+fn get_over<T: DeserializeOwned>(
+    served: &mut Served,
+    over: Option<&dyn hive_api::server::read::Views>,
+    target: &str,
+) -> T {
     match served.answered_over(over, "GET", target, b"") {
         Answered::Whole(answer) => {
             assert_eq!(
