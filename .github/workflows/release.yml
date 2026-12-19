@@ -1,7 +1,8 @@
 # The release: the builds of the three systems from a tag, their archives, their checksums and the
 # attestation of their provenance, the install of each archive checked on fresh runners, and the
-# release on the forge once every install passed. The upgrade from the release before comes with a
-# job of its own, once a second tag exists.
+# release on the forge once every install passed. Where a tag below this one has a published
+# release, the upgrade from the highest such, the tag `from`, is checked as well, over a sample that
+# the store of that tag wrote.
 #
 # A tag v<major>.<minor>.<patch>-rc.<n> is a candidate, and a tag v<major>.<minor>.<patch> a
 # release. A tag of another form builds nothing. A run by hand builds and checks the ref that it
@@ -50,11 +51,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
-      contents: read # to check out the tag, with the history and the tags before it
+      contents: read # to check out the tag, with the history and the tags before it, and to list the published releases
     outputs:
       version: ${{ steps.version.outputs.version }}
       candidate: ${{ steps.version.outputs.candidate }}
       before: ${{ steps.version.outputs.before }}
+      from: ${{ steps.version.outputs.from }}
     steps:
       - name: Check out the tag, with the history to the tag before
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -72,11 +74,19 @@ jobs:
         uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
         with:
           tool: just@1.59.0
-      # The script takes the tag from the run, and writes the version, whether it is a candidate
-      # and the tag before where the later jobs read them.
-      - name: The version of the tag, and the tag before
+      # The script takes the tag from the run, and writes the version, whether it is a candidate,
+      # the tag before, and the tag that the upgrade starts from where the later jobs read them:
+      # the highest tag below this one with a published release, which a candidate whose run failed
+      # and a release still in draft are not.
+      - name: The version of the tag, the tag before and the release to upgrade from
         id: version
-        run: just release-version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          RELEASED_TAGS="$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 1000 \
+            --json tagName --jq ".[].tagName")"
+          export RELEASED_TAGS
+          just release-version
       - name: The notes of the release
         run: just release-notes dist/notes.md
       - name: Keep the notes
@@ -270,6 +280,115 @@ jobs:
           path: dist/release-check.json
           if-no-files-found: warn
 
+  # The sample of the upgrade: the twelve hours of the golden log ep-7, written into a home by the
+  # store of the release that the upgrade starts from, the highest tag below this one with a
+  # published release, from that tag's own checkout (crates/hive/tests/release/sample.rs), so that
+  # the repository keeps no database. One sample for each system on which the upgrade runs. Where
+  # no tag below has a published release, as for the first, no job of the upgrade runs.
+  sample:
+    name: sample (${{ matrix.runner }})
+    needs: version
+    if: needs.version.outputs.from != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, windows-2025, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read # to check out the tag `from`, whose store writes the sample
+    steps:
+      - name: Check out the tag of the release to upgrade from
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.version.outputs.from }}
+          persist-credentials: false
+      - name: Install just
+        if: runner.os != 'Windows'
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        with:
+          tool: just@1.59.0
+      - name: Install just on Windows, from its release
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tools/ci/install-just.ps1
+      - name: Install the Rust toolchain that rust-toolchain.toml names
+        run: rustup toolchain install
+      - name: Write the sample with the store of the release to upgrade from
+        run: just release-sample "$RUNNER_TEMP/sample"
+      - name: Keep the sample
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sample-${{ matrix.runner }}
+          path: ${{ runner.temp }}/sample
+          if-no-files-found: error
+
+  # The upgrade from the release before: its archive from its release on the forge, set up over
+  # the sample that its own store wrote, and the archive of this tag set up over that install
+  # (crates/hive/tests/release/upgrade.rs). Setup is green each time, the doctor is green, and the
+  # store and the views of the home are those of ep-7. The release before refuses a copy of the
+  # sample whose schema is newer than this build knows, in its daemon and in its setup. Each
+  # install lies under a prefix and a home of the check, so the job changes nothing of the user's.
+  upgrade:
+    name: upgrade (${{ matrix.runner }})
+    needs: [version, build, sample]
+    if: needs.version.outputs.from != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-24.04, ending: tar.gz }
+          - { target: x86_64-pc-windows-msvc, runner: windows-2025, ending: zip }
+          - { target: aarch64-apple-darwin, runner: macos-15, ending: tar.gz }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    permissions:
+      contents: read # to check out the tag, and to fetch the archive of the release before
+    steps:
+      - name: Check out the tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install just
+        if: runner.os != 'Windows'
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        with:
+          tool: just@1.59.0
+      - name: Install just on Windows, from its release
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tools/ci/install-just.ps1
+      - name: Install the Rust toolchain that rust-toolchain.toml names
+        run: rustup toolchain install
+      - name: Fetch the archive of this tag
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build-${{ matrix.target }}
+          path: dist/
+      - name: Fetch the sample of the release to upgrade from
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sample-${{ matrix.runner }}
+          path: ${{ runner.temp }}/sample
+      - name: Fetch the archive of the release before
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ needs.version.outputs.from }}
+          TARGET: ${{ matrix.target }}
+          ENDING: ${{ matrix.ending }}
+        run: |
+          gh release download "$BEFORE" --repo "$GITHUB_REPOSITORY" \
+            --pattern "hive-${BEFORE#v}-$TARGET.$ENDING" --dir "$RUNNER_TEMP/before"
+      - name: Upgrade from the release before over the sample
+        env:
+          ARCHIVE: ${{ github.workspace }}/dist/hive-${{ needs.version.outputs.version }}-${{ matrix.target }}.${{ matrix.ending }}
+          BEFORE: ${{ needs.version.outputs.from }}
+          TARGET: ${{ matrix.target }}
+          ENDING: ${{ matrix.ending }}
+        run: |
+          just release-upgrade "$ARCHIVE" "$RUNNER_TEMP/before/hive-${BEFORE#v}-$TARGET.$ENDING" \
+            "$RUNNER_TEMP/sample"
+
   # The release on the forge, once every install is checked (decision D8 of block B22): a
   # candidate is published as a prerelease, so that the nodes of block B25 can fetch it; a release
   # is made a draft, which the person publishes. The right to write the release reaches only this
@@ -279,8 +398,10 @@ jobs:
   # publishes nothing.
   publish:
     name: publish
-    needs: [version, sums, attest, install]
-    if: github.event_name == 'push'
+    needs: [version, sums, attest, install, upgrade]
+    # The upgrade is skipped where `from` is empty, as no tag below this one has a published
+    # release, and a skipped job lets the release through.
+    if: ${{ !cancelled() && !failure() && github.event_name == 'push' }}
     environment: release
     runs-on: ubuntu-24.04
     timeout-minutes: 10
