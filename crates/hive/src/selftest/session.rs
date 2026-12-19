@@ -24,7 +24,8 @@
 //!
 //! **The inputs** have the keys of Claude Code's own, as the cases of the fake harness of the test
 //! kit send them (`hive_testkit::fake::claude::case`), with invented values: a session id that the
-//! selftest draws, the folder `work` of the prefix, a transcript path under it that no file has, a
+//! selftest draws, a folder `session` under `work` of the prefix that the selftest never makes as
+//! the folder of the session ([`Played::cwd`]), a transcript path under `work` that no file has, a
 //! prompt id, the model `claude-selftest`, and one tool call of `Bash` with the input `true`. The test
 //! `the_inputs_of_the_session_have_the_keys_of_the_cases_of_the_kit` holds them to the kit, so that
 //! a shape that the canary changes in the kit's cases changes here in the same change.
@@ -353,7 +354,18 @@ pub struct Played {
     pub work: PathBuf,
 }
 
+/// The name of the folder of the session under `work`, which the selftest never makes.
+pub const UNMADE: &str = "session";
+
 impl Played {
+    /// The folder of the session that the inputs name: [`UNMADE`] under `work`, which no folder
+    /// is. The daemon searches for the checkout of a session only from a folder that stands
+    /// (`daemon/defined.rs`, A checkout that a session starts in), so it reads no
+    /// `.hive/project.toml` of a folder above the prefix, as it would from `work` itself.
+    pub fn cwd(&self) -> String {
+        self.work.join(UNMADE).display().to_string()
+    }
+
     /// The transcript path that the inputs name, which no file has.
     pub fn transcript(&self) -> String {
         self.work
@@ -369,7 +381,7 @@ pub fn input(point: &str, played: &Played, call: u32) -> Value {
     let mut input = json!({
         "session_id": played.session,
         "transcript_path": played.transcript(),
-        "cwd": played.work.display().to_string(),
+        "cwd": played.cwd(),
         "hook_event_name": point,
     });
     let tool_use = format!("toolu_selftest_{call:06}");
@@ -427,7 +439,7 @@ pub fn input(point: &str, played: &Played, call: u32) -> Value {
 
 /// The input of the status line in the session `played`.
 pub fn status_input(played: &Played) -> Value {
-    let work = played.work.display().to_string();
+    let work = played.cwd();
     json!({
         "session_id": played.session,
         "transcript_path": played.transcript(),
@@ -519,30 +531,10 @@ pub fn play(
     bound: Duration,
     clock: &dyn Clock,
 ) -> Result<Vec<Fired>, NotPlayable> {
-    let mut vars = children.clone();
-    for (name, value) in &settings.env {
-        vars.vars.insert(name.clone(), OsString::from(value));
-    }
+    let vars = with_env(settings, children);
     let mut fired = Vec::new();
     for point in POINTS {
-        for handler in settings.handlers(point) {
-            let own = handler.timeout.map_or(HANDLER_BOUND, Duration::from_secs);
-            let child = Child {
-                program: handler.program.clone(),
-                args: handler.args.iter().map(OsString::from).collect(),
-                folder: played.work.clone(),
-                input: line(&input(point, played, 1)),
-                bound: own.min(bound),
-            };
-            let ran = process::run(&child, &vars, clock).map_err(|error| NotPlayable::Start {
-                point: (*point).to_owned(),
-                error,
-            })?;
-            fired.push(Fired {
-                point: (*point).to_owned(),
-                ran,
-            });
-        }
+        fired.extend(fire_with(settings, played, &vars, point, 1, bound, clock)?);
         if *point == "SessionStart"
             && let Some(status) = &settings.status_line
         {
@@ -568,6 +560,63 @@ pub fn play(
                 ran,
             });
         }
+    }
+    Ok(fired)
+}
+
+/// Runs the handlers of `point` once, in their order, with the input of the call `call` of the
+/// session `played`, each bounded by the less of its own bound and `bound`, and waits for each: one
+/// point of the session, as the checks `hooks` and `restart` fire them one by one.
+pub fn fire(
+    settings: &Settings,
+    played: &Played,
+    children: &Children,
+    point: &str,
+    call: u32,
+    bound: Duration,
+    clock: &dyn Clock,
+) -> Result<Vec<Fired>, NotPlayable> {
+    let vars = with_env(settings, children);
+    fire_with(settings, played, &vars, point, call, bound, clock)
+}
+
+/// The variables of the children with those of `env` of the settings added.
+fn with_env(settings: &Settings, children: &Children) -> Children {
+    let mut vars = children.clone();
+    for (name, value) in &settings.env {
+        vars.vars.insert(name.clone(), OsString::from(value));
+    }
+    vars
+}
+
+/// [`fire`] with the variables made.
+fn fire_with(
+    settings: &Settings,
+    played: &Played,
+    vars: &Children,
+    point: &str,
+    call: u32,
+    bound: Duration,
+    clock: &dyn Clock,
+) -> Result<Vec<Fired>, NotPlayable> {
+    let mut fired = Vec::new();
+    for handler in settings.handlers(point) {
+        let own = handler.timeout.map_or(HANDLER_BOUND, Duration::from_secs);
+        let child = Child {
+            program: handler.program.clone(),
+            args: handler.args.iter().map(OsString::from).collect(),
+            folder: played.work.clone(),
+            input: line(&input(point, played, call)),
+            bound: own.min(bound),
+        };
+        let ran = process::run(&child, vars, clock).map_err(|error| NotPlayable::Start {
+            point: point.to_owned(),
+            error,
+        })?;
+        fired.push(Fired {
+            point: point.to_owned(),
+            ran,
+        });
     }
     Ok(fired)
 }
