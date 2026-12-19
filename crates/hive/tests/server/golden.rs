@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use hive_api::contract::cost::CostLine;
 use hive_api::contract::error::Problem;
+use hive_api::contract::findings::FindingView;
 use hive_api::contract::query::Day;
 use hive_api::contract::router::{RouterDecision, RouterSessionView, WorkerDecision};
 use hive_api::contract::tasks::TaskView;
@@ -19,6 +20,8 @@ use hive_api::contract::views::{
 };
 use hive_api::server::InstallationFacts;
 use hive_api::server::read::Views;
+use hive_core::actor::Actor;
+use hive_core::event::{Data, ReadEvent};
 use hive_core::id::{AgentId, ProjectId, RunId};
 use hive_core::spine::Project;
 use hive_store::contract::{Appended, MemoryStore, Position, StoreId, Writer};
@@ -112,6 +115,8 @@ pub struct Golden {
     /// The project tree of each checkpoint.
     trees: Vec<Vec<Project>>,
     positions: Vec<Option<Position>>,
+    /// The findings that stand in for those of the log, where a test gives them.
+    findings: Option<Vec<FindingView>>,
 }
 
 impl Golden {
@@ -141,7 +146,15 @@ impl Golden {
             at,
             trees,
             positions,
+            findings: None,
         }
+    }
+
+    /// The same views with `findings` in place of the findings of the log, which a test gives in
+    /// the order of the list, newest first.
+    pub fn with_findings(mut self, findings: Vec<FindingView>) -> Self {
+        self.findings = Some(findings);
+        self
     }
 
     /// The checkpoint.
@@ -305,6 +318,77 @@ impl Views for Golden {
     fn router_sessions(&self) -> Result<Vec<RouterSessionView>, Problem> {
         Ok(router_items(self.views()))
     }
+
+    /// The findings of the log as the mock of the kit makes them ([`finding_items`]), or those
+    /// that the test gave.
+    fn findings(&self) -> Vec<FindingView> {
+        self.findings.clone().unwrap_or_else(|| {
+            let after = usize::try_from(self.checkpoint().after).unwrap_or(usize::MAX);
+            finding_items(&self.log.texts[..after], &self.positions, self.views())
+        })
+    }
+}
+
+/// The list of the findings over the lines of a golden log, each with the position that the store
+/// gave it or `None` where the store kept it out, as the mock of the kit makes it: each finding
+/// of a detector that stands at the end of the lines, about a run of the views, in the words of
+/// no build (the name of its detector) and not shown, newest first by its time and then by the id
+/// of its event.
+pub fn finding_items(
+    texts: &[String],
+    positions: &[Option<Position>],
+    views: &hive_testkit::mock_api::golden::Views,
+) -> Vec<FindingView> {
+    let mut standing = BTreeMap::new();
+    for (text, _) in texts
+        .iter()
+        .zip(positions)
+        .filter(|(_, position)| position.is_some())
+    {
+        if let Ok(read) = text.parse::<ReadEvent>() {
+            standing.insert(read.id(), read);
+        }
+    }
+    let mut items: Vec<FindingView> =
+        standing
+            .into_values()
+            .filter_map(|read| {
+                let ReadEvent::Read(event) = read else {
+                    return None;
+                };
+                let (
+                    Data::AnalysisFindingRecorded(finding),
+                    Some(Actor::Rule { rule, .. }),
+                    Some(run),
+                ) = (&event.data, &event.actor, event.run)
+                else {
+                    return None;
+                };
+                let project = views
+                    .runs
+                    .iter()
+                    .find(|view| view.run.id == run)?
+                    .run
+                    .project;
+                Some(FindingView {
+                    event: event.id,
+                    at: event.at,
+                    run,
+                    project,
+                    detector: rule.clone(),
+                    about: finding.about,
+                    agent: finding.agent,
+                    session: None,
+                    subject: finding.subject.clone(),
+                    numbers: finding.numbers.clone(),
+                    rests_on: finding.rests_on,
+                    statement: rule.as_str().to_owned(),
+                    shown: false,
+                })
+            })
+            .collect();
+    items.sort_by_key(|item| core::cmp::Reverse((item.at, item.event)));
+    items
 }
 
 /// The list of the router over golden views, as the mock of the kit makes it: each session in the
