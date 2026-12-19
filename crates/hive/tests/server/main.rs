@@ -21,6 +21,7 @@ use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::live::{EventItem, EventPage};
 use hive_api::contract::query::CostQuery;
 use hive_api::contract::resource::Resource;
+use hive_api::contract::router::RouterSessionView;
 use hive_api::contract::routes::ROUTES;
 use hive_api::contract::views::{
     AccountView, ActorView, AgentView, Installation, NodeView, One, Page, PlacementView,
@@ -241,6 +242,20 @@ fn every_route_answers_the_golden_views_of_each_checkpoint() {
             }
             let placements: Page<PlacementView> = served.get("/v1/placements?limit=1000");
             assert_eq!(placements.items, views.placements, "{case}: placements");
+            let router: Page<RouterSessionView> = served.get("/v1/router/sessions?limit=1000");
+            assert_eq!(
+                router
+                    .items
+                    .iter()
+                    .map(|item| item.session)
+                    .collect::<Vec<_>>(),
+                views
+                    .sessions
+                    .iter()
+                    .map(|view| view.session.id)
+                    .collect::<Vec<_>>(),
+                "{case}: the router, one item for each session in the order of the sessions"
+            );
             let accounts: Page<AccountView> = served.get("/v1/accounts");
             assert_eq!(accounts.items, views.accounts, "{case}: accounts");
             let nodes: Page<NodeView> = served.get("/v1/nodes");
@@ -385,6 +400,7 @@ enum Listed {
     Agents,
     Sessions,
     Placements,
+    Router,
     Accounts,
     Nodes,
     Cost,
@@ -392,12 +408,13 @@ enum Listed {
 }
 
 impl Listed {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Projects,
         Self::Runs,
         Self::Agents,
         Self::Sessions,
         Self::Placements,
+        Self::Router,
         Self::Accounts,
         Self::Nodes,
         Self::Cost,
@@ -411,6 +428,7 @@ impl Listed {
             Self::Agents => "/v1/agents",
             Self::Sessions => "/v1/sessions",
             Self::Placements => "/v1/placements",
+            Self::Router => "/v1/router/sessions",
             Self::Accounts => "/v1/accounts",
             Self::Nodes => "/v1/nodes",
             Self::Cost => "/v1/cost",
@@ -421,7 +439,7 @@ impl Listed {
     fn pages(self) -> bool {
         matches!(
             self,
-            Self::Runs | Self::Agents | Self::Sessions | Self::Placements
+            Self::Runs | Self::Agents | Self::Sessions | Self::Placements | Self::Router
         )
     }
 }
@@ -684,13 +702,13 @@ fn the_store_holds_every_line_of_the_log_of_the_events_of_the_property() {
 
 /// A page token that no page of the server made, on every list that pages, and a project that
 /// names nothing on every route that takes a project: each is `400 bad_parameter`, named. A route
-/// of a resource that this build does not serve, as the router's until the join with block B19
-/// (#248), is `501 not_built` whatever its query, as the check expects of such a server. Those
-/// resources are every one that is neither served nor reserved, as the server's list of what it
-/// serves gives them, so that a resource that a contract change adds before the server serves it
-/// is held here as the router's is. The set follows `SERVES` and holds no floor of what is
-/// served: `every_route_answers_the_golden_views_of_each_checkpoint` asks every resource of
-/// `SERVES` for an answer.
+/// of a resource that this build does not serve, as the findings' until the daemon follows the
+/// findings of the analyser (#248), is `501 not_built` whatever its query, as the check expects of
+/// such a server. Those resources are every one that is neither served nor reserved, as the
+/// server's list of what it serves gives them, so that a resource that a contract change adds
+/// before the server serves it is held here as the findings' are. The set follows `SERVES` and
+/// holds no floor of what is served: `every_route_answers_the_golden_views_of_each_checkpoint`
+/// asks every resource of `SERVES` for an answer.
 #[test]
 fn a_token_that_no_page_made_and_an_unknown_project_are_refused_on_every_route() {
     let (_mock, mut served, _home) = servers(&hive_testkit::mock_api::seed::folder());

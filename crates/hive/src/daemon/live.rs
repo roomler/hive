@@ -530,6 +530,7 @@ mod tests {
                 tree: &tree,
                 projects: &[],
                 world: &world,
+                made: &hive_api::server::read::Unmade,
                 at: Timestamp::MIN,
                 activity: &unfollowed.activity,
                 decisions: &unfollowed.decisions,

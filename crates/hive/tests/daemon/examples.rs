@@ -12,9 +12,9 @@
 //! the daemon's own views, in the world of the seed (`seed_world`), whose log states the model and
 //! the account of its sessions (#269). Each run holds that the check left out exactly the resources
 //! that this build does not serve and that are not reserved, as the server's list of what it serves
-//! and the crates that the daemon names give them: the router's among them until the join with
-//! block B19 (#248). The views of the daemon's own projections are held to the golden views at
-//! every checkpoint of every golden log and of the seed
+//! and the crates that the daemon names give them: the findings' among them until the daemon
+//! follows the findings of the analyser (#248). The views of the daemon's own projections are held
+//! to the golden views at every checkpoint of every golden log and of the seed
 //! (`views_match_the_golden_views_at_every_checkpoint`).
 
 use std::io::{Read as _, Write as _};
@@ -31,6 +31,7 @@ use hive::daemon::ids::write_ids;
 use hive::daemon::listen::{Config, Started, serve, start_given};
 use hive::daemon::parts;
 use hive_api::contract::resource::Resource;
+use hive_api::contract::router::RouterSessionView;
 use hive_api::contract::tasks::TaskView;
 use hive_api::contract::views::{
     AccountView, AgentView, NodeView, Page, PlacementView, ProjectView, RunView, SessionView,
@@ -54,7 +55,7 @@ use hive_testkit::runner::process::Deadline;
 use serde::de::DeserializeOwned;
 use tokio::sync::oneshot;
 
-use crate::golden::Golden;
+use crate::golden::{Golden, router_items};
 
 /// The most that a test waits for each step: a socket and channel timeout far past what a step
 /// takes, which only a failure reaches.
@@ -250,14 +251,22 @@ fn ids_of(log: &GoldenLog, unfiled: hive_core::id::ProjectId) -> Ids {
     }
 }
 
+/// An item of the router without what the server makes of the requests of its session, its
+/// prediction and its drift, which a golden log does not give (`router_items`).
+fn of_the_log(mut item: RouterSessionView) -> RouterSessionView {
+    item.prediction = None;
+    item.drift = None;
+    item
+}
+
 /// The resources of the contract that this build does not serve and that are not reserved: those
-/// that the check leaves out of a server of this build. The router's is one until the join with
-/// block B19 (#248), and so is a resource that a contract change adds before the daemon serves
-/// it, so the set comes from what the server serves ([`SERVES`]) and from the resources of the
-/// crates that the daemon names ([`parts::serves`]), and not from a list of names. The set follows
-/// what the build serves and holds no floor of it: a build that serves one resource fewer passes
-/// here, and `every_route_answers_the_golden_views_of_each_checkpoint` in the tests of the server
-/// asks every resource of `SERVES` for an answer.
+/// that the check leaves out of a server of this build. The findings' is one until the daemon
+/// follows the findings of the analyser (#248), and so is a resource that a contract change adds
+/// before the daemon serves it, so the set comes from what the server serves ([`SERVES`]) and from
+/// the resources of the crates that the daemon names ([`parts::serves`]), and not from a list of
+/// names. The set follows what the build serves and holds no floor of it: a build that serves one
+/// resource fewer passes here, and `every_route_answers_the_golden_views_of_each_checkpoint` in
+/// the tests of the server asks every resource of `SERVES` for an answer.
 fn not_served() -> std::collections::BTreeSet<&'static str> {
     let wired: Vec<Resource> = parts::serves()
         .iter()
@@ -444,8 +453,9 @@ fn tasks_of(log: &GoldenLog, checkpoint: &Checkpoint) -> Vec<TaskView> {
 
 /// The daemon, started on its own store and its own projections at each checkpoint of each golden
 /// log of the kit, answers the golden views of the checkpoint over its socket: the projects, the
-/// runs and the agents with their counts of tasks, the sessions, the placements, the accounts with
-/// their limits, and the nodes, and the tasks as the kit reads them from the log.
+/// runs and the agents with their counts of tasks, the sessions, the placements, the list of the
+/// router as the mock makes it but for what the server makes of the requests (`of_the_log`), the
+/// accounts with their limits, and the nodes, and the tasks as the kit reads them from the log.
 /// The store of its home grows by the lines of each checkpoint while the daemon is stopped, and the
 /// daemon rebuilds its projections from it at its start, in the world of the bench and with its
 /// price table. Its node is a node of its own, which no log names (`own_ids`), so that every node
@@ -499,6 +509,12 @@ fn views_match_the_golden_views_at_every_checkpoint() {
             assert_eq!(sessions, views.sessions, "the sessions of {case}");
             let placements: Vec<PlacementView> = serving.all("/v1/placements");
             assert_eq!(placements, views.placements, "the placements of {case}");
+            let router: Vec<RouterSessionView> = serving.all("/v1/router/sessions");
+            assert_eq!(
+                router.into_iter().map(of_the_log).collect::<Vec<_>>(),
+                router_items(views),
+                "the router of {case}"
+            );
             let mut accounts: Page<AccountView> = serving.get("/v1/accounts");
             for account in &mut accounts.items {
                 for limit in &mut account.limits {

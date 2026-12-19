@@ -32,6 +32,8 @@
 //! - [`readings`]: the files of the last readings of the status line, which the start sweeps.
 //! - [`telemetry`]: the receiver of what a harness sends by OpenTelemetry.
 //! - [`live`]: the live stream on a connection.
+//! - [`router`]: the list of the router, made from the ledger of shadow mode and the projection of
+//!   cost.
 //! - [`ui`]: the web UI from inside the binary, and the dev server in the mode of development.
 //! - [`assets`]: which files of the built web UI the build embeds, and their types.
 //! - [`listen`]: the socket, the start and the clean stop.
@@ -78,6 +80,7 @@ pub mod open;
 pub mod parts;
 pub mod paths;
 pub mod readings;
+pub mod router;
 pub mod served;
 #[cfg(windows)]
 pub mod session;
