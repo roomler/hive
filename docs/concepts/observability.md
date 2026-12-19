@@ -74,7 +74,7 @@ The export is one more reader of the log. It reads with a reader of its own into
 
 ### Switching it on
 
-The export is off until the file `export.toml` stands in the home, `~/.hive/`. The daemon reads it at its start, so a change takes effect at the next start. A file that does not read keeps the export off, and the daemon says why in its log and goes on.
+The export is off until the file `export.toml` stands in the home, `~/.hive/`. The daemon reads it at its start, so a change takes effect at the next start. A file that does not read keeps the export off, and the daemon says why in its log and goes on. Where the file stands, the export runs as a part of the daemon beside the server. It takes the prices, the zone of the installation and the names of the projects and the nodes as the daemon knows them at that start, so a change of them reaches the export at the next start too. The daemon stops it before it closes its store. Under a thousand hooks a second, with every post of the export failing, the hooks are answered within the same budget as with the export off. The memory of the export grows with the log, since its projections keep every run, agent, session and step that it has read, and while the collector cannot be reached it grows with the outage too, by every run that waits to be sent. A pass that tries again after an outage builds the spans and the bodies of every run that is due before its first post, so the peak of that pass grows with the length of the outage. A bound on this memory comes later, in the name of block B21.
 
 ```
 endpoint = "http://127.0.0.1:4318"

@@ -43,6 +43,34 @@
 //! reflect, so the views have taken every event of the run. The daemon then ends by itself. The
 //! test holds all of it on every system and every runner.
 //!
+//! # With the export on
+//!
+//! A second test runs the same load with the export of telemetry on (`export.rs` of the daemon)
+//! and its endpoint unreachable: `export.toml` in the home names a port of the loopback address
+//! on which the test holds a socket that does not listen, so no post reaches anything, no other
+//! test takes the port, and nothing of the test calls the network. Its answers hold the same
+//! budget and its run the same time as those of the first test, in the same binary and by the same
+//! rule, so the ingest goes on at its rate while every post of the export fails: the export reads
+//! the log on a reader and a thread of its own, and nothing of the ingest waits for it.
+//!
+//! How a post fails there differs by system. Linux and Windows refuse a connection to a socket
+//! that is bound and does not listen. macOS drops it unanswered, as it drops every segment to a
+//! socket in that state, so the connection waits for the bound of a connection of the export,
+//! [`CONNECT`], five seconds, and the post fails then. A collector that begins to listen while a
+//! connection waits takes it at the next try of the system, and the post is taken. So the collector
+//! of the test listens only once the daemon has said that the export is behind, which it says
+//! within [`WAIT`] on every system: a collector that listened at the end of the load would take on
+//! macOS the first post, still waiting on its connection, and the export would never have been
+//! behind. The test reads what the daemon says from its standard error, which the kit writes to the
+//! file [`ERRORS`] of its home, while it runs.
+//!
+//! Once the load and its checks are done and the export is behind, a collector of the test listens
+//! on that socket, and every run of the load reaches it within twice the time for which the
+//! endpoint was unreachable and [`CAUGHT_UP`] beside: the export catches up. The export waits after
+//! each post that was not taken twice as long as the last time, from a second, so the post after
+//! the last wait comes within about as long again as the endpoint was unreachable. The minute of
+//! the nightly lane of budgets (block B23) may run this test longer too.
+//!
 //! # The budget, the machine and the disk
 //!
 //! The budget is the daemon's: 50 ms at the 99th percentile, and the whole run within its ten
@@ -104,12 +132,13 @@
 //! tests of the daemon, is no failure of the daemon. Run it alone to judge it: under nextest, or
 //! as `cargo test -p hive --test daemon load::`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
+use std::process::Command;
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -117,13 +146,19 @@ use std::time::Duration;
 use hive::daemon::sources::pause;
 use hive::daemon::spool;
 use hive::daemon::stamp::{SEED_BYTES, STAMP, Stamp};
+use hive_api::export::otlp::http::CONNECT;
 use hive_core::time::Timestamp;
+use hive_testkit::runner::play::HOME_VAR;
 use hive_testkit::runner::process::{Deadline, Ended};
 use hive_testkit::runner::server::{Daemon, Server};
+use socket2::{Domain, Protocol, Socket, Type};
 
+use super::collector::Collector;
 use super::live::every_event_in_order;
 
-/// The wait of each step: the start and the stop of the daemon, and each read of a socket.
+/// The wait of each step: the start and the stop of the daemon, each read of a socket, and the
+/// wait until the daemon says that the export is behind, which holds the bound of a connection of
+/// the export, [`CONNECT`], six times over.
 const WAIT: Duration = Duration::from_secs(30);
 
 /// The hooks a second that the daemon answers, as the plan of the block asks.
@@ -198,6 +233,24 @@ const RUNNER_ENVIRONMENT: &str = "RUNNER_ENVIRONMENT";
 
 /// The value of [`RUNNER_ENVIRONMENT`] on a runner that GitHub hosts.
 const GITHUB_HOSTED: &str = "github-hosted";
+
+/// What the wait for every run of the load to reach the collector, once it listens, may take beside
+/// twice the time for which the endpoint was unreachable: the posts of the runs (the module doc).
+const CAUGHT_UP: Duration = Duration::from_secs(30);
+
+/// What the daemon says where a post of the export was not taken, and what the second test waits
+/// for before its collector listens (the module doc).
+const BEHIND: &str = "the export is behind";
+
+/// The file of the home of the daemon of a play to which the kit writes its standard error.
+const ERRORS: &str = "daemon.err";
+
+/// The settings of the export of the second test, which name the port of the endpoint: a run is
+/// sent once it has been still for a second, and the first send of a run that Hive opened around a
+/// session waits a second at most for its lineage.
+fn export_settings(port: u16) -> String {
+    format!("endpoint = \"http://127.0.0.1:{port}\"\nsettle = 1\ninterval = 1\nlate = 1\n")
+}
 
 /// What the test does with the budget of the answers and with the time of the run.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -583,12 +636,128 @@ struct Floored {
     refused: Vec<u16>,
 }
 
+/// What the load of one test saw before its daemon stops.
+struct Loaded {
+    /// What the test does with the budget of the answers and with the time of the run.
+    budget: Budget,
+    /// The numbers of the run, which the test says.
+    numbers: String,
+    /// How many answers came late, and why.
+    lateness: String,
+    /// The answers that came late.
+    over: usize,
+    /// The answers.
+    answered: usize,
+    /// Whether the run took no more than its seconds.
+    within: bool,
+    /// The time of the run.
+    run: Duration,
+    /// The runs of the log, by their ids.
+    runs: BTreeSet<String>,
+}
+
 /// A thousand hooks a second, every hook answered and in the log once on every machine, and each
 /// answered within the budget of the shim, held beyond the machine and the disk below the home,
 /// but on a runner hosted by GitHub, which prints the numbers alone. It runs alone, as the
 /// module doc says, since the budget is a time on the real clock.
 #[test]
 fn a_thousand_hooks_a_second_are_answered_within_the_budget_of_the_shim() {
+    let mut daemon = Daemon::start(Path::new(env!("CARGO_BIN_EXE_hive")), WAIT)
+        .unwrap_or_else(|why| panic!("the daemon does not start: {why}"));
+    let loaded = load(&daemon);
+    stopped_within_the_budget(&mut daemon, &loaded);
+}
+
+/// The same load with the export on and its endpoint unreachable holds the same budget, and every
+/// run of the load reaches the collector once it listens (the module doc, With the export on).
+#[test]
+fn with_the_export_on_and_its_endpoint_unreachable_the_load_holds_the_same_budget_and_every_run_reaches_the_collector_later()
+ {
+    // A port of the loopback address that nothing listens on: the test holds a socket bound to it
+    // that does not listen, so a connection to it fails, at once or at the bound of a connection
+    // as the system has it (the module doc), and no other test takes the port, until the collector
+    // listens on that same socket.
+    let held = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))
+        .and_then(|socket| {
+            socket.bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())?;
+            Ok(socket)
+        })
+        .unwrap_or_else(|why| panic!("a port of the loopback address: {why}"));
+    let port = held
+        .local_addr()
+        .ok()
+        .and_then(|address| address.as_socket())
+        .unwrap_or_else(|| panic!("the address of the held port"))
+        .port();
+    let unreachable = Span::within(RUN_MOST);
+    let mut daemon = Daemon::start_with(WAIT, |home| {
+        fs::write(home.join("export.toml"), export_settings(port))
+            .unwrap_or_else(|why| panic!("the settings of the export are written: {why}"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hive"));
+        command
+            .args(["daemon", "--until-stdin-ends"])
+            .env(HOME_VAR, home);
+        command
+    })
+    .unwrap_or_else(|why| panic!("the daemon does not start: {why}"));
+    let loaded = load(&daemon);
+    // The collector listens only once the export is behind (the module doc).
+    let behind = said_behind(&daemon).unwrap_or_else(|errors| {
+        panic!(
+            "the daemon says within {WAIT:?} that the export is behind, as it says on every system within {CONNECT:?} of a post that waits on its connection, while its endpoint does not listen: {errors}"
+        )
+    });
+    let behind_after = unreachable.took();
+    held.listen(128)
+        .unwrap_or_else(|why| panic!("the collector listens on the port {port}: {why}"));
+    let collector = Collector::on(TcpListener::from(held));
+    let bound = unreachable.took() * 2 + CAUGHT_UP;
+    let missing = collector.until_every_run(&loaded.runs, bound);
+    assert!(
+        missing.is_empty(),
+        "every run of the load reaches the collector within {bound:?} of its start: {} of {} did not, {:?} among them; {}",
+        missing.len(),
+        loaded.runs.len(),
+        missing.iter().take(3).collect::<Vec<_>>(),
+        loaded.numbers
+    );
+    let caught_up = unreachable.took().saturating_sub(behind_after);
+    drop(collector);
+    println!(
+        "the daemon had said that the export was behind by {:.1} s after its start, before the collector listened, in the line {behind:?}; every run then reached the collector within {:.1} s",
+        behind_after.as_secs_f64(),
+        caught_up.as_secs_f64()
+    );
+    let errors = stopped_within_the_budget(&mut daemon, &loaded);
+    let on = format!("the export sends traces and metrics to http://127.0.0.1:{port}");
+    assert!(
+        errors.contains(&on) && errors.contains(&behind),
+        "the daemon says that the export is on and was behind: {errors}"
+    );
+}
+
+/// The line in which `daemon` says that its export is behind, once its standard error holds it
+/// within [`WAIT`], or what its standard error held at that bound. A line counts once its end is
+/// written, so a line that is still being written is read again at the next look.
+fn said_behind(daemon: &Daemon) -> Result<String, String> {
+    let deadline = Deadline::after(WAIT);
+    loop {
+        let errors = fs::read_to_string(daemon.home().join(ERRORS)).unwrap_or_default();
+        if let Some(line) = errors
+            .split_inclusive('\n')
+            .find(|line| line.ends_with('\n') && line.contains(BEHIND))
+        {
+            return Ok(line.trim_end().to_owned());
+        }
+        if deadline.passed() {
+            return Err(errors);
+        }
+        pause(Duration::from_millis(20));
+    }
+}
+
+/// Runs the load on `daemon` and holds what holds on every machine, up to the stop of the daemon.
+fn load(daemon: &Daemon) -> Loaded {
     // Read once, here. On a runner hosted by GitHub the answers waited on the durable commit of the
     // store on that runner's disk: SQLite's automatic checkpoint, which a commit of the store's
     // writer ran and which synced the database file, and syncs of the journal that stalled, each up
@@ -599,8 +768,6 @@ fn a_thousand_hooks_a_second_are_answered_within_the_budget_of_the_shim() {
     // nights before, and the real nodes (block B25) hold it as it is. Everything else holds there
     // as everywhere.
     let budget = Budget::on(std::env::var(RUNNER_ENVIRONMENT).ok().as_deref());
-    let mut daemon = Daemon::start(Path::new(env!("CARGO_BIN_EXE_hive")), WAIT)
-        .unwrap_or_else(|why| panic!("the daemon does not start: {why}"));
     let (address, token) = (daemon.address(), daemon.token());
     // The disk below the home, before the run: an answer waits on its flush.
     let flushed = Spread::of(flushes(daemon.home()));
@@ -779,16 +946,23 @@ fn a_thousand_hooks_a_second_are_answered_within_the_budget_of_the_shim() {
         "the passes of the drain empty the spool within {WAIT:?}: {left:?} hooks left; {numbers}"
     );
     let mut held = Held::default();
+    // The runs of the log, which the export sends.
+    let mut runs = BTreeSet::new();
     // The place in the log of the end of each session, and of the stop of each worker, and the
     // harness's id of each session by the id of the session in the envelope.
     let (mut ended_at, mut stopped_at, mut harness_ids) =
         (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
-    for (at, item) in every_event_in_order(&daemon).iter().enumerate() {
+    for (at, item) in every_event_in_order(daemon).iter().enumerate() {
         let event = &item["event"];
         let worker = event["data"]["worker"]["harness_id"]
             .as_str()
             .map(str::to_owned);
         match (event["kind"].as_str(), worker) {
+            (Some("run.started"), _) => {
+                if let Some(run) = event["run"].as_str() {
+                    runs.insert(run.to_owned());
+                }
+            }
             (Some("session.started"), _) => {
                 let session = event["data"]["harness_id"].as_str().unwrap_or_default();
                 count(&mut held.sessions, session.to_owned());
@@ -850,6 +1024,32 @@ fn a_thousand_hooks_a_second_are_answered_within_the_budget_of_the_shim() {
         "the stop kept in the spool comes before the end of its session in the log, but not in {} of {kept_stops} sessions: {after_the_end:?}; {numbers}",
         after_the_end.len()
     );
+    Loaded {
+        budget,
+        numbers,
+        lateness,
+        over,
+        answered,
+        within,
+        run,
+        runs,
+    }
+}
+
+/// Stops `daemon`, which ends by itself, and holds the budget of `loaded` where the module doc
+/// says. It gives the standard error of the daemon.
+fn stopped_within_the_budget(daemon: &mut Daemon, loaded: &Loaded) -> String {
+    let Loaded {
+        budget,
+        numbers,
+        lateness,
+        over,
+        answered,
+        within,
+        run,
+        ..
+    } = loaded;
+    let (over, answered, within, run) = (*over, *answered, *within, *run);
     let stopped = daemon
         .stop(WAIT)
         .unwrap_or_else(|why| panic!("the daemon does not stop: {why}"));
@@ -880,6 +1080,7 @@ fn a_thousand_hooks_a_second_are_answered_within_the_budget_of_the_shim() {
             run.as_secs_f64()
         ),
     }
+    stopped.errors
 }
 
 /// The rule of the budget beyond the machine and the disk, on times given by hand: a machine whose

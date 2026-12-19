@@ -47,6 +47,8 @@
 //!   resources of the API.
 //! - [`served`]: what a crate that serves a resource is given, the commands that it runs on the
 //!   writer of the store, answered `202` once they are kept, and the writer of the parts.
+//! - [`export`]: the export of telemetry, a part of the daemon that `export.toml` in the home
+//!   switches on.
 //!
 //! `hive daemon` runs in the foreground: it serves until it is interrupted, or with
 //! `--until-stdin-ends` until its standard input ends, which is how a program that started it
@@ -59,6 +61,7 @@ pub mod command;
 pub mod defined;
 pub mod diagnostics;
 pub mod ends;
+pub mod export;
 pub mod home;
 pub mod hook_key;
 pub mod hub;
