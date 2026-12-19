@@ -36,6 +36,7 @@ tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
 hive-core = { path = "../hive-core", features = ["testing"] }
+hive-store = { path = "../hive-store", features = ["suite"] }
 hive-testkit = { path = "../hive-testkit" }
 hive-vault = { path = "../hive-vault", features = ["testing"] }
 portable-pty.workspace = true
