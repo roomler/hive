@@ -563,4 +563,26 @@ mod tests {
             "a lifetime with nothing left leaves the map"
         );
     }
+
+    /// A group with a lifetime of the cache that it wrote nothing with adds no entry for it, so
+    /// that a sum holds no lifetime with nothing written, as its doc says.
+    #[test]
+    fn a_group_with_a_zero_cache_write_adds_no_lifetime() {
+        let five = 300_000;
+        let zero = Tokens {
+            input: 7,
+            cache_write: [(lifetime(five), 0)].into(),
+            ..Tokens::default()
+        };
+        let mut sum = Tokens::default();
+        sum.add(&zero);
+        assert_eq!(
+            sum,
+            Tokens {
+                input: 7,
+                ..Tokens::default()
+            },
+            "a lifetime with nothing written stays out of the sum: Tokens::add in crates/hive-store/src/projections/cost/amounts.rs"
+        );
+    }
 }

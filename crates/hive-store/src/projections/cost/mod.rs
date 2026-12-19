@@ -28,6 +28,10 @@
 //! its event is counted as a difference. A `refused` is a marker beside its `completed`, and counts
 //! nothing.
 //!
+//! What it keeps is parted by session ([`Parted`]): what each event gave is kept under the
+//! session of the event, so a group of runs that folds takes its sessions with every request,
+//! report and fallback of theirs (`docs/concepts/storage.md`, retention).
+//!
 //! It keeps besides every reading of the status of a session (`session.status_read`), by session
 //! and point ([`status`]). A session that has requests of its own takes its cost, its cache and its
 //! context from them alone. A session that has none, as one started by hand that no source reports
@@ -67,7 +71,7 @@ pub mod spine;
 pub mod status;
 
 use core::ops::Bound;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hive_core::cost::{Billing, CostError, Money, PriceTable, TokenCounts};
 use hive_core::event::model_request::{self, ReportOn};
@@ -81,6 +85,7 @@ use self::amounts::{Amounts, Beside};
 use self::day::{Day, Zone};
 use self::report::Precedence;
 use crate::contract::{Projection, Reads, Stored};
+use crate::log::fold::{Group, Key, Parted};
 use crate::projections::cache::clock::{Clock, step};
 
 /// Where an event stands among the events of its session: its time, and then its id.
@@ -330,6 +335,17 @@ impl Family {
     }
 }
 
+/// How much a projection holds, as counts and not bytes, so that no bound depends on an allocator.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Kept {
+    /// The sessions.
+    pub sessions: usize,
+    /// The events, by their id.
+    pub events: usize,
+    /// The events that a report is about, and the other facts kept by an event or a key.
+    pub reports: usize,
+}
+
 /// What the projection took of one event, kept by the id of the event, so that it can take it
 /// back where the event comes again.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -340,14 +356,16 @@ enum Held {
     Compaction(SessionId, Point),
     /// A `session.status_read`, in its session at its point.
     Status(SessionId, Point),
-    /// A `failed`, a `retried` or a `refused`, of which the projection keeps the kind alone.
-    Kind(Family),
-    /// A `fell_back` at its point, with its session and the harness's id of the request where it
+    /// A `failed`, a `retried` or a `refused` in its session, of which the projection keeps the
+    /// kind alone.
+    Kind(SessionId, Family),
+    /// A `fell_back` in its session at its point, with the harness's id of the request where it
     /// names one.
-    FellBack(Option<(SessionId, ExternalId)>, Point),
-    /// A report: the event it is about, the kind it is on, and where it stands among the reports
-    /// of that event.
+    FellBack(SessionId, Option<ExternalId>, Point),
+    /// A report in its session: the event it is about, the kind it is on, and where it stands
+    /// among the reports of that event.
     Report {
+        session: SessionId,
         about: Uuid,
         on: Family,
         precedence: Precedence,
@@ -359,9 +377,21 @@ impl Held {
     fn family(&self) -> Option<Family> {
         match self {
             Self::Request(..) => Some(Family::Completed),
-            Self::Kind(family) => Some(*family),
+            Self::Kind(_, family) => Some(*family),
             Self::FellBack(..) => Some(Family::FellBack),
             Self::Compaction(..) | Self::Status(..) | Self::Report { .. } => None,
+        }
+    }
+
+    /// The session of the event: every kind that the projection reads sits in a session.
+    fn session(&self) -> SessionId {
+        match self {
+            Self::Request(session, _)
+            | Self::Compaction(session, _)
+            | Self::Status(session, _)
+            | Self::Kind(session, _)
+            | Self::FellBack(session, ..)
+            | Self::Report { session, .. } => *session,
         }
     }
 }
@@ -394,6 +424,9 @@ pub struct Cost {
     readings: BTreeMap<SessionId, BTreeMap<Point, status::Status>>,
     /// What each event that it took gave, by the id of the event.
     held: BTreeMap<Uuid, Held>,
+    /// The ids of the events that `held` keeps, by the session of each: what goes with a session
+    /// when its group folds.
+    of_session: BTreeMap<SessionId, BTreeSet<Uuid>>,
     /// The harness's figure of the cost of each request, by the id of the request's event, from
     /// every report that states one, kept whether or not the request came.
     figures: BTreeMap<Uuid, BTreeMap<Precedence, Money>>,
@@ -414,6 +447,7 @@ impl Cost {
             sessions: BTreeMap::new(),
             readings: BTreeMap::new(),
             held: BTreeMap::new(),
+            of_session: BTreeMap::new(),
             figures: BTreeMap::new(),
             asked: BTreeMap::new(),
             fell_back: BTreeMap::new(),
@@ -547,7 +581,16 @@ impl Cost {
         let point = (at, unread.id());
         let request = Request::unread(at, unread.agent(), unread.turn(), &self.zone);
         self.take_request(point, session, request);
-        self.held.insert(unread.id(), Held::Request(session, point));
+        self.hold(unread.id(), Held::Request(session, point));
+    }
+
+    /// Keeps what an event gave, by its id and under its session.
+    fn hold(&mut self, id: Uuid, held: Held) {
+        self.of_session
+            .entry(held.session())
+            .or_default()
+            .insert(id);
+        self.held.insert(id, held);
     }
 
     /// Moves a held request between the sums of `Beside`, where the harness's figure of it that
@@ -594,6 +637,13 @@ impl Cost {
         let Some(held) = self.held.remove(&id) else {
             return false;
         };
+        let session = held.session();
+        if let Some(ids) = self.of_session.get_mut(&session) {
+            ids.remove(&id);
+            if ids.is_empty() {
+                self.of_session.remove(&session);
+            }
+        }
         match held {
             Held::Request(session, point) => {
                 let figure = self.figure(id);
@@ -616,9 +666,9 @@ impl Cost {
                     }
                 }
             }
-            Held::Kind(_) => {}
-            Held::FellBack(key, point) => {
-                if let Some(key) = key
+            Held::Kind(..) => {}
+            Held::FellBack(session, harness_id, point) => {
+                if let Some(key) = harness_id.map(|harness_id| (session, harness_id))
                     && let Some(from) = self.fell_back.get_mut(&key)
                 {
                     from.remove(&point);
@@ -637,6 +687,62 @@ impl Cost {
             }
         }
         true
+    }
+}
+
+impl Cost {
+    /// Forgets the sessions of a group that folded: their chains, their readings, what each of
+    /// their events gave, the reports in them and the fallbacks of their requests. A report of a
+    /// forgotten session about a request of a session that stands is taken back from it as the
+    /// report would be.
+    fn forget_sessions(&mut self, sessions: &BTreeSet<SessionId>) {
+        let mut reports = Vec::new();
+        for session in sessions {
+            self.sessions.remove(session);
+            self.readings.remove(session);
+            for id in self.of_session.remove(session).unwrap_or_default() {
+                match self.held.remove(&id) {
+                    Some(Held::FellBack(session, Some(harness_id), _)) => {
+                        self.fell_back.remove(&(session, harness_id));
+                    }
+                    Some(Held::Report {
+                        about, precedence, ..
+                    }) => reports.push((about, precedence)),
+                    _ => {}
+                }
+            }
+        }
+        for (about, precedence) in reports {
+            let before = self.figure(about);
+            take_fact(&mut self.figures, about, &precedence);
+            take_fact(&mut self.asked, about, &precedence);
+            self.refigure(about, before);
+        }
+    }
+
+    /// How much the projection holds: the sessions, their readings of a status, the events by
+    /// their id, and the requests that a report gives a figure or a model asked for.
+    pub fn kept(&self) -> Kept {
+        Kept {
+            sessions: self.of_session.len(),
+            events: self.held.len(),
+            reports: self.figures.len() + self.asked.len() + self.fell_back.len(),
+        }
+    }
+}
+
+impl Parted for Cost {
+    /// Forgets the sessions of the group, with what each of their events gave.
+    fn forget(&mut self, group: &Group) {
+        self.forget_sessions(&group.sessions);
+    }
+
+    /// Whether it holds a session. It keeps nothing by a run, an agent or a harness id of its own.
+    fn holds(&self, key: &Key) -> bool {
+        match key {
+            Key::Session(session) => self.of_session.contains_key(session),
+            _ => false,
+        }
     }
 }
 
@@ -664,12 +770,14 @@ impl Projection for Cost {
                 return;
             }
         };
+        // Every kind that the projection reads sits in a session, and reading holds an event to
+        // the depth of its kind.
+        let Some(session) = event.session else {
+            return;
+        };
         let point = (event.at, id);
         let held = match &event.data {
             Data::ModelRequestCompleted(data) => {
-                let Some(session) = event.session else {
-                    return;
-                };
                 let request = Request {
                     harness_id: data.harness_id.clone(),
                     agent: event.agent,
@@ -688,18 +796,17 @@ impl Projection for Cost {
                 self.take_request(point, session, request);
                 Held::Request(session, point)
             }
-            Data::ModelRequestFailed(_) => Held::Kind(Family::Failed),
-            Data::ModelRequestRetried(_) => Held::Kind(Family::Retried),
-            Data::ModelRequestRefused(_) => Held::Kind(Family::Refused),
+            Data::ModelRequestFailed(_) => Held::Kind(session, Family::Failed),
+            Data::ModelRequestRetried(_) => Held::Kind(session, Family::Retried),
+            Data::ModelRequestRefused(_) => Held::Kind(session, Family::Refused),
             Data::ModelRequestFellBack(data) => {
-                let key = event.session.zip(data.harness_id.clone());
-                if let Some(key) = &key {
+                if let Some(harness_id) = &data.harness_id {
                     self.fell_back
-                        .entry(key.clone())
+                        .entry((session, harness_id.clone()))
                         .or_default()
                         .insert(point, data.from.clone());
                 }
-                Held::FellBack(key, point)
+                Held::FellBack(session, data.harness_id.clone(), point)
             }
             Data::ModelRequestReported(data) => {
                 let about = Uuid::from_bytes(*data.about.as_bytes());
@@ -726,15 +833,13 @@ impl Projection for Cost {
                     self.refigure(about, before);
                 }
                 Held::Report {
+                    session,
                     about,
                     on: Family::on(&data.on),
                     precedence,
                 }
             }
             Data::SessionCompacted(data) => {
-                let Some(session) = event.session else {
-                    return;
-                };
                 self.sessions
                     .entry(session)
                     .or_default()
@@ -743,9 +848,6 @@ impl Projection for Cost {
                 Held::Compaction(session, point)
             }
             Data::SessionStatusRead(data) => {
-                let Some(session) = event.session else {
-                    return;
-                };
                 self.readings.entry(session).or_default().insert(
                     point,
                     status::Status {
@@ -757,7 +859,7 @@ impl Projection for Cost {
             }
             _ => return,
         };
-        self.held.insert(id, held);
+        self.hold(id, held);
     }
 
     fn replace(&mut self, stored: &Stored) -> bool {
@@ -773,6 +875,7 @@ impl Projection for Cost {
         self.sessions.clear();
         self.readings.clear();
         self.held.clear();
+        self.of_session.clear();
         self.figures.clear();
         self.asked.clear();
         self.fell_back.clear();
@@ -2074,5 +2177,75 @@ mod tests {
             prop_assert_eq!(consumed(&parts), consumed(&whole));
             prop_assert_eq!(whole.requests, u64::try_from(requests.len()).expect("a count"));
         }
+    }
+
+    /// A fold forgets the sessions of its group, with every request, compaction, failure,
+    /// fallback, report and reading of a status of theirs and the figure and the model asked that a
+    /// report gives, leaves the sessions that stand as they are, and a group that comes back makes
+    /// the projection what it would be had it never folded.
+    #[test]
+    fn a_fold_forgets_the_sessions_of_its_group_and_they_come_back_whole() {
+        let mut log = Log::new();
+        let stands = Place::of(2, 2, 2);
+        let other = log.request(0, stands, "model-a", tokens(5, 5, 0, &[]), Some("req-9"));
+        log.report(
+            1,
+            Source::Hook,
+            stands,
+            other,
+            on_completed(Some("model-a"), Some(9)),
+        );
+        let read = |micros| hive_core::event::session::StatusRead {
+            harness_cost: Some(money(micros)),
+            ..status::tests::nothing()
+        };
+        status::tests::status(&mut log, 2, stands, read(11_000));
+        let standing = log.texts.len();
+        let place = Place::of(1, 1, 1);
+        let fell = log.request(0, place, "model-b", tokens(1, 1, 0, &[]), Some("req-1"));
+        log.request(
+            1,
+            place,
+            "model-a",
+            tokens(1, 1, 0, &[(5, FIVE_MINUTES)]),
+            Some("req-2"),
+        );
+        log.fell_back(0, place, "req-1", ("model-a", "model-b"));
+        log.failed(2, place, "req-3");
+        log.compacted(3, place, Some(10));
+        log.report(
+            4,
+            Source::Hook,
+            place,
+            fell,
+            on_completed(Some("model-c"), Some(7)),
+        );
+        status::tests::status(&mut log, 5, place, read(13_000));
+        let full = cost(&log.texts);
+        assert!(
+            full.readings.contains_key(&session_id(1)),
+            "the reading is held"
+        );
+        let mut folded = full.clone();
+        let mut group = Group::of(run_id(1));
+        group.sessions.insert(session_id(1));
+        assert!(folded.holds(&Key::Session(session_id(1))));
+        folded.forget(&group);
+        assert!(!folded.holds(&Key::Session(session_id(1))));
+        assert_eq!(
+            folded,
+            cost(&log.texts[..standing]),
+            "the group leaves memory and the session that stands stays: Cost::forget_sessions"
+        );
+        assert_eq!(folded.kept(), cost(&log.texts[..standing]).kept());
+        assert!(folded.kept().events < full.kept().events);
+        let page = stored(&log.texts[standing..])
+            .reader()
+            .read(&Scope::All, None, NonZeroUsize::MIN.saturating_add(99))
+            .expect("the store in memory reads");
+        for event in page.entries.iter().filter_map(Entry::event) {
+            folded.apply(event);
+        }
+        assert_eq!(folded, full, "the group comes back whole");
     }
 }

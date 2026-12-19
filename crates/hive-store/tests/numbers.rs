@@ -10,6 +10,7 @@ mod numbers {
     pub mod cache;
     pub mod cards;
     pub mod cost;
+    pub mod fold;
     pub mod limits;
     pub mod pricing;
     pub mod tasks;
