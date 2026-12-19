@@ -437,11 +437,11 @@ impl<F: Feed> futures_core::Stream for Body<F> {
     }
 }
 
-/// The answer `200` of a stream, with the header of its proof where the request had a nonce, and
-/// its frames as its body.
-pub fn response<F: Feed>(live: Live<F>, proof: Option<(&str, String)>) -> Response {
+/// The answer `200` of a stream, with its frames as its body. The handler of the daemon adds the
+/// header of its proof where the request had a nonce (`listen.rs`).
+pub fn response<F: Feed>(live: Live<F>) -> Response {
     let mut built = Response::builder().status(StatusCode::OK);
-    for (name, value) in headers(200, &[]).iter().chain(&proof) {
+    for (name, value) in &headers(200, &[]) {
         built = built.header(*name, value);
     }
     built = built.header("Content-Type", CONTENT_TYPE);
