@@ -30,6 +30,19 @@
 //! written, but the helper, whose event the daemon wrote before the helper reads. No other
 //! function gives a value, no error and no event holds one, nothing of a value is written to a
 //! file of the folder, and the vault writes no log.
+//!
+//! # The matcher
+//!
+//! An add takes the prints of a guarded value ([`Known::prints_of`]) before the value is wiped,
+//! under the key of the matcher, which it reads outside the lock as it reads the store, and makes
+//! where the vault holds no prints yet. Under the lock it writes them into `known.json`, beside
+//! the id of their key, and the record says that the value is seen. [`Vault::matcher`] makes the
+//! matcher of the prints, and fails closed: it makes none where the key is missing, where the
+//! prints were taken under another key, or where a guarded value of the node has no prints, and
+//! the sanitizer then holds back every text, as it does whenever the matcher cannot run, until
+//! [`Vault::check`] has made the prints again. The daemon is to make its matcher again from the
+//! files after each command of `secrets` that it takes, before it delivers; that part is later
+//! work of this block, in `b29-join`.
 
 use std::io;
 use std::path::PathBuf;
@@ -41,14 +54,16 @@ use hive_core::event::{Data, Event, EventError, EventFields, EventId, Source};
 use hive_core::handle::{Handle, Scope};
 use hive_core::id::NodeId;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::backends::file::FileStore;
-use crate::backends::{Backend, BackendError, BackendKind, Backends, MOST, Secret};
+use crate::backends::{Backend, BackendError, BackendKind, Backends, MATCHER_KEY, MOST, Secret};
 use crate::deliver::{
     Ask, Delivered, Environment, Grant, GrantId, GrantToken, SHORTEST, VariableName, same_tag,
 };
 use crate::folder::{Files, Folder, Keys, LockError, VaultLock};
 use crate::handles::{Book, BookError, EntryName, Mark, Record, VaultId};
+use crate::matcher::{Known, MatchKey, Matcher, Print};
 use crate::scope::{UseOf, allows};
 
 #[cfg(test)]
@@ -141,6 +156,31 @@ pub enum VaultError {
     NoEntropy,
     /// A folder of the vault is another user's, or another user may change it.
     Folder(&'static str),
+    /// The vault makes no matcher, or takes no prints, as the words say: the key of the matcher is
+    /// missing, the prints were taken under another key, or a guarded value has none. `hive
+    /// secrets check` makes them again.
+    Matcher(&'static str),
+}
+
+/// The words of [`VaultError::Matcher`] where the key of the matcher is missing.
+const MISSING_KEY: &str = "the key of the matcher is missing";
+
+/// The words of [`VaultError::Matcher`] where the prints were taken under another key.
+const ANOTHER_KEY: &str = "the fingerprints were taken under another key";
+
+/// The words of [`VaultError::Matcher`] where a guarded value has no prints.
+const UNPRINTED: &str = "a guarded value has no fingerprints";
+
+/// The words of [`VaultError::Matcher`] where `known.json` does not read.
+const UNREAD: &str = "the fingerprints do not read";
+
+/// What [`Vault::check`] found of the value of one guarded handle.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Checked {
+    /// The handle.
+    pub handle: Handle,
+    /// `Ok` where the value read and its prints were taken, or why not.
+    pub read: Result<(), VaultError>,
 }
 
 impl From<BackendError> for VaultError {
@@ -202,9 +242,10 @@ impl Vault {
     /// encrypted files or any folder under it, that another user owns or that another may change
     /// is refused ([`VaultError::Folder`]): such a user could remove a file, put back an older one,
     /// as a grant from before its revoke, or move the encrypted file of one handle onto the name of
-    /// another, whose scope would then give the first value. Checking the folders of the files once
-    /// at the opening is enough: only their owner adds a folder under a folder that holds, and the
-    /// vault makes each for its user alone.
+    /// another, whose scope would then give the first value. So is a link under the folder of
+    /// encrypted files, which the reads would follow into a folder that is not checked. Checking
+    /// the folders of the files once at the opening is enough: only their owner adds a folder or a
+    /// link under a folder that holds, and the vault makes each folder for its user alone.
     pub fn open(opening: Opening) -> Result<Self, VaultError> {
         let folder = Folder::at(opening.folder);
         opening.files.folder(folder.root())?;
@@ -268,23 +309,28 @@ impl Vault {
         Ok(self.book()?.get(handle).cloned())
     }
 
-    /// Stores the value of a new handle in its backend, and then its record. A value too short to
-    /// be guarded is stored with the delivery `brokered`, and the record says [`Guard::TooShort`];
-    /// asked for another delivery, it is refused with [`VaultError::TooShort`]. A value for the
-    /// environment or the helper is UTF-8 with no NUL. The value is wiped when this returns.
+    /// Stores the value of a new handle in its backend, and then its prints and its record. A value
+    /// too short to be guarded is stored with the delivery `brokered`, and the record says
+    /// [`Guard::TooShort`]; asked for another delivery, it is refused with
+    /// [`VaultError::TooShort`]. A value for the environment or the helper is UTF-8 with no NUL. A
+    /// guarded value is stored with its prints alone: where the key of the matcher does not read,
+    /// or the prints of the vault were taken under another key, the add is refused. The value is
+    /// wiped when this returns.
     ///
     /// No lock is held while the store is written, as a store may ask the person first, and a lock
     /// held for as long as the person takes would stall every admit and revoke of the vault. So the
-    /// value goes into an entry under a fresh [`Mark`] that no other add names, and only then is
-    /// the lock taken, the handle found still free and the record written. An add that finds the
+    /// value goes into an entry under a fresh [`Mark`] that no other add names, its prints are
+    /// taken under the key, read from its store the same way, and only then is the lock taken, the
+    /// handle found still free, and the prints and the record written. An add that finds the
     /// handle taken by then lost the race to another: it removes its own entry, after the lock is
     /// let go, and says [`VaultError::Raced`]. Each other failure after the store was asked to
     /// write removes the entry as well, a write that the store says failed included, as it may
     /// have failed after its file was in place; where the store does not remove the entry the add
-    /// says [`VaultError::Left`]. Two adds of one handle therefore never leave the record of one over
-    /// the value of the other, and no write of a store races a revoke.
+    /// says [`VaultError::Left`]. Two adds of one handle therefore never leave the record of one
+    /// over the value of the other, and no write of a store races a revoke.
     pub fn add(&self, add: Add, value: Secret) -> Result<Added, VaultError> {
-        if self.book()?.get(&add.handle).is_some() {
+        let book = self.book()?;
+        if book.get(&add.handle).is_some() {
             return Err(VaultError::Held(add.handle));
         }
         if !add.scope.fits() {
@@ -319,7 +365,15 @@ impl Vault {
         if let Err(error) = store.put(&entry, &value) {
             return Err(taken_back(store, &entry, error.into()));
         }
+        let printed = match guard {
+            Guard::Guarded => self.printed(&book, &add.handle, &value).map(Some),
+            Guard::TooShort => Ok(None),
+        };
         drop(value);
+        let printed = match printed {
+            Ok(printed) => printed,
+            Err(error) => return Err(taken_back(store, &entry, error)),
+        };
         let record = Record {
             handle: add.handle,
             backend: kind,
@@ -328,7 +382,7 @@ impl Vault {
             delivery,
             scope: add.scope,
             guard,
-            seen: false,
+            seen: printed.is_some(),
             stored: self.clock.now(),
             rotated: None,
         };
@@ -341,6 +395,11 @@ impl Vault {
                 if book.get(&record.handle).is_some() {
                     return Err(VaultError::Raced(record.handle.clone()));
                 }
+                if let Some((key, prints)) = printed {
+                    let mut known = self.known_under(key)?;
+                    known.put(&record.handle, prints);
+                    self.write_known(&known, &lock)?;
+                }
                 book.put(record.clone());
                 self.write_book(&book, &lock)
             });
@@ -348,6 +407,96 @@ impl Vault {
             Ok(()) => Ok(Added { record }),
             Err(error) => Err(taken_back(store, &entry, error)),
         }
+    }
+
+    /// The matcher of the prints of the folder as they are now ([`crate::matcher`]), for the
+    /// sanitizer. It fails closed, and never gives [`Matcher::empty`] in place of a matcher that
+    /// it could not make: it says [`VaultError::Matcher`] where a guarded value of this node is
+    /// unseen or has no prints, where the key of the matcher is missing, and where the prints were
+    /// taken under another key than the store holds. A vault that holds no print and no guarded
+    /// value of this node gives the empty matcher, and reads no key. The store of the key is asked
+    /// as the vault was opened, and the daemon's never asks.
+    pub fn matcher(&self) -> Result<Matcher, VaultError> {
+        let book = self.book()?;
+        let known = self.known()?;
+        let unprinted = book.records().iter().any(|record| {
+            record.node == self.node
+                && record.guard == Guard::Guarded
+                && !(record.seen && known.sees(&record.handle))
+        });
+        if unprinted {
+            return Err(VaultError::Matcher(UNPRINTED));
+        }
+        if known.prints().is_empty() {
+            return Ok(Matcher::empty());
+        }
+        let key = self.match_key(false)?;
+        if known.key() != Some(key.id()) {
+            return Err(VaultError::Matcher(ANOTHER_KEY));
+        }
+        Ok(Matcher::of(key, known))
+    }
+
+    /// Reads the value of every guarded handle of this node once, with the asking of the stores as
+    /// the vault was opened, takes its prints again, and says of each what it found: the command
+    /// that opens a matcher that failed closed, and on macOS after an update, where the person
+    /// gives the new build the yes of each entry.
+    ///
+    /// Where the key of the matcher is missing it makes a new one, and where the key is new, or the
+    /// prints were taken under another key or do not read, it takes every print anew: a handle
+    /// whose value does not read is then unseen and keeps no print, and the matcher stays closed
+    /// until a later check reads it. Under a key that stays, a handle whose value does not read
+    /// keeps the prints that it had. The values are read and the key is made outside the lock,
+    /// which is then taken to write the prints and the records; where another command changed the
+    /// prints in the meantime, nothing is written, and the check says [`VaultError::Busy`].
+    pub fn check(&self) -> Result<Vec<Checked>, VaultError> {
+        let book = self.book()?;
+        let before = self.known_if_read()?;
+        let key = match self.match_key(false) {
+            Err(VaultError::Matcher(MISSING_KEY)) => self.match_key(true)?,
+            key => key?,
+        };
+        let id = key.id();
+        let mut checked = Vec::new();
+        let mut taken = Vec::new();
+        for record in book
+            .records()
+            .iter()
+            .filter(|record| record.node == self.node && record.guard == Guard::Guarded)
+        {
+            let read = self.read(record).and_then(|value| {
+                value
+                    .expose(|bytes| Known::prints_of(&key, &record.handle, bytes))
+                    .map_err(|_| VaultError::TooShort)
+            });
+            checked.push(Checked {
+                handle: record.handle.clone(),
+                read: read.map(|prints| taken.push((record.handle.clone(), prints))),
+            });
+        }
+        drop(key);
+        let lock = self.folder.lock()?;
+        let now = self.known_if_read()?;
+        if now != before {
+            return Err(VaultError::Busy);
+        }
+        let mut known = match now {
+            Some(known) if known.key() == Some(id) => known,
+            _ => Known::under(id),
+        };
+        for (handle, prints) in taken {
+            known.put(&handle, prints);
+        }
+        self.write_known(&known, &lock)?;
+        let mut book = self.book()?;
+        for record in book.records().to_vec() {
+            if record.node == self.node && record.guard == Guard::Guarded {
+                let seen = known.sees(&record.handle);
+                book.put(Record { seen, ..record });
+            }
+        }
+        self.write_book(&book, &lock)?;
+        Ok(checked)
     }
 
     /// The values of the environment of a session that starts: each handle of `asked` whose scope
@@ -451,8 +600,9 @@ impl Vault {
     /// with its tree. A grant that is gone already is no error. Where the revoked grant cannot be
     /// written, its file is removed before the error is given, so that the grant admits no use.
     /// Where the remove fails as well, the error is the remove's and the grant still admits, until
-    /// the daemon starts again and removes every grant ([`Vault::revoke_all`]): the daemon then
-    /// says the error, and the launcher ends the session whose grant it could not revoke.
+    /// the daemon starts again and removes every grant ([`Vault::revoke_all`]). Nothing outside
+    /// the vault calls this yet: the daemon's part, which says the error and has the launcher end
+    /// the session whose grant it could not revoke, is later work of this block, in `b29-join`.
     pub fn revoke(&self, grant: &GrantId) -> Result<(), VaultError> {
         let path = self.grant_file(grant);
         let bytes = match self.files.read(&path) {
@@ -484,8 +634,8 @@ impl Vault {
     /// The daemon's side of a use through the helper: the grant of `token` is found by its tag, is
     /// not revoked, names `handle`, and the scope of the handle still lets the use of the grant
     /// through. Gives `secret.used` with the delivery `helper`, the tree of the grant and no actor,
-    /// or `secret.denied` with its reason: `unknown` for a revoked grant or one that does not name
-    /// the handle, since the session holds no such handle. Reads no value. The grant is the one
+    /// or `secret.denied` with its reason: `grant_revoked` for a revoked grant, and
+    /// `grant_unnamed` for one that does not name the handle. Reads no value. The grant is the one
     /// file named by the tag of the token, as its [`GrantId`] is, so no other file of the folder is
     /// read, and a grant that is written or revoked beside it changes nothing. A token of no grant
     /// is [`VaultError::Grant`], with no event, since no use can be named.
@@ -501,8 +651,15 @@ impl Vault {
             .filter(|grant| grant.id == id && same_tag(&grant.token_tag, &token.tag()))
             .ok_or(VaultError::Grant)?;
         let of = &grant.of;
-        if grant.revoked || !grant.handles.contains(handle) {
-            let denied = self.denied(of, handle, DenyReason::Unknown {})?;
+        let refused = if grant.revoked {
+            Some(DenyReason::GrantRevoked {})
+        } else if grant.handles.contains(handle) {
+            None
+        } else {
+            Some(DenyReason::GrantUnnamed {})
+        };
+        if let Some(reason) = refused {
+            let denied = self.denied(of, handle, reason)?;
             return Ok(Delivered::new(None, vec![denied]));
         }
         let book = self.book()?;
@@ -616,6 +773,83 @@ impl Vault {
             .write(&self.folder.book(), &book.to_text(&self.id))?)
     }
 
+    /// The prints as `known.json` holds them now: none where there is no file. A file that does not
+    /// read is [`VaultError::Matcher`], and never taken for no prints.
+    fn known(&self) -> Result<Known, VaultError> {
+        match self.files.read(&self.folder.known()) {
+            Ok(bytes) => Known::from_text(&bytes).ok_or(VaultError::Matcher(UNREAD)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Known::default()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// [`Vault::known`], or `None` where the file does not read, for the check that writes it anew.
+    fn known_if_read(&self) -> Result<Option<Known>, VaultError> {
+        match self.known() {
+            Ok(known) => Ok(Some(known)),
+            Err(VaultError::Matcher(UNREAD)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The prints that new prints taken under the key whose id is `key` join: those of the file
+    /// where they were taken under the same key, and none where the file holds none.
+    fn known_under(&self, key: [u8; 16]) -> Result<Known, VaultError> {
+        let known = self.known()?;
+        if known.key() == Some(key) {
+            Ok(known)
+        } else if known.prints().is_empty() {
+            Ok(Known::under(key))
+        } else {
+            Err(VaultError::Matcher(ANOTHER_KEY))
+        }
+    }
+
+    /// Writes the prints, under the lock that `_lock` shows is held.
+    fn write_known(&self, known: &Known, _lock: &VaultLock) -> Result<(), VaultError> {
+        Ok(self.files.write(&self.folder.known(), &known.to_text())?)
+    }
+
+    /// The prints of `value`, the guarded value of `handle`, and the id of the key they were taken
+    /// under. The key is read as a value is, outside the lock, and made where neither the prints
+    /// of the vault nor `book` hold a print of this node yet.
+    fn printed(
+        &self,
+        book: &Book,
+        handle: &Handle,
+        value: &Secret,
+    ) -> Result<([u8; 16], Vec<Print>), VaultError> {
+        let fresh = self.known()?.prints().is_empty()
+            && !book
+                .records()
+                .iter()
+                .any(|record| record.node == self.node && record.seen);
+        let key = self.match_key(fresh)?;
+        let prints = value
+            .expose(|bytes| Known::prints_of(&key, handle, bytes))
+            .map_err(|_| VaultError::TooShort)?;
+        Ok((key.id(), prints))
+    }
+
+    /// The key of the matcher from its store ([`Backends::matcher_key`]), made there where `make`
+    /// says so. A key that is missing is [`VaultError::Matcher`].
+    fn match_key(&self, make: bool) -> Result<MatchKey, VaultError> {
+        let key = match self
+            .backends
+            .matcher_key(&self.id, self.keys.as_ref(), make)
+        {
+            Err(BackendError::Missing) => return Err(VaultError::Matcher(MISSING_KEY)),
+            key => key?,
+        };
+        let mut bytes = key
+            .expose(|bytes| <[u8; MATCHER_KEY]>::try_from(bytes))
+            .map_err(|_| VaultError::Matcher(MISSING_KEY))?;
+        let key = MatchKey::from_bytes(bytes);
+        // The array is copied into the key, so this copy is the caller's to wipe.
+        bytes.zeroize();
+        Ok(key)
+    }
+
     /// The file of a grant.
     fn grant_file(&self, id: &GrantId) -> PathBuf {
         self.folder.grants().join(format!("{}.json", id.as_str()))
@@ -647,8 +881,10 @@ fn held(path: &std::path::Path) -> Result<(), VaultError> {
     Ok(())
 }
 
-/// [`held`] for the folder at `path` and for every folder under it, on Unix; nothing elsewhere. A
-/// link is not followed: only its folder, which is checked, could have made it.
+/// [`held`] for the folder at `path` and for every folder under it, on Unix; nothing elsewhere. An
+/// entry under it that is a link is refused, a link to a file as well as one to a folder: the reads
+/// of the vault would follow a link that is not the last part of a path, into a folder that is not
+/// checked.
 fn held_below(path: &std::path::Path) -> Result<(), VaultError> {
     held(path)?;
     #[cfg(unix)]
@@ -659,7 +895,11 @@ fn held_below(path: &std::path::Path) -> Result<(), VaultError> {
         };
         for entry in entries {
             let entry = entry?;
-            if entry.file_type()?.is_dir() {
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
+                return Err(VaultError::Folder("a folder of the vault holds a link"));
+            }
+            if kind.is_dir() {
                 held_below(&entry.path())?;
             }
         }
