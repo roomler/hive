@@ -105,6 +105,7 @@ pub const COMMANDS: &[Command] = &[
     OPEN,
     ROUTER,
     DETECT,
+    rules::COMMAND,
     CHECK,
     DB,
     completions::COMMAND,

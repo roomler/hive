@@ -2,8 +2,8 @@
 //!
 //! The registry reads `rules.toml` of the installation through its kind `rules`
 //! (`crates/hive-registry/src/kinds/rules/`), and gives one definition for the file: the
-//! settings of the built-in rules and the `[[rule]]` tables in the order of the file. Until that
-//! kind is built, [`Definitions`] stands for what it gives.
+//! settings of the built-in rules and the `[[rule]]` tables in the order of the file, which
+//! [`super::file`] makes into [`Definitions`].
 //!
 //! The daemon makes the list at its start and after each scan of the registry that changed the
 //! file ([`put_in_force`]). A list that is refused leaves the list before it in force, and the

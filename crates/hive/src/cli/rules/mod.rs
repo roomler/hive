@@ -1,1 +1,181 @@
-//! Not built yet. `plan/owners.toml` names the block that fills this module in.
+//! `hive rules`: the list of rules, in the order in which it is asked.
+//!
+//! The command makes the list from the build and the installation's file of rules, as the daemon
+//! makes it (`crate::rules::file` and `crate::rules::making`), and prints it: one line for each
+//! rule, in order, with where it comes from, its points, what it runs, what it does when it cannot
+//! be asked and where it is answered, and whether it only reports; then each point that fails
+//! closed, with the rule that makes it. It needs no daemon. It then reads the table that the
+//! daemon published (`crate::rules::table`) and says whether the daemon holds this list, another,
+//! or none.
+//!
+//! A file that makes no list is said on the standard error, with the line of each problem of the
+//! file or with the rule that the list refused, and then the list in force: the version of the
+//! list that the daemon holds, which stays in force, or that no daemon has published one. Nothing
+//! is printed on the standard output, and the command ends with the code 1. It takes no words.
+
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::Arc;
+
+use hive_core::id::SessionId;
+use hive_core::time::Timestamp;
+use hive_registry::file::{Disk, Files};
+use hive_rules::contract::SanitizerRules;
+use hive_rules::guard::{CacheClocks, CacheNow};
+use hive_rules::points;
+
+use super::code::Code;
+use super::words::{Call, Command, Kind, Run};
+use crate::rules::order::Handles;
+use crate::rules::table::{self, Row, Table};
+use crate::rules::{file, making};
+
+/// The command.
+pub const COMMAND: Command = Command {
+    name: "rules",
+    phase: 1,
+    block: "B28",
+    kind: Kind::Local,
+    about: "The interceptor's rules, in the order in which they are asked.",
+    words: &[],
+    clashes: &[],
+    subcommands: &[],
+    run: Run::Parsed(parsed),
+};
+
+/// What the command printed of the daemon's list.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum InForce {
+    /// The daemon holds the list that the files make.
+    Same,
+    /// The daemon holds another list, of this version.
+    Other(String),
+    /// No daemon has published a list that reads.
+    None,
+}
+
+/// The caches of no session. The command asks no rule, so the guard reads none.
+struct NoCaches;
+
+impl CacheClocks for NoCaches {
+    fn at(&self, _: SessionId, _: Timestamp) -> Option<CacheNow> {
+        None
+    }
+}
+
+/// `hive rules` from the parser.
+fn parsed(call: &mut Call<'_, '_>) -> Code {
+    let mut text = Vec::new();
+    let code = run(call.home, &Disk, &mut text, call.errors);
+    match call.out.text(&String::from_utf8_lossy(&text)) {
+        Ok(()) => code,
+        Err(gone) if code == Code::Done => gone.code(),
+        Err(_) => code,
+    }
+}
+
+/// Runs `hive rules` in the home `home`, reading its files through `files`.
+pub fn run(home: &Path, files: &dyn Files, output: &mut dyn Write, errors: &mut dyn Write) -> Code {
+    let made = file::read(home, files)
+        .map_err(|unread| unread.to_string())
+        .and_then(|definitions| {
+            let handles = Handles {
+                caches: Arc::new(NoCaches),
+            };
+            making::make(SanitizerRules::of_this_build(), &definitions, &handles)
+                .map(|list| Table::of(&list, &definitions))
+                .map_err(|refused| refused.to_string())
+        });
+    let table = match made {
+        Ok(table) => table,
+        Err(said) => {
+            let _ = writeln!(errors, "hive rules: no list: {said}");
+            let _ = match table::read(home) {
+                Some(held) => writeln!(
+                    errors,
+                    "hive rules: the daemon holds the list of the version {}, which stays in force.",
+                    held.version
+                ),
+                None => writeln!(
+                    errors,
+                    "hive rules: no daemon has published a list: where none answers, every point lets everything pass."
+                ),
+            };
+            return Code::Failed;
+        }
+    };
+    let in_force = match table::read(home) {
+        Some(held) if held.version == table.version => InForce::Same,
+        Some(held) => InForce::Other(held.version),
+        None => InForce::None,
+    };
+    match print(&table, &in_force, output) {
+        Ok(()) => Code::Done,
+        Err(_) => Code::Failed,
+    }
+}
+
+/// Writes the lines of a list.
+pub fn print(table: &Table, in_force: &InForce, output: &mut dyn Write) -> io::Result<()> {
+    if table.rules.is_empty() {
+        writeln!(output, "No rule: every point lets everything pass.")?;
+    } else {
+        writeln!(output, "The rules, in the order in which they are asked:")?;
+        for (index, row) in table.rules.iter().enumerate() {
+            writeln!(output, "{:>4}. {}", index + 1, line(row))?;
+        }
+    }
+    for (closed, lost) in [(&table.closed_node, "node"), (&table.closed_home, "home")] {
+        if closed.is_empty() {
+            writeln!(
+                output,
+                "Where the {lost} cannot be reached, every point lets everything pass."
+            )?;
+        } else {
+            writeln!(
+                output,
+                "Where the {lost} cannot be reached, these points refuse:"
+            )?;
+            for (point, rule) in closed {
+                writeln!(
+                    output,
+                    "      {} by {}",
+                    points::name(*point),
+                    rule.as_str()
+                )?;
+            }
+        }
+    }
+    match in_force {
+        InForce::Same => writeln!(output, "The daemon holds this list."),
+        InForce::Other(version) => writeln!(
+            output,
+            "The daemon holds another list, of the version {version}: it takes this one at its next scan of the file, or refuses it."
+        ),
+        InForce::None => writeln!(
+            output,
+            "No daemon has published a list: where none answers, every point lets everything pass."
+        ),
+    }
+}
+
+/// The line of one rule.
+pub fn line(row: &Row) -> String {
+    let at: Vec<&str> = row.at.iter().map(|point| points::name(*point)).collect();
+    let mut line = format!(
+        "{}  from {}  at {}  runs {}  fails {}  answered on the {}",
+        row.name.as_str(),
+        table::from_word(&row.from),
+        at.join(","),
+        table::runs_word(row.runs),
+        table::unreachable_word(row.unreachable),
+        table::answered_word(row.answered),
+    );
+    if row.reports {
+        line.push_str("  reports only");
+    }
+    line
+}
+
+#[cfg(test)]
+mod tests;
