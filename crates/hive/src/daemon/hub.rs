@@ -987,6 +987,7 @@ impl std::fmt::Display for NotWritten {
 
 /// The one credential that the paths of the daemon's own take: the token of `api.json`, and never
 /// the credential of a page (the module doc of `paths.rs`).
+#[derive(Clone)]
 enum OwnPaths {
     /// The token that the daemon gave its hub ([`Given::token`]), or none, and a hub given none
     /// refuses every such path `403 token_needed`.
@@ -1793,6 +1794,15 @@ where
         self.growth.ending()
     }
 
+    /// The door of the stop, which the socket of the daemon takes at the start of the serving and
+    /// asks without the lock of the hub (`listen.rs`, The stop).
+    pub fn door_of_the_stop(&self) -> StopDoor {
+        StopDoor {
+            door: self.door.clone(),
+            own: self.own.clone(),
+        }
+    }
+
     /// The frames of a stream up to its `caught_up`, as a test without a socket reads them: the
     /// answer `200` of a stream, whose body ends there.
     fn caught_up(&self, mut stream: Stream) -> Answer {
@@ -2030,27 +2040,7 @@ where
     /// route that takes that token alone refuses the credential of a page (the module doc of
     /// `paths.rs`).
     fn token_of_api_json(&self, headers: &[(&str, &str)]) -> Result<(), ErrorCode> {
-        match &self.own {
-            OwnPaths::Given(Some(token)) => installation_only(headers, token),
-            OwnPaths::Given(None) => Err(ErrorCode::TokenNeeded),
-            OwnPaths::OfTheDoor => {
-                // The door judges the credential as it judges it for a route that takes the token
-                // of `api.json` alone. A table of routes without one takes no credential here.
-                let Some(route) = ROUTES
-                    .iter()
-                    .find(|route| route.takes == Takes::Installation)
-                else {
-                    return Err(ErrorCode::TokenNeeded);
-                };
-                let path = route.example_path();
-                let asked = Asked {
-                    method: route.method.name(),
-                    path: &path,
-                    headers,
-                };
-                admit(&self.door, &asked).map(|_| ())
-            }
-        }
+        token_of_api_json(&self.own, &self.door, headers)
     }
 
     /// Whether the key of the hooks admits a request that the door refused for an unknown token,
@@ -3226,6 +3216,68 @@ fn not_written(not: &NotWritten) -> Answer {
             None => refused(ErrorCode::Internal, "The log could not be written."),
         },
         NotWritten::Lost => refused(ErrorCode::Internal, "The log could not be written."),
+    }
+}
+
+/// The rule of a path of the daemon's own under `own`, after `door` passed its request: the
+/// credential of the request is the token of `api.json`, or the path is refused
+/// `403 token_needed` ([`Hub::token_of_api_json`]).
+fn token_of_api_json(
+    own: &OwnPaths,
+    door: &Door,
+    headers: &[(&str, &str)],
+) -> Result<(), ErrorCode> {
+    match own {
+        OwnPaths::Given(Some(token)) => installation_only(headers, token),
+        OwnPaths::Given(None) => Err(ErrorCode::TokenNeeded),
+        OwnPaths::OfTheDoor => {
+            // The door judges the credential as it judges it for a route that takes the token of
+            // `api.json` alone. A table of routes without one takes no credential here.
+            let Some(route) = ROUTES
+                .iter()
+                .find(|route| route.takes == Takes::Installation)
+            else {
+                return Err(ErrorCode::TokenNeeded);
+            };
+            let path = route.example_path();
+            let asked = Asked {
+                method: route.method.name(),
+                path: &path,
+                headers,
+            };
+            admit(door, &asked).map(|_| ())
+        }
+    }
+}
+
+/// The door of the stop: the door of the hub as it stood at the start of the serving, with the rule
+/// of the paths of the daemon's own, which the socket asks without the lock of the hub, so that a
+/// call that holds that lock holds no stop (`listen.rs`, The stop). What it judges of a stop with
+/// the token of `api.json` never changes while the daemon serves: the port, the origins and that
+/// token, which never gives way. So it answers such a stop as the hub answers it, and leaves every
+/// other request to the hub, as one with the credential of a page, whose list changes.
+#[derive(Clone)]
+pub struct StopDoor {
+    door: Door,
+    own: OwnPaths,
+}
+
+impl StopDoor {
+    /// The answer of the hub to `request` where it is a stop with the token of `api.json`, which
+    /// passes the door and the rule of the paths of the daemon's own ([`Hub::serve`]): `202`, or
+    /// `405` or `400` as [`stop`] answers. `None` for any other request, which the hub answers.
+    pub fn serve(&self, request: &Request<'_>) -> Option<Served> {
+        if Own::of(request.path) != Some(Own::Stop) {
+            return None;
+        }
+        let asked = Asked {
+            method: request.method,
+            path: request.path,
+            headers: request.headers,
+        };
+        let passed = admit(&self.door, &asked).ok()?;
+        token_of_api_json(&self.own, &self.door, request.headers).ok()?;
+        Some(stop(passed.method(), request.query))
     }
 }
 
