@@ -2,7 +2,8 @@
 run time beside its agent time, its requests, its agents, its tasks, its cost and the count of its
 findings, each word of which is `../model/card.ts`'s or `../model/findings.ts`'s. It takes the width of the drawing and the canvas's height for it. Its name
 is the button that opens it. Its first line is `top`, since the theme's `.head` is the bar of a page
-and would take room from the box. -->
+and would take room from the box, and it leaves the room of the canvas's button to fold at its end
+(`--fold-room`). Its figures take three lines, so that none leaves the card on a page of 320 pixels. -->
 <script setup lang="ts">
 import type { RunCardWords } from "../model/card.ts";
 
@@ -29,6 +30,8 @@ defineProps<{ words: RunCardWords; findings: string; open: boolean; onOpen: () =
       <span>{{ words.requests }}</span>
       <span>{{ words.agents }}</span>
       <span v-if="words.tasks !== ''">tasks {{ words.tasks }}</span>
+    </p>
+    <p class="line">
       <span>{{ words.cost }}</span>
       <span v-if="findings !== ''" class="findings">{{ findings }}</span>
     </p>
@@ -60,6 +63,9 @@ span {
 }
 .name {
   font-weight: 600;
+}
+.top {
+  padding-inline-end: var(--fold-room, 0);
 }
 .needs .state {
   color: var(--alarm-text);
