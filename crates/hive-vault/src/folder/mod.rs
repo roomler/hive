@@ -8,7 +8,7 @@
 //! | `vault.json` | the id of the vault, made once, which the name of every entry in a store of the system carries ([`crate::handles::VaultId`]) |
 //! | `handles.json` | the record of every handle ([`crate::handles::Book`]) |
 //! | `known.json` | the keyed fingerprints of each value in each of its forms (`matcher`) |
-//! | `key.txt` | the identity of the encrypted files, in the format of age, made at their first need |
+//! | `key.txt` | the identity of the encrypted files, in the format of age, made at their first need where no store of the system answers on the node, and kept where it was made before one did; elsewhere the store of the system keeps the identity in the entry `hive/<vault id>/file-key`, which the person reads and backs up as [`crate::backends`] says |
 //! | `files/<names>.age` | one value that the encrypted file keeps, one file for each handle |
 //! | `files/matcher.key.age` | the key of the fingerprints of the matcher, where the vault keeps it in the encrypted file ([`crate::backends::Backends::matcher_key`]) |
 //! | `grants/<id>.json` | what a launched session may take from the helper (`deliver`) |
