@@ -1,0 +1,19 @@
+{
+  "route": "inbox.defer",
+  "log": "seed",
+  "request": {
+    "method": "POST",
+    "target": "/v1/inbox/01a24ac8-2380-700a-8001-000000000000/defer",
+    "body": {
+      "until": "2026-12-06T11:00:00.000Z"
+    }
+  },
+  "answer": {
+    "status": 202,
+    "body": {
+      "command": "019af463-8f9b-7c00-8abc-000000000020",
+      "cursor": "$cursor:newest",
+      "event": "019af463-8f9b-7c00-8abc-000000000020"
+    }
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "route": "inbox.answer",
+  "log": "seed",
+  "request": {
+    "method": "POST",
+    "target": "/v1/inbox/01a24ac8-2380-700a-8001-000000000000/answer",
+    "body": {
+      "choice": 0,
+      "seen": null,
+      "text": null
+    }
+  },
+  "answer": {
+    "status": 202,
+    "body": {
+      "command": "019af463-8f9b-7c00-8abc-00000000001f",
+      "cursor": "$cursor:newest",
+      "event": "019af463-8f9b-7c00-8abc-00000000001f"
+    }
+  }
+}

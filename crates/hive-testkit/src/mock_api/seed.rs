@@ -20,6 +20,10 @@
 //!   the second continuing the first under an id of its own, which no rotation started; each with
 //!   a `session.reported` of the source of its start right after the start, which states the
 //!   model and the account that its views show;
+//! - three needs-you items, raised after every other event: the permission that `editor-1` waits
+//!   for, which waits in the inbox; a used-up account of no run, which the person answered; and
+//!   `coordinator` of `ep-7`, done and awaiting the person, who put it aside until after the last
+//!   checkpoint;
 //! - a placement that the router decided at the level `shadow`, and two readings of the limits
 //!   of an account;
 //! - model requests priced and one that no price covers, and one request that a second source
@@ -51,6 +55,7 @@ use hive_api::contract::views::{
 };
 use hive_core::account::{Account, AccountFields, AccountKind, Limit, LimitWindow, Share};
 use hive_core::actor::Actor;
+use hive_core::body::BodyRef;
 use hive_core::cost::{
     Billing, CacheLifetime, CacheWrite, Count, Money, TokenCountFields, TokenCounts,
 };
@@ -58,12 +63,13 @@ use hive_core::event::placement::{Chosen, Decided, Level};
 use hive_core::event::tool::{ToolClass, ToolOutcome};
 use hive_core::event::{
     Data, Event, EventFields, EventId, EventKey, Kind, KindName, ReportKey, Source, agent,
-    model_request, permission, run, session, tool, turn,
+    model_request, needs, permission, run, session, tool, turn,
 };
 use hive_core::id::{
     AccountId, AgentId, ExternalId, NodeId, PersonId, ProjectId, RANDOM_BYTES, RunId, SessionId,
     TurnId, WorkspaceId,
 };
+use hive_core::needs::{NeedsYouId, NeedsYouKind, NeedsYouOption, RaisedItem, RaisedItemFields};
 use hive_core::placement::{
     AccountRef, AccountSource, DialSetting, HarnessSource, NodeSource, Placement, PlacementFields,
     Reason, Tier, TierSource, WorkspaceSource,
@@ -347,6 +353,11 @@ fn made(id: EventId, minute: i64, place: Place, data: impl Into<Data>) -> Event 
             "the event {kind} at minute {minute} of the seed log breaks a rule of hive-core: {why}"
         )
     })
+}
+
+/// A body of the seed log, named by a hexadecimal digit: its reference, which no store resolves.
+fn body(letter: char) -> BodyRef {
+    BodyRef::try_from(format!("sha256:{}", letter.to_string().repeat(64))).expect("a body")
 }
 
 /// The model and the account that each session of the seed runs with, by the session: what a
@@ -724,6 +735,10 @@ pub fn events() -> Vec<String> {
             std::iter::once(event).chain(report)
         })
         .collect();
+    let permission_asked = events
+        .iter()
+        .find(|event| matches!(event.data, Data::PermissionRequested(_)))
+        .map(|event| event.id);
     let mut events: Vec<(Timestamp, String)> =
         events.iter().map(|event| (event.at, text(event))).collect();
     events.push((
@@ -871,6 +886,98 @@ pub fn events() -> Vec<String> {
         ),
     ]);
     for event in promo_events {
+        events.push((event.at, text(&event)));
+    }
+    // The needs-you items of the inbox, raised after everything else and drawn after every other
+    // id, so that every position before them stays: editor-1 asks for its permission to write,
+    // which waits; an account of the installation is used up, outside any run, and the person
+    // answers it; and coordinator of ep-7 is done and awaits the person, who puts it aside until
+    // after the last checkpoint. None is a question, so no session waits on one.
+    let asked = permission_asked.expect("the seed log asks for a permission");
+    let ep7_place = |agent: AgentId, session: SessionId| {
+        hive.clone().run(ids.ep7).agent(agent).session(session)
+    };
+    let option = |text: char, then: char| NeedsYouOption {
+        text: body(text),
+        then: body(then),
+    };
+    let permission_item = NeedsYouId::new(at(56), random(10, 1));
+    let limit_item = NeedsYouId::new(at(57), random(10, 2));
+    let done_item = NeedsYouId::new(at(58), random(10, 3));
+    let raised = |id: NeedsYouId,
+                  kind: NeedsYouKind,
+                  question: char,
+                  options: Vec<NeedsYouOption>,
+                  recommended: Option<u32>| {
+        RaisedItem::new(RaisedItemFields {
+            id,
+            kind,
+            question: body(question),
+            options,
+            recommended,
+            deadline: None,
+        })
+        .expect("an item of the seed log")
+    };
+    for event in [
+        made(
+            next(56),
+            56,
+            ep7_place(ids.editor, ids.s2).turn(ids.t2),
+            raised(
+                permission_item,
+                NeedsYouKind::Permission { request: asked },
+                'a',
+                vec![option('b', 'c'), option('d', 'e')],
+                Some(0),
+            ),
+        ),
+        made(
+            next(57),
+            57,
+            hive.clone(),
+            raised(
+                limit_item,
+                NeedsYouKind::Limit {
+                    used_up: Some(AccountRef::Listed {
+                        account: ids.account_a,
+                    }),
+                    move_to: Some(AccountRef::Listed {
+                        account: ids.account_b,
+                    }),
+                    window: Some(LimitWindow::FiveHour {}),
+                },
+                'f',
+                vec![option('b', '1')],
+                Some(0),
+            ),
+        ),
+        made(
+            next(58),
+            58,
+            hive.clone().by(person.clone()),
+            needs::Answered {
+                item: limit_item,
+                choice: Some(0),
+                text: None,
+            },
+        ),
+        made(
+            next(58),
+            58,
+            ep7_place(ids.coordinator, ids.s1),
+            raised(done_item, NeedsYouKind::Done {}, '2', Vec::new(), None),
+        ),
+        made(
+            next(59),
+            59,
+            hive.clone().run(ids.ep7).by(person.clone()),
+            needs::Deferred {
+                item: done_item,
+                until: at(75),
+            },
+        ),
+    ] {
         events.push((event.at, text(&event)));
     }
     events.sort_by_key(|(at, _)| *at);
@@ -1912,8 +2019,8 @@ mod tests {
         let texts = events();
         let read = read();
         assert!(
-            (25..=55).contains(&texts.len()),
-            "the seed log holds {} events, where the design asks for about 30, and the ids that leave a narrowed read, the reports of the sessions and the runs that end after the first add some",
+            (25..=60).contains(&texts.len()),
+            "the seed log holds {} events, where the design asks for about 30, and the ids that leave a narrowed read, the reports of the sessions, the runs that end after the first and the items of the inbox add some",
             texts.len()
         );
         let unread: Vec<(usize, Why, Option<String>)> = read

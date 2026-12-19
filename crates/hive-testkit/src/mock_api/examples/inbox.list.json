@@ -1,0 +1,84 @@
+{
+  "route": "inbox.list",
+  "log": "seed",
+  "request": {
+    "method": "GET",
+    "target": "/v1/inbox",
+    "body": null
+  },
+  "answer": {
+    "status": 200,
+    "body": {
+      "at": "2026-12-06T10:00:00.000Z",
+      "cursor": "$cursor:newest",
+      "items": [
+        {
+          "agent": "01a24a9e-0640-7007-8002-000000000000",
+          "answer": null,
+          "aside_until": null,
+          "blocked": 1,
+          "cold_at": "2026-12-06T10:15:00.000Z",
+          "deadline": null,
+          "item": "01a24ac8-2380-700a-8001-000000000000",
+          "kind": {
+            "kind": "permission",
+            "request": "01a24aa7-2e00-700e-800c-000000000000"
+          },
+          "late_costs": null,
+          "number": 1,
+          "options": [
+            {
+              "text": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "then": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+            },
+            {
+              "text": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+              "then": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            }
+          ],
+          "project": "01a1b016-1680-7003-8001-000000000000",
+          "question": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "raised_at": "2026-12-06T09:56:00.000Z",
+          "recommended": 0,
+          "rule_takes": null,
+          "run": "01a24a94-de80-7006-8001-000000000000",
+          "session": "01a24a9f-db00-7008-8002-000000000000",
+          "state": "open",
+          "unpriced": false,
+          "way": {
+            "kind": "hook"
+          }
+        },
+        {
+          "agent": "01a24a95-c8e0-7007-8001-000000000000",
+          "answer": null,
+          "aside_until": "2026-12-06T10:15:00.000Z",
+          "blocked": 1,
+          "cold_at": "2026-12-06T10:05:00.000Z",
+          "deadline": null,
+          "item": "01a24ac9-f840-700a-8003-000000000000",
+          "kind": {
+            "kind": "done"
+          },
+          "late_costs": null,
+          "number": 3,
+          "options": [],
+          "project": "01a1b016-1680-7003-8001-000000000000",
+          "question": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+          "raised_at": "2026-12-06T09:58:00.000Z",
+          "recommended": null,
+          "rule_takes": null,
+          "run": "01a24a94-de80-7006-8001-000000000000",
+          "session": "01a24a96-b340-7008-8001-000000000000",
+          "state": "open",
+          "unpriced": false,
+          "way": {
+            "kind": "session"
+          }
+        }
+      ],
+      "narrowed": null,
+      "next": null
+    }
+  }
+}

@@ -1,0 +1,266 @@
+//! The inbox of the mock: the needs-you items that its log holds, as the routes of the inbox give
+//! them, and what it answers to the two commands of the inbox.
+//!
+//! An item stands as its events leave it, each by its time and then its id. It is raised by
+//! `needs_you.raised`, and its number counts the raises from 1. Its latest `needs_you.answered` is
+//! the answer in force: the item is answered where the person gave it and taken where a standing
+//! rule did. `needs_you.expired` and `needs_you.withdrawn` close it. Its latest
+//! `needs_you.deferred` puts it aside while its time is after the `at` of the answer. Its project
+//! is that of its run in the views, and its cache goes cold when that of its session does.
+//!
+//! The mock prices no wait and holds no standing rule: `late_costs` is `null`, `unpriced` is
+//! false, `rule_takes` is `null` and `inbox.rules` gives no rule. So the list runs as the inbox
+//! runs where no wait is priced: each item that waits by its raise, oldest first, and then each
+//! item put aside by the time at which it waits again, each then by its id. An item that waits
+//! blocks its agent. An answer goes back to the hook that holds a permission, into the session of
+//! any other item that a session raised, and to Hive for the rest.
+//!
+//! The mock writes no event. It takes a command that no rule refuses and answers it `202` with
+//! the id of the command as the id of its event and the cursor of what it released, and what it
+//! serves stays as its log says. It keeps the answer of each command by its id while it runs, so
+//! that the same id again is answered alike and the same id with another path or body is
+//! `409 command_conflict`.
+
+use std::collections::BTreeMap;
+
+use hive_api::contract::error::{ErrorCode, Problem};
+use hive_api::contract::inbox::{
+    AnswerInForce, AnswerRequest, DeferRequest, InboxItemView, ItemState, WayView,
+};
+use hive_core::actor::Actor;
+use hive_core::decider::Decider;
+use hive_core::event::{Data, EventId};
+use hive_core::needs::{NeedsYouId, NeedsYouKind};
+use hive_core::time::Timestamp;
+
+/// Every needs-you item that the first `after` texts of a log hold, waiting or closed, as
+/// `inbox.get` gives each at `at`, in the order of their raises. Of the texts of an id, the one
+/// that a store holds stands ([`taken`](super::super::golden::taken)), as for the tasks. It is the
+/// kit's own reading of the routes: the golden views hold no item.
+pub fn items(
+    texts: &[String],
+    taken: &[bool],
+    after: u32,
+    views: &super::super::golden::Views,
+    at: Timestamp,
+) -> Vec<InboxItemView> {
+    let mut events = super::standing(texts, taken, after);
+    events.sort_by_key(|event| (event.at, event.id));
+    let mut items: Vec<InboxItemView> = Vec::new();
+    let mut place: BTreeMap<NeedsYouId, usize> = BTreeMap::new();
+    for event in events {
+        let item = match &event.data {
+            Data::NeedsYouRaised(raised) => {
+                if place.contains_key(&raised.id) {
+                    continue;
+                }
+                let project = event.run.and_then(|run| {
+                    views
+                        .runs
+                        .iter()
+                        .find(|view| view.run.id == run)
+                        .map(|view| view.run.project)
+                });
+                let way = match (&raised.kind, event.session) {
+                    (NeedsYouKind::Permission { .. }, _) => WayView::Hook,
+                    (_, Some(_)) => WayView::Session,
+                    (_, None) => WayView::Hive,
+                };
+                let cold_at = event.session.and_then(|session| {
+                    views
+                        .sessions
+                        .iter()
+                        .find(|view| view.session.id == session)
+                        .and_then(|view| view.cache.as_ref())
+                        .map(|cache| cache.cold_at)
+                });
+                place.insert(raised.id, items.len());
+                items.push(InboxItemView {
+                    item: raised.id,
+                    number: u32::try_from(items.len() + 1).unwrap_or(u32::MAX),
+                    kind: raised.kind.clone(),
+                    question: raised.question.clone(),
+                    options: raised.options.clone(),
+                    recommended: raised.recommended,
+                    deadline: raised.deadline,
+                    raised_at: event.at,
+                    project,
+                    run: event.run,
+                    agent: event.agent,
+                    session: event.session,
+                    state: ItemState::Open,
+                    answer: None,
+                    aside_until: None,
+                    blocked: 0,
+                    cold_at,
+                    late_costs: None,
+                    unpriced: false,
+                    way,
+                    rule_takes: None,
+                });
+                continue;
+            }
+            Data::NeedsYouAnswered(answered) => answered.item,
+            Data::NeedsYouExpired(expired) => expired.item,
+            Data::NeedsYouWithdrawn(withdrawn) => withdrawn.item,
+            Data::NeedsYouDeferred(deferred) => deferred.item,
+            _ => continue,
+        };
+        let Some(view) = place.get(&item).and_then(|k| items.get_mut(*k)) else {
+            continue;
+        };
+        let closed = matches!(view.state, ItemState::Expired | ItemState::Withdrawn);
+        match &event.data {
+            Data::NeedsYouAnswered(answered) if !closed => {
+                let Some(by) = event
+                    .actor
+                    .clone()
+                    .and_then(|actor| Decider::try_from(actor).ok())
+                else {
+                    continue;
+                };
+                view.state = if matches!(by, Decider::Rule { .. }) {
+                    ItemState::Taken
+                } else {
+                    ItemState::Answered
+                };
+                view.answer = Some(AnswerInForce {
+                    event: event.id,
+                    by,
+                    at: event.at,
+                    choice: answered.choice,
+                });
+            }
+            Data::NeedsYouExpired(_) if !closed => view.state = ItemState::Expired,
+            Data::NeedsYouWithdrawn(_) if !closed => view.state = ItemState::Withdrawn,
+            Data::NeedsYouDeferred(deferred) => view.aside_until = Some(deferred.until),
+            _ => {}
+        }
+    }
+    for view in &mut items {
+        if view.aside_until.is_some_and(|until| until <= at) || !waits(view) {
+            view.aside_until = None;
+        }
+        view.blocked = u32::from(waits(view) && view.agent.is_some());
+    }
+    items
+}
+
+/// Whether an item waits for the person: nobody answered it, or a standing rule took its
+/// recommendation and the person may still overturn it.
+pub fn waits(view: &InboxItemView) -> bool {
+    matches!(view.state, ItemState::Open | ItemState::Taken)
+}
+
+/// The key of an item in the order of the list: its raise while it waits, and the time at which it
+/// waits again while it is aside, which comes after every raise that the list shows.
+pub fn order_key(view: &InboxItemView) -> Timestamp {
+    view.aside_until.unwrap_or(view.raised_at)
+}
+
+/// The items that `inbox.list` gives, before its narrowing: those that wait, in the order of the
+/// list.
+pub fn listed(items: Vec<InboxItemView>) -> Vec<InboxItemView> {
+    let mut listed: Vec<InboxItemView> = items.into_iter().filter(waits).collect();
+    listed.sort_by_key(|view| (order_key(view), view.item));
+    listed
+}
+
+/// A command of the inbox, as its body read.
+pub(super) enum Command {
+    Answer(AnswerRequest),
+    Defer(DeferRequest),
+}
+
+/// The refusal of a command on `item` by `actor` at `at`, or `None` where the mock takes it.
+pub(super) fn refused(
+    item: &InboxItemView,
+    command: &Command,
+    actor: Option<&Actor>,
+    at: Timestamp,
+) -> Option<Problem> {
+    let refuse = |why: &str| Some(Problem::new(ErrorCode::CommandRefused, why));
+    if !matches!(actor, Some(Actor::Person { .. })) {
+        return refuse(
+            "An item is answered and put aside by the person: the processes of a session do neither.",
+        );
+    }
+    if !waits(item) {
+        return refuse("The item is closed: it was answered, it expired or it was withdrawn.");
+    }
+    match command {
+        Command::Answer(answer) => {
+            let in_force: Option<EventId> = item.answer.as_ref().map(|answer| answer.event);
+            if answer.seen != in_force {
+                return Some(Problem::new(
+                    ErrorCode::CommandConflict,
+                    "The answer in force is not the one that this answer saw: read the item again.",
+                ));
+            }
+            if answer.choice.is_none() && answer.text.as_deref().is_none_or(str::is_empty) {
+                return refuse("An answer chooses an option, says something in words, or both.");
+            }
+            let offered =
+                |choice: u32| usize::try_from(choice).is_ok_and(|k| k < item.options.len());
+            if answer.choice.is_some_and(|choice| !offered(choice)) {
+                return refuse("The answer chooses an option that the item does not offer.");
+            }
+            None
+        }
+        Command::Defer(defer) => (defer.until <= at).then(|| {
+            Problem::new(
+                ErrorCode::CommandRefused,
+                "An item is put aside until a time that has not passed.",
+            )
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hive_api::contract::inbox::AnswerRequest;
+    use hive_core::actor::Actor;
+    use hive_core::id::{AgentId, PersonId, RANDOM_BYTES};
+
+    use super::{Command, refused, waits};
+    use crate::mock_api::golden::GoldenLog;
+    use crate::mock_api::{check, seed};
+
+    /// Only the person answers an item: an agent's answer to an item that waits, which the
+    /// person's same answer passes, is `422 command_refused`.
+    #[test]
+    fn only_the_person_answers_an_item() {
+        let log = GoldenLog::read(&seed::folder()).expect("the seed log reads");
+        let items = check::seed_items(&log);
+        let item = items
+            .iter()
+            .find(|item| waits(item))
+            .expect("the seed log holds an item that waits");
+        let at = item.raised_at;
+        let answer = || {
+            Command::Answer(AnswerRequest {
+                choice: Some(0),
+                text: None,
+                seen: item.answer.as_ref().map(|answer| answer.event),
+            })
+        };
+        let person = Actor::Person {
+            person: PersonId::new(at, [1; RANDOM_BYTES]),
+        };
+        let agent = Actor::Agent {
+            agent: AgentId::new(at, [2; RANDOM_BYTES]),
+        };
+        assert_eq!(
+            refused(item, &answer(), Some(&person), at).map(|problem| problem.error),
+            None,
+            "the person's answer is taken"
+        );
+        for actor in [Some(&agent), None] {
+            assert_eq!(
+                refused(item, &answer(), actor, at).map(|problem| problem.error),
+                Some(hive_api::contract::error::ErrorCode::CommandRefused),
+                "an answer by {actor:?} is refused"
+            );
+        }
+    }
+}
