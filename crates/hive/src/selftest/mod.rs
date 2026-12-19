@@ -525,6 +525,9 @@ pub fn selftest_with(
     unmake_root(&made);
     let after = watch::list(env, &root, Some(&folder));
     report.watched = watch::compare(&before, &after);
+    for line in &mut report.watched.changed {
+        *line = plain.said(line);
+    }
     report.took_ms = millis(timing::between(started, clock.now()));
     report.settle();
     report
