@@ -84,7 +84,10 @@
 //! port or another key than Hive's hooks of a profile of the form set up before name, setup writes
 //! that profile's entries again as a turn does, and says so, also where `--http` names that profile
 //! itself and is refused for it as set up, with the code 1; where it names both, setup writes
-//! nothing, whatever else differs in the file. Where the port moved, the hooks went meanwhile to
+//! nothing, whatever else differs in the file, unless a point that a rule can close holds one of
+//! Hive's hooks of the type `http`, as a setup before such points stayed the command wrote it.
+//! Setup writes such a profile again as well, and says so, so that a rule added later never meets a
+//! hook of that type at a point that it closes. Where the port moved, the hooks went meanwhile to
 //! whatever held the port before, which could read them and the key, so setup says, as the start
 //! of the daemon does, that a turn of the key is due.
 //!
@@ -686,6 +689,13 @@ pub fn run(
                                 file.display()
                             );
                         }
+                        Ok(Rewritten::Closable) => {
+                            let _ = writeln!(
+                                output,
+                                "{}: Hive's hooks of the form http stood at points that a rule can close, where such a hook lets the call go on while the daemon is down, and are written again as commands there",
+                                file.display()
+                            );
+                        }
                         Ok(Rewritten::Port { from, to }) => {
                             let _ = writeln!(
                                 output,
@@ -993,6 +1003,9 @@ enum Rewritten {
     Not,
     /// Hive's hooks named another key on the same port, and are written again.
     Key,
+    /// Hive's hooks named the address and the key already, and stood of the type `http` at a point
+    /// that a rule can close: they are written again, as commands there.
+    Closable,
     /// Hive's hooks named another port, and are written again with the port `to`.
     Port {
         /// The port that they named.
@@ -1013,8 +1026,8 @@ fn port_of(url: &str) -> &str {
 /// Writes Hive's entries of one profile in the form `http` again with `entries`, as a turn of the
 /// key does (the module doc, A turn of the key): undo of its record on the file as it is, setup on
 /// what undo gives, the record written anew, then the file. It writes nothing where Hive's hooks
-/// name the address and the key of `entries` already, whatever else differs in the file, and says
-/// what it wrote.
+/// name the address and the key of `entries` already and none of them is of the type `http` at a
+/// point that a rule can close, whatever else differs in the file, and says what it wrote.
 fn rewrite(files: &dyn Files, at: &Profile<'_>, entries: &Entries) -> Result<Rewritten, String> {
     let folder = at.record.as_path();
     let record = record::read(files, folder)
@@ -1033,7 +1046,8 @@ fn rewrite(files: &dyn Files, at: &Profile<'_>, entries: &Entries) -> Result<Rew
         entries::http_named(&now).unwrap_or_default(),
         entries::http_named(&planned.after).unwrap_or_default(),
     );
-    if named == wanted {
+    let closable = entries::http_closable(&now).unwrap_or_default();
+    if named == wanted && closable.is_empty() {
         return Ok(Rewritten::Not);
     }
     let ports = |named: &BTreeSet<(String, String)>| {
@@ -1043,7 +1057,9 @@ fn rewrite(files: &dyn Files, at: &Profile<'_>, entries: &Entries) -> Result<Rew
             .collect::<BTreeSet<_>>()
     };
     let (from, to) = (ports(&named), ports(&wanted));
-    let done = if from == to {
+    let done = if named == wanted {
+        Rewritten::Closable
+    } else if from == to {
         Rewritten::Key
     } else {
         let join = |ports: BTreeSet<String>| ports.into_iter().collect::<Vec<_>>().join(", ");
