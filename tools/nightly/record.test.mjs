@@ -32,7 +32,7 @@ test("a ticket fails where one system failed it, or where its job ended on a sys
 
 test("a lane that the plan left out, or whose job was cancelled or skipped, did not run, and its tickets are left alone", () => {
   const outcomes = outcomesOf([], { lanes: ["tests"], jobs: { measure: { result: "skipped" }, tests: { result: "cancelled" } } });
-  assert.deepEqual([...outcomes], [["budgets", null], ["soak", null], ["tests", null], ["kill", null], ["fuzz", null], ["mutants", null], ["schema", null]]);
+  assert.deepEqual([...outcomes], [["budgets", null], ["soak", null], ["tests", null], ["kill", null], ["fuzz", null], ["mutants", null], ["schema", null], ["browsers", null]]);
   assert.deepEqual(nightLineOf(NIGHT, new Map([["budgets", null], ["soak", { passed: false }], ["tests", { passed: true }]])), { ...NIGHT, lanes: { budgets: "not run", soak: "failed", tests: "passed" } });
 });
 
@@ -41,7 +41,7 @@ test("the kill tests have a line of their own in the record: a step that its bou
   const outcomes = outcomesOf(results, { lanes: ["tests"], jobs: { tests: { result: "failure" } } });
   assert.deepEqual(outcomes.get("tests"), { passed: true, failures: [] });
   assert.deepEqual(outcomes.get("kill"), { passed: false, failures: ["macos-arm64: the job of the lane ended before the lane wrote its result"] });
-  assert.deepEqual(nightLineOf(NIGHT, outcomes).lanes, { budgets: "not run", soak: "not run", tests: "passed", kill: "failed", fuzz: "not run", mutants: "not run", schema: "not run" });
+  assert.deepEqual(nightLineOf(NIGHT, outcomes).lanes, { budgets: "not run", soak: "not run", tests: "passed", kill: "failed", fuzz: "not run", mutants: "not run", schema: "not run", browsers: "not run" });
 });
 
 test("the results are read from every folder of the download, and a file that is no result is refused", (t) => {
@@ -85,7 +85,7 @@ test("a run that is not on the schedule on the main branch writes its plan and a
   const acting = standIns();
   assert.equal(await record({ ...given, event: "schedule", act: true }, { history: acting.history, forge: acting.forge, print: () => {} }), true);
   assert.deepEqual(acting.writes.tickets, ["create"]);
-  assert.deepEqual(linesOf(acting.writes.history[0].get(NIGHTS) ?? "")[0].lanes, { budgets: "passed", soak: "failed", tests: "passed", kill: "passed", fuzz: "not run", mutants: "not run", schema: "not run" });
+  assert.deepEqual(linesOf(acting.writes.history[0].get(NIGHTS) ?? "")[0].lanes, { budgets: "passed", soak: "failed", tests: "passed", kill: "passed", fuzz: "not run", mutants: "not run", schema: "not run", browsers: "not run" });
   const broken = standIns();
   broken.history.write = async () => {
     throw new Error("the forge is away");
