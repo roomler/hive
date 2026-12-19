@@ -527,6 +527,13 @@ pub fn cut(text: &str) -> String {
 /// home, in each spelling that an output gives them, and the names of the user and of the node, the
 /// domain of a fully qualified name of the node on its own too.
 ///
+/// The domain is replaced whole as `<domain>`, and so is each of its labels where an output says it
+/// alone, such as the name of an organisation in `node.zorbcorp.example`. A label of
+/// [`COMMON_LABELS`] is not replaced, and neither is a domain that is one such label: a top-level
+/// label, a word that names no one, such as `local` or `home`, and the words between `<` and `>`
+/// that the report writes itself. Each is a word of many sentences and names no node, and replacing
+/// it would make the report unreadable.
+///
 /// A name of fewer than [`NAME_LEAST`] characters is not replaced: it is part of many words, and
 /// replacing it would make every sentence unreadable. A report of a user or a node so named may say
 /// that name; the names of the nodes of the landscape are longer.
@@ -545,6 +552,52 @@ pub struct Plain {
 
 /// The least characters of a name that a report replaces: a shorter one is part of many words.
 pub const NAME_LEAST: usize = 3;
+
+/// The labels of a domain that a report does not replace alone: the common top-level labels, the
+/// words that a domain of a home or an office is given and that name no one, and the words that the
+/// report writes between `<` and `>`. Compared without case.
+pub const COMMON_LABELS: &[&str] = &[
+    "app",
+    "arpa",
+    "biz",
+    "cloud",
+    "com",
+    "corp",
+    "dev",
+    "domain",
+    "edu",
+    "example",
+    "gov",
+    "home",
+    "info",
+    "int",
+    "internal",
+    "intranet",
+    "invalid",
+    "lan",
+    "local",
+    "localdomain",
+    "localhost",
+    "mil",
+    "net",
+    "node",
+    "office",
+    "online",
+    "org",
+    "prefix",
+    "private",
+    "site",
+    "test",
+    "user",
+    "work",
+];
+
+/// Whether `label` is one of [`COMMON_LABELS`].
+fn common(label: &str) -> bool {
+    COMMON_LABELS
+        .iter()
+        .any(|common| common.eq_ignore_ascii_case(label))
+}
 
 /// The variables whose values [`Plain`] replaces: the homes, the names of the user, and the names
 /// of the node that [`super::names::nodes`] reads.
@@ -631,7 +684,13 @@ impl Plain {
             let node = node.trim();
             if let Some((first, domain)) = node.split_once('.') {
                 name(first.to_owned(), "<node>");
-                name(domain.to_owned(), "<domain>");
+                let domain = domain.trim_end_matches('.');
+                if !common(domain) {
+                    name(domain.to_owned(), "<domain>");
+                }
+                for label in domain.split('.').filter(|label| !common(label)) {
+                    name(label.to_owned(), "<domain>");
+                }
             }
             name(node.to_owned(), "<node>");
         }
@@ -945,6 +1004,28 @@ mod tests {
                 "{system:?}: the name of the node, its first part and its domain are replaced"
             );
         }
+    }
+
+    /// A label of the domain is replaced where an output says it alone, as the name of an
+    /// organisation may be, and a common label is not: a domain `home` leaves the word and the
+    /// `<home>` of the report as they are.
+    #[test]
+    fn a_label_of_the_domain_is_replaced_alone_unless_it_is_common() {
+        let mut env = env(&[("HOME", "/home/quux"), ("USER", "quux")], System::Linux);
+        env.nodes = vec!["quuxbox.dept.ZorbCorp.lan".to_owned()];
+        assert_eq!(
+            Plain::of(&env, None).said(
+                "zorbcorp and Dept build on lan at home; quuxbox.dept.zorbcorp.lan and zorbcorp.lan"
+            ),
+            "<domain> and <domain> build on lan at home; <node> and <domain>.lan",
+            "each label but the common one, and the fully qualified name and domain whole"
+        );
+        env.nodes = vec!["quuxbox.home".to_owned()];
+        assert_eq!(
+            Plain::of(&env, None).said("held on /home/quux/x at home by quuxbox.home"),
+            "held on <home>/x at home by <node>",
+            "a domain that is a common word is not replaced"
+        );
     }
 
     /// A variable whose value is not UTF-8 cannot be found in an output: `Plain` says it by its
