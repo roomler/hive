@@ -71,6 +71,8 @@ const LISTS: &[(&str, &str)] = &[
     ("router.sessions", "/v1/router/sessions"),
     ("findings.list", "/v1/findings"),
     ("tasks.list", "/v1/tasks"),
+    ("inbox.list", "/v1/inbox"),
+    ("inbox.rules", "/v1/inbox/rules"),
     ("events.list", "/v1/events"),
     ("events.live", "/v1/events/live"),
     ("accounts.list", "/v1/accounts"),
@@ -150,6 +152,11 @@ pub(super) const NARROWS: &[(&str, &str, Rule)] = &[
     ("tasks.list", "session", Rule::Is),
     ("tasks.list", "limit", Rule::Walked),
     ("tasks.list", "next", Rule::Walked),
+    ("inbox.list", "project", Rule::Projects),
+    ("inbox.list", "run", Rule::Is),
+    ("inbox.list", "limit", Rule::Walked),
+    ("inbox.list", "next", Rule::Walked),
+    ("inbox.rules", "project", Rule::Projects),
     ("events.list", "project", Rule::Projects),
     ("events.list", "installation", Rule::Installation),
     ("events.list", "run", Rule::Is),
@@ -811,6 +818,8 @@ fn pointer(route: &str) -> &'static str {
         "router.sessions" => "/session",
         "findings.list" => "/event",
         "tasks.list" => "/task/id",
+        "inbox.list" => "/item",
+        "inbox.rules" => "/rule",
         "accounts.list" => "/reference",
         _ => "/node",
     }
@@ -988,6 +997,19 @@ fn rows<'a>(
                 })
                 .collect()
         }
+        "inbox.list" => super::super::serve::inbox::listed(super::seed_items(&whole.seed))
+            .into_iter()
+            .map(|view| {
+                let fields = view
+                    .run
+                    .map(|run| ("run", run.to_string()))
+                    .into_iter()
+                    .collect();
+                (view.item.to_string(), row(view.project, fields))
+            })
+            .collect(),
+        // The mock holds no standing rule, and the seed log declares none.
+        "inbox.rules" => Vec::new(),
         "accounts.list" => views
             .accounts
             .iter()

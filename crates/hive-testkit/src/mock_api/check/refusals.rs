@@ -10,6 +10,7 @@
 
 use std::collections::BTreeSet;
 
+use hive_api::contract::command::COMMAND;
 use hive_api::contract::cursor::Cursor;
 use hive_api::contract::door::{BODY_MOST, Code};
 use hive_api::contract::error::{ErrorCode, Problem};
@@ -21,24 +22,34 @@ use serde_json::Value;
 
 use super::{Answer as Answered, Check, Whole, cursor_of};
 
-/// The codes that no case of the check provokes, each with the reason: a code that no request of a
-/// client provokes from a server without faults, and a code that only a command answers, while
-/// every command of this build is a route of a later phase. Every other code of
-/// [`ErrorCode::ALL`] is asked by a case of the check, and a test of the check holds it so.
-pub const UNPROVOKABLE: &[(ErrorCode, &str)] = &[
-    (
-        ErrorCode::CommandConflict,
-        "only a command answers it, and the commands of this build are the routes of secrets, of phase 2, which the mock does not serve: the check asks them for 501 not_built only",
-    ),
-    (
-        ErrorCode::CommandRefused,
-        "only a command answers it, and the commands of this build are the routes of secrets, of phase 2, which the mock does not serve: the check asks them for 501 not_built only",
-    ),
-    (
-        ErrorCode::Internal,
-        "a fault of the server, which no request provokes from a server without faults",
-    ),
-];
+/// The codes that no request of a client provokes from a server without faults, each with the
+/// reason. Every other code of [`ErrorCode::ALL`] is asked by a case of the check, and a test of
+/// the check holds it so: the codes of a command by the commands of the inbox
+/// ([`Check::inbox_commands`]).
+pub const UNPROVOKABLE: &[(ErrorCode, &str)] = &[(
+    ErrorCode::Internal,
+    "a fault of the server, which no request provokes from a server without faults",
+)];
+
+/// The id of the command of each case of an id that names nothing on a command, which no command
+/// is answered by, since a server answers the case `404` before it runs anything.
+const WITH_ID_COMMAND: &str = "019af463-8f9b-7c01-8abc-0123456789ab";
+
+/// A body that the request of the command `route` reads, which a case sends where it asks what
+/// comes after the body.
+fn fitting(route: &str) -> String {
+    match route {
+        "inbox.answer" => r#"{"choice":0}"#,
+        "inbox.defer" => r#"{"until":"2026-12-06T11:00:00.000Z"}"#,
+        "secrets.rotated" => r#"{"guard":"guarded"}"#,
+        "secrets.scope" => {
+            r#"{"scope":{"projects":{"kind":"every"},"roles":{"kind":"every"},"nodes":{"kind":"every"}}}"#
+        }
+        "secrets.use" => r#"{"grant":"invented-grant"}"#,
+        _ => "",
+    }
+    .to_owned()
+}
 
 /// An id of the form of every id of the API that the seed log holds nowhere.
 const UNKNOWN_ID: &str = "019af463-8f9b-7abc-8abc-0123456789ab";
@@ -102,6 +113,9 @@ pub(super) enum Class {
     /// Every route that takes a one-time code in its body: a body that names none, and codes that
     /// the server did not make.
     Code,
+    /// Each code of a command, on the commands of the inbox and an item of the seed log that
+    /// waits ([`Check::inbox_commands`]).
+    Command,
     /// Every route that takes a cursor: one ahead of the log, by its parameter, and on a stream by
     /// `Last-Event-ID` as well. A list refuses it with `410 cursor_unknown`, and a stream answers
     /// it with a `reset`.
@@ -292,13 +306,20 @@ pub(super) fn cases(routes: &[Route], ahead: Option<&str>) -> Vec<Refusal> {
                 segment
             });
         }
-        cases.push(Refusal::on(
+        let mut case = Refusal::on(
             Class::WithId,
             route,
             format!("an id that names nothing on {}", route.id),
             path,
             Expect::refused(ErrorCode::NotFound),
-        ));
+        );
+        // A server reads the body before it looks the id up (the module doc of routes.rs, steps
+        // 4 and 5), and a command its header, so the case of a command sends a body that reads.
+        if matches!(route.answer, Answer::Accepted) {
+            case.more.push((COMMAND, WITH_ID_COMMAND.to_owned()));
+            case.body = fitting(route.id).into_bytes();
+        }
+        cases.push(case);
     }
     let mut paths: Vec<&str> = Vec::new();
     for route in routes {
@@ -596,6 +617,9 @@ impl Check {
         for route in ROUTES.iter().filter(|route| route.takes == Takes::Code) {
             self.code_twice(route);
         }
+        if self.serves("inbox.answer") {
+            self.inbox_commands(whole);
+        }
         self.streams_most();
     }
 
@@ -713,6 +737,110 @@ impl Check {
                         .unwrap_or_default()
                 ),
             );
+        }
+    }
+
+    /// The codes of a command, asked on the commands of the inbox, on the first item of the seed
+    /// log that waits and on the first that is closed: an answer that saw an answer that is not in
+    /// force, `409 command_conflict`; the id of that command again with another body that the
+    /// mock would take under a new id, `409` as well; a command without the header
+    /// `Hive-Command`, `400 bad_parameter`; an answer that says nothing, an answer that chooses an
+    /// option that the item does not offer, an answer to a closed item, and a putting aside until a
+    /// time that has passed, each `422 command_refused`. A refused command runs nothing, so the
+    /// items stand after them as before.
+    pub(super) fn inbox_commands(&mut self, whole: &Whole) {
+        let place = "the commands of the inbox";
+        let items = super::seed_items(&whole.seed);
+        let waiting = items
+            .iter()
+            .find(|item| super::super::serve::inbox::waits(item));
+        let closed = items
+            .iter()
+            .find(|item| !super::super::serve::inbox::waits(item));
+        let (Some(item), Some(closed)) = (waiting, closed) else {
+            self.fail(
+                place,
+                "the seed log holds no needs-you item that waits and none that is closed, on which the check asks the codes of a command",
+            );
+            return;
+        };
+        let offered = item.options.len();
+        let cases = [
+            (
+                "an answer that saw an answer that is not in force",
+                "inbox.answer",
+                item,
+                Some("019af463-8f9b-7c02-8abc-0123456789ab"),
+                serde_json::json!({ "choice": 0, "seen": UNKNOWN_ID }),
+                ErrorCode::CommandConflict,
+            ),
+            (
+                "the id of that command again, with another body that a new id would make an answer",
+                "inbox.answer",
+                item,
+                Some("019af463-8f9b-7c02-8abc-0123456789ab"),
+                serde_json::json!({ "choice": 0 }),
+                ErrorCode::CommandConflict,
+            ),
+            (
+                "an answer without the header Hive-Command",
+                "inbox.answer",
+                item,
+                None,
+                serde_json::json!({ "choice": 0 }),
+                ErrorCode::BadParameter,
+            ),
+            (
+                "an answer that chooses no option and says nothing",
+                "inbox.answer",
+                item,
+                Some("019af463-8f9b-7c05-8abc-0123456789ab"),
+                serde_json::json!({}),
+                ErrorCode::CommandRefused,
+            ),
+            (
+                "an answer that chooses an option that the item does not offer",
+                "inbox.answer",
+                item,
+                Some("019af463-8f9b-7c03-8abc-0123456789ab"),
+                serde_json::json!({ "choice": offered }),
+                ErrorCode::CommandRefused,
+            ),
+            (
+                "an answer to an item that is closed",
+                "inbox.answer",
+                closed,
+                Some("019af463-8f9b-7c06-8abc-0123456789ab"),
+                serde_json::json!({ "choice": 0 }),
+                ErrorCode::CommandRefused,
+            ),
+            (
+                "a putting aside until a time that has passed",
+                "inbox.defer",
+                item,
+                Some("019af463-8f9b-7c04-8abc-0123456789ab"),
+                serde_json::json!({ "until": "2026-12-06T09:00:00.000Z" }),
+                ErrorCode::CommandRefused,
+            ),
+        ];
+        for (name, id, on, command, body, code) in cases {
+            let Some(route) = ROUTES.iter().find(|route| route.id == id) else {
+                self.fail(place, format!("the table of routes has no route {id}"));
+                continue;
+            };
+            let target = route.path.replace("{item}", &on.item.to_string());
+            let mut case = Refusal::on(
+                Class::Command,
+                route,
+                format!("{name}, on {id}"),
+                target,
+                Expect::refused(code),
+            )
+            .with_body(body.to_string().into_bytes());
+            if let Some(command) = command {
+                case.more.push((COMMAND, command.to_owned()));
+            }
+            self.refuse(&case, whole);
         }
     }
 

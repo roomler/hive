@@ -635,6 +635,17 @@ pub struct FindingsQuery {
     pub paging: Paging,
 }
 
+/// `GET /v1/inbox`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct InboxQuery {
+    /// The projects.
+    pub project: Option<ProjectSet>,
+    /// The items of one run.
+    pub run: Option<RunId>,
+    /// The page.
+    pub paging: Paging,
+}
+
 /// `GET /v1/tasks`.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct TasksQuery {
@@ -1065,6 +1076,20 @@ impl FromPairs for RouterSessionsQuery {
 }
 
 impl FromPairs for FindingsQuery {
+    const PARAMS: &'static [Param] = &[PROJECT, RUN, LIMIT, NEXT];
+
+    fn from_pairs(pairs: &Pairs<'_>) -> Result<Self, BadParameter> {
+        check_names(pairs, Self::PARAMS)?;
+        let read = Read(pairs);
+        Ok(Self {
+            project: read.projects(&PROJECT)?,
+            run: read.one(&RUN, "id of a run")?,
+            paging: read.paging()?,
+        })
+    }
+}
+
+impl FromPairs for InboxQuery {
     const PARAMS: &'static [Param] = &[PROJECT, RUN, LIMIT, NEXT];
 
     fn from_pairs(pairs: &Pairs<'_>) -> Result<Self, BadParameter> {
