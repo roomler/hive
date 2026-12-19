@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use hive_core::clock::{SeededEntropy, SimulatedClock};
 use hive_core::event::secret::{Delivery, Guard};
 use hive_core::handle::{Backend as BackendKind, Handle, Reach, Scope};
-use hive_core::id::NodeId;
+use hive_core::id::{NodeId, ProjectId};
 use hive_core::name::RoleName;
 use hive_core::time::Timestamp;
 use hive_testkit::canary::Canary;
@@ -82,6 +82,7 @@ fn no_word_of_hive_secrets_takes_a_value() {
         words::PROJECT,
         words::ROLE,
         words::NODE,
+        words::EVERYWHERE,
     ] {
         for named in ["value", "secret", "password", "token", "key"] {
             assert!(!word.contains(named), "{word} is named for a value");
@@ -130,8 +131,9 @@ fn a_text_where_a_handle_belongs_is_not_repeated_in_the_error() {
     }
 }
 
-/// The words read to what each command asks for, a scope that no word narrows reaching every
-/// one; a word given twice, a word without its value and a command without its handle are wrong.
+/// The words read to what each command asks for, a kind of the scope that no word names reaching
+/// every one of its kind; a word given twice, a word without its value and a command without its
+/// handle are wrong.
 #[test]
 fn the_words_read_to_what_each_command_asks() {
     assert_eq!(words::read(&[]), Ok(Asked::List));
@@ -180,7 +182,7 @@ fn the_words_read_to_what_each_command_asks() {
         }))
     );
     assert_eq!(
-        words::read(&["add", "vault:acme/db"]),
+        words::read(&["add", "vault:acme/db", "--everywhere"]),
         Ok(Asked::Add(Add {
             handle: db.clone(),
             backend: None,
@@ -189,7 +191,7 @@ fn the_words_read_to_what_each_command_asks() {
         }))
     );
     assert_eq!(
-        words::read(&["scope", "vault:acme/db"]),
+        words::read(&["scope", "vault:acme/db", "--everywhere"]),
         Ok(Asked::Scope(db, everything()))
     );
     let wrong: [(&[&str], Wrong); 6] = [
@@ -238,6 +240,113 @@ fn the_words_read_to_what_each_command_asks() {
     for command in COMMANDS {
         assert!(words::USAGE.contains(&format!("hive secrets {command}")) || command == "list");
     }
+}
+
+/// A scope is never given by omission: `add` and `scope` with no project, role or node and no
+/// `--everywhere` are refused, and so is `--everywhere` beside a project, a role or a node. The
+/// error names no word that the person typed, and the usage names `--everywhere`.
+#[test]
+fn a_scope_is_never_given_by_omission() {
+    let node = NodeId::new(Timestamp::from_unix_millis(2).unwrap(), [2; 10]).to_string();
+    let none: [(&[&str], &str); 3] = [
+        (&["add", "vault:acme/db"], "add"),
+        (
+            &[
+                "add",
+                "vault:acme/db",
+                "--backend",
+                "file",
+                "--delivery=helper",
+            ],
+            "add",
+        ),
+        (&["scope", "vault:acme/db"], "scope"),
+    ];
+    for (line, command) in none {
+        let wrong = words::read(line).unwrap_err();
+        assert_eq!(wrong, Wrong::NoScope { command }, "{line:?}");
+        let shown = wrong.to_string();
+        assert!(!shown.contains("acme"), "{shown}");
+        assert!(shown.contains(words::EVERYWHERE), "{shown}");
+    }
+    let project = ProjectId::new(Timestamp::from_unix_millis(3).unwrap(), [3; 10]).to_string();
+    for command in ["add", "scope"] {
+        for (word, value) in [
+            (words::PROJECT, project.as_str()),
+            (words::ROLE, "builder"),
+            (words::NODE, node.as_str()),
+        ] {
+            for line in [
+                [command, "vault:acme/db", "--everywhere", word, value],
+                [command, "vault:acme/db", word, value, "--everywhere"],
+            ] {
+                let wrong = words::read(&line).unwrap_err();
+                assert_eq!(wrong, Wrong::Everywhere, "{line:?}");
+                let shown = wrong.to_string();
+                assert!(!shown.contains("acme"), "{shown}");
+                assert!(!shown.contains(value), "{shown}");
+            }
+        }
+    }
+    assert_eq!(
+        words::read(&["scope", "vault:acme/db", "--everywhere", "--everywhere"]),
+        Err(Wrong::Twice {
+            word: words::EVERYWHERE,
+        })
+    );
+    let canary = Canary::new(SEED, 1);
+    let planted = value(&canary, 0);
+    let glued = format!("--everywhere={planted}");
+    let wrong = words::read(&["add", "vault:acme/db", &glued]).unwrap_err();
+    assert_eq!(
+        wrong,
+        Wrong::NotAWord {
+            at: 3,
+            command: "add",
+        }
+    );
+    let shown = wrong.to_string();
+    assert!(
+        canary.search("error", shown.as_bytes()).is_empty(),
+        "{shown}"
+    );
+    for command in ["rotated", "remove", "helper"] {
+        assert_eq!(
+            words::read(&[command, "vault:acme/db", "--everywhere"]),
+            Err(Wrong::NotAWord { at: 3, command }),
+        );
+    }
+    assert!(words::USAGE.contains(words::EVERYWHERE), "{}", words::USAGE);
+}
+
+/// `--everywhere` gives exactly the scope that `add` and `scope` gave before with no word of
+/// the scope: every project, role and node, those made later included, as the log writes it.
+#[test]
+fn everywhere_is_the_scope_of_every_project_role_and_node() {
+    let db = handle("acme/db");
+    let Ok(Asked::Add(added)) = words::read(&[
+        "add",
+        "vault:acme/db",
+        "--delivery",
+        "brokered",
+        "--everywhere",
+    ]) else {
+        panic!("add --everywhere does not read");
+    };
+    assert_eq!(added.delivery, Some(Delivery::Brokered));
+    assert_eq!(
+        words::read(&["scope", "vault:acme/db", "--everywhere"]),
+        Ok(Asked::Scope(db, added.scope.clone()))
+    );
+    assert_eq!(added.scope, everything());
+    assert_eq!(
+        serde_json::to_value(&added.scope).unwrap(),
+        serde_json::json!({
+            "projects": {"kind": "every"},
+            "roles": {"kind": "every"},
+            "nodes": {"kind": "every"},
+        })
+    );
 }
 
 /// A reader that gives its bytes a few at a time, then fails where `fails` says so.
