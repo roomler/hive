@@ -1,0 +1,266 @@
+//! A secret service of the test's own, served on a private bus, which answers as the test sets it
+//! and counts what the store asked. It shows what a keyring of the test cannot be made to show:
+//! an item that is locked in a collection that is not, a prompt that a call hands back, the answer
+//! of the person to a prompt, and a service that refuses every session. It keeps nothing: every
+//! search finds its one item, which holds an invented value.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use zbus::blocking::Connection;
+use zbus::object_server::SignalEmitter;
+use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+
+/// The value that the item of the fake holds.
+pub const VALUE: &[u8] = b"invented-value-of-the-fake";
+
+const SERVICE_PATH: &str = "/org/freedesktop/secrets";
+const COLLECTION: &str = "/org/freedesktop/secrets/collection/fake";
+const ITEM: &str = "/org/freedesktop/secrets/collection/fake/item";
+const PROMPT: &str = "/org/freedesktop/secrets/prompt/fake";
+const SESSION: &str = "/org/freedesktop/secrets/session/fake";
+const NOTHING: &str = "/";
+
+/// How the fake answers.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Setting {
+    /// `OpenSession` is refused with `AccessDenied`.
+    pub refuses_sessions: bool,
+    /// The item is locked; the collection never is.
+    pub item_locked: bool,
+    /// `CreateItem`, `Delete` and `Unlock` hand back a prompt.
+    pub prompts: bool,
+    /// The person dismisses a prompt that is shown.
+    pub person_dismisses: bool,
+}
+
+/// What the store asked the fake.
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct Asked {
+    /// Calls of `Unlock`.
+    pub unlocks: usize,
+    /// Calls of `Prompt`, each a prompt shown to the person.
+    pub prompts: usize,
+    /// Calls of `Dismiss`.
+    pub dismissals: usize,
+    /// Calls of `GetSecret`.
+    pub reads: usize,
+    /// Calls of `CreateItem`.
+    pub writes: usize,
+}
+
+#[derive(Default)]
+struct State {
+    setting: Setting,
+    asked: Asked,
+}
+
+type Shared = Arc<Mutex<State>>;
+
+fn lock(state: &Shared) -> MutexGuard<'_, State> {
+    state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn path(text: &'static str) -> OwnedObjectPath {
+    OwnedObjectPath::try_from(text).unwrap()
+}
+
+/// The prompt that a call hands back, or none.
+fn prompt_of(state: &Shared) -> OwnedObjectPath {
+    path(if lock(state).setting.prompts {
+        PROMPT
+    } else {
+        NOTHING
+    })
+}
+
+/// The fake on its bus, which owns the name of the secret service there while it lives.
+pub struct Fake {
+    state: Shared,
+    _connection: Connection,
+}
+
+impl Fake {
+    /// Serves the fake on the bus at `address`, set as `setting`.
+    pub fn serve(address: &str, setting: Setting) -> Self {
+        let state = Arc::new(Mutex::new(State {
+            setting,
+            asked: Asked::default(),
+        }));
+        let connection = zbus::blocking::connection::Builder::address(address)
+            .unwrap()
+            .serve_at(
+                SERVICE_PATH,
+                Service {
+                    state: state.clone(),
+                },
+            )
+            .unwrap()
+            .serve_at(
+                COLLECTION,
+                Collection {
+                    state: state.clone(),
+                },
+            )
+            .unwrap()
+            .serve_at(
+                ITEM,
+                Item {
+                    state: state.clone(),
+                },
+            )
+            .unwrap()
+            .serve_at(
+                PROMPT,
+                Prompt {
+                    state: state.clone(),
+                },
+            )
+            .unwrap()
+            .serve_at(SESSION, Session)
+            .unwrap()
+            .name("org.freedesktop.secrets")
+            .unwrap()
+            .build()
+            .unwrap();
+        Self {
+            state,
+            _connection: connection,
+        }
+    }
+
+    /// What the store asked so far.
+    pub fn asked(&self) -> Asked {
+        lock(&self.state).asked.clone()
+    }
+
+    /// Sets how the person answers a prompt from now on.
+    pub fn person_dismisses(&self, dismisses: bool) {
+        lock(&self.state).setting.person_dismisses = dismisses;
+    }
+}
+
+struct Service {
+    state: Shared,
+}
+
+#[zbus::interface(name = "org.freedesktop.Secret.Service")]
+impl Service {
+    fn open_session(
+        &self,
+        _algorithm: String,
+        _input: OwnedValue,
+    ) -> zbus::fdo::Result<(Value<'static>, OwnedObjectPath)> {
+        if lock(&self.state).setting.refuses_sessions {
+            return Err(zbus::fdo::Error::AccessDenied(
+                "the fake refuses every session".to_owned(),
+            ));
+        }
+        Ok((Value::from(""), path(SESSION)))
+    }
+
+    fn read_alias(&self, _name: String) -> OwnedObjectPath {
+        path(COLLECTION)
+    }
+
+    fn unlock(&self, _objects: Vec<OwnedObjectPath>) -> (Vec<OwnedObjectPath>, OwnedObjectPath) {
+        lock(&self.state).asked.unlocks += 1;
+        (Vec::new(), prompt_of(&self.state))
+    }
+}
+
+struct Collection {
+    state: Shared,
+}
+
+#[zbus::interface(name = "org.freedesktop.Secret.Collection")]
+impl Collection {
+    #[zbus(property)]
+    fn locked(&self) -> bool {
+        false
+    }
+
+    fn search_items(&self, _attributes: HashMap<String, String>) -> Vec<OwnedObjectPath> {
+        vec![path(ITEM)]
+    }
+
+    fn create_item(
+        &self,
+        _properties: HashMap<String, OwnedValue>,
+        _secret: (OwnedObjectPath, Vec<u8>, Vec<u8>, String),
+        _replace: bool,
+    ) -> (OwnedObjectPath, OwnedObjectPath) {
+        lock(&self.state).asked.writes += 1;
+        (path(NOTHING), prompt_of(&self.state))
+    }
+}
+
+struct Item {
+    state: Shared,
+}
+
+#[zbus::interface(name = "org.freedesktop.Secret.Item")]
+impl Item {
+    #[zbus(property)]
+    fn locked(&self) -> bool {
+        lock(&self.state).setting.item_locked
+    }
+
+    fn get_secret(
+        &self,
+        session: OwnedObjectPath,
+    ) -> ((OwnedObjectPath, Vec<u8>, Vec<u8>, String),) {
+        lock(&self.state).asked.reads += 1;
+        ((
+            session,
+            Vec::new(),
+            VALUE.to_vec(),
+            "application/octet-stream".to_owned(),
+        ),)
+    }
+
+    fn delete(&self) -> OwnedObjectPath {
+        prompt_of(&self.state)
+    }
+}
+
+struct Prompt {
+    state: Shared,
+}
+
+#[zbus::interface(name = "org.freedesktop.Secret.Prompt")]
+impl Prompt {
+    async fn prompt(
+        &self,
+        _window_id: String,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<()> {
+        let dismissed = {
+            let mut state = lock(&self.state);
+            state.asked.prompts += 1;
+            state.setting.person_dismisses
+        };
+        Self::completed(&emitter, dismissed, Value::from("")).await?;
+        Ok(())
+    }
+
+    fn dismiss(&self) {
+        lock(&self.state).asked.dismissals += 1;
+    }
+
+    #[zbus(signal)]
+    async fn completed(
+        emitter: &SignalEmitter<'_>,
+        dismissed: bool,
+        result: Value<'_>,
+    ) -> zbus::Result<()>;
+}
+
+struct Session;
+
+#[zbus::interface(name = "org.freedesktop.Secret.Session")]
+impl Session {
+    fn close(&self) {}
+}

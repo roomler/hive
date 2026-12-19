@@ -1,0 +1,455 @@
+//! The secret service of Linux, on a private bus with a keyring of the test or a fake of the test
+//! (`fake`), and with no bus.
+
+mod fake;
+
+use std::collections::HashMap;
+use std::io::{BufRead as _, BufReader};
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+
+use hive_vault::backends::file::FileStore;
+use hive_vault::backends::system::{self, SystemPlace};
+use hive_vault::backends::{
+    Backend, BackendError, BackendKind, Backends, Interaction, Secret, contract,
+};
+use hive_vault::folder::Folder;
+use zbus::blocking::{Connection, Proxy};
+use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+
+use self::fake::{Asked, Fake, Setting};
+use super::{Scratch, TestFiles, entry, fresh_vault};
+
+/// The password of the keyring of the test, which holds invented values alone.
+const PASSWORD: &[u8] = b"invented-password-of-a-test-keyring";
+
+/// What the bus of a test starts at the first call to the name of the secret service.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Starts {
+    /// A keyring daemon of the test.
+    Keyring,
+    /// A program of the test that ends at once, so that the bus fails to start the service.
+    Broken,
+    /// Nothing: nobody owns the name, or a fake of the test owns it.
+    Nothing,
+}
+
+/// A session bus of the test, with a keyring daemon of the test where it starts one, and with
+/// every file of both in its temporary folder. The bus starts the keyring at the first call to its
+/// name, and holds that call until the keyring owns the name, so the test waits for nothing; the
+/// keyring ends with its bus.
+struct PrivateService {
+    bus: Child,
+    address: String,
+    _scratch: Scratch,
+}
+
+impl PrivateService {
+    fn start(test: &str, starts: Starts) -> Self {
+        let scratch = Scratch::new(test);
+        let home = scratch.path();
+        for folder in ["run", "data", "config", "cache", "services"] {
+            std::fs::create_dir_all(home.join(folder)).unwrap();
+        }
+        let program = home.join("service");
+        match starts {
+            Starts::Keyring => {
+                let found = Command::new("gnome-keyring-daemon")
+                    .arg("--version")
+                    .output();
+                assert!(
+                    found.is_ok_and(|said| said.status.success()),
+                    "gnome-keyring-daemon, which the store tests of Linux need: CI installs it (docs/testing.md)"
+                );
+                std::fs::write(home.join("password"), PASSWORD).unwrap();
+                std::fs::write(&program, format!(
+                    "#!/bin/sh\nexec gnome-keyring-daemon --foreground --unlock --components=secrets < \"{}\" 2> \"{}\"\n",
+                    home.join("password").display(),
+                    home.join("keyring.log").display()
+                )).unwrap();
+            }
+            Starts::Broken => std::fs::write(&program, "#!/bin/sh\nexit 1\n").unwrap(),
+            Starts::Nothing => {}
+        }
+        if starts != Starts::Nothing {
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::write(
+                home.join("services/org.freedesktop.secrets.service"),
+                format!(
+                    "[D-BUS Service]\nName=org.freedesktop.secrets\nExec={}\n",
+                    program.display()
+                ),
+            )
+            .unwrap();
+        }
+        let config = home.join("bus.conf");
+        std::fs::write(&config, format!(
+            "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\" \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\">\n<busconfig><type>session</type><listen>unix:path={}</listen><auth>EXTERNAL</auth><servicedir>{}</servicedir><policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/><allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>\n",
+            home.join("bus").display(),
+            home.join("services").display()
+        )).unwrap();
+        let mut bus = isolated(Command::new("dbus-daemon"), home)
+            .arg(format!("--config-file={}", config.display()))
+            .args(["--nofork", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(home.join("bus.log")).unwrap())
+            .spawn()
+            .expect("dbus-daemon, which the store tests of Linux need: CI installs it (docs/testing.md)");
+        // The bus prints its address once it listens.
+        let mut address = String::new();
+        BufReader::new(bus.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        let address = address.trim().to_owned();
+        assert!(
+            !address.is_empty(),
+            "the bus of the test printed no address"
+        );
+        Self {
+            bus,
+            address,
+            _scratch: scratch,
+        }
+    }
+
+    /// A connection of the test to the bus, for the calls that the store never makes.
+    fn connection(&self) -> Connection {
+        zbus::blocking::connection::Builder::address(self.address.as_str())
+            .unwrap()
+            .build()
+            .unwrap()
+    }
+
+    fn place(&self) -> SystemPlace {
+        SystemPlace::Bus(self.address.clone())
+    }
+}
+
+impl Drop for PrivateService {
+    fn drop(&mut self) {
+        let _ = self.bus.kill();
+        let _ = self.bus.wait();
+    }
+}
+
+/// A proxy of the secret service at `path`.
+fn proxy<'c>(bus: &'c Connection, path: &str, interface: &str) -> Proxy<'c> {
+    Proxy::new(
+        bus,
+        "org.freedesktop.secrets",
+        path.to_owned(),
+        interface.to_owned(),
+    )
+    .unwrap()
+}
+
+/// A command with no variable of the person's environment but the path of the programs, and with
+/// its home and the folders of XDG in the folder of the test.
+fn isolated(mut command: Command, home: &Path) -> Command {
+    command
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .env("XDG_RUNTIME_DIR", home.join("run"))
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_CACHE_HOME", home.join("cache"))
+        .stdin(Stdio::null());
+    command
+}
+
+#[test]
+fn a_private_secret_service_keeps_the_contract() {
+    let service = PrivateService::start("service", Starts::Keyring);
+    let store = system::open(&service.place(), Interaction::Refused).unwrap();
+    contract::check(store.as_ref(), &fresh_vault()).unwrap();
+}
+
+#[test]
+fn a_locked_collection_is_refused_without_a_prompt() {
+    let service = PrivateService::start("locked", Starts::Keyring);
+    let store = system::open(&service.place(), Interaction::Refused).unwrap();
+    let kept = entry(&fresh_vault(), "vault:stores/locked");
+    store
+        .put(&kept, &Secret::new(b"invented".to_vec()))
+        .unwrap();
+
+    let bus = service.connection();
+    let secrets = |path: &str, interface: &str| proxy(&bus, path, interface);
+    let service_proxy = secrets("/org/freedesktop/secrets", "org.freedesktop.Secret.Service");
+    let collection: OwnedObjectPath = service_proxy.call("ReadAlias", &("default",)).unwrap();
+    let _: (Vec<OwnedObjectPath>, OwnedObjectPath) = service_proxy
+        .call("Lock", &(vec![collection.clone()],))
+        .unwrap();
+
+    assert_eq!(store.get(&kept).err(), Some(BackendError::Asks));
+    assert_eq!(
+        store.put(&kept, &Secret::new(b"other".to_vec())),
+        Err(BackendError::Asks)
+    );
+    assert_eq!(store.remove(&kept), Err(BackendError::Asks));
+    let locked: bool = secrets(collection.as_str(), "org.freedesktop.Secret.Collection")
+        .get_property("Locked")
+        .unwrap();
+    assert!(locked, "no prompt unlocked the collection");
+}
+
+#[test]
+fn two_items_of_one_entry_are_refused() {
+    let service = PrivateService::start("two-items", Starts::Keyring);
+    let store = system::open(&service.place(), Interaction::Refused).unwrap();
+    let vault = fresh_vault();
+    let bus = service.connection();
+    let secrets = |path: &str, interface: &str| proxy(&bus, path, interface);
+    let service_proxy = secrets("/org/freedesktop/secrets", "org.freedesktop.Secret.Service");
+    let collection: OwnedObjectPath = service_proxy.call("ReadAlias", &("default",)).unwrap();
+    let (_, session): (OwnedValue, OwnedObjectPath) = service_proxy
+        .call("OpenSession", &("plain", Value::from("")))
+        .unwrap();
+    let attributes = HashMap::from([
+        ("hive-vault", vault.as_str().to_owned()),
+        ("handle", "vault:stores/twice".to_owned()),
+    ]);
+    for label in ["one", "two"] {
+        let properties = HashMap::from([
+            ("org.freedesktop.Secret.Item.Label", Value::from(label)),
+            (
+                "org.freedesktop.Secret.Item.Attributes",
+                Value::from(attributes.clone()),
+            ),
+        ]);
+        let secret = (
+            session.clone(),
+            Vec::<u8>::new(),
+            label.as_bytes().to_vec(),
+            "text/plain",
+        );
+        let _: (OwnedObjectPath, OwnedObjectPath) =
+            secrets(collection.as_str(), "org.freedesktop.Secret.Collection")
+                .call("CreateItem", &(properties, secret, false))
+                .unwrap();
+    }
+    let answer = store.get(&entry(&vault, "vault:stores/twice"));
+    assert!(
+        matches!(answer, Err(BackendError::Failed(ref why)) if why.contains("2 items of one entry")),
+        "{answer:?}"
+    );
+}
+
+#[test]
+fn no_session_bus_gives_no_store_and_the_vault_takes_the_file() {
+    let scratch = Scratch::new("no-bus");
+    let nowhere = format!("unix:path={}", scratch.path().join("no-bus").display());
+    let system = system::open(&SystemPlace::Bus(nowhere), Interaction::Refused);
+    assert!(
+        matches!(system, Err(BackendError::Unavailable(_))),
+        "{:?}",
+        system.as_ref().err()
+    );
+    let backends = Backends {
+        system,
+        file: Box::new(FileStore::new(
+            Folder::at(scratch.path().join("vault")),
+            Arc::new(TestFiles),
+        )),
+    };
+    assert_eq!(backends.default_kind(), BackendKind::File);
+    let kept = entry(&fresh_vault(), "vault:stores/file");
+    let store = backends.of(backends.default_kind()).unwrap();
+    store
+        .put(&kept, &Secret::new(b"invented".to_vec()))
+        .unwrap();
+    assert_eq!(
+        store.get(&kept).unwrap().expose(<[u8]>::to_vec),
+        b"invented"
+    );
+}
+
+/// The store over a fake of the test, opened with `interaction`.
+fn over_a_fake(
+    test: &str,
+    setting: Setting,
+    interaction: Interaction,
+) -> (PrivateService, Fake, Box<dyn Backend>) {
+    let service = PrivateService::start(test, Starts::Nothing);
+    let fake = Fake::serve(&service.address, setting);
+    let store = system::open(&service.place(), interaction).unwrap();
+    (service, fake, store)
+}
+
+#[test]
+fn a_locked_item_in_an_open_collection_is_refused_without_a_prompt() {
+    let setting = Setting {
+        item_locked: true,
+        prompts: true,
+        ..Setting::default()
+    };
+    let (_service, fake, store) = over_a_fake("locked-item", setting, Interaction::Refused);
+    let kept = entry(&fresh_vault(), "vault:stores/locked-item");
+    assert_eq!(store.get(&kept).err(), Some(BackendError::Asks));
+    assert_eq!(store.remove(&kept), Err(BackendError::Asks));
+    assert_eq!(
+        fake.asked(),
+        Asked::default(),
+        "no unlock, no prompt, no read"
+    );
+}
+
+#[test]
+fn a_prompt_that_a_call_hands_back_is_dismissed_where_nobody_may_be_asked() {
+    let setting = Setting {
+        prompts: true,
+        ..Setting::default()
+    };
+    let (_service, fake, store) = over_a_fake("dismissed", setting, Interaction::Refused);
+    let kept = entry(&fresh_vault(), "vault:stores/dismissed");
+    assert_eq!(
+        store.put(&kept, &Secret::new(b"invented".to_vec())),
+        Err(BackendError::Asks)
+    );
+    assert_eq!(store.remove(&kept), Err(BackendError::Asks));
+    assert_eq!(
+        fake.asked(),
+        Asked {
+            dismissals: 2,
+            writes: 1,
+            ..Asked::default()
+        },
+        "each prompt is dismissed and none is shown"
+    );
+}
+
+#[test]
+fn where_a_person_is_there_the_prompt_is_shown_and_a_dismissal_refuses() {
+    let setting = Setting {
+        item_locked: true,
+        prompts: true,
+        person_dismisses: true,
+        ..Setting::default()
+    };
+    let (_service, fake, store) = over_a_fake("person", setting, Interaction::Allowed);
+    let kept = entry(&fresh_vault(), "vault:stores/person");
+    let refused = store.get(&kept);
+    assert!(
+        matches!(refused, Err(BackendError::Failed(ref why)) if why.contains("dismissed")),
+        "{:?}",
+        refused.err()
+    );
+    assert_eq!(
+        fake.asked(),
+        Asked {
+            unlocks: 1,
+            prompts: 1,
+            ..Asked::default()
+        }
+    );
+
+    fake.person_dismisses(false);
+    let read = store.get(&kept).unwrap();
+    assert_eq!(read.expose(<[u8]>::to_vec), fake::VALUE);
+    assert_eq!(
+        fake.asked(),
+        Asked {
+            unlocks: 2,
+            prompts: 2,
+            reads: 1,
+            ..Asked::default()
+        }
+    );
+}
+
+#[test]
+fn only_a_bus_with_no_service_is_no_store_and_a_service_that_refuses_is_a_refusal() {
+    for (test, starts) in [("nobody", Starts::Nothing), ("broken", Starts::Broken)] {
+        let service = PrivateService::start(test, starts);
+        let answer = system::open(&service.place(), Interaction::Refused);
+        assert!(
+            matches!(answer, Err(BackendError::Unavailable(_))),
+            "{test}: {:?}",
+            answer.err()
+        );
+    }
+
+    let service = PrivateService::start("refuses", Starts::Nothing);
+    let _fake = Fake::serve(
+        &service.address,
+        Setting {
+            refuses_sessions: true,
+            ..Setting::default()
+        },
+    );
+    let refused = system::open(&service.place(), Interaction::Refused);
+    assert!(
+        matches!(refused, Err(BackendError::Failed(ref why)) if why.contains("AccessDenied")),
+        "{:?}",
+        refused.as_ref().err()
+    );
+    let scratch = Scratch::new("refuses-file");
+    let backends = Backends {
+        system: refused,
+        file: Box::new(FileStore::new(
+            Folder::at(scratch.path().join("vault")),
+            Arc::new(TestFiles),
+        )),
+    };
+    assert_eq!(backends.default_kind(), BackendKind::System);
+    assert!(backends.of(backends.default_kind()).is_err());
+}
+
+#[test]
+fn a_bus_that_closes_the_connection_at_once_is_a_refusal() {
+    let scratch = Scratch::new("closing-bus");
+    let path = scratch.path().join("bus");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    // Accepts one connection and closes it before a word of the handshake.
+    let _closer = std::thread::spawn(move || {
+        if let Some(Ok(stream)) = listener.incoming().next() {
+            drop(stream);
+        }
+    });
+    let answer = system::open(
+        &SystemPlace::Bus(format!("unix:path={}", path.display())),
+        Interaction::Refused,
+    );
+    assert!(
+        matches!(answer, Err(BackendError::Failed(_))),
+        "{:?}",
+        answer.err()
+    );
+}
+
+#[test]
+fn a_bus_reached_through_a_file_is_a_refusal() {
+    let scratch = Scratch::new("bus-through-a-file");
+    let file = scratch.path().join("file");
+    std::fs::write(&file, b"invented").unwrap();
+    // The connection fails with "not a directory", for root too, and never reaches a bus.
+    let answer = system::open(
+        &SystemPlace::Bus(format!("unix:path={}", file.join("bus").display())),
+        Interaction::Refused,
+    );
+    assert!(
+        matches!(answer, Err(BackendError::Failed(_))),
+        "{:?}",
+        answer.err()
+    );
+}
+
+#[test]
+fn a_bus_whose_socket_nobody_listens_on_is_no_store() {
+    let scratch = Scratch::new("stale-bus");
+    let path = scratch.path().join("bus");
+    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    assert!(path.exists(), "the socket stays after its listener");
+    let answer = system::open(
+        &SystemPlace::Bus(format!("unix:path={}", path.display())),
+        Interaction::Refused,
+    );
+    assert!(
+        matches!(answer, Err(BackendError::Unavailable(_))),
+        "{:?}",
+        answer.err()
+    );
+}

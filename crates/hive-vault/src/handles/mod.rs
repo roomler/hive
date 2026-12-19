@@ -110,6 +110,8 @@ enum Of {
     Handle(Handle),
     /// The key of the fingerprints of the matcher.
     Matcher,
+    /// The identity of the encrypted files, where a store of the system keeps it.
+    FileKey,
 }
 
 impl EntryName {
@@ -119,6 +121,10 @@ impl EntryName {
     /// The account of the entry of the key of the matcher. Every handle begins `vault:`, so no
     /// handle is this account.
     pub const MATCHER: &'static str = "matcher";
+
+    /// The account of the entry of the identity of the encrypted files. Every handle begins
+    /// `vault:`, so no handle is this account.
+    pub const FILE_KEY: &'static str = "file-key";
 
     /// The name of the entry of `handle` in the vault `vault`.
     pub fn new(vault: &VaultId, handle: &Handle) -> Self {
@@ -138,11 +144,24 @@ impl EntryName {
         }
     }
 
-    /// The handle, or none for the entry of the key of the matcher.
+    /// The name of the entry in which a store of the system keeps the identity of the encrypted
+    /// files of the vault `vault`, which no handle names: `hive/<vault id>/file-key`. The
+    /// encrypted file never keeps it, since it would be encrypted to itself; its path
+    /// [`EntryName::file`] is `file.key.age`, whose name holds a dot, as no name of a handle does,
+    /// and the encrypted file refuses it.
+    pub fn file_key(vault: &VaultId) -> Self {
+        Self {
+            vault: vault.clone(),
+            of: Of::FileKey,
+        }
+    }
+
+    /// The handle, or none for the entry of the key of the matcher and of the identity of the
+    /// encrypted files.
     pub fn handle(&self) -> Option<&Handle> {
         match &self.of {
             Of::Handle(handle) => Some(handle),
-            Of::Matcher => None,
+            Of::Matcher | Of::FileKey => None,
         }
     }
 
@@ -151,11 +170,13 @@ impl EntryName {
         &self.vault
     }
 
-    /// The account of the entry in its service: the handle, or [`EntryName::MATCHER`].
+    /// The account of the entry in its service: the handle, [`EntryName::MATCHER`] or
+    /// [`EntryName::FILE_KEY`].
     pub fn account(&self) -> &str {
         match &self.of {
             Of::Handle(handle) => handle.as_str(),
             Of::Matcher => Self::MATCHER,
+            Of::FileKey => Self::FILE_KEY,
         }
     }
 
@@ -183,6 +204,7 @@ impl EntryName {
                 file.set_extension("age");
             }
             Of::Matcher => file.push("matcher.key.age"),
+            Of::FileKey => file.push("file.key.age"),
         }
         file
     }
