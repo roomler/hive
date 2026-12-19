@@ -249,6 +249,14 @@
 //! on the reader apart of the hub with no lock held, and swapped in under it (`Hub::rebuilt`).
 //! The task ends with the serving, before the parts stop.
 //!
+//! The writer of shadow mode runs its passes on a task of its own (`decide_on_notice`, the module
+//! doc of `router.rs`, The writer of shadow mode). The hub wakes it once a job that answers a
+//! request or a batch of the scheduler is kept, and when the policies change
+//! (`Hub::shadow_notice`), and the task hands a pass to the writer where one is asked for, waits
+//! for it outside the lock of the hub, and hands what became of it back (`Hub::shadow_decided`).
+//! The wakes that come while it does so make one pass more after it, so at most one pass waits
+//! beside the one that runs, and a hook is answered before the pass that decides what it started.
+//!
 //! No request waits on the standard error of the daemon, which the program that started it may
 //! hold in a pipe that nobody reads. What the daemon says while it serves, the hub's lines and a
 //! panic of a thread alike, goes to the writer of diagnostics (`diagnostics.rs`), whose own thread
@@ -684,6 +692,7 @@ fn start_from(
                 world: defined.world,
                 prices: defined.prices,
                 declarations: Some(defined.declarations),
+                policies: Some(defined.policies),
                 ..Given::default()
             };
             (given, Some(watching))
@@ -782,6 +791,11 @@ fn start_from(
     // The writer thread of the store takes the store from the hub, which writes through it from
     // here on (`keep.rs`).
     closing.running = Some(hub.hand_over(|store| Log::start(store, QUEUE_OF_JOBS))?);
+    // The writer of shadow mode decides once over the whole log, before the first hook (the module
+    // doc of `router.rs`).
+    if let Some(waiting) = hub.decide_shadow() {
+        hub.shadow_decided(waiting.kept_now());
+    }
     write_api_file(
         &config.home,
         &ApiFile {
@@ -1138,6 +1152,7 @@ pub fn serve_within(
             }
             runtime.spawn(close_on_the_tick(Arc::clone(&hub)));
             runtime.spawn(look_on_the_clock(Arc::clone(&hub)));
+            runtime.spawn(decide_on_notice(Arc::clone(&hub)));
             if let Some(watching) = watching {
                 runtime.spawn(scan_on_the_clock(
                     watching,
@@ -2203,6 +2218,31 @@ async fn close_on_the_tick(hub: Arc<Mutex<Hub<SqliteStore>>>) {
     }
 }
 
+/// The passes of the writer of shadow mode: each time that the hub wakes it, it hands a pass to the
+/// writer where one is asked for, waits for it outside the lock of the hub, and hands what became
+/// of it back (the module doc, The serving). The wakes that come meanwhile make one pass more. It
+/// runs until the runtime of the serving ends.
+async fn decide_on_notice(hub: Arc<Mutex<Hub<SqliteStore>>>) {
+    let Some(notice) = on_the_hub(&hub, |hub| hub.shadow_notice()).await else {
+        return;
+    };
+    loop {
+        notice.notified().await;
+        let asked = on_the_hub(&hub, |hub| {
+            if hub.shadow_due() {
+                hub.decide_shadow()
+            } else {
+                None
+            }
+        })
+        .await;
+        if let Some(Some(waiting)) = asked {
+            let kept = waiting.kept().await;
+            let _ = on_the_hub(&hub, move |hub| hub.shadow_decided(kept)).await;
+        }
+    }
+}
+
 /// The tick of the scheduler: it waits until the next timer is due, never more than
 /// `LOOK_EVERY`, and looks on the clock; each batch of the look is waited for outside the lock of
 /// the hub, in its order, and its answer goes back to the scheduler, and each ask of a job runs on
@@ -2469,6 +2509,7 @@ where
     let rebuild = on_the_hub(hub, move |hub| {
         let rebuild = hub.defined(defined.world, defined.prices);
         hub.declare(defined.declarations);
+        hub.define_policies(defined.policies);
         rebuild
     })
     .await
@@ -3675,23 +3716,32 @@ mod tests {
 
     /// The status and the body of the answer of the hub of a started daemon to `method target`,
     /// with the host of the daemon and the token of its `api.json`, as a client asks over its
-    /// socket.
+    /// socket, and then the pass of shadow mode that the answer asked for, as the task of the
+    /// serving runs it (`decide_on_notice`).
     fn asked(started: &Started, method: &str, target: &str, body: &[u8]) -> (u16, Vec<u8>) {
         let host = format!("127.0.0.1:{}", started.port);
         let bearer = format!("Bearer {}", started.token.as_str());
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
-        let answer = started
-            .hub
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .handle(&Request {
-                method,
-                path,
-                query,
-                headers: &[("Host", &host), ("Authorization", &bearer)],
-                body,
-            });
+        let mut hub = started.hub.lock().unwrap_or_else(PoisonError::into_inner);
+        let answer = hub.handle(&Request {
+            method,
+            path,
+            query,
+            headers: &[("Host", &host), ("Authorization", &bearer)],
+            body,
+        });
+        passed(&mut hub);
         (answer.status, answer.body)
+    }
+
+    /// Runs the pass of shadow mode that the hub asks for, where it asks for one, as the task of
+    /// the serving runs it (`decide_on_notice`).
+    fn passed(hub: &mut Hub<SqliteStore>) {
+        if hub.shadow_due()
+            && let Some(waiting) = hub.decide_shadow()
+        {
+            hub.shadow_decided(waiting.kept_now());
+        }
     }
 
     /// What a client reads of a home: the installation, the projects and the log.
@@ -3739,15 +3789,14 @@ mod tests {
     }
 
     /// The answer of the hub of a started daemon to the input of a hook of Claude Code posted with
-    /// its stamp, as the shim and the drain post it.
+    /// its stamp, as the shim and the drain post it, and then the pass of shadow mode that the
+    /// answer asked for ([`passed`]).
     fn stamped(started: &Started, stamp: &Stamp, hook: &str) -> u16 {
         let host = format!("127.0.0.1:{}", started.port);
         let bearer = format!("Bearer {}", started.token.as_str());
         let text = stamp.text();
-        started
-            .hub
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        let mut hub = started.hub.lock().unwrap_or_else(PoisonError::into_inner);
+        let status = hub
             .handle(&Request {
                 method: "POST",
                 path: "/hooks/claude-code",
@@ -3755,7 +3804,9 @@ mod tests {
                 headers: &[("Host", &host), ("Authorization", &bearer), (STAMP, &text)],
                 body: hook.as_bytes(),
             })
-            .status
+            .status;
+        passed(&mut hub);
+        status
     }
 
     /// What the store of a started daemon counted of the texts that came to it.
@@ -4020,6 +4071,7 @@ mod tests {
             world: hive_api::server::read::World::default(),
             prices: None,
             declarations: None,
+            policies: None,
             dev: None,
             stand_in: None,
             hook_keys: None,
@@ -4323,6 +4375,7 @@ mod tests {
                 world: hive_api::server::read::World::default(),
                 prices: Some(hive_testkit::runner::bench::prices(Timestamp::MIN)),
                 declarations: Arc::new(hive_store::ingest::attribute::NoDeclarations),
+                policies: Arc::new(crate::daemon::router::NoPolicies),
             },
         ));
         let after = handled(&hub, &token, "/v1/sessions");
@@ -8273,6 +8326,7 @@ mod tests {
             ReadsFail {
                 store,
                 fails: Arc::new(std::sync::atomic::AtomicUsize::new(fails)),
+                appends_fail: Arc::default(),
             }
         });
         hub
