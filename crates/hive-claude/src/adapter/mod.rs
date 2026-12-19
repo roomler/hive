@@ -19,7 +19,7 @@ use hive_core::name::HarnessName;
 use hive_rules::contract::{Answer, Point};
 
 use crate::launch::control::{ClaudeControl, Seams};
-use crate::{hooks, statusline, versions};
+use crate::{hooks, statusline, telemetry, transcript, versions};
 
 #[cfg(test)]
 mod suite;
@@ -84,6 +84,13 @@ impl Adapter for ClaudeCode {
         match input.source {
             Source::Hook => Ok(hooks::observe(&self.declaration, input.bytes, cx)),
             Source::StatusLine => Ok(statusline::observe(&self.declaration, input.bytes, cx)),
+            Source::Telemetry => Ok(telemetry::observe(&self.declaration, input.bytes, cx)),
+            Source::TranscriptImport => Ok(transcript::observe(
+                &self.declaration,
+                input.bytes,
+                input.resume,
+                cx,
+            )),
             _ => Err(ObserveError::NotMySource),
         }
     }

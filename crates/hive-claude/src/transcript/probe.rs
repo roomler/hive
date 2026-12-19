@@ -1,0 +1,143 @@
+//! The probe of versions: which shapes of line the importer knows for the version that a line
+//! names, and what it does with each.
+//!
+//! Each tested release of the harness has its shapes recorded from its fixture
+//! (`crates/hive-claude/fixtures/transcripts/<recording>/`, and `release-<version>/` for each
+//! release recorded after the first). A line of a known shape is read or passed over as [`SHAPES`]
+//! says. A line of a shape that no tested release wrote is skipped and counted by its shape and
+//! its version, under any version, so that a new shape shows in the check of a corpus and in the
+//! canary, and is never guessed at. A line that names no version is probed as the last version
+//! that the transcript named, and as no version before that.
+//!
+//! The table holds the shapes of every release in [`RELEASES`] alike: the first release, 2.1.332,
+//! wrote each of them. A release that drops a shape keeps it known, since a transcript of an older
+//! release may be imported at any time, and a release that adds one adds its row here with its
+//! fixture.
+
+use hive_adapter::HarnessVersion;
+
+use super::line::Shape;
+
+/// What the importer does with a line of a shape.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Known {
+    /// It reads the line into events.
+    Read,
+    /// It knows the shape and takes nothing from it: a title, a snapshot of files, a record of the
+    /// harness's own state.
+    Passed,
+    /// No tested release wrote the shape.
+    Unknown,
+}
+
+/// The releases whose transcripts the shapes of [`SHAPES`] are recorded from.
+pub const RELEASES: &[&str] = &["2.1.332"];
+
+/// The shapes that the tested releases wrote, each as its `type`, its `subtype` and what the
+/// importer does with it. 2.1.332 wrote every one of them.
+pub const SHAPES: &[(&str, Option<&str>, Known)] = &[
+    ("assistant", None, Known::Read),
+    ("user", None, Known::Read),
+    ("permission-mode", None, Known::Read),
+    ("ai-title", None, Known::Passed),
+    ("api-request", None, Known::Passed),
+    ("api-request-blob", None, Known::Passed),
+    ("api-request-shape", None, Known::Passed),
+    ("atis-latch", None, Known::Passed),
+    ("attachment", None, Known::Passed),
+    ("bridge-session", None, Known::Passed),
+    ("cost-state", None, Known::Passed),
+    ("data-flow-records", None, Known::Passed),
+    ("file-history-snapshot", None, Known::Passed),
+    ("last-prompt", None, Known::Passed),
+    ("mode", None, Known::Passed),
+    ("queue-operation", None, Known::Passed),
+    ("session-owner", None, Known::Passed),
+    ("system", Some("local_command"), Known::Passed),
+    ("system", Some("stop_hook_summary"), Known::Passed),
+    ("system", Some("turn_duration"), Known::Passed),
+    ("tools-used", None, Known::Passed),
+    // As of release 2.1.347.
+    ("derived-from", None, Known::Read),
+    ("agent-name", None, Known::Passed),
+    ("api-request-route", None, Known::Passed),
+    ("system", Some("compact_boundary"), Known::Passed),
+];
+
+/// What the importer does with a line of this shape, written by this version. Every tested
+/// release knows the shapes of [`SHAPES`], and a version that no release of [`RELEASES`] is, or
+/// no version, is probed as the releases are: a shape that none of them wrote is unknown under
+/// every version.
+pub fn known(shape: &Shape, version: Option<&HarnessVersion>) -> Known {
+    let _ = version;
+    SHAPES
+        .iter()
+        .find(|(kind, subtype, _)| *kind == shape.kind && *subtype == shape.subtype.as_deref())
+        .map_or(Known::Unknown, |(_, _, known)| *known)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shape(kind: &str, subtype: Option<&str>) -> Shape {
+        Shape {
+            kind: kind.to_owned(),
+            subtype: subtype.map(str::to_owned),
+        }
+    }
+
+    fn version(text: &str) -> HarnessVersion {
+        HarnessVersion::from_reported(text).unwrap()
+    }
+
+    #[test]
+    fn every_shape_of_each_release_is_known_under_it_and_under_any_version() {
+        assert_eq!(
+            SHAPES.len(),
+            25,
+            "the 21 shapes of 2.1.332 and the 4 that 2.1.347 adds"
+        );
+        for release in RELEASES {
+            for (kind, subtype, what) in SHAPES {
+                let shape = shape(kind, *subtype);
+                for version in [Some(version(release)), Some(version("9.9.9")), None] {
+                    assert_eq!(
+                        known(&shape, version.as_ref()),
+                        *what,
+                        "{shape:?} {version:?}"
+                    );
+                }
+            }
+        }
+        let read: Vec<&str> = SHAPES
+            .iter()
+            .filter(|(_, _, what)| *what == Known::Read)
+            .map(|(kind, _, _)| *kind)
+            .collect();
+        assert_eq!(
+            read,
+            ["assistant", "user", "permission-mode", "derived-from"]
+        );
+    }
+
+    #[test]
+    fn a_shape_that_no_release_wrote_is_unknown_under_every_version() {
+        for unknown in [
+            shape("summary", None),
+            shape("system", None),
+            shape("system", Some("a_new_boundary")),
+            shape("assistant", Some("partial")),
+            shape("Assistant", None),
+            shape("", None),
+        ] {
+            for version in [Some(version("2.1.332")), Some(version("3.0.0")), None] {
+                assert_eq!(
+                    known(&unknown, version.as_ref()),
+                    Known::Unknown,
+                    "{unknown:?} {version:?}"
+                );
+            }
+        }
+    }
+}

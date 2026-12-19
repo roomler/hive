@@ -47,7 +47,7 @@ Each harness offers several sources, and none of them is complete alone. For Cla
 
 | Fact | Launch stream | Hooks | Status line | Telemetry | Transcript |
 |---|---|---|---|---|---|
-| session start and end | yes | yes | | yes | yes |
+| session start and end | yes | yes | | | yes |
 | which sub-agent did what | yes | yes | | yes | yes |
 | tokens by class per request | yes | | current only | yes | yes |
 | cost | per run, an estimate | | per session, an estimate | yes | computed from the price table |
