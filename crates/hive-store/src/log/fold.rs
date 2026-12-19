@@ -17,6 +17,9 @@
 //!   the group, writes them with the keys of the group and the key of each of its events under a
 //!   [`Mark`] in a unit of its own, and only then makes every parted projection forget the group.
 //!   A group whose answers fail, or whose write the store refuses, stands and blocks no other.
+//!   At its end, whether or not a group folded, every parted projection forgets what it holds of
+//!   no group and no longer needs ([`Parted::folded`]), so its memory stays bounded where nothing
+//!   runs and no group folds.
 //! - **The bring-back** (`Followers::bring_back`, `Followers::back`) gives every parted
 //!   projection the events of each run of the group by `Scope::Run` and of each session by
 //!   `Scope::Session`, which the indexes `events_of_run` and `events_of_session` of the store
@@ -267,6 +270,16 @@ pub trait Parted {
 
     /// Forgets every run, agent and session of a group, and what it holds of them alone.
     fn forget(&mut self, group: &Group);
+
+    /// The end of a fold. Every fold gives it once, after the groups that it forgot, whether or
+    /// not a group folded, and so does a rebuild that folds after each page: the projection
+    /// forgets here what it holds of no group and no longer needs, so that its memory stays
+    /// bounded where no group folds, as in a home where nothing runs. A fold whose read fails
+    /// gives no end, and the next fold gives it. What it forgets is needed neither at the point of
+    /// a fold nor at that of a page: `refolded_as_followed` compares projections kept up, which
+    /// had the end after each fold, with projections rebuilt, which had it after each page.
+    /// Nothing by default.
+    fn folded(&mut self) {}
 
     /// Whether it holds a run, an agent or a session, or the session of a harness id.
     fn holds(&self, key: &Key) -> bool;
