@@ -11,19 +11,26 @@
 //! due [`AGAIN_MS`] after the last such firing at the run began, twice as long after each such
 //! firing that follows, and at most [`AGAIN_AT_MOST_MS`] after it.
 //!
+//! A firing asks for the pass only while the tree holds its run and the run has no pass: a run
+//! that the tree has forgotten, as when its group folded, is asked no more. A run of a group that
+//! folds while it still has no pass is given up, and the job names it in what it says of the fold
+//! ([`Job::folding`]), with the count of the asks that failed or did nothing, never in silence.
+//!
 //! It reads two projections that the daemon follows: the tree (`hive_store`), for the runs and
 //! their ends, and the runs analysed (`hive_analyse`), the markers of the passes. Where the daemon
 //! follows either one not, the job wants no timer: it never takes a run for one without a pass
 //! because it cannot see the pass.
 
 use hive_analyse::findings::analysed::Analysed;
+use hive_core::id::RunId;
 use hive_core::time::{Duration, Timestamp};
+use hive_store::log::fold::Group;
 use hive_store::log::follow::Followers;
 use hive_store::projections::tree::Tree;
 
 use super::{Job, ask};
 use crate::timers::book::Book;
-use crate::timers::drive::{Ask, Run};
+use crate::timers::drive::{Ask, Done, Run};
 use crate::timers::plan::{Firing, Want, Wish};
 use crate::timers::record::{JobName, Place, TimerOutcome};
 
@@ -95,6 +102,41 @@ impl Analysis {
     }
 }
 
+impl Analysis {
+    /// Whether a firing at a run asks for its pass: the daemon follows the tree and the runs
+    /// analysed, the tree holds the run, and the run has no pass.
+    pub fn asks(seen: &Followers, run: RunId) -> bool {
+        let (Some(tree), Some(analysed)) = (seen.get::<Tree>(), seen.get::<Analysed>()) else {
+            return false;
+        };
+        tree.run(run).is_some() && !analysed.has(run)
+    }
+
+    /// The runs of a group that folds that the tree holds and that have no pass, in the order of
+    /// their ids, each with the count of the firings at it that failed or did nothing.
+    pub fn given_up(group: &Group, book: &Book, seen: &Followers) -> Vec<(RunId, usize)> {
+        let (Some(tree), Some(analysed)) = (seen.get::<Tree>(), seen.get::<Analysed>()) else {
+            return Vec::new();
+        };
+        let name = Self.name();
+        let fired = book.fired(&name);
+        group
+            .runs
+            .iter()
+            .filter(|run| tree.run(**run).is_some() && !analysed.has(**run))
+            .map(|run| {
+                let asked = fired
+                    .iter()
+                    .filter(|(_, fired)| fired.outcome != TimerOutcome::Ran)
+                    .filter_map(|(_, fired)| book.entry(fired.timer))
+                    .filter(|entry| entry.place.run == Some(*run))
+                    .count();
+                (*run, asked)
+            })
+            .collect()
+    }
+}
+
 /// How long after the last of `times` passes that failed or did nothing a run is asked again:
 /// [`AGAIN_MS`] after the first, twice as long after each that follows, and at most
 /// [`AGAIN_AT_MOST_MS`].
@@ -119,8 +161,28 @@ impl Job for Analysis {
         Want::These(Self::wishes(book, seen))
     }
 
+    /// Asks for the pass over the run of the firing, and for nothing where the run is not one
+    /// that it asks for ([`Analysis::asks`]): the firing is then idle.
     fn run(&mut self, firing: &Firing, seen: &Followers, now: Timestamp) -> Run {
-        let _ = (firing, seen, now);
-        ask(Ask::Analyse)
+        let _ = now;
+        match firing.place.run {
+            Some(run) if Self::asks(seen, run) => ask(Ask::Analyse),
+            _ => Run::Done(Done::idle()),
+        }
+    }
+
+    /// A line for each run of the group that it gives up ([`Analysis::given_up`]).
+    fn folding(&self, group: &Group, book: &Book, seen: &Followers) -> Vec<String> {
+        Self::given_up(group, book, seen)
+            .into_iter()
+            .map(|(run, asked)| {
+                let why = match asked {
+                    0 => "and it was never asked".to_owned(),
+                    asked => format!("after {asked} asks that failed or did nothing"),
+                };
+                let given_up = format!("the job {NAME} gives up the run {run}");
+                format!("{given_up}: it has no pass as its group folds, {why}")
+            })
+            .collect()
     }
 }

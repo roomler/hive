@@ -584,3 +584,99 @@ fn a_pass_that_failed_or_did_nothing_is_asked_again_later_and_one_that_ran_is_no
     );
     assert_eq!(job.want(&ran, &seen, end), Want::These(Vec::new()));
 }
+
+/// A run of a group that folds without a pass is given up: what the jobs say of the fold names it
+/// with the count of its asks that failed or did nothing, or says that it was never asked. A run
+/// with a pass, or of another group, is named by no line, and a job that is off says nothing. Once
+/// the tree has forgotten the run, the job wishes no timer for it, and a firing at it asks for
+/// nothing; nor does a firing at no run.
+#[test]
+fn a_run_that_folds_without_a_pass_is_given_up_with_a_line_and_asked_no_more() {
+    let texts = Sample::NightlyImport
+        .read()
+        .expect("the sample reads")
+        .texts;
+    let both = |seen: &mut Followers| {
+        seen.add_parted(Tree::default()).expect("one tree");
+        seen.add(Analysed::default())
+            .expect("one projection of the runs analysed");
+    };
+    let mut seen = seen_of(texts.clone(), both);
+    let tree = seen.get::<Tree>().expect("the tree is followed");
+    let run = tree.runs()[0];
+    let id = run.id;
+    let end = run.end.as_ref().expect("the run of nightly-import ends").at;
+    let far = Timestamp::from_unix_millis(4_000_000_000_000).unwrap();
+    let group = seen
+        .ended(far)
+        .into_iter()
+        .find(|group| group.runs.contains(&id))
+        .expect("the group of the run ended");
+    let name: JobName = analysis::NAME.parse().unwrap();
+    let place = Place {
+        run: Some(id),
+        agent: None,
+        session: None,
+    };
+    let base = end.unix_millis();
+    let book = fired_at_run(
+        &name,
+        place,
+        &[
+            (base + 5, end, TimerOutcome::Failed),
+            (base + 10, end, TimerOutcome::Idle),
+            (base + 15, end, TimerOutcome::Ran),
+        ],
+    );
+    let (settings, _) = Settings::of_home(Some("[analysis]\non = true\n"));
+    let mut jobs = Jobs::of(&settings);
+    let given_up = format!("the job analysis gives up the run {id}");
+    let given_up = format!("{given_up}: it has no pass as its group folds");
+    assert_eq!(
+        jobs.folding(&group, &book, &seen),
+        [format!(
+            "{given_up}, after 2 asks that failed or did nothing"
+        )]
+    );
+    assert_eq!(
+        jobs.folding(&group, &Book::new(), &seen),
+        [format!("{given_up}, and it was never asked")]
+    );
+    let other = Group::of(RunId::new(at(0), random(9, 9)));
+    assert_eq!(jobs.folding(&other, &book, &seen), Vec::<String>::new());
+    let off = Jobs::of(&Settings::default());
+    assert_eq!(off.folding(&group, &book, &seen), Vec::<String>::new());
+    // Before the fold a firing at the run asks for its pass; a firing at no run asks for nothing.
+    let fires = Firing {
+        job: name.clone(),
+        place,
+        due: end,
+        ..firing()
+    };
+    assert_eq!(jobs.run(&fires, &seen, end), Run::Outside(Ask::Analyse));
+    let nowhere = Firing {
+        job: name.clone(),
+        ..firing()
+    };
+    assert_eq!(jobs.run(&nowhere, &seen, end), Run::Done(Done::idle()));
+    // A run with a pass is given up by no fold, and a firing at it asks for nothing.
+    let node = NodeId::new(at(0), random(1, 0));
+    let took = Duration::from_millis(250).unwrap();
+    let marker = write::marker(id, end, node, Draw::given(end, random(7, 7)), took)
+        .expect("the marker is an event");
+    let mut marked = texts;
+    marked.push(serde_json::to_string(&marker).expect("an event is JSON"));
+    let passed = seen_of(marked, both);
+    assert_eq!(jobs.folding(&group, &book, &passed), Vec::<String>::new());
+    assert_eq!(jobs.run(&fires, &passed, end), Run::Done(Done::idle()));
+    // The group folds: the tree forgets the run, which is wished no timer and asked no more.
+    seen.forget_group(&group);
+    let tree = seen.get::<Tree>().expect("the tree is followed");
+    assert!(tree.run(id).is_none());
+    assert_eq!(jobs.run(&fires, &seen, end), Run::Done(Done::idle()));
+    assert_eq!(
+        jobs.wants(&book, &seen, end)[0],
+        (name, Want::These(Vec::new()))
+    );
+    assert_eq!(jobs.folding(&group, &book, &seen), Vec::<String>::new());
+}

@@ -27,6 +27,7 @@ use hive_orch::jobs::settings::{FILE, Settings, Unread};
 use hive_orch::timers::book::Book;
 use hive_orch::timers::drive::{Answer, Ask, Driver, Looked, Outside, Pending, Stopped};
 use hive_store::contract::{Appended, StoreError};
+use hive_store::log::fold::Group;
 use hive_store::log::follow::{Followers, Twice};
 
 /// What the jobs ask outside the process, each the seam of the block that does it. The daemon
@@ -86,13 +87,14 @@ pub fn answer(ask: &Ask, seams: &dyn Seams) -> Answer {
 /// Adds to the projections that the hub follows those that the scheduler and its jobs read and
 /// the hub does not follow already: the book of the timers, the runs analysed, and the turns of
 /// retention once retention may run ([`retention::may_run`]). The tree, the activity and the cost,
-/// which the jobs read too, the hub follows for its views.
+/// which the jobs read too, the hub follows for its views. The runs analysed fold with the group
+/// of their run.
 pub fn follow(followers: &mut Followers) -> Result<(), Twice> {
     if followers.get::<Book>().is_none() {
         followers.add(Book::new())?;
     }
     if followers.get::<Analysed>().is_none() {
-        followers.add(Analysed::default())?;
+        followers.add_parted(Analysed::default())?;
     }
     if retention::may_run() && followers.get::<Turns>().is_none() {
         followers.add(Turns::default())?;
@@ -170,6 +172,13 @@ impl Scheduler {
     /// Takes the keeper's answer to a batch.
     pub fn written(&mut self, answer: Result<Vec<Appended>, StoreError>) -> Result<(), Stopped> {
         self.driver.written(answer)
+    }
+
+    /// What the jobs that are on say of a group as it folds, read before the projections forget
+    /// it: the daemon's fold asks it of each group and says each line once the group folded, so
+    /// that what a job gives up with the group is never given up in silence.
+    pub fn folding(&self, group: &Group, book: &Book, seen: &Followers) -> Vec<String> {
+        self.jobs.folding(group, book, seen)
     }
 
     /// Whether the scheduler stopped, until the daemon opens its store again.
