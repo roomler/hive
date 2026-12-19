@@ -108,6 +108,9 @@ pub enum Refused {
     Unread(Where),
     /// This settings file sets this variable, which overrides what Hive sets in one place.
     Overridden(Where, &'static str),
+    /// This settings file of the workspace sets `apiKeyHelper`, whose key ranks above the login of
+    /// the profile and would put the session on another account.
+    Helper(Where),
     /// A flag widens what the session may do in a way that no definition of the person asked for.
     Widens(Widening),
     /// The value of this flag is empty, is not text, or begins with `-`, and could be read as
@@ -136,6 +139,10 @@ impl fmt::Display for Refused {
             Self::Overridden(at, name) => write!(
                 f,
                 "{at} sets {name} in its `env`, which overrides what Hive sets for the session in one place: move it out"
+            ),
+            Self::Helper(at) => write!(
+                f,
+                "{at} sets `apiKeyHelper`, which would put the session on another account than the placement's: move it out"
             ),
             Self::Widens(widening) => write!(
                 f,
@@ -228,8 +235,8 @@ pub fn folder(sessions: &Path, session: &ExternalId) -> PathBuf {
 /// It checks, in this order, and refuses at the first that fails: that the program is a native
 /// binary named by an absolute path; that every id is a UUID; that the definition renders the
 /// launch's role; that the profile's settings are there, that every settings file that is there
-/// reads, that Hive's setup stands in the profile's, and that none sets an override
-/// ([`profile::check`]); that every flag renders ([`args::render`]);
+/// reads, that Hive's setup stands in the profile's, that none sets an override, and that no
+/// settings file of the workspace sets `apiKeyHelper` ([`profile::check`]); that every flag renders ([`args::render`]);
 /// and that the command line stays within what Windows starts ([`COMMAND_LINE_MOST`]).
 pub fn plan(
     launch: &Launch,

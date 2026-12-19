@@ -17,7 +17,7 @@ use hive_claude::launch::env::{
     ANTHROPIC_CONFIG, CONFIG_DIR, EnvValue, LOGINS, Login, OVERRIDES, anthropic_folder,
     make_anthropic_folder, only_its_user,
 };
-use hive_claude::launch::profile::{LOCAL, PROJECT, Settings, Where};
+use hive_claude::launch::profile::{HELPER, LOCAL, PROJECT, Settings, Where};
 use hive_claude::launch::{COMMAND_LINE_MOST, Refused, Start, command_line_length, is_uuid, plan};
 use hive_claude::render::{RoleDefinition, agents};
 use hive_claude::setup::{Entries, Form, STATUS_WORDS};
@@ -628,6 +628,7 @@ fn a_settings_file_of_the_workspace_that_sets_an_override_or_does_not_read_refus
         let mut settings = profile(set_up(&json!({})));
         match at {
             Where::Project => settings.project = Some(bytes.to_vec()),
+            Where::RootLocal => settings.root_local = Some(bytes.to_vec()),
             _ => settings.local = Some(bytes.to_vec()),
         }
         settings
@@ -645,6 +646,12 @@ fn a_settings_file_of_the_workspace_that_sets_an_override_or_does_not_read_refus
             "claude_code_effort_level",
             "CLAUDE_CODE_EFFORT_LEVEL",
         ),
+        (
+            Where::RootLocal,
+            LOCAL,
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_BASE_URL",
+        ),
     ] {
         let mut env = serde_json::Map::new();
         env.insert("PATH_EXTRA".into(), json!("x"));
@@ -659,12 +666,69 @@ fn a_settings_file_of_the_workspace_that_sets_an_override_or_does_not_read_refus
             Some(Refused::Unread(at)),
             "{file} does not read"
         );
+        for not_an_object in [&b"[]"[..], br#""text""#, b"null", b"3"] {
+            assert_eq!(
+                refused(&with(at, not_an_object)),
+                Some(Refused::Unread(at)),
+                "{file} reads as JSON that is not an object"
+            );
+        }
         assert_eq!(
             refused(&with(at, br#"{"env":{"PATH_EXTRA":"x"}}"#)),
             None,
             "{file} sets nothing that overrides"
         );
     }
+}
+
+/// A settings file of the workspace that sets `apiKeyHelper` refuses the launch, naming the file,
+/// whatever its value; the profile's own settings may set it, and a launch on the key of an API
+/// account is refused the same way.
+#[test]
+fn a_settings_file_of_the_workspace_that_sets_a_key_helper_refuses_the_launch() {
+    let refused = |settings: &Settings, login: &Login| {
+        plan(
+            &launch(Some("high")),
+            &Start::New(id(NEW)),
+            &Definition::default(),
+            login,
+            settings,
+            &program(),
+            &sessions(),
+        )
+        .err()
+    };
+    let key = Login::Key(hive_claude::launch::env::KeyValue::new(
+        "sk-planted-41c2".into(),
+    ));
+    for (at, file) in [
+        (Where::Project, PROJECT),
+        (Where::Local, LOCAL),
+        (Where::RootLocal, LOCAL),
+    ] {
+        for value in [json!("print-a-key"), json!(""), json!(null)] {
+            let mut settings = profile(set_up(&json!({})));
+            let bytes = serde_json::to_vec(&json!({ HELPER: value })).unwrap();
+            match at {
+                Where::Project => settings.project = Some(bytes),
+                Where::RootLocal => settings.root_local = Some(bytes),
+                _ => settings.local = Some(bytes),
+            }
+            for login in [&Login::Profile, &key] {
+                let refusal = refused(&settings, login);
+                assert_eq!(refusal, Some(Refused::Helper(at)), "{file} {value}");
+                let text = refusal.unwrap().to_string();
+                assert!(text.contains(file) && text.contains(HELPER), "{text}");
+            }
+        }
+    }
+    let mut settings = profile(set_up(&json!({ HELPER: "print-a-key" })));
+    settings.project = Some(br#"{"apiKeyHelperNote":"x","env":{}}"#.to_vec());
+    assert_eq!(
+        refused(&settings, &Login::Profile),
+        None,
+        "the profile's own helper and another key of the workspace are no refusal"
+    );
 }
 
 /// Every variable that the vendor's reference of the variables of Claude Code, its page of
@@ -886,6 +950,7 @@ fn a_launch_is_refused_for_the_first_check_that_fails_in_their_order() {
             profile: None,
             project: Some(b"{,}".to_vec()),
             local: None,
+            root_local: None,
         },
     };
     let mut seen = Vec::new();
@@ -903,13 +968,16 @@ fn a_launch_is_refused_for_the_first_check_that_fails_in_their_order() {
         case.settings.profile = Some(b"{}".to_vec())
     });
     mend(&mut case, &|case: &mut Case| {
-        case.settings.project = Some(b"{}".to_vec())
+        case.settings.project = Some(br#"{"apiKeyHelper":"x"}"#.to_vec())
     });
     mend(&mut case, &|case: &mut Case| {
         case.settings.profile = Some(set_up(&json!({ "env": { "ANTHROPIC_MODEL": "x" } })));
     });
     mend(&mut case, &|case: &mut Case| {
         case.settings.profile = Some(set_up(&json!({})))
+    });
+    mend(&mut case, &|case: &mut Case| {
+        case.settings.project = Some(b"{}".to_vec())
     });
     mend(&mut case, &|case: &mut Case| case.model = "claude-opus-4-5");
     mend(&mut case, &|case: &mut Case| {
@@ -937,6 +1005,7 @@ fn a_launch_is_refused_for_the_first_check_that_fails_in_their_order() {
             Some(Refused::Unread(Where::Project)),
             Some(Refused::NotSetUp),
             Some(Refused::Overridden(Where::Profile, "ANTHROPIC_MODEL")),
+            Some(Refused::Helper(Where::Project)),
             Some(Refused::Value("--model")),
             Some(Refused::TooLong(COMMAND_LINE_MOST + 1)),
             None,
