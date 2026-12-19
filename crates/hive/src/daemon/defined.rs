@@ -23,7 +23,9 @@
 //! - the price table: the home's laid over the shipped one (`hive_registry::kinds::prices::of`),
 //!   by which cost prices each request;
 //! - the folders that declare a project, by which the ingest files the run of a session that the
-//!   person started by hand ([`Declared`], block B09's `Declarations`).
+//!   person started by hand ([`Declared`], block B09's `Declarations`), with the definitions of the
+//!   same snapshot that stand for a run of each project ([`Definitions`]), by which the ingest
+//!   records what defined each run that it opens.
 //!
 //! # The scan
 //!
@@ -69,15 +71,23 @@
 //! A snapshot never changes, and the hub hands the declarations of the snapshot that stands when a
 //! hook comes to the job of that hook. The ingest files a run once, when it opens it: so a run
 //! keeps the project that the files declared at its start, whatever changes on disk later, and a
-//! run that opens after a scan takes what the new files declare (B11's checklist, line 3). No event
-//! that the daemon writes in phase 1 names the version of a definition: the events that do, a plan
-//! and the use of a template, are written by the blocks that start runs from definitions, from the
-//! snapshot of their run.
+//! run that opens after a scan takes what the new files declare (B11's checklist, line 3).
+//!
+//! The run's log names the version of each definition that stood for it, by its hash: the ingest
+//! writes `run.defined` right after the start of a run that it opens, in the same batch, from the
+//! definitions that the declarations of that job give for the project that it files the run under
+//! (`Declarations::defined`). They are the files of the four kinds of B11, project, router, role
+//! and prices, that the snapshot of those declarations holds with a version, from Hive, from the
+//! installation, and from the roots of the run's project and of each project above it in the tree
+//! ([`Definitions::for_run_of`]). A file that changes while the run goes on leaves the run's record
+//! on the version of its start, and a run that opens after the scan names the new version. The
+//! events that name the version of a definition beside it, a plan and the use of a template, are
+//! written by the blocks that start runs from definitions, from the snapshot of their run.
 //!
 //! What the daemon says of the files names how many changed and how many problems they have, and
 //! never what a file holds, since a file may hold a secret: `hive check` names each problem.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -85,13 +95,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use hive_api::server::read::World;
 use hive_core::clock::Clock;
 use hive_core::cost::PriceTable;
+use hive_core::event::run::{self, Definition, DefinitionOrigin};
 use hive_core::id::{NodeId, ProjectId};
 use hive_core::place::Folder;
 use hive_core::place::Spelling;
 use hive_core::placement::DialSetting;
-use hive_registry::file::{Files, Standing, repository_of};
-use hive_registry::kinds::{self, accounts, prices, project};
-use hive_registry::registry::{Registry, Snapshot};
+use hive_registry::file::{Files, Root, Standing, repository_of};
+use hive_registry::kinds::{self, accounts, prices, project, role, router};
+use hive_registry::registry::{Origin, Registry, Snapshot};
 use hive_registry::version::SCAN_EVERY_MS;
 use hive_store::ingest::Home;
 use hive_store::ingest::attribute::Declarations;
@@ -159,10 +170,14 @@ impl Defined {
 /// `place`). A folder that two files declare is the first one's, in the order of the snapshot. A
 /// folder of another node, which a file names by the name of that node, is not the home's to file:
 /// the home files only the runs of its own node (`hive_store::ingest::attribute`).
+///
+/// It gives the definitions of the same snapshot that stood for a run of each project as well
+/// ([`Definitions`]), so that the record of what defined a run names the files that filed it.
 #[derive(Clone, Debug)]
 pub struct Declared {
     node: NodeId,
     folders: BTreeMap<String, ProjectId>,
+    definitions: Definitions,
 }
 
 impl Declared {
@@ -182,7 +197,11 @@ impl Declared {
                 .entry(spelling.key().to_owned())
                 .or_insert(declaration.project);
         }
-        Self { node, folders }
+        Self {
+            node,
+            folders,
+            definitions: Definitions::of(snapshot),
+        }
     }
 }
 
@@ -192,6 +211,111 @@ impl Declarations for Declared {
             return None;
         }
         self.folders.get(folder.key()).copied()
+    }
+
+    /// The definitions that stood for a run of `project` in the snapshot of these declarations
+    /// ([`Definitions::for_run_of`]), always. They come in the order of [`Definition`] and each
+    /// once, as the check of `run.defined` asks: a list out of that order, or naming one definition
+    /// twice, would make the core refuse the record, and the ingest would then refuse the whole
+    /// batch that opens the run (`NotTaken::Event`).
+    fn defined(&self, project: ProjectId) -> Option<run::Defined> {
+        Some(self.definitions.for_run_of(project))
+    }
+}
+
+/// The definitions of the four kinds of B11 in a snapshot, by where each file comes from, from
+/// which the record of what defined a run is made (`run.defined`, the module doc).
+#[derive(Clone, Debug, Default)]
+pub struct Definitions {
+    /// The files that Hive ships and those of the installation, which stand for every run.
+    installation: Vec<Definition>,
+    /// The files of the roots of each project, by the project that the project file of their root
+    /// declares.
+    projects: BTreeMap<ProjectId, Vec<Definition>>,
+    /// The parent of each project of the tree that has one.
+    parents: BTreeMap<ProjectId, ProjectId>,
+}
+
+impl Definitions {
+    /// The files of the four kinds that `snapshot` holds with a version: a file that no longer loads
+    /// with the version that it last loaded with, and no file that never loaded. A file of a root
+    /// whose project file never loaded names no project, and is left out.
+    pub fn of(snapshot: &Snapshot) -> Self {
+        let origin = |from: &Origin| match from {
+            Origin::Shipped => Some(DefinitionOrigin::Shipped {}),
+            Origin::Root(Root::Home(_)) => Some(DefinitionOrigin::Installation {}),
+            Origin::Root(_) => project::project_of(snapshot, from)
+                .map(|project| DefinitionOrigin::Project { project }),
+        };
+        let mut files: Vec<(DefinitionOrigin, Definition)> = Vec::new();
+        for one in snapshot.all::<project::ProjectKind>() {
+            files.extend(origin(&one.origin).map(|origin| {
+                let version = one.version.clone();
+                (origin.clone(), Definition::Project { origin, version })
+            }));
+        }
+        for one in snapshot.all::<router::RouterKind>() {
+            files.extend(origin(&one.origin).map(|origin| {
+                let version = one.version.clone();
+                (origin.clone(), Definition::Router { origin, version })
+            }));
+        }
+        for one in snapshot.all::<role::RoleKind>() {
+            files.extend(origin(&one.origin).map(|origin| {
+                let (role, version) = (one.definition.name.clone(), one.version.clone());
+                (
+                    origin.clone(),
+                    Definition::Role {
+                        origin,
+                        role,
+                        version,
+                    },
+                )
+            }));
+        }
+        for one in snapshot.all::<prices::PricesKind>() {
+            files.extend(origin(&one.origin).map(|origin| {
+                let version = one.version.clone();
+                (origin.clone(), Definition::Prices { origin, version })
+            }));
+        }
+        let mut definitions = Self::default();
+        for (origin, definition) in files {
+            match origin {
+                DefinitionOrigin::Project { project } => definitions
+                    .projects
+                    .entry(project)
+                    .or_default()
+                    .push(definition),
+                DefinitionOrigin::Shipped {} | DefinitionOrigin::Installation {} => {
+                    definitions.installation.push(definition);
+                }
+            }
+        }
+        for placed in project::tree(snapshot).projects {
+            if let Some(parent) = placed.parent {
+                definitions.parents.insert(placed.id, parent);
+            }
+        }
+        definitions
+    }
+
+    /// The record of the definitions that stood for a run of `project`: those of Hive and of the
+    /// installation, and those of the roots of the project and of each project above it in the
+    /// tree. They are sorted in the order of [`Definition`] and each is given once, as the check of
+    /// `run.defined` asks: the files are gathered by kind and by root, which is not that order, and
+    /// two checkouts of one project whose files are alike give one definition twice.
+    pub fn for_run_of(&self, project: ProjectId) -> run::Defined {
+        let mut definitions = self.installation.clone();
+        let mut above = Some(project);
+        let mut met = BTreeSet::new();
+        while let Some(at) = above.filter(|at| met.insert(*at)) {
+            definitions.extend(self.projects.get(&at).into_iter().flatten().cloned());
+            above = self.parents.get(&at).copied();
+        }
+        definitions.sort();
+        definitions.dedup();
+        run::Defined { definitions }
     }
 }
 
@@ -797,5 +921,132 @@ mod tests {
                 "what the daemon says names no folder: {line}"
             );
         }
+    }
+
+    /// The definitions of a run are those of Hive, of the installation, and of the roots of its
+    /// project and of each project above it, never those of another project, in the order of
+    /// `Definition` and each once, as the check of `run.defined` asks: the files are gathered by
+    /// kind and by root, and two checkouts of one project whose files are alike give each of them
+    /// twice.
+    #[test]
+    fn the_definitions_of_a_run_are_those_of_its_project_and_above_in_their_order_each_once() {
+        const ROLE: &str = "---\ntier: fast\n---\nYou review a change.\n";
+        let home = TestHome::new("definitions").expect("a home of the test");
+        let hive = home.folder().join("hive-home");
+        let kept = |path: &str, n: u8| {
+            let text = format!("id = \"{}\"\n", project_id(n));
+            write(&hive, &format!("projects/{path}/project.toml"), &text);
+            text
+        };
+        let clients = kept("clients", 3);
+        let acme = kept("clients/acme", 4);
+        kept("lab", 5);
+        write(&hive, "roles/reviewer.md", ROLE);
+        write(&hive, "projects/clients/roles/reviewer.md", ROLE);
+        write(&hive, "projects/clients/acme/roles/writer.md", ROLE);
+        write(&hive, "projects/clients/acme/roles/alpha.md", ROLE);
+        write(&hive, "projects/lab/roles/alpha.md", ROLE);
+        let clone = format!("id = \"{}\"\nname = \"clone\"\n", project_id(6));
+        for checkout in ["clone-a", "clone-b"] {
+            let checkout = home.folder().join(checkout);
+            write(&checkout, ".hive/project.toml", &clone);
+            write(&checkout, ".hive/roles/reviewer.md", ROLE);
+        }
+        let clock = Arc::new(SimulatedClock::new(start()));
+        let watching = watching(&hive, &clock);
+        let declarations = watching.defined().declarations;
+        let id = |n: u8| -> ProjectId { project_id(n).parse().expect("an id") };
+        let version = |text: &str| hive_registry::version::version_of(text);
+        let in_project = |n: u8| DefinitionOrigin::Project { project: id(n) };
+        let role = |origin: DefinitionOrigin, name: &str| Definition::Role {
+            origin,
+            role: name.parse().expect("a role"),
+            version: version(ROLE),
+        };
+        let of_files = |project: ProjectId, declarations: &dyn Declarations| -> Vec<Definition> {
+            let defined = declarations
+                .defined(project)
+                .expect("the daemon gives the definitions of a run");
+            assert!(
+                defined.definitions.windows(2).all(|pair| pair[0] < pair[1]),
+                "the definitions of a run come in the order of Definition, each once, or the core refuses their record and the batch that opens the run: {defined:?}. Definitions::for_run_of in crates/hive/src/daemon/defined.rs"
+            );
+            let shipped: Vec<&Definition> = defined
+                .definitions
+                .iter()
+                .filter(|definition| {
+                    matches!(
+                        definition,
+                        Definition::Router {
+                            origin: DefinitionOrigin::Shipped {},
+                            ..
+                        } | Definition::Prices {
+                            origin: DefinitionOrigin::Shipped {},
+                            ..
+                        }
+                    )
+                })
+                .collect();
+            assert_eq!(
+                shipped.len(),
+                2,
+                "the router and the prices that Hive ships: {defined:?}"
+            );
+            defined
+                .definitions
+                .into_iter()
+                .filter(|definition| !shipped_origin(definition))
+                .collect()
+        };
+        assert_eq!(
+            of_files(id(4), declarations.as_ref()),
+            [
+                Definition::Project {
+                    origin: in_project(3),
+                    version: version(&clients),
+                },
+                Definition::Project {
+                    origin: in_project(4),
+                    version: version(&acme),
+                },
+                role(DefinitionOrigin::Installation {}, "reviewer"),
+                role(in_project(3), "reviewer"),
+                role(in_project(4), "alpha"),
+                role(in_project(4), "writer"),
+            ],
+            "a run of acme names the files of the installation, of acme and of clients above it, and none of lab"
+        );
+        assert_eq!(
+            of_files(ids().unfiled, declarations.as_ref()),
+            [role(DefinitionOrigin::Installation {}, "reviewer")],
+            "a run that no project files names the files of the installation alone"
+        );
+        let checkouts = watching.checkouts(std::env::home_dir());
+        let folder = |name: &str| {
+            Folder::new(home.folder().join(name).display().to_string()).expect("a folder")
+        };
+        checkouts.below(&folder("clone-a")).expect("a checkout");
+        let declarations = checkouts.below(&folder("clone-b")).expect("a checkout");
+        assert_eq!(
+            of_files(id(6), declarations.as_ref()),
+            [
+                Definition::Project {
+                    origin: in_project(6),
+                    version: version(&clone),
+                },
+                role(DefinitionOrigin::Installation {}, "reviewer"),
+                role(in_project(6), "reviewer"),
+            ],
+            "two checkouts of one project whose files are alike name each file once"
+        );
+    }
+
+    /// Whether a definition is of a file that Hive ships.
+    fn shipped_origin(definition: &Definition) -> bool {
+        let (Definition::Project { origin, .. }
+        | Definition::Router { origin, .. }
+        | Definition::Role { origin, .. }
+        | Definition::Prices { origin, .. }) = definition;
+        *origin == DefinitionOrigin::Shipped {}
     }
 }
