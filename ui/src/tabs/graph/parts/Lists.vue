@@ -1,7 +1,9 @@
 <!-- What one agent used and what it was given (`../model/inside.ts`): its tools by class with
 the sums of each class, the MCP servers that it called, and the skills that it loaded. What each
 session was given is said from the reports `session.given` on its start, and a session of no report
-is named; where no session has one it is said as not recorded, and never as an empty list. -->
+is named; where no session has one it is said as not recorded, and never as an empty list. Where the
+page of the starts and the reports was cut, it says that a session may have been given more, and
+never that what the agent was given is not recorded. -->
 <script setup lang="ts">
 import { GIVEN_NOT_RECORDED, type Lists } from "../model/inside.ts";
 
@@ -60,9 +62,10 @@ defineProps<{ lists: Lists }>();
         {{ line.session }}, reported at {{ line.at }}: tools {{ line.tools }}; MCP servers {{ line.servers }}; skills {{ line.skills }}; permission mode {{ line.mode }}
       </li>
     </ul>
-    <p v-else class="not-recorded">{{ GIVEN_NOT_RECORDED }}</p>
+    <p v-else-if="!lists.moreGiven" class="not-recorded">{{ GIVEN_NOT_RECORDED }}</p>
     <p v-if="lists.given !== null && lists.unreported.length > 0" class="unreported">
-      No report says what {{ lists.unreported.join(", ") }} {{ lists.unreported.length === 1 ? "was" : "were" }} given.
+      No report says what {{ lists.unreported.join(", ") }} {{ lists.unreported.length === 1 ? "was" : "were" }} given{{ lists.moreGiven ? " in the events read" : "" }}.
     </p>
+    <p v-if="lists.moreGiven" class="more">More starts and reports of this agent's sessions happened than one page holds: {{ lists.given === null ? "no report among those read says what a session was given" : "a session may have been given more than this says" }}.</p>
   </section>
 </template>

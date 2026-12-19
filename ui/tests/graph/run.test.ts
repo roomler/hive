@@ -5,6 +5,8 @@
 // says what it loaded and lists its findings.
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { after, before, test } from "node:test";
 
 import { defineComponent, h, type PropType } from "vue";
@@ -12,7 +14,7 @@ import { defineComponent, h, type PropType } from "vue";
 import { all } from "../../src/shell/live/marks.ts";
 import type { CardKind } from "../../src/tabs/graph/kinds.ts";
 import { loadRun } from "../../src/tabs/graph/load.ts";
-import { Renderer } from "../kit/render.ts";
+import { Renderer, UI } from "../kit/render.ts";
 import { answering, made } from "./answers.ts";
 
 const VIEW = "/src/tabs/graph/parts/RunView.vue";
@@ -134,4 +136,16 @@ test("a card of another kind keeps a cut title and line whole in their titles, a
   const html = await renderer.render("/src/tabs/graph/parts/NameCard.vue", { title: "a title", lines: ["the same line", "the same line"], open: false, onOpen: () => {} });
   assert.match(html, /<button[^>]* title="a title"[^>]*>a title<\/button>/);
   assert.equal(html.match(/<p title="the same line"[^>]*>the same line<\/p>/g)?.length, 2);
+});
+
+// No kind of card is built yet, so no flow draws one to measure: its title is held to the room that
+// the canvas leaves its button to fold, `--fold-room`, by the rule of its style, as the first line of
+// the run card and of the agent card is in the box flow.
+test("the title of a card of another kind leaves the room of the button to fold", () => {
+  const source = readFileSync(join(UI, "src", "tabs", "graph", "parts", "NameCard.vue"), "utf8");
+  const style = source.slice(source.indexOf("<style"));
+  const title = /\.title\s*\{([^}]*)\}/.exec(style)?.[1] ?? "";
+  assert.match(title, /max-inline-size:\s*calc\(100% - var\(--fold-room, 0px\)\);/);
+  assert.match(title, /overflow:\s*hidden;/);
+  assert.match(title, /text-overflow:\s*ellipsis;/);
 });

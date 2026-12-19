@@ -8,8 +8,9 @@
 // | 3 | `nodes.list` and `accounts.list` | the names of the nodes and the accounts on the cards |
 // | 4 | the cards of other kinds, each kind its own (`./kinds.ts`) | the cards of B50 |
 // | 5 | `agents.uses` of the open card | what it used |
-// | 6 | `events.list?agent=<id>&kind=session.compacted,skill.loaded,session.given&limit=1000` of the open card | its compactions, its skills and what its sessions were given |
-// | 7 | `findings.list?run=<id>&limit=1000` | the findings on the cards that they concern (`./model/findings.ts`) |
+// | 6 | `events.list?agent=<id>&kind=session.compacted,skill.loaded&limit=1000` of the open card | its compactions and its skills |
+// | 7 | `events.list?agent=<id>&kind=session.started,session.given&limit=1000` of the open card | what its sessions were given, on a page of its own |
+// | 8 | `findings.list?run=<id>&limit=1000` | the findings on the cards that they concern (`./model/findings.ts`) |
 //
 // Routes 1 and 3 are narrowed to the chosen projects with `project=`, as the Cockpit narrows them.
 // A tree is the tree of one run and is not narrowed, and neither are its findings or what the open
@@ -46,11 +47,17 @@ import { loadFindings } from "./model/findings.ts";
 /** The ended runs that a page of the list of runs holds. */
 export const ENDED_PAGE = 50;
 
-/** The events that the open card reads of its compactions and its skills. */
+/** The events that the open card reads on each of its pages of events. */
 export const EVENTS_MOST = 1_000;
 
-/** The kinds of events that the open card reads. */
-export const INSIDE_KINDS = ["session.compacted", "skill.loaded", "session.given", "session.started"] as const;
+/** The kinds of events that the open card reads of its compactions and its skills. */
+export const INSIDE_KINDS = ["session.compacted", "skill.loaded"] as const;
+
+/** The kinds of events that the open card reads of what its sessions were given: the starts and
+ * the reports on them, on a page of their own, so that many compactions or loads of skills never
+ * crowd a start or a report out of its page. A start and its reports come once for each session,
+ * so this page is cut only for an agent of hundreds of sessions, and the card then says so. */
+export const GIVEN_KINDS = ["session.started", "session.given"] as const;
 
 /** The list of runs to pick from. */
 export interface RunsLoaded {
@@ -66,7 +73,10 @@ export interface RunsLoaded {
 export interface InsideLoaded {
   agent: AgentId;
   uses: UsesOne;
+  /** Its compactions and its loads of skills (`INSIDE_KINDS`). */
   events: EventPage;
+  /** The starts of its sessions and the reports on them (`GIVEN_KINDS`). */
+  given: EventPage;
 }
 
 /** The answers that a load holds, each with its cursor: the tree with the cards of other kinds,
@@ -178,7 +188,8 @@ export async function loadRun(
     const uses = await api.get("agents.uses", { values: { agent } }, signal);
     fresh.push({ part: "inside", cursor: uses.cursor });
     const events = await api.get("events.list", { query: { agent, kind: [...INSIDE_KINDS], limit: EVENTS_MOST } }, signal);
-    inside = { agent, uses, events };
+    const given = await api.get("events.list", { query: { agent, kind: [...GIVEN_KINDS], limit: EVENTS_MOST } }, signal);
+    inside = { agent, uses, events, given };
   } else if (agent !== null) {
     inside = kept?.inside ?? null;
   }

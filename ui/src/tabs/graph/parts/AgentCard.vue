@@ -4,7 +4,9 @@ title; a figure is never cut. The box of the card is the canvas's, so no line of
 and a card holds its lines at any figure. Its title is the button that opens it. A state that needs
 the person is said by its words and its weight, never by colour alone. An agent of more than one
 generation shows the strip of its generations (`./Strip.vue`) under its session. Its first line is
-`top`, since the theme's `.head` is the bar of a page and would take room from the box. -->
+`top`, since the theme's `.head` is the bar of a page and would take room from the box, and it leaves
+the room of the canvas's button to fold at its end (`--fold-room`). The time and its parts take two
+lines, since four figures do not fit beside each other in the width of a card. -->
 <script setup lang="ts">
 import { computed } from "vue";
 
@@ -51,6 +53,8 @@ const placed = computed(() => [
     <p class="line">
       <span>{{ words.duration }}</span>
       <span>{{ words.model }}</span>
+    </p>
+    <p class="line">
       <span>{{ words.tools }}</span>
       <span>{{ words.waiting }}</span>
     </p>
@@ -88,6 +92,9 @@ p {
 }
 .name {
   font-weight: 600;
+}
+.top {
+  padding-inline-end: var(--fold-room, 0);
 }
 .line span,
 .below span,

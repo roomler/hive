@@ -164,7 +164,7 @@ const percent = computed(() => `${Math.round(props.zoom * 100)} %`);
           v-for="{ box, card, size, position } in drawn"
           :key="box.id"
           class="card"
-          :class="{ open: card.id === open, matched: matched.has(card.id) }"
+          :class="{ open: card.id === open, matched: matched.has(card.id), foldable: card.folded !== null }"
           role="treeitem"
           :data-card="card.id"
           :aria-label="card.label"
@@ -237,9 +237,19 @@ const percent = computed(() => `${Math.round(props.zoom * 100)} %`);
 .card.matched {
   box-shadow: 0 0 0 3px var(--warn-text);
 }
+/* The button to fold stands at the end of the first line of its card, within that line, and the
+first line of each kind of card leaves it the room that --fold-room names, so that no word lies
+under it: the first line holds only words, which are cut for room, and never a figure. */
+.card.foldable {
+  --fold-room: 3.75rem;
+}
 .fold {
   position: absolute;
-  inset-block-end: 0.25rem;
+  inset-block-start: 0.25rem;
   inset-inline-end: 0.25rem;
+  inline-size: 3.5rem;
+  padding: 0;
+  font-size: 0.75rem;
+  line-height: 1.25;
 }
 </style>
