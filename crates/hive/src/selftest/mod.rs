@@ -29,6 +29,7 @@
 pub mod check;
 pub mod identity;
 pub mod job;
+pub mod load;
 pub mod names;
 pub mod prefix;
 pub mod process;
@@ -602,6 +603,7 @@ fn run_check(
     if let Some(load) = load {
         report.load_p99_ms = Some(load.p99_ms);
         report.load_budget_ms = Some(load.budget_ms);
+        report.load_floor_p99_ms = load.floor_p99_ms;
     }
     if restart.is_some() {
         report.restart = restart;
@@ -813,6 +815,7 @@ mod tests {
             let timed = Load {
                 p99_ms: 12,
                 budget_ms: 50,
+                floor_p99_ms: Some(3),
             };
             (self.act(Check::Load, context), Some(timed))
         }
@@ -1332,8 +1335,12 @@ mod tests {
             "a check that panicked measured nothing"
         );
         assert_eq!(
-            (report.load_p99_ms, report.load_budget_ms),
-            (Some(12), Some(50)),
+            (
+                report.load_p99_ms,
+                report.load_budget_ms,
+                report.load_floor_p99_ms
+            ),
+            (Some(12), Some(50), Some(3)),
             "load, named, ran in its place and its timing is kept"
         );
         assert!(
@@ -1388,8 +1395,12 @@ mod tests {
         assert_eq!(report.code(), Code::Passed, "{report:?}");
         assert!(report.tree.is_some(), "what a check measured is kept");
         assert_eq!(
-            (report.load_p99_ms, report.load_budget_ms),
-            (None, None),
+            (
+                report.load_p99_ms,
+                report.load_budget_ms,
+                report.load_floor_p99_ms
+            ),
+            (None, None, None),
             "load runs only where it is named"
         );
         assert_eq!(report.watched.before, report.watched.after);
