@@ -1,8 +1,5 @@
 //! `hive doctor`: what is wrong with this install, each finding with what to do about it.
 //!
-//! Not built yet. The command comes with the module `command`, which puts its line into
-//! `cli::COMMANDS` and sets its row in the table of the architecture.
-//!
 //! ```text
 //! hive doctor [--json] [--config-dir <folder>]... [--only <check>]...
 //! ```
@@ -35,6 +32,7 @@
 pub mod leftover;
 
 pub mod checks;
+pub mod command;
 pub mod machine;
 pub mod report;
 
