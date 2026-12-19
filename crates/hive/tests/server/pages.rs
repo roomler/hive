@@ -4,15 +4,43 @@
 //! at each checkpoint, every route that reads the views, each list with its filters and walked in
 //! pages of 1, 7 and 100, every run, agent and session that the log names by its id, and an id
 //! that names nothing, answer the same bytes.
+//!
+//! Then the answer rows of the fold (`server::rows`): the groups that ended, every other one of
+//! them, are written as rows by hand through the store's surface of the rows
+//! (`hive_store::log::fold`), as the fold writes them, and forgotten by the projections, and every
+//! route answers the same bytes from memory and the rows as from memory alone, so the pages that
+//! cross from memory into the rows hold one order and one cursor, also where a group folds or
+//! comes back between two pages. With the rows of every group written while memory holds them
+//! all, as after a bring-back, memory wins: every route answers as from memory alone. Read under
+//! a mark that holds no row, a folded run, agent or session is made again from the log and
+//! answered the same.
 
+use core::cell::Cell;
+use core::num::NonZeroUsize;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use hive_api::server::Answered;
-use hive_api::server::read::{Every, Views, Whole, World};
+use hive_api::server::read::{Every, Projected, Rows, Unmade, Views, Whole, World};
+use hive_api::server::rows::{Named, SESSIONS, SessionRow, of_group};
 use hive_core::cost::PriceTable;
+use hive_core::id::{AccountFingerprint, RunId};
+use hive_core::placement::AccountRef;
 use hive_core::time::Timestamp;
+use hive_store::contract::{MemoryStore, Store as _, StoreError};
+use hive_store::log::fold::{
+    self, Folded, FoldedAt, FoldedRead, FoldedWrite as _, Group, Key, Mark, MemoryFolds, Narrow,
+    Row,
+};
+use hive_store::log::follow::Followers;
+use hive_store::projections::cost::Cost;
 use hive_store::projections::cost::day::Zone;
+use hive_store::projections::limits::Limits;
+use hive_store::projections::tasks::Tasks;
+use hive_store::projections::time::Time;
+use hive_store::projections::tree::Tree;
+use hive_store::projections::tree::activity::Activity;
+use hive_store::projections::tree::decisions::Decisions;
 use hive_testkit::golden::standing::seed_world;
 use hive_testkit::mock_api::golden::GoldenLog;
 use hive_testkit::runner::bench;
@@ -301,9 +329,21 @@ fn targets(every: &Every<'_>, log: &GoldenLog, after: u32) -> Vec<String> {
 /// The status and the body of each page of a target, the first and each that its `next` names,
 /// as the server answers it over `over`.
 fn walked(served: &mut Served, over: &dyn Views, target: &str) -> Vec<(u16, String)> {
+    walked_across(served, over, over, target)
+}
+
+/// The pages of a target as [`walked`] gives them, each even page over `first` and each odd page
+/// over `then`: a group folds, or comes back, between every two pages.
+fn walked_across(
+    served: &mut Served,
+    first: &dyn Views,
+    then: &dyn Views,
+    target: &str,
+) -> Vec<(u16, String)> {
     let mut pages = Vec::new();
     let mut asked = target.to_owned();
     loop {
+        let over = if pages.len() % 2 == 0 { first } else { then };
         let answer = match served.answered_over(Some(over), "GET", &asked, b"") {
             Answered::Whole(answer) => answer,
             other => panic!("GET {asked} is answered whole: {other:?}"),
@@ -383,4 +423,397 @@ fn every_route_over_pages_answers_as_over_every_view() {
         }
     }
     assert!(asked > 10_000, "the routes are asked: {asked}");
+}
+
+/// The projections that the daemon follows, each that folds added as parted, over the first lines
+/// of a log.
+fn followed(case: &Case, store: &MemoryStore) -> Followers {
+    let mut followers = Followers::new();
+    let added = (|| {
+        followers.add_parted(Tree::default())?;
+        followers.add_parted(Activity::default())?;
+        followers.add_parted(Decisions::default())?;
+        followers.add_parted(Cost::new(case.prices.clone(), case.zone.clone()))?;
+        followers.add_parted(Time::default())?;
+        followers.add_parted(Limits::default())?;
+        followers.add(Tasks::default())
+    })();
+    added.expect("each projection is added once");
+    followers
+        .catch_up(&store.reader())
+        .expect("the store in memory reads");
+    followers
+}
+
+/// The views over followed projections, with the answer rows where they are given.
+fn over<'a>(
+    followers: &'a Followers,
+    world: &'a World,
+    at: Timestamp,
+    rows: Option<Rows<'a>>,
+) -> Projected<'a> {
+    Projected {
+        tree: followers.get().expect("the tree"),
+        activity: followers.get().expect("the activity"),
+        decisions: followers.get().expect("the decisions"),
+        cost: followers.get().expect("cost"),
+        time: followers.get().expect("time"),
+        limits: followers.get().expect("limits"),
+        tasks: followers.get().expect("tasks"),
+        projects: world
+            .projects
+            .first()
+            .map_or(&[], |(_, projects)| projects.as_slice()),
+        world,
+        made: &Unmade,
+        here: None,
+        at,
+        rows,
+    }
+}
+
+/// Whether a group that ended is whole: a run that the tree shows as itself, with every agent of
+/// each of its runs and every session of those agents, whose agents are no parent of an agent of
+/// another group nor a child of one. A part, which folds while what it is cut from stands, leaves
+/// the figures of what stands to the fold that reads them, and is held to them where it folds.
+fn whole(tree: &Tree, group: &Group) -> bool {
+    let of = |agent: &hive_core::id::AgentId| group.agents.contains(agent);
+    let shown = tree.run(group.run).is_some_and(|run| run.id == group.run);
+    let closed = group
+        .runs
+        .iter()
+        .flat_map(|run| tree.agents(*run))
+        .all(|node| {
+            of(&node.agent.id)
+                && tree
+                    .sessions(node.agent.id)
+                    .iter()
+                    .all(|session| group.sessions.contains(&session.id))
+        });
+    let apart = tree
+        .runs()
+        .iter()
+        .flat_map(|run| tree.agents(run.id))
+        .all(|node| {
+            node.agent
+                .parent
+                .is_none_or(|parent| of(&parent) == of(&node.agent.id))
+        });
+    shown && closed && apart
+}
+
+/// The mark of the rows of a test.
+fn mark(build: &str) -> Mark {
+    Mark::of(build, "prices", "UTC", &[("tree", 1)], &[0; 32])
+}
+
+/// Every route answers a group that folded into rows written by hand as it answered it from
+/// memory, and a page that crosses from memory into the rows holds one order and one cursor.
+#[test]
+fn a_group_folded_into_rows_is_answered_as_from_memory() {
+    let before: Timestamp = "2100-01-01T00:00:00.000Z".parse().expect("a time");
+    let (written, other) = (mark("build-1"), mark("build-2"));
+    let mut folded_groups = 0;
+    for case in cases() {
+        let store = store_of(&case.log.texts[..case.after as usize]);
+        let unfolded = followed(&case, &store);
+        let mut followers = followed(&case, &store);
+        let tree: &Tree = followers.get().expect("the tree");
+        let groups: Vec<Group> = followers
+            .ended(before)
+            .into_iter()
+            .filter(|group| whole(tree, group))
+            .step_by(2)
+            .collect();
+        if groups.is_empty() {
+            continue;
+        }
+        let at = *followers.at().expect("the projections took the log");
+        let mut folds = MemoryFolds::default();
+        let written_rows: Vec<Folded> = groups
+            .iter()
+            .map(|group| Folded {
+                group: group.clone(),
+                mark: written,
+                at,
+                rows: of_group(&over(&followers, &case.world, case.at, None), group)
+                    .expect("the rows of a group are made"),
+            })
+            .collect();
+        folds.fold(&written_rows).expect("the rows are written");
+        for group in &groups {
+            followers.forget_group(group);
+        }
+        folded_groups += groups.len();
+        let reader = store.reader();
+        let memory = over(&unfolded, &case.world, case.at, None);
+        // What the folded groups name, seeded from the rows, is what the job that folds adds.
+        let named = Named::seed(&folds, &written).expect("the rows read");
+        let mut added = Named::default();
+        for folded in &written_rows {
+            added
+                .add(&folded.rows)
+                .expect("the rows name what they hold");
+        }
+        assert_eq!(added, named, "the named of {}", case.name);
+        let unnamed = Named::default();
+        let rows = |mark, named| Rows {
+            folds: &folds,
+            mark,
+            log: &reader,
+            named,
+        };
+        let joined = over(
+            &followers,
+            &case.world,
+            case.at,
+            Some(rows(written, &named)),
+        );
+        let from_log = over(
+            &followers,
+            &case.world,
+            case.at,
+            Some(rows(other, &unnamed)),
+        );
+        let logged = Logged::new(Arc::clone(&case.log), store_id(), case.after);
+        let mut served = Served::new(logged);
+        for target in targets(&Every(memory), &case.log, case.after) {
+            let answered = walked(&mut served, &memory, &target);
+            assert_eq!(
+                walked(&mut served, &joined, &target),
+                answered,
+                "GET {target} of {} from memory and the rows",
+                case.name
+            );
+            if answered.len() > 1 {
+                for (first, then) in [(&memory, &joined), (&joined, &memory)] {
+                    assert_eq!(
+                        walked_across(&mut served, first, then, &target),
+                        answered,
+                        "a fold between two pages: GET {target} of {}",
+                        case.name
+                    );
+                }
+            }
+            let one = ["/v1/runs/", "/v1/agents/", "/v1/sessions/"]
+                .iter()
+                .any(|path| target.starts_with(path));
+            if one {
+                assert_eq!(
+                    walked(&mut served, &from_log, &target),
+                    answered,
+                    "GET {target} of {} from the log",
+                    case.name
+                );
+            }
+        }
+    }
+    assert!(folded_groups > 5, "groups fold: {folded_groups}");
+}
+
+/// The group of a run as memory holds it: the run, its agents and their sessions, whether it ended
+/// or not.
+fn group_of(tree: &Tree, run: hive_core::id::RunId) -> Group {
+    let mut group = Group::of(run);
+    for node in tree.agents(run) {
+        group.agents.insert(node.agent.id);
+        group.sessions.extend(
+            tree.sessions(node.agent.id)
+                .iter()
+                .map(|session| session.id),
+        );
+    }
+    group
+}
+
+/// With the rows of every group of a log written, its runs, agents, sessions, placements and
+/// lines of cost among them, while memory holds them all, as after a group came back and before
+/// its rows went, every route answers as from memory alone: a row of what memory holds is never
+/// read.
+#[test]
+fn memory_wins_over_the_rows_of_every_group() {
+    let mark = mark("build-1");
+    let mut placements = 0;
+    for case in cases() {
+        let store = store_of(&case.log.texts[..case.after as usize]);
+        let followers = followed(&case, &store);
+        let memory = over(&followers, &case.world, case.at, None);
+        let tree: &Tree = followers.get().expect("the tree");
+        let Some(at) = followers.at().copied() else {
+            continue;
+        };
+        let written: Vec<Folded> = tree
+            .runs()
+            .iter()
+            .map(|run| {
+                let group = group_of(tree, run.id);
+                let rows = of_group(&memory, &group).expect("the rows of a group are made");
+                Folded {
+                    group,
+                    mark,
+                    at,
+                    rows,
+                }
+            })
+            .collect();
+        placements += written
+            .iter()
+            .flat_map(|folded| &folded.rows)
+            .filter(|row| row.family == hive_api::server::rows::PLACEMENTS)
+            .count();
+        let mut folds = MemoryFolds::default();
+        folds.fold(&written).expect("the rows are written");
+        let named = Named::seed(&folds, &mark).expect("the rows read");
+        let reader = store.reader();
+        let counted = Counted {
+            folds: &folds,
+            pages: Cell::new(0),
+        };
+        let rows = Rows {
+            folds: &counted,
+            mark,
+            log: &reader,
+            named: &named,
+        };
+        let both = over(&followers, &case.world, case.at, Some(rows));
+        let logged = Logged::new(Arc::clone(&case.log), store_id(), case.after);
+        let mut served = Served::new(logged);
+        for target in targets(&Every(memory), &case.log, case.after) {
+            assert_eq!(
+                walked(&mut served, &both, &target),
+                walked(&mut served, &memory, &target),
+                "memory wins: GET {target} of {}",
+                case.name
+            );
+        }
+        // A filter that no folded group can meet reads no page of rows: every run here is whole
+        // in memory, and a folded run and its sessions have ended and need nobody.
+        let mut unread = vec![
+            "/v1/runs?ended=false&limit=100".to_owned(),
+            "/v1/sessions?state=running,idle,waiting&limit=100".to_owned(),
+            "/v1/sessions?needs_you=true&limit=100".to_owned(),
+        ];
+        for run in tree.runs() {
+            unread.push(format!("/v1/sessions?run={}&limit=100", run.id));
+            unread.push(format!("/v1/agents?run={}&limit=100", run.id));
+            unread.push(format!("/v1/placements?run={}&limit=100", run.id));
+        }
+        for target in &unread {
+            counted.pages.set(0);
+            walked(&mut served, &both, target);
+            assert_eq!(
+                counted.pages.get(),
+                0,
+                "GET {target} of {} reads no rows",
+                case.name
+            );
+        }
+        counted.pages.set(0);
+        walked(&mut served, &both, "/v1/runs?limit=100");
+        assert!(
+            counted.pages.get() > 0,
+            "the runs of {} read rows",
+            case.name
+        );
+    }
+    assert!(placements > 0, "placements are written as rows");
+}
+
+/// An account that only a folded session names, by a fingerprint that nothing else of the log or
+/// the world names, is listed by `/v1/accounts` with the rows beside memory, from what the folded
+/// groups name (`Named`), and not over memory alone.
+#[test]
+fn an_account_that_only_a_folded_session_names_is_listed() {
+    const INVENTED: &str = "0f1e2d3c4b5a6978";
+    let case = cases()
+        .into_iter()
+        .rev()
+        .find(|case| case.name.starts_with("the seed after"))
+        .expect("the seed at its last checkpoint");
+    let store = store_of(&case.log.texts[..case.after as usize]);
+    let followers = followed(&case, &store);
+    let memory = over(&followers, &case.world, case.at, None);
+    let tree: &Tree = followers.get().expect("the tree");
+    let mut row = tree
+        .runs()
+        .iter()
+        .find_map(|run| {
+            let rows = of_group(&memory, &group_of(tree, run.id)).ok()?;
+            rows.into_iter().find(|row| row.family == SESSIONS)
+        })
+        .expect("a session row");
+    let mut held: SessionRow =
+        serde_json::from_str(row.data.as_deref().unwrap_or_default()).expect("a session row");
+    held.named.push(AccountRef::Fingerprint {
+        fingerprint: AccountFingerprint::try_from(INVENTED.to_owned()).expect("a fingerprint"),
+    });
+    row.data = Some(serde_json::to_string(&held).expect("a session row is written"));
+    let mut named = Named::default();
+    named.add(&[row]).expect("the row reads");
+    let folds = MemoryFolds::default();
+    let reader = store.reader();
+    let rows = Rows {
+        folds: &folds,
+        mark: mark("build-1"),
+        log: &reader,
+        named: &named,
+    };
+    let both = over(&followers, &case.world, case.at, Some(rows));
+    let logged = Logged::new(Arc::clone(&case.log), store_id(), case.after);
+    let mut served = Served::new(logged);
+    let with_rows = walked(&mut served, &both, "/v1/accounts");
+    let alone = walked(&mut served, &memory, "/v1/accounts");
+    assert!(
+        alone
+            .iter()
+            .all(|(status, body)| *status == 200 && !body.contains(INVENTED)),
+        "memory alone names no such account: {alone:?}"
+    );
+    assert!(
+        with_rows
+            .iter()
+            .any(|(status, body)| *status == 200 && body.contains(INVENTED)),
+        "the account that a folded session names is listed: {with_rows:?}"
+    );
+}
+
+/// Folded rows that count the pages read of them.
+struct Counted<'f> {
+    folds: &'f MemoryFolds,
+    pages: Cell<usize>,
+}
+
+impl FoldedRead for Counted<'_> {
+    fn page(
+        &self,
+        mark: &Mark,
+        family: &str,
+        order: fold::Order,
+        after: Option<fold::Place>,
+        narrow: &Narrow,
+        limit: NonZeroUsize,
+    ) -> Result<Vec<Row>, StoreError> {
+        self.pages.set(self.pages.get() + 1);
+        self.folds.page(mark, family, order, after, narrow, limit)
+    }
+
+    fn row(&self, mark: &Mark, family: &str, key: &str) -> Result<Option<Row>, StoreError> {
+        self.folds.row(mark, family, key)
+    }
+
+    fn found(&self, key: &Key) -> Result<Vec<FoldedAt>, StoreError> {
+        self.folds.found(key)
+    }
+
+    fn group(&self, run: RunId) -> Result<Option<Group>, StoreError> {
+        self.folds.group(run)
+    }
+
+    fn group_under(&self, mark: &Mark, run: RunId) -> Result<Option<Group>, StoreError> {
+        self.folds.group_under(mark, run)
+    }
+
+    fn folded(&self) -> Result<Vec<FoldedAt>, StoreError> {
+        self.folds.folded()
+    }
 }

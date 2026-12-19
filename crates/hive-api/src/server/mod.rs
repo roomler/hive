@@ -16,11 +16,12 @@
 //! served from that list and from nothing else. The views come from [`read::Views`]: each list a
 //! page at a time, after the place of its cursor and kept to the filters and the projects of the
 //! request, and each run, agent and session by its id, so that a request builds the views that it
-//! answers and no other (`lists.rs`). The list of the router and the list of the findings, which
-//! the daemon makes from the ledger of shadow mode of block B19 and from the findings that the
-//! analyser of block B20 recorded ([`read::Made`]), come whole, and the server pages them itself.
-//! The events come from the store's reader (`events.rs`), the stream
-//! from `stream.rs`, and the two routes that change the door from `codes.rs`. A route of a
+//! answers and no other (`lists.rs`), from the projections and from the answer rows of the groups
+//! that folded (`rows.rs`). The list of the router and the list of the findings, which the daemon
+//! makes from the ledger of shadow mode of block B19 and from the findings that the analyser of
+//! block B20 recorded ([`read::Made`]), come whole, and the server pages them itself. The events
+//! come from the store's reader (`events.rs`), the stream from `stream.rs`, and the two routes
+//! that change the door from `codes.rs`. A route of a
 //! resource that a build does not serve, such as one that a contract change adds before the daemon
 //! serves it, is answered `501 not_built` as soon as the door has found it, before its values, its
 //! query and its body, as a path under a reserved resource is.
@@ -33,6 +34,7 @@ pub mod codes;
 pub mod events;
 pub mod lists;
 pub mod read;
+pub mod rows;
 pub mod stream;
 pub mod views;
 

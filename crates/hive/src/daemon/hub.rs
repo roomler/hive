@@ -147,7 +147,8 @@ use hive_api::contract::resource::Resource;
 use hive_api::contract::router::RouterSessionView;
 use hive_api::contract::routes::{Method, ROUTES, Takes};
 use hive_api::server::events::Listing;
-use hive_api::server::read::{Made, Projected, Views, World};
+use hive_api::server::read::{Made, Projected, Rows, Views, World};
+use hive_api::server::rows::Named;
 use hive_api::server::stream::{Next, Stream};
 use hive_api::server::{self, Answer, Answered, Asking, InstallationFacts, State};
 use hive_core::clock::{Clock, Entropy};
@@ -169,6 +170,7 @@ use hive_store::ingest::attribute::{Declarations, NoDeclarations};
 use hive_store::ingest::door::Open;
 use hive_store::ingest::places::Disk;
 use hive_store::ingest::{Around, Given as Handed, Ingest, NotTaken, Seen as SeenSession};
+use hive_store::log::fold::{Mark, Row};
 use hive_store::log::follow::{Followers, Twice};
 use hive_store::projections::cost::Cost;
 use hive_store::projections::cost::day::Zone;
@@ -179,6 +181,7 @@ use hive_store::projections::tree::Tree;
 use hive_store::projections::tree::activity::Activity;
 use hive_store::projections::tree::decisions::Decisions;
 use hive_store::sqlite::Durability;
+use hive_store::sqlite::SqliteReader;
 use tokio::sync::{Notify, oneshot};
 
 use super::diagnostics::Diagnostics;
@@ -335,6 +338,10 @@ pub struct Hub<S: Store> {
     /// The scheduler of the timers and of Hive's own jobs, once the start opened it
     /// ([`Hub::schedule`]).
     scheduling: Option<Scheduling>,
+    /// The answer rows of the groups that folded, with the mark of those that the answers read and
+    /// what the folded groups name of the world ([`Hub::read_rows`]), or `None` while no group
+    /// folds: every answer then reads the projections alone.
+    rows: Option<Folds>,
 }
 
 /// The scheduler of the hub, with what it was opened with, so that the hub opens it again after
@@ -1131,6 +1138,7 @@ where
             handed: Vec::new(),
             commands: Arc::default(),
             scheduling: None,
+            rows: None,
         };
         hub.catch_up();
         // The writer sees what the projections read, before the first job (the module doc).
@@ -1293,6 +1301,31 @@ where
         self.on_the_writer(move |writer| writer.append(texts).map(|_| ()))?;
         self.catch_up();
         Ok(())
+    }
+
+    /// Reads the answer rows of the groups that folded out of the projections under `mark`
+    /// through `reader`, a reader of the store of the hub and never its writer, beside the
+    /// projections: each route joins them to what the projections hold
+    /// (`hive_api::server::rows`). What the folded groups name of the world is seeded from the
+    /// session rows of the mark, a page at a time, and kept.
+    pub fn read_rows(&mut self, reader: SqliteReader, mark: Mark) -> Result<(), StoreError> {
+        let named = Named::seed(&reader, &mark)?;
+        self.rows = Some(Folds {
+            folds: Arc::new(reader),
+            mark,
+            named,
+        });
+        Ok(())
+    }
+
+    /// Adds what the rows of a group that folded name of the world, once the store took them, as
+    /// the job that folds a group does, so that the lists of the accounts and of the nodes read
+    /// them without a row. Nothing is kept where the hub reads no rows.
+    pub fn rows_folded(&mut self, rows: &[Row]) -> Result<(), StoreError> {
+        match &mut self.rows {
+            Some(folds) => folds.named.add(rows),
+            None => Ok(()),
+        }
     }
 
     /// The projections, under their lock.
@@ -1703,14 +1736,17 @@ where
         }
         let followers = self.projections();
         let beside = Beside::of(&followers, &self.routing, self.home.as_deref());
-        judge(&projected(
-            &followers,
-            &self.projects,
-            &self.world,
-            self.installation.node,
-            self.clock.now(),
-            &beside,
-        ))
+        judge(&Projected {
+            rows: rows_over(self.rows.as_ref(), &self.reader),
+            ..projected(
+                &followers,
+                &self.projects,
+                &self.world,
+                self.installation.node,
+                self.clock.now(),
+                &beside,
+            )
+        })
     }
 
     /// The opening of a reader of its own for one live stream (`live.rs`, The reader): opened at
@@ -1878,14 +1914,17 @@ where
         let followers = followers.lock().unwrap_or_else(PoisonError::into_inner);
         let cursor = self.cursor_at(followers.at());
         let beside = Beside::of(&followers, &self.routing, self.home.as_deref());
-        let projected = projected(
-            &followers,
-            &self.projects,
-            &self.world,
-            self.installation.node,
-            at,
-            &beside,
-        );
+        let projected = Projected {
+            rows: rows_over(self.rows.as_ref(), &self.reader),
+            ..projected(
+                &followers,
+                &self.projects,
+                &self.world,
+                self.installation.node,
+                at,
+                &beside,
+            )
+        };
         let views: &dyn Views = match &self.stand_in {
             Some(stand_in) => stand_in.as_ref(),
             None => &projected,
@@ -3082,7 +3121,30 @@ fn projected<'a>(
         made,
         here: Some(here),
         at,
+        rows: None,
     }
+}
+
+/// The answer rows that the views read where the hub reads any ([`Hub::read_rows`]), with the
+/// log of the hub, its reader, beside them.
+fn rows_over<'h>(rows: Option<&'h Folds>, log: &'h dyn Reader) -> Option<Rows<'h>> {
+    rows.map(|held| Rows {
+        folds: held.folds.as_ref(),
+        mark: held.mark,
+        log,
+        named: &held.named,
+    })
+}
+
+/// The answer rows that the hub reads: a reader of its store, the mark of the rows that the
+/// answers read, and what the folded groups name of the world.
+struct Folds {
+    /// The reader of the rows.
+    folds: Arc<SqliteReader>,
+    /// The mark.
+    mark: Mark,
+    /// What the folded groups name.
+    named: Named,
 }
 
 /// The lists that the hub makes beside its projections, over them and what the hub keeps for them.
@@ -3834,6 +3896,9 @@ mod late;
 
 #[cfg(test)]
 mod timers;
+
+#[cfg(test)]
+mod rows;
 
 #[cfg(test)]
 mod tests {

@@ -1,6 +1,6 @@
 //! What the server answers from: the views of phase 1 as of one cursor, read where they are asked
-//! for ([`Views`]), and the daemon's own views, made from its projections and its world
-//! ([`Projected`]).
+//! for ([`Views`]), and the daemon's own views, made from its projections, the answer rows of the
+//! groups that folded and its world ([`Projected`]).
 //!
 //! The server answers every route but those of events from [`Views`]: a list as one page after a
 //! place, with the filters of its query, in the order of its route, and one run, agent or session
@@ -9,7 +9,8 @@
 //!
 //! - the daemon's [`Projected`]: the tree and the activity of the run tree (block B09), cost, time,
 //!   limits and tasks (block B10), mapped into the views in `views.rs`, with the world that the
-//!   files of the person say ([`World`], block B11);
+//!   files of the person say ([`World`], block B11), and the answer rows of the groups that folded
+//!   out of memory (`rows.rs`), each read in the one order of its list with memory;
 //! - in a test, the golden views of a checkpoint, behind a type of the test that holds them as
 //!   whole lists ([`Whole`]), which the server filters and pages as the lists of the mock are.
 //!
@@ -28,7 +29,8 @@ use hive_core::id::{AgentId, NodeId, ProfileKey, ProjectId, RunId, SessionId};
 use hive_core::placement::{AccountRef, DialSetting};
 use hive_core::spine::{Agent, Project, Run, Session};
 use hive_core::time::{Duration, Timestamp};
-use hive_store::contract::Position;
+use hive_store::contract::{Position, Reader};
+use hive_store::log::fold::{FoldedRead, Mark};
 use hive_store::projections::cost::Cost;
 use hive_store::projections::cost::day::Zone;
 use hive_store::projections::limits::Limits;
@@ -39,7 +41,7 @@ use hive_store::projections::tree::activity::Activity;
 use hive_store::projections::tree::decisions::Decisions;
 
 use super::lists::{self, Order, Place, within};
-use super::views;
+use super::{rows, views};
 use crate::contract::cost::CostLine;
 use crate::contract::error::Problem;
 use crate::contract::findings::FindingView;
@@ -53,7 +55,7 @@ use crate::contract::views::{
 
 /// The views of phase 1 as of the cursor of the answer, read where they are asked for: a page of
 /// a list, the items that [`Keep`] keeps after a place in the order of the list, and one item by
-/// its id. A view that cannot be read is refused.
+/// its id. A view that cannot be read, as where the store of the rows fails, is refused.
 pub trait Views {
     /// The project tree as it stands now, in its order.
     fn projects(&self) -> &[Project];
@@ -579,7 +581,23 @@ pub struct World {
     pub windows: Vec<(DialSetting, Count)>,
 }
 
-/// The daemon's views: its projections and its world as of one cursor, at the time of the answer.
+/// The answer rows of the groups that folded out of memory (`rows.rs`): the rows of one mark, and
+/// the log, from which a group that the rows of that mark do not hold is made again by its runs
+/// and its sessions where a view of it is asked for.
+#[derive(Clone, Copy)]
+pub struct Rows<'a> {
+    /// The rows.
+    pub folds: &'a dyn FoldedRead,
+    /// The mark of the rows that the answers read.
+    pub mark: Mark,
+    /// The log.
+    pub log: &'a dyn Reader,
+    /// What the folded groups name of the world, which the hub keeps beside the rows.
+    pub named: &'a rows::Named,
+}
+
+/// The daemon's views: its projections and its world as of one cursor, at the time of the answer,
+/// and the answer rows of what folded out of its projections.
 #[derive(Clone, Copy)]
 pub struct Projected<'a> {
     /// The tree (block B09).
@@ -609,6 +627,9 @@ pub struct Projected<'a> {
     pub here: Option<NodeId>,
     /// The time of the answer.
     pub at: Timestamp,
+    /// The answer rows of the groups that folded, or `None` where no group folds: every answer
+    /// is then read from the projections alone.
+    pub rows: Option<Rows<'a>>,
 }
 
 /// B09's activity and B10's projections before their first event: what the daemon answers from
@@ -664,7 +685,7 @@ impl Views for Projected<'_> {
     }
 
     fn project_of(&self, run: RunId) -> Option<ProjectId> {
-        self.tree.run(run).map(|record| record.project)
+        rows::project_of(self, run)
     }
 
     fn project_views(&self) -> Vec<ProjectView> {
@@ -677,15 +698,15 @@ impl Views for Projected<'_> {
         after: Option<Place>,
         most: usize,
     ) -> Result<(Vec<RunView>, bool), Problem> {
-        Ok(views::runs_page(self, keep, after, most))
+        rows::runs(self, keep, after, most)
     }
 
     fn run(&self, run: RunId) -> Result<Option<RunView>, Problem> {
-        Ok(views::run(self, run))
+        rows::run(self, run)
     }
 
     fn run_tree(&self, run: RunId) -> Result<Option<RunTree>, Problem> {
-        Ok(views::run_tree(self, run))
+        rows::run_tree(self, run)
     }
 
     fn agents(
@@ -694,15 +715,15 @@ impl Views for Projected<'_> {
         after: Option<Place>,
         most: usize,
     ) -> Result<(Vec<AgentView>, bool), Problem> {
-        Ok(views::agents_page(self, keep, after, most))
+        rows::agents(self, keep, after, most)
     }
 
     fn agent(&self, agent: AgentId) -> Result<Option<AgentView>, Problem> {
-        Ok(views::agent(self, agent))
+        rows::agent(self, agent)
     }
 
     fn uses(&self, agent: AgentId) -> Result<Option<Uses>, Problem> {
-        Ok(views::uses(self, agent))
+        rows::uses(self, agent)
     }
 
     fn sessions(
@@ -711,11 +732,11 @@ impl Views for Projected<'_> {
         after: Option<Place>,
         most: usize,
     ) -> Result<(Vec<SessionView>, bool), Problem> {
-        Ok(views::sessions_page(self, keep, after, most))
+        rows::sessions(self, keep, after, most)
     }
 
     fn session(&self, session: SessionId) -> Result<Option<SessionView>, Problem> {
-        Ok(views::session(self, session))
+        rows::session(self, session)
     }
 
     fn placements(
@@ -724,7 +745,7 @@ impl Views for Projected<'_> {
         after: Option<Place>,
         most: usize,
     ) -> Result<(Vec<PlacementView>, bool), Problem> {
-        Ok(views::placements_page(self, keep, after, most))
+        rows::placements(self, keep, after, most)
     }
 
     fn tasks(
@@ -748,15 +769,15 @@ impl Views for Projected<'_> {
     }
 
     fn accounts(&self) -> Result<Vec<AccountView>, Problem> {
-        Ok(views::accounts(self))
+        rows::accounts(self)
     }
 
     fn nodes(&self, narrowed: Option<&BTreeSet<ProjectId>>) -> Result<Vec<NodeView>, Problem> {
-        Ok(views::nodes(self, narrowed))
+        rows::nodes(self, narrowed)
     }
 
     fn cost_lines(&self, from: Option<&Day>, to: Option<&Day>) -> Result<Vec<CostLine>, Problem> {
-        Ok(views::cost_lines_within(self, from, to))
+        rows::cost_lines(self, from, to)
     }
 
     /// The day of the answer in the zone in which the projection of cost counts its days.
@@ -825,11 +846,11 @@ impl Whole for Every<'_> {
     }
 
     fn accounts(&self) -> Vec<AccountView> {
-        views::accounts(&self.0)
+        views::accounts(&self.0, &[], &[])
     }
 
     fn nodes(&self) -> Vec<NodeView> {
-        views::nodes(&self.0, None)
+        views::nodes(&self.0, &[], None)
     }
 
     fn cost_lines(&self) -> Vec<CostLine> {

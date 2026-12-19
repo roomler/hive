@@ -1,0 +1,915 @@
+//! The answer rows of the groups that fold out of the daemon's memory, and the reads that join
+//! them to what memory holds.
+//!
+//! A group of runs that ended past the hold folds: its answers stand as rows of the store
+//! (`hive_store::log::fold`), written by the view code that answers from memory ([`of_group`]), and
+//! its state leaves the projections. The content of a row is this crate's: each family holds one
+//! kind of answer as the API gives it, under the key and at the place in the order of its list
+//! that the list reads, with the columns that its filters read.
+//!
+//! - **A page** reads the records that memory holds and the rows of the family, each after the
+//!   place of the page and kept by its filters, and joins them in the one order of the list
+//!   ([`merged`]). It builds the views of its page alone.
+//! - **Memory wins.** A row of a run, an agent, a session, a decision or a line whose run, agent
+//!   or session memory holds is left out: a group brought back stands in memory while its rows
+//!   stay, and no read sees it twice.
+//! - **A part that reads the world is finished at the read**: the path of the project of a run,
+//!   and the account of a line as the accounts of the world list it.
+//! - **The log is the fallback** of one run, agent or session that neither memory nor the rows of
+//!   the mark of the answers hold, where the keys find its group folded under another mark: the
+//!   group is made again from its events, read by run and by session through the indexes
+//!   `events_of_run` and `events_of_session`, and the view is built from that alone.
+//!
+//! - **A filter that no folded group can meet reads no rows**: the runs and the sessions that have
+//!   not ended, the sessions that need the person, and the sessions, agents and placements of a
+//!   run that memory holds whole. The lines of cost stop at the end of the window asked for.
+//!
+//! The lists of the accounts and of the nodes read no session row: they read what the folded
+//! groups name of the world ([`Named`]), which the hub keeps, so that neither their time nor the
+//! memory of a request grows with the folded sessions.
+
+use core::num::NonZeroUsize;
+use std::collections::{BTreeMap, BTreeSet};
+
+use hive_core::id::{AgentId, NodeId, ProjectId, RunId, SessionId};
+use hive_core::name::HarnessName;
+use hive_core::placement::AccountRef;
+use hive_core::time::Timestamp;
+use hive_store::contract::{Projection, ReadError, Scope, StoreError, Stored};
+use hive_store::log::fold::{self, FoldedRead, Group, Key, Mark, Narrow, Parted, Row};
+use hive_store::projections::cost::Cost;
+use hive_store::projections::cost::lines::listed;
+use hive_store::projections::limits::Limits;
+use hive_store::projections::time::Time;
+use hive_store::projections::tree::Tree;
+use hive_store::projections::tree::activity::Activity;
+use hive_store::projections::tree::decisions::Decisions;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use uuid::Uuid;
+
+use super::lists::{Order, Place, agent_place, placement_place, run_place, session_place};
+use super::read::{Keep, Projected, Rows};
+use super::views::{self, Reading, Seen};
+use crate::contract::cost::CostLine;
+use crate::contract::error::{ErrorCode, Problem};
+use crate::contract::query::Day;
+use crate::contract::views::{
+    AccountView, AgentView, NodeView, PlacementView, RunTree, RunView, SessionState, SessionView,
+    Uses,
+};
+
+/// The family of the view of a run of the list of the runs, keyed by its id.
+pub const RUNS: &str = "run";
+/// The family of the tree of a run, keyed by each run of the group that the tree gives, an
+/// absorbed run among them, whose row holds the tree of the run that absorbed it.
+pub const TREES: &str = "tree";
+/// The family of the view of an agent of the list of the agents, keyed by its id.
+pub const AGENTS: &str = "agent";
+/// The family of what an agent used, keyed by its id, where it used anything.
+pub const USES: &str = "uses";
+/// The family of a session of the list of the sessions ([`SessionRow`]), keyed by its id.
+pub const SESSIONS: &str = "session";
+/// The family of a placement of the list of the placements, keyed by the id of its event.
+pub const PLACEMENTS: &str = "placement";
+/// The family of a line of cost, keyed by its session and its number among the lines of that
+/// session.
+pub const COSTS: &str = "cost";
+
+/// How many rows a scan reads at a time.
+const SCAN: usize = 1000;
+
+/// A session as its row holds it: its view, and the accounts that its placements name, which the
+/// list of the accounts reads.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct SessionRow {
+    /// The view.
+    pub view: SessionView,
+    /// The accounts that its placements name, as they name them.
+    pub named: Vec<AccountRef>,
+}
+
+/// What the folded groups name of the world, which the lists of the accounts and of the nodes
+/// read in place of the rows: the accounts that the placements of their sessions name, and the
+/// node, the harness and the project of each of their sessions. The hub keeps it beside the rows,
+/// adds to it in the job that folds a group ([`Named::add`]) and seeds it from the rows at its
+/// start ([`Named::seed`]). It grows with the accounts and the nodes, never with the sessions.
+#[derive(Clone, PartialEq, Eq, Default, Debug)]
+pub struct Named {
+    /// The accounts, by the text of each.
+    accounts: BTreeMap<String, AccountRef>,
+    /// The harnesses, by node, harness and project.
+    seen: BTreeMap<(NodeId, String, ProjectId), HarnessName>,
+}
+
+impl Named {
+    /// Adds what the session rows among `rows` name, as the fold writes the rows of a group.
+    pub fn add(&mut self, rows: &[Row]) -> Result<(), StoreError> {
+        for row in rows.iter().filter(|row| row.family == SESSIONS) {
+            let data = row.data.as_deref().unwrap_or_default();
+            let held: SessionRow = serde_json::from_str(data).map_err(StoreError::new)?;
+            for account in held.named {
+                let text = serde_json::to_string(&account).map_err(StoreError::new)?;
+                self.accounts.insert(text, account);
+            }
+            let placement = &held.view.session.placement;
+            let harness = placement.harness().clone();
+            let key = (
+                placement.node(),
+                harness.as_str().to_owned(),
+                held.view.project,
+            );
+            self.seen.insert(key, harness);
+        }
+        Ok(())
+    }
+
+    /// What the session rows of a mark name, read a page at a time.
+    pub fn seed(folds: &dyn FoldedRead, mark: &Mark) -> Result<Self, StoreError> {
+        let mut named = Self::default();
+        let size = NonZeroUsize::new(SCAN).unwrap_or(NonZeroUsize::MIN);
+        let mut from = None;
+        loop {
+            let rows = folds.page(
+                mark,
+                SESSIONS,
+                fold::Order::OldestFirst,
+                from,
+                &Narrow::default(),
+                size,
+            )?;
+            named.add(&rows)?;
+            match rows.last() {
+                Some(last) if rows.len() == size.get() => from = Some(last.place),
+                _ => return Ok(named),
+            }
+        }
+    }
+}
+
+/// The rows of a group as the fold writes them, from the projections that hold it whole: the view
+/// and the tree of each of its runs, the view and the uses of each of its agents, each of its
+/// sessions, the placements of its sessions and their lines of cost. A run, an agent or a session
+/// that no list shows has no row, since no answer gives it.
+pub fn of_group(state: &Projected<'_>, group: &Group) -> Result<Vec<Row>, StoreError> {
+    let reading = Reading::of(state);
+    let mut rows = Vec::new();
+    for run in &group.runs {
+        let Some(record) = state.tree.run(*run) else {
+            continue;
+        };
+        let view = views::run_view(state, &reading, record);
+        let tree = views::run_tree_with(state, &reading, *run).unwrap_or_else(|| {
+            unreachable!("a run that the tree holds has a tree");
+        });
+        let mut row = keyed(
+            TREES,
+            run.to_string(),
+            Some(record.started_at),
+            run.as_bytes(),
+        );
+        row.project = Some(record.project);
+        rows.push(with_data(row, &tree)?);
+        if record.id == *run {
+            let mut row = row_of(RUNS, run_place(&view), run.as_bytes());
+            row.project = Some(record.project);
+            row.run = Some(record.id);
+            row.name = Some(record.name.as_str().to_owned());
+            row.ended = record.end.as_ref().map(|end| end.at);
+            rows.push(with_data(row, &view)?);
+        }
+    }
+    for agent in &group.agents {
+        let Some((run, node)) = views::listed_agent(state, *agent) else {
+            continue;
+        };
+        let view = views::agent_view(state, &reading, run, node);
+        let mut row = row_of(AGENTS, agent_place(&view), agent.as_bytes());
+        row.project = Some(view.project);
+        row.run = Some(view.agent.run);
+        row.agent = Some(*agent);
+        row.name = Some(view.agent.name.as_str().to_owned());
+        rows.push(with_data(row, &view)?);
+        if let Some(uses) = views::uses(state, *agent) {
+            let row = keyed(USES, agent.to_string(), None, agent.as_bytes());
+            rows.push(with_data(row, &uses)?);
+        }
+    }
+    for session in &group.sessions {
+        let Some((run, record)) = views::listed_session(state, *session) else {
+            continue;
+        };
+        let view = views::session_view(state, run, record);
+        let named = state
+            .tree
+            .placements(*session)
+            .iter()
+            .filter_map(|(_, placement)| views::account_of(placement).cloned())
+            .collect();
+        let mut row = row_of(SESSIONS, session_place(&view), session.as_bytes());
+        row.project = Some(view.project);
+        row.run = Some(view.run);
+        row.agent = Some(record.agent);
+        row.session = Some(*session);
+        row.node = Some(record.placement.node());
+        row.ended = record.end.as_ref().map(|end| end.at);
+        rows.push(with_data(row, &SessionRow { view, named })?);
+    }
+    for view in views::placement_records(state, &Keep::default(), None, usize::MAX) {
+        if !group.sessions.contains(&view.session) {
+            continue;
+        }
+        let mut row = row_of(PLACEMENTS, placement_place(&view), view.event.as_bytes());
+        row.project = Some(view.project);
+        row.run = Some(view.run);
+        row.agent = Some(view.agent);
+        row.session = Some(view.session);
+        rows.push(with_data(row, &view)?);
+    }
+    let mut numbers: BTreeMap<SessionId, usize> = BTreeMap::new();
+    for line in views::cost_lines_of(&reading, |session| group.sessions.contains(&session)) {
+        let number = numbers.entry(line.session).or_default();
+        let key = format!("{}/{number}", line.session);
+        *number += 1;
+        let digest: [u8; 32] = Sha256::digest(key.as_bytes()).into();
+        let mut id = [0; 16];
+        id.copy_from_slice(&digest[..16]);
+        let mut row = keyed(COSTS, key, Some(line.last_at), &id);
+        row.project = Some(line.project);
+        row.run = Some(line.run);
+        row.agent = Some(line.agent);
+        row.session = Some(line.session);
+        row.node = Some(line.node);
+        rows.push(with_data(row, &line)?);
+    }
+    Ok(rows)
+}
+
+/// A row of a family, keyed by the text of an id, at the place of a list.
+fn row_of(family: &str, place: Place, id: &[u8; 16]) -> Row {
+    keyed(family, Uuid::from_bytes(*id).to_string(), place.at, id)
+}
+
+/// A row of a family under a key, at a time and an id.
+fn keyed(family: &str, key: String, at: Option<Timestamp>, id: &[u8; 16]) -> Row {
+    Row::new(
+        family,
+        key,
+        fold::Place {
+            at,
+            id: Uuid::from_bytes(*id),
+        },
+    )
+}
+
+/// A row with an answer as its data.
+fn with_data<T: Serialize>(mut row: Row, answer: &T) -> Result<Row, StoreError> {
+    row.data = Some(serde_json::to_string(answer).map_err(StoreError::new)?);
+    Ok(row)
+}
+
+/// A failure of the store of the rows or of the log as the refusal of an answer.
+fn failed(error: impl core::fmt::Display) -> Problem {
+    Problem::new(
+        ErrorCode::Internal,
+        format!("The rows of the folded runs were not read: {error}"),
+    )
+}
+
+/// The answer that a row holds.
+fn answer<T: DeserializeOwned>(row: &Row) -> Result<T, Problem> {
+    let data = row
+        .data
+        .as_deref()
+        .ok_or_else(|| failed(format!("the row {} holds no answer", row.key)))?;
+    serde_json::from_str(data).map_err(failed)
+}
+
+impl Rows<'_> {
+    /// Hands each row of a family that `narrow` holds after the place `after` in `order` to
+    /// `take` with its answer, read `size` rows at a time, until the family ends or `take` says
+    /// to stop, so that no more than one read is held at once.
+    fn each<T: DeserializeOwned>(
+        &self,
+        family: &str,
+        order: Order,
+        after: Option<Place>,
+        narrow: &Narrow,
+        size: usize,
+        mut take: impl FnMut(&Row, T) -> bool,
+    ) -> Result<(), Problem> {
+        let order = match order {
+            Order::NewestFirst => fold::Order::NewestFirst,
+            Order::OldestFirst => fold::Order::OldestFirst,
+        };
+        let size = NonZeroUsize::new(size.clamp(1, SCAN)).unwrap_or(NonZeroUsize::MIN);
+        let mut from = after.map(|place| fold::Place {
+            at: place.at,
+            id: place.id,
+        });
+        loop {
+            let rows = self
+                .folds
+                .page(&self.mark, family, order, from, narrow, size)
+                .map_err(failed)?;
+            for row in &rows {
+                if !take(row, answer(row)?) {
+                    return Ok(());
+                }
+            }
+            match rows.last() {
+                Some(last) if rows.len() == size.get() => from = Some(last.place),
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    /// The answers of the rows of a family that `narrow` holds and `keep` keeps, after the place
+    /// `after` in `order`, at most `most`, each at its place.
+    fn page<T: DeserializeOwned>(
+        &self,
+        family: &str,
+        order: Order,
+        after: Option<Place>,
+        narrow: &Narrow,
+        most: usize,
+        keep: impl Fn(&Row, &T) -> bool,
+    ) -> Result<Vec<(Place, T)>, Problem> {
+        let mut kept = Vec::new();
+        if most == 0 {
+            return Ok(kept);
+        }
+        self.each(family, order, after, narrow, most, |row, answer: T| {
+            if keep(row, &answer) {
+                let place = Place {
+                    at: row.place.at,
+                    id: row.place.id,
+                };
+                kept.push((place, answer));
+            }
+            kept.len() < most
+        })?;
+        Ok(kept)
+    }
+
+    /// The answer of the row of a key in a family.
+    fn one<T: DeserializeOwned>(&self, family: &str, key: &str) -> Result<Option<T>, Problem> {
+        self.folds
+            .row(&self.mark, family, key)
+            .map_err(failed)?
+            .map(|row| answer(&row))
+            .transpose()
+    }
+
+    /// The projections of the group that a key finds folded under another mark alone, made again
+    /// from its events in the log, or `None` where no group of it is folded, or where the rows of
+    /// the mark hold it.
+    fn made_again(&self, state: &Projected<'_>, key: &Key) -> Result<Option<Scratch>, Problem> {
+        let found = self.folds.found(key).map_err(failed)?;
+        if found.is_empty() || found.iter().any(|at| at.mark == self.mark) {
+            return Ok(None);
+        }
+        let mut group = Group::of(found[0].group);
+        for at in &found {
+            if let Some(held) = self.folds.group(at.group).map_err(failed)? {
+                group.join(held);
+            }
+        }
+        let scopes = group.runs.iter().map(|run| Scope::Run(*run));
+        let scopes = scopes.chain(
+            group
+                .sessions
+                .iter()
+                .map(|session| Scope::Session(*session)),
+        );
+        let mut events: BTreeMap<u64, Stored> = BTreeMap::new();
+        for scope in scopes {
+            let mut after = None;
+            loop {
+                let page = self
+                    .log
+                    .read(
+                        &scope,
+                        after.as_ref(),
+                        NonZeroUsize::new(SCAN).unwrap_or(NonZeroUsize::MIN),
+                    )
+                    .map_err(|error| match error {
+                        ReadError::Stale(_) => failed("the log was made again during the read"),
+                        ReadError::Store(error) => failed(error),
+                    })?;
+                for stored in page.entries.iter().filter_map(|entry| entry.event()) {
+                    events.insert(stored.position.change().get(), stored.clone());
+                }
+                if !page.more {
+                    break;
+                }
+                after = page.until;
+            }
+        }
+        let mut scratch = Scratch {
+            tree: Tree::default(),
+            activity: Activity::default(),
+            decisions: Decisions::default(),
+            cost: Cost::new(state.cost.prices().clone(), state.cost.zone().clone()),
+            time: Time::default(),
+            limits: Limits::default(),
+        };
+        for stored in events.values() {
+            scratch.tree.apply(stored);
+            scratch.activity.apply(stored);
+            scratch.decisions.apply(stored);
+            scratch.cost.apply(stored);
+            scratch.time.apply(stored);
+            scratch.limits.apply(stored);
+        }
+        Ok(Some(scratch))
+    }
+}
+
+/// The projections of one group made again from the log ([`Rows`]), over which its views are
+/// built as from memory, with the tasks and the world of the answer.
+struct Scratch {
+    tree: Tree,
+    activity: Activity,
+    decisions: Decisions,
+    cost: Cost,
+    time: Time,
+    limits: Limits,
+}
+
+impl Scratch {
+    /// The views over the group, with the rest of the answer as `state` holds it.
+    fn projected<'s>(&'s self, state: &Projected<'s>) -> Projected<'s> {
+        Projected {
+            tree: &self.tree,
+            activity: &self.activity,
+            decisions: &self.decisions,
+            cost: &self.cost,
+            time: &self.time,
+            limits: &self.limits,
+            rows: None,
+            ..*state
+        }
+    }
+}
+
+/// One item of a page: from memory, to be built, or a row's answer.
+enum Item<M, R> {
+    Memory(M),
+    Row(R),
+}
+
+/// The first `most` items of memory and of the rows in the one order of a list, each of the two
+/// in that order already and holding one more than `most` where it can, and whether more follow.
+fn merged<M, R>(
+    memory: Vec<(Place, M)>,
+    rows: Vec<(Place, R)>,
+    order: Order,
+    most: usize,
+) -> (Vec<Item<M, R>>, bool) {
+    let mut memory = memory.into_iter().peekable();
+    let mut rows = rows.into_iter().peekable();
+    let mut items = Vec::new();
+    while items.len() <= most {
+        let first = match (memory.peek(), rows.peek()) {
+            (Some((one, _)), Some((other, _))) => !order.after(*one, *other),
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        match first {
+            true => items.extend(memory.next().map(|(_, item)| Item::Memory(item))),
+            false => items.extend(rows.next().map(|(_, item)| Item::Row(item))),
+        }
+    }
+    let more = items.len() > most;
+    items.truncate(most);
+    (items, more)
+}
+
+/// Whether memory holds a run, an agent or a session: its row is then left out.
+fn held(state: &Projected<'_>, key: &Key) -> bool {
+    Parted::holds(state.tree, key)
+}
+
+/// Whether memory holds a run and every session of its agents, so that no row of a session or a
+/// placement of it stands. A run that memory holds has no folded group, but for the sessions that
+/// fold as parts while their agent stands: they leave a gap in the generations of the sessions of
+/// the agent, whose latest session counts every session before it.
+fn whole_in_memory(state: &Projected<'_>, run: RunId) -> bool {
+    held(state, &Key::Run(run))
+        && state.tree.agents(run).iter().all(|node| {
+            let sessions = state.tree.sessions(node.agent.id);
+            let last = sessions.iter().map(|session| session.generation.get());
+            usize::try_from(last.max().unwrap_or(0)).is_ok_and(|last| last <= sessions.len())
+        })
+}
+
+/// Whether no folded session can meet the filters of a list of the sessions: every folded session
+/// has ended and needs nothing of the person, and a run whole in memory has none.
+fn no_folded_session(state: &Projected<'_>, keep: &Keep) -> bool {
+    keep.needs_you == Some(true)
+        || keep
+            .states
+            .as_ref()
+            .is_some_and(|states| !states.contains(&SessionState::Ended))
+        || keep.run.is_some_and(|run| whole_in_memory(state, run))
+}
+
+/// The view of a run of a row, with the path of its project as the tree of the answer says it.
+fn finished(state: &Projected<'_>, mut view: RunView) -> RunView {
+    view.project_path = views::project_path(state.projects, view.run.project);
+    view
+}
+
+/// The runs of a page ([`super::read::Views::runs`]).
+pub(crate) fn runs(
+    state: &Projected<'_>,
+    keep: &Keep,
+    after: Option<Place>,
+    most: usize,
+) -> Result<(Vec<RunView>, bool), Problem> {
+    let memory: Vec<_> = views::run_records(state, keep, after, most.saturating_add(1))
+        .into_iter()
+        .map(|run| (Place::of(Some(run.started_at), run.id.as_bytes()), run))
+        .collect();
+    let rows = match state.rows {
+        None => Vec::new(),
+        // A group folds once its run has ended: no row holds a run that has not.
+        Some(_) if keep.ended == Some(false) => Vec::new(),
+        Some(rows) => {
+            let narrow = Narrow {
+                projects: keep.projects.clone(),
+                name: keep.name.clone(),
+                ended: keep.ended,
+                ended_since: keep.ended_since,
+                ..Narrow::default()
+            };
+            rows.page(
+                RUNS,
+                Order::NewestFirst,
+                after,
+                &narrow,
+                most.saturating_add(1),
+                |row, _: &RunView| row.run.is_none_or(|run| !held(state, &Key::Run(run))),
+            )?
+        }
+    };
+    let mut reading = None;
+    let (items, more) = merged(memory, rows, Order::NewestFirst, most);
+    let items = items
+        .into_iter()
+        .map(|item| match item {
+            Item::Memory(run) => views::run_view(
+                state,
+                reading.get_or_insert_with(|| Reading::of(state)),
+                run,
+            ),
+            Item::Row(view) => finished(state, view),
+        })
+        .collect();
+    Ok((items, more))
+}
+
+/// One run ([`super::read::Views::run`]).
+pub(crate) fn run(state: &Projected<'_>, run: RunId) -> Result<Option<RunView>, Problem> {
+    let key = Key::Run(run);
+    match state.rows {
+        Some(rows) if !held(state, &key) => {
+            if let Some(view) = rows.one::<RunView>(RUNS, &run.to_string())? {
+                return Ok(Some(finished(state, view)));
+            }
+            Ok(rows
+                .made_again(state, &key)?
+                .and_then(|scratch| views::run(&scratch.projected(state), run)))
+        }
+        _ => Ok(views::run(state, run)),
+    }
+}
+
+/// The tree of one run ([`super::read::Views::run_tree`]).
+pub(crate) fn run_tree(state: &Projected<'_>, run: RunId) -> Result<Option<RunTree>, Problem> {
+    let key = Key::Run(run);
+    match state.rows {
+        Some(rows) if !held(state, &key) => {
+            if let Some(mut tree) = rows.one::<RunTree>(TREES, &run.to_string())? {
+                tree.run = finished(state, tree.run);
+                return Ok(Some(tree));
+            }
+            Ok(rows
+                .made_again(state, &key)?
+                .and_then(|scratch| views::run_tree(&scratch.projected(state), run)))
+        }
+        _ => Ok(views::run_tree(state, run)),
+    }
+}
+
+/// The project of a run: from memory, or from the tree of its row, under the mark of the answers
+/// or under any mark that the keys find it folded under. A read of the rows that fails gives
+/// `None`, as a run whose start has not come.
+pub(crate) fn project_of(state: &Projected<'_>, run: RunId) -> Option<ProjectId> {
+    let key = Key::Run(run);
+    let rows = match state.rows {
+        Some(rows) if !held(state, &key) => rows,
+        _ => return state.tree.run(run).map(|record| record.project),
+    };
+    let text = run.to_string();
+    let marks = rows.folds.found(&key).ok()?.into_iter().map(|at| at.mark);
+    core::iter::once(rows.mark)
+        .chain(marks)
+        .find_map(|mark| rows.folds.row(&mark, TREES, &text).ok().flatten())
+        .and_then(|row| row.project)
+}
+
+/// The agents of a page ([`super::read::Views::agents`]).
+pub(crate) fn agents(
+    state: &Projected<'_>,
+    keep: &Keep,
+    after: Option<Place>,
+    most: usize,
+) -> Result<(Vec<AgentView>, bool), Problem> {
+    let memory: Vec<_> = views::agent_records(state, keep, after, most.saturating_add(1))
+        .into_iter()
+        .map(|(run, node)| {
+            let started = state.tree.started_at(node.agent.id);
+            (Place::of(started, node.agent.id.as_bytes()), (run, node))
+        })
+        .collect();
+    let rows = match state.rows {
+        Some(_) if keep.run.is_some_and(|run| held(state, &Key::Run(run))) => Vec::new(),
+        None => Vec::new(),
+        Some(rows) => {
+            let narrow = Narrow {
+                projects: keep.projects.clone(),
+                run: keep.run,
+                name: keep.name.clone(),
+                ..Narrow::default()
+            };
+            rows.page(
+                AGENTS,
+                Order::OldestFirst,
+                after,
+                &narrow,
+                most.saturating_add(1),
+                |row, _: &AgentView| {
+                    row.agent
+                        .is_none_or(|agent| !held(state, &Key::Agent(agent)))
+                },
+            )?
+        }
+    };
+    let mut reading = None;
+    let (items, more) = merged(memory, rows, Order::OldestFirst, most);
+    let items = items
+        .into_iter()
+        .map(|item| match item {
+            Item::Memory((run, node)) => {
+                let reading = reading.get_or_insert_with(|| Reading::of(state));
+                views::agent_view(state, reading, run, node)
+            }
+            Item::Row(view) => view,
+        })
+        .collect();
+    Ok((items, more))
+}
+
+/// One agent ([`super::read::Views::agent`]).
+pub(crate) fn agent(state: &Projected<'_>, agent: AgentId) -> Result<Option<AgentView>, Problem> {
+    let key = Key::Agent(agent);
+    match state.rows {
+        Some(rows) if !held(state, &key) => {
+            if let Some(view) = rows.one::<AgentView>(AGENTS, &agent.to_string())? {
+                return Ok(Some(view));
+            }
+            Ok(rows
+                .made_again(state, &key)?
+                .and_then(|scratch| views::agent(&scratch.projected(state), agent)))
+        }
+        _ => Ok(views::agent(state, agent)),
+    }
+}
+
+/// What one agent used ([`super::read::Views::uses`]).
+pub(crate) fn uses(state: &Projected<'_>, agent: AgentId) -> Result<Option<Uses>, Problem> {
+    let key = Key::Agent(agent);
+    match state.rows {
+        Some(rows) if !held(state, &key) => {
+            if rows.one::<AgentView>(AGENTS, &agent.to_string())?.is_some() {
+                return rows.one::<Uses>(USES, &agent.to_string());
+            }
+            Ok(rows
+                .made_again(state, &key)?
+                .and_then(|scratch| views::uses(&scratch.projected(state), agent)))
+        }
+        _ => Ok(views::uses(state, agent)),
+    }
+}
+
+/// The sessions of a page ([`super::read::Views::sessions`]).
+pub(crate) fn sessions(
+    state: &Projected<'_>,
+    keep: &Keep,
+    after: Option<Place>,
+    most: usize,
+) -> Result<(Vec<SessionView>, bool), Problem> {
+    let memory: Vec<_> = views::session_records(state, keep, after, most.saturating_add(1))
+        .into_iter()
+        .map(|(run, session)| {
+            let place = Place::of(Some(session.started_at), session.id.as_bytes());
+            (place, (run, session))
+        })
+        .collect();
+    let rows = match state.rows {
+        Some(_) if no_folded_session(state, keep) => Vec::new(),
+        None => Vec::new(),
+        Some(rows) => {
+            let narrow = Narrow {
+                projects: keep.projects.clone(),
+                run: keep.run,
+                agent: keep.agent,
+                node: keep.node,
+                ..Narrow::default()
+            };
+            rows.page(
+                SESSIONS,
+                Order::NewestFirst,
+                after,
+                &narrow,
+                most.saturating_add(1),
+                |row, held_row: &SessionRow| {
+                    row.session
+                        .is_none_or(|session| !held(state, &Key::Session(session)))
+                        && keep.session(&held_row.view)
+                },
+            )?
+        }
+    };
+    let (items, more) = merged(memory, rows, Order::NewestFirst, most);
+    let items = items
+        .into_iter()
+        .map(|item| match item {
+            Item::Memory((run, session)) => views::session_view(state, run, session),
+            Item::Row(row) => row.view,
+        })
+        .collect();
+    Ok((items, more))
+}
+
+/// One session ([`super::read::Views::session`]).
+pub(crate) fn session(
+    state: &Projected<'_>,
+    session: SessionId,
+) -> Result<Option<SessionView>, Problem> {
+    let key = Key::Session(session);
+    match state.rows {
+        Some(rows) if !held(state, &key) => {
+            if let Some(row) = rows.one::<SessionRow>(SESSIONS, &session.to_string())? {
+                return Ok(Some(row.view));
+            }
+            Ok(rows
+                .made_again(state, &key)?
+                .and_then(|scratch| views::session(&scratch.projected(state), session)))
+        }
+        _ => Ok(views::session(state, session)),
+    }
+}
+
+/// The placements of a page ([`super::read::Views::placements`]).
+pub(crate) fn placements(
+    state: &Projected<'_>,
+    keep: &Keep,
+    after: Option<Place>,
+    most: usize,
+) -> Result<(Vec<PlacementView>, bool), Problem> {
+    let memory: Vec<_> = views::placement_records(state, keep, after, most.saturating_add(1))
+        .into_iter()
+        .map(|view| (placement_place(&view), view))
+        .collect();
+    let rows = match state.rows {
+        Some(_)
+            if keep.run.is_some_and(|run| whole_in_memory(state, run))
+                || keep
+                    .session
+                    .is_some_and(|session| held(state, &Key::Session(session))) =>
+        {
+            Vec::new()
+        }
+        None => Vec::new(),
+        Some(rows) => {
+            let narrow = Narrow {
+                projects: keep.projects.clone(),
+                run: keep.run,
+                session: keep.session,
+                ..Narrow::default()
+            };
+            rows.page(
+                PLACEMENTS,
+                Order::NewestFirst,
+                after,
+                &narrow,
+                most.saturating_add(1),
+                |row, _: &PlacementView| state.decisions.get(row.place.id).is_none(),
+            )?
+        }
+    };
+    let (items, more) = merged(memory, rows, Order::NewestFirst, most);
+    let items = items
+        .into_iter()
+        .map(|item| match item {
+            Item::Memory(view) | Item::Row(view) => view,
+        })
+        .collect();
+    Ok((items, more))
+}
+
+/// The lines of cost of the folded sessions, at least those of the days from `from` to `to`, each
+/// where it is given, with the account of each as the accounts of the world list it.
+fn folded_lines(
+    state: &Projected<'_>,
+    from: Option<&Day>,
+    to: Option<&Day>,
+) -> Result<Vec<CostLine>, Problem> {
+    let Some(rows) = state.rows else {
+        return Ok(Vec::new());
+    };
+    // A line stands at the time of its last request, which falls on its day in the zone of the
+    // installation: two days on either side of a day in UTC hold every zone.
+    const DAY_MS: i64 = 86_400_000;
+    let edge = |day: &Day, days: i64| {
+        format!("{}T00:00:00.000Z", day.as_str())
+            .parse::<Timestamp>()
+            .ok()
+            .and_then(|at| Timestamp::from_unix_millis(at.unix_millis() + days * DAY_MS).ok())
+    };
+    let after = from.and_then(|from| edge(from, -2)).map(|at| Place {
+        at: Some(at),
+        id: Uuid::nil(),
+    });
+    let until = to.and_then(|to| edge(to, 3));
+    let accounts = &state.world.accounts;
+    let mut lines = Vec::new();
+    rows.each(
+        COSTS,
+        Order::OldestFirst,
+        after,
+        &Narrow::default(),
+        SCAN,
+        |row, mut line: CostLine| {
+            let past = until.is_some_and(|until| row.place.at.is_none_or(|at| at > until));
+            let held = row
+                .session
+                .is_some_and(|session| held(state, &Key::Session(session)));
+            if !past && !held {
+                line.account = line.account.map(|account| listed(accounts, &account));
+                lines.push(line);
+            }
+            !past
+        },
+    )?;
+    Ok(lines)
+}
+
+/// The accounts ([`super::read::Views::accounts`]).
+pub(crate) fn accounts(state: &Projected<'_>) -> Result<Vec<AccountView>, Problem> {
+    let named: Vec<AccountRef> = state
+        .rows
+        .map(|rows| rows.named.accounts.values().cloned().collect())
+        .unwrap_or_default();
+    let today = views::day(state.cost.zone().day(state.at));
+    let lines = folded_lines(state, Some(&today), Some(&today))?;
+    Ok(views::accounts(state, &named, &lines))
+}
+
+/// The nodes ([`super::read::Views::nodes`]).
+pub(crate) fn nodes(
+    state: &Projected<'_>,
+    narrowed: Option<&BTreeSet<ProjectId>>,
+) -> Result<Vec<NodeView>, Problem> {
+    let seen: Vec<Seen> = state
+        .rows
+        .map(|rows| {
+            let seen = rows.named.seen.iter();
+            seen.map(|((node, _, project), harness)| Seen {
+                node: *node,
+                harness: harness.clone(),
+                live: false,
+                project: *project,
+            })
+            .collect()
+        })
+        .unwrap_or_default();
+    Ok(views::nodes(state, &seen, narrowed))
+}
+
+/// The lines of cost ([`super::read::Views::cost_lines`]): the lines of memory of the days asked
+/// for, and at least those of the rows.
+pub(crate) fn cost_lines(
+    state: &Projected<'_>,
+    from: Option<&Day>,
+    to: Option<&Day>,
+) -> Result<Vec<CostLine>, Problem> {
+    let mut lines = views::cost_lines_within(state, from, to);
+    lines.extend(folded_lines(state, from, to)?);
+    Ok(lines)
+}
