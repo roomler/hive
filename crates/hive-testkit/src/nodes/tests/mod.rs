@@ -9,6 +9,7 @@
 
 mod carrier;
 mod cells;
+mod check;
 mod landscape;
 mod probe;
 mod release;
