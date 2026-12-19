@@ -15,11 +15,16 @@ fn vault_id() -> impl Strategy<Value = VaultId> {
     any::<[u8; VaultId::BYTES]>().prop_map(VaultId::of_bytes)
 }
 
+fn mark() -> impl Strategy<Value = Mark> {
+    any::<[u8; Mark::BYTES]>().prop_map(Mark::of_bytes)
+}
+
 fn record() -> impl Strategy<Value = Record> {
     (
         (
             handle(),
             every::<Backend>(),
+            mark(),
             id(NodeId::new),
             every::<Delivery>(),
         ),
@@ -27,16 +32,19 @@ fn record() -> impl Strategy<Value = Record> {
         proptest::option::of(timestamp()),
     )
         .prop_map(
-            |((handle, backend, node, delivery), (scope, guard, seen, stored), rotated)| Record {
-                handle,
-                backend,
-                node,
-                delivery,
-                scope,
-                guard,
-                seen,
-                stored,
-                rotated,
+            |((handle, backend, mark, node, delivery), (scope, guard, seen, stored), rotated)| {
+                Record {
+                    handle,
+                    backend,
+                    mark,
+                    node,
+                    delivery,
+                    scope,
+                    guard,
+                    seen,
+                    stored,
+                    rotated,
+                }
             },
         )
 }
@@ -80,7 +88,8 @@ fn a_record_never_holds_a_value() {
     assert_eq!(
         fields,
         BTreeSet::from([
-            "backend", "delivery", "guard", "handle", "node", "rotated", "scope", "seen", "stored"
+            "backend", "delivery", "guard", "handle", "mark", "node", "rotated", "scope", "seen",
+            "stored"
         ])
     );
 
@@ -108,17 +117,44 @@ fn a_vault_id_is_32_hex_digits_and_each_is_new() {
     );
 }
 
+#[test]
+fn a_mark_is_16_hex_digits_and_each_is_new() {
+    let keys = SeededKeys::new(4);
+    let one = Mark::made(&keys).unwrap();
+    let two = Mark::made(&keys).unwrap();
+    assert_ne!(one, two);
+    assert_eq!(Mark::try_from(one.as_str().to_owned()), Ok(one.clone()));
+    assert!(Mark::try_from("0123456789abcdef".to_owned()).is_ok());
+    for refused in [
+        "0123456789ABCDEF",
+        "0123456789abcde",
+        "0123456789abcdef0",
+        "0123456789abcdeg",
+    ] {
+        assert_eq!(
+            Mark::try_from(refused.to_owned()),
+            Err(NotAMark),
+            "{refused}"
+        );
+    }
+}
+
 proptest! {
     #![proptest_config(config())]
 
     #[test]
-    fn every_entry_name_lies_under_the_prefix_of_its_vault(vault in vault_id(), handle in handle()) {
-        let entry = EntryName::new(&vault, &handle);
+    fn every_entry_name_lies_under_the_prefix_of_its_vault(
+        vault in vault_id(),
+        handle in handle(),
+        mark in mark(),
+    ) {
+        let entry = EntryName::new(&vault, &handle, &mark);
         let under = format!("{}{}/", EntryName::PREFIX, vault.as_str());
-        prop_assert_eq!(entry.text(), format!("{under}{}", handle.as_str()));
+        let account = format!("{}.{}", handle.as_str(), mark.as_str());
+        prop_assert_eq!(entry.text(), format!("{under}{account}"));
         prop_assert_eq!(format!("{}/", entry.service()), under);
         prop_assert_eq!(entry.handle(), Some(&handle));
-        prop_assert_eq!(entry.account(), handle.as_str());
+        prop_assert_eq!(entry.account(), account);
         prop_assert_eq!(entry.vault(), &vault);
     }
 
@@ -126,13 +162,17 @@ proptest! {
     fn two_vaults_never_share_an_entry_name(
         (one, two) in (vault_id(), vault_id()),
         (a, b) in (handle(), handle()),
+        (m, n) in (mark(), mark()),
     ) {
+        let (first, second) = (EntryName::new(&one, &a, &m), EntryName::new(&two, &b, &n));
         if one != two {
-            prop_assert_ne!(EntryName::new(&one, &a).text(), EntryName::new(&two, &b).text());
-            prop_assert_ne!(EntryName::new(&one, &a).service(), EntryName::new(&two, &b).service());
+            prop_assert_ne!(first.text(), second.text());
+            prop_assert_ne!(first.service(), second.service());
         }
-        if a != b {
-            prop_assert_ne!(EntryName::new(&one, &a).text(), EntryName::new(&one, &b).text());
+        if (&a, &m) != (&b, &n) {
+            let beside = EntryName::new(&one, &b, &n);
+            prop_assert_ne!(first.text(), beside.text());
+            prop_assert_ne!(first.account(), beside.account());
         }
     }
 
@@ -140,22 +180,29 @@ proptest! {
     fn the_file_of_a_handle_lies_under_the_folder_of_the_files(
         vault in vault_id(),
         (a, b) in (handle(), handle()),
+        (m, n) in (mark(), mark()),
     ) {
         let files = Path::new("home").join("vault").join("files");
-        let file = EntryName::new(&vault, &a).file(&files);
+        let file = EntryName::new(&vault, &a, &m).file(&files);
         let rest = file.strip_prefix(&files).unwrap();
         prop_assert!(rest.components().all(|part| matches!(part, Component::Normal(_))));
         prop_assert_eq!(rest.components().count(), a.as_str().split('/').count());
-        prop_assert_eq!(file.extension().and_then(|end| end.to_str()), Some("age"));
-        if a != b {
-            prop_assert_ne!(file, EntryName::new(&vault, &b).file(&files));
+        let last = a.as_str().trim_start_matches("vault:").rsplit('/').next().unwrap();
+        let name = format!("{last}.{}.age", m.as_str());
+        prop_assert_eq!(file.file_name().and_then(|name| name.to_str()), Some(name.as_str()));
+        if (&a, &m) != (&b, &n) {
+            prop_assert_ne!(file, EntryName::new(&vault, &b, &n).file(&files));
         }
     }
 
     #[test]
-    fn no_handle_names_the_entry_of_the_key_of_the_matcher(vault in vault_id(), handle in handle()) {
+    fn no_handle_names_the_entry_of_the_key_of_the_matcher(
+        vault in vault_id(),
+        handle in handle(),
+        mark in mark(),
+    ) {
         let files = Path::new("home").join("vault").join("files");
-        let (key, value) = (EntryName::matcher(&vault), EntryName::new(&vault, &handle));
+        let (key, value) = (EntryName::matcher(&vault), EntryName::new(&vault, &handle, &mark));
         prop_assert_ne!(key.text(), value.text());
         prop_assert_ne!(key.account(), value.account());
         prop_assert_ne!(key.file(&files), value.file(&files));

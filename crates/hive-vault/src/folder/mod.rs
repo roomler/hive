@@ -160,13 +160,27 @@ fn read_as(path: &Path, user: u32) -> io::Result<Vec<u8>> {
     fs::read(path)
 }
 
+/// Why a folder of the vault of these mode and owner is refused, read by a user of the id
+/// `user`: one that another user owns, or that the group or others may change, since such a user
+/// could remove a file of the folder or put another in its place.
+#[cfg(unix)]
+pub(crate) fn refused_folder(mode: u32, owner: u32, user: u32) -> Option<&'static str> {
+    if owner != user {
+        Some("another user owns a folder of the vault")
+    } else if mode & 0o022 != 0 {
+        Some("another user may change a folder of the vault")
+    } else {
+        None
+    }
+}
+
 /// The effective id of the user of this process.
-#[cfg(all(unix, any(test, feature = "testing")))]
+#[cfg(unix)]
 #[allow(
     unsafe_code,
     reason = "the id of the user of the process, which the standard library does not give"
 )]
-fn user() -> u32 {
+pub(crate) fn user() -> u32 {
     // SAFETY: `geteuid` takes nothing, touches no memory and never fails.
     unsafe { libc::geteuid() }
 }
