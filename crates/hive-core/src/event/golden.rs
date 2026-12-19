@@ -1479,7 +1479,8 @@ fn words_of(
 
 /// The column Carries of `docs/concepts/event.md` says what the kinds of each family hold, both
 /// ways: every field of the data of every kind is named in backticks in the row of its family, per
-/// kind, and every word in backticks in that row is a field or a value of the kinds of the family.
+/// kind, and every word in backticks in that row is a field or a value of the kinds of the family,
+/// in any version that this build writes.
 /// A field that several kinds of a family hold is named with the kinds that hold it after it, as
 /// `harness_id` (in called and finished), so that the row says where the field stands and not
 /// only how often it is named: a mention alone does not count for such a field, and taking a kind
@@ -1511,6 +1512,18 @@ fn the_column_carries_names_every_field_of_its_family_and_nothing_else() {
                 }
             }
             words_of(&root, data, &mut BTreeSet::new(), &mut reachable);
+            // An older version that this build writes beside the latest, under `$defs` by the
+            // stored name with `.v` and its number, holds values that the latest may not, as the
+            // reasons of the first version of `secret.denied`.
+            let older = format!("{name}.v");
+            for (_, data) in root["$defs"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(def, _)| def.starts_with(&older))
+            {
+                words_of(&root, data, &mut BTreeSet::new(), &mut reachable);
+            }
         }
         for (field, kinds) in &holders {
             let Some(named) = carries.get(field) else {
@@ -1616,12 +1629,24 @@ fn references_of(
 }
 
 /// The places of every kind in the order of [`Data::KINDS`], each kind's by their paths: the kind,
-/// the path and the type of each place that holds an id or names something by no id.
+/// the path and the type of each place that holds an id or names something by no id, in any
+/// version that this build writes. An older version that it writes beside the latest stands under
+/// `$defs` by the stored name with `.v` and its number, and may hold a place that the latest does
+/// not, as the item of a person in the reason of the first version of `secret.denied`.
 fn places_of_kinds(root: &Value) -> Vec<(&'static str, String, String)> {
     let mut places = Vec::new();
     for name in Data::KINDS {
         let mut found = BTreeSet::new();
         references_of(root, &root["$defs"][*name], "", &mut Vec::new(), &mut found);
+        let older = format!("{name}.v");
+        for (_, data) in root["$defs"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(def, _)| def.starts_with(&older))
+        {
+            references_of(root, data, "", &mut Vec::new(), &mut found);
+        }
         places.extend(found.into_iter().map(|(path, type_)| (*name, path, type_)));
     }
     places

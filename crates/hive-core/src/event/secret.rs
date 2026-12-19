@@ -8,7 +8,9 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
+use super::kind::{read_kind, sealed};
 use super::{Depth, EventError, EventFields, Keying, Kind, Version, Who};
 use crate::actor::Actor;
 use crate::handle::{Backend, Handle, Scope, SecretRef};
@@ -64,22 +66,38 @@ fn asked_by(event: &EventFields) -> Result<(), EventError> {
 /// audit).
 ///
 /// The handle is outside its scope for the project, the role or the node of the use, no handle of
-/// that name exists, or the person said no to the item that asked for a yes. The actor is none, a
-/// person, a schedule or a rule: who asked, as for `secret.used`, never the agent of the use, which
-/// is the envelope's, and none where Hive asked at a session's start. Serialised as
-/// `{"handle":"vault:client/reports-db","reason":{"kind":"node"}}`.
+/// that name exists, the person said no to the item that asked for a yes, or the use named a grant
+/// that was revoked or that does not name the handle. The actor is none, a person, a schedule or a
+/// rule: who asked, as for `secret.used`, never the agent of the use, which is the envelope's, and
+/// none where Hive asked at a session's start.
+///
+/// The second version adds the reasons of a grant. A denial is written in the lowest version that
+/// holds it: one for any other reason in the first, byte for byte as before the second version,
+/// and one of a grant in the second. The reader reads both, and refuses a text of the second
+/// version that the first holds. Serialised as
+/// `{"handle":"vault:client/reports-db","reason":{"kind":"node"}}`, and in the second version as
+/// `{"handle":"vault:client/reports-db","reason":{"kind":"grant_revoked"}}`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Denied {
     /// The handle that was asked for.
     pub handle: Handle,
-    /// Why the vault refused it.
+    /// Why the vault refused it. The schema of the second version names the reasons of a grant
+    /// alone, as this build writes that version for those reasons alone.
+    #[schemars(with = "GrantReason")]
     pub reason: DenyReason,
 }
 
+/// The second version of `secret.denied`, whose reason may name a grant.
+const SECOND: Version = match Version::new(2) {
+    Some(version) => version,
+    None => Version::FIRST,
+};
+
 impl Kind for Denied {
     const NAME: &'static str = "secret.denied";
-    const VERSION: Version = Version::FIRST;
+    const VERSION: Version = SECOND;
+    const OLDEST: Version = Version::FIRST;
     const DEPTH: (Depth, Depth) = (Depth::Installation, Depth::Turn);
     const WHO: Who = Who::Either;
     const KEYING: Keying = Keying::Unkeyed;
@@ -87,14 +105,114 @@ impl Kind for Denied {
     fn check(&self, event: &EventFields) -> Result<(), EventError> {
         asked_by(event)
     }
+
+    /// The first version for every reason but a grant's, and the second for a reason of a grant,
+    /// which the first cannot hold.
+    fn version(&self) -> Version {
+        match self.reason {
+            DenyReason::GrantRevoked {} | DenyReason::GrantUnnamed {} => SECOND,
+            DenyReason::Project {}
+            | DenyReason::Role {}
+            | DenyReason::Node {}
+            | DenyReason::Unknown {}
+            | DenyReason::Person { .. } => Version::FIRST,
+        }
+    }
+
+    /// The first version, which this build writes for every reason but a grant's.
+    fn older_schemas(
+        generator: &mut schemars::SchemaGenerator,
+    ) -> Vec<(Version, schemars::Schema)> {
+        vec![(Version::FIRST, DeniedV1::json_schema(generator))]
+    }
+
+    /// The first version: a denial for a reason of the scope, of the name or of the person.
+    fn upcast(version: Version, data: &RawValue) -> Result<Self, EventError> {
+        let old: DeniedV1 = read_kind(version, data)?;
+        let reason = match old.reason {
+            DenyReasonV1::Project {} => DenyReason::Project {},
+            DenyReasonV1::Role {} => DenyReason::Role {},
+            DenyReasonV1::Node {} => DenyReason::Node {},
+            DenyReasonV1::Unknown {} => DenyReason::Unknown {},
+            DenyReasonV1::Person { item } => DenyReason::Person { item },
+        };
+        Ok(Self {
+            handle: old.handle,
+            reason,
+        })
+    }
+}
+
+/// The first version of `secret.denied`, which this build writes for every reason but a grant's
+/// and reads through the upcast of the second. Serialised as
+/// `{"handle":"vault:client/reports-db","reason":{"kind":"node"}}`.
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DeniedV1 {
+    /// The handle that was asked for.
+    handle: Handle,
+    /// Why the vault refused it: every reason but a grant's.
+    reason: DenyReasonV1,
+}
+
+// The list names the second version alone, so the first says by hand that it is of the list.
+impl sealed::Listed for DeniedV1 {}
+
+impl Kind for DeniedV1 {
+    const NAME: &'static str = "secret.denied";
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = (Depth::Installation, Depth::Turn);
+    const WHO: Who = Who::Either;
+    const KEYING: Keying = Keying::Unkeyed;
+}
+
+/// Why the vault refused a handle, in the first version of `secret.denied`: every reason but a
+/// grant's. The schema names it `DenyReason`, as it did before the second version came, and the
+/// type of the crate, [`DenyReason`], adds the reasons of a grant.
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(rename = "DenyReason")]
+enum DenyReasonV1 {
+    /// The handle's scope does not cover the project of the use.
+    Project {},
+    /// The handle's scope does not cover the role of the agent.
+    Role {},
+    /// The handle's scope does not cover the node.
+    Node {},
+    /// The vault holds no handle of that name.
+    Unknown {},
+    /// The use required a person's yes, and the answer to the item that asked was no, or the item
+    /// expired. The item's answer or its expiry is the decision, and the denial names the item.
+    Person {
+        /// The needs-you item of the kind `handle` that asked. Its answer or its expiry is the
+        /// decision and stands; this names it, and a reader of both events reports a denial whose
+        /// item was answered yes.
+        item: NeedsYouId,
+    },
+}
+
+/// The schema of the reason of the second version of `secret.denied`, which this build writes for
+/// a reason of a grant alone: a grant that was revoked, or one that does not name the handle.
+#[derive(JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(rename = "GrantDenyReason")]
+#[expect(dead_code, reason = "the type gives a schema alone")]
+enum GrantReason {
+    /// The use named a grant of the vault that was revoked.
+    GrantRevoked {},
+    /// The use named a grant of the vault that does not name the handle asked for.
+    GrantUnnamed {},
 }
 
 /// Why the vault refused a handle.
 ///
 /// Serialised with its kind: `{"kind":"project"}`, `{"kind":"role"}`, `{"kind":"node"}`,
-/// `{"kind":"unknown"}` or `{"kind":"person","item":"<id>"}`. A kind without fields is an empty
-/// struct variant, so that it refuses an unknown field as the others do.
-#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
+/// `{"kind":"unknown"}`, `{"kind":"person","item":"<id>"}`, `{"kind":"grant_revoked"}` or
+/// `{"kind":"grant_unnamed"}`. The two of a grant stand in the second version of `secret.denied`
+/// alone, whose schema names them `GrantDenyReason`, and the schema of the first names the
+/// others `DenyReason`. A kind without fields is an empty struct variant, so that it refuses an
+/// unknown field as the others do.
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DenyReason {
     /// The handle's scope does not cover the project of the use.
@@ -113,6 +231,10 @@ pub enum DenyReason {
         /// item was answered yes.
         item: NeedsYouId,
     },
+    /// The use named a grant of the vault that was revoked.
+    GrantRevoked {},
+    /// The use named a grant of the vault that does not name the handle asked for.
+    GrantUnnamed {},
 }
 
 /// How the vault delivers a secret (`docs/concepts/vault.md`, how a secret is delivered).
@@ -416,6 +538,7 @@ fn scope_fits(scope: &Scope) -> Result<(), EventError> {
 mod tests {
     use super::*;
     use crate::event::tests::{AGENT, EVENT, OTHER, PERSON, read, round_trip, text};
+    use crate::event::{Data, Event};
     use crate::strategy::{assert_covers, deny_reason, door, kinds_without_fields};
 
     const HANDLE: &str = r#"{"kind":"handle","handle":"vault:client/reports-db"}"#;
@@ -569,9 +692,81 @@ mod tests {
         assert!(read(&text(EVENT, "secret.denied", nameless, "null", Depth::Turn)).is_err());
         assert_eq!(
             kinds_without_fields::<DenyReason>(),
-            ["node", "project", "role", "unknown"].into()
+            [
+                "grant_revoked",
+                "grant_unnamed",
+                "node",
+                "project",
+                "role",
+                "unknown"
+            ]
+            .into()
         );
         assert_covers(deny_reason());
+    }
+
+    /// A denial for a reason of the first version is written in it, byte for byte as before the
+    /// second version came, and a denial of a grant in the second. Both read back. A text of the
+    /// second version that the first holds, and a reason of a grant in the first, are refused, so
+    /// that a denial has one stored form.
+    #[test]
+    fn a_denial_is_written_in_the_lowest_version_that_holds_it() {
+        let denied =
+            |reason: &str| format!(r#"{{"handle":"vault:client/reports-db","reason":{reason}}}"#);
+        let first = |data: &str| text(EVENT, Denied::NAME, data, "null", Depth::Turn);
+        let second = |data: &str| first(data).replace(r#""version":1,"#, r#""version":2,"#);
+        let person = format!(r#"{{"kind":"person","item":"{OTHER}"}}"#);
+        let old = [
+            r#"{"kind":"project"}"#,
+            r#"{"kind":"role"}"#,
+            r#"{"kind":"node"}"#,
+            r#"{"kind":"unknown"}"#,
+            person.as_str(),
+        ];
+        for reason in old {
+            let event = round_trip(&first(&denied(reason)));
+            assert_eq!(
+                event.data.version(),
+                Version::FIRST,
+                "a denial for {reason} is not written in the first version: Denied::version in src/event/secret.rs"
+            );
+            assert!(
+                matches!(read(&second(&denied(reason))), Err(EventError::Data { .. })),
+                "a denial for {reason} is read in the second version. A denial is written in the lowest version that holds it, and read only there: Denied::version"
+            );
+        }
+        for (reason, made) in [
+            (r#"{"kind":"grant_revoked"}"#, DenyReason::GrantRevoked {}),
+            (r#"{"kind":"grant_unnamed"}"#, DenyReason::GrantUnnamed {}),
+        ] {
+            let event = round_trip(&second(&denied(reason)));
+            assert_eq!(
+                event.data.version(),
+                SECOND,
+                "a denial of a grant is not written in the second version: Denied::version in src/event/secret.rs"
+            );
+            let Data::SecretDenied(read_back) = &event.data else {
+                panic!("a denial: {event:?}");
+            };
+            assert_eq!(read_back.reason, made);
+            // Made by a node, a denial for a reason of the first version is the first version again.
+            let mut again = event.clone().into_fields();
+            again.data = Data::from(Denied {
+                handle: read_back.handle.clone(),
+                reason: DenyReason::Node {},
+            });
+            let again = Event::new(again).unwrap();
+            assert_eq!(
+                serde_json::to_string(&again).unwrap(),
+                first(&denied(r#"{"kind":"node"}"#))
+            );
+            assert!(
+                matches!(read(&first(&denied(reason))), Err(EventError::Data { .. })),
+                "a denial of a grant is read in the first version, which has no reason of a grant: DenyReasonV1 in src/event/secret.rs"
+            );
+            let third = second(&denied(reason)).replace(r#""version":2,"#, r#""version":3,"#);
+            assert!(matches!(read(&third), Err(EventError::LaterVersion)));
+        }
     }
 
     /// The text of a door: one of a call names it, the other three name nothing more.

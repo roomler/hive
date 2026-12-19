@@ -57,7 +57,7 @@ const ERRORS: [(&str, &str); 6] = [
 const UNREACHABLE: &[(&str, &str, &str)] = &[(
     "EventError",
     "NoUpcast",
-    "every kind whose latest version is later than its first, analysis.finding_recorded, model_request.completed and task.created, reads each older version through its upcast, and no version is older than the first. Only a kind raised to a new version without an upcast reaches it, and the golden file of its version before then fails",
+    "every kind whose latest version is later than its first, analysis.finding_recorded, model_request.completed, secret.denied and task.created, reads each older version through its upcast, and no version is older than the first. Only a kind raised to a new version without an upcast reaches it, and the golden file of its version before then fails",
 )];
 
 /// The variants of an enum in the order of its declaration, read from the source of the crate:
