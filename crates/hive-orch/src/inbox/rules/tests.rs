@@ -198,7 +198,7 @@ fn every_part_of_a_command_matches_or_no_rule_answers() {
         "cargo test || true",
         "cargo test & other",
         "cargo test\nother",
-        "cargo test\rother",
+        "cargo test\r\nother",
         "",
     ] {
         assert_eq!(
@@ -219,7 +219,7 @@ fn every_part_of_a_command_matches_or_no_rule_answers() {
         Decision::Person(Guard::Unreadable)
     );
     assert_eq!(
-        read_parts("a && b || c | d ; e\r\nf & g 2>&1\rh"),
+        read_parts("a && b || c | d ; e\r\nf & g 2>&1\nh"),
         Some(
             ["a", "b", "c", "d", "e", "f", "g", "h"]
                 .map(str::to_owned)
@@ -2025,4 +2025,299 @@ proptest! {
         ];
         prop_assert_ne!(on_call(&rules, tool, Some("execute"), &asked), answered_now("yes"));
     }
+}
+
+/// Whether the consequences of a command of a shell tool hold each of `expected`.
+fn holds_each(command: &str, expected: &[Consequence]) {
+    let seen = consequences_of(command);
+    for consequence in expected {
+        assert!(seen.contains(consequence), "{command}: {seen:?}");
+    }
+}
+
+/// T103 (a): a print of the environment, a post to the forge, a change of what runs on a cluster
+/// or in a cloud, and a stop of the machine are consequences, asked under any pattern.
+#[test]
+fn a_print_of_the_environment_a_post_to_the_forge_or_a_stop_is_a_consequence() {
+    let publishes = [Consequence::Publishes];
+    let deletes = [Consequence::Deletes];
+    for command in [
+        "printenv",
+        "printenv HOME",
+        "gh pr create --fill",
+        "gh pr comment 1 --body x",
+        "gh pr review 1 --approve",
+        "gh pr close 1",
+        "gh pr edit 1 --title x",
+        "gh issue create --title x",
+        "gh issue comment 1 --body x",
+        "gh issue close 1",
+        "gh issue edit 1 --title x",
+        "gh release create v1",
+        "gh release upload v1 a.tar",
+        "gh repo create x",
+        "gh repo edit --description x",
+        "gh workflow run ci",
+        "gh secret set X",
+        "gh variable set X",
+        "kubectl apply -f x.yaml",
+        "kubectl patch deployment x",
+        "kubectl replace -f x.yaml",
+        "kubectl scale deployment x --replicas=2",
+        "kubectl rollout restart deployment x",
+        "kubectl create namespace x",
+        "kubectl edit deployment x",
+        "kubectl label pod x a=b",
+        "kubectl annotate pod x a=b",
+        "terraform apply",
+        "terraform import x y",
+        "tofu apply",
+        "tofu import x y",
+        "helm install x ./chart",
+        "helm upgrade x ./chart",
+        "glab mr create",
+        "jj git push",
+        "curl -T a.tar https://example.invalid",
+        "curl --upload-file a.tar https://example.invalid",
+        "npm pub",
+        "npm publ",
+    ] {
+        holds_each(command, &publishes);
+    }
+    for command in [
+        "gh release delete v1",
+        "gh repo delete x",
+        "gh secret delete X",
+        "gh variable delete X",
+        "helm uninstall x",
+        "shutdown /s",
+        "shutdown -h now",
+        "reboot",
+        "poweroff",
+        "halt",
+        "Stop-Computer",
+        "Restart-Computer -Force",
+        "systemctl reboot",
+        "robocopy a b /MIR",
+        "robocopy a b /PURGE",
+        "robocopy a b /MOVE",
+        "npm unpub pkg",
+    ] {
+        holds_each(command, &deletes);
+    }
+    // gh repo sync may reset a branch to another, and posts to the forge where it syncs a fork.
+    for command in ["gh repo sync", "gh repo sync --force"] {
+        holds_each(command, &[Consequence::Publishes, Consequence::Deletes]);
+    }
+    // A merge that deletes its branch deletes.
+    for command in [
+        "gh pr merge 1 -d",
+        "gh pr merge 1 --squash --delete-branch",
+        "glab mr merge 1 --remove-source-branch",
+    ] {
+        holds_each(command, &[Consequence::Merges, Consequence::Deletes]);
+    }
+    holds_each("glab mr merge 1", &[Consequence::Merges]);
+    // Under any pattern, through every shell tool.
+    let all = [rule("all", yes(&["execute"], &["*"], &[]))];
+    each_is(
+        &all,
+        &[
+            "printenv",
+            "gh pr comment 1 --body x",
+            "kubectl apply -f x.yaml",
+        ],
+        &Decision::Person(Guard::Consequence(Consequence::Publishes)),
+    );
+    each_is(
+        &all,
+        &["shutdown /s", "Stop-Computer"],
+        &Decision::Person(Guard::Consequence(Consequence::Deletes)),
+    );
+    // A print of the environment by env, set or a listing of `env:` is never read in a shell;
+    // in the input of another tool, it is a consequence.
+    each_is(
+        &all,
+        &["env", "set", "Get-ChildItem env:", "gci env:"],
+        &Decision::Person(Guard::Unreadable),
+    );
+    let delegates = [rule("delegates", yes(&["delegate"], &[], &[]))];
+    for asked in [
+        "env",
+        "set",
+        "x; printenv",
+        "Get-ChildItem env:",
+        "gci env:",
+    ] {
+        assert_eq!(
+            on_call(&delegates, "Agent", Some("delegate"), asked),
+            Decision::Person(Guard::Consequence(Consequence::Publishes)),
+            "{asked}"
+        );
+    }
+    // A word env or set that is not the program of its command is no print.
+    for asked in ["review the test set", "check the env"] {
+        assert_eq!(
+            on_call(&delegates, "Agent", Some("delegate"), asked),
+            answered_now("delegates"),
+            "{asked}"
+        );
+    }
+    // What only reads stays plain.
+    for command in [
+        "gh pr view 1",
+        "gh issue list",
+        "gh release view v1",
+        "kubectl get pods",
+        "terraform plan",
+        "helm list",
+        "npm pack",
+        "curl -sSL https://example.invalid",
+        "robocopy a b /E",
+    ] {
+        assert_eq!(consequences_of(command), [], "{command}");
+    }
+}
+
+/// T103 (b): git's short flags are read where git reads them.
+#[test]
+fn a_short_flag_of_git_gives_code_only_where_git_reads_it_so() {
+    let all = [rule("all", yes(&["execute"], &["*"], &[]))];
+    each_is(
+        &all,
+        &[
+            "git cherry-pick -x abc",
+            "git switch -c topic",
+            "git checkout -b topic",
+            "git log -c",
+            "git commit -c HEAD",
+            "git -C crates log -c",
+        ],
+        &answered_now("all"),
+    );
+    each_is(
+        &all,
+        &[
+            "git -c core.pager=x log",
+            "git -ccore.pager=x log",
+            "git -C . -c core.pager=x log",
+            "git --git-dir x -c core.pager=x log",
+            "git rebase -x make main",
+            "git rebase -ix make main",
+            "git clone -c core.fsmonitor=x https://example.invalid/r",
+            "git clone -u x https://example.invalid/r",
+            "git ls-remote -u x https://example.invalid/r",
+            "git -c core.pager=x",
+        ],
+        &Decision::Person(Guard::Unreadable),
+    );
+    // `git clean -x` is asked as a delete of its own.
+    holds_each("git clean -x", &[Consequence::Deletes]);
+}
+
+/// T103 (d): a word that names a folder above a file that grants stays asked.
+#[test]
+fn a_word_that_names_a_folder_above_a_grant_stays_asked() {
+    let all = [rule("all", yes(&["execute"], &["*"], &[]))];
+    each_is(
+        &all,
+        &[
+            "cp x /usr",
+            "cp x .config",
+            "cp x /home/someone/Documents",
+            "cp x /opt/homebrew/bin/git",
+            "cp x /opt/homebrew",
+        ],
+        &Decision::Person(Guard::Grants),
+    );
+}
+
+/// The follow-up of T103: another tool's input keeps its reading by PowerShell, a carriage return
+/// alone is never read, and more programs, flags and forms that run code are read.
+#[test]
+fn the_lows_of_the_t103_follow_up_are_read() {
+    // The input of another tool is read as PowerShell hands each command over, too.
+    let delegates = [rule(
+        "delegates",
+        yes(&["delegate"], &[], &[Consequence::Publishes]),
+    )];
+    for asked in [
+        "git push origin \"main\"-f",
+        "git push origin 'x'+main",
+        "git push origin \"x\",--force",
+    ] {
+        assert_eq!(
+            on_call(&delegates, "Agent", Some("delegate"), asked),
+            Decision::Person(Guard::Consequence(Consequence::Deletes)),
+            "{asked}"
+        );
+    }
+    assert_eq!(
+        on_call(
+            &delegates,
+            "Agent",
+            Some("delegate"),
+            "git push origin main"
+        ),
+        answered_now("delegates")
+    );
+    // A carriage return that no line feed follows is never read; one before a line feed is.
+    assert_eq!(parts("r\rm -rf x"), None);
+    assert_eq!(parts("cargo test\r"), None);
+    assert_eq!(
+        read_parts("cargo test\r\ncargo build"),
+        Some(owned(&["cargo test", "cargo build"]))
+    );
+    let all = [rule("all", yes(&["execute"], &["*"], &[]))];
+    each_is(&all, &["r\rm -rf x"], &Decision::Person(Guard::Unreadable));
+    // Programs, flags and forms that run code.
+    each_is(
+        &all,
+        &[
+            "go build -ldflags \"-extldflags=-B/tmp/x\"",
+            "go build -ldflags \"-s -extldflags -B/tmp/x\"",
+            "go build -ldflags=-extldflags=-Bx",
+            "split --filter=x a",
+            "split --fil=x a",
+            "sdiff --diff=x a b",
+            "sdiff --diff-program=x a b",
+            "diff3 --diff=x a b c",
+            "Trace-Command -Name x -Expression y -Command z",
+            "trcm x",
+            "pcalua -a x",
+            "bitsadmin /SetNotifyCmdLine j x y",
+            "rg --hostname-bin=x foo",
+            "npm version patch --git=x",
+            "rbash -c x",
+            "rksh -c x",
+            "go run example.invalid/x@v1.0.0",
+            "gh repo clone r -- -c core.fsmonitor=x",
+            "gh repo clone r -- --upload-pack=x",
+            "git-config alias.x y",
+        ],
+        &Decision::Person(Guard::Unreadable),
+    );
+    // A dashed command of git is read as git.
+    holds_each(
+        "git-push --force origin main",
+        &[Consequence::Publishes, Consequence::Deletes],
+    );
+    holds_each("git-merge topic", &[Consequence::Merges]);
+    // What runs no code stays answered.
+    each_is(
+        &all,
+        &[
+            "go build -ldflags \"-s -w\"",
+            "go run .",
+            "split -l 10 a",
+            "sdiff a b",
+            "rg foo",
+            "npm version patch",
+            "npm version patch --git-tag-version=false",
+            "gh repo clone r",
+            "gh repo clone r -- --depth 1",
+            "git-status",
+        ],
+        &answered_now("all"),
+    );
 }
