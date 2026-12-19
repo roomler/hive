@@ -30,11 +30,11 @@ test("a zoom lays out at the width of the canvas divided by the zoom, never wide
 test("fit is the largest zoom offered at which the whole drawing stands in the canvas, else the least", () => {
   const at = (zoom: Zoom) => layout(forty, all(forty), layoutWidth(1440, zoom));
   const zooms = offered(1440);
-  const fitted = fit(at, 1800, zooms);
+  const fitted = fit(at, 2000, zooms);
   assert.equal(fitted, 0.67);
-  assert.ok(at(fitted).height * fitted <= 1800);
+  assert.ok(at(fitted).height * fitted <= 2000);
   const larger = zooms.filter((zoom) => zoom > fitted);
-  for (const zoom of larger) assert.ok(at(zoom).height * zoom > 1800, `${zoom} does not fit`);
+  for (const zoom of larger) assert.ok(at(zoom).height * zoom > 2000, `${zoom} does not fit`);
   assert.equal(fit(at, 10, zooms), 0.5, "where no zoom fits, the least");
   assert.equal(fit(at, 100_000, zooms), 1.5, "where every zoom fits, the largest");
 });

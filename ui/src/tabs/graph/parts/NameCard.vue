@@ -27,7 +27,7 @@ withDefaults(
   padding: 0.5rem;
 }
 .title {
-  max-inline-size: 100%;
+  max-inline-size: calc(100% - var(--fold-room, 0px));
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

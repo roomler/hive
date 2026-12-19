@@ -327,7 +327,17 @@
    }
   },
   {
-   "asked": "/v1/events?agent=01b8fbd1-2d00-7363-b25c-aeb7c570ef68&kind=session.compacted,skill.loaded,session.given,session.started&limit=1000",
+   "asked": "/v1/events?agent=01b8fbd1-2d00-7363-b25c-aeb7c570ef68&kind=session.compacted,skill.loaded&limit=1000",
+   "answer": {
+    "cursor": "m1-2f39a380217bbcdf.638",
+    "at": "2030-01-07T11:00:00.000Z",
+    "narrowed": null,
+    "items": [],
+    "next": null
+   }
+  },
+  {
+   "asked": "/v1/events?agent=01b8fbd1-2d00-7363-b25c-aeb7c570ef68&kind=session.started,session.given&limit=1000",
    "answer": {
     "cursor": "m1-2f39a380217bbcdf.638",
     "at": "2030-01-07T11:00:00.000Z",

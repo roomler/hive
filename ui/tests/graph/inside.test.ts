@@ -10,8 +10,8 @@ import { join } from "node:path";
 import { after, before, test } from "node:test";
 
 import type { AccountViewPage, AgentView, Event, EventItem, EventPage, NodeViewPage, RunTreeOne, Uses, UsesOne } from "../../src/api/generated.ts";
-import type { RunLoaded } from "../../src/tabs/graph/load.ts";
-import { GIVEN_NOT_RECORDED, listsOf, NOT_REPORTED, timelineOf, tokensOf, tokenWords, UNCLASSIFIED } from "../../src/tabs/graph/model/inside.ts";
+import { GIVEN_KINDS, type RunLoaded } from "../../src/tabs/graph/load.ts";
+import { type EventsRead, GIVEN_NOT_RECORDED, listsOf, NOT_REPORTED, timelineOf, tokensOf, tokenWords, UNCLASSIFIED } from "../../src/tabs/graph/model/inside.ts";
 import { Renderer, UI } from "../kit/render.ts";
 
 const INSIDE = "/src/tabs/graph/parts/Inside.vue";
@@ -214,7 +214,7 @@ test("an agent in its parent's session has no bar of its own", () => {
 });
 
 test("the tools stand under their classes with the sums of the class from the same answer", () => {
-  const lists = listsOf(USES, [], false, AT, "UTC");
+  const lists = listsOf(USES, ...pages([]), AT, "UTC");
   assert.deepEqual(
     lists.classes.map((block) => block.name),
     ["read", "write", "connector:tracker", "connector:wiki", UNCLASSIFIED],
@@ -233,7 +233,7 @@ test("the tools stand under their classes with the sums of the class from the sa
 });
 
 test("a tool with no class stands under unclassified", () => {
-  const lists = listsOf(USES, [], false, AT, "UTC");
+  const lists = listsOf(USES, ...pages([]), AT, "UTC");
   const block = lists.classes.find((one) => one.name === "unclassified")!;
   assert.deepEqual(
     block.tools.map((line) => line.tool),
@@ -243,7 +243,7 @@ test("a tool with no class stands under unclassified", () => {
 });
 
 test("an MCP server is a class connector of its tools and says how many it called", () => {
-  const lists = listsOf(USES, [], false, AT, "UTC");
+  const lists = listsOf(USES, ...pages([]), AT, "UTC");
   assert.deepEqual(lists.servers, [
     { server: "tracker", called: "2 tools called" },
     { server: "wiki", called: "1 tool called" },
@@ -252,7 +252,7 @@ test("an MCP server is a class connector of its tools and says how many it calle
 
 test("a skill says its first load and how many loads", () => {
   const unread: EventItem = { state: "unread", cursor: "c-u", again: false, unread: { text: "{}", stated: {} } as never };
-  const lists = listsOf(USES, [...SKILLS, unread, ...LOGGED], false, AT, "UTC");
+  const lists = listsOf(USES, ...pages([...SKILLS, unread, ...LOGGED]), AT, "UTC");
   assert.deepEqual(lists.skills, [
     { skill: "tools:deploy", first: "14:20", loads: "1 load" },
     { skill: "review", first: "15:10", loads: "3 loads" },
@@ -262,7 +262,7 @@ test("a skill says its first load and how many loads", () => {
 
 test("a page of events that was cut says that there are more", async () => {
   assert.equal(timelineOf(TREE.item, COORDINATOR.agent.id, LOGGED, true, NAMES, AT, "UTC").more, true);
-  assert.equal(listsOf(USES, SKILLS, true, AT, "UTC").moreSkills, true);
+  assert.equal(listsOf(USES, ...pages(SKILLS, { skills: true }), AT, "UTC").moreSkills, true);
   const html = await renderer.render(INSIDE, props(FINISH, { tools: [] }, SKILLS, "c-next"));
   assert.match(html, /some compactions are not listed/);
   assert.match(html, /it may have loaded more skills/);
@@ -271,7 +271,7 @@ test("a page of events that was cut says that there are more", async () => {
 });
 
 test("what the agent was given is said as not recorded and never as an empty list", async () => {
-  assert.equal(listsOf(USES, SKILLS, false, AT, "UTC").given, null);
+  assert.equal(listsOf(USES, ...pages(SKILLS), AT, "UTC").given, null);
   for (const uses of [USES, { tools: [] }]) {
     const html = await renderer.render(INSIDE, props(FINISH, uses, [], null));
     const given = /<section class="given"[^>]*>([\s\S]*?)<\/section>/.exec(html)?.[1] ?? "";
@@ -301,7 +301,7 @@ test("the reports on one start add: each list is what any of them states, and a 
     report("g1-otel", "start-g1", "2030-01-07T14:03:00.000Z", { tools: [] }),
     ...SKILLS,
   ];
-  const lists = listsOf(USES, events, false, AT, "UTC", FINISH_GENERATIONS);
+  const lists = listsOf(USES, ...pages(events), AT, "UTC", FINISH_GENERATIONS);
   assert.deepEqual(
     lists.given!.map(({ at: _, ...line }) => line),
     [
@@ -311,7 +311,7 @@ test("the reports on one start add: each list is what any of them states, and a 
     "in the order of the generations, the lists added, none only where every stated list is empty",
   );
   assert.deepEqual(lists.unreported, FINISH_SESSIONS.map((one) => one.generation).filter((generation) => generation > 2).sort((a, b) => a - b).map((generation) => `g${generation}`));
-  const later = listsOf(USES, [...events, report("g2-late", "start-g2", "2030-01-07T14:05:00.000Z", { permission_mode: "plan" })], false, AT, "UTC", FINISH_GENERATIONS);
+  const later = listsOf(USES, ...pages([...events, report("g2-late", "start-g2", "2030-01-07T14:05:00.000Z", { permission_mode: "plan" })]), AT, "UTC", FINISH_GENERATIONS);
   assert.equal(later.given![1]!.mode, "plan", "the mode is that of the latest report that states it");
   assert.equal(later.given![1]!.tools, "Bash, Read");
   assert.equal(lists.skills.length, 2, "the skills are read beside it");
@@ -331,11 +331,30 @@ test("a report is joined to its start by about, and adds nothing where its start
     report("lost", "start-g9", "2030-01-07T14:01:00.000Z", { tools: ["Write"] }),
     made("other", "session.given", "2030-01-07T14:02:00.000Z", { about: "start-g1", on: { kind: "compacted", tools: ["Edit"] } }),
   ];
-  const lists = listsOf(USES, events, false, AT, "UTC", FINISH_GENERATIONS);
+  const lists = listsOf(USES, ...pages(events), AT, "UTC", FINISH_GENERATIONS);
   assert.deepEqual(lists.given!.map((line) => [line.session, line.tools]), [["g1", "Bash"]]);
   assert.ok(lists.unreported.includes("g3"), "the session in the envelope is not the one reported on");
-  assert.equal(listsOf(USES, events, false, AT, "UTC").given![0]!.session, "a session", "a session that the tree does not hold");
-  assert.equal(listsOf(USES, events.slice(1), false, AT, "UTC", FINISH_GENERATIONS).given, null, "no report adds where its start is absent");
+  assert.equal(listsOf(USES, ...pages(events), AT, "UTC").given![0]!.session, "a session", "a session that the tree does not hold");
+  assert.equal(listsOf(USES, ...pages(events.slice(1)), AT, "UTC", FINISH_GENERATIONS).given, null, "no report adds where its start is absent");
+});
+
+test("where the page of the starts and the reports was cut, the card says that a session may have been given more, and never that nothing is recorded", async () => {
+  const events = [startOf(1), report("g1-hook", "start-g1", "2030-01-07T14:00:00.000Z", { tools: ["Bash"] }), ...SKILLS];
+  const cut = listsOf(USES, ...pages(events, { given: true }), AT, "UTC", FINISH_GENERATIONS);
+  assert.equal(cut.moreGiven, true);
+  assert.equal(cut.moreSkills, false, "a cut of the page of what was given says nothing of the skills");
+  assert.equal(listsOf(USES, ...pages(events, { skills: true }), AT, "UTC", FINISH_GENERATIONS).moreGiven, false, "nor a cut of the skills of what was given");
+  const html = await renderer.render(INSIDE, props(FINISH, USES, events, null, "c-more"));
+  const section = /<section class="given"[^>]*>([\s\S]*?)<\/section>/.exec(html)?.[1] ?? "";
+  assert.match(section, /<li>\s*g1, reported at [^<]*tools Bash;/);
+  assert.match(section, /No report says what g2, [^<]* were given in the events read\./);
+  assert.match(section, /than one page holds: a session may have been given more than this says\./);
+  const whole = await renderer.render(INSIDE, props(FINISH, USES, events, null));
+  assert.doesNotMatch(whole, /than one page holds: a session may|given in the events read/);
+  const none = await renderer.render(INSIDE, props(FINISH, USES, [startOf(1)], null, "c-more"));
+  const unread = /<section class="given"[^>]*>([\s\S]*?)<\/section>/.exec(none)?.[1] ?? "";
+  assert.ok(!unread.includes(GIVEN_NOT_RECORDED.replaceAll("'", "&#39;")), "a cut page never says that nothing is recorded");
+  assert.match(unread, /than one page holds: no report among those read says what a session was given\./);
 });
 
 test("the open card says its tokens by class, its generations and what it used", async () => {
@@ -372,11 +391,26 @@ test("the open card says its tokens by class, its generations and what it used",
   assert.match(hosted, /This agent runs in its parent&#39;s session, and has no session of its own\./);
 });
 
-/** The props of the open card of `view` in the recorded load, with what it loaded. */
-function props(view: AgentView, uses: Uses, events: EventItem[], next: string | null): Record<string, unknown> {
+/** Whether an event is of the kinds of the page of what the sessions were given. */
+const ofGiven = (item: EventItem): boolean => item.state === "read" && (GIVEN_KINDS as readonly string[]).includes(item.event.kind);
+
+/** The two pages of events of the open card, as the load asks them: its compactions and its skills,
+ * and the starts and the reports on them, each with whether it was cut. */
+function pages(events: readonly EventItem[], more: { skills?: boolean; given?: boolean } = {}): [EventsRead, EventsRead] {
+  return [
+    { items: events.filter((item) => !ofGiven(item)), more: more.skills ?? false },
+    { items: events.filter(ofGiven), more: more.given ?? false },
+  ];
+}
+
+/** The props of the open card of `view` in the recorded load, with what it loaded: `events` on the
+ * two pages of the load, cut after `next` and `givenNext`. */
+function props(view: AgentView, uses: Uses, events: EventItem[], next: string | null, givenNext: string | null = null): Record<string, unknown> {
   const usesOne: UsesOne = { cursor: "c-uses", at: AT, item: uses };
-  const page: EventPage = { cursor: "c-events", at: AT, items: events, next };
-  const inside = { agent: view.agent.id, uses: usesOne, events: page };
+  const [skills, given] = pages(events);
+  const page: EventPage = { cursor: "c-events", at: AT, items: [...skills.items], next };
+  const givenPage: EventPage = { cursor: "c-given", at: AT, items: [...given.items], next: givenNext };
+  const inside = { agent: view.agent.id, uses: usesOne, events: page, given: givenPage };
   const loaded: RunLoaded = {
     run: TREE.item.run.run.id,
     tree: TREE,

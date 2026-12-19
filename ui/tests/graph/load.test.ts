@@ -41,10 +41,10 @@ test("a run asks its tree and its findings unnarrowed and the nodes and the acco
   assert.equal(loaded.inside, null);
 });
 
-test("the open card asks its uses and its events of two kinds up to a thousand", async () => {
+test("the open card asks its uses, its compactions and skills on one page, and its starts and what they were given on another, each up to a thousand", async () => {
   const { api, asked } = answering(made());
   const loaded = await loadRun(api, "r1", "a2", [], null, null, all(), () => 0);
-  assert.deepEqual(asked.slice(4), ["/v1/agents/a2/uses", "/v1/events?agent=a2&kind=session.compacted,skill.loaded,session.given,session.started&limit=1000"]);
+  assert.deepEqual(asked.slice(4), ["/v1/agents/a2/uses", "/v1/events?agent=a2&kind=session.compacted,skill.loaded&limit=1000", "/v1/events?agent=a2&kind=session.started,session.given&limit=1000"]);
   assert.equal(loaded.inside?.agent, "a2");
   asked.length = 0;
   const other = await loadRun(api, "r1", "plan:1", [], null, null, all(), () => 0);
@@ -68,15 +68,15 @@ test("the cursor of a load is the cursor of its oldest answer", async () => {
   // Opening a card asks only what is inside it, and the tree stays the oldest answer.
   asked.length = 0;
   const opened = await loadRun(api, "r1", "a1", [], null, first, listsMark(), () => 5);
-  assert.deepEqual(asked, ["/v1/agents/a1/uses", "/v1/events?agent=a1&kind=session.compacted,skill.loaded,session.given,session.started&limit=1000"]);
+  assert.deepEqual(asked, ["/v1/agents/a1/uses", "/v1/events?agent=a1&kind=session.compacted,skill.loaded&limit=1000", "/v1/events?agent=a1&kind=session.started,session.given&limit=1000"]);
   assert.equal(opened.cursor, "c1");
   assert.equal(opened.taken, 0, "the time of the figures is the tree's");
   assert.deepEqual(opened.held.map((one) => one.part), ["tree", "names", "findings", "inside"]);
   // A mark of the run asks everything again, and the new tree is the oldest answer.
   asked.length = 0;
   const again = await loadRun(api, "r1", "a1", [], null, opened, runMark("r1"), () => 9);
-  assert.equal(asked.length, 6);
-  assert.equal(again.cursor, `c${counter.next - 6}`);
+  assert.equal(asked.length, 7);
+  assert.equal(again.cursor, `c${counter.next - 7}`);
   assert.equal(again.taken, 9);
   // Closing the card drops its answer.
   const closed = await loadRun(api, "r1", null, [], null, again, listsMark(), () => 9);

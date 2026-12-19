@@ -11,10 +11,15 @@ export const CARD_WIDTH = 264;
  * the width to lay out in is narrower than this and the margins, so at 320 pixels nothing leaves
  * the page (B17's D29). */
 export const CARD_WIDTH_LEAST = 224;
-/** The height of an agent card, which a folded card and a card of another kind have too. */
-export const AGENT_HEIGHT = 208;
-/** The height of the run card, which takes the width of the drawing. */
-export const RUN_HEIGHT = 112;
+/** The height of an agent card, which a folded card and a card of another kind have too. It holds
+ * every line that an agent card can have, the note, the strip and the line of what stands below
+ * among them, inside the thicker border of the open card, which took 213.5 pixels in each engine
+ * (`tests/graph/ends/boxes.ends.ts`). */
+export const AGENT_HEIGHT = 216;
+/** The height of the run card, which takes the width of the drawing. It holds its six lines, the
+ * state on a line of its own among them, inside the thicker border of the open card, which took
+ * 149.2 pixels in each engine. */
+export const RUN_HEIGHT = 152;
 /** The room between two cards, across and down. */
 export const GAP = 16;
 /** How far each level of the tree stands in from the one above it. */

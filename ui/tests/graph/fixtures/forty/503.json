@@ -1577,7 +1577,41 @@
    }
   },
   {
-   "asked": "/v1/events?agent=01b905e6-f680-74a2-880a-f33f8616389b&kind=session.compacted,skill.loaded,session.given,session.started&limit=1000",
+   "asked": "/v1/events?agent=01b905e6-f680-74a2-880a-f33f8616389b&kind=session.compacted,skill.loaded&limit=1000",
+   "answer": {
+    "cursor": "m1-6d158c27a3a417fc.503",
+    "at": "2030-01-09T10:00:00.000Z",
+    "narrowed": null,
+    "items": [
+     {
+      "state": "read",
+      "cursor": "m1-6d158c27a3a417fc.223",
+      "again": false,
+      "event": {
+       "id": "01b9060b-9580-771c-827b-1bf6502a6d62",
+       "at": "2030-01-09T09:40:00.000Z",
+       "node": "01b905e6-f680-769e-ae0b-0ca19112f8ef",
+       "source": "hook",
+       "run": "01b905e6-f680-751e-a78c-d0d1c4aaa9a0",
+       "agent": "01b905e6-f680-74a2-880a-f33f8616389b",
+       "session": "01b905e6-f680-7ae6-b791-4ad34ecf33ad",
+       "turn": "e734f78f-f155-846f-a333-f0b2cf735366",
+       "actor": null,
+       "kind": "session.compacted",
+       "version": 1,
+       "data": {
+        "context_before": null,
+        "context_after": null
+       }
+      },
+      "stored_version": 1
+     }
+    ],
+    "next": null
+   }
+  },
+  {
+   "asked": "/v1/events?agent=01b905e6-f680-74a2-880a-f33f8616389b&kind=session.started,session.given&limit=1000",
    "answer": {
     "cursor": "m1-6d158c27a3a417fc.503",
     "at": "2030-01-09T10:00:00.000Z",
@@ -1603,29 +1637,6 @@
         "harness": "hive-fake",
         "workspace": "f2717406-981e-826a-9039-593272bf44e8",
         "harness_id": null
-       }
-      },
-      "stored_version": 1
-     },
-     {
-      "state": "read",
-      "cursor": "m1-6d158c27a3a417fc.223",
-      "again": false,
-      "event": {
-       "id": "01b9060b-9580-771c-827b-1bf6502a6d62",
-       "at": "2030-01-09T09:40:00.000Z",
-       "node": "01b905e6-f680-769e-ae0b-0ca19112f8ef",
-       "source": "hook",
-       "run": "01b905e6-f680-751e-a78c-d0d1c4aaa9a0",
-       "agent": "01b905e6-f680-74a2-880a-f33f8616389b",
-       "session": "01b905e6-f680-7ae6-b791-4ad34ecf33ad",
-       "turn": "e734f78f-f155-846f-a333-f0b2cf735366",
-       "actor": null,
-       "kind": "session.compacted",
-       "version": 1,
-       "data": {
-        "context_before": null,
-        "context_after": null
        }
       },
       "stored_version": 1

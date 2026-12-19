@@ -28,7 +28,16 @@ const timeline = computed(() =>
 const generations = computed(
   () => new Map(props.loaded.tree.item.sessions.filter((one) => one.session.agent === props.view.agent.id).map((one) => [one.session.id, one.session.generation])),
 );
-const lists = computed(() => listsOf(props.inside.uses.item, props.inside.events.items, more.value, props.loaded.at, zone.value, generations.value));
+const lists = computed(() =>
+  listsOf(
+    props.inside.uses.item,
+    { items: props.inside.events.items, more: more.value },
+    { items: props.inside.given.items, more: props.inside.given.next != null },
+    props.loaded.at,
+    zone.value,
+    generations.value,
+  ),
+);
 const tokens = computed(() => tokensOf(props.view));
 </script>
 

@@ -1,8 +1,8 @@
 // Inside a card: the timeline of its sessions, and what the agent was given and what it used, as
 // phase 1 can fill them (`docs/concepts/run.md`, Inside a card). A pure function of the answers
-// that the open card loaded (`../load.ts`): the tree, `GET /v1/agents/{agent}/uses`, and the events
-// of the agent of the kinds `session.compacted`, `skill.loaded` and `session.given` from
-// `GET /v1/events`.
+// that the open card loaded (`../load.ts`): the tree, `GET /v1/agents/{agent}/uses`, and two pages
+// of the events of the agent from `GET /v1/events`, one of the kinds `session.compacted` and
+// `skill.loaded`, and one of the kinds `session.started` and `session.given`.
 //
 // **The timeline.** One bar for each session of the agent, by generation, from its start to its
 // end, or to the time of the answer for the live one; at the start of each later bar the cause of
@@ -34,7 +34,10 @@
 // is one value: that of the latest report that states it. The card says a line for each session
 // that has a report, by its generation, and names the sessions of the agent that have none. Where
 // no session of the agent has one, the card says that what it was given is not recorded, in words,
-// and never shows an empty list, which would say that nothing was given.
+// and never shows an empty list, which would say that nothing was given. The starts and the reports
+// are read on a page of their own, which many compactions or loads of skills never fill; where that
+// page was cut, the card says that what a session was given may be more than it shows, and does not
+// say that nothing of it is recorded.
 //
 // A time of day is written in the zone of the installation, with its day before it where that day
 // is not the day of the answer. No figure moves by a clock of the page: the live bar ends at the
@@ -178,6 +181,16 @@ export interface Lists {
   given: GivenLine[] | null;
   /** The generations of the agent's sessions that no report speaks of, `g2`, where some do. */
   unreported: string[];
+  /** Whether more starts and reports happened than their page of events holds, so that a session
+   * may have been given more than its line says, and a session named as unreported may have a
+   * report. */
+  moreGiven: boolean;
+}
+
+/** One page of events as the lists read it: its events, and whether the page was cut. */
+export interface EventsRead {
+  items: readonly EventItem[];
+  more: boolean;
 }
 
 /** What one session was given at its start. */
@@ -257,14 +270,14 @@ export function timelineOf(tree: RunTree, agent: AgentId, events: readonly Event
   return { from, to, bars, compactions, rows, more };
 }
 
-/** The lists of an agent from its uses and the events of its loads of skills and of what its
- * sessions were given, with the times of day in the zone of the installation beside the day of the
- * answer `at`. `more` says that the page of events was cut. `generations` gives the generation of
- * each session of the agent in the tree, by its id. */
+/** The lists of an agent from its uses, the page of events of its loads of skills (`skills`), and
+ * the page of the starts of its sessions and the reports on them (`given`), with the times of day
+ * in the zone of the installation beside the day of the answer `at`. `generations` gives the
+ * generation of each session of the agent in the tree, by its id. */
 export function listsOf(
   uses: Uses,
-  events: readonly EventItem[],
-  more: boolean,
+  skills: EventsRead,
+  given: EventsRead,
   at: string,
   zone: string,
   generations: ReadonlyMap<string, number> = new Map(),
@@ -293,7 +306,7 @@ export function listsOf(
       return { server: name.slice(CONNECTOR.length), called: `${called} ${called === 1 ? "tool" : "tools"} called` };
     });
   const loads = new Map<string, { first: number; loads: number }>();
-  for (const event of read(events, "skill.loaded")) {
+  for (const event of read(skills.items, "skill.loaded")) {
     const skill = event.data["skill"];
     if (typeof skill !== "string") continue;
     const time = Date.parse(event.at);
@@ -302,10 +315,10 @@ export function listsOf(
     else loads.set(skill, { first: Math.min(seen.first, time), loads: seen.loads + 1 });
   }
   const now = Date.parse(at);
-  const skills = [...loads]
+  const loaded = [...loads]
     .sort(([a, one], [b, other]) => one.first - other.first || (a < b ? -1 : a > b ? 1 : 0))
     .map(([skill, seen]): SkillLine => ({ skill, first: when(seen.first, now, zone), loads: `${seen.loads} ${seen.loads === 1 ? "load" : "loads"}` }));
-  return { classes, servers, skills, moreSkills: more, ...givenOf(events, generations, now, zone) };
+  return { classes, servers, skills: loaded, moreSkills: skills.more, ...givenOf(given.items, generations, now, zone), moreGiven: given.more };
 }
 
 /** What the reports on one start state, added. */

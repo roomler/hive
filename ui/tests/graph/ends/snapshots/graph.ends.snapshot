@@ -18,10 +18,11 @@ ep-7 after 10789
         - article:
           - paragraph:
             - button "ep-7"
-            - text: running
+          - paragraph: running
           - paragraph: media person
           - paragraph: 12h25m 24h09m of agent time
-          - paragraph: 3049 req 16 agents tasks 7/8 $228.99
+          - paragraph: 3049 req 16 agents tasks 7/8
+          - paragraph: $228.99
       - treeitem "#1 coordinator, running" [expanded] [level=2]:
         - article:
           - paragraph:
@@ -29,7 +30,8 @@ ep-7 after 10789
           - paragraph: own session hive-fake opus-5.5 laptop
           - paragraph: g1 ctx 11%
           - paragraph: running tasks 0/1
-          - paragraph: 12h25m model 5h12m tools 5h12m waiting 2h00m
+          - paragraph: 12h25m model 5h12m
+          - paragraph: tools 5h12m waiting 2h00m
           - paragraph: 664 req $70.42
           - paragraph: 15 agents below $228.99 running
         - button "Fold"
@@ -40,7 +42,8 @@ ep-7 after 10789
           - paragraph: own session hive-fake opus-5.5 laptop
           - paragraph: g1 ctx 8%
           - paragraph: done
-          - paragraph: 41m model 16m tools 24m waiting <1m
+          - paragraph: 41m model 16m
+          - paragraph: tools 24m waiting <1m
           - paragraph: 118 req $9.84
       - treeitem "#3 pilot-review, done" [level=3]:
         - article:
@@ -49,7 +52,8 @@ ep-7 after 10789
           - paragraph: own session hive-fake opus-5.5 laptop
           - paragraph: g1 ctx 7%
           - paragraph: done
-          - paragraph: 16m model 7m tools 8m waiting <1m
+          - paragraph: 16m model 7m
+          - paragraph: tools 8m waiting <1m
           - paragraph: 119 req $8.41
       - treeitem "#4 render-2, done" [level=3]:
         - article:
@@ -58,7 +62,8 @@ ep-7 after 10789
           - paragraph: own session hive-fake opus-5.5 laptop
           - paragraph: g1 ctx 8%
           - paragraph: done
-          - paragraph: 41m model 16m tools 24m waiting <1m
+          - paragraph: 41m model 16m
+          - paragraph: tools 24m waiting <1m
           - paragraph: 118 req $9.84
       - treeitem "#5 render-3, done" [level=3]:
         - article:
@@ -67,7 +72,8 @@ ep-7 after 10789
           - paragraph: own session hive-fake opus-5.5 laptop
           - paragraph: g1 ctx 8%
           - paragraph: done
-          - paragraph: 41m model 16m tools 24m waiting <1m
+          - paragraph: 41m model 16m
+          - paragraph: tools 24m waiting <1m
           - paragraph: 118 req $9.84
       - treeitem "#6 render-4, done" [level=3]:
         - article:
@@ -76,7 +82,8 @@ ep-7 after 10789
           - paragraph: own session hive-fake opus-5.5 laptop
           - paragraph: g1 ctx 8%
           - paragraph: done tasks 1/1
-          - paragraph: 41m model 16m tools 24m waiting <1m
+          - paragraph: 41m model 16m
+          - paragraph: tools 24m waiting <1m
           - paragraph: 119 req $9.92
       - treeitem "#7 reader-4, done" [level=3]:
         - article:
@@ -85,7 +92,8 @@ ep-7 after 10789
           - paragraph: own session hive-fake opus-5.5 laptop
           - paragraph: g1 ctx 9%
           - paragraph: done tasks 1/1
-          - paragraph: 21m model 7m tools 13m waiting <1m
+          - paragraph: 21m model 7m
+          - paragraph: tools 13m waiting <1m
           - paragraph: 53 req $4.82
       - treeitem "#8 reader-3, done" [level=3]:
         - article:
@@ -94,7 +102,8 @@ ep-7 after 10789
           - paragraph: own session hive-fake opus-5.5 laptop
           - paragraph: g1 ctx 9%
           - paragraph: done
-          - paragraph: 21m model 7m tools 13m waiting <1m
+          - paragraph: 21m model 7m
+          - paragraph: tools 13m waiting <1m
           - paragraph: 54 req $4.91
       - treeitem "#9 reader-1, done" [level=3]:
         - article:
@@ -103,7 +112,8 @@ ep-7 after 10789
           - paragraph: own session hive-fake opus-5.5 laptop
           - paragraph: g1 ctx 9%
           - paragraph: done
-          - paragraph: 21m model 7m tools 13m waiting <1m
+          - paragraph: 21m model 7m
+          - paragraph: tools 13m waiting <1m
           - paragraph: 54 req $4.91
       - treeitem "#10 reader-2, done" [level=3]:
         - article:
@@ -112,7 +122,8 @@ ep-7 after 10789
           - paragraph: own session hive-fake opus-5.5 laptop
           - paragraph: g1 ctx 9%
           - paragraph: done
-          - paragraph: 21m model 7m tools 13m waiting <1m
+          - paragraph: 21m model 7m
+          - paragraph: tools 13m waiting <1m
           - paragraph: 54 req $4.91
       - treeitem "#11 finish, done" [level=3]:
         - article:
@@ -122,7 +133,8 @@ ep-7 after 10789
           - paragraph: g10 ctx 7%
           - paragraph: g10 of 10, 9 rotations
           - paragraph: done tasks 1/1
-          - paragraph: 2h41m model 1h14m tools 1h26m waiting <1m
+          - paragraph: 2h41m model 1h14m
+          - paragraph: tools 1h26m waiting <1m
           - paragraph: 626 req $28.13
       - treeitem "#12 texts, done" [level=3]:
         - article:
@@ -131,7 +143,8 @@ ep-7 after 10789
           - paragraph: own session hive-fake sonnet-5.5 laptop
           - paragraph: g1 ctx 11%
           - paragraph: done
-          - paragraph: 14m model 5m tools 8m waiting <1m
+          - paragraph: 14m model 5m
+          - paragraph: tools 8m waiting <1m
           - paragraph: 47 req $2.98
       - treeitem "#13 thumbnail, done" [level=3]:
         - article:
@@ -141,7 +154,8 @@ ep-7 after 10789
           - paragraph: g2 ctx 6%
           - paragraph: g2 of 2, 1 rotation
           - paragraph: done tasks 1/1
-          - paragraph: 26m model 11m tools 14m waiting <1m
+          - paragraph: 26m model 11m
+          - paragraph: tools 14m waiting <1m
           - paragraph: 122 req $4.78
       - treeitem "#14 second-pass, done" [level=3]:
         - article:
@@ -151,7 +165,8 @@ ep-7 after 10789
           - paragraph: g3 ctx 8%
           - paragraph: g3 of 3, 2 rotations
           - paragraph: done tasks 1/1
-          - paragraph: 44m model 19m tools 24m waiting <1m
+          - paragraph: 44m model 19m
+          - paragraph: tools 24m waiting <1m
           - paragraph: 170 req $7.89
       - treeitem "#15 voice, done" [level=3]:
         - article:
@@ -161,7 +176,8 @@ ep-7 after 10789
           - paragraph: g6 ctx 8%
           - paragraph: g6 of 6, 5 rotations
           - paragraph: done tasks 1/1
-          - paragraph: 2h22m model 1h05m tools 1h16m waiting <1m
+          - paragraph: 2h22m model 1h05m
+          - paragraph: tools 1h16m waiting <1m
           - paragraph: 393 req $32.53
       - treeitem "#16 reshoot, done" [level=3]:
         - article:
@@ -171,7 +187,8 @@ ep-7 after 10789
           - paragraph: g3 ctx 7%
           - paragraph: g3 of 3, 2 rotations
           - paragraph: done tasks 1/1
-          - paragraph: 52m model 24m tools 27m waiting <1m
+          - paragraph: 52m model 24m
+          - paragraph: tools 27m waiting <1m
           - paragraph: 220 req $14.74
 `;
 
@@ -195,10 +212,11 @@ forty after 2481
         - article:
           - paragraph:
             - button "forty"
-            - text: running
+          - paragraph: running
           - paragraph: city-map person
           - paragraph: 4h03m 80h50m of agent time
-          - paragraph: 827 req 40 agents $54.49
+          - paragraph: 827 req 40 agents
+          - paragraph: $54.49
       - treeitem "#1 coordinator, running" [expanded] [level=2]:
         - article:
           - paragraph:
@@ -206,7 +224,8 @@ forty after 2481
           - paragraph: own session hive-fake opus-5.5 laptop
           - paragraph: g1 ctx 8%
           - paragraph: running
-          - paragraph: 4h03m model 1h52m tools 1h37m waiting 33m
+          - paragraph: 4h03m model 1h52m
+          - paragraph: tools 1h37m waiting 33m
           - paragraph: 120 req $12.70
           - paragraph: 39 agents below $54.49 running
         - button "Fold"
@@ -217,7 +236,8 @@ forty after 2481
           - paragraph: own session hive-fake haiku-5.5 laptop
           - paragraph: g1 ctx 24%
           - paragraph: done
-          - paragraph: 25m model 12m tools 12m waiting <1m
+          - paragraph: 25m model 12m
+          - paragraph: tools 12m waiting <1m
           - paragraph: 20 req $0.22
       - treeitem "#3 lead-legend, done" [level=3]:
         - article:
@@ -226,7 +246,8 @@ forty after 2481
           - paragraph: own session hive-fake opus-5.5 laptop
           - paragraph: g1 ctx 7%
           - paragraph: done
-          - paragraph: 1h10m model 18m tools 11m waiting 40m
+          - paragraph: 1h10m model 18m
+          - paragraph: tools 11m waiting 40m
           - paragraph: 25 req $2.32
           - paragraph: 5 agents below $5.02 all ended
         - button "Unfold"
@@ -237,7 +258,8 @@ forty after 2481
           - paragraph: own session hive-fake opus-5.5 laptop
           - paragraph: g1 ctx 8%
           - paragraph: running
-          - paragraph: 3h33m model 1h42m tools 1h17m waiting 33m
+          - paragraph: 3h33m model 1h42m
+          - paragraph: tools 1h17m waiting 33m
           - paragraph: 40 req $3.90
           - paragraph: 8 agents below $8.22 running
         - button "Fold"
@@ -248,7 +270,8 @@ forty after 2481
           - paragraph: own session hive-fake sonnet-5.5 laptop
           - paragraph: g1 ctx 6%
           - paragraph: done
-          - paragraph: 50m model 27m tools 22m waiting <1m
+          - paragraph: 50m model 27m
+          - paragraph: tools 22m waiting <1m
           - paragraph: 12 req $0.54
       - treeitem "#11 tile-2, done" [level=4]:
         - article:
@@ -257,7 +280,8 @@ forty after 2481
           - paragraph: own session hive-fake sonnet-5.5 laptop
           - paragraph: g1 ctx 6%
           - paragraph: done
-          - paragraph: 50m model 27m tools 22m waiting <1m
+          - paragraph: 50m model 27m
+          - paragraph: tools 22m waiting <1m
           - paragraph: 12 req $0.54
       - treeitem "#12 tile-3, done" [level=4]:
         - article:
@@ -266,7 +290,8 @@ forty after 2481
           - paragraph: own session hive-fake sonnet-5.5 laptop
           - paragraph: g1 ctx 6%
           - paragraph: done
-          - paragraph: 50m model 27m tools 22m waiting <1m
+          - paragraph: 50m model 27m
+          - paragraph: tools 22m waiting <1m
           - paragraph: 12 req $0.54
       - treeitem "#13 tile-4, done" [level=4]:
         - article:
@@ -275,7 +300,8 @@ forty after 2481
           - paragraph: own session hive-fake sonnet-5.5 laptop
           - paragraph: g1 ctx 6%
           - paragraph: done
-          - paragraph: 50m model 27m tools 22m waiting <1m
+          - paragraph: 50m model 27m
+          - paragraph: tools 22m waiting <1m
           - paragraph: 12 req $0.54
       - treeitem "#14 tile-5, done" [level=4]:
         - article:
@@ -284,7 +310,8 @@ forty after 2481
           - paragraph: own session hive-fake sonnet-5.5 laptop
           - paragraph: g1 ctx 6%
           - paragraph: done
-          - paragraph: 50m model 27m tools 22m waiting <1m
+          - paragraph: 50m model 27m
+          - paragraph: tools 22m waiting <1m
           - paragraph: 12 req $0.54
       - treeitem "#15 tile-6, done" [level=4]:
         - article:
@@ -293,7 +320,8 @@ forty after 2481
           - paragraph: own session hive-fake sonnet-5.5 laptop
           - paragraph: g1 ctx 6%
           - paragraph: done
-          - paragraph: 50m model 27m tools 22m waiting <1m
+          - paragraph: 50m model 27m
+          - paragraph: tools 22m waiting <1m
           - paragraph: 12 req $0.54
       - treeitem "#16 tile-7, done" [level=4]:
         - article:
@@ -302,7 +330,8 @@ forty after 2481
           - paragraph: own session hive-fake sonnet-5.5 laptop
           - paragraph: g1 ctx 6%
           - paragraph: done
-          - paragraph: 50m model 27m tools 22m waiting <1m
+          - paragraph: 50m model 27m
+          - paragraph: tools 22m waiting <1m
           - paragraph: 12 req $0.54
       - treeitem "#17 tile-8, done" [level=4]:
         - article:
@@ -311,7 +340,8 @@ forty after 2481
           - paragraph: own session hive-fake sonnet-5.5 laptop
           - paragraph: g1 ctx 6%
           - paragraph: done
-          - paragraph: 50m model 27m tools 22m waiting <1m
+          - paragraph: 50m model 27m
+          - paragraph: tools 22m waiting <1m
           - paragraph: 12 req $0.54
       - treeitem "#18 lead-fonts, running" [expanded] [level=3]:
         - article:
@@ -320,7 +350,8 @@ forty after 2481
           - paragraph: own session hive-fake opus-5.5 laptop
           - paragraph: g1 ctx 8%
           - paragraph: running
-          - paragraph: 3h28m model 1h48m tools 1h21m waiting 18m
+          - paragraph: 3h28m model 1h48m
+          - paragraph: tools 1h21m waiting 18m
           - paragraph: 40 req $3.90
           - paragraph: 6 agents below $12.09 running
         - button "Fold"
@@ -332,7 +363,8 @@ forty after 2481
           - paragraph: g10 ctx 6%
           - paragraph: g10 of 10, 9 rotations
           - paragraph: running
-          - paragraph: 3h13m model 1h21m tools 1h04m waiting 47m
+          - paragraph: 3h13m model 1h21m
+          - paragraph: tools 1h04m waiting 47m
           - paragraph: 100 req $5.49
       - treeitem "#20 font-1, running" [level=4]:
         - article:
@@ -341,7 +373,8 @@ forty after 2481
           - paragraph: own session hive-fake sonnet-5.5 laptop
           - paragraph: g1 ctx 6%
           - paragraph: running
-          - paragraph: 3h13m model 1h16m tools 1h03m waiting 53m
+          - paragraph: 3h13m model 1h16m
+          - paragraph: tools 1h03m waiting 53m
           - paragraph: 12 req $0.54
       - treeitem "#21 font-2, running" [level=4]:
         - article:
@@ -350,7 +383,8 @@ forty after 2481
           - paragraph: own session hive-fake sonnet-5.5 laptop
           - paragraph: g1 ctx 6%
           - paragraph: running
-          - paragraph: 2h58m model 1h16m tools 1h03m waiting 38m
+          - paragraph: 2h58m model 1h16m
+          - paragraph: tools 1h03m waiting 38m
           - paragraph: 12 req $0.54
       - treeitem "#22 font-3, running" [level=4]:
         - article:
@@ -359,7 +393,8 @@ forty after 2481
           - paragraph: own session hive-fake sonnet-5.5 laptop
           - paragraph: g1 ctx 6%
           - paragraph: running
-          - paragraph: 2h43m model 1h16m tools 1h03m waiting 23m
+          - paragraph: 2h43m model 1h16m
+          - paragraph: tools 1h03m waiting 23m
           - paragraph: 12 req $0.54
       - treeitem "#23 font-4, running" [level=4]:
         - article:
@@ -368,7 +403,8 @@ forty after 2481
           - paragraph: own session hive-fake sonnet-5.5 laptop
           - paragraph: g1 ctx 6%
           - paragraph: running
-          - paragraph: 2h28m model 1h16m tools 1h03m waiting 8m
+          - paragraph: 2h28m model 1h16m
+          - paragraph: tools 1h03m waiting 8m
           - paragraph: 12 req $0.54
       - treeitem "#24 font-5, running" [level=4]:
         - article:
@@ -377,7 +413,8 @@ forty after 2481
           - paragraph: own session hive-fake sonnet-5.5 laptop
           - paragraph: g1 ctx 6%
           - paragraph: running
-          - paragraph: 2h13m model 1h16m tools 1h03m waiting <1m
+          - paragraph: 2h13m model 1h16m
+          - paragraph: tools 1h03m waiting <1m
           - paragraph: 12 req $0.54
       - treeitem "#25 lead-roads, running" [expanded] [level=3]:
         - article:
@@ -386,7 +423,8 @@ forty after 2481
           - paragraph: own session hive-fake opus-5.5 laptop
           - paragraph: g1 ctx 8%
           - paragraph: running
-          - paragraph: 3h23m model 1h42m tools 1h17m waiting 23m
+          - paragraph: 3h23m model 1h42m
+          - paragraph: tools 1h17m waiting 23m
           - paragraph: 40 req $3.90
           - paragraph: 7 agents below $7.68 running
         - button "Fold"
@@ -397,7 +435,8 @@ forty after 2481
           - paragraph: own session hive-fake sonnet-5.5 laptop
           - paragraph: g1 ctx 6%
           - paragraph: running
-          - paragraph: 3h08m model 1h05m tools 54m waiting 1h08m
+          - paragraph: 3h08m model 1h05m
+          - paragraph: tools 54m waiting 1h08m
           - paragraph: 12 req $0.54
       - treeitem "#27 road-2, running" [level=4]:
         - article:
@@ -406,7 +445,8 @@ forty after 2481
           - paragraph: own session hive-fake sonnet-5.5 laptop
           - paragraph: g1 ctx 6%
           - paragraph: running
-          - paragraph: 2h58m model 1h05m tools 54m waiting 58m
+          - paragraph: 2h58m model 1h05m
+          - paragraph: tools 54m waiting 58m
           - paragraph: 12 req $0.54
       - treeitem "#28 road-3, running" [level=4]:
         - article:
@@ -415,7 +455,8 @@ forty after 2481
           - paragraph: own session hive-fake sonnet-5.5 laptop
           - paragraph: g1 ctx 6%
           - paragraph: running
-          - paragraph: 2h48m model 1h05m tools 54m waiting 48m
+          - paragraph: 2h48m model 1h05m
+          - paragraph: tools 54m waiting 48m
           - paragraph: 12 req $0.54
       - treeitem "#29 road-4, running" [level=4]:
         - article:
@@ -424,7 +465,8 @@ forty after 2481
           - paragraph: own session hive-fake sonnet-5.5 laptop
           - paragraph: g1 ctx 6%
           - paragraph: running
-          - paragraph: 2h38m model 1h05m tools 54m waiting 38m
+          - paragraph: 2h38m model 1h05m
+          - paragraph: tools 54m waiting 38m
           - paragraph: 12 req $0.54
       - treeitem "#30 road-5, running" [level=4]:
         - article:
@@ -433,7 +475,8 @@ forty after 2481
           - paragraph: own session hive-fake sonnet-5.5 laptop
           - paragraph: g1 ctx 6%
           - paragraph: running
-          - paragraph: 2h28m model 1h05m tools 54m waiting 28m
+          - paragraph: 2h28m model 1h05m
+          - paragraph: tools 54m waiting 28m
           - paragraph: 12 req $0.54
       - treeitem "#31 road-6, running" [level=4]:
         - article:
@@ -442,7 +485,8 @@ forty after 2481
           - paragraph: own session hive-fake sonnet-5.5 laptop
           - paragraph: g1 ctx 6%
           - paragraph: running
-          - paragraph: 2h18m model 1h05m tools 54m waiting 18m
+          - paragraph: 2h18m model 1h05m
+          - paragraph: tools 54m waiting 18m
           - paragraph: 12 req $0.54
       - treeitem "#32 road-7, running" [level=4]:
         - article:
@@ -451,7 +495,8 @@ forty after 2481
           - paragraph: own session hive-fake sonnet-5.5 laptop
           - paragraph: g1 ctx 6%
           - paragraph: running
-          - paragraph: 2h08m model 1h05m tools 54m waiting 8m
+          - paragraph: 2h08m model 1h05m
+          - paragraph: tools 54m waiting 8m
           - paragraph: 12 req $0.54
       - treeitem "#33 lead-labels, running" [expanded] [level=3]:
         - article:
@@ -460,7 +505,8 @@ forty after 2481
           - paragraph: own session hive-fake opus-5.5 laptop
           - paragraph: g1 ctx 8%
           - paragraph: running
-          - paragraph: 3h18m model 1h45m tools 1h19m waiting 13m
+          - paragraph: 3h18m model 1h45m
+          - paragraph: tools 1h19m waiting 13m
           - paragraph: 40 req $3.90
           - paragraph: 6 agents below $7.14 running
         - button "Fold"
@@ -471,7 +517,8 @@ forty after 2481
           - paragraph: own session hive-fake sonnet-5.5 laptop
           - paragraph: g1 ctx 6%
           - paragraph: running
-          - paragraph: 3h03m model 1h05m tools 54m waiting 1h03m
+          - paragraph: 3h03m model 1h05m
+          - paragraph: tools 54m waiting 1h03m
           - paragraph: 12 req $0.54
       - treeitem "#35 label-2, running" [level=4]:
         - article:
@@ -480,7 +527,8 @@ forty after 2481
           - paragraph: own session hive-fake sonnet-5.5 laptop
           - paragraph: g1 ctx 6%
           - paragraph: running
-          - paragraph: 2h53m model 1h05m tools 54m waiting 53m
+          - paragraph: 2h53m model 1h05m
+          - paragraph: tools 54m waiting 53m
           - paragraph: 12 req $0.54
       - treeitem "#36 label-3, running" [level=4]:
         - article:
@@ -489,7 +537,8 @@ forty after 2481
           - paragraph: own session hive-fake sonnet-5.5 laptop
           - paragraph: g1 ctx 6%
           - paragraph: running
-          - paragraph: 2h43m model 1h05m tools 54m waiting 43m
+          - paragraph: 2h43m model 1h05m
+          - paragraph: tools 54m waiting 43m
           - paragraph: 12 req $0.54
       - treeitem "#37 label-4, running" [level=4]:
         - article:
@@ -498,7 +547,8 @@ forty after 2481
           - paragraph: own session hive-fake sonnet-5.5 laptop
           - paragraph: g1 ctx 6%
           - paragraph: running
-          - paragraph: 2h33m model 1h05m tools 54m waiting 33m
+          - paragraph: 2h33m model 1h05m
+          - paragraph: tools 54m waiting 33m
           - paragraph: 12 req $0.54
       - treeitem "#38 label-5, running" [level=4]:
         - article:
@@ -507,7 +557,8 @@ forty after 2481
           - paragraph: own session hive-fake sonnet-5.5 laptop
           - paragraph: g1 ctx 6%
           - paragraph: running
-          - paragraph: 2h23m model 1h05m tools 54m waiting 23m
+          - paragraph: 2h23m model 1h05m
+          - paragraph: tools 54m waiting 23m
           - paragraph: 12 req $0.54
       - treeitem "#39 label-6, running" [level=4]:
         - article:
@@ -516,7 +567,8 @@ forty after 2481
           - paragraph: own session hive-fake sonnet-5.5 laptop
           - paragraph: g1 ctx 6%
           - paragraph: running
-          - paragraph: 2h13m model 1h05m tools 54m waiting 13m
+          - paragraph: 2h13m model 1h05m
+          - paragraph: tools 54m waiting 13m
           - paragraph: 12 req $0.54
       - treeitem "#40 review, running" [level=3]:
         - article:
@@ -525,6 +577,7 @@ forty after 2481
           - paragraph: own session hive-fake sonnet-5.5 laptop
           - paragraph: g1 ctx 6%
           - paragraph: running
-          - paragraph: 1h03m model 30m tools 30m waiting 3m
+          - paragraph: 1h03m model 30m
+          - paragraph: tools 30m waiting 3m
           - paragraph: 30 req $1.41
 `;
