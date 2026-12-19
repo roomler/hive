@@ -14,6 +14,28 @@ fn a_second_writer_is_refused_busy() {
     assert!(again.is_ok(), "the lock is let go at the drop: {again:?}");
 }
 
+/// The cause of the failures of the vault's tests under Linux: the lock belongs to the open file,
+/// and a copy of its handle shares it, as a child that another test starts holds one until it runs
+/// its program. The drop lets the lock go by name, so the next writer takes it at once while the
+/// copy lives, and the lock it takes still keeps a third out, on every system.
+#[test]
+fn a_lock_let_go_is_free_while_a_copy_of_its_file_lives() {
+    let scratch = Scratch::new("copy");
+    let folder = scratch.folder();
+    PlainFiles.folder(folder.root()).unwrap();
+
+    let first = folder.lock().unwrap();
+    let copy = first.file.try_clone().unwrap();
+    drop(first);
+    let again = folder.lock();
+    assert!(
+        again.is_ok(),
+        "a copy of the file of a lock let go holds no lock: {again:?}"
+    );
+    assert!(matches!(folder.lock(), Err(LockError::Busy)));
+    drop((again, copy));
+}
+
 #[test]
 fn a_lock_without_its_folder_fails_and_is_not_busy() {
     let scratch = Scratch::new("no-folder");
