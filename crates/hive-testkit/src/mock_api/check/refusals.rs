@@ -14,6 +14,7 @@ use hive_api::contract::command::COMMAND;
 use hive_api::contract::cursor::Cursor;
 use hive_api::contract::door::{BODY_MOST, Code};
 use hive_api::contract::error::{ErrorCode, Problem};
+use hive_api::contract::launch;
 use hive_api::contract::live::{CaughtUp, Frame, LAST_EVENT_ID, Reset, ResetReason, STREAMS_MOST};
 use hive_api::contract::query::Param;
 use hive_api::contract::resource::Resource;
@@ -80,6 +81,10 @@ pub(super) enum Class {
     /// as it is asked and with a query that its reader would refuse, since such a route is
     /// answered before its query is read.
     Unserved,
+    /// Every command of a session, while the setting steer is off: `422 command_refused`, as it
+    /// is asked and with a query that its reader would refuse, since the door refuses it before
+    /// its path, its query and its body are read. No server of this build turns the setting on.
+    Off,
     /// Every route with an id in its path: an id that names nothing, `404 not_found`.
     WithId,
     /// The path of every route under each method of the contract that the path does not take:
@@ -595,6 +600,45 @@ pub(super) fn unserved(routes: &[Route], unserved: &BTreeSet<&'static str>) -> V
     cases
 }
 
+/// Whether the route of the id `id` is a command of a session, which the door refuses while the
+/// setting steer is off, before a server answers a route of a resource that it does not serve.
+pub(super) fn off_by_steer(id: &str) -> bool {
+    ROUTES
+        .iter()
+        .any(|route| route.id == id && launch::needs_setting(route))
+}
+
+/// The cases of the commands of a session among `routes`, which the door refuses while the setting
+/// steer is off ([`launch::off`]): each as it is asked, and with a name that it does not take,
+/// which its reader would refuse. Both are `422 command_refused`.
+pub(super) fn off(routes: &[Route]) -> Vec<Refusal> {
+    let mut cases = Vec::new();
+    for route in routes.iter().filter(|route| launch::needs_setting(route)) {
+        for (name, target) in [
+            (
+                format!("{}, while the setting steer is off", route.id),
+                route.example_path(),
+            ),
+            (
+                format!(
+                    "{}, while the setting steer is off, with a name that it does not take",
+                    route.id
+                ),
+                with_query(route, "nothing=1"),
+            ),
+        ] {
+            cases.push(Refusal::on(
+                Class::Off,
+                route,
+                name,
+                target,
+                Expect::refused(ErrorCode::CommandRefused),
+            ));
+        }
+    }
+    cases
+}
+
 impl Check {
     /// Every refusal that a client can provoke, on every route of its class, beside those of the
     /// door and of the cursors, which their own parts ask.
@@ -607,11 +651,18 @@ impl Check {
                 case.class,
                 Class::Reserved | Class::OtherMethod | Class::MethodCase
             );
-            if found_first || self.serves(case.on) {
+            // A command of a session keeps them as well, and has its own in place of every
+            // other while the setting steer is off.
+            if found_first || (self.serves(case.on) && !off_by_steer(case.on)) {
                 self.refuse(&case, whole);
             }
         }
         for case in unserved(ROUTES, &self.unserved) {
+            if !off_by_steer(case.on) {
+                self.refuse(&case, whole);
+            }
+        }
+        for case in off(ROUTES) {
             self.refuse(&case, whole);
         }
         for route in ROUTES.iter().filter(|route| route.takes == Takes::Code) {
@@ -1012,6 +1063,43 @@ mod tests {
         assert!(
             unserved(ROUTES, &BTreeSet::new()).is_empty(),
             "a server that serves every resource is asked no such case"
+        );
+    }
+
+    #[test]
+    fn a_command_of_a_session_is_asked_as_it_is_and_with_a_query_that_does_not_read_while_steer_is_off()
+     {
+        let cases = off(ROUTES);
+        let asked: Vec<(&str, &str, &str)> = cases
+            .iter()
+            .map(|case| (case.on, case.method.as_str(), case.target.as_str()))
+            .collect();
+        let session = "019af463-8f9b-7004-8203-040506070809";
+        let mut want = Vec::new();
+        for (id, path) in [
+            ("sessions.launch", "/v1/sessions".to_owned()),
+            ("sessions.prompt", format!("/v1/sessions/{session}/prompt")),
+            (
+                "sessions.interrupt",
+                format!("/v1/sessions/{session}/interrupt"),
+            ),
+            ("sessions.stop", format!("/v1/sessions/{session}/stop")),
+        ] {
+            want.push((id, "POST", path.clone()));
+            want.push((id, "POST", format!("{path}?nothing=1")));
+        }
+        let want: Vec<(&str, &str, &str)> = want
+            .iter()
+            .map(|(id, method, path)| (*id, *method, path.as_str()))
+            .collect();
+        assert_eq!(
+            asked, want,
+            "off() in check/refusals.rs asks each command of a session twice"
+        );
+        assert!(
+            cases.iter().all(|case| case.class == Class::Off
+                && case.expect == Expect::refused(ErrorCode::CommandRefused)),
+            "each case of a command of a session expects 422 command_refused: {cases:?}"
         );
     }
 

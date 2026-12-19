@@ -1,0 +1,20 @@
+{
+  "route": "sessions.prompt",
+  "log": "seed",
+  "request": {
+    "method": "POST",
+    "target": "/v1/sessions/01a24a96-b340-7008-8001-000000000000/prompt",
+    "body": {
+      "text": "Go on with the next file."
+    }
+  },
+  "answer": {
+    "status": 422,
+    "body": {
+      "cursor": null,
+      "error": "command_refused",
+      "message": "The setting steer of the installation is off, so this server launches, prompts, interrupts and stops no session.",
+      "parameter": null
+    }
+  }
+}
