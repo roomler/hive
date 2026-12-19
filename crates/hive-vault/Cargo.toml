@@ -22,10 +22,12 @@ hive-core = { path = "../hive-core" }
 hive-registry = { path = "../hive-registry" }
 serde.workspace = true
 serde_json.workspace = true
+sha2 = { workspace = true, features = ["zeroize"] }
 zeroize.workspace = true
 
 [dev-dependencies]
 hive-core = { path = "../hive-core", features = ["testing"] }
+hive-testkit = { path = "../hive-testkit" }
 proptest.workspace = true
 
 [target.'cfg(unix)'.dependencies]

@@ -50,7 +50,7 @@ Whether a hook may rewrite a tool result is a [capability](harness.md#capabiliti
 | **a pattern** | the forms secrets come in: provider key prefixes, private key blocks, signed tokens, connection strings with a password in them | high |
 | **a path or a command** | files that hold secrets by convention (`.env`, key files, credential stores), and commands that print the environment | by rule |
 
-**The vault does the matching.** The sanitizer hands the text to the vault's matcher on the same node, and gets back positions and handle names. It never holds a value itself. The check runs on the node where the text is, and it does not need the home daemon. Whether the matcher keeps the values or only keyed fingerprints of them is an open question on the [vault](vault.md) page.
+**The vault does the matching.** The sanitizer hands the text to the vault's matcher on the same node, and gets back positions and handle names. It never holds a value itself. The check runs on the node where the text is, and it does not need the home daemon. The matcher keeps keyed fingerprints of the values and no value, as the [vault](vault.md#the-net-under-it) page says.
 
 A value too short to match safely is not guarded by value. A four-digit PIN would match half the numbers in a log. The vault says so when such a secret is stored, and delivers it by brokered connection only.
 

@@ -1,0 +1,208 @@
+//! The fingerprints of the known values of a vault, the file `known.json` of its folder.
+//!
+//! For each form of each value it holds the handle, the form, the length of the form, the anchor
+//! of the value, which is the same for all its forms, and the tag of the form bound to its place in
+//! the table ([`MatchKey::tag`]), both under the key of the matcher, which the file does not hold.
+//! Every value has a print for each of the 13 forms of the table ([`Form::ALL`]), and no two of
+//! them have the same tag, also where two forms are the same bytes. So the count of a value's
+//! prints and their lengths say no more than its length, how many of its bytes a URL encoder
+//! escapes and how many of them are spaces, and its tags say nothing of which of its forms are the
+//! same bytes. Two values have the same tag only at one place, where that form of the two is the
+//! same bytes. The file holds no value and no byte of one: a test serialises the fingerprints of
+//! planted values and finds none of their forms in the text. What the prints give, within a value
+//! and across values, without the key and with it, is in [`super`].
+
+use hive_core::handle::Handle;
+use serde::{Deserialize, Serialize};
+
+use super::forms::Form;
+use super::keyed::MatchKey;
+use super::{ANCHOR, MIN_LEN, window};
+
+/// The fingerprint of one form of one value.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Print {
+    /// The handle of the value.
+    pub handle: Handle,
+    /// The form.
+    pub form: Form,
+    /// The length of the form, in bytes.
+    pub len: usize,
+    /// The anchor of the value: [`super::keyed::ANCHOR_BITS`] bits of the keyed mix of its
+    /// window.
+    pub anchor: u32,
+    /// The tag of the whole form at its place in the table.
+    pub tag: [u8; 16],
+}
+
+/// The fingerprints of the values of a vault.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Known {
+    prints: Vec<Print>,
+}
+
+impl Known {
+    /// The version of the file that this build writes, and the newest that it reads.
+    pub const VERSION: u32 = 1;
+
+    /// The fingerprints of every form of `value` under `key`, in the order of the table, each
+    /// with the tag of the form at its place, or [`TooShort`] for a value shorter than
+    /// [`super::MIN_LEN`] bytes, which is not guarded.
+    pub fn prints_of(
+        key: &MatchKey,
+        handle: &Handle,
+        value: &[u8],
+    ) -> Result<Vec<Print>, TooShort> {
+        if value.len() < MIN_LEN {
+            return Err(TooShort);
+        }
+        let Some(tail) = value.last_chunk::<{ window::TAIL }>() else {
+            return Err(TooShort);
+        };
+        let anchor = key.anchor(tail);
+        Ok(Form::ALL
+            .into_iter()
+            .map(|form| {
+                // The bytes of the form, wiped as they are dropped, once they are tagged.
+                let bytes = form.encode(value);
+                Print {
+                    handle: handle.clone(),
+                    form,
+                    len: bytes.len(),
+                    anchor,
+                    tag: key.tag(form, &bytes),
+                }
+            })
+            .collect())
+    }
+
+    /// Puts the prints of one handle in, in place of those it had.
+    pub fn put(&mut self, handle: &Handle, prints: Vec<Print>) {
+        self.prints.retain(|print| &print.handle != handle);
+        self.prints.extend(prints);
+    }
+
+    /// Takes the prints of one handle out.
+    pub fn take(&mut self, handle: &Handle) {
+        self.prints.retain(|print| &print.handle != handle);
+    }
+
+    /// The prints.
+    pub fn prints(&self) -> &[Print] {
+        &self.prints
+    }
+
+    /// The prints, taken out.
+    pub(super) fn into_prints(self) -> Vec<Print> {
+        self.prints
+    }
+
+    /// Whether it holds a print of `handle`.
+    pub fn sees(&self, handle: &Handle) -> bool {
+        self.prints.iter().any(|print| &print.handle == handle)
+    }
+
+    /// The text of the file.
+    pub fn to_text(&self) -> Vec<u8> {
+        let file = File {
+            version: Self::VERSION,
+            prints: self.prints.iter().map(Line::of).collect(),
+        };
+        let mut text = serde_json::to_vec_pretty(&file).expect("fingerprints are always JSON");
+        text.push(b'\n');
+        text
+    }
+
+    /// The fingerprints of a text, or `None` for a text that is none or of a newer version: the
+    /// caller then has no matcher, and holds what it would have sent.
+    pub fn from_text(bytes: &[u8]) -> Option<Self> {
+        let file: File = serde_json::from_slice(bytes).ok()?;
+        if !(1..=Self::VERSION).contains(&file.version) {
+            return None;
+        }
+        let prints = file
+            .prints
+            .into_iter()
+            .map(Line::print)
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self { prints })
+    }
+}
+
+/// A value shorter than [`super::MIN_LEN`] bytes, which the matcher does not guard.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TooShort;
+
+/// The text of `known.json`.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    version: u32,
+    prints: Vec<Line>,
+}
+
+/// One print in the text: the anchor and the tag in lower-case hexadecimal.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Line {
+    handle: Handle,
+    form: Form,
+    len: usize,
+    anchor: String,
+    tag: String,
+}
+
+impl Line {
+    /// The line of `print`.
+    fn of(print: &Print) -> Self {
+        Self {
+            handle: print.handle.clone(),
+            form: print.form,
+            len: print.len,
+            anchor: format!("{:06x}", print.anchor),
+            tag: print.tag.iter().map(|byte| format!("{byte:02x}")).collect(),
+        }
+    }
+
+    /// The print of the line, or `None` where it cannot be one: a form shorter than the anchor, an
+    /// offset of base64 past 2, or an anchor or a tag that is not as long as it is written.
+    fn print(self) -> Option<Print> {
+        if self.len < ANCHOR {
+            return None;
+        }
+        if let Form::Base64 { offset, .. } = self.form
+            && offset > 2
+        {
+            return None;
+        }
+        let [high, middle, low] = read_hex(&self.anchor)?;
+        let anchor = u32::from_be_bytes([0, high, middle, low]);
+        let tag = read_hex(&self.tag)?;
+        Some(Print {
+            handle: self.handle,
+            form: self.form,
+            len: self.len,
+            anchor,
+            tag,
+        })
+    }
+}
+
+/// The bytes of `text`, which is exactly two lower-case hexadecimal digits for each of them.
+fn read_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
+    let digits = text.as_bytes();
+    if digits.len() != N * 2 {
+        return None;
+    }
+    let digit = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    };
+    let mut bytes = [0u8; N];
+    let (pairs, _) = digits.as_chunks::<2>();
+    for (byte, [high, low]) in bytes.iter_mut().zip(pairs) {
+        *byte = (digit(*high)? << 4) | digit(*low)?;
+    }
+    Some(bytes)
+}
