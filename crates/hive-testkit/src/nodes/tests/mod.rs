@@ -12,6 +12,7 @@ mod cells;
 mod landscape;
 mod probe;
 mod remote;
+mod safety;
 mod shell;
 
 use std::path::{Path, PathBuf};

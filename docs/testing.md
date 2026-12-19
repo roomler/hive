@@ -310,11 +310,11 @@ The node downloads the release archive over its own network path and verifies th
 
 ### The rules
 
-- **Asked for per node.** Running commands on a node stays switched off in the carrier until the person switches it on for that node. The runner also refuses a node that does not carry the tag `hive-test`.
-- **No more rights than the user.** The selftest never asks for elevation. A locked-down laptop may forbid scripts, so the selftest is the binary and nothing else.
+- **Asked for per node.** Running commands on a node stays switched off in the carrier until the person switches it on for that node. The runner also refuses a node that does not carry the tag `hive-test`, in the landscape or at the carrier, a node whose name the carrier lists for no device or for two, and a node that the carrier does not see. It refuses a whole landscape whose organisation does not list the home.
+- **No more rights than the user.** The selftest never asks for elevation. Where the carrier runs commands as the superuser of Linux or macOS, the probe alone runs so: every later step runs as the user that the landscape names for the node, through `runuser` on Linux and `launchctl asuser` with `sudo -u` on macOS, and a node with no such user is refused after its probe. A node of Windows whose carrier runs commands as the system account is refused after its probe. A locked-down laptop may forbid scripts, so the selftest is the binary and nothing else.
 - **Nothing outside its prefix.** No real account, no real profile of a harness, no file outside the temporary prefix.
 - **Short steps.** Every step fits the carrier's time limit for one command.
-- **Names stay at home.** Node names, and anything that identifies an organisation, stay under `~/.hive/`. A report is published with the names replaced by the tags, and the publishing step fails on a report that still holds a hostname. This repository is public.
+- **Names stay at home.** Node names, and anything that identifies an organisation, stay under `~/.hive/`. A report is published with the names replaced by the tags, and the publishing step fails on a report or a table that still holds a name of the landscape, of the carrier's list or of the home, or an address. The check looks for a name of three characters or more that is none of the stock names that it passes, as `ubuntu` or `admin`, so a landscape gives its nodes and users names of their own. Where the name of the home is not known, the step fails. This repository is public.
 
 Until phase 4 the test kit calls the carrier's command line directly. From block B58 on, the same checks run through Hive's own routes and node agents, which is then one more test of them.
 

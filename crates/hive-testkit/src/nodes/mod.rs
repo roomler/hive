@@ -18,6 +18,10 @@
 //!   user.
 //! - [`probe`]: what the first command of a node says of it: its system, who the carrier runs
 //!   commands as, the tools it has.
+//! - [`check`]: the check across the landscape, and first the nodes that it refuses before any
+//!   command.
+//! - [`publish`]: the step that refuses a table or a report that holds a name of the landscape or
+//!   of the carrier, an address, a path of a home, or a name of this computer.
 //!
 //! **Time.** Every command has a limit under the carrier's own for one command, and the runner's
 //! wait for the carrier's program is that limit and a margin, read from the real clock through
@@ -28,8 +32,10 @@
 
 pub mod carrier;
 pub mod cells;
+pub mod check;
 pub mod landscape;
 pub mod probe;
+pub mod publish;
 pub mod remote;
 pub mod shell;
 
