@@ -1,5 +1,5 @@
 <!-- The card of an agent: its lines as `docs/concepts/run.md` names them, each word of which is
-`../model/card.ts`'s. A word that does not fit is cut with the mark and keeps its whole in its
+`../model/card.ts`'s, and the count of its findings, `../model/findings.ts`'s. A word that does not fit is cut with the mark and keeps its whole in its
 title; a figure is never cut. The box of the card is the canvas's, so no line of it sets a size,
 and a card holds its lines at any figure. Its title is the button that opens it. A state that needs
 the person is said by its words and its weight, never by colour alone. An agent of more than one
@@ -12,7 +12,7 @@ import type { AgentCardWords } from "../model/card.ts";
 import type { Strip as StripOf } from "../model/strip.ts";
 import Strip from "./Strip.vue";
 
-const props = withDefaults(defineProps<{ words: AgentCardWords; strip?: StripOf | null; open: boolean; onOpen: () => void }>(), { strip: null });
+const props = withDefaults(defineProps<{ words: AgentCardWords; strip?: StripOf | null; findings: string; open: boolean; onOpen: () => void }>(), { strip: null });
 
 /** The words of where the agent runs, each keyed by its place on the line, since two of them, as an
  * account and a node of one name, may read alike. */
@@ -57,6 +57,7 @@ const placed = computed(() => [
     <p class="line">
       <span>{{ words.requests }}</span>
       <span>{{ words.cost }}</span>
+      <span v-if="findings !== ''" class="findings">{{ findings }}</span>
     </p>
     <p v-if="words.below !== null" class="below">
       <span>{{ words.below.agents }}</span>

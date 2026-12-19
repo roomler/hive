@@ -113,8 +113,9 @@ export interface AgentCardWords {
 /** The words of the state of a subtree, the most urgent of its agents. */
 export const SUBTREE_WORDS: Record<SubtreeState, string> = { needs: "needs you", running: "running", ended: "all ended" };
 
-/** The words of a count of a thing, `1 agent` or `7 agents`. */
-function count(n: number, one: string): string {
+/** The words of a count of a thing, `1 agent` or `7 agents`: the one home of the plural of the graph's
+ * words. */
+export function count(n: number, one: string): string {
   return `${n} ${one}${n === 1 ? "" : "s"}`;
 }
 

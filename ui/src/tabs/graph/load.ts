@@ -9,15 +9,16 @@
 // | 4 | the cards of other kinds, each kind its own (`./kinds.ts`) | the cards of B50 |
 // | 5 | `agents.uses` of the open card | what it used |
 // | 6 | `events.list?agent=<id>&kind=session.compacted,skill.loaded&limit=1000` of the open card | its compactions and its skills |
+// | 7 | `findings.list?run=<id>&limit=1000` | the findings on the cards that they concern (`./model/findings.ts`) |
 //
 // Routes 1 and 3 are narrowed to the chosen projects with `project=`, as the Cockpit narrows them.
-// A tree is the tree of one run and is not narrowed, and neither is what the open card loads, which
-// is of one agent of that run. A run outside the chosen projects is not drawn: the load says so
+// A tree is the tree of one run and is not narrowed, and neither are its findings or what the open
+// card loads, which is of one agent of that run. A run outside the chosen projects is not drawn: the load says so
 // (`outside`), from the projects that the narrowed answer of the nodes names, and the page offers
 // every project.
 //
 // A load after a mark asks only what the mark makes stale: the tree, the cards of other kinds, the
-// nodes, the accounts and the open card on a mark of the run drawn or of everything. An open card
+// nodes, the accounts, the findings and the open card on a mark of the run drawn or of everything. An open card
 // that changed asks only what is inside it, and a mark of the lists alone asks nothing more. The
 // cursor of a load is the cursor of the oldest answer that it holds, after which the stream
 // follows, as the Cockpit's (B16, D17): an event between two answers is seen again, and none is
@@ -30,6 +31,7 @@ import type {
   AgentId,
   Cursor,
   EventPage,
+  FindingViewPage,
   NodeViewPage,
   ProjectId,
   RunId,
@@ -39,6 +41,7 @@ import type {
 } from "../../api/generated.ts";
 import type { Mark } from "../../shell/live/marks.ts";
 import type { CardKind, OtherCard } from "./kinds.ts";
+import { loadFindings } from "./model/findings.ts";
 
 /** The ended runs that a page of the list of runs holds. */
 export const ENDED_PAGE = 50;
@@ -67,8 +70,9 @@ export interface InsideLoaded {
 }
 
 /** The answers that a load holds, each with its cursor: the tree with the cards of other kinds,
- * the names of the nodes and the accounts, and what is inside the open card. */
-export type Part = "tree" | "names" | "inside";
+ * the names of the nodes and the accounts, the findings of the run, and what is inside the open
+ * card. */
+export type Part = "tree" | "names" | "findings" | "inside";
 
 /** The cursor of an answer that a load holds. */
 export interface Held {
@@ -86,6 +90,8 @@ export interface RunLoaded {
   others: OtherCard[];
   /** The kinds whose cards failed to load, by name: the page says so, and draws the rest. */
   failed: string[];
+  /** The findings about the run, as `findings.list` gave them. */
+  findings: FindingViewPage;
   /** What is inside the open card, or `null` where no agent card is open. */
   inside: InsideLoaded | null;
   /** The projects that the load was narrowed to, as the page chose them, or `null` for all. */
@@ -150,6 +156,7 @@ export async function loadRun(
   let failed: string[];
   let nodes: NodeViewPage;
   let accounts: AccountViewPage;
+  let findings: FindingViewPage;
   if (whole) {
     tree = await api.get("runs.tree", { values: { run } }, signal);
     at = tree.at;
@@ -160,8 +167,10 @@ export async function loadRun(
     nodes = await api.get("nodes.list", { query: { project } }, signal);
     fresh.push({ part: "names", cursor: nodes.cursor });
     accounts = await api.get("accounts.list", { query: { project } }, signal);
+    findings = await loadFindings(api, run, signal);
+    fresh.push({ part: "findings", cursor: findings.cursor });
   } else {
-    ({ tree, at, taken: tookAt, others, failed, nodes, accounts } = kept);
+    ({ tree, at, taken: tookAt, others, failed, nodes, accounts, findings } = kept);
   }
   const agent = open !== null && tree.item.agents.some((view) => view.agent.id === open) ? open : null;
   let inside: InsideLoaded | null = null;
@@ -189,6 +198,7 @@ export async function loadRun(
     accounts,
     others,
     failed,
+    findings,
     inside,
     chosen,
     outside: chosen !== null && narrowed !== null && !narrowed.includes(tree.item.run.run.project),

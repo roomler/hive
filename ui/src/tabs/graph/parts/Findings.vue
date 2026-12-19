@@ -5,6 +5,7 @@ shows them, so that a card shows what the ratings of the home show and hides not
 <script setup lang="ts">
 import { computed } from "vue";
 
+import { count } from "../model/card.ts";
 import type { FindingWords } from "../model/findings.ts";
 
 const props = defineProps<{ findings: readonly FindingWords[]; more: boolean }>();
@@ -28,7 +29,7 @@ const hidden = computed(() => props.findings.filter((one) => !one.shown));
     </ul>
     <p v-else class="empty">No finding is shown for this card.</p>
     <details v-if="hidden.length > 0">
-      <summary>{{ hidden.length === 1 ? "1 finding" : `${hidden.length} findings` }} of detectors that are not shown</summary>
+      <summary>{{ count(hidden.length, "finding") }} of detectors that are not shown</summary>
       <ul>
         <li v-for="finding in hidden" :key="finding.id" :data-id="finding.id">
           <p class="statement">{{ finding.statement }}</p>

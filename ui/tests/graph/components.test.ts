@@ -52,7 +52,7 @@ function text(html: string): string {
 
 test("an agent card says its lines, and its name is the button that opens it", async () => {
   const words = cardOf("finish");
-  const html = await renderer.render(AGENT, { words, open: true, onOpen: () => {} });
+  const html = await renderer.render(AGENT, { words, findings: "", open: true, onOpen: () => {} });
   assert.match(html, new RegExp(`<button type="button" class="name" tabindex="-1" aria-pressed="true" title="${words.number} finish"[^>]*>${words.number} finish</button>`));
   const said = text(html);
   for (const word of [words.hosting, words.generation, words.state, words.duration, "model 1h14m", "tools 1h26m", "waiting <1m", words.requests, words.cost]) assert.ok(said.includes(word), word);
@@ -61,7 +61,7 @@ test("an agent card says its lines, and its name is the button that opens it", a
 
 test("a card with children says what is below it, and a word that may be cut keeps its whole in its title", async () => {
   const words = { ...cardOf("coordinator"), role: "a role of a length that no card holds whole" };
-  const html = await renderer.render(AGENT, { words, open: false, onOpen: () => {} });
+  const html = await renderer.render(AGENT, { words, findings: "", open: false, onOpen: () => {} });
   assert.match(html, /<p class="below"[^>]*><span[^>]*>15 agents below<\/span>/);
   assert.match(html, /<span class="word" title="a role of a length that no card holds whole"/);
   assert.match(html, /aria-pressed="false"/);
@@ -69,7 +69,7 @@ test("a card with children says what is below it, and a word that may be cut kee
 
 test("a state that needs the person is said by its words and its weight, and a card sets no size of its box", async () => {
   const words: AgentCardWords = { ...cardOf("render-1"), state: "WAITING 12m", ink: "alarm", orphan: "started by an agent that is not in this answer", level: "level 9" };
-  const html = await renderer.render(AGENT, { words, open: false, onOpen: () => {} });
+  const html = await renderer.render(AGENT, { words, findings: "", open: false, onOpen: () => {} });
   assert.match(html, /<article class="agent alarm"/);
   assert.match(html, /<span class="state"[^>]*>WAITING 12m<\/span>/);
   assert.match(text(html), /level 9 started by an agent that is not in this answer/);
@@ -78,7 +78,7 @@ test("a state that needs the person is said by its words and its weight, and a c
 
 test("the run card says its run time beside its agent time, and what started it", async () => {
   const words = runCardOf(ep7().run);
-  const html = await renderer.render(RUN, { words, open: false, onOpen: () => {} });
+  const html = await renderer.render(RUN, { words, findings: "", open: false, onOpen: () => {} });
   const said = text(html);
   assert.ok(said.startsWith(`ep-7 ${words.state}`), said);
   assert.ok(said.includes("12h25m 24h09m of agent time"), said);
