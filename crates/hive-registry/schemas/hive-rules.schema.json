@@ -1,0 +1,340 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "RulesFile",
+  "description": "The file of rules as it is written.",
+  "type": "object",
+  "properties": {
+    "cache_guard": {
+      "description": "The settings of the cache guard, which is on where the table stands.",
+      "anyOf": [
+        {
+          "$ref": "#/definitions/CacheGuardEntry"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "rule": {
+      "description": "The rules, in the order in which the list asks them.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/RuleEntry"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "CacheGuardEntry": {
+      "description": "The settings of the cache guard as they are written.",
+      "type": "object",
+      "properties": {
+        "large": {
+          "description": "The tokens of context from which a session is large.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "large"
+      ]
+    },
+    "Do": {
+      "description": "The action of a rule.",
+      "oneOf": [
+        {
+          "description": "Let it pass.",
+          "type": "string",
+          "const": "allow"
+        },
+        {
+          "description": "Refuse it with a reason.",
+          "type": "string",
+          "const": "deny"
+        },
+        {
+          "description": "Hold it with a reason.",
+          "type": "string",
+          "const": "hold"
+        },
+        {
+          "description": "Add a text to the context.",
+          "type": "string",
+          "const": "add_context"
+        },
+        {
+          "description": "Run a template.",
+          "type": "string",
+          "const": "template"
+        }
+      ]
+    },
+    "HarnessName": {
+      "description": "The name of a harness: an agent program that Hive drives from outside, such as\n`claude-code`.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "RuleEntry": {
+      "description": "One rule as it is written.",
+      "type": "object",
+      "properties": {
+        "at": {
+          "description": "The points it stands on, by their stored names: one at least.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "prompt.before_send",
+              "tool.before_call",
+              "tool.after_call",
+              "permission.before_ask",
+              "worker.before_start",
+              "worker.after_stop",
+              "session.waits",
+              "session.before_compact",
+              "session.before_rotate",
+              "session.before_close",
+              "agent.says_done",
+              "run.before_start",
+              "run.after_end"
+            ]
+          },
+          "minItems": 1
+        },
+        "do": {
+          "description": "Its action.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Do"
+            }
+          ]
+        },
+        "limit": {
+          "description": "The most that the template may take: a whole number above 0 and `s`, `m` or `h`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9]*[1-9][0-9]*[smh]$"
+        },
+        "name": {
+          "description": "The rule's name, unique in the list.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/RuleName"
+            }
+          ]
+        },
+        "reason": {
+          "description": "The reason of a `deny` or a `hold`, which the agent reads.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reports": {
+          "description": "Whether it only reports, and changes nothing.",
+          "type": "boolean",
+          "default": false
+        },
+        "runs": {
+          "description": "What the template runs.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Runs"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "template": {
+          "description": "The template that a `template` runs.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TemplateName"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "text": {
+          "description": "The text that an `add_context` adds.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "unreachable": {
+          "description": "What the rule does where it cannot be asked. Open where the file says nothing.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/Unreachable"
+            }
+          ],
+          "default": "open"
+        },
+        "when": {
+          "description": "Its condition: every part given holds, and a part left out holds always.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/WhenEntry"
+            }
+          ],
+          "default": {
+            "class": [],
+            "harness": null,
+            "input": [],
+            "tool": [],
+            "typed": null
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "at",
+        "do"
+      ]
+    },
+    "RuleName": {
+      "description": "The name of a rule that acts without a person: a rule of the router, a loop, a rule of a\nworkflow, a standing rule of the inbox, an interceptor rule, or a project's rule for ticket\nevents. It is unique within the project whose files declare the rule, and among the\ninstallation's own rules, so an actor that is a rule names that project beside it, or none\nfor one of the installation's own ([`Actor`](crate::actor::Actor)). In a run that project is\nthe run's or an ancestor of it, since a rule of a parent acts in the runs of its children.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "Runs": {
+      "description": "What a template runs.",
+      "oneOf": [
+        {
+          "description": "A script.",
+          "type": "string",
+          "const": "script"
+        },
+        {
+          "description": "An agent.",
+          "type": "string",
+          "const": "agent"
+        }
+      ]
+    },
+    "TemplateName": {
+      "description": "The name of a template: a reusable definition of a unit that Hive places in a run's graph or\non an interceptor point, such as `second-opinion`.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "ToolClass": {
+      "description": "The class of a tool, against which policies are written so that they hold on every harness.\n\nSerialised as the text a role lists: `\"read\"`, `\"write\"`, `\"execute\"`, `\"network\"`,\n`\"browser\"`, `\"delegate\"`, or `\"connector:<name>\"` for the tools of one connector.",
+      "type": "string",
+      "maxLength": 74,
+      "minLength": 4,
+      "not": {
+        "pattern": "^connector:(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^(?:read|write|execute|network|browser|delegate|connector:[a-z0-9][a-z0-9_-]{0,63})$"
+    },
+    "Typed": {
+      "description": "Who typed a prompt.",
+      "oneOf": [
+        {
+          "description": "The person.",
+          "type": "string",
+          "const": "person"
+        },
+        {
+          "description": "Nobody: Hive or another agent sent it.",
+          "type": "string",
+          "const": "nobody"
+        }
+      ]
+    },
+    "Unreachable": {
+      "description": "What a rule does where it cannot be asked.",
+      "oneOf": [
+        {
+          "description": "What it would decide passes.",
+          "type": "string",
+          "const": "open"
+        },
+        {
+          "description": "What it would decide is refused.",
+          "type": "string",
+          "const": "closed"
+        }
+      ]
+    },
+    "WhenEntry": {
+      "description": "The condition of a rule as it is written.",
+      "type": "object",
+      "properties": {
+        "class": {
+          "description": "Classes of the tool.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/ToolClass"
+          }
+        },
+        "harness": {
+          "description": "The harness that asks.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HarnessName"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "input": {
+          "description": "Texts that stand in what the subject carries.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "tool": {
+          "description": "Patterns of the harness's name of the tool, in which `*` stands for any characters.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "typed": {
+          "description": "Who typed the prompt.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Typed"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}
