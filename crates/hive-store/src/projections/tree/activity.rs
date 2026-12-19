@@ -205,6 +205,10 @@ pub struct Activity {
     /// The answers of [`Activity::answers`] by the session that the envelope of each names, or
     /// else its run, so that each folds with its group (`super::fold`).
     answered: BTreeMap<Part, BTreeSet<(NeedsYouId, Move)>>,
+    /// The answers of [`Activity::answers`] whose envelope names neither a session nor a run, by
+    /// their item. No group holds them, so each fold that forgets a group forgets each whose item
+    /// no question in memory asks ([`Activity::forget_loose`]), and they stay while no group folds.
+    loose: BTreeMap<NeedsYouId, BTreeSet<Move>>,
     /// The last report of each node.
     reports: BTreeMap<NodeId, Timestamp>,
     /// The sessions that an event names.
@@ -347,14 +351,17 @@ impl Activity {
     }
 
     /// How many entries it holds: each move, question, answer by its item and by what its envelope
-    /// names, report of a node and session named or started.
+    /// names or by its item where it names neither a session nor a run, report of a node and
+    /// session named or started.
     pub fn held(&self) -> usize {
         let moves: usize = self.moves.values().map(BTreeSet::len).sum();
         let asked: usize = self.asked.values().map(BTreeSet::len).sum();
         let answers: usize = self.answers.values().map(BTreeSet::len).sum();
         let answered: usize = self.answered.values().map(BTreeSet::len).sum();
+        let loose: usize = self.loose.values().map(BTreeSet::len).sum();
         moves
             + answered
+            + loose
             + self.questions.len()
             + asked
             + answers
@@ -377,6 +384,7 @@ impl Activity {
                 self.questions.remove(&item);
             }
             self.answers.remove(&item);
+            self.loose.remove(&item);
         }
         self.named.remove(&session);
         self.started.remove(&session);
@@ -387,6 +395,23 @@ impl Activity {
         for (item, moved) in self.answered.remove(&part).into_iter().flatten() {
             drop_from(&mut self.answers, item, &moved);
         }
+    }
+
+    /// Forgets each answer whose envelope names neither a session nor a run and whose item no
+    /// question in memory asks: an answer to an item of no run, such as a limit, or to a question
+    /// whose session folded. It moves nothing that stands, and no group holds it (`super::fold`).
+    /// The activity calls it as it forgets a group, so these answers stay while no group folds.
+    pub(super) fn forget_loose(&mut self) {
+        let (questions, answers) = (&self.questions, &mut self.answers);
+        self.loose.retain(|item, moves| {
+            if questions.contains_key(item) {
+                return true;
+            }
+            for moved in moves.iter() {
+                drop_from(answers, *item, moved);
+            }
+            false
+        });
     }
 
     /// Whether it holds anything of a session.
@@ -408,6 +433,8 @@ impl Activity {
         if let Some(part) = part {
             let answered = self.answered.entry(part).or_default();
             answered.insert((item, moved.clone()));
+        } else {
+            self.loose.entry(item).or_default().insert(moved.clone());
         }
         self.answers.entry(item).or_default().insert(moved);
     }
