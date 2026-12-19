@@ -634,7 +634,9 @@ pub trait FoldedWrite: FoldedRead {
     fn unfold_under(&mut self, mark: &Mark, groups: &[RunId]) -> Result<(), StoreError>;
 
     /// Removes every group and row of a mark, once the rows of the mark that replaces it are
-    /// whole.
+    /// whole. One call removes every row in one statement, whose journal grows with the mark: a
+    /// caller on the daemon's writer removes a large mark in bounded units
+    /// ([`FoldedWrite::unfold_under`]), each a job of its own.
     fn drop_mark(&mut self, mark: &Mark) -> Result<(), StoreError>;
 }
 

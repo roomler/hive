@@ -13,7 +13,7 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, params, params_from_iter};
 use uuid::Uuid;
 
-use super::{Pinned, Reads, SqliteReader, SqliteStore, savepoint};
+use super::{Pinned, Reads, SqliteReader, SqliteStore, Temporary, savepoint};
 use crate::contract::StoreError;
 use crate::log::fold::{
     FoldedAt, FoldedRead, FoldedWrite, Group, KEYS, Key, Mark, Narrow, Order, Place, Row,
@@ -408,8 +408,25 @@ impl FoldedWrite for SqliteStore {
         })
     }
 
+    /// The drop deletes every row of the mark in one statement, whose journal grows with the log.
+    /// Outside a job it runs in a group of its own with the temporary storage of SQLite at its
+    /// default, a file, and sets it back in memory after, whether the drop is kept or not
+    /// (`Temporary`). A setting that does not come back is the error of the call, though the
+    /// drop may be kept, and a drop again finds nothing more to remove. Inside a job the drop
+    /// keeps the setting of the group, which SQLite took at its start, so its journal stays in
+    /// memory. Every job of the writer thread runs in a group (`crate::log::writer`), so on the
+    /// daemon's writer the drop always runs inside a job, and its journal grows in memory with the
+    /// mark. A caller there removes a mark of many rows in bounded units, `unfold_under` over a
+    /// bounded list of its groups, each a job of its own, and drops the mark once few rows remain.
+    /// The default outside a job serves a store that no writer thread holds.
     fn drop_mark(&mut self, mark: &Mark) -> Result<(), StoreError> {
-        self.unit(core::convert::identity, |connection, _| {
+        let alone = self.group.is_none();
+        if alone {
+            Temporary::Default
+                .set(&self.connection)
+                .map_err(StoreError::new)?;
+        }
+        let dropped = self.unit(core::convert::identity, |connection, _| {
             savepoint(connection, "unmark", |connection| {
                 let mark = mark.as_bytes().as_slice();
                 for sql in [
@@ -420,7 +437,14 @@ impl FoldedWrite for SqliteStore {
                 }
                 Ok(())
             })
-        })
+        });
+        if alone {
+            let back = Temporary::Memory
+                .set(&self.connection)
+                .map_err(StoreError::new);
+            return dropped.and(back);
+        }
+        dropped
     }
 }
 

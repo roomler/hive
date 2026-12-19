@@ -249,6 +249,80 @@ impl Bench for SqliteStore {
     }
 }
 
+/// The drop of a mark outside a job runs with the temporary storage of SQLite at its default, a
+/// file, since its one statement's journal grows with the log, and the writer keeps it in memory
+/// again after it. Inside a job, the drop keeps the setting that the group began with. A trigger
+/// of the test reads the setting at each group that the drop removes.
+#[test]
+fn a_drop_of_a_mark_outside_a_job_runs_with_the_default_temporary_storage() {
+    let home = Home::new("folded-drop-temporary").expect("a home of the kit");
+    let mut store = open_with(&home, schema::MIGRATIONS)
+        .expect("the store opens")
+        .store;
+    store
+        .connection
+        .execute_batch(
+            "CREATE TABLE probe (setting INTEGER NOT NULL);
+             CREATE TRIGGER probe_drop AFTER DELETE ON folded_groups BEGIN
+                 INSERT INTO probe (setting) SELECT temp_store FROM pragma_temp_store;
+             END;",
+        )
+        .expect("the probe of the test is made");
+    let id = store.reader().store();
+    let fold = |mark, change| Folded {
+        group: group(1),
+        mark,
+        at: crate::contract::Position::new(id, NonZeroU64::new(change).expect("not zero"), 1),
+        rows: vec![run_row(1, 1, 1, true, "a row")],
+    };
+    let (alone, inside) = (mark("build-1"), mark("build-2"));
+    store
+        .fold(&[fold(alone, 1), fold(inside, 2)])
+        .expect("the groups fold");
+    /// The number of `temp_store` for the default of SQLite.
+    const DEFAULT: i64 = 0;
+    /// The number of `temp_store` for MEMORY.
+    const MEMORY: i64 = 2;
+    let settings = |store: &SqliteStore| -> Vec<i64> {
+        let mut read = store
+            .connection
+            .prepare("SELECT setting FROM probe ORDER BY rowid")
+            .expect("the probe reads");
+        read.query_map([], |row| row.get(0))
+            .expect("the probe reads")
+            .collect::<Result<_, _>>()
+            .expect("the probe reads")
+    };
+    assert_eq!(
+        number(&store, "PRAGMA temp_store"),
+        MEMORY,
+        "the opening is done"
+    );
+    store
+        .drop_mark(&alone)
+        .expect("the mark drops outside a job");
+    assert_eq!(
+        (settings(&store), number(&store, "PRAGMA temp_store")),
+        (vec![DEFAULT], MEMORY),
+        "the drop outside a job runs with the default, and the writer keeps memory again after it"
+    );
+    store
+        .begin_group(crate::sqlite::Durability::Synced)
+        .expect("a group begins");
+    store
+        .drop_mark(&inside)
+        .expect("the mark drops inside a job");
+    store.commit_group().expect("the group commits");
+    store.after_group();
+    assert_eq!(
+        settings(&store),
+        [DEFAULT, MEMORY],
+        "the drop inside a job keeps the setting that its group began with"
+    );
+    assert_eq!(number(&store, "SELECT count(*) FROM folded_groups"), 0);
+    store.close().expect("the store closes");
+}
+
 #[test]
 fn the_framework_folds_and_brings_back_over_the_store_on_sqlite() {
     let home = Home::new("folded-play").expect("a home of the kit");

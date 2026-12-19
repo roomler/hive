@@ -17,8 +17,8 @@
 //! of the pass. Every other group is written again. Rows of another group that its runs, agents
 //! and sessions find go where the log no longer knows their position, as after a store whose log
 //! went back, and stand otherwise, since two groups may hold one agent. Rows of another mark stand
-//! as they are, for answers that may still read them: the caller drops that mark once the rows of
-//! the new one are whole.
+//! as they are, for answers that may still read them: the caller drops that mark, in bounded
+//! units, each a job of its own, once the rows of the new one are whole.
 //!
 //! The net of the pass reads the rows of the mark through the store that it writes. Rows written at
 //! the change of an event or after it hold the event. Rows written before it do not: they go, and a

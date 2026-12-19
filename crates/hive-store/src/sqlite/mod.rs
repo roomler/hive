@@ -528,6 +528,8 @@ impl SqliteStore {
                 blobs.owe_sweep();
             }
         }
+        // The work of the opening is done, with the default ([`Temporary`]).
+        Temporary::Memory.set(&connection).map_err(failed)?;
         Ok(Opened {
             store: Self {
                 id,
@@ -949,7 +951,8 @@ impl Found {
 /// the journal cut back to [`checkpoint::LIMIT`] bytes at the first commit after the journal
 /// starts again, and the foreign keys of the schema. A connection that is not `synced`, which
 /// only a test opens ([`Care`]), syncs nothing from its first statement, the switch to the journal
-/// of write-ahead included.
+/// of write-ahead included. Its temporary storage stays the default of SQLite until the opening
+/// is done ([`Temporary`]).
 fn set_up(connection: &Connection, file: &Path, synced: bool) -> Result<(), OpenError> {
     let failed = |error| opening(file, error);
     if !synced {
@@ -981,6 +984,36 @@ fn set_up(connection: &Connection, file: &Path, synced: bool) -> Result<(), Open
         .map_err(failed)?;
     flushed(connection).map_err(failed)?;
     Ok(())
+}
+
+/// Where SQLite keeps the temporary storage of the writer's connection (`temp_store`), which
+/// holds the journal of each savepoint. Each job of the writer runs in a savepoint, and once that
+/// journal holds more than 64 KiB, SQLite moves it into a temporary file under the default, at a
+/// cost to the job that waits for it, on the path of a hook. SQLite empties the journal when the
+/// savepoint of the job is released, so in memory it holds one job at the most. The writer keeps
+/// it in memory from the end of its opening on: the work of the opening, the check, the copy, the
+/// migrations, the reread and the sweep, keeps the default, as a later migration may build an
+/// index over the log. So does the drop of a mark of the folded rows outside a job
+/// (`SqliteStore::drop_mark`), one statement whose journal grows with the log. SQLite takes the
+/// setting at the start of a transaction, so a group keeps the one that held at its start. A
+/// reader's connection keeps the default, since the sort of a read may grow with the log.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Temporary {
+    /// The default of SQLite: a file, once the journal outgrows its bound.
+    Default,
+    /// In memory, whatever its size.
+    Memory,
+}
+
+impl Temporary {
+    /// Sets the writer's connection to keep its temporary storage here. SQLite takes it at the
+    /// start of the next transaction.
+    pub(crate) fn set(self, connection: &Connection) -> rusqlite::Result<()> {
+        connection.execute_batch(match self {
+            Self::Default => "PRAGMA temp_store = DEFAULT",
+            Self::Memory => "PRAGMA temp_store = MEMORY",
+        })
+    }
 }
 
 /// Sets a connection to ask the drive to flush its cache at each sync, as every connection of the
@@ -2793,7 +2826,9 @@ mod tests {
     /// syncs the file of each body that it puts as well. A group of jobs handed as written commits
     /// under NORMAL, which syncs at a checkpoint and not at a commit. The stores that the tests of
     /// what the store keeps open (`SqliteStore::open_for_a_test`) sync nothing, so this is the test
-    /// that holds the sync.
+    /// that holds the sync. It holds the temporary storage as well: in memory on the writer's
+    /// connection once it is open (`temp_store` MEMORY), and the default of SQLite on a reader's
+    /// and a pinned reader's ([`Temporary`]).
     #[test]
     fn a_store_opened_as_the_daemon_opens_it_syncs_each_commit_that_a_job_asks_to_sync() {
         let home = home("store-synced");
@@ -2829,6 +2864,7 @@ mod tests {
                     number(connection, "PRAGMA fullfsync"),
                     number(connection, "PRAGMA checkpoint_fullfsync"),
                     store.blobs.bodies_synced(),
+                    number(connection, "PRAGMA temp_store"),
                 ))
             },
             move |read| {
@@ -2836,15 +2872,33 @@ mod tests {
             },
         )
         .expect("the job is queued");
-        let (journal, synchronous, fullfsync, checkpoint, bodies) = answered
+        let (journal, synchronous, fullfsync, checkpoint, bodies, temporary) = answered
             .recv_timeout(Duration::from_secs(60))
             .expect("the job was answered within the wait")
             .expect("the job read the settings of the connection");
-        running
+        let store = running
             .stop()
-            .expect("the writer thread gives the store back")
-            .close()
-            .expect("the store closes");
+            .expect("the writer thread gives the store back");
+        let reader = store.open_reader().expect("a reader opens");
+        let read = number(
+            reader
+                .connection
+                .lock()
+                .expect("the reader's connection is not poisoned")
+                .as_ref()
+                .expect("the reader holds its connection"),
+            "PRAGMA temp_store",
+        );
+        let pinned = store.pinned().expect("a pinned reader opens");
+        let held = number(
+            &pinned
+                .connection
+                .lock()
+                .expect("the pinned reader's connection is not poisoned"),
+            "PRAGMA temp_store",
+        );
+        drop((reader, pinned));
+        store.close().expect("the store closes");
         /// The number of `synchronous` for FULL.
         const FULL: i64 = 2;
         /// The number of `synchronous` for NORMAL.
@@ -2867,6 +2921,61 @@ mod tests {
         assert_eq!(
             bodies, 1,
             "the store syncs the file of the body that it puts"
+        );
+        /// The number of `temp_store` for the default of SQLite.
+        const DEFAULT: i64 = 0;
+        /// The number of `temp_store` for MEMORY.
+        const MEMORY: i64 = 2;
+        assert_eq!(
+            (temporary, read, held),
+            (MEMORY, DEFAULT, DEFAULT),
+            "the writer keeps its temporary storage in memory, and a reader and a pinned reader \
+             keep the default (0 is DEFAULT, 1 FILE, 2 MEMORY)"
+        );
+    }
+
+    /// The work of the opening runs with the temporary storage of SQLite at its default, a file,
+    /// and the writer keeps it in memory once the opening is done ([`Temporary`]). A trigger of the
+    /// test reads the setting where the reread of the opening marks the store as not stopped
+    /// cleanly, the last write of the opening before its sweep.
+    #[test]
+    fn the_work_of_the_opening_keeps_the_default_temporary_storage() {
+        let home = home("store-opening-temporary");
+        let store = open(&home, 1).store;
+        store
+            .connection
+            .execute_batch(
+                "CREATE TABLE probe (setting INTEGER NOT NULL);
+                 CREATE TRIGGER probe_clean AFTER UPDATE OF clean ON store BEGIN
+                     INSERT INTO probe (setting) SELECT temp_store FROM pragma_temp_store;
+                 END;",
+            )
+            .expect("the probe of the test is made");
+        store.close().expect("the store closes");
+        connect(&file_of(&home))
+            .execute_batch("DELETE FROM probe")
+            .expect("the probe is emptied of the close");
+        let store = open(&home, 1).store;
+        let settings: Vec<i64> = {
+            let mut read = store
+                .connection
+                .prepare("SELECT setting FROM probe ORDER BY rowid")
+                .expect("the probe reads");
+            read.query_map([], |row| row.get(0))
+                .expect("the probe reads")
+                .collect::<Result<_, _>>()
+                .expect("the probe reads")
+        };
+        let writer = number(&store.connection, "PRAGMA temp_store");
+        store.close().expect("the store closes");
+        /// The number of `temp_store` for the default of SQLite.
+        const DEFAULT: i64 = 0;
+        /// The number of `temp_store` for MEMORY.
+        const MEMORY: i64 = 2;
+        assert_eq!(
+            (settings, writer),
+            (vec![DEFAULT], MEMORY),
+            "the opening writes with the default, and the writer keeps memory once it is open"
         );
     }
 
