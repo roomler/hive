@@ -5,13 +5,18 @@
 //! This module decides and the daemon acts. It reads events and facts and gives decisions: it
 //! reads no clock, does no input or output and calls no model. The daemon follows the log with
 //! [`record::Inbox`], asks [`source`] what to raise and [`due::due`] what falls due at a time: an
-//! expiry, or the withdrawal of an item whose cause went away.
+//! expiry, or the withdrawal of an item whose cause went away. [`rank::rank`] gives the items that
+//! wait in the order of what their wait costs, from the facts of [`facts::StoreFacts`], and
+//! [`note::line`] the line that says that cost.
 //!
 //! The state of the inbox depends only on the set of events it took and on the time of the
 //! question, never on the order in which they came: the rule of a projection of `hive-store`.
 
 pub mod due;
+pub mod facts;
 pub mod item;
+pub mod note;
+pub mod rank;
 pub mod record;
 pub mod source;
 
