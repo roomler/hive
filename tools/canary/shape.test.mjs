@@ -349,12 +349,21 @@ test("every fixture of the adapter in this checkout reads into shapes, and has n
   }
 });
 
-test("every surface has a base among the fixtures of the tested releases, and the base has no diff against itself", (t) => {
+// The surfaces that no tested release of the adapter has recorded in the layout of the canary,
+// `<folder>/release-<v>/<run>/`, each with what it waits for. A night reports each as a change
+// `no base` until a fixture gives it one, which takes the surface off this list.
+const NO_BASE_YET = {
+  transcript: "the one fixture of a transcript, of release 2.1.332, lies in transcripts/first-session, outside the layout",
+  telemetry: "the adapter holds no fixture of telemetry",
+};
+
+test("every surface but those that wait for a fixture has a base among the fixtures of the tested releases, and the base has no diff against itself", (t) => {
   const file = path.join(checkout, TESTED_FILE);
-  if (!fs.existsSync(file)) return t.skip("the tested file of the adapter is B12's, and lands with its change under the contract-change ticket of D10");
+  if (!fs.existsSync(file)) return t.skip("the tested file of the adapter is B12's, and lands in its name");
   const lines = testedOf(fs.readFileSync(file, "utf8"));
   const bases = basesOf(checkout, lines);
   for (const [surface, base] of bases) {
+    if (base === null && Object.hasOwn(NO_BASE_YET, surface)) continue;
     assert.ok(base !== null, `no tested release holds fixtures of ${surface} in the layout <folder>/release-<v>/<run>/, so a night's ${surface} has no base`);
     // Each run of the base reads as a part of the whole, and the run of the canary as all of it.
     for (const run of base.runs) {

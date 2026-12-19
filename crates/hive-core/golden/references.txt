@@ -339,3 +339,12 @@ session.given /on(started)/permission_mode ExternalId label
 session.given /on(started)/servers/# ExternalId label
 session.given /on(started)/skills/# ExternalId definition of a skill, by the name under which its harness knows it
 session.given /on(started)/tools/# ExternalId join tool.called /tool
+run.defined /definitions/#(prices)/origin(project)/project ProjectId
+run.defined /definitions/#(prices)/version ExternalId label
+run.defined /definitions/#(project)/origin(project)/project ProjectId
+run.defined /definitions/#(project)/version ExternalId label
+run.defined /definitions/#(role)/origin(project)/project ProjectId
+run.defined /definitions/#(role)/role RoleName definition of a role
+run.defined /definitions/#(role)/version ExternalId label
+run.defined /definitions/#(router)/origin(project)/project ProjectId
+run.defined /definitions/#(router)/version ExternalId label

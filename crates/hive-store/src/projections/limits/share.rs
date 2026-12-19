@@ -288,6 +288,7 @@ mod tests {
             Reading {
                 limit,
                 source: rank(&Source::try_from(source.to_owned()).expect("a source")),
+                of_status: false,
             },
         )
     }
@@ -626,6 +627,7 @@ mod tests {
                     ..limit(&one, &five, 1_000, None)
                 },
                 source: rank(&Source::StatusLine),
+                of_status: false,
             },
         )];
         let first = Weighed {

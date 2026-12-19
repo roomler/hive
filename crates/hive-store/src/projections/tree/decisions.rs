@@ -14,7 +14,7 @@
 //! its id: a decision in place of a decision, and a text that is no decision that this build reads
 //! takes the decision out.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hive_core::event::placement::Decided;
 use hive_core::event::{Data, Kind, ReadEvent, placement};
@@ -63,6 +63,17 @@ impl Decisions {
     /// The decision of an event, where the event is one.
     pub fn get(&self, id: Uuid) -> Option<&Decision> {
         self.by_id.get(&id)
+    }
+
+    /// How many decisions it holds.
+    pub fn held(&self) -> usize {
+        self.by_id.len()
+    }
+
+    /// Forgets every decision for a session of a group that folds (`super::fold`).
+    pub(super) fn forget_sessions(&mut self, sessions: &BTreeSet<SessionId>) {
+        self.by_id
+            .retain(|_, decision| !sessions.contains(&decision.session));
     }
 
     /// Takes the event of a stored text, where it is a decision that names a session.

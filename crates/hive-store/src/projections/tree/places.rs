@@ -28,6 +28,12 @@
 //! order in which they came and never on the time of a record, which is the time at which Hive
 //! first met a folder and so follows the order in which the inputs arrived. A workspace that no
 //! record names has no place, and the tree shows it by its own id.
+//!
+//! The records are the world, and stay whatever folds. The starts of the sessions are not: a
+//! group of runs that folds (`crate::log::fold`) takes the starts of its sessions with it, and
+//! the places keep, for each workspace, the earliest start among the sessions that folded
+//! ([`Places::fold_start`]). So a place shows as before the fold, and the places hold one start
+//! for each workspace beside the starts that stand.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -89,6 +95,9 @@ pub struct Places {
     /// The starts of the sessions at each workspace, by their times and then by the ids of the
     /// sessions, as the tree holds them: the start that stands of each session.
     starts: BTreeMap<WorkspaceId, BTreeSet<(Timestamp, SessionId)>>,
+    /// The earliest start at each workspace among the sessions that folded, which shows a place as
+    /// the start itself did.
+    folded: BTreeMap<WorkspaceId, (Timestamp, SessionId)>,
 }
 
 impl Places {
@@ -155,6 +164,25 @@ impl Places {
         }
     }
 
+    /// Drops the start of a session that folds, and keeps it where it is the earliest start at
+    /// its workspace that folded. A start that comes back with its session is taken again, and
+    /// shows the place as the start kept does. A start that a session that came back takes in
+    /// place of its start stays kept, so the place shows by the earlier of the two.
+    pub fn fold_start(&mut self, workspace: WorkspaceId, at: Timestamp, session: SessionId) {
+        self.drop_start(workspace, at, session);
+        let kept = self.folded.entry(workspace).or_insert((at, session));
+        *kept = (*kept).min((at, session));
+    }
+
+    /// How many entries the places hold: each record, each link, each start and each start kept
+    /// of a session that folded.
+    pub fn held(&self) -> usize {
+        let records: usize = self.records.values().map(BTreeMap::len).sum();
+        let linked: usize = self.linked.values().map(BTreeSet::len).sum();
+        let starts: usize = self.starts.values().map(BTreeSet::len).sum();
+        records + linked + starts + self.folded.len()
+    }
+
     /// Whether a record of the workspace came.
     pub fn recorded(&self, workspace: WorkspaceId) -> bool {
         self.records.contains_key(&workspace)
@@ -184,6 +212,21 @@ impl Places {
         self.records.clear();
         self.linked.clear();
         self.starts.clear();
+        self.folded.clear();
+    }
+
+    /// The earliest start at a workspace, of a session that stands or of one that folded.
+    fn first(&self, workspace: WorkspaceId) -> Option<(Timestamp, SessionId)> {
+        let standing = self
+            .starts
+            .get(&workspace)
+            .and_then(BTreeSet::first)
+            .copied();
+        let folded = self.folded.get(&workspace).copied();
+        match (standing, folded) {
+            (Some(standing), Some(folded)) => Some(standing.min(folded)),
+            (standing, folded) => standing.or(folded),
+        }
     }
 
     /// The workspaces of the place of a workspace: every workspace that a chain of links of one
@@ -218,12 +261,12 @@ impl Places {
             .collect();
         records.sort_by_cached_key(|record| {
             let workspace = record.recorded.workspace;
-            let first = self.starts.get(&workspace).and_then(BTreeSet::first);
+            let first = self.first(workspace);
             let says =
                 |folder: &Option<Folder>| folder.as_ref().map(|folder| folder.as_str().to_owned());
             let recorded = &record.recorded;
             (
-                (first.is_none(), first.copied(), workspace),
+                (first.is_none(), first, workspace),
                 [
                     says(&recorded.resolved),
                     says(&recorded.source),

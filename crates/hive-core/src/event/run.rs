@@ -1,4 +1,4 @@
-//! The run family: a run started, a run ended.
+//! The run family: a run started, the definitions that it took, a run ended.
 //!
 //! The envelope's run is the run the event is about. The time a run started or ended is the
 //! envelope's time, and who started it is the envelope's actor. A run starts at its trigger. The
@@ -13,10 +13,11 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{Depth, EventError, EventFields, Keying, Kind, Version, Who};
+use super::{Depth, EventError, EventFields, Keying, Kind, Source, Version, Who};
 use crate::actor::Actor;
 use crate::id::{ExternalId, LoopId, PersonId, ProjectId, RunId};
-use crate::name::RunName;
+use crate::name::{RoleName, RunName};
+use crate::plan::DefinitionVersion;
 use crate::spine::{Run, RunFields, RunOutcome, Shape, StepInstance, Trigger};
 
 /// `run.started`: a trigger fired and a run began, before its plan and before the first agent of
@@ -156,10 +157,138 @@ impl Kind for Ended {
     }
 }
 
+/// `run.defined`: the version of each definition that stood for a run when Hive opened it, of the
+/// kinds project, router, role and prices (`docs/concepts/project.md`, the sketch).
+///
+/// They are the definitions of the snapshot of the definition files by which Hive filed the run,
+/// under the project that its `run.started` names. For a run that a hook opened, that is the
+/// snapshot that stood at its start; for a run that an import opened after the fact, it is the one
+/// that stood at the import, as for the run's project. A file that changes while the run goes on
+/// leaves the run on the version named here, and a run that opens after the change names the new
+/// one.
+///
+/// The list names every file of the four kinds that the snapshot holds with a version and that
+/// comes from Hive, from the installation, or from a root of the run's project or of a project
+/// above it in the project tree. A file that no longer loads is named with the version that it
+/// last loaded with, which is what the snapshot keeps and the run reads. A file that never loaded
+/// has no version and is not named, and neither is a kind of which those roots hold no file: a
+/// definition that is absent is not named, and the list says that none stood by leaving it out.
+/// Two checkouts of one project may give two versions of one file, and each is named. The list
+/// has no upper bound, and it may be empty. It names no file by its path and no place of a
+/// machine: the kind, the origin and the name of a role name the file.
+///
+/// Only Hive writes it, with no actor and with a made id, once for each run, in the batch that
+/// holds the run's start, right after `run.started`, at the time of the run's start, so that a
+/// crash never leaves the start without it. A later
+/// kind of definition whose files a run stands on, such as a swarm or a workflow, joins the list as
+/// a new variant of [`Definition`], in a new version of this kind. Serialised as
+/// `{"definitions":[{"kind":"router","origin":{"kind":"shipped"},"version":"sha256:..."},{"kind":"role","origin":{"kind":"project","project":"<id>"},"role":"reviewer","version":"sha256:..."}]}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Defined {
+    /// The definitions, in the order of [`Definition`], each once.
+    pub definitions: Vec<Definition>,
+}
+
+impl Kind for Defined {
+    const NAME: &'static str = "run.defined";
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = (Depth::Run, Depth::Run);
+    const WHO: Who = Who::Absent;
+    const KEYING: Keying = Keying::Unkeyed;
+
+    /// Only Hive writes it, and it names its definitions in their order, each once
+    /// ([`EventError::Defined`]).
+    fn check(&self, event: &EventFields) -> Result<(), EventError> {
+        let in_order = self.definitions.windows(2).all(|pair| pair[0] < pair[1]);
+        if event.source != Source::Hive || !in_order {
+            return Err(EventError::Defined);
+        }
+        Ok(())
+    }
+}
+
+/// One definition that stood for a run: its kind, where its file comes from, the name of a role,
+/// and the version of the file. A leaf type of `run.defined`.
+///
+/// The project, the router and the prices have one file in a root, `project.toml`,
+/// `router.toml` and `prices.toml`, so the kind and the origin name the file. A role is named by
+/// its name, the stem of its file `roles/<name>.md`. The version is the version of the file, as
+/// the registry of the definition files gives it, `sha256:` and the hash of its text, and opaque
+/// here as everywhere ([`DefinitionVersion`]).
+///
+/// The order of a list of them is by kind, in the order project, router, role, prices; then by
+/// origin, in the order of [`DefinitionOrigin`]; then a role by its name; then by version. It is
+/// the order of the type. Serialised with its kind:
+/// `{"kind":"project","origin":{"kind":"project","project":"<id>"},"version":"sha256:..."}`, or
+/// `{"kind":"role","origin":{"kind":"installation"},"role":"reviewer","version":"sha256:..."}`.
+#[derive(
+    Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Definition {
+    /// The file of a project, which declares it.
+    Project {
+        /// Where the file comes from.
+        origin: DefinitionOrigin,
+        /// The version of the file.
+        version: DefinitionVersion,
+    },
+    /// The rules of the router, its default and its tiers.
+    Router {
+        /// Where the file comes from.
+        origin: DefinitionOrigin,
+        /// The version of the file.
+        version: DefinitionVersion,
+    },
+    /// A role.
+    Role {
+        /// Where the file comes from.
+        origin: DefinitionOrigin,
+        /// The role, by its name.
+        role: RoleName,
+        /// The version of the file.
+        version: DefinitionVersion,
+    },
+    /// The price table.
+    Prices {
+        /// Where the file comes from.
+        origin: DefinitionOrigin,
+        /// The version of the file.
+        version: DefinitionVersion,
+    },
+}
+
+/// Where the file of a definition comes from: Hive ships it, the installation keeps it in the
+/// home, or a project keeps it in a root of its own, a checkout of its repository or its folder in
+/// the home. A leaf type of `run.defined`, in this order.
+///
+/// Serialised with its kind: `{"kind":"shipped"}`, `{"kind":"installation"}` or
+/// `{"kind":"project","project":"<id>"}`. A kind without fields is an empty struct variant, so that
+/// it refuses an unknown field as the other does.
+#[derive(
+    Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DefinitionOrigin {
+    /// A file that Hive ships, built into the binary.
+    Shipped {},
+    /// A file of the installation's own, in the home.
+    Installation {},
+    /// A file of a root of a project.
+    Project {
+        /// The project, which the project file of the same root declares.
+        project: ProjectId,
+    },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::tests::{AGENT, EVENT, NODE, OTHER, PERSON, RUN, read, round_trip, text};
+    use crate::event::Data;
+    use crate::event::tests::{
+        AGENT, EVENT, NODE, OTHER, PERSON, RUN, made, read, round_trip, text,
+    };
     use crate::spine::SpineError;
 
     const STEP: &str = r#"{"step":"split","visit":1,"item":[2]}"#;
@@ -331,6 +460,166 @@ mod tests {
             for actor in [PERSON, RULE, agent.as_str(), schedule, "null"] {
                 assert_eq!(ended(outcome, actor), Ok(()), "{outcome} {actor}");
             }
+        }
+    }
+
+    /// The version of a file of one text, and of the text after a change, which comes after it in
+    /// the order of versions.
+    const BEFORE: &str = "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+    const AFTER: &str = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    /// A definition of this kind, from this origin, with this version, and for a role this name.
+    fn file(kind: &str, origin: &str, role: Option<&str>, version: &str) -> String {
+        let role = role.map_or_else(String::new, |role| format!(r#","role":"{role}""#));
+        format!(r#"{{"kind":"{kind}","origin":{origin}{role},"version":"{version}"}}"#)
+    }
+
+    /// The origin of a file of the project `OTHER`.
+    fn of_project() -> String {
+        format!(r#"{{"kind":"project","project":"{OTHER}"}}"#)
+    }
+
+    const SHIPPED: &str = r#"{"kind":"shipped"}"#;
+    const INSTALLATION: &str = r#"{"kind":"installation"}"#;
+
+    /// The text of a record of these definitions with this actor and depth, from the source
+    /// `hive`.
+    fn by_hive(definitions: &[String], actor: &str, depth: Depth) -> String {
+        let data = format!(r#"{{"definitions":[{}]}}"#, definitions.join(","));
+        text(EVENT, "run.defined", &data, actor, depth)
+            .replace(r#""source":"hook""#, r#""source":"hive""#)
+    }
+
+    /// A record of these definitions as Hive writes it: in the run, by nobody.
+    fn defined(definitions: &[String]) -> String {
+        by_hive(definitions, "null", Depth::Run)
+    }
+
+    /// Every kind from every origin that a file of it comes from, in the order of the list: two
+    /// checkouts of one project that give two versions of its file, and a role of one name from
+    /// the installation and from the project.
+    fn every_file() -> Vec<String> {
+        let project = of_project();
+        vec![
+            file("project", &project, None, BEFORE),
+            file("project", &project, None, AFTER),
+            file("router", SHIPPED, None, AFTER),
+            file("router", INSTALLATION, None, BEFORE),
+            file("router", &project, None, BEFORE),
+            file("role", INSTALLATION, Some("reviewer"), BEFORE),
+            file("role", &project, Some("planner"), AFTER),
+            file("role", &project, Some("reviewer"), BEFORE),
+            file("prices", SHIPPED, None, BEFORE),
+            file("prices", INSTALLATION, None, AFTER),
+        ]
+    }
+
+    /// A run names each definition that stood for it by its kind, its origin, the name of a role
+    /// and its version, in their order, and Hive writes the record in the run, by nobody, with a
+    /// made id. A run for which none stood names none.
+    #[test]
+    fn a_run_names_the_versions_of_the_definitions_that_it_took() {
+        let event = round_trip(&defined(&every_file()));
+        let Data::RunDefined(record) = &event.data else {
+            panic!("a record of the definitions of a run: {event:?}");
+        };
+        assert_eq!(record.definitions.len(), 10);
+        let project = ProjectId::try_from(OTHER.to_owned()).unwrap();
+        assert_eq!(
+            record.definitions[7],
+            Definition::Role {
+                origin: DefinitionOrigin::Project { project },
+                role: "reviewer".parse().unwrap(),
+                version: DefinitionVersion::new(BEFORE.to_owned().try_into().unwrap()),
+            }
+        );
+        assert_eq!(event.data.keying(), Keying::Unkeyed);
+        assert!(made(&defined(&every_file())).is_ok());
+        round_trip(&defined(&[]));
+    }
+
+    /// The order of a list is the order of the type: by kind, project, router, role, prices; then
+    /// by origin, shipped, installation, a project; then a role by its name; then by version.
+    #[test]
+    fn the_order_of_the_definitions_is_kind_origin_role_and_version() {
+        let mut sorted = every_file();
+        let read = |definitions: &[String]| read(&defined(definitions)).map(|_| ());
+        assert_eq!(read(&sorted), Ok(()));
+        for at in 0..sorted.len() - 1 {
+            let mut swapped = sorted.clone();
+            swapped.swap(at, at + 1);
+            assert_eq!(
+                read(&swapped),
+                Err(EventError::Defined),
+                "run.defined with the definition {} before {} is read. A record names its definitions in the order of Definition, by kind, origin, the name of a role and version: hold that in Defined::check in src/event/run.rs and refuse a breach with EventError::Defined",
+                swapped[at],
+                swapped[at + 1]
+            );
+        }
+        let twice = sorted.remove(3);
+        sorted.insert(3, twice.clone());
+        sorted.insert(3, twice);
+        assert_eq!(
+            read(&sorted),
+            Err(EventError::Defined),
+            "run.defined that names one definition twice is read: refuse it in Defined::check with EventError::Defined"
+        );
+    }
+
+    /// Only Hive records the definitions of a run, in the run and by nobody.
+    #[test]
+    fn only_hive_records_the_definitions_of_a_run() {
+        let hive = defined(&every_file());
+        for source in ["hook", "telemetry", "transcript_import", "status_line"] {
+            let other = hive.replace(r#""source":"hive""#, &format!(r#""source":"{source}""#));
+            assert_eq!(
+                read(&other).map(|_| ()),
+                Err(EventError::Defined),
+                "run.defined from the source {source} is read. Only Hive knows the definitions of a run: refuse another source in Defined::check in src/event/run.rs with EventError::Defined"
+            );
+        }
+        let files = every_file();
+        assert_eq!(
+            read(&by_hive(&files, PERSON, Depth::Run)).map(|_| ()),
+            Err(EventError::Actor)
+        );
+        assert_eq!(
+            read(&by_hive(&files, "null", Depth::Agent)).map(|_| ()),
+            Err(EventError::TooDeep)
+        );
+        assert_eq!(
+            read(&by_hive(&files, "null", Depth::Installation)).map(|_| ()),
+            Err(EventError::TooShallow)
+        );
+    }
+
+    /// A definition holds the fields of its kind and no other: a role and only a role names its
+    /// name, and only the origin of a project names the project.
+    #[test]
+    fn a_definition_holds_the_fields_of_its_kind() {
+        let project = of_project();
+        for broken in [
+            file("role", INSTALLATION, None, BEFORE),
+            file("router", INSTALLATION, Some("reviewer"), BEFORE),
+            file("project", r#"{"kind":"project"}"#, None, BEFORE),
+            file(
+                "project",
+                &format!(r#"{{"kind":"shipped","project":"{OTHER}"}}"#),
+                None,
+                BEFORE,
+            ),
+            file("workflow", &project, None, BEFORE),
+            file("prices", r#"{"kind":"home"}"#, None, BEFORE),
+            file("prices", SHIPPED, None, ""),
+            format!(r#"{{"kind":"prices","origin":{SHIPPED}}}"#),
+        ] {
+            assert!(
+                matches!(
+                    read(&defined(core::slice::from_ref(&broken))),
+                    Err(EventError::Data { .. })
+                ),
+                "{broken}"
+            );
         }
     }
 }

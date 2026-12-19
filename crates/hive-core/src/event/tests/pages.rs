@@ -1008,6 +1008,33 @@ const LISTS: &[List] = &[
     },
     List {
         page: "docs/concepts/event.md",
+        place: "the row of run, column Carries",
+        form: Form::Text("each of the kind `project`, `router`, `role` or `prices`, with its"),
+        words: &[
+            ("`project`", "project"),
+            ("`router`", "router"),
+            ("`role`", "role"),
+            ("`prices`", "prices"),
+        ],
+        of: "Definition",
+        values: values::<crate::event::run::Definition>,
+    },
+    List {
+        page: "docs/concepts/event.md",
+        place: "the row of run, column Carries",
+        form: Form::Text(
+            "with its `origin`: `shipped` with Hive, the `installation`'s own, or a root of a `project`, the run's",
+        ),
+        words: &[
+            ("`shipped`", "shipped"),
+            ("`installation`", "installation"),
+            ("a root of a `project`", "project"),
+        ],
+        of: "DefinitionOrigin",
+        values: values::<crate::event::run::DefinitionOrigin>,
+    },
+    List {
+        page: "docs/concepts/event.md",
         place: "the row of route, column Carries",
         form: Form::Text(
             "what each of its `parts` answered: `up`, `down`, or `no_answer` where it did not answer in time",

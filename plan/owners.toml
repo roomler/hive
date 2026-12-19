@@ -130,6 +130,10 @@ rule = "The snapshots of the logs of the test kit, which the tests of three bloc
 paths = ["crates/hive/fixtures/cli/*", "crates/hive/fixtures/tui/*", "crates/hive-analyse/fixtures/detect/*/findings.txt"]
 
 [[shared]]
+rule = "The list of the sketches of the docs, which the test of B11 holds for every sketch of a definition on the concept pages and in the examples, with what came of it. It is written by `HIVE_SNAPSHOT=write cargo test -p hive-registry --test sketches`, and never by hand. A change that adds, changes or removes a sketch on a page writes it again, and so does B11 where what its test lists changes. The test and the rest of the crate stay B11's own."
+paths = ["crates/hive-registry/tests/sketches.txt"]
+
+[[shared]]
 rule = "The design. A block corrects the pages of what it built: an open question it settled, a sketch whose syntax it fixed. The tables between generated markers are written by `node plan/render.mjs`. The page of the coverage ledger, `docs/testing/ledger.md`, is written whole by `node tools/ledger/ledger.mjs write`, in every change that adds a thing which it lists."
 paths = ["docs/**", "README.md", "GLOSSARY.md"]
 
@@ -304,6 +308,7 @@ B14 = [
   "crates/hive/src/daemon/**",
   "crates/hive/tests/daemon/**",
   "crates/hive/tests/server/**",
+  "crates/hive/tests/timers.rs",
 ]
 
 # The commands of the binary are under crates/hive/src/cli/. A command that a task of a block names is

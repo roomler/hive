@@ -11,6 +11,8 @@
 //                            of this checkout is then taken as the map of the branch
 //       --base-map <file>    with --changes: the map of the branch, where this checkout holds the
 //                            change. It is needed for a change that adds new ground to its block
+//       --files <folder>     with --changes: the folder that holds the files of the change, as the
+//                            top folder of the repository. Default: this checkout
 //   lint                 check the map itself against the plan and the tree, and the manifests of the
 //                        crates against the rule for their lines
 //   who <path>...        say who owns each path
@@ -273,7 +275,7 @@ function filesOf(cwd) {
 
 function check(p, args) {
   const valueOf = (flag) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : null);
-  const flags = ["--base", "--head", "--changes", "--base-map"];
+  const flags = ["--base", "--head", "--changes", "--base-map", "--files"];
   let block = args.find((a, i) => !a.startsWith("--") && !flags.includes(args[i - 1]));
   if (!block) {
     const branch = runGit(root, ["rev-parse", "--abbrev-ref", "HEAD"]).trim();
@@ -287,13 +289,15 @@ function check(p, args) {
   // Two maps: see `judge`. The map of the branch, as it stands now, decides, and the map as the
   // change leaves it says what the change adds. Git gives the change and both maps. For a change
   // that is handed over as text, the change has the map and the files of this checkout, and the
-  // branch has the same map unless --base-map names another.
+  // branch has the same map unless --base-map names another. The files that it looks into are those
+  // of this checkout, unless --files names another folder.
   if (!from) return withMerge(root, { base: valueOf("--base"), head: valueOf("--head") }, (m) => report(p, block, m));
   const head = p.owners;
   const tip = valueOf("--base-map") ? parseMap(fs.readFileSync(valueOf("--base-map"), "utf8")) : head;
+  const files = valueOf("--files") ?? root;
   const read = (f) => {
     try {
-      return fs.readFileSync(path.join(root, f), "utf8");
+      return fs.readFileSync(path.join(files, f), "utf8");
     } catch {
       return null;
     }

@@ -232,6 +232,15 @@
 //! module doc of `hub.rs`, A fold that fails), so that they follow the log again within a tick
 //! where no hook comes.
 //!
+//! The scheduler of the timers and of Hive's own jobs looks on the clock on a tick of its own
+//! (`look_on_the_clock`, the module doc of `hub.rs`, The scheduler). The start opens it over the
+//! home once the projections follow the log, with the seams of the jobs that no block has joined
+//! yet (`scheduler::NotJoined`). The tick waits until the next timer is due, never more than
+//! `LOOK_EVERY`, then looks: the batches of the look go to the writer, and each answer of the
+//! writer goes back to the scheduler, and each ask of a job runs on a task of its own, on a thread
+//! that may block, whose answer ends its firing. A seam that panicked fails its firing. A home
+//! without `jobs.toml` sets no timer, so its tick writes nothing.
+//!
 //! When the registry names its next scan, by the clock of the daemon, a task on the runtime scans
 //! the definition files on a thread that may block, and the hub takes what changed
 //! (`Hub::defined`, `Hub::declare`). Where the price table changed, the projections are rebuilt
@@ -342,6 +351,8 @@ use hive_claude::adapter::{ClaudeCode, HARNESS};
 use hive_core::actor::Actor;
 use hive_core::clock::{Clock, Entropy, draw};
 use hive_core::time::Timestamp;
+use hive_orch::timers::drive::{Answer as JobAnswer, Outside};
+use hive_orch::timers::plan::LOOK_EVERY;
 use hive_registry::file::Disk as FilesOnDisk;
 use hive_store::contract::{Reader, Store, StoreError};
 use hive_store::ingest::Ingest;
@@ -361,7 +372,8 @@ use super::home::{
 };
 use super::hook_key::{self, Keys};
 use super::hub::{
-    Given, HOOK_MOST, Hub, Kept as JobKept, NotWritten, Parts, Rebuild, Request, Served, Waiting,
+    Given, HOOK_MOST, Hub, Kept as JobKept, Looking, NotWritten, Parts, Rebuild, Request, Served,
+    Waiting,
 };
 use super::ids;
 use super::keep::QUEUE_OF_JOBS;
@@ -379,6 +391,7 @@ use super::stamp::{SEED_BYTES, STAMP, Stamp};
 use super::taken::Taken;
 use super::telemetry::TELEMETRY_MOST;
 use super::ui;
+use crate::scheduler::{self, NotJoined, Seams};
 
 /// How long the daemon waits on a client, and how often it looks at its spool, by numbers of its
 /// own (the module doc, The serving and The stop). The contract binds no server to them.
@@ -739,6 +752,8 @@ fn start_from(
         said.say(line);
     }
     hub.record_ends(ends);
+    // The scheduler, over the book that the projections read (the module doc, The serving).
+    hub.schedule(&config.home, started_at, Arc::new(NotJoined));
     // A session that starts below a checkout has the registry add the checkout before its run is
     // filed (`defined.rs`, A checkout that a session starts in).
     if let Some(watching) = &watching {
@@ -1039,7 +1054,7 @@ pub fn serve_within(
     } = started;
     // The record of the hooks taken, which the stop closes before it lets go of the lock.
     let takes = hub.lock().unwrap_or_else(PoisonError::into_inner).takes();
-    let mut parts = match started_parts(&home, &diagnostics, port, &hub) {
+    let mut parts = match started_parts(&home, &diagnostics, &hub) {
         Ok(parts) => parts,
         Err(error) => {
             let _ = remove_api_file(&home);
@@ -1097,6 +1112,7 @@ pub fn serve_within(
                 )),
             }
             runtime.spawn(close_on_the_tick(Arc::clone(&hub)));
+            runtime.spawn(look_on_the_clock(Arc::clone(&hub)));
             if let Some(watching) = watching {
                 runtime.spawn(scan_on_the_clock(
                     watching,
@@ -2162,6 +2178,50 @@ async fn close_on_the_tick(hub: Arc<Mutex<Hub<SqliteStore>>>) {
     }
 }
 
+/// The tick of the scheduler: it waits until the next timer is due, never more than
+/// `LOOK_EVERY`, and looks on the clock; each batch of the look is waited for outside the lock of
+/// the hub, in its order, and its answer goes back to the scheduler, and each ask of a job runs on
+/// a task of its own (the module doc, The serving). It runs until the runtime of the serving ends.
+async fn look_on_the_clock(hub: Arc<Mutex<Hub<SqliteStore>>>) {
+    loop {
+        let wait = on_the_hub(&hub, |hub| hub.schedule_wait())
+            .await
+            .unwrap_or(LOOK_EVERY);
+        Deadline::after(wait).await;
+        let Some(Looking {
+            waits,
+            outside,
+            seams,
+        }) = on_the_hub(&hub, Hub::look_on_the_clock).await
+        else {
+            continue;
+        };
+        for waiting in waits {
+            let kept = waiting.kept().await;
+            let _ = on_the_hub(&hub, move |hub| hub.timers_written(kept)).await;
+        }
+        for firing in outside {
+            tokio::spawn(asked(Arc::clone(&hub), firing, Arc::clone(&seams)));
+        }
+    }
+}
+
+/// Answers what the job of a firing asks through its seam, on a thread that may block, ends the
+/// firing with the answer, and gives the scheduler what the writer answered of its batch. A seam
+/// that panicked fails the firing, so that its timer does not stay in flight.
+async fn asked(hub: Arc<Mutex<Hub<SqliteStore>>>, firing: Outside, seams: Arc<dyn Seams>) {
+    let ask = firing.ask.clone();
+    let answer = tokio::task::spawn_blocking(move || scheduler::answer(&ask, seams.as_ref()))
+        .await
+        .unwrap_or_else(|_| JobAnswer::Failed("the seam of the job panicked".to_owned()));
+    if let Some(Some(waiting)) =
+        on_the_hub(&hub, move |hub| hub.fired_outside(firing, answer)).await
+    {
+        let kept = waiting.kept().await;
+        let _ = on_the_hub(&hub, move |hub| hub.timers_written(kept)).await;
+    }
+}
+
 /// The scans of the definition files: when the registry names its next scan, by the clock of the
 /// daemon, the files are scanned on a thread that may block, and where anything changed the hub
 /// takes what they define now, and the daemon says how many files changed (the module doc, The
@@ -2217,13 +2277,11 @@ fn drained_line(home: &Path, drained: Result<&Drained, &io::Error>) -> Option<St
 }
 
 /// Starts the parts of the daemon (`parts.rs`) in the order of their list, each given the writer
-/// of the store through `hub`, the clock of the hub, the port on which the daemon serves and the
-/// log as `hub` lends it. A part that does not start stops those that started before it, in the
-/// reverse order, and its error ends the start.
+/// of the store through `hub` and the clock of the hub. A part that does not start stops those
+/// that started before it, in the reverse order, and its error ends the start.
 fn started_parts(
     home: &Path,
     diagnostics: &Diagnostics,
-    port: u16,
     hub: &Arc<Mutex<Hub<SqliteStore>>>,
 ) -> io::Result<Vec<Box<dyn Part>>> {
     let writer: Arc<dyn Write> = Arc::new(Through(Arc::clone(hub)));
@@ -2233,8 +2291,6 @@ fn started_parts(
         diagnostics,
         writer: &writer,
         clock: &clock,
-        port,
-        log: &**hub,
     };
     let mut started: Vec<Box<dyn Part>> = Vec::new();
     for mut part in parts::parts() {

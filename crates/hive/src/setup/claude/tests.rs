@@ -1518,6 +1518,88 @@ fn setup_writes_again_a_profile_whose_key_differs_and_not_one_whose_bytes_alone_
     );
 }
 
+/// Setup writes a profile of the form again where its hooks name the port and the key of now but
+/// a point that a rule can close holds one of Hive's hooks of the type `http`, as a setup before
+/// such points stayed the command wrote it, and then it holds the command there and is not written
+/// again by the next setup.
+#[test]
+fn setup_writes_again_a_profile_of_an_older_setup_whose_closable_points_hold_http_hooks() {
+    use hive_claude::hooks::point::HookPoint;
+
+    let place = Place::new("setup-closable-http");
+    std::fs::write(place.settings(), SETTINGS).unwrap();
+    let daemon = FakeDaemon::new();
+    let words = ["--config-dir", place.profile.to_str().unwrap(), "--http"];
+    let (code, _, errors) = place.run_with(&words, &OsFiles, &daemon);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    let closable: BTreeSet<HookPoint> = HookPoint::READ
+        .iter()
+        .copied()
+        .filter(|point| point.closable())
+        .collect();
+    assert!(!closable.is_empty());
+    let set_up = read(&place.settings());
+    assert_eq!(
+        entries::http_closable(&set_up),
+        Some(BTreeSet::new()),
+        "setup of today writes no hook of the type http at a closable point"
+    );
+    // The layout of an older setup: Hive's hook of the type http at every point that a rule can
+    // close, in the file and in the record, with the address and the key of now.
+    let mut older: serde_json::Value = serde_json::from_slice(&set_up).unwrap();
+    let http = older["hooks"]["PostToolUse"][0]["hooks"][0].clone();
+    assert_eq!(http["type"], "http", "{http}");
+    for point in &closable {
+        for group in older["hooks"][point.name()].as_array_mut().unwrap() {
+            for handler in group["hooks"].as_array_mut().unwrap() {
+                if entries::is_hive_handler(handler) {
+                    *handler = http.clone();
+                }
+            }
+        }
+    }
+    let older = serde_json::to_vec_pretty(&older).unwrap();
+    assert_eq!(entries::http_closable(&older), Some(closable));
+    assert_eq!(entries::http_named(&older), entries::http_named(&set_up));
+    std::fs::write(place.settings(), &older).unwrap();
+    let record = record_folder(&place.home, &place.key());
+    std::fs::write(record.join("after.json"), &older).unwrap();
+
+    let other = place.root.join("another profile");
+    std::fs::create_dir_all(&other).unwrap();
+    let words = ["--config-dir", other.to_str().unwrap(), "--http"];
+    let (code, output, errors) = place.run_with(&words, &OsFiles, &daemon);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    let line = output
+        .lines()
+        .find(|line| line.starts_with(&place.settings().display().to_string()))
+        .unwrap_or_else(|| {
+            panic!(
+                "the profile of an older setup is written again: look at rewrite in crates/hive/src/setup/claude/mod.rs: {output}"
+            )
+        });
+    assert!(line.contains("written again as commands"), "{line}");
+    assert!(!line.contains("turn the key"), "{line}");
+    let rewritten = read(&place.settings());
+    assert_eq!(
+        entries::http_closable(&rewritten),
+        Some(BTreeSet::new()),
+        "the closable points hold the command"
+    );
+    assert_eq!(rewritten, set_up, "the file is as setup of today writes it");
+
+    let third = place.root.join("a third profile");
+    std::fs::create_dir_all(&third).unwrap();
+    let words = ["--config-dir", third.to_str().unwrap(), "--http"];
+    let (code, output, errors) = place.run_with(&words, &OsFiles, &daemon);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    assert!(
+        !output.contains("written again"),
+        "a profile written again is not written again by the next setup: {output}"
+    );
+    assert_eq!(read(&place.settings()), set_up);
+}
+
 /// The files of the system, but that the system refuses to put the rights of a file back.
 struct Refusing;
 

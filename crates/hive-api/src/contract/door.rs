@@ -1415,15 +1415,15 @@ mod tests {
     }
 
     #[test]
-    fn the_codes_take_the_token_of_the_api_file_and_never_a_page() {
+    fn the_codes_and_the_commands_of_the_vault_take_the_token_of_the_api_file_and_never_a_page() {
         let (door, page) = door();
         let own = format!("127.0.0.1:{PORT}");
-        let ask = |credential: &Token| {
+        let ask_at = |path: &str, credential: &Token| {
             let bearer = format!("Bearer {}", credential.as_str());
             let headers = [("Host", own.as_str()), ("Authorization", bearer.as_str())];
             let asked = Asked {
                 method: "POST",
-                path: "/v1/codes",
+                path,
                 headers: &headers,
             };
             admit(&door, &asked).map(|passed| match passed.reach() {
@@ -1431,6 +1431,17 @@ mod tests {
                 _ => None,
             })
         };
+        let ask = |credential: &Token| ask_at("/v1/codes", credential);
+        assert_eq!(
+            ask_at("/v1/secrets/vault%3Areports-db/scope", &token()),
+            Ok(Some("secrets.scope")),
+            "the token of api.json does not reach a command of the vault"
+        );
+        assert_eq!(
+            ask_at("/v1/secrets", &page),
+            Err(ErrorCode::TokenNeeded),
+            "the credential of a page reaches POST /v1/secrets: a page changes no secret, so the commands of the vault take Takes::Installation in routes.rs"
+        );
         assert_eq!(
             ask(&token()),
             Ok(Some("codes.make")),
@@ -1448,8 +1459,15 @@ mod tests {
             .collect();
         assert_eq!(
             installation,
-            ["codes.make"],
-            "the routes that take the token of api.json only are not codes.make alone"
+            [
+                "secrets.store",
+                "secrets.rotated",
+                "secrets.scope",
+                "secrets.remove",
+                "secrets.use",
+                "codes.make"
+            ],
+            "the routes that take the token of api.json only are not the commands of the vault and codes.make"
         );
     }
 

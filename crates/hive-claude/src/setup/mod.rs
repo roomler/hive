@@ -402,6 +402,33 @@ pub fn http_named(text: &[u8]) -> Option<std::collections::BTreeSet<(String, Str
     Some(named)
 }
 
+/// The points that a rule can close ([`HookPoint::closable`]) at which a settings file holds one of
+/// Hive's hooks of the type `http`, as a setup of the form `http` wrote them before such points
+/// stayed the command. A hook of that type whose daemon is down lets the call go on, so setup
+/// writes such a profile again. `None` where the file does not read as JSON.
+pub fn http_closable(text: &[u8]) -> Option<std::collections::BTreeSet<HookPoint>> {
+    let root: Value = serde_json::from_slice(text).ok()?;
+    let mut closable = std::collections::BTreeSet::new();
+    let points = root.get(HOOKS).and_then(Value::as_object);
+    for (name, groups) in points.into_iter().flatten() {
+        let Some(point) = HookPoint::named(name).filter(|point| point.closable()) else {
+            continue;
+        };
+        let mut handlers = groups
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|group| group.get("hooks").and_then(Value::as_array))
+            .flatten();
+        if handlers.any(|handler| {
+            handler.get("type").and_then(Value::as_str) == Some("http") && is_hive_handler(handler)
+        }) {
+            closable.insert(point);
+        }
+    }
+    Some(closable)
+}
+
 /// Whether a group of a point's list holds a handler of Hive's.
 fn holds_hive_handler(group: &Value) -> bool {
     group

@@ -69,8 +69,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hive_core::event::{Data, ReadEvent, Source};
-use hive_core::id::{ExternalId, NodeId, SessionId};
+use hive_core::event::{Data, Event, ReadEvent, Source};
+use hive_core::id::{ExternalId, NodeId, RunId, SessionId};
 use hive_core::needs::{NeedsYouId, NeedsYouKind};
 use hive_core::spine::{EndCause, TurnEndCause};
 use hive_core::time::{Duration, Timestamp};
@@ -202,12 +202,22 @@ pub struct Activity {
     /// The answers to each needs-you item, kept by the item whether or not its question came, so
     /// that an answer that came first moves its session once the question comes.
     answers: BTreeMap<NeedsYouId, BTreeSet<Move>>,
+    /// The answers of [`Activity::answers`] by the session that the envelope of each names, or
+    /// else its run, so that each folds with its group (`super::fold`).
+    answered: BTreeMap<Part, BTreeSet<(NeedsYouId, Move)>>,
     /// The last report of each node.
     reports: BTreeMap<NodeId, Timestamp>,
     /// The sessions that an event names.
     named: BTreeSet<SessionId>,
     /// The sessions whose start the log holds.
     started: BTreeSet<SessionId>,
+}
+
+/// What the envelope of an answer names, by which the answer folds: its session, or else its run.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(super) enum Part {
+    Session(SessionId),
+    Run(RunId),
 }
 
 /// The place of a kind among the events of one session at one time: a start before what happens
@@ -330,9 +340,76 @@ impl Activity {
     }
 
     /// The sessions that an event names and whose start the log does not hold, in the order of
-    /// their ids: the sessions whose start a hook missed, which the importer is asked for.
+    /// their ids: the sessions whose start a hook missed, which the importer is asked for. A
+    /// session of a group that folded is not among them (`super::fold`).
     pub fn unstarted(&self) -> Vec<SessionId> {
         self.named.difference(&self.started).copied().collect()
+    }
+
+    /// How many entries it holds: each move, question, answer by its item and by what its envelope
+    /// names, report of a node and session named or started.
+    pub fn held(&self) -> usize {
+        let moves: usize = self.moves.values().map(BTreeSet::len).sum();
+        let asked: usize = self.asked.values().map(BTreeSet::len).sum();
+        let answers: usize = self.answers.values().map(BTreeSet::len).sum();
+        let answered: usize = self.answered.values().map(BTreeSet::len).sum();
+        moves
+            + answered
+            + self.questions.len()
+            + asked
+            + answers
+            + self.reports.len()
+            + self.named.len()
+            + self.started.len()
+    }
+
+    /// Forgets a session of a group that folds (`super::fold`): its moves, the questions asked in
+    /// it with their answers, and that an event named it and its start came. The last report of
+    /// each node is the world, and stays.
+    pub(super) fn forget_session(&mut self, session: SessionId) {
+        self.moves.remove(&session);
+        for item in self.asked.remove(&session).into_iter().flatten() {
+            if self
+                .questions
+                .get(&item)
+                .is_some_and(|(_, _, asked)| *asked == session)
+            {
+                self.questions.remove(&item);
+            }
+            self.answers.remove(&item);
+        }
+        self.named.remove(&session);
+        self.started.remove(&session);
+    }
+
+    /// Forgets the answers whose envelope names a session or a run of a group that folds.
+    pub(super) fn forget_answers(&mut self, part: Part) {
+        for (item, moved) in self.answered.remove(&part).into_iter().flatten() {
+            drop_from(&mut self.answers, item, &moved);
+        }
+    }
+
+    /// Whether it holds anything of a session.
+    pub(super) fn holds_session(&self, session: SessionId) -> bool {
+        self.moves.contains_key(&session)
+            || self.asked.contains_key(&session)
+            || self.named.contains(&session)
+            || self.answered.contains_key(&Part::Session(session))
+    }
+
+    /// Whether it holds an answer whose envelope names a run and no session.
+    pub(super) fn holds_run(&self, run: RunId) -> bool {
+        self.answered.contains_key(&Part::Run(run))
+    }
+
+    /// Takes an answer or an expiry of an item, by the item and by what its envelope names.
+    fn answer(&mut self, item: NeedsYouId, moved: Move, event: &Event) {
+        let part = (event.session.map(Part::Session)).or(event.run.map(Part::Run));
+        if let Some(part) = part {
+            let answered = self.answered.entry(part).or_default();
+            answered.insert((item, moved.clone()));
+        }
+        self.answers.entry(item).or_default().insert(moved);
     }
 
     /// Takes the report of a node by one event: the newest time stands. An event from `hive`, and
@@ -401,12 +478,8 @@ impl Projection for Activity {
             call,
         };
         match (&event.data, event.session) {
-            (Data::NeedsYouAnswered(answered), _) => {
-                self.answers.entry(answered.item).or_default().insert(moved);
-            }
-            (Data::NeedsYouExpired(expired), _) => {
-                self.answers.entry(expired.item).or_default().insert(moved);
-            }
+            (Data::NeedsYouAnswered(answered), _) => self.answer(answered.item, moved, event),
+            (Data::NeedsYouExpired(expired), _) => self.answer(expired.item, moved, event),
             (Data::NeedsYouRaised(item), Some(session)) => {
                 self.ask(item.id, (event.at, id, session));
                 self.moves.entry(session).or_default().insert(moved);

@@ -7,9 +7,12 @@ use super::{
     id, name, shape, step_instance,
 };
 use crate::event::{agent, placement, run, session};
-use crate::id::{AccountId, AgentId, LoopId, PersonId, ProjectId, RunId, SessionId, WorkspaceId};
+use crate::id::{
+    AccountId, AgentId, ExternalId, LoopId, PersonId, ProjectId, RunId, SessionId, WorkspaceId,
+};
 use crate::name::HarnessName;
 use crate::placement::{AccountRef, Placement, PlacementFields};
+use crate::plan::DefinitionVersion;
 use crate::spine::Trigger;
 
 /// The data of any `run.started`, which may name a parent and a ticket that its trigger does not
@@ -46,6 +49,50 @@ pub fn run_started() -> impl Strategy<Value = run::Started> {
 /// The data of any `run.ended`.
 pub fn run_ended() -> impl Strategy<Value = run::Ended> {
     every().prop_map(|outcome| run::Ended { outcome })
+}
+
+/// Any version of a definition file: mostly `sha256:` and 64 lowercase hexadecimal digits, as the
+/// registry writes it, and now and then any external id, since a version is opaque.
+pub fn definition_version() -> impl Strategy<Value = DefinitionVersion> {
+    prop_oneof![
+        4 => "sha256:[0-9a-f]{64}".prop_map(|text| ExternalId::try_from(text).unwrap()),
+        1 => external_id(),
+    ]
+    .prop_map(DefinitionVersion::new)
+}
+
+/// Any origin of a definition file.
+pub fn definition_origin() -> impl Strategy<Value = run::DefinitionOrigin> {
+    prop_oneof![
+        Just(run::DefinitionOrigin::Shipped {}),
+        Just(run::DefinitionOrigin::Installation {}),
+        id(ProjectId::new).prop_map(|project| run::DefinitionOrigin::Project { project }),
+    ]
+}
+
+/// Any definition that stood for a run.
+pub fn definition() -> impl Strategy<Value = run::Definition> {
+    let file = || (definition_origin(), definition_version());
+    prop_oneof![
+        file().prop_map(|(origin, version)| run::Definition::Project { origin, version }),
+        file().prop_map(|(origin, version)| run::Definition::Router { origin, version }),
+        (file(), name()).prop_map(|((origin, version), role)| run::Definition::Role {
+            origin,
+            role,
+            version
+        }),
+        file().prop_map(|(origin, version)| run::Definition::Prices { origin, version }),
+    ]
+}
+
+/// The data of any `run.defined`: up to 12 definitions, in their order and each once, none among
+/// them now and then.
+pub fn run_defined() -> impl Strategy<Value = run::Defined> {
+    proptest::collection::vec(definition(), 0..12).prop_map(|mut definitions| {
+        definitions.sort();
+        definitions.dedup();
+        run::Defined { definitions }
+    })
 }
 
 /// Any worker as a harness names it: a session and the harness's id of the worker.

@@ -112,6 +112,7 @@ pub const COMMANDS: &[Command] = &[
     HOOK,
     statusline::COMMAND,
     crate::setup::command::COMMAND,
+    crate::selftest::COMMAND,
 ];
 
 /// `hive daemon`, which reads its words in `daemon/command.rs` (B14): its line passes them on.

@@ -82,9 +82,9 @@ impl Entropy for SystemEntropy {
 
 /// A deadline of real time, ready once its wait has passed: the one timer of the daemon. Its socket
 /// sets one for the head and the body of a request, for a close in stages, for the grace of a stop,
-/// for the tick that closes the runs whose sessions ended (the module doc of `listen.rs`), and for
-/// the next scan of the files of the registry (`defined.rs`). It runs on the timer of the runtime
-/// of tokio.
+/// for the tick that closes the runs whose sessions ended (the module doc of `listen.rs`), for the
+/// tick that looks on the clock for the scheduler (`Hub::schedule_wait`), and for the next scan of
+/// the files of the registry (`defined.rs`). It runs on the timer of the runtime of tokio.
 pub struct Deadline(Pin<Box<tokio::time::Sleep>>);
 
 impl Deadline {

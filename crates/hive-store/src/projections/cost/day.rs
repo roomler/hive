@@ -348,11 +348,12 @@ mod tests {
         #![proptest_config(config())]
 
         /// Every millisecond within two of midnight, of days drawn from the first to the last
-        /// that a time has: the day of the time in `UTC` is the date that its text begins with,
+        /// that a time has, 2000-02-29 among them (the leap day of a year that four hundred
+        /// divides): the day of the time in `UTC` is the date that its text begins with,
         /// the span of that day holds the time, and the count of days comes back.
         #[test]
         fn a_day_of_utc_is_the_day_of_the_text_of_its_time(
-            days in prop_oneof![0..=LAST_DAY, Just(0), Just(LAST_DAY)],
+            days in prop_oneof![0..=LAST_DAY, Just(0), Just(11_016), Just(LAST_DAY)],
             off in -2_i64..=2,
         ) {
             let millis = days * DAY_MS + off;

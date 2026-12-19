@@ -53,7 +53,13 @@
 //!    no input said the folder, the run is filed under the project that the home keeps,
 //!    `unfiled`. A run is filed by the node of the event that opens it: the home asks its own file
 //!    system and its own declarations about a folder of its own node alone, so a run of another
-//!    node is filed under `unfiled`. A session is never kept out for its project.
+//!    node is filed under `unfiled`. A session is never kept out for its project. Where the
+//!    declarations give the definitions that stood for a run of the project that the run is filed
+//!    under ([`Declarations::defined`]), the ingest writes their record, `run.defined`, right after
+//!    the start of the run, in the same batch, so that no run stands without it after a crash: from
+//!    the source `hive`, with a made id, at the time of the run's start, in the run and with no
+//!    actor. The kind of that record is a contract change in the name of B03 (#652). Declarations
+//!    that know no definitions give none, and no record is written.
 //! 6. **It records each workspace.** The first time that it meets a workspace of a [`Seen`] that
 //!    the tree holds no record of, it resolves its folder on the node ([`places`]) and writes the
 //!    record of the workspace before the event: the folder as reported, the folder as resolved, its
@@ -273,8 +279,12 @@ impl Ingest {
             if let Some(opened) = batch.opens(&event, tree) {
                 let seen = batch.seen.get(&opened.session);
                 let project = attribute::filed(seen, opened.node, around, self.home);
-                let (run_start, agent_start) = self.open(&opened, project, writer, around)?;
+                let (run_start, defined, agent_start) =
+                    self.open(&opened, project, writer, around)?;
                 batch.keep(run_start);
+                if let Some(defined) = defined {
+                    batch.pass(around.door, &defined);
+                }
                 batch.pass(around.door, &agent_start);
             }
             let met = batch.met(&event, tree, self.home.node);
@@ -322,8 +332,9 @@ impl Ingest {
             .collect()
     }
 
-    /// The start of the run, as the door passed it, and of its root agent around a session started
-    /// by hand, in the project given, under a name that it claims there: for each name that the
+    /// The start of the run, as the door passed it, the record of the definitions that stood for a
+    /// run of the project given where the declarations give them, and the start of its root agent
+    /// around a session started by hand, in the project given, under a name that it claims there: for each name that the
     /// run may take ([`Ingest::names`]), the start of the run under that name passes the door, and
     /// the ingest claims the name that the text the door gave back holds, the name given where that
     /// text holds no start of a run. The first name that the run holds stands.
@@ -333,7 +344,7 @@ impl Ingest {
         project: ProjectId,
         writer: &mut W,
         around: &Around<'_>,
-    ) -> Result<(Passed, Event), NotTaken> {
+    ) -> Result<(Passed, Option<Event>, Event), NotTaken> {
         let id = || -> Result<EventId, NotTaken> {
             Ok(draw(around.clock, around.entropy)
                 .map_err(NotTaken::NoEntropy)?
@@ -379,6 +390,12 @@ impl Ingest {
             ..envelope(agent_id, agent_started.into())
         })
         .map_err(NotTaken::Event)?;
+        // What defined the run: the definitions of the files that filed it, in the run, by nobody.
+        let defined = around
+            .declarations
+            .defined(project)
+            .map(|defined| Event::new(envelope(id()?, defined.into())).map_err(NotTaken::Event))
+            .transpose()?;
         for name in Self::names(opened) {
             let run_event = Event::new(EventFields {
                 actor: Some(Actor::Person {
@@ -400,7 +417,7 @@ impl Ingest {
                 .claim(project, &claimed, opened.run)
                 .map_err(NotTaken::Store)?;
             if claim == Claim::Held {
-                return Ok((passed, agent_event));
+                return Ok((passed, defined, agent_event));
             }
         }
         Err(NotTaken::NoName(opened.run))

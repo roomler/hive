@@ -32,11 +32,13 @@
 //! The `init` line comes at the first step that a process says, so a process that takes a session
 //! up again says it as well. A tool call says both of its lines once it ran.
 //!
-//! A line on standard input is a line of the kit's own form ([`super::super::native`]), as in the
-//! dialect of Claude Code.
+//! What the session takes on its standard input, and what it answers there at once, is the doc of
+//! [`input`].
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::{Map, Value, json};
 
@@ -44,6 +46,8 @@ use super::{Claude, HARNESS};
 use crate::fake::dialect::{Dialect, Moment, Said, Started, Verdict};
 use crate::fake::engine::{Came, Emitted, Surface, Surfaces};
 use crate::fake::script::{Decision, Script, Step, ToolEnd, Usage};
+
+pub mod input;
 
 /// The flags of the stream that the dialect of Claude Code takes, beside those of a start.
 pub const FLAGS: &[&str] = &[
@@ -217,6 +221,9 @@ pub struct Stream {
     key: KeySource,
     /// Whether the process has said `init`.
     initialised: AtomicBool,
+    /// The ids of the requests that the process wrote and that no answer has come to yet, shared
+    /// with the dialect that reads its standard input ([`Stream::reader`]).
+    open: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl Stream {
@@ -226,6 +233,28 @@ impl Stream {
             started,
             key,
             initialised: AtomicBool::new(false),
+            open: Arc::default(),
+        }
+    }
+
+    /// The dialect that reads the standard input of this process: it knows the requests that this
+    /// one wrote, so that it refuses an answer to a request that the session did not make.
+    pub fn reader(&self) -> Self {
+        Self {
+            started: self.started.clone(),
+            key: self.key,
+            initialised: AtomicBool::new(false),
+            open: Arc::clone(&self.open),
+        }
+    }
+
+    /// Takes the id of a request that the process writes into the open requests.
+    fn opens(&self, line: &Value) {
+        if let Some(id) = line.get("request_id").and_then(Value::as_str) {
+            self.open
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(id.to_owned());
         }
     }
 
@@ -285,11 +314,15 @@ impl Stream {
                 lines.push(line("user", 1, user(result)));
             }
             Step::Permission { id, tool, input } if asks => {
-                lines.push(asked(session, said.count, tool, input_of(input), id));
+                let line = asked(session, said.count, tool, input_of(input), id);
+                self.opens(&line);
+                lines.push(line);
             }
             Step::Question { id, text } if asks => {
                 let input = json!({ "questions": [{ "question": text, "options": [] }] });
-                lines.push(asked(session, said.count, ASK_TOOL, input, id));
+                let line = asked(session, said.count, ASK_TOOL, input, id);
+                self.opens(&line);
+                lines.push(line);
             }
             Step::Decided {
                 id,
@@ -527,7 +560,15 @@ impl Dialect for Stream {
     }
 
     fn takes(&self, line: &[u8]) -> Option<Came> {
-        Claude.takes(line)
+        input::takes(line)
+    }
+
+    fn refuses(&self, line: &[u8]) -> Option<String> {
+        input::refuses(line, &self.open)
+    }
+
+    fn replies(&self, line: &[u8]) -> Option<Vec<u8>> {
+        input::replies(line)
     }
 }
 

@@ -27,6 +27,10 @@
 //!   it whole without a break up to the latest.
 //! - **Past the reset** in force at the latest there is neither a rate nor a time, and the share
 //!   used now is nothing ([`used_now`]), also where the latest names no reset of its own.
+//! - **Past one length.** A window whose length is known counts as reset once the time of the
+//!   answer is more than one length after the latest reading, whatever its source says or leaves
+//!   unsaid: a period lasts at most one length, so its reset has come by then ([`reset_by`]). The
+//!   rate already has none by then, as its latest reading is no longer recent.
 //!
 //! This is a pure core of the nightly mutation lane (B23).
 
@@ -113,20 +117,30 @@ pub fn latest_period(samples: &[Sample]) -> (&[Sample], Option<Timestamp>) {
     (&samples[first..], in_force)
 }
 
-/// Whether a reset in force has come by a time.
-fn reset_by(in_force: Option<Timestamp>, now: Timestamp) -> bool {
+/// Whether a window counts as reset at the time `now`: the reset in force at the latest reading has
+/// come, or the window has a known `length` and `now` is more than one length after the latest.
+fn reset_by(
+    in_force: Option<Timestamp>,
+    latest: &Sample,
+    length: Option<Duration>,
+    now: Timestamp,
+) -> bool {
     in_force.is_some_and(|reset| reset <= now)
+        || length.is_some_and(|length| {
+            now.since(latest.at)
+                .is_some_and(|age| age.as_millis() > length.as_millis())
+        })
 }
 
 /// The share of a window used now, from the samples of one source, the latest last, at the time of
-/// the answer `now`: the share of the latest, and nothing once the reset in force at it has come.
-/// A reading by itself counts as fresh only after the reset that it names
-/// (`hive_core::account::Limit::used_at`); the walk carries the reset in force to a reading that
-/// names none.
-pub fn used_now(samples: &[Sample], now: Timestamp) -> Option<Share> {
+/// the answer `now`, of a window of the `length` given where it is known: the share of the latest,
+/// and nothing once the window counts as reset ([`reset_by`]). A reading by itself counts as fresh
+/// only after the reset that it names (`hive_core::account::Limit::used_at`); the walk carries the
+/// reset in force to a reading that names none.
+pub fn used_now(samples: &[Sample], length: Option<Duration>, now: Timestamp) -> Option<Share> {
     let (period, in_force) = latest_period(samples);
     let latest = period.last()?;
-    Some(if reset_by(in_force, now) {
+    Some(if reset_by(in_force, latest, length, now) {
         Share::ZERO
     } else {
         latest.used
@@ -141,7 +155,7 @@ pub fn per_hour(samples: &[Sample], now: Timestamp) -> Option<Share> {
     let recent = now
         .since(latest.at)
         .is_none_or(|age| age.as_millis() <= SPAN_MS);
-    if reset_by(in_force, now) || !recent {
+    if in_force.is_some_and(|reset| reset <= now) || !recent {
         return None;
     }
     let earliest = period
@@ -164,12 +178,18 @@ pub fn per_hour(samples: &[Sample], now: Timestamp) -> Option<Share> {
 }
 
 /// When a window was or would be used up, from the samples of one source, the latest last, at a
-/// rate, at the time of the answer `now`: the time at which a window read whole was used up, or
-/// a time ahead at that rate.
-pub fn used_up_at(samples: &[Sample], rate: Option<Share>, now: Timestamp) -> Option<Timestamp> {
+/// rate, of a window of the `length` given where it is known, at the time of the answer `now`: the
+/// time at which a window read whole was used up, or a time ahead at that rate; none once the
+/// window counts as reset ([`reset_by`]).
+pub fn used_up_at(
+    samples: &[Sample],
+    rate: Option<Share>,
+    length: Option<Duration>,
+    now: Timestamp,
+) -> Option<Timestamp> {
     let (period, in_force) = latest_period(samples);
     let latest = period.last()?;
-    if reset_by(in_force, now) {
+    if reset_by(in_force, latest, length, now) {
         return None;
     }
     if latest.used == Share::WHOLE {
@@ -217,7 +237,7 @@ mod tests {
 
     /// When a window was or would be used up from one sample, at a rate, at the time of the sample.
     fn up(latest: &Sample, rate: Option<Share>) -> Option<Timestamp> {
-        used_up_at(core::slice::from_ref(latest), rate, latest.at)
+        used_up_at(core::slice::from_ref(latest), rate, None, latest.at)
     }
 
     const MINUTE: u64 = 60_000;
@@ -279,19 +299,19 @@ mod tests {
         // Read at 10:40 there is a rate, and a time ahead: the fifth left at that rate, 10:50.
         assert_eq!(rate(40 * MINUTE), sixty);
         assert_eq!(
-            used_up_at(&read, sixty, at(40 * MINUTE)),
+            used_up_at(&read, sixty, None, at(40 * MINUTE)),
             Some(at(50 * MINUTE))
         );
         // The forecast has passed with no reading since: the rate stands while its readings are
         // recent, and there is no time, since a time that has passed is no time ahead.
         assert_eq!(rate(HOUR), sixty);
-        assert_eq!(used_up_at(&read, sixty, at(HOUR)), None);
+        assert_eq!(used_up_at(&read, sixty, None, at(HOUR)), None);
         assert_eq!(
-            used_up_at(&read, sixty, at(50 * MINUTE)),
+            used_up_at(&read, sixty, None, at(50 * MINUTE)),
             Some(at(50 * MINUTE)),
             "a time at the time of the answer is not before it"
         );
-        assert_eq!(used_up_at(&read, sixty, at(50 * MINUTE + 1)), None);
+        assert_eq!(used_up_at(&read, sixty, None, at(50 * MINUTE + 1)), None);
         // A latest reading exactly an hour old gives a rate, and a millisecond older none.
         assert_eq!(rate(30 * MINUTE + SPAN_MS), sixty);
         assert_eq!(
@@ -301,7 +321,7 @@ mod tests {
         );
         // Read at 13:00 there is neither a rate nor a time.
         assert_eq!(rate(3 * HOUR), None);
-        assert_eq!(used_up_at(&read, rate(3 * HOUR), at(3 * HOUR)), None);
+        assert_eq!(used_up_at(&read, rate(3 * HOUR), None, at(3 * HOUR)), None);
         // A reading after the time of the answer is recent.
         assert_eq!(rate(20 * MINUTE), sixty);
     }
@@ -317,12 +337,12 @@ mod tests {
         let rate = per_hour(&twice, at(20 * MINUTE));
         assert_eq!(rate, Some(Share::ZERO));
         assert_eq!(
-            used_up_at(&twice, rate, at(20 * MINUTE)),
+            used_up_at(&twice, rate, None, at(20 * MINUTE)),
             Some(at(0)),
             "a window read whole is used up, whatever the rate: used_up_at in crates/hive-store/src/projections/limits/burn.rs"
         );
         // That is a fact and no forecast: with no rate, and however old the reading.
-        assert_eq!(used_up_at(&twice, None, at(4 * HOUR)), Some(at(0)));
+        assert_eq!(used_up_at(&twice, None, None, at(4 * HOUR)), Some(at(0)));
         // Read at 99 % and then whole: used up at the second.
         let rose = [
             sample(0, 990_000, reset),
@@ -330,7 +350,7 @@ mod tests {
         ];
         let rate = per_hour(&rose, at(20 * MINUTE));
         assert_eq!(
-            used_up_at(&rose, rate, at(20 * MINUTE)),
+            used_up_at(&rose, rate, None, at(20 * MINUTE)),
             Some(at(20 * MINUTE))
         );
         // Whole, then less, then whole again: the first reading of the last run.
@@ -341,7 +361,7 @@ mod tests {
             sample(30 * MINUTE, 1_000_000, reset),
         ];
         assert_eq!(
-            used_up_at(&again, None, at(30 * MINUTE)),
+            used_up_at(&again, None, None, at(30 * MINUTE)),
             Some(at(20 * MINUTE))
         );
         // A run of the period before is not of the latest's period.
@@ -349,10 +369,13 @@ mod tests {
             sample(0, 1_000_000, HOUR),
             sample(2 * HOUR, 1_000_000, 6 * HOUR),
         ];
-        assert_eq!(used_up_at(&periods, None, at(2 * HOUR)), Some(at(2 * HOUR)));
+        assert_eq!(
+            used_up_at(&periods, None, None, at(2 * HOUR)),
+            Some(at(2 * HOUR))
+        );
         // Past the reset there is no time.
-        assert_eq!(used_up_at(&twice, None, at(reset)), None);
-        assert_eq!(used_up_at(&twice, None, at(reset - 1)), Some(at(0)));
+        assert_eq!(used_up_at(&twice, None, None, at(reset)), None);
+        assert_eq!(used_up_at(&twice, None, None, at(reset - 1)), Some(at(0)));
     }
 
     #[test]
@@ -456,5 +479,36 @@ mod tests {
         assert_eq!(per_hour(&over, at(HOUR + 1)), Some(share(300_000)));
         let alone = [sample(0, 100_000, reset), sample(HOUR + 1, 400_000, reset)];
         assert_eq!(per_hour(&alone, at(HOUR + 1)), None);
+    }
+
+    /// A window of a known length counts as reset once the answer is more than one length after
+    /// its latest reading, whatever its source said of its reset: nothing is used now, and there
+    /// is no time at which it was used up. A window whose length is not known keeps its share.
+    #[test]
+    fn a_window_of_a_known_length_counts_as_reset_one_length_after_its_latest_reading() {
+        let five = Duration::from_millis(5 * HOUR).ok();
+        let unstated = |millis, used| Sample {
+            at: at(millis),
+            used: share(used),
+            resets_at: None,
+        };
+        let whole = [unstated(0, 1_000_000)];
+        assert_eq!(used_now(&whole, five, at(5 * HOUR)), Some(Share::WHOLE));
+        assert_eq!(
+            used_now(&whole, five, at(5 * HOUR + 1)),
+            Some(Share::ZERO),
+            "past one length the window counts as reset: reset_by in crates/hive-store/src/projections/limits/burn.rs"
+        );
+        assert_eq!(used_now(&whole, None, at(500 * HOUR)), Some(Share::WHOLE));
+        assert_eq!(used_up_at(&whole, None, five, at(5 * HOUR)), Some(at(0)));
+        assert_eq!(used_up_at(&whole, None, five, at(5 * HOUR + 1)), None);
+        assert_eq!(used_up_at(&whole, None, None, at(500 * HOUR)), Some(at(0)));
+        // The length runs from the latest reading, not from the first of its period, and a
+        // reset that the period named and that has not come yet does not hold the share.
+        let two = [sample(0, 500_000, 100 * HOUR), unstated(2 * HOUR, 600_000)];
+        assert_eq!(used_now(&two, five, at(7 * HOUR)), Some(share(600_000)));
+        assert_eq!(used_now(&two, five, at(7 * HOUR + 1)), Some(Share::ZERO));
+        // An answer before the latest reading reads its share.
+        assert_eq!(used_now(&two, five, at(HOUR)), Some(share(600_000)));
     }
 }
