@@ -495,3 +495,36 @@ fn the_session_plays_each_point_in_order_and_the_status_line_after_the_start() {
         "a handler that does not start ends the session, which names its point"
     );
 }
+
+/// Every input and the status line name the folder of the session that the selftest never makes,
+/// under `work`, so that the daemon, which searches for the checkout of a session only from a
+/// folder that stands, reads no `.hive/project.toml` of a folder above the prefix.
+#[test]
+fn the_session_names_a_folder_that_does_not_stand_so_nothing_above_the_prefix_is_searched() {
+    let home = hive_testkit::runner::home::Home::new("selftest-cwd").expect("a folder");
+    let above = home.folder();
+    std::fs::create_dir_all(above.join(".hive")).expect("a folder above the prefix");
+    std::fs::write(
+        above.join(".hive").join("project.toml"),
+        "name = \"above\"\n",
+    )
+    .expect("a project above the prefix");
+    let work = above.join("run-000000000001").join("work");
+    std::fs::create_dir_all(&work).expect("the work of a prefix");
+    let played = Played {
+        session: "0f0e0d0c-0b0a-4908-8706-050403020100".to_owned(),
+        work: work.clone(),
+    };
+    let cwd = work.join(UNMADE).display().to_string();
+    for point in POINTS {
+        assert_eq!(input(point, &played, 1)["cwd"], cwd.as_str(), "{point}");
+    }
+    let status = status_input(&played);
+    assert_eq!(status["cwd"], cwd.as_str());
+    assert_eq!(status["workspace"]["current_dir"], cwd.as_str());
+    assert_eq!(status["workspace"]["project_dir"], cwd.as_str());
+    assert!(
+        !Path::new(&cwd).exists(),
+        "the folder of the session does not stand, so the daemon's search starts nowhere"
+    );
+}

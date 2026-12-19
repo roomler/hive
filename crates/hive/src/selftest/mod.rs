@@ -487,12 +487,35 @@ pub fn selftest_with(
             Some("setup did not run, so there is nothing to take back".to_owned()),
         );
     }
-    let logon_left = prefix.marker().ok().and_then(|marker| marker.logon);
-    if logon_left.is_some() {
-        report.left.push(
-            "logon: the entry at logon of the prefix's home is still registered, and the prefix is kept for the next selftest to sweep"
-                .to_owned(),
-        );
+    // Wherever the marker still names an entry at logon, whatever the checks did, the frame asks
+    // for its uninstall itself, and takes the name out only where that ended with 0. A prefix whose
+    // marker does not read, or names an entry that stays, is kept for the next selftest to sweep.
+    let kept = match prefix.marker() {
+        Err(error) => Some(format!(
+            "marker: {}, so the prefix is kept for the next selftest to sweep",
+            plain.said(&format!("it did not read: {error}"))
+        )),
+        Ok(marker) if marker.logon.is_some() => {
+            let taken = catch_unwind(AssertUnwindSafe(|| {
+                steps.take_back_logon(&context(clock.now()))
+            }))
+            .unwrap_or_else(|_| Err("its uninstall panicked".to_owned()))
+            .and_then(|()| {
+                prefix
+                    .mark_logon(None)
+                    .map_err(|error| format!("the marker kept its name: {error}"))
+            });
+            taken.err().map(|why| {
+                format!(
+                    "logon: the entry at logon of the prefix's home may still be registered ({}), and the prefix is kept for the next selftest to sweep",
+                    plain.said(&why)
+                )
+            })
+        }
+        Ok(_) => None,
+    };
+    if let Some(kept) = kept {
+        report.left.push(kept);
     } else if let Err(error) = prefix.remove() {
         report.left.push(format!(
             "prefix: {}",
@@ -676,6 +699,7 @@ mod tests {
         Pass,
         Fail,
         Panic,
+        NotRun,
     }
 
     /// Bodies of the checks that a test plans: each does its act after the clock moved on by its
@@ -684,6 +708,12 @@ mod tests {
         acts: BTreeMap<Check, (Act, Duration)>,
         clock: SimulatedClock,
         ran: Mutex<Vec<(Check, bool)>>,
+        /// Each call of `take_back_logon`.
+        taken: Mutex<Vec<()>>,
+        /// Whether `take_back_logon` removes the entry.
+        take_back: bool,
+        /// Whether `session` writes a marker that does not read.
+        spoils_marker: bool,
     }
 
     impl Fake {
@@ -695,6 +725,9 @@ mod tests {
                     .collect(),
                 clock: clock.clone(),
                 ran: Mutex::new(Vec::new()),
+                taken: Mutex::new(Vec::new()),
+                take_back: true,
+                spoils_marker: false,
             }
         }
 
@@ -704,6 +737,17 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|held| held.into_inner())
                 .push((check, there));
+            // The fake `logon` registers its entry as the real one does: its name in the marker.
+            if check == Check::Logon {
+                context
+                    .prefix
+                    .mark_logon(Some("hive-daemon-0a1b2c3d"))
+                    .expect("the marker takes the name");
+            }
+            if check == Check::Session && self.spoils_marker {
+                std::fs::write(context.prefix.folder().join(prefix::MARKER), b"{")
+                    .expect("the marker is spoiled");
+            }
             let (act, time) = self
                 .acts
                 .get(&check)
@@ -725,6 +769,11 @@ mod tests {
                     )),
                 ),
                 Act::Panic => panic!("the fake {} panics", check.name()),
+                Act::NotRun => CheckReport::of(
+                    check,
+                    Outcome::NotRun,
+                    Some("the fake does not run it".to_owned()),
+                ),
             }
         }
 
@@ -775,6 +824,18 @@ mod tests {
         }
         fn undo(&self, context: &Context<'_>) -> CheckReport {
             self.act(Check::Undo, context)
+        }
+        fn take_back_logon(&self, context: &Context<'_>) -> Result<(), String> {
+            let _ = context;
+            self.taken
+                .lock()
+                .unwrap_or_else(|held| held.into_inner())
+                .push(());
+            if self.take_back {
+                Ok(())
+            } else {
+                Err("a stand-in says no".to_owned())
+            }
         }
     }
 
@@ -984,6 +1045,10 @@ mod tests {
             "an elevated user runs, and is said"
         );
         assert_eq!(report.code(), Code::Passed, "{report:?}");
+        assert!(
+            !fake.ran().contains(&Check::Logon),
+            "a run that does not name logon never calls its body, the one check that touches the start at logon"
+        );
     }
 
     /// The variable that makes [`panic_helper`] run a selftest whose check panics.
@@ -1088,18 +1153,19 @@ mod tests {
         assert_eq!(still, refused, "a refused report stays refused");
     }
 
-    /// A run whose checks were not run or skipped checked nothing, and fails: the bodies of
-    /// [`steps::Real`] are not built in this part, so its setup does not run.
+    /// A run whose checks were each not run or skipped checked nothing, and fails: here the body of
+    /// every check, undo too, says that it did not run.
     #[test]
     fn a_run_that_checked_nothing_fails() {
         let (_home, env, _root) = profile("selftest-nothing");
         let clock = start();
+        let steps = Fake::new(&clock, &Check::ALL.map(|check| (check, Act::NotRun, 1)));
         let report = selftest_with(
             &asked(Checks::DEFAULT, 240),
             &env,
             &clock,
             &SeededEntropy::new(3),
-            &steps::Real,
+            &steps,
         );
         assert!(
             report
@@ -1156,6 +1222,60 @@ mod tests {
             assert!(fake.ran().is_empty(), "no check ran");
             assert!(!root.exists(), "no root was made");
         }
+    }
+
+    /// Wherever the marker still names an entry at logon once the checks ended, as after a `logon`
+    /// that panicked before its uninstall, the frame asks for the uninstall itself: the prefix goes
+    /// where it removed the entry, and stays, said in `left`, where it did not.
+    #[test]
+    fn the_frame_takes_back_an_entry_that_the_marker_still_names() {
+        let (_home, env, root) = profile("selftest-takeback");
+        let clock = start();
+        let entropy = SeededEntropy::new(6);
+        let logon = Checks::read("logon").expect("logon reads");
+        for take_back in [true, false] {
+            let mut fake = Fake::new(&clock, &[(Check::Logon, Act::Panic, 1)]);
+            fake.take_back = take_back;
+            let report = selftest_with(&asked(logon, 240), &env, &clock, &entropy, &fake);
+            assert_eq!(fake.taken.lock().expect("the calls").len(), 1, "{report:?}");
+            assert_eq!(
+                report.checks[Check::Logon as usize].outcome,
+                Outcome::Failed
+            );
+            let runs = std::fs::read_dir(&root).map_or(0, Iterator::count);
+            if take_back {
+                assert!(report.left.is_empty(), "{report:?}");
+                assert!(!root.exists(), "the prefix is gone: {report:?}");
+            } else {
+                assert_eq!(report.left.len(), 1, "{report:?}");
+                assert!(
+                    report.left[0].starts_with("logon: ") && report.left[0].contains("kept"),
+                    "{report:?}"
+                );
+                assert_eq!(runs, 1, "the prefix is kept for the next sweep");
+                std::fs::remove_dir_all(&root).expect("the test clears the root");
+            }
+        }
+        // Without `logon`, the frame asks for no uninstall.
+        let fake = Fake::new(&clock, &[]);
+        let _ = selftest_with(&asked(Checks::DEFAULT, 240), &env, &clock, &entropy, &fake);
+        assert!(fake.taken.lock().expect("the calls").is_empty());
+    }
+
+    /// A marker that does not read once the checks ended may have lost the name of an entry at
+    /// logon, so the prefix is kept, said in `left`, for the next sweep.
+    #[test]
+    fn a_marker_that_does_not_read_keeps_the_prefix() {
+        let (_home, env, root) = profile("selftest-spoiled");
+        let clock = start();
+        let entropy = SeededEntropy::new(7);
+        let mut fake = Fake::new(&clock, &[]);
+        fake.spoils_marker = true;
+        let report = selftest_with(&asked(Checks::DEFAULT, 240), &env, &clock, &entropy, &fake);
+        assert_eq!(report.left.len(), 1, "{report:?}");
+        assert!(report.left[0].starts_with("marker: "), "{report:?}");
+        assert_eq!(std::fs::read_dir(&root).map_or(0, Iterator::count), 1);
+        assert!(fake.taken.lock().expect("the calls").is_empty());
     }
 
     #[test]
