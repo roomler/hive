@@ -425,7 +425,7 @@ impl NativeAdapter {
             Step::Stop => self.turn_ended(TurnEndCause::Finished {}, &place, observed),
             Step::End { exit } => self.ended(*exit, &session, &place, observed),
             Step::Await(_) => observed.skipped.push(SILENT_WAIT),
-            Step::Limit { .. } => {}
+            Step::Limit { .. } | Step::Orphan { .. } => {}
         }
     }
 

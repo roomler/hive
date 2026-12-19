@@ -23,6 +23,7 @@
 //! - [`install`] is the installed harness that an adapter controls: its version, the journal of
 //!   every call that reached it and the processes that run. It is the `StandIn` of the suite.
 //! - [`args`] is the command line of the program, and the way a test finds the program.
+//! - [`orphan`] is the process that a step of a script starts to run on after its session.
 //! - [`catch`] is the stub daemon of the tests: a server of the loopback that takes what fake
 //!   sessions send over HTTP, in order, and answers as its test says.
 //!
@@ -41,4 +42,5 @@ pub mod dialect;
 pub mod engine;
 pub mod install;
 pub mod native;
+pub mod orphan;
 pub mod script;

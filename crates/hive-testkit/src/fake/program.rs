@@ -87,6 +87,13 @@
 //! holds the output, so that an output that is held does not keep it from its reader; the end
 //! waits for both within the one bound.
 //!
+//! # An orphan
+//!
+//! A step `Orphan` starts the program as `orphan start <file>`, which starts it again as `orphan
+//! stay <file>` and ends: the orphan runs on after its session, until it is killed. The session
+//! waits for the process between, so the orphan has written its id in its file once the step is
+//! said (`crate::fake::orphan`).
+//!
 //! A shim reads its standard input to its end, sends it to its server, and prints the answer. The
 //! shim `env` sends its environment and its words with it, and prints the names of its variables
 //! (`args.rs`).
@@ -109,6 +116,8 @@ use hive_testkit::fake::dialect::Dialect;
 use hive_testkit::fake::engine::{Came, Engine, Next, Surface};
 use hive_testkit::fake::install::{self, Installed, Reached};
 use hive_testkit::fake::native::Native;
+use hive_testkit::fake::orphan;
+use hive_testkit::fake::script::Step;
 use hive_testkit::runner::conductor::{Ask, Grant};
 
 /// The exit code of a session that failed to say what it does.
@@ -149,6 +158,11 @@ fn main() {
         Ok(Role::ShimHook(address)) => shim(&address, Surface::HookCommand),
         Ok(Role::ShimStatusLine(address)) => shim(&address, Surface::StatusLine),
         Ok(Role::ShimEnv(address, words)) => shim_env(&address, &words),
+        Ok(Role::OrphanStart(file, new_session)) => match orphan::between(&file, new_session) {
+            Ok(()) => 0,
+            Err(why) => refused(FAILED, &why),
+        },
+        Ok(Role::OrphanStay(file)) => refused(FAILED, &orphan::stay(&file)),
         Err(why) => refused(USAGE, &why),
     };
     let _ = io::stdout().flush();
@@ -810,6 +824,15 @@ impl Session<'_> {
     fn place(&mut self, place: u64) -> Option<i32> {
         while self.engine.turn_of() == Some(place) {
             let before = self.engine.next_count();
+            if let Some(Step::Orphan { new_session }) = self.engine.next_step() {
+                let file = orphan::file(self.installed.folder(), self.session, before);
+                if let Err(why) = orphan::start(&file, *new_session) {
+                    return Some(refused(
+                        FAILED,
+                        &format!("the orphan of the step at {before} did not start: {why}"),
+                    ));
+                }
+            }
             match self.engine.step() {
                 Next::Say(emitted) => {
                     let last = self.engine.turn_of().is_none();

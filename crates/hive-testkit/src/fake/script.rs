@@ -130,6 +130,16 @@ pub enum Step {
     Await(Awaited),
     /// The turn ends.
     Stop,
+    /// The session starts an orphan: a process that leaves it at once and runs on after it, as a
+    /// process that a tool call puts in the background does (`crate::fake::orphan`). With
+    /// `new_session`, on Linux, the orphan leaves the session and the process group of its harness
+    /// as well, through `setsid`. A session that plays in a process starts it. The dialects of
+    /// Claude Code write no line for it, as Claude Code says nothing of a process that a tool
+    /// call started; the native dialect writes it as it writes every step.
+    Orphan {
+        #[serde(default)]
+        new_session: bool,
+    },
     /// The process ends, with this exit code. The steps after it, where there are any, are played
     /// by the process that takes the session up again.
     End { exit: i32 },

@@ -239,6 +239,14 @@ impl Engine {
         Self::count_of(self.at)
     }
 
+    /// The step that comes next, where the session has not ended.
+    pub fn next_step(&self) -> Option<&Step> {
+        if self.ended.is_some() {
+            return None;
+        }
+        self.script.steps.get(self.at).map(|timed| &timed.step)
+    }
+
     /// What the step that comes next waits for, where it is a step that waits.
     pub fn waits_for(&self) -> Option<Awaited> {
         match self.script.steps.get(self.at) {
