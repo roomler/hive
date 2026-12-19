@@ -3,11 +3,11 @@ outside the chosen projects is not drawn: the tab says so, and offers the same r
 project. Else the run is drawn on the canvas as a tree of cards (`../canvas/Canvas.vue`), laid out
 at the width of the canvas divided by its zoom (`../layout/layout.ts`), with the folds of the run
 kept for the life of the page (`../model/folds.ts`). The run card and each agent card say the words of
-`../model/card.ts`, an agent of more than one generation with its strip (`../model/strip.ts`), and the
-count of the findings that stand on them (`../model/findings.ts`); a card of another kind says its
-own words. The open run card or agent card lists its findings. Find (`../model/find.ts`) marks the
-cards whose words hold its text, those in a folded subtree too, and goes to the next of them,
-unfolding the cards above it. -->
+`../model/card.ts` with their times in the zone of the installation, an agent of more than one
+generation with its strip (`../model/strip.ts`), and the count of the findings that stand on them
+(`../model/findings.ts`); a card of another kind says its own words. The open run card or agent
+card lists its findings. Find (`../model/find.ts`) marks the cards whose words hold its text, those
+in a folded subtree too, and goes to the next of them, unfolding the cards above it. -->
 <script setup lang="ts">
 import { computed, ref } from "vue";
 
@@ -31,11 +31,11 @@ import Inside from "./Inside.vue";
 import NameCard from "./NameCard.vue";
 import RunCard from "./RunCard.vue";
 
-const props = defineProps<{ loaded: RunLoaded; card: string | null }>();
+const props = defineProps<{ loaded: RunLoaded; card: string | null; zone: string }>();
 const emit = defineEmits<{ open: [card: string | null] }>();
 
 const view = computed(() => props.loaded.tree.item.run);
-const state = computed(() => runState(view.value));
+const state = computed(() => runState(view.value, props.zone));
 const everyProject = computed(() => write({ tab: "graph", projects: null, within: [view.value.run.id] }));
 const openAgent = computed(() => props.loaded.tree.item.agents.find((agent) => agent.agent.id === props.card) ?? null);
 const findings = computed(() =>
@@ -108,7 +108,7 @@ const cards = computed(() => {
     folded: null,
     label: `Run ${view.value.run.name}, ${state.value.words}`,
     component: RunCard,
-    props: { words: runCardOf(view.value), findings: countWords(countOf(findings.value, run)), open: props.card === run, onOpen: opener(run) },
+    props: { words: runCardOf(view.value, props.zone), findings: countWords(countOf(findings.value, run)), open: props.card === run, onOpen: opener(run) },
   });
   const agents = new Map(props.loaded.tree.item.agents.map((agent) => [agent.agent.id, agent]));
   const others = new Map(props.loaded.others.map((other) => [other.id, other]));

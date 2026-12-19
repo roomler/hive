@@ -30,7 +30,7 @@ function cards(html: string): Record<string, string>[] {
 
 test("the cards form a tree for a reader, with one card in the order of the Tab key", async () => {
   const loaded = await loadRun(answering(made()).api, "r1", null, [], null, null, all(), () => 0);
-  const html = await renderer.render(VIEW, { loaded, card: null });
+  const html = await renderer.render(VIEW, { loaded, zone: "UTC", card: null });
   assert.match(html, /<div class="canvas" role="tree" aria-label="Agents of the run"/);
   const drawn = cards(html);
   assert.deepEqual(
@@ -49,7 +49,7 @@ test("the cards form a tree for a reader, with one card in the order of the Tab 
 
 test("each card stands at its box, and the open card is selected", async () => {
   const loaded = await loadRun(answering(made()).api, "r1", "a2", [], null, null, all(), () => 0);
-  const html = await renderer.render(VIEW, { loaded, card: "a2" });
+  const html = await renderer.render(VIEW, { loaded, zone: "UTC", card: "a2" });
   const drawn = cards(html);
   assert.deepEqual(
     drawn.map((card) => card.style),
@@ -64,7 +64,7 @@ test("each card stands at its box, and the open card is selected", async () => {
 
 test("the lines stand in one SVG that no reader hears, and only a card with children folds", async () => {
   const loaded = await loadRun(answering(made()).api, "r1", null, [], null, null, all(), () => 0);
-  const html = await renderer.render(VIEW, { loaded, card: null });
+  const html = await renderer.render(VIEW, { loaded, zone: "UTC", card: null });
   assert.equal([...html.matchAll(/<svg /g)].length, 1);
   assert.match(html, /<svg class="lines" width="1024" height="592" aria-hidden="true"/);
   assert.equal([...html.matchAll(/<polyline /g)].length, 2, "one line under the run and one under a1");
@@ -77,7 +77,7 @@ test("the lines stand in one SVG that no reader hears, and only a card with chil
 
 test("the zooms are buttons, and the zoom of the drawing is said", async () => {
   const loaded = await loadRun(answering(made()).api, "r1", null, [], null, null, all(), () => 0);
-  const html = await renderer.render(VIEW, { loaded, card: null });
+  const html = await renderer.render(VIEW, { loaded, zone: "UTC", card: null });
   assert.match(html, /<div class="zooms" role="group" aria-label="Zoom"/);
   assert.match(html, /<button type="button"[^>]*>Zoom out<\/button><span class="zoom" aria-live="polite"[^>]*>100 %<\/span><button type="button"[^>]*>Zoom in<\/button>/);
   assert.match(html, /<button type="button" disabled[^>]*>Fit<\/button>/, "the small run fits at 1 already");

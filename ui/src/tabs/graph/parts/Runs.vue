@@ -14,6 +14,6 @@ onUnmounted(() => followed.stop());
 
 <template>
   <p v-if="followed.problem.value !== null" class="problem" role="status">{{ followed.problem.value }}</p>
-  <Picker v-if="followed.loaded.value !== null" :runs="followed.loaded.value" :chosen="shell.chosen.value" @pick="emit('pick', $event)" @more="followed.more()" />
+  <Picker v-if="followed.loaded.value !== null" :runs="followed.loaded.value" :chosen="shell.chosen.value" :zone="followed.zone.value" @pick="emit('pick', $event)" @more="followed.more()" />
   <p v-else-if="followed.problem.value === null" role="status">Loading</p>
 </template>

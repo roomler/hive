@@ -119,11 +119,12 @@ export function count(n: number, one: string): string {
   return `${n} ${one}${n === 1 ? "" : "s"}`;
 }
 
-/** The run card of a tree. */
-export function runCardOf(view: RunView): RunCardWords {
+/** The run card of a tree, its times in `zone`, the zone of the installation: a run opened around
+ * a session started by hand reads as quiet, with the time of its close (`runState`). */
+export function runCardOf(view: RunView, zone: string): RunCardWords {
   const run = view.run;
   const shape = run.shape ?? null;
-  const state = runState(view);
+  const state = runState(view, zone);
   return {
     id: run.id,
     name: run.name,
