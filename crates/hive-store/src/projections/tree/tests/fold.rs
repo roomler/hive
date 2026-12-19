@@ -715,6 +715,53 @@ fn the_three_hold_no_more_on_the_seventh_day_than_on_the_second() {
     );
 }
 
+/// T137: an installation where only limits come, one raised and answered a day at the level of the
+/// installation while nothing runs, for sixty days of the hub's clock, with a fold at the end of
+/// each day. No group ever folds, and the end of each fold forgets the answers of the limits all
+/// the same: the three hold no more on the sixtieth day than on the seventh, and at each day,
+/// before and after its fold, they answer as projections that never fold.
+#[test]
+fn where_only_limits_come_the_three_hold_no_more_on_the_sixtieth_day_than_on_the_seventh() {
+    let mut log = Log::new();
+    let (mut folds, mut never) = (Daemon::new(true), Daemon::new(false));
+    let mut counts = Vec::new();
+    for day in 0..60 {
+        let from = log.texts.len();
+        limit(&mut log, day * DAY + 100, u8::try_from(day).expect("a day"));
+        take_both(&log, from, &mut folds, &mut never);
+        let (world, at) = (World::of(&log.texts), time((day + 1) * DAY - 1));
+        same(
+            &folds,
+            &never,
+            &world,
+            at,
+            &format!("before the fold of the day {day}"),
+        );
+        assert_eq!(
+            folds.fold(at, hold()),
+            [],
+            "nothing runs, so no group folds"
+        );
+        same(
+            &folds,
+            &never,
+            &world,
+            at,
+            &format!("after the fold of the day {day}"),
+        );
+        counts.push(held(&folds.followers));
+    }
+    assert_eq!(folds.folded, 0, "no group folds in sixty days");
+    assert_eq!(
+        counts[59], counts[6],
+        "the three hold as much on the sixtieth day as on the seventh: {FOLD}"
+    );
+    assert!(
+        counts.iter().all(|count| count[1] == 0),
+        "the activity holds nothing of a limit after the fold of its day: {counts:?}: {FOLD}"
+    );
+}
+
 /// An answer whose envelope names neither a session nor a run is of no group. Where no question
 /// in memory asks its item, as for a limit of no run, the next fold that forgets a group forgets
 /// it; where a session that stands asked its item as a question, it stays, and moves that session
