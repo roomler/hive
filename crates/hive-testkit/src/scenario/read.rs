@@ -3,7 +3,8 @@
 //! The types of a scenario read through serde, so the reader is one call of `serde-saphyr`. It
 //! reads the version first, from the first key of the file, and reads the rest only where the
 //! build reads that version: so a file of a later version is refused for its version, and never
-//! for a key that its version added.
+//! for a key that its version added. A file of an earlier version that writes a key of a later one
+//! is refused with the line of the entry that writes it.
 //!
 //! The reader holds a file to the form of its types: every key is one that its struct has, and
 //! a key that none has is refused with its line. A part is held to the form of a list of plays
@@ -26,7 +27,7 @@ use serde::de::{
 use serde_json::Value;
 use serde_saphyr::{SnippetMode, Spanned};
 
-use super::{Play, Scenario, VERSION};
+use super::{HiveSays, Play, Scenario, VERSION};
 
 /// Why a scenario file did not read.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -156,12 +157,27 @@ pub fn read(file: &Path, text: &str) -> Result<Scenario, NotRead> {
         file: file.to_owned(),
         what,
     };
-    // Version 1 is the one version, so a file of it reads as it is. A later version gets a type of
-    // its own and a function that brings a file of version 1 up to it, chosen here.
-    version(text).map_err(refuse)?;
+    // Version 2 only adds keys to version 1, so a file of either reads into the same types, and a
+    // file of version 1 that writes a key of version 2 is refused. A later version that changes
+    // what a key says gets a type of its own and a function that brings an earlier file up to it,
+    // chosen here.
+    let version = version(text).map_err(refuse)?;
     let mut scenario =
         serde_saphyr::from_str::<Scenario>(text).map_err(|why| refuse(said(&why)))?;
     let lines = serde_saphyr::from_str::<Lines>(text).map_err(|why| refuse(said(&why)))?;
+    if version < 2 {
+        for read in &lines.hive {
+            if let Some(key) = HiveSays::SINCE_2
+                .iter()
+                .find(|key| read.value.contains_key(**key))
+            {
+                return Err(refuse(format!(
+                    "line {}: an entry of `hive` writes `{key}`, which version 2 of the format added, and the file is of version {version}: it starts with `scenario: 2` to write it",
+                    read.referenced.line()
+                )));
+            }
+        }
+    }
     for (name, plays) in &lines.parts {
         for play in plays {
             Play::deserialize(Written(&play.value)).map_err(|why| {
@@ -178,14 +194,18 @@ pub fn read(file: &Path, text: &str) -> Result<Scenario, NotRead> {
     Ok(scenario)
 }
 
-/// What the reader reads of a file beside its scenario: each play of each part with its line, and
-/// the line of each drive. The scenario keeps a part as it is written until a session uses it.
+/// What the reader reads of a file beside its scenario: each play of each part with its line, the
+/// line of each drive, and each entry of `hive` with its line and the keys it writes, so that a key
+/// of version 2 is found where it is written at all, `~` included. The scenario keeps a part as
+/// it is written until a session uses it.
 #[derive(Deserialize)]
 struct Lines {
     #[serde(default)]
     parts: BTreeMap<String, Vec<Spanned<Value>>>,
     #[serde(default)]
     drive: Vec<Spanned<IgnoredAny>>,
+    #[serde(default)]
+    hive: Vec<Spanned<BTreeMap<String, IgnoredAny>>>,
 }
 
 /// A play of a part as the file writes it, read where each slot stands for a value of the type
@@ -506,6 +526,7 @@ pub fn read_file(name: &str) -> Result<Scenario, NotRead> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scenario::{ActorOf, HiveSays};
 
     fn refused(text: &str) -> String {
         match read(Path::new("test.yaml"), text) {
@@ -537,12 +558,16 @@ mod tests {
         let empty = refused("");
         assert!(empty.contains("empty"), "{empty}");
         for what in [without, later, empty] {
-            assert!(what.contains("this build reads version 1"), "{what}");
+            assert!(
+                what.contains("this build reads the versions 1 to 2"),
+                "{what}"
+            );
         }
         for version in ["0", "one", "1.5", "-1"] {
             let what = refused(&format!("scenario: {version}\n{REST}"));
             assert!(
-                what.contains("names no version") && what.contains("this build reads version 1"),
+                what.contains("names no version")
+                    && what.contains("this build reads the versions 1 to 2"),
                 "{version}: {what}"
             );
         }
@@ -550,13 +575,96 @@ mod tests {
 
     #[test]
     fn a_file_of_a_later_version_is_refused_with_the_versions_read() {
-        // A later version may have keys that version 1 does not know: the version is read first,
-        // so the refusal names the versions and not a key.
-        let what = refused(&format!("scenario: 2\n{REST}actors: []\n"));
+        // A later version may have keys that this build does not know: the version is read
+        // first, so the refusal names the versions and not a key.
+        let what = refused(&format!("scenario: 3\n{REST}actors: []\n"));
         assert_eq!(
             what,
-            "the file is of version 2, and this build reads version 1"
+            "the file is of version 3, and this build reads the versions 1 to 2"
         );
+    }
+
+    /// An entry of `hive` of a file of version 1, as every scenario of the kit wrote it before
+    /// version 2.
+    const SAYS: &str = "hive:\n  - when: \"+1m\"\n    kind: note.made\n    data: { text: one }\n";
+
+    #[test]
+    fn a_file_of_version_1_reads_as_before_and_without_the_keys_of_version_2() {
+        let scenario = read(
+            Path::new("test.yaml"),
+            &format!("scenario: 1\n{REST}{SAYS}"),
+        )
+        .unwrap_or_else(|why| panic!("{why}"));
+        assert_eq!(
+            scenario.hive,
+            [HiveSays {
+                when: "+1m".to_owned(),
+                kind: "note.made".to_owned(),
+                session: None,
+                run: None,
+                data: serde_json::json!({ "text": "one" }),
+                actor: None,
+                version: None,
+            }],
+            "an entry of version 1 names no actor and no version of its kind"
+        );
+        // A key of version 2 in a file of version 1 is refused with the line of its entry, which
+        // is line 10, whether it holds a value or `~`.
+        for (key, written) in [
+            ("actor", "    actor: { rule: cost-share }\n"),
+            ("version", "    version: 2\n"),
+            ("actor", "    actor: ~\n"),
+            ("version", "    version: ~\n"),
+        ] {
+            let text = format!("scenario: 1\n{REST}{SAYS}{written}");
+            let what = refused(&text);
+            assert!(
+                what.starts_with("line 10: an entry of `hive` writes")
+                    && what.contains(&format!("`{key}`"))
+                    && what.contains("the file is of version 1"),
+                "{what}"
+            );
+            read(
+                Path::new("test.yaml"),
+                &text.replacen("scenario: 1", "scenario: 2", 1),
+            )
+            .unwrap_or_else(|why| panic!("a file of version 2 writes `{key}`: {why}"));
+        }
+    }
+
+    #[test]
+    fn a_file_of_version_2_names_the_actor_and_the_version_of_an_entry() {
+        let text = format!(
+            "scenario: 2\n{REST}{SAYS}    actor: {{ rule: cost-share, project: shop }}\n    version: 2\n  - when: \"+2m\"\n    kind: note.made\n    actor: {{ rule: idle }}\n"
+        );
+        let scenario = read(Path::new("test.yaml"), &text).unwrap_or_else(|why| panic!("{why}"));
+        let named: Vec<(Option<ActorOf>, Option<u32>)> = scenario
+            .hive
+            .iter()
+            .map(|says| (says.actor.clone(), says.version))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                (
+                    Some(ActorOf {
+                        rule: "cost-share".to_owned(),
+                        project: Some("shop".to_owned()),
+                    }),
+                    Some(2)
+                ),
+                (
+                    Some(ActorOf {
+                        rule: "idle".to_owned(),
+                        project: None,
+                    }),
+                    None
+                ),
+            ],
+            "a rule with its project, and a rule of the installation's own"
+        );
+        let unknown = refused(&text.replace("rule: idle", "rule: idle, colour: red"));
+        assert!(unknown.contains("colour"), "{unknown}");
     }
 
     #[test]

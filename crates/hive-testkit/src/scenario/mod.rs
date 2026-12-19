@@ -10,10 +10,13 @@
 //!
 //! # Its version
 //!
-//! The first key of a file is `scenario: 1`. A reader reads every version that a build ever read:
-//! a later version has a type of its own (`v2::Scenario`) and one function that brings the earlier
-//! one up to it, and a file is never written again for a change of the format. A file without the
-//! key, or of a later version than the build knows, is refused with the versions that it reads.
+//! The first key of a file is `scenario: 1` or `scenario: 2`. A reader reads every version that a
+//! build ever read, and a file is never written again for a change of the format. A later version
+//! that only adds keys reads into the same types, and a file of an earlier version that writes one
+//! of those keys is refused with its line: version 2 adds `actor` and `version` to an entry of
+//! `hive:` (below). A later version that changes what a key says has a type of its own and one
+//! function that brings the earlier one up to it. A file without the key, or of a later version
+//! than the build knows, is refused with the versions that it reads.
 //!
 //! # How many sessions stay short
 //!
@@ -35,9 +38,12 @@
 //! - **The envelope.** A made id, the time of the place, the home node, the source `hive`, and the
 //!   tree of the session or of the run that the entry names, as deep as the kind goes. A session
 //!   is named by its id in the file, and stands for its latest generation that Hive knows. The
-//!   actor is none where the kind may have none. Where the kind needs one, it is the schedule of
-//!   the run's own name for `schedule.fired` and for the start of a run that a schedule started,
-//!   and the person otherwise.
+//!   actor is the one that the entry names in `actor`, from version 2: a rule, by its name and
+//!   the project of the world that declares it, or none for a rule of the installation's own, such
+//!   as a detector of the analyser that records a finding. Where the entry names none, the actor
+//!   is none where the kind may have none. Where the kind needs one, it is the schedule of the
+//!   run's own name for `schedule.fired` and for the start of a run that a schedule started, and
+//!   the person otherwise.
 //! - **The data**, for the three kinds whose facts the plan holds, where the entry gives none:
 //!
 //! | Kind | Its data |
@@ -46,7 +52,10 @@
 //! | `needs_you.raised` | an item about the last ask of the session that has no item yet: a `permission` about the event of its request, or a `question`, with an invented question and two invented options, none recommended |
 //! | `needs_you.answered` | the first option of the last item that is not answered, of the session, else of the run, else of the scenario |
 //!
-//! Every other kind gives its `data`, as version 1 of its kind writes it. A text that is one slot
+//! Every other kind gives its `data`, as the version of its kind that the entry names in
+//! `version` writes it, from version 2 of the format, and as version 1 of its kind where it names
+//! none. The event is read as the reader of the core reads a stored one, so data of an earlier
+//! version of a kind is brought up and written as the latest. A text that is one slot
 //! stands for an id of the play: `${run}`, `${agent}`, `${session}` and `${workspace}` of what the
 //! entry names, `${ask}` the request of the last permission of its session, `${item}` the last
 //! item raised that is not answered, `${person}` and `${node}`, and by a name of the file
@@ -95,7 +104,7 @@ use serde::{Deserialize, Serialize};
 use crate::fake::script::{Awaited, Decision};
 
 /// The version of the format that this build writes, and the latest that it reads.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// A span of time as a scenario writes it: `40s`, `20m`, `3h12m`, `250ms`. It holds milliseconds.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default, Serialize)]
@@ -504,11 +513,51 @@ pub struct HiveSays {
     /// The run that it is about, where it is about one and names no session.
     #[serde(default)]
     pub run: Option<String>,
-    /// The data of the event, as version 1 of its kind writes it, or none for a kind whose data
-    /// the plan holds. A slot, such as `${session}`, stands for an id that the play gave: the
-    /// module doc lists them.
+    /// The data of the event, as the version of its kind in [`HiveSays::version`] writes it, or
+    /// none for a kind whose data the plan holds. A slot, such as `${session}`, stands for an id
+    /// that the play gave: the module doc lists them.
     #[serde(default)]
     pub data: serde_json::Value,
+    /// The actor of the event, where the entry names it: from version 2 of the format. Where it
+    /// names none, the actor is the one that the kind needs, as the module doc says.
+    #[serde(default)]
+    pub actor: Option<ActorOf>,
+    /// The version of the kind that the data is written in, from version 2 of the format, and 1
+    /// where the entry names none.
+    #[serde(default)]
+    pub version: Option<u32>,
+}
+
+impl HiveSays {
+    /// The keys of an entry that version 2 of the format added, which a file of version 1 does not
+    /// write.
+    pub const SINCE_2: [&'static str; 2] = ["actor", "version"];
+
+    /// The keys of [`HiveSays::SINCE_2`] that the entry writes.
+    pub fn since_2(&self) -> Vec<&'static str> {
+        let [actor, version] = Self::SINCE_2;
+        [
+            self.actor.is_some().then_some(actor),
+            self.version.is_some().then_some(version),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+}
+
+/// The actor that an entry of `hive:` names: a rule, such as a detector of the analyser, by its
+/// name, and the project of the world whose files declare it, or none for a rule of the
+/// installation's own.
+#[derive(Clone, PartialEq, Eq, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActorOf {
+    /// The name of the rule.
+    pub rule: String,
+    /// The project of the world that declares the rule, or none for a rule of the installation's
+    /// own.
+    #[serde(default)]
+    pub project: Option<String>,
 }
 
 /// One thing that drives Hive from outside.
