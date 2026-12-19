@@ -31,6 +31,7 @@ use hive::daemon::ids::write_ids;
 use hive::daemon::listen::{Config, Started, serve, start_given};
 use hive::daemon::parts;
 use hive_api::contract::resource::Resource;
+use hive_api::contract::tasks::TaskView;
 use hive_api::contract::views::{
     AccountView, AgentView, NodeView, Page, PlacementView, ProjectView, RunView, SessionView,
 };
@@ -431,37 +432,29 @@ fn bench_logs() -> Vec<(String, PathBuf)> {
     folders
 }
 
-/// The views of a list without what no projection counts yet: the tasks of runs and agents.
-fn without_tasks(runs: Vec<RunView>, agents: Vec<AgentView>) -> (Vec<RunView>, Vec<AgentView>) {
-    (
-        runs.into_iter()
-            .map(|view| RunView {
-                tasks: None,
-                ..view
-            })
-            .collect(),
-        agents
-            .into_iter()
-            .map(|view| AgentView {
-                tasks: None,
-                ..view
-            })
-            .collect(),
-    )
+/// The tasks of a golden log at a checkpoint, as the test kit reads the route of the tasks over
+/// its texts (`hive_testkit::mock_api::tasks`): the golden views hold no list of tasks.
+fn tasks_of(log: &GoldenLog, checkpoint: &Checkpoint) -> Vec<TaskView> {
+    let taken = hive_testkit::mock_api::golden::taken(&log.texts);
+    hive_testkit::mock_api::tasks(&log.texts, &taken, checkpoint.after, &checkpoint.views)
+        .into_iter()
+        .map(|(_, view)| view)
+        .collect()
 }
 
 /// The daemon, started on its own store and its own projections at each checkpoint of each golden
 /// log of the kit, answers the golden views of the checkpoint over its socket: the projects, the
-/// runs, the agents, the sessions, the placements, the accounts with their limits, and the nodes.
+/// runs and the agents with their counts of tasks, the sessions, the placements, the accounts with
+/// their limits, and the nodes, and the tasks as the kit reads them from the log.
 /// The store of its home grows by the lines of each checkpoint while the daemon is stopped, and the
 /// daemon rebuilds its projections from it at its start, in the world of the bench and with its
 /// price table. Its node is a node of its own, which no log names (`own_ids`), so that every node
 /// of a log is judged by its reports, as the kit judges it.
 ///
-/// The seed is held as the test of the server holds it, in its own world: every view but the tasks
-/// of runs and agents, so the runs that it ends in no order of their starts and the agent of
-/// `promo-3` that runs in two sessions (#278), with what each session runs with, which states the
-/// model and the account that the seed log reports after each start (#269).
+/// The seed is held as the test of the server holds it, in its own world: every view, so the runs
+/// that it ends in no order of their starts and the agent of `promo-3` that runs in two sessions
+/// (#278), with what each session runs with, which states the model and the account that the seed
+/// log reports after each start (#269).
 #[test]
 fn views_match_the_golden_views_at_every_checkpoint() {
     let bound = Deadline::after(VIEWS_WITHIN);
@@ -496,14 +489,12 @@ fn views_match_the_golden_views_at_every_checkpoint() {
             let views = &checkpoint.views;
             let projects: Page<ProjectView> = serving.get("/v1/projects");
             assert_eq!(projects.items, views.projects, "the projects of {case}");
-            let (runs, agents) = without_tasks(
-                serving.all::<RunView>("/v1/runs"),
-                serving.all::<AgentView>("/v1/agents"),
-            );
-            let (golden_runs, golden_agents) =
-                without_tasks(views.runs.clone(), views.agents.clone());
-            assert_eq!(runs, golden_runs, "the runs of {case}");
-            assert_eq!(agents, golden_agents, "the agents of {case}");
+            let runs: Vec<RunView> = serving.all("/v1/runs");
+            assert_eq!(runs, views.runs, "the runs of {case}");
+            let agents: Vec<AgentView> = serving.all("/v1/agents");
+            assert_eq!(agents, views.agents, "the agents of {case}");
+            let tasks: Vec<TaskView> = serving.all("/v1/tasks");
+            assert_eq!(tasks, tasks_of(&log, checkpoint), "the tasks of {case}");
             let sessions: Vec<SessionView> = serving.all("/v1/sessions");
             assert_eq!(sessions, views.sessions, "the sessions of {case}");
             let placements: Vec<PlacementView> = serving.all("/v1/placements");
@@ -556,13 +547,12 @@ fn views_match_the_golden_views_at_every_checkpoint() {
         let views = &checkpoint.views;
         let projects: Page<ProjectView> = serving.get("/v1/projects");
         assert_eq!(projects.items, views.projects, "the projects of {case}");
-        let (runs, agents) = without_tasks(
-            serving.all::<RunView>("/v1/runs"),
-            serving.all::<AgentView>("/v1/agents"),
-        );
-        let (golden_runs, golden_agents) = without_tasks(views.runs.clone(), views.agents.clone());
-        assert_eq!(runs, golden_runs, "the runs of {case}");
-        assert_eq!(agents, golden_agents, "the agents of {case}");
+        let runs: Vec<RunView> = serving.all("/v1/runs");
+        assert_eq!(runs, views.runs, "the runs of {case}");
+        let agents: Vec<AgentView> = serving.all("/v1/agents");
+        assert_eq!(agents, views.agents, "the agents of {case}");
+        let tasks: Vec<TaskView> = serving.all("/v1/tasks");
+        assert_eq!(tasks, tasks_of(&log, checkpoint), "the tasks of {case}");
         let sessions: Vec<SessionView> = serving.all("/v1/sessions");
         assert_eq!(sessions, views.sessions, "the sessions of {case}");
         let placements: Vec<PlacementView> = serving.all("/v1/placements");

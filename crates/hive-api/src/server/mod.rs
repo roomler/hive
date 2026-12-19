@@ -46,7 +46,7 @@ use crate::contract::door::{Door, Passed, Reached, headers, no_body, refusal, re
 use crate::contract::error::{ErrorCode, Problem};
 use crate::contract::query::{
     self, AgentsQuery, CostQuery, FromPairs, LiveQuery, MarkedQuery, NoQuery, PlacementsQuery,
-    ProjectsQuery, RunsQuery, SessionsQuery,
+    ProjectsQuery, RunsQuery, SessionsQuery, TasksQuery,
 };
 use crate::contract::resource::Resource;
 use crate::contract::routes::{Method, Route, path_value};
@@ -56,7 +56,8 @@ use crate::contract::{MAJOR, REVISION};
 use lists::{Order, Place, within};
 
 /// The resources that this build serves, which are every resource of phase 1 but those that it
-/// does not serve yet: the router ([`Resource::Router`]) until the join with block B19.
+/// does not serve yet: the router ([`Resource::Router`]) until the join with block B19. They stand
+/// in the order of [`Resource::ALL`], in which the installation lists them, as the mock lists them.
 pub const SERVES: &[Resource] = &[
     Resource::Installation,
     Resource::Actor,
@@ -71,6 +72,7 @@ pub const SERVES: &[Resource] = &[
     Resource::Cost,
     Resource::Codes,
     Resource::Open,
+    Resource::Tasks,
 ];
 
 /// The content type of every body of the API.
@@ -423,6 +425,34 @@ fn served(
                 .collect();
             let (items, next) = lists::page(items, &query.paging, Order::NewestFirst, |view| {
                 Place::of(Some(view.at), view.event.as_bytes())
+            })?;
+            Ok(ok(&Page {
+                next,
+                ..whole(state, set, items)
+            }))
+        }
+        "tasks.list" => {
+            let query: TasksQuery = read(route, query)?;
+            no_body(body)?;
+            let set = lists::expanded(query.project.as_ref(), views.projects())?;
+            let items = views
+                .tasks()
+                .into_iter()
+                .filter(|view| {
+                    views
+                        .project_of(view.task.run)
+                        .is_some_and(|project| within(set.as_ref(), project))
+                        && query.run.is_none_or(|run| run == view.task.run)
+                        && query
+                            .agent
+                            .is_none_or(|agent| Some(agent) == view.task.owner)
+                        && query
+                            .session
+                            .is_none_or(|session| Some(session) == view.session)
+                })
+                .collect();
+            let (items, next) = lists::page(items, &query.paging, Order::OldestFirst, |view| {
+                Place::of(Some(view.created_at), view.task.id.as_bytes())
             })?;
             Ok(ok(&Page {
                 next,

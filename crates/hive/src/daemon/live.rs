@@ -521,6 +521,7 @@ mod tests {
                 cost: &unfollowed.cost,
                 time: &unfollowed.time,
                 limits: &unfollowed.limits,
+                tasks: &unfollowed.tasks,
                 here: None,
             };
             let next = stream.next(&reader, &views, newest);

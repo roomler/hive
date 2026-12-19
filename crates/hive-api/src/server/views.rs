@@ -14,10 +14,12 @@
 //! - **Time** (block B10): the time of an agent, split into model, tools and waiting, the duration
 //!   and the agent time of a run, and what each agent used.
 //! - **Limits** (block B10): the newest reading of each window of an account.
+//! - **Tasks** (block B10): the tasks of each run and of each agent, those that Hive keeps and those
+//!   mirrored from a harness's own list, counted on the card of a run and of an agent, and listed
+//!   with their records.
 //!
 //! A figure that a sum of the projections holds past what a number of the API holds is shown as
-//! the largest that it holds ([`MAX_EXACT`]). No projection counts tasks yet (block B42), so no
-//! view counts them.
+//! the largest that it holds ([`MAX_EXACT`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,6 +36,7 @@ use hive_store::projections::cost::amounts::{Amounts, Tokens};
 use hive_store::projections::cost::lines::{Line, listed};
 use hive_store::projections::cost::spine::Spine;
 use hive_store::projections::limits::{Known, LimitState};
+use hive_store::projections::tasks::{self, Narrowed};
 use hive_store::projections::time::split::Split;
 use hive_store::projections::time::uses::ToolUsed;
 use hive_store::projections::tree::AgentNode;
@@ -42,10 +45,11 @@ use hive_store::projections::tree::activity::{Idle, Online, State, StateAt};
 use super::read::Projected;
 use crate::contract::cost::{CostAmounts, CostLine};
 use crate::contract::query::Day;
+use crate::contract::tasks::TaskView;
 use crate::contract::views::{
     AccountView, AgentTime, AgentView, CacheView, ContextView, CostSum, HarnessSeen, IdleFor,
-    LimitView, NodeState, NodeView, PlacementView, ProjectView, RunTree, RunView, SessionState,
-    SessionView, ToolUse, Uses,
+    LimitView, NodeState, NodeView, PlacementView, Progress, ProjectView, RunTree, RunView,
+    SessionState, SessionView, ToolUse, Uses,
 };
 
 /// What one answer reads of cost once: the lines of the projection of cost against the tree of
@@ -224,6 +228,37 @@ pub fn placements(state: &Projected<'_>) -> Vec<PlacementView> {
         .collect();
     views.sort_by_key(|view| core::cmp::Reverse((view.at, view.event)));
     views
+}
+
+/// The counts of the tasks of a card, as the projection of tasks holds them.
+fn progress(counted: tasks::Progress) -> Progress {
+    Progress {
+        done: counted.done,
+        of: counted.of,
+    }
+}
+
+/// The tasks, in the order of their creation, by `created_at` and then by id, each with its
+/// record whole: every task whose creation the projection of tasks holds in a run that the tree
+/// holds. A task that only a change names has no record, and a task in a run that the log has not
+/// started stands in no project, so neither is listed until its creation or its run comes, as the
+/// reading of the test kit leaves them out (`hive_testkit::mock_api::tasks`).
+pub fn tasks(state: &Projected<'_>) -> Vec<TaskView> {
+    state
+        .tasks
+        .tasks(&Narrowed::default())
+        .into_iter()
+        .filter_map(|task| {
+            let record = task.record?;
+            state.tree.run(record.run)?;
+            Some(TaskView {
+                task: record,
+                session: task.session,
+                created_at: task.created_at,
+                changed_at: task.changed_at,
+            })
+        })
+        .collect()
 }
 
 /// The accounts of the person's list, in the person's order, then the accounts that a reading or
@@ -467,7 +502,7 @@ fn run_view(state: &Projected<'_>, reading: &Reading<'_>, run: &Run) -> RunView 
         requests: count(amounts.requests),
         agents: u32::try_from(nodes.len()).unwrap_or(u32::MAX),
         needs_you: u32::try_from(needs_you).unwrap_or(u32::MAX),
-        tasks: None,
+        tasks: state.tasks.progress(run.id).map(progress),
         quiet_since: quiet.map(|quiet| quiet.since),
         closes_at: quiet.map(|quiet| quiet.closes_at),
     }
@@ -511,7 +546,7 @@ fn agent_view(
         cost: cost_sum(amounts.money, amounts.unpriced),
         requests: count(amounts.requests),
         tokens: tokens(&amounts.tokens),
-        tasks: None,
+        tasks: state.tasks.progress_of(node.agent.id).map(progress),
     }
 }
 
@@ -758,6 +793,7 @@ mod tests {
             cost: &unfollowed.cost,
             time: &unfollowed.time,
             limits: &unfollowed.limits,
+            tasks: &unfollowed.tasks,
             projects: &[],
             world,
             here,

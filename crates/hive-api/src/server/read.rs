@@ -6,9 +6,9 @@
 //! (`hive_testkit::mock_api::golden::Views`). It narrows, filters and pages them itself
 //! (`lists.rs`). So one server answers from two sources alike:
 //!
-//! - the daemon's [`Projected`]: the tree and the activity of the run tree (block B09), cost, time
-//!   and limits (block B10), mapped into the views in `views.rs`, with the world that the files of
-//!   the person say ([`World`], block B11);
+//! - the daemon's [`Projected`]: the tree and the activity of the run tree (block B09), cost, time,
+//!   limits and tasks (block B10), mapped into the views in `views.rs`, with the world that the
+//!   files of the person say ([`World`], block B11);
 //! - in a test, the golden views of a checkpoint, behind a type of the test that holds them.
 //!
 //! The events are read from the store itself (`events.rs`), never from a view.
@@ -23,6 +23,7 @@ use hive_store::contract::Position;
 use hive_store::projections::cost::Cost;
 use hive_store::projections::cost::day::Zone;
 use hive_store::projections::limits::Limits;
+use hive_store::projections::tasks::Tasks;
 use hive_store::projections::time::Time;
 use hive_store::projections::tree::Tree;
 use hive_store::projections::tree::activity::Activity;
@@ -31,6 +32,7 @@ use hive_store::projections::tree::decisions::Decisions;
 use super::views;
 use crate::contract::cost::CostLine;
 use crate::contract::query::Day;
+use crate::contract::tasks::TaskView;
 use crate::contract::views::{
     AccountView, AgentView, NodeView, PlacementView, ProjectView, RunTree, RunView, SessionView,
     Uses,
@@ -68,6 +70,9 @@ pub trait Views {
 
     /// The placements, newest first.
     fn placements(&self) -> Vec<PlacementView>;
+
+    /// The tasks, in the order of their creation: by `created_at`, then by id.
+    fn tasks(&self) -> Vec<TaskView>;
 
     /// The accounts, in the person's order, each with `narrowed_today` left `None`.
     fn accounts(&self) -> Vec<AccountView>;
@@ -133,6 +138,8 @@ pub struct Projected<'a> {
     pub time: &'a Time,
     /// The readings of the limits of the accounts (block B10).
     pub limits: &'a Limits,
+    /// The tasks of the runs (block B10).
+    pub tasks: &'a Tasks,
     /// The project tree as it stands now.
     pub projects: &'a [Project],
     /// The world.
@@ -159,6 +166,8 @@ pub struct Unfollowed {
     pub time: Time,
     /// No reading of a limit.
     pub limits: Limits,
+    /// No task.
+    pub tasks: Tasks,
 }
 
 impl Default for Unfollowed {
@@ -176,6 +185,7 @@ impl Default for Unfollowed {
             cost: Cost::new(prices, Zone::utc()),
             time: Time::default(),
             limits: Limits::default(),
+            tasks: Tasks::default(),
         }
     }
 }
@@ -224,6 +234,10 @@ impl Views for Projected<'_> {
 
     fn placements(&self) -> Vec<PlacementView> {
         views::placements(self)
+    }
+
+    fn tasks(&self) -> Vec<TaskView> {
+        views::tasks(self)
     }
 
     fn accounts(&self) -> Vec<AccountView> {
@@ -356,6 +370,10 @@ pub(crate) mod fixture {
         }
 
         fn accounts(&self) -> Vec<AccountView> {
+            Vec::new()
+        }
+
+        fn tasks(&self) -> Vec<TaskView> {
             Vec::new()
         }
 

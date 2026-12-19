@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use hive_api::contract::cost::CostLine;
 use hive_api::contract::query::Day;
+use hive_api::contract::tasks::TaskView;
 use hive_api::contract::views::{
     AccountView, AgentView, NodeView, PlacementView, ProjectView, RunTree, RunView, SessionView,
     Uses,
@@ -267,6 +268,18 @@ impl Views for Golden {
 
     fn placements(&self) -> Vec<PlacementView> {
         self.views().placements.clone()
+    }
+
+    /// The tasks as the kit reads the route over the texts of the log up to the checkpoint
+    /// (`hive_testkit::mock_api::tasks`), as the mock answers it: the golden views hold no list
+    /// of tasks.
+    fn tasks(&self) -> Vec<TaskView> {
+        let texts = &self.log.texts;
+        let taken = hive_testkit::mock_api::golden::taken(texts);
+        hive_testkit::mock_api::tasks(texts, &taken, self.checkpoint().after, self.views())
+            .into_iter()
+            .map(|(_, view)| view)
+            .collect()
     }
 
     fn accounts(&self) -> Vec<AccountView> {
