@@ -30,8 +30,9 @@ use hive::daemon::hub::{Given, ONLINE_AFTER_REPORT_MS};
 use hive::daemon::ids::write_ids;
 use hive::daemon::listen::{Config, Started, serve, start_given};
 use hive::daemon::parts;
+use hive::daemon::router::Policies;
 use hive_api::contract::resource::Resource;
-use hive_api::contract::router::RouterSessionView;
+use hive_api::contract::router::{RouterDecision, RouterSessionView};
 use hive_api::contract::tasks::TaskView;
 use hive_api::contract::views::{
     AccountView, AgentView, NodeView, Page, PlacementView, ProjectView, RunView, SessionView,
@@ -41,7 +42,10 @@ use hive_api::server::read::World;
 use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
 use hive_core::cost::Count;
 use hive_core::placement::DialSetting;
+use hive_core::placement::Tier;
 use hive_core::time::{Duration, Timestamp};
+use hive_router::contract::{Dial, Policy};
+use hive_router::shadow::decide::Facts;
 use hive_store::contract::{Appended, Position, Writer};
 use hive_store::ingest::Home as Ids;
 use hive_store::sqlite::SqliteStore;
@@ -581,4 +585,118 @@ fn views_match_the_golden_views_at_every_checkpoint() {
         serving.stop();
     }
     assert!(placed > 0, "the seed decides placements");
+}
+
+/// Policies of a test: a policy whose default tier `standard` has a dial on the harness of each
+/// session where `dial`, and on no harness where not, so that the router refuses each session
+/// with no dial of its tier.
+struct Dialled {
+    dial: bool,
+}
+
+impl Policies for Dialled {
+    fn policy(&self, facts: &Facts, _: Option<&hive_core::place::Folder>) -> Option<Policy> {
+        let dials = if self.dial {
+            vec![Dial::new(
+                facts.found.harness().clone(),
+                Tier::Standard,
+                DialSetting::from_reported("made-up-model").expect("a model"),
+                None,
+                1,
+            )]
+        } else {
+            Vec::new()
+        };
+        Some(Policy::new(Tier::Standard, dials))
+    }
+}
+
+/// The shadow decisions that the log of a daemon holds, by the ids of their events, as the list of
+/// the events gives each event inside its item.
+fn shadow_decisions(serving: &Serving) -> Vec<String> {
+    serving
+        .get::<Page<serde_json::Value>>("/v1/events?kind=placement.decided&limit=1000")
+        .items
+        .into_iter()
+        .filter(|item| {
+            item["event"]["kind"] == "placement.decided"
+                && item["event"]["data"]["level"] == "shadow"
+        })
+        .map(|item| item["event"]["id"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// The daemon decides in shadow mode, at its start, every session of the log that has no decision
+/// (the module doc of `daemon/router.rs`): over the first golden log of the kit, each session of the list of the router
+/// reads as decided once the start is over, and a second start decides nothing again. Where the
+/// policy has no dial of the tier of a session on its harness, the router refuses it, and the list
+/// reads it as refused, from the refusals that the writer keeps.
+#[test]
+fn the_start_decides_each_session_in_shadow_mode_once() {
+    let (name, folder) = bench_logs().into_iter().next().expect("a golden log");
+    let log = GoldenLog::read(&folder).unwrap_or_else(|why| panic!("{why}"));
+    let last = log.views.checkpoints.last().expect("a last checkpoint");
+    let (world, prices) = (bench_world(&log, last), bench::prices(Timestamp::MIN));
+    let start = |home: &Path, dial: bool| {
+        Serving::start(
+            home,
+            last.at,
+            false,
+            Given {
+                world: world.clone(),
+                prices: Some(prices.clone()),
+                policies: Some(Arc::new(Dialled { dial })),
+                ..Given::default()
+            },
+        )
+    };
+    let home = Home::new("shadow").expect("a home of the test");
+    write_ids(home.folder(), &own_ids(&log)).expect("the ids of the home are written");
+    append(home.folder(), &log, 0..log.texts.len());
+    let serving = start(home.folder(), true);
+    let router: Vec<RouterSessionView> = serving.all("/v1/router/sessions");
+    assert!(!router.is_empty(), "the log {name} holds sessions");
+    let undecided: Vec<_> = router
+        .iter()
+        .filter(|item| !matches!(item.decision, RouterDecision::Decided { .. }))
+        .map(|item| item.session)
+        .collect();
+    assert_eq!(undecided, Vec::new(), "every session of {name} is decided");
+    let first = shadow_decisions(&serving);
+    assert!(!first.is_empty(), "the start wrote shadow decisions");
+    serving.stop();
+    let serving = start(home.folder(), true);
+    assert_eq!(
+        shadow_decisions(&serving),
+        first,
+        "a second start decides nothing again"
+    );
+    serving.stop();
+
+    let home = Home::new("shadow-refused").expect("a home of the test");
+    write_ids(home.folder(), &own_ids(&log)).expect("the ids of the home are written");
+    append(home.folder(), &log, 0..log.texts.len());
+    let serving = start(home.folder(), false);
+    let router: Vec<RouterSessionView> = serving.all("/v1/router/sessions");
+    let wrote = shadow_decisions(&serving);
+    serving.stop();
+    assert_eq!(
+        wrote,
+        Vec::<String>::new(),
+        "a refused session is not decided"
+    );
+    let refused = router
+        .iter()
+        .filter(|item| matches!(item.decision, RouterDecision::Refused { .. }))
+        .count();
+    let decided_before = router
+        .iter()
+        .filter(|item| matches!(item.decision, RouterDecision::Decided { .. }))
+        .count();
+    assert_eq!(
+        refused + decided_before,
+        router.len(),
+        "each session of {name} that the log decided nothing for reads as refused"
+    );
+    assert!(refused > 0, "the router refused a session of {name}");
 }

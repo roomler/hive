@@ -134,6 +134,7 @@ use hive_core::id::{ExternalId, NodeId, ProjectId, ReportedName, SessionId, Turn
 use hive_core::spine::{EndCause, Project, ProjectFields};
 use hive_core::time::{Duration, Timestamp};
 use hive_router::shadow::ledger::Ledger as ShadowLedger;
+use hive_router::shadow::writer::Shadow;
 use hive_rules::contract::{Answer as RuleAnswer, Ask};
 use hive_store::contract::{
     Appended, Position, ReadError, Reader, Scope, Stale, Store, StoreError, catch_up,
@@ -162,7 +163,7 @@ use super::live::{Growth, OwnReader, Place, Places, Watch};
 use super::open::{Opens, Outstanding, opens};
 use super::parts::Serve;
 use super::paths::{Own, installation_only};
-use super::router::{Routed, Routing};
+use super::router::{NoPolicies, Policies, Routed, Routing, decisions};
 use super::served::{Command, Decided, Found, Ledger, On, PartJob, Reply, Serving, Viewing};
 use super::stamp::{SEED_BYTES, STAMP, Sources, Stamp, StampClock, StampEntropy};
 use super::taken::Taken;
@@ -256,6 +257,10 @@ pub struct Hub<S: Store> {
     /// The checkouts of the registry, which add the checkout of a session that starts below one
     /// before its run is filed (`Hub::watch_checkouts`), where the daemon watches the files.
     checkouts: Option<Arc<dyn Checkouts>>,
+    /// The policies of the snapshot of the registry that stands, by which the writer of shadow
+    /// mode decides (`router.rs`): each job of the ingest takes those that stand when it is handed
+    /// off.
+    policies: Arc<dyn Policies>,
     /// The origin of the dev server of the web UI, in the mode of development.
     dev: Option<String>,
     /// Views that stand in for the projections.
@@ -306,6 +311,9 @@ pub struct Given {
     /// run of a session that the person started, or `None` for none: every such run is then filed
     /// under the project of the home for unfiled work.
     pub declarations: Option<Arc<dyn Declarations>>,
+    /// The policies by which the writer of shadow mode decides (`router.rs`), or `None` for none:
+    /// the writer then decides no session.
+    pub policies: Option<Arc<dyn Policies>>,
     /// The origin of the dev server of the web UI, in the mode of development (`--dev`).
     pub dev: Option<String>,
     /// Views that stand in for the projections: the golden views of a checkpoint, in the test of
@@ -427,28 +435,108 @@ struct Viewed {
     at: Option<Position>,
     open: Outstanding,
     open_at: Option<Position>,
+    /// The ledger of shadow mode, which the writer of shadow mode decides over ([`decide_shadow`]).
+    ledger: ShadowLedger,
+    ledger_at: Option<Position>,
+    /// How many subjects held more than one shadow decision when the daemon last said so.
+    twice: u64,
 }
 
 impl Viewed {
     /// Takes what the writer holds after the position of each projection, through its own view.
     /// Where the store fails, both start again from the beginning of the log at the next catch up.
     fn catch_up<S>(&mut self, writer: &S, view: Viewing<S>) -> Result<(), StoreError> {
-        let mut caught = Ok((None, None));
+        let mut caught = Ok((None, None, None));
         let (tree, at) = (&mut self.tree, self.at);
         let (open, open_at) = (&mut self.open, self.open_at);
+        let (ledger, ledger_at) = (&mut self.ledger, self.ledger_at);
         view(writer, &mut |reader| {
             caught = catch_up(tree, reader, at.as_ref()).and_then(|tree_at| {
-                catch_up(open, reader, open_at.as_ref()).map(|open_at| (tree_at, open_at))
+                let open_at = catch_up(open, reader, open_at.as_ref())?;
+                let ledger_at = catch_up(ledger, reader, ledger_at.as_ref())?;
+                Ok((tree_at, open_at, ledger_at))
             });
         });
         match caught {
-            Ok((reached, open_reached)) => {
+            Ok((reached, open_reached, ledger_reached)) => {
                 self.at = reached;
                 self.open_at = open_reached;
+                self.ledger_at = ledger_reached;
                 Ok(())
             }
             Err(error) => {
+                let twice = self.twice;
                 *self = Self::default();
+                self.twice = twice;
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Appends, in a job of the writer and before it commits, the shadow decisions of the subjects that
+/// the ledger as the writer sees it holds pending (`router.rs`, the writer of shadow mode), after
+/// it catches the tree and the ledger up with what the job wrote. Where the ledger holds more subjects with more
+/// than one shadow decision than when the daemon last said so, it says how many
+/// ([`ShadowLedger::twice`]).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the parts of a job of the writer, each of its own kind"
+)]
+fn write_shadow<S: Store>(
+    writer: &mut S,
+    view: Viewing<S>,
+    viewed: &mut Viewed,
+    shadow: &Mutex<Shadow>,
+    policies: &dyn Policies,
+    node: NodeId,
+    sources: (&dyn Clock, &dyn Entropy),
+    said: &Diagnostics,
+) -> Result<Vec<Appended>, StoreError> {
+    viewed.catch_up_shadow(writer, view)?;
+    let twice = viewed.ledger.twice();
+    if twice > viewed.twice {
+        said.say(format!(
+            "hive daemon: {twice} sessions or workers hold more than one shadow decision, which no writer writes: `hive router` shows the first of each"
+        ));
+    }
+    viewed.twice = twice;
+    let texts = decisions(
+        &mut lock(shadow),
+        &viewed.ledger,
+        &viewed.tree,
+        policies,
+        node,
+        sources,
+    )?;
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
+    writer.append(texts)
+}
+
+impl Viewed {
+    /// Takes what the writer holds after the position of the tree and of the ledger, through its
+    /// own view, as [`Viewed::catch_up`] does, for the writer of shadow mode, which reads the two
+    /// with what its own job wrote. What stands open follows at the next job, as before.
+    fn catch_up_shadow<S>(&mut self, writer: &S, view: Viewing<S>) -> Result<(), StoreError> {
+        let mut caught = Ok((None, None));
+        let (tree, at) = (&mut self.tree, self.at);
+        let (ledger, ledger_at) = (&mut self.ledger, self.ledger_at);
+        view(writer, &mut |reader| {
+            caught = catch_up(tree, reader, at.as_ref())
+                .and_then(|tree_at| Ok((tree_at, catch_up(ledger, reader, ledger_at.as_ref())?)));
+        });
+        match caught {
+            Ok((reached, ledger_reached)) => {
+                self.at = reached;
+                self.ledger_at = ledger_reached;
+                Ok(())
+            }
+            Err(error) => {
+                let twice = self.twice;
+                *self = Self::default();
+                self.twice = twice;
                 Err(error)
             }
         }
@@ -862,6 +950,7 @@ where
                 .declarations
                 .unwrap_or_else(|| Arc::new(NoDeclarations)),
             checkouts: None,
+            policies: given.policies.unwrap_or_else(|| Arc::new(NoPolicies)),
             dev: given.dev,
             stand_in: given.stand_in,
             routing: Routing::new(),
@@ -885,6 +974,9 @@ where
                 at: followers.at().copied(),
                 open: one_of::<Outstanding>(&followers).clone(),
                 open_at: followers.at().copied(),
+                ledger: one_of::<ShadowLedger>(&followers).clone(),
+                ledger_at: followers.at().copied(),
+                twice: 0,
             }
         };
         *hub.viewed.lock().unwrap_or_else(PoisonError::into_inner) = seeded;
@@ -1328,6 +1420,41 @@ where
     /// when it was, so that a run is filed by the files as they stood at its start.
     pub fn declare(&mut self, declarations: Arc<dyn Declarations>) {
         self.declarations = declarations;
+    }
+
+    /// The policies by which the writer of shadow mode decides from now on, as the registry gives
+    /// them after a scan that changed a definition: the next job of the ingest takes them, and the
+    /// writer forgets its refusals and the sessions that had no policy, which a new snapshot may
+    /// decide (D16 of B19).
+    pub fn define_policies(&mut self, policies: Arc<dyn Policies>) {
+        self.policies = policies;
+        lock(&self.routing.shadow).forget();
+    }
+
+    /// Decides in shadow mode, in a job of the writer, every subject that the log holds pending:
+    /// the pass that the daemon runs once over the whole log at its start, for the sessions that
+    /// ran while no writer ran (`router.rs`). It is `None` where the keeper takes no job now.
+    pub fn decide_shadow(&mut self) -> Option<Waiting> {
+        let taking = Taking::of(None, &self.clock, &self.entropy);
+        let viewed = Arc::clone(&self.viewed);
+        let shadow = Arc::clone(&self.routing.shadow);
+        let policies = Arc::clone(&self.policies);
+        let (node, said) = (self.installation.node, self.diagnostics.clone());
+        let job = move |writer: &mut S, view: Viewing<S>| {
+            let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
+            write_shadow(
+                writer,
+                view,
+                &mut viewed,
+                &shadow,
+                policies.as_ref(),
+                node,
+                taking.sources(),
+                &said,
+            )?;
+            Ok(Took::Closed)
+        };
+        self.hand_off(job).ok()
     }
 
     /// Asks `checkouts` of the folder of each session that a hook starts, before the run of the
@@ -1960,6 +2087,8 @@ where
         let (source, body) = (source.clone(), request.body.to_vec());
         let (node, person) = (self.installation.node, self.installation.person);
         let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
+        let shadow = Arc::clone(&self.routing.shadow);
+        let (policies, said) = (Arc::clone(&self.policies), self.diagnostics.clone());
         let harness = harness.to_owned();
         let taken = Arc::clone(&self.taken);
         let ends = Arc::clone(&self.ends);
@@ -2109,6 +2238,18 @@ where
                     );
                 }
             }
+            // The shadow decisions of the sessions and workers that this job started, in its
+            // commit (`router.rs`).
+            appended.extend(write_shadow(
+                writer,
+                view,
+                &mut viewed,
+                &shadow,
+                policies.as_ref(),
+                node,
+                taking.sources(),
+                &said,
+            )?);
             drop(hiding);
             drop(kept_ends);
             if let Some(ended) = ended {
@@ -2317,6 +2458,18 @@ where
             Ok(_) => self.catch_up(),
             Err(not) => self.diagnostics.say(format!(
                 "hive daemon: the sessions whose harness is gone were not ended, and the next tick tries again: {not}"
+            )),
+        }
+    }
+
+    /// Brings the projections up to the shadow decisions of the pass of the start
+    /// ([`Hub::decide_shadow`]) once its job is kept, and says why where it was not: the next job of
+    /// a hook decides what it left.
+    pub fn shadow_decided(&mut self, kept: Kept) {
+        match kept.0 {
+            Ok(_) => self.catch_up(),
+            Err(not) => self.diagnostics.say(format!(
+                "hive daemon: the shadow decisions of the start were not written, and the next hook decides them: {not}"
             )),
         }
     }
@@ -3483,6 +3636,139 @@ mod tests {
         assert_eq!(status, 401);
         let (status, _) = ask(&mut hub, &bearer, "GET", "/v1/inbox", "");
         assert_eq!(status, 501);
+    }
+
+    /// Policies of a test: a policy whose default tier `standard` has a dial on the harness of each
+    /// session where `dial`, and on no harness where not.
+    struct Dialled(bool);
+
+    impl super::Policies for Dialled {
+        fn policy(
+            &self,
+            facts: &hive_router::shadow::decide::Facts,
+            _: Option<&hive_core::place::Folder>,
+        ) -> Option<hive_router::contract::Policy> {
+            let tier = hive_core::placement::Tier::Standard;
+            let dials = if self.0 {
+                vec![hive_router::contract::Dial::new(
+                    facts.found.harness().clone(),
+                    tier,
+                    hive_core::placement::DialSetting::from_reported("made-up-model")
+                        .expect("a model"),
+                    None,
+                    1,
+                )]
+            } else {
+                Vec::new()
+            };
+            Some(hive_router::contract::Policy::new(tier, dials))
+        }
+    }
+
+    /// The ids of the shadow decisions that the log of the hub holds.
+    fn shadow_decisions(hub: &mut Hub<MemoryStore>, bearer: &str) -> Vec<String> {
+        let page: Page<serde_json::Value> =
+            get!(hub, bearer, "/v1/events?kind=placement.decided&limit=1000");
+        page.items
+            .iter()
+            .filter(|item| item["event"]["data"]["level"] == "shadow")
+            .map(|item| item["event"]["id"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    /// The decisions of the list of the router: the kind of the session's own, and then the level of
+    /// the decision of each of its workers, which the list holds only once it is decided.
+    fn router_kinds(hub: &mut Hub<MemoryStore>, bearer: &str) -> Vec<String> {
+        let page: Page<serde_json::Value> = get!(hub, bearer, "/v1/router/sessions");
+        page.items
+            .iter()
+            .flat_map(|item| {
+                let mut kinds = vec![
+                    item["decision"]["kind"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                ];
+                kinds.extend(
+                    item["workers"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|worker| {
+                            worker["decided"]["level"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned()
+                        }),
+                );
+                kinds
+            })
+            .collect()
+    }
+
+    /// The job of a hook decides in shadow mode the session and the worker that it starts, before
+    /// it commits, and a later hook decides nothing again (the module doc of `router.rs`). A
+    /// session that the router refuses reads as refused, and once the policies change, the next
+    /// hook decides it.
+    #[test]
+    fn the_job_of_a_hook_decides_what_it_starts_in_shadow_mode_once() {
+        let start = Timestamp::from_unix_millis(1_893_484_800_000).expect("a time");
+        let clock = Arc::new(SimulatedClock::new(start));
+        let (mut hub, bearer) = hub(&clock);
+        hub.define_policies(Arc::new(Dialled(true)));
+        let send = |hub: &mut Hub<MemoryStore>, hook: &str| {
+            let (status, body) = ask(hub, &bearer, "POST", "/hooks/claude-code", hook);
+            assert_eq!((status, body.as_slice()), (200, &b""[..]), "{hook}");
+            clock.advance(seconds(1));
+        };
+        send(
+            &mut hub,
+            r#"{"hook_event_name":"SessionStart","session_id":"coordinator","cwd":"/work/shop","source":"startup"}"#,
+        );
+        send(
+            &mut hub,
+            r#"{"hook_event_name":"SubagentStart","session_id":"coordinator","agent_id":"a1","agent_type":"Explore"}"#,
+        );
+        assert_eq!(router_kinds(&mut hub, &bearer), ["decided", "shadow"]);
+        let decided = shadow_decisions(&mut hub, &bearer);
+        assert_eq!(
+            decided.len(),
+            2,
+            "one decision for the session and one for its worker"
+        );
+        send(
+            &mut hub,
+            r#"{"hook_event_name":"UserPromptSubmit","session_id":"coordinator","prompt":"x"}"#,
+        );
+        assert_eq!(
+            shadow_decisions(&mut hub, &bearer),
+            decided,
+            "a later hook decides nothing again"
+        );
+
+        let (mut hub, bearer) = super::tests::hub(&clock);
+        hub.define_policies(Arc::new(Dialled(false)));
+        let send = |hub: &mut Hub<MemoryStore>, hook: &str| {
+            let (status, body) = ask(hub, &bearer, "POST", "/hooks/claude-code", hook);
+            assert_eq!((status, body.as_slice()), (200, &b""[..]), "{hook}");
+            clock.advance(seconds(1));
+        };
+        send(
+            &mut hub,
+            r#"{"hook_event_name":"SessionStart","session_id":"other","cwd":"/work/shop","source":"startup"}"#,
+        );
+        assert_eq!(router_kinds(&mut hub, &bearer), ["refused"]);
+        assert_eq!(shadow_decisions(&mut hub, &bearer), Vec::<String>::new());
+        hub.define_policies(Arc::new(Dialled(true)));
+        send(
+            &mut hub,
+            r#"{"hook_event_name":"UserPromptSubmit","session_id":"other","prompt":"x"}"#,
+        );
+        assert_eq!(
+            router_kinds(&mut hub, &bearer),
+            ["decided"],
+            "new policies decide a session that the router refused"
+        );
     }
 
     /// The views are made from the projections that the hub follows: the state of each session from

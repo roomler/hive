@@ -652,6 +652,7 @@ fn start_from(
                 world: defined.world,
                 prices: defined.prices,
                 declarations: Some(defined.declarations),
+                policies: Some(defined.policies),
                 ..Given::default()
             };
             (given, Some(watching))
@@ -747,6 +748,11 @@ fn start_from(
     // The writer thread of the store takes the store from the hub, which writes through it from
     // here on (`keep.rs`).
     closing.running = Some(hub.hand_over(|store| Log::start(store, QUEUE_OF_JOBS))?);
+    // The writer of shadow mode decides once over the whole log, before the first hook (the module
+    // doc of `router.rs`).
+    if let Some(waiting) = hub.decide_shadow() {
+        hub.shadow_decided(waiting.kept_now());
+    }
     write_api_file(
         &config.home,
         &ApiFile {
@@ -2380,6 +2386,7 @@ where
     let rebuild = on_the_hub(hub, move |hub| {
         let rebuild = hub.defined(defined.world, defined.prices);
         hub.declare(defined.declarations);
+        hub.define_policies(defined.policies);
         rebuild
     })
     .await
@@ -3786,6 +3793,7 @@ mod tests {
             world: hive_api::server::read::World::default(),
             prices: None,
             declarations: None,
+            policies: None,
             dev: None,
             stand_in: None,
             hook_keys: None,
@@ -4088,6 +4096,7 @@ mod tests {
                 world: hive_api::server::read::World::default(),
                 prices: Some(hive_testkit::runner::bench::prices(Timestamp::MIN)),
                 declarations: Arc::new(hive_store::ingest::attribute::NoDeclarations),
+                policies: Arc::new(crate::daemon::router::NoPolicies),
             },
         ));
         let after = handled(&hub, &token, "/v1/sessions");
