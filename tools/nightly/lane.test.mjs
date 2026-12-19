@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { CASES_VAR, casesOf, commandsOf, faultsOf, filterOf, imageOf, LOAD, LOAD_SECONDS, OUT, resultOf, runLane, SCALE_VAR, SCHEMA_TESTS, SECONDS_VAR, SOAK, targetsOf, testTargetsOf } from "./lane.mjs";
+import { CASES_VAR, casesOf, commandsOf, faultsOf, filterOf, imageOf, KILL, LOAD, LOAD_SECONDS, OUT, resultOf, runLane, SCALE_VAR, SCHEMA_TESTS, SECONDS_VAR, SOAK, targetsOf, testTargetsOf } from "./lane.mjs";
 
 /** A report of nextest, in its form of JUnit, with invented tests. */
 const REPORT = `<?xml version="1.0" encoding="UTF-8"?>
@@ -156,7 +156,7 @@ test("the schema lane writes the cases into the folder of the build, installs it
     [process.execPath, "tools/nightly/schema/judge.mjs", path.join(target, "schema-cases.jsonl"), "--out", path.join(target, "schema-judged.json")],
     path.join(target, "schema-judged.json"),
   ]);
-  assert.throws(() => commandsOf("fuzz"), /There are: measure, tests, schema\./);
+  assert.throws(() => commandsOf("fuzz"), /There are: measure, tests, kill, schema\./);
   // The faults of a judgement, each by where it came from and what changed, and a count of those it does not list.
   const faults = [
     { source: "generated", kind: "run.started", path: "/data/x", change: "retyped", why: "read by the reader and refused by the schema" },
@@ -214,4 +214,80 @@ test("the schema lane fails on each fault of its judge, on a step that failed, a
   assert.equal(cases.ran.length, 1, "no install and no judge after the cases failed");
   assert.deepEqual(cases.result.failures, ["linux-x86_64: nextest ended with code 100, and its report names no test that failed"]);
   assert.equal(lane([0, null, 0]).result.failures[0], "linux-x86_64: the install of the judge ended with a signal");
+});
+
+/** The folder of the repository. */
+const ROOT = path.resolve(import.meta.dirname, "..", "..");
+
+/**
+ * The tests of the workspace that are ignored for the night, as their attribute says: each with
+ * its crate, the test binary whose folder or file holds it, or null in the source of a crate, and
+ * its path from the module of its file.
+ * @returns {{ crate: string, binary: string | null, test: string }[]}
+ */
+function nightTestsOf() {
+  const found = [];
+  const crates = path.join(ROOT, "crates");
+  for (const crate of fs.readdirSync(crates)) {
+    for (const part of ["src", "tests"]) {
+      const top = path.join(crates, crate, part);
+      if (!fs.existsSync(top)) continue;
+      for (const file of fs.readdirSync(top, { recursive: true, encoding: "utf8" })) {
+        if (!file.endsWith(".rs")) continue;
+        const pieces = file.replace(/\.rs$/, "").split(/[\\/]/);
+        const binary = part === "tests" ? pieces[0] : null;
+        const modules = (part === "tests" ? pieces.slice(1) : pieces).filter((piece, at, all) => !(at === all.length - 1 && ["mod", "lib", "main"].includes(piece)));
+        const text = fs.readFileSync(path.join(top, file), "utf8");
+        for (const [, name] of text.matchAll(/#\[ignore = "every night[^"]*"\]\s*(?:#\[[^\]]*\]\s*)*fn (\w+)/g)) found.push({ crate, binary, test: [...modules, name].join("::") });
+      }
+    }
+  }
+  return found;
+}
+
+/** The regular expression of a filter of the form `test(/<expression>/)`. */
+const regexOf = (/** @type {string} */ filter) => new RegExp(/test\(\/(.*)\/\)/.exec(filter)?.[1] ?? "$^");
+
+test("the lane kill runs the kill tests of the night, the ignored tests of every module named kill, and no other ignored test", () => {
+  const [kill, ...more] = commandsOf("kill");
+  assert.equal(more.length, 0);
+  assert.equal(kill.ticket, "kill");
+  assert.deepEqual(kill.env, {});
+  assert.deepEqual(kill.argv.slice(0, 3), ["cargo", "nextest", "run"]);
+  for (const [flag, value] of [["--profile", "nightly"], ["--run-ignored", "only"], ["-E", KILL]]) assert.equal(kill.argv[kill.argv.indexOf(flag) + 1], value, `${flag} ${value}`);
+  assert.ok(!kill.argv.includes("--cargo-profile"), "the lane kill runs on the build of the lane tests");
+  const [tests] = commandsOf("tests");
+  assert.deepEqual(kill.argv.slice(0, tests.argv.length), tests.argv, "under the profile and the flags of the lane tests");
+  assert.equal(filterOf("kill", new Set(["kill"])), `binary_id(/::kill$/) | (${KILL})`);
+  const killing = regexOf(KILL);
+  for (const name of ["sqlite::kill::a_thousand_rounds_of_ending_the_writer", "timers::kill::a_thousand_rounds_of_killing_the_driver", "kill::a_round", "a::kill::tests::x"]) assert.match(name, killing);
+  for (const name of ["sqlite::soak::a_simulated_week_is_taken", "killer::x", "skill::x", "a::kill_switch::x", "kill"]) assert.doesNotMatch(name, killing);
+});
+
+test("every test of the workspace that is ignored for the night is run by a lane of the night, the thousand rounds of the store's kill test among them", () => {
+  const night = nightTestsOf();
+  const store = night.find((t) => t.crate === "hive-store" && t.test === "sqlite::kill::a_thousand_rounds_of_ending_the_writer");
+  assert.ok(store, `the kill test of the store is ignored for the night where the lane kill looks for it: ${JSON.stringify(night)}`);
+  /** @type {[string, string, string][]} */
+  const lanes = [["soak", "soak", SOAK], ["load", "load", LOAD], ["kill", "kill", KILL], ["schema", "", SCHEMA_TESTS]];
+  for (const t of night) {
+    const by = lanes.filter(([, binary, filter]) => t.binary === binary || (filter === LOAD ? t.binary !== null && /^load::/.test(t.test) : regexOf(filter).test(t.test)));
+    assert.ok(by.length > 0, `${t.crate} ${t.test} is ignored for the night, and no lane runs it: name its module or its file soak, load or kill, or add it to the schema lane`);
+  }
+  assert.deepEqual(lanes.filter(([, , filter]) => filter === KILL).length, 1);
+});
+
+test("the job of the lane tests runs the lane kill after it, where the tests failed too, in a step with its own time bound", () => {
+  const workflow = fs.readFileSync(path.join(ROOT, ".github", "workflows", "nightly.yml"), "utf8");
+  const job = /\n {2}tests:\n([\s\S]*?)\n {2}\S/.exec(workflow)?.[1] ?? "";
+  const steps = job.split(/\n {6}- name: /).slice(1);
+  const at = (/** @type {RegExp} */ run) => steps.findIndex((step) => run.test(step));
+  const tests = at(/node tools\/nightly\/lane\.mjs tests /);
+  const kill = at(/node tools\/nightly\/lane\.mjs kill /);
+  assert.ok(tests >= 0 && kill > tests, "the lane kill runs after the lane tests, in the same job");
+  assert.match(steps[kill], /\n {8}if: \$\{\{ !cancelled\(\) \}\}\n/, "it runs where the lane tests failed");
+  const bound = Number(/\n {8}timeout-minutes: (\d+)\n/.exec(steps[kill])?.[1]);
+  const whole = Number(/\n {4}timeout-minutes: (\d+)\n/.exec(job)?.[1]);
+  assert.ok(bound > 0 && whole > bound, `the step has its own bound, ${bound} minutes, within the job's ${whole}`);
+  assert.ok(at(/upload-artifact/) > kill, "the results of the lane kill are kept with those of the lane tests");
 });

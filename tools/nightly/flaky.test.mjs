@@ -68,6 +68,7 @@ test("the record marks the flaky tests of the night in the history, and opens th
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), "hive-flaky-"));
   t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
   for (const system of SYSTEMS) fs.writeFileSync(path.join(folder, `tests-${system}.json`), JSON.stringify({ lane: "tests", of: "tests", system, night: night(8), passed: true, failures: [], flaky: system === "macos-arm64" ? [TEST] : [], reports: [] }));
+  for (const system of SYSTEMS) fs.writeFileSync(path.join(folder, `kill-${system}.json`), JSON.stringify({ lane: "kill", of: "kill", system, night: night(8), passed: true, failures: [], flaky: [], reports: [] }));
   /** @type {Map<string, string>[]} */
   const written = [];
   /** @type {string[]} */

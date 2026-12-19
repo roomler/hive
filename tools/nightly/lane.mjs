@@ -1,4 +1,4 @@
-// Usage: node tools/nightly/lane.mjs <measure|tests|schema> --system <name> --night <date> [--scale <n>] [--tries <n>]
+// Usage: node tools/nightly/lane.mjs <measure|tests|kill|schema> --system <name> --night <date> [--scale <n>] [--tries <n>]
 //
 // Runs one lane of the night on one system, and writes a result for each ticket of the lane to
 // nightly-out/<ticket>-<system>.json, beside the report of nextest of each run, which is
@@ -19,6 +19,12 @@
 //   tests     every test of the Cargo workspace, once more, under the nextest profile `nightly`,
 //             which tries a failed test once more: the ticket `tests`, and the flaky tests that
 //             the report names
+//   kill      the kill tests of the night, in the job of the lane tests after it, on its build and
+//             under the same profile, in a step of its own with its own time bound: the tests
+//             that are ignored in every module named `kill`, at any depth, and in every test
+//             binary named `kill`, and no other ignored test. Each plays a thousand rounds of
+//             ending a process at a point of its work; a child of a round, ignored as well, does
+//             nothing without the round that starts it. The ticket `kill`.
 //   schema    on Linux x86_64 alone, the exported schema of an event held against its reader: the
 //             tests of the module `nightly::schema` of the kit, the ignored one included, which
 //             writes about 206,000 cases to the file that HIVE_SCHEMA_CASES names in the folder of
@@ -39,6 +45,11 @@ import { flagsOf, NIGHT_SCALE } from "./plan.mjs";
 /** The tests of the soak in a module named `soak`, at any depth. */
 export const SOAK = "test(/(^|::)soak::/)";
 /**
+ * The kill tests in a module named `kill`, at any depth, which the lane `kill` runs where they are
+ * ignored: a thousand rounds a night, where a change runs a round at each point.
+ */
+export const KILL = "test(/(^|::)kill::/)";
+/**
  * The tests of the performance budgets in a module named `load` at the root of a test target. A
  * module named `load` in the source of a library is no budget: the loader of the registry is one.
  */
@@ -47,11 +58,11 @@ export const LOAD = "kind(test) & test(/^load::/)";
 /**
  * The filter of the tests of a module, and of the test binary of the same name where the
  * workspace holds one. nextest refuses a filter whose `binary_id` matches no binary.
- * @param {"load" | "soak"} name
+ * @param {"load" | "soak" | "kill"} name
  * @param {Set<string>} targets the names of the test targets of the workspace
  */
 export const filterOf = (name, targets) => {
-  const tests = name === "load" ? LOAD : SOAK;
+  const tests = { load: LOAD, soak: SOAK, kill: KILL }[name];
   return targets.has(name) ? `binary_id(/::${name}$/) | (${tests})` : tests;
 };
 
@@ -62,14 +73,14 @@ export const filterOf = (name, targets) => {
 export const testTargetsOf = (metadata) => new Set(metadata.packages.flatMap((p) => p.targets.filter((t) => t.kind.includes("test")).map((t) => t.name)));
 
 /**
- * The names of the test targets that a lane needs: those of the workspace for the lane `measure`,
- * which `cargo metadata` gives, and none for any other lane, which names no binary.
+ * The names of the test targets that a lane needs: those of the workspace for the lanes `measure`
+ * and `kill`, which `cargo metadata` gives, and none for any other lane, which names no binary.
  * @param {string} lane
  * @param {string} root the folder of the workspace
  * @param {(argv: string[], cwd: string) => string} [run] what runs a command and gives its output, which a test replaces
  */
 export function targetsOf(lane, root, run = (argv, cwd) => execFileSync(argv[0], argv.slice(1), { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 })) {
-  if (lane !== "measure") return new Set();
+  if (lane !== "measure" && lane !== "kill") return new Set();
   return testTargetsOf(JSON.parse(run(["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"], root)));
 }
 
@@ -109,6 +120,8 @@ export function commandsOf(lane, { scale = NIGHT_SCALE, tries = TRIES, targets =
       ];
     case "tests":
       return [{ ticket: "tests", argv: run, env: {} }];
+    case "kill":
+      return [{ ticket: "kill", argv: [...run, "--run-ignored", "only", "-E", filterOf("kill", targets)], env: {} }];
     case "schema": {
       const cases = path.join(target, "schema-cases.jsonl");
       const judged = path.join(target, "schema-judged.json");
@@ -119,7 +132,7 @@ export function commandsOf(lane, { scale = NIGHT_SCALE, tries = TRIES, targets =
       ];
     }
     default:
-      throw new Error(`${lane} is no lane of this script. There are: measure, tests, schema.`);
+      throw new Error(`${lane} is no lane of this script. There are: measure, tests, kill, schema.`);
   }
 }
 
