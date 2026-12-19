@@ -385,6 +385,17 @@ pub struct Tree {
     /// The harnesses that a start named: the world, kept whatever folds, so that the lineage of a
     /// session whose start memory does not hold names its ids under each of them ([`fold`]).
     harnesses: BTreeSet<HarnessName>,
+    /// What the sessions that folded as parts of their own leave to the agent that they stood
+    /// under: how many folded, and the latest life and end among them ([`fold`]).
+    folded: Map<AgentId, fold::Left>,
+    /// What a session that stands keeps of a session that folded as a part: the agent that it
+    /// stands under, the session that it continues, and its generation where it is a part that
+    /// came back ([`fold`]).
+    kept: Map<SessionId, fold::Kept>,
+    /// The time before which no end of a run that Hive opened stands again: the last life of its
+    /// agents as a session of it folded as a part, or as the record of its group gives it once it
+    /// is taken back. An end before it is not kept ([`fold`]).
+    floors: Map<RunId, Timestamp>,
 }
 
 /// What a change of facts reaches, to be made again.
@@ -695,11 +706,16 @@ impl Tree {
             .inspect(|_| visited(1))
             .filter_map(|agent| self.agents.get(agent))
             .filter(|node| node.agent.template.is_none())
-            .flat_map(|node| self.of_agent.get(&node.agent.id).into_iter().flatten())
-            .inspect(|_| visited(1))
-            .map(|(_, session)| {
-                let record = self.sessions.get(session)?;
-                record.end.as_ref().map(|end| end.at)
+            .flat_map(|node| {
+                let folded = self.folded.get(&node.agent.id).map(|left| Some(left.end));
+                let sessions = self.of_agent.get(&node.agent.id).into_iter().flatten();
+                sessions
+                    .inspect(|_| visited(1))
+                    .map(|(_, session)| {
+                        let record = self.sessions.get(session)?;
+                        record.end.as_ref().map(|end| end.at)
+                    })
+                    .chain(folded)
             })
             .collect();
         let since = ends?.into_iter().max()?;
@@ -1020,6 +1036,9 @@ impl Tree {
         let Some(run) = event.run else {
             return;
         };
+        if self.floors.get(&run).is_some_and(|floor| event.at < *floor) {
+            return;
+        }
         let end = RunEnd {
             at: event.at,
             outcome: data.outcome,
@@ -1367,6 +1386,13 @@ impl Tree {
 
     /// The session that a session continues under a new id of the harness, as its lineage says.
     fn join_of(&self, session: SessionId) -> Option<SessionId> {
+        let kept = self.kept.get(&session).and_then(|kept| kept.join);
+        self.join_held(session).or(kept)
+    }
+
+    /// The session that a session continues among those that memory holds, as [`Tree::join_of`]
+    /// finds it.
+    fn join_held(&self, session: SessionId) -> Option<SessionId> {
         let ((at, _), start) = self.session_starts.get(&session)?;
         let node = start.placement.node();
         let ids = self.by_harness.get(&start.harness);
@@ -1504,6 +1530,9 @@ impl Tree {
             return Some(*agent);
         }
         let (_, start) = self.session_starts.get(&session)?;
+        if let Some(kept) = self.kept.get(&session) {
+            return Some(kept.agent);
+        }
         let first = self
             .own
             .get(&start.agent)
@@ -1718,6 +1747,7 @@ impl Tree {
             .iter()
             .inspect(|_| visited(1))
             .map(|(_, session)| self.session_end(*session).map(|end| end.at))
+            .chain(self.folded.get(&agent).map(|left| Some(left.end)))
             .collect();
         Some(AgentEnd {
             at: ends?.into_iter().max()?,
@@ -1738,6 +1768,7 @@ impl Tree {
                     .get(session)
                     .map_or(*at, |went_on| (*at).max(*went_on))
             })
+            .chain(self.folded.get(&agent).map(|left| left.live))
             .max()
     }
 
@@ -1771,8 +1802,12 @@ impl Tree {
             .into_iter()
             .flatten()
             .inspect(|_| visited(1))
-            .enumerate()
-            .map(|(place, (_, id))| (*id, self.session_record(*id, agent, place)))
+            .scan(0, |place, (_, id)| {
+                let generation = self.generation(agent, *id, *place);
+                *place += usize::from(!self.came_back(*id));
+                Some((*id, generation))
+            })
+            .map(|(id, generation)| (id, self.session_record(id, agent, generation)))
             .collect();
         for (id, record) in records {
             match record {
@@ -1785,26 +1820,62 @@ impl Tree {
     /// Makes the record of one session that stands under an agent again, at its place among the
     /// sessions of the agent.
     fn make_record(&mut self, session: SessionId, agent: AgentId) {
-        let Some(place) = self
-            .of_agent
-            .get(&agent)
-            .into_iter()
-            .flatten()
-            .inspect(|_| visited(1))
-            .position(|(_, id)| *id == session)
-        else {
+        let Some(of) = self.of_agent.get(&agent) else {
             return;
         };
-        match self.session_record(session, agent, place) {
+        let mut place = 0;
+        let mut found = false;
+        for (_, id) in of.iter().inspect(|_| visited(1)) {
+            if *id == session {
+                found = true;
+                break;
+            }
+            place += usize::from(!self.came_back(*id));
+        }
+        if !found {
+            return;
+        }
+        let generation = self.generation(agent, session, place);
+        match self.session_record(session, agent, generation) {
             Some(record) => self.sessions.insert(session, record),
             None => self.sessions.remove(&session),
         };
     }
 
-    /// The record of a session at its place among the sessions of the agent it stands under.
-    fn session_record(&self, id: SessionId, agent: AgentId, place: usize) -> Option<Session> {
+    /// The generation of a session that stands under an agent, at its place among the sessions of
+    /// the agent that memory holds but those that came back as parts: a part that came back keeps
+    /// the generation that it folded with, the first session stands first, and every other stands
+    /// after the sessions of the agent that folded as parts ([`fold`]).
+    fn generation(&self, agent: AgentId, session: SessionId, place: usize) -> Option<u32> {
+        if let Some(generation) = self.kept.get(&session).and_then(|kept| kept.generation) {
+            return Some(generation);
+        }
+        let place = u32::try_from(place).ok()?;
+        let folded = match place {
+            0 => 0,
+            _ => self.folded.get(&agent).map_or(0, |left| left.count),
+        };
+        place.checked_add(1)?.checked_add(folded)
+    }
+
+    /// Whether a session that memory holds is a part that folded and came back, with the
+    /// generation that it folded with.
+    fn came_back(&self, session: SessionId) -> bool {
+        self.kept
+            .get(&session)
+            .is_some_and(|kept| kept.generation.is_some())
+    }
+
+    /// The record of a session with its generation among the sessions of the agent it stands
+    /// under.
+    fn session_record(
+        &self,
+        id: SessionId,
+        agent: AgentId,
+        generation: Option<u32>,
+    ) -> Option<Session> {
         let ((at, _), start) = self.session_starts.get(&id)?;
-        let generation = u32::try_from(place + 1).ok().and_then(Generation::new)?;
+        let generation = generation.and_then(Generation::new)?;
         let first = generation == Generation::FIRST;
         // A first generation has no rotation that started it.
         let rotation = self
