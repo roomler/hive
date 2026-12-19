@@ -9,8 +9,16 @@
 //!
 //! The encrypted file is the backend where the system has no store, and wherever the person asks
 //! for it, as for a value larger than the credential store of Windows takes. Its files are in the
-//! format of age, to the identity in `key.txt` of the folder of the vault, so the person reads one
-//! with `age -d -i <home>/vault/key.txt <file>`, the tool of the backend.
+//! format of age, to the identity of the vault, which is kept as an identity file of age: where the
+//! node has a store of the system, in its entry `hive/<vault id>/file-key`, and where it has none,
+//! in the file `key.txt` of the folder of the vault ([`file`](mod@file)). The person reads a file
+//! with `age -d -i <identity file> <file>`, the tool of the backend, and keeps a copy of the
+//! identity file as the backup of every value of the encrypted file, since a lost key loses them.
+//! The text of the entry is read with the tool of the store and saved as that file: on macOS
+//! `security find-generic-password -s hive/<vault id> -a file-key -w`, on Linux
+//! `secret-tool lookup hive-vault <vault id> handle file-key`, and on Windows a program that calls
+//! `CredReadW` for the target `hive/<vault id>/file-key`, since the credential manager of Windows
+//! does not show the text of a generic credential.
 //!
 //! A backend is asked for one entry at a time, by an [`EntryName`] that the vault made. It lists
 //! nothing and searches for nothing beyond that one name, so it never reads an entry of another
@@ -116,6 +124,31 @@ pub trait Backend: Send + Sync {
 
     /// Removes the entry. An entry that is missing is no error.
     fn remove(&self, entry: &EntryName) -> Result<(), BackendError>;
+}
+
+/// A store held in two places: the store of the system, which the backends of a vault hold and
+/// which keeps the identity of the encrypted file of the same vault
+/// ([`file::FileStore::keeping_its_key_in`]).
+impl<B: Backend + ?Sized> Backend for std::sync::Arc<B> {
+    fn kind(&self) -> BackendKind {
+        (**self).kind()
+    }
+
+    fn most(&self) -> usize {
+        (**self).most()
+    }
+
+    fn put(&self, entry: &EntryName, value: &Secret) -> Result<(), BackendError> {
+        (**self).put(entry, value)
+    }
+
+    fn get(&self, entry: &EntryName) -> Result<Secret, BackendError> {
+        (**self).get(entry)
+    }
+
+    fn remove(&self, entry: &EntryName) -> Result<(), BackendError> {
+        (**self).remove(entry)
+    }
 }
 
 /// Why a store did not do what it was asked. It never holds a byte of a value.
