@@ -41,7 +41,7 @@ use hive_core::clock::Clock;
 use hive_core::id::RunId;
 use hive_core::time::Timestamp;
 
-use super::{Followers, PAGE, Unequal, events_of, stated_keys};
+use super::{Followers, PAGE, Unequal, events_of};
 use crate::contract::{Entry, Position, ReadError, Reader, Scope, Store, StoreError, Stored};
 use crate::log::fold::{
     Folded, FoldedAt, FoldedRead, FoldedWrite, Folding, Group, Key, Mark, Narrow, Order, Place, Row,
@@ -282,7 +282,9 @@ impl Followers {
     /// names finds, where no parted projection holds the key. Rows written at the change of the
     /// event or after it hold it: the pass notes the group as met. Rows written before it do not
     /// hold the group as it stands: they go, and a group that the pass folded comes back with its
-    /// events before the event.
+    /// events before the event. The keys are read again after each round that brought a group
+    /// back, as in the net of the catch-up ([`Followers::rounds`]): the rows of a group that came
+    /// back are gone, so no group comes back twice.
     fn refold_net(
         &mut self,
         reader: &dyn Reader,
@@ -292,35 +294,32 @@ impl Followers {
         if self.parted.is_empty() {
             return Ok(());
         }
-        let mut named = stated_keys(event);
-        for parted in self.parted_ones() {
-            named.extend(parted.names(event));
-        }
-        if event.again {
-            named.push(Key::Event(event.event.id()));
-        }
         let change = event.position.change().get();
-        for key in named {
-            if self.holds(&key) {
-                continue;
-            }
-            for found in pass.store.found(&key)? {
-                if found.mark != *pass.mark {
+        self.rounds(event, &mut |followers, keys| {
+            let mut brought = false;
+            for key in keys {
+                if followers.holds(key) {
                     continue;
                 }
-                if found.change.get() >= change {
-                    pass.met.entry(found.group).or_insert(found.change.get());
-                    continue;
+                for found in pass.store.found(key)? {
+                    if found.mark != *pass.mark {
+                        continue;
+                    }
+                    if found.change.get() >= change {
+                        pass.met.entry(found.group).or_insert(found.change.get());
+                        continue;
+                    }
+                    if let Some(group) = pass.store.group_under(pass.mark, found.group)?
+                        && !followers.stands(&group)
+                    {
+                        followers.bring_back_to(reader, &group, change - 1)?;
+                        brought = true;
+                    }
+                    pass.unfold(&[found.group])?;
                 }
-                if let Some(group) = pass.store.group_under(pass.mark, found.group)?
-                    && !self.stands(&group)
-                {
-                    self.bring_back_to(reader, &group, change - 1)?;
-                }
-                pass.unfold(&[found.group])?;
             }
-        }
-        Ok(())
+            Ok(brought)
+        })
     }
 
     /// Folds, at the end of the page that reached `at`, each group that ended before the hold by
