@@ -1565,6 +1565,17 @@ test("the map of this repository shares the snapshots of every log of the kit, a
   for (const [f, block] of Object.entries(own)) assert.deepEqual(ownerOf(real, f), { kind: "block", pattern: f.split("/").slice(0, 4).join("/") + "/**", blocks: [block] }, f);
 });
 
+test("the map of this repository shares the list of the sketches of the docs, and leaves the rest of the crate to its block", () => {
+  const real = parseMap(realMap());
+  const o = ownerOf(real, "crates/hive-registry/tests/sketches.txt");
+  assert.equal(o.kind, "shared");
+  assert.equal(o.pattern, "crates/hive-registry/tests/sketches.txt");
+  assert.deepEqual(o.among, [], "the list is shared among all blocks, B11 included");
+  for (const f of ["crates/hive-registry/tests/sketches.rs", "crates/hive-registry/tests/other.txt", "crates/hive-registry/src/sketch.rs"]) {
+    assert.deepEqual(ownerOf(real, f), { kind: "block", pattern: "crates/hive-registry/**", blocks: ["B11"] }, f);
+  }
+});
+
 test("the check passes a change that adds new ground to its own block in the map", () => {
   const r = withChanges("B08", ["M\tplan/owners.toml", "A\tcrates/hive-store/src/blobs/store.rs"], mapBefore("crates/hive-store/src/blobs/**"));
   assert.equal(r.status, 0, r.stdout + r.stderr);
