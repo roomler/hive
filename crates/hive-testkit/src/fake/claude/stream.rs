@@ -35,10 +35,9 @@
 //! What the session takes on its standard input, and what it answers there at once, is the doc of
 //! [`input`].
 
-use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, PoisonError};
 
 use serde_json::{Map, Value, json};
 
@@ -221,9 +220,9 @@ pub struct Stream {
     key: KeySource,
     /// Whether the process has said `init`.
     initialised: AtomicBool,
-    /// The ids of the requests that the process wrote and that no answer has come to yet, shared
-    /// with the dialect that reads its standard input ([`Stream::reader`]).
-    open: Arc<Mutex<BTreeSet<String>>>,
+    /// The requests that the process wrote and that no answer has come to yet, shared with the
+    /// dialect that reads its standard input ([`Stream::reader`]).
+    open: Arc<input::Open>,
 }
 
 impl Stream {
@@ -238,7 +237,8 @@ impl Stream {
     }
 
     /// The dialect that reads the standard input of this process: it knows the requests that this
-    /// one wrote, so that it refuses an answer to a request that the session did not make.
+    /// one wrote, so that it refuses an answer to a request that the session did not make, and
+    /// takes the answer to a permission under the id of its call.
     pub fn reader(&self) -> Self {
         Self {
             started: self.started.clone(),
@@ -248,13 +248,14 @@ impl Stream {
         }
     }
 
-    /// Takes the id of a request that the process writes into the open requests.
-    fn opens(&self, line: &Value) {
+    /// Takes the id of a request that the process writes into the open requests, with the id of
+    /// the call whose permission it asks for, or `None` for a question.
+    fn opens(&self, line: &Value, call: Option<&str>) {
         if let Some(id) = line.get("request_id").and_then(Value::as_str) {
             self.open
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert(id.to_owned());
+                .insert(id.to_owned(), call.map(str::to_owned));
         }
     }
 
@@ -315,13 +316,13 @@ impl Stream {
             }
             Step::Permission { id, tool, input } if asks => {
                 let line = asked(session, said.count, tool, input_of(input), id);
-                self.opens(&line);
+                self.opens(&line, Some(id));
                 lines.push(line);
             }
             Step::Question { id, text } if asks => {
                 let input = json!({ "questions": [{ "question": text, "options": [] }] });
                 let line = asked(session, said.count, ASK_TOOL, input, id);
-                self.opens(&line);
+                self.opens(&line, None);
                 lines.push(line);
             }
             Step::Decided {
@@ -560,7 +561,7 @@ impl Dialect for Stream {
     }
 
     fn takes(&self, line: &[u8]) -> Option<Came> {
-        input::takes(line)
+        input::takes(line, &self.open)
     }
 
     fn refuses(&self, line: &[u8]) -> Option<String> {
