@@ -51,7 +51,7 @@ pub(crate) fn event_with(
 const HOUR: u64 = 3_600_000;
 
 /// The hold and the step of the daemon: a day, and an hour.
-fn folding() -> Folding {
+pub(crate) fn folding() -> Folding {
     Folding::new(
         Duration::from_millis(24 * HOUR).expect("a duration"),
         Duration::from_millis(EVERY_MS).expect("a duration"),
@@ -60,7 +60,12 @@ fn folding() -> Folding {
 
 /// [`event`], stated again at a later version of its kind, so that it comes again in place of
 /// the event of its id.
-fn again(n: u64, when: Timestamp, run: Option<RunId>, session: Option<SessionId>) -> String {
+pub(crate) fn again(
+    n: u64,
+    when: Timestamp,
+    run: Option<RunId>,
+    session: Option<SessionId>,
+) -> String {
     event(n, when, run, session, "toy.step").replace(r#""version":1"#, r#""version":2"#)
 }
 
@@ -105,7 +110,7 @@ struct RunTrack {
 /// (`harness`), the harness id of a session that it continues (`continues`), and the event that
 /// it reports on (`about`), which the event names. Its harness is `toy`.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
-struct Toy {
+pub(crate) struct Toy {
     runs: BTreeMap<RunId, RunTrack>,
     sessions: BTreeMap<SessionId, (BTreeSet<Uuid>, Option<Timestamp>)>,
     harness: BTreeMap<(HarnessName, ExternalId), SessionId>,
@@ -220,7 +225,7 @@ impl Parted for Toy {
 /// A stand-in for a projection that forgets by the groups that another names: the events of each
 /// session.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
-struct Seen(BTreeMap<SessionId, BTreeSet<Uuid>>);
+pub(crate) struct Seen(BTreeMap<SessionId, BTreeSet<Uuid>>);
 
 impl Projection for Seen {
     fn name(&self) -> &'static str {
@@ -270,7 +275,7 @@ impl Parted for Seen {
 /// A parted stand-in that counts what it is given for each session, so that an event given twice
 /// shows. It cannot take an event that comes again in place.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
-struct Tally(BTreeMap<SessionId, u64>);
+pub(crate) struct Tally(pub(crate) BTreeMap<SessionId, u64>);
 
 impl Projection for Tally {
     fn name(&self) -> &'static str {
@@ -309,7 +314,7 @@ impl Parted for Tally {
 
 /// A projection that never forgets: how many events the log holds.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
-struct Count(u64);
+pub(crate) struct Count(u64);
 
 impl Projection for Count {
     fn name(&self) -> &'static str {
@@ -335,7 +340,7 @@ impl Projection for Count {
 
 /// The projections of the tests: three that part their state, one of which counts, and one that
 /// does not.
-fn followers(parted: bool) -> Followers {
+pub(crate) fn followers(parted: bool) -> Followers {
     let mut followers = Followers::new();
     if parted {
         followers.add_parted(Toy::default()).expect("one name");
@@ -376,7 +381,7 @@ impl Bench for (MemoryStore, MemoryFolds) {
 
 /// The log of the play: run 1 ends on day 0, run 2 on day 1, and run 3 never ends. The second
 /// event of run 1 names its session alone.
-fn play() -> Vec<String> {
+pub(crate) fn play() -> Vec<String> {
     let (r1, r2, r3) = (Some(run(1)), Some(run(2)), Some(run(3)));
     let (s1, s2, s3) = (Some(session(1)), Some(session(2)), Some(session(3)));
     vec![
@@ -391,7 +396,7 @@ fn play() -> Vec<String> {
 
 /// The answers of a group: one row of the family `runs` for each of its runs, with what the
 /// stand-in holds of it.
-fn answers(followers: &Followers, group: &Group) -> Result<Vec<Row>, StoreError> {
+pub(crate) fn answers(followers: &Followers, group: &Group) -> Result<Vec<Row>, StoreError> {
     let toy = followers.get::<Toy>().expect("the stand-in is followed");
     Ok(group
         .runs
@@ -410,7 +415,7 @@ fn answers(followers: &Followers, group: &Group) -> Result<Vec<Row>, StoreError>
 }
 
 /// Folds at a time of the hub's clock, and gives the runs that folded.
-fn fold_at(
+pub(crate) fn fold_at(
     followers: &mut Followers,
     bench: &mut dyn Bench,
     folding: &mut Folding,
@@ -581,6 +586,10 @@ impl FoldedRead for Writes {
         self.rows.group(run)
     }
 
+    fn group_under(&self, mark: &Mark, run: RunId) -> Result<Option<Group>, StoreError> {
+        self.rows.group_under(mark, run)
+    }
+
     fn folded(&self) -> Result<Vec<FoldedAt>, StoreError> {
         self.rows.folded()
     }
@@ -600,6 +609,10 @@ impl FoldedWrite for Writes {
 
     fn unfold(&mut self, groups: &[RunId]) -> Result<(), StoreError> {
         self.rows.unfold(groups)
+    }
+
+    fn unfold_under(&mut self, mark: &Mark, groups: &[RunId]) -> Result<(), StoreError> {
+        self.rows.unfold_under(mark, groups)
     }
 
     fn drop_mark(&mut self, mark: &Mark) -> Result<(), StoreError> {
@@ -1047,7 +1060,8 @@ pub(crate) struct Track {
 
 /// A parted stand-in for the golden logs, whose runs seldom end: it holds each session by the
 /// events that name it, and names a group for each session that ended, named by the run of the
-/// session's id. While it holds a session, it holds the runs and the agents that its events name.
+/// session's id and holding the agents that its events name, so two sessions of one agent share a
+/// key. While it holds a session, it holds the runs and the agents that its events name.
 /// A report names the event that it is about (`about`).
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub(crate) struct Sessions(pub(crate) BTreeMap<SessionId, Track>);
@@ -1099,9 +1113,10 @@ impl Parted for Sessions {
         self.0
             .iter()
             .filter(|(_, track)| track.ended && track.last.is_some_and(|last| last < before))
-            .map(|(session, _)| {
+            .map(|(session, track)| {
                 let mut group = Group::of(named(*session));
                 group.sessions.insert(*session);
+                group.agents.clone_from(&track.agents);
                 group
             })
             .collect()

@@ -345,8 +345,8 @@ pub(crate) fn surface(store: &mut dyn FoldedWrite) {
     );
 }
 
-/// A group that two marks hold, unfolded while both hold it, leaves no row and no key under
-/// either.
+/// A group that two marks hold, unfolded under one of them, leaves the other whole; unfolded while
+/// both hold it, it leaves no row and no key under either.
 fn an_unfold_leaves_no_row_under_any_mark(store: &mut dyn FoldedWrite) {
     let (old, new) = (mark("build-1"), mark("build-2"));
     let eight = run_row(8, 3, 1, true, "eight");
@@ -364,6 +364,47 @@ fn an_unfold_leaves_no_row_under_any_mark(store: &mut dyn FoldedWrite) {
         found(store, &Key::Run(run(8))).len(),
         2,
         "two marks hold it"
+    );
+    store
+        .unfold_under(&new, &[run(8)])
+        .expect("the group unfolds under one mark");
+    assert_eq!(
+        found(store, &Key::Run(run(8))),
+        [(run(8), old, 30)],
+        "an unfold under one mark leaves the other whole"
+    );
+    assert_eq!(every(store, &new, "runs", Order::NewestFirst, 9), []);
+    assert_eq!(
+        every(store, &old, "runs", Order::NewestFirst, 9),
+        core::slice::from_ref(&eight)
+    );
+    assert_eq!(store.group(run(8)).expect("reads"), Some(group(8)));
+    let mut grown = group(8);
+    grown.sessions.insert(session(9));
+    store
+        .fold(&[Folded {
+            group: grown.clone(),
+            mark: new,
+            at: position(31),
+            rows: vec![eight.clone()],
+        }])
+        .expect("the group folds again");
+    assert_eq!(
+        store.group_under(&old, run(8)).expect("reads"),
+        Some(group(8))
+    );
+    assert_eq!(
+        store.group_under(&new, run(8)).expect("reads"),
+        Some(grown.clone())
+    );
+    assert_eq!(
+        store.group(run(8)).expect("reads"),
+        Some(grown),
+        "a group of two marks holds the keys of both"
+    );
+    assert_eq!(
+        store.group_under(&mark("build-3"), run(8)).expect("reads"),
+        None
     );
     store.unfold(&[run(8)]).expect("the group unfolds");
     for mark in [old, new] {

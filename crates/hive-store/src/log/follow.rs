@@ -22,7 +22,10 @@
 //! A projection added with [`Followers::add_parted`] parts its state by group as well
 //! ([`Parted`]): the framework folds the groups that ended past the hold ([`Followers::fold`]),
 //! and brings a group back from the log by run and by session ([`Followers::bring_back`],
-//! [`Followers::back`], and the net of [`Followers::catch_up_folded`]), as `super::fold` says.
+//! [`Followers::back`], and the net of [`Followers::catch_up_folded`]), as `super::fold` says. A
+//! rebuild of them all folds as it goes ([`Followers::rebuild_folded`]), so that it never holds
+//! every group of the log in memory, and [`refolded_as_followed`] holds it to the projections and
+//! the rows kept up.
 
 use core::any::Any;
 use core::fmt::{self, Debug};
@@ -39,6 +42,10 @@ use crate::contract::{
     Entry, Position, Projection, ReadError, Reader, Scope, Store, StoreError, Stored,
 };
 use crate::sqlite::Pinned;
+
+mod refold;
+
+pub use refold::{GroupAnswers, Refolded, Refolding, refolded_as_followed};
 
 /// How many events one read of a pass asks for.
 const PAGE: NonZeroUsize = NonZeroUsize::new(512).expect("512 is not zero");
@@ -158,6 +165,8 @@ pub enum Unequal {
     Store(StoreError),
     /// These projections differ.
     Projections(Vec<Differs>),
+    /// The folded rows differ, as this says ([`refolded_as_followed`]).
+    Rows(String),
 }
 
 impl fmt::Display for Unequal {
@@ -178,6 +187,10 @@ impl fmt::Display for Unequal {
                 }
                 Ok(())
             }
+            Self::Rows(differs) => write!(
+                f,
+                "the folded rows rebuilt from the log are not those kept up: {differs}"
+            ),
         }
     }
 }
