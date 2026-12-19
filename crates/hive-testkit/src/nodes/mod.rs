@@ -12,7 +12,12 @@
 //!   command on one node. Roomler's command line is the one carrier until Hive's own routes and
 //!   node agents (blocks B53, B54, B58) are a second. The fake carrier of the kit answers like
 //!   Roomler's command line, its failures included, and runs the command on this computer.
-//! - [`shell`]: the shells of the nodes.
+//! - [`shell`]: the quoting that each target shell needs, and the refusal of what it cannot quote.
+//! - [`remote`]: every command that the runner sends to a node, each one line for the shell of
+//!   that node: the probe, the selftest, the clean, and the drop from the superuser to the node's
+//!   user.
+//! - [`probe`]: what the first command of a node says of it: its system, who the carrier runs
+//!   commands as, the tools it has.
 //!
 //! **Time.** Every command has a limit under the carrier's own for one command, and the runner's
 //! wait for the carrier's program is that limit and a margin, read from the real clock through
@@ -24,6 +29,8 @@
 pub mod carrier;
 pub mod cells;
 pub mod landscape;
+pub mod probe;
+pub mod remote;
 pub mod shell;
 
 #[cfg(test)]
