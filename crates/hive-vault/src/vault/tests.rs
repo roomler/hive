@@ -1809,3 +1809,5 @@ fn a_check_writes_nothing_where_another_command_changed_the_prints_meanwhile() {
     let text = [text_of(&canary.values()[0]), text_of(&canary.values()[1])].concat();
     assert_eq!(found(&vault, &text), [first, later]);
 }
+
+mod changes;

@@ -922,6 +922,7 @@ dependencies = [
  "hive-store",
  "hive-testkit",
  "hive-tui",
+ "hive-vault",
  "libc",
  "portable-pty",
  "proptest",

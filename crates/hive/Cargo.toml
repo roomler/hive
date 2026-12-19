@@ -28,6 +28,7 @@ hive-router = { path = "../hive-router" }
 hive-rules = { path = "../hive-rules" }
 hive-store = { path = "../hive-store" }
 hive-tui = { path = "../hive-tui" }
+hive-vault = { path = "../hive-vault" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -36,6 +37,7 @@ tokio = { workspace = true, features = ["time"] }
 [dev-dependencies]
 hive-core = { path = "../hive-core", features = ["testing"] }
 hive-testkit = { path = "../hive-testkit" }
+hive-vault = { path = "../hive-vault", features = ["testing"] }
 portable-pty.workspace = true
 proptest.workspace = true
 serde.workspace = true
