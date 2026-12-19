@@ -5,7 +5,8 @@
 //!   definitions of the list, and gives none where the file does not load.
 //! - [`making`] makes the list in force from the sanitizer's rules of the build, the rules built
 //!   into Hive ([`order`]) and the rules of the file `rules.toml` of the installation. A list
-//!   that is refused leaves the one before it in force.
+//!   that is refused leaves the one before it in force. At the start of the daemon there is no list
+//!   before it, and [`start`] holds what a refused file would decide and asks the person.
 //! - [`table`] is the file `<home>/rules/list.json`, which the daemon writes at each change of
 //!   the list in force and which the shim and `hive rules` read.
 //!
@@ -20,4 +21,5 @@ pub mod hook;
 pub mod ids;
 pub mod making;
 pub mod order;
+pub mod start;
 pub mod table;

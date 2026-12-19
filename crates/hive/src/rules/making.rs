@@ -8,6 +8,9 @@
 //! The daemon makes the list at its start and after each scan of the registry that changed the
 //! file ([`put_in_force`]). A list that is refused leaves the list before it in force, and the
 //! refusal is said with the name of the rule: by `hive rules`, and in the problems of the daemon.
+//! At the start there is no list before it, and the list in force fails closed instead: what the
+//! rules of the refused file would decide is held and asked of the person, until a file makes a
+//! list (`super::start`).
 //! With no file, the list holds the sanitizer's rules of the build alone, and every point fails
 //! open.
 

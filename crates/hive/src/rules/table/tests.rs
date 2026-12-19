@@ -306,6 +306,7 @@ fn the_table_is_readable_by_its_owner_only() {
             "the table is its owner's alone: {mode:o}"
         );
     }
+    // The message names no SID of the user, so that no account id reaches the log of CI.
     #[cfg(windows)]
     {
         use crate::daemon::home::testing::acl;
@@ -316,7 +317,12 @@ fn the_table_is_readable_by_its_owner_only() {
                 && dacl.names_the_owner
                 && dacl.names_system
                 && dacl.others.is_empty(),
-            "the table is owned by the user, and its protected DACL names that owner and SYSTEM alone: {dacl:?}"
+            "the table is owned by the user, and its protected DACL names that owner and SYSTEM alone: protected {}, owned by the user {}, names the owner {}, names SYSTEM {}, others {}",
+            dacl.protected,
+            dacl.owned_by_the_user,
+            dacl.names_the_owner,
+            dacl.names_system,
+            dacl.others.len()
         );
     }
 }
