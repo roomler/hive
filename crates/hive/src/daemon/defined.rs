@@ -87,17 +87,21 @@ use hive_core::clock::Clock;
 use hive_core::cost::PriceTable;
 use hive_core::id::{NodeId, ProjectId};
 use hive_core::place::Folder;
-use hive_core::place::Spelling;
+use hive_core::place::{Spelling, System};
 use hive_core::placement::DialSetting;
-use hive_registry::file::{Files, Standing, repository_of};
+use hive_registry::file::{Files, Root, Standing, repository_of};
 use hive_registry::kinds::{self, accounts, prices, project};
-use hive_registry::registry::{Registry, Snapshot};
+use hive_registry::registry::{Origin, Registry, Snapshot};
 use hive_registry::version::SCAN_EVERY_MS;
+use hive_router::contract::Policy;
+use hive_router::rules::files;
+use hive_router::shadow::decide::Facts;
 use hive_store::ingest::Home;
 use hive_store::ingest::attribute::Declarations;
 use hive_store::ingest::places::Resolve;
 
 use super::hub::{Checkouts, first_world, unfiled};
+use super::router::Policies;
 
 /// What the files of the person define for the hub at one time (the module doc).
 #[derive(Clone)]
@@ -109,13 +113,20 @@ pub struct Defined {
     pub prices: Option<PriceTable>,
     /// The folders that declare a project.
     pub declarations: Arc<dyn Declarations>,
+    /// The policies by which the writer of shadow mode decides ([`Policied`]).
+    pub policies: Arc<dyn Policies>,
 }
 
 impl Defined {
     /// What `snapshot` defines for the home `ids`, its folders resolved and spelled on `places`,
     /// the file system of the node of the home, for the person whose folder is `person`, below
     /// which the accounts file names a folder by `~`.
-    pub fn of(snapshot: &Snapshot, ids: Home, places: &dyn Resolve, person: Option<&Path>) -> Self {
+    pub fn of(
+        snapshot: &Arc<Snapshot>,
+        ids: Home,
+        places: &dyn Resolve,
+        person: Option<&Path>,
+    ) -> Self {
         let home = unfiled(ids.unfiled);
         let mut projects = vec![home];
         projects.extend(
@@ -150,7 +161,53 @@ impl Defined {
             },
             prices: list.map(|list| list.table),
             declarations: Arc::new(Declared::of(snapshot, ids.node, places)),
+            policies: Arc::new(Policied::of(snapshot, places)),
         }
+    }
+}
+
+/// The policies of one snapshot by which the writer of shadow mode decides a session (`router.rs`):
+/// the policy that the router files of the snapshot give the project of the session's run at the
+/// time of its start (`hive_router::rules::files::policy`), with the router file of the checkout
+/// of its workspace as its own where the snapshot holds that checkout as a root (D15 of B19). A
+/// checkout is known by the key of its spelling on the node of the home, as a declared folder is.
+pub struct Policied {
+    snapshot: Arc<Snapshot>,
+    system: System,
+    checkouts: BTreeMap<String, Origin>,
+}
+
+impl Policied {
+    /// The policies of `snapshot`, its checkouts spelled on `places`, the file system of the node
+    /// of the home.
+    pub fn of(snapshot: &Arc<Snapshot>, places: &dyn Resolve) -> Self {
+        let system = places.system();
+        let checkouts = snapshot
+            .roots()
+            .iter()
+            .filter_map(|root| match root {
+                Root::Repository(path) => {
+                    let folder = Folder::new(path.display().to_string()).ok()?;
+                    let resolved = places.resolve(&folder).resolved;
+                    let spelling = Spelling::of(system, resolved.as_ref().unwrap_or(&folder));
+                    Some((spelling.key().to_owned(), Origin::Root(root.clone())))
+                }
+                _ => None,
+            })
+            .collect();
+        Self {
+            snapshot: Arc::clone(snapshot),
+            system,
+            checkouts,
+        }
+    }
+}
+
+impl Policies for Policied {
+    fn policy(&self, facts: &Facts, checkout: Option<&Folder>) -> Option<Policy> {
+        let own =
+            checkout.and_then(|folder| self.checkouts.get(Spelling::of(self.system, folder).key()));
+        files::policy(&self.snapshot, facts.project, own, facts.started_at)
     }
 }
 

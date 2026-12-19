@@ -12,9 +12,9 @@
 //! the daemon's own views, in the world of the seed (`seed_world`), whose log states the model and
 //! the account of its sessions (#269). Each run holds that the check left out exactly the resources
 //! that this build does not serve and that are not reserved, as the server's list of what it serves
-//! and the crates that the daemon names give them: the router's among them until the join with
-//! block B19 (#248). The views of the daemon's own projections are held to the golden views at
-//! every checkpoint of every golden log and of the seed
+//! and the crates that the daemon names give them: the findings' among them until the daemon
+//! follows the findings of the analyser (#248). The views of the daemon's own projections are held
+//! to the golden views at every checkpoint of every golden log and of the seed
 //! (`views_match_the_golden_views_at_every_checkpoint`).
 
 use std::io::{Read as _, Write as _};
@@ -30,7 +30,9 @@ use hive::daemon::hub::{Given, ONLINE_AFTER_REPORT_MS};
 use hive::daemon::ids::write_ids;
 use hive::daemon::listen::{Config, Started, serve, start_given};
 use hive::daemon::parts;
+use hive::daemon::router::Policies;
 use hive_api::contract::resource::Resource;
+use hive_api::contract::router::{RouterDecision, RouterSessionView};
 use hive_api::contract::tasks::TaskView;
 use hive_api::contract::views::{
     AccountView, AgentView, NodeView, Page, PlacementView, ProjectView, RunView, SessionView,
@@ -40,7 +42,10 @@ use hive_api::server::read::World;
 use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
 use hive_core::cost::Count;
 use hive_core::placement::DialSetting;
+use hive_core::placement::Tier;
 use hive_core::time::{Duration, Timestamp};
+use hive_router::contract::{Dial, Policy};
+use hive_router::shadow::decide::Facts;
 use hive_store::contract::{Appended, Position, Writer};
 use hive_store::ingest::Home as Ids;
 use hive_store::sqlite::SqliteStore;
@@ -54,7 +59,7 @@ use hive_testkit::runner::process::Deadline;
 use serde::de::DeserializeOwned;
 use tokio::sync::oneshot;
 
-use crate::golden::Golden;
+use crate::golden::{Golden, router_items};
 
 /// The most that a test waits for each step: a socket and channel timeout far past what a step
 /// takes, which only a failure reaches.
@@ -250,14 +255,22 @@ fn ids_of(log: &GoldenLog, unfiled: hive_core::id::ProjectId) -> Ids {
     }
 }
 
+/// An item of the router without what the server makes of the requests of its session, its
+/// prediction and its drift, which a golden log does not give (`router_items`).
+fn of_the_log(mut item: RouterSessionView) -> RouterSessionView {
+    item.prediction = None;
+    item.drift = None;
+    item
+}
+
 /// The resources of the contract that this build does not serve and that are not reserved: those
-/// that the check leaves out of a server of this build. The router's is one until the join with
-/// block B19 (#248), and so is a resource that a contract change adds before the daemon serves
-/// it, so the set comes from what the server serves ([`SERVES`]) and from the resources of the
-/// crates that the daemon names ([`parts::serves`]), and not from a list of names. The set follows
-/// what the build serves and holds no floor of it: a build that serves one resource fewer passes
-/// here, and `every_route_answers_the_golden_views_of_each_checkpoint` in the tests of the server
-/// asks every resource of `SERVES` for an answer.
+/// that the check leaves out of a server of this build. The findings' is one until the daemon
+/// follows the findings of the analyser (#248), and so is a resource that a contract change adds
+/// before the daemon serves it, so the set comes from what the server serves ([`SERVES`]) and from
+/// the resources of the crates that the daemon names ([`parts::serves`]), and not from a list of
+/// names. The set follows what the build serves and holds no floor of it: a build that serves one
+/// resource fewer passes here, and `every_route_answers_the_golden_views_of_each_checkpoint` in
+/// the tests of the server asks every resource of `SERVES` for an answer.
 fn not_served() -> std::collections::BTreeSet<&'static str> {
     let wired: Vec<Resource> = parts::serves()
         .iter()
@@ -444,8 +457,9 @@ fn tasks_of(log: &GoldenLog, checkpoint: &Checkpoint) -> Vec<TaskView> {
 
 /// The daemon, started on its own store and its own projections at each checkpoint of each golden
 /// log of the kit, answers the golden views of the checkpoint over its socket: the projects, the
-/// runs and the agents with their counts of tasks, the sessions, the placements, the accounts with
-/// their limits, and the nodes, and the tasks as the kit reads them from the log.
+/// runs and the agents with their counts of tasks, the sessions, the placements, the list of the
+/// router as the mock makes it but for what the server makes of the requests (`of_the_log`), the
+/// accounts with their limits, and the nodes, and the tasks as the kit reads them from the log.
 /// The store of its home grows by the lines of each checkpoint while the daemon is stopped, and the
 /// daemon rebuilds its projections from it at its start, in the world of the bench and with its
 /// price table. Its node is a node of its own, which no log names (`own_ids`), so that every node
@@ -499,6 +513,12 @@ fn views_match_the_golden_views_at_every_checkpoint() {
             assert_eq!(sessions, views.sessions, "the sessions of {case}");
             let placements: Vec<PlacementView> = serving.all("/v1/placements");
             assert_eq!(placements, views.placements, "the placements of {case}");
+            let router: Vec<RouterSessionView> = serving.all("/v1/router/sessions");
+            assert_eq!(
+                router.into_iter().map(of_the_log).collect::<Vec<_>>(),
+                router_items(views),
+                "the router of {case}"
+            );
             let mut accounts: Page<AccountView> = serving.get("/v1/accounts");
             for account in &mut accounts.items {
                 for limit in &mut account.limits {
@@ -565,4 +585,118 @@ fn views_match_the_golden_views_at_every_checkpoint() {
         serving.stop();
     }
     assert!(placed > 0, "the seed decides placements");
+}
+
+/// Policies of a test: a policy whose default tier `standard` has a dial on the harness of each
+/// session where `dial`, and on no harness where not, so that the router refuses each session
+/// with no dial of its tier.
+struct Dialled {
+    dial: bool,
+}
+
+impl Policies for Dialled {
+    fn policy(&self, facts: &Facts, _: Option<&hive_core::place::Folder>) -> Option<Policy> {
+        let dials = if self.dial {
+            vec![Dial::new(
+                facts.found.harness().clone(),
+                Tier::Standard,
+                DialSetting::from_reported("made-up-model").expect("a model"),
+                None,
+                1,
+            )]
+        } else {
+            Vec::new()
+        };
+        Some(Policy::new(Tier::Standard, dials))
+    }
+}
+
+/// The shadow decisions that the log of a daemon holds, by the ids of their events, as the list of
+/// the events gives each event inside its item.
+fn shadow_decisions(serving: &Serving) -> Vec<String> {
+    serving
+        .get::<Page<serde_json::Value>>("/v1/events?kind=placement.decided&limit=1000")
+        .items
+        .into_iter()
+        .filter(|item| {
+            item["event"]["kind"] == "placement.decided"
+                && item["event"]["data"]["level"] == "shadow"
+        })
+        .map(|item| item["event"]["id"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// The daemon decides in shadow mode, at its start, every session of the log that has no decision
+/// (the module doc of `daemon/router.rs`): over the first golden log of the kit, each session of the list of the router
+/// reads as decided once the start is over, and a second start decides nothing again. Where the
+/// policy has no dial of the tier of a session on its harness, the router refuses it, and the list
+/// reads it as refused, from the refusals that the writer keeps.
+#[test]
+fn the_start_decides_each_session_in_shadow_mode_once() {
+    let (name, folder) = bench_logs().into_iter().next().expect("a golden log");
+    let log = GoldenLog::read(&folder).unwrap_or_else(|why| panic!("{why}"));
+    let last = log.views.checkpoints.last().expect("a last checkpoint");
+    let (world, prices) = (bench_world(&log, last), bench::prices(Timestamp::MIN));
+    let start = |home: &Path, dial: bool| {
+        Serving::start(
+            home,
+            last.at,
+            false,
+            Given {
+                world: world.clone(),
+                prices: Some(prices.clone()),
+                policies: Some(Arc::new(Dialled { dial })),
+                ..Given::default()
+            },
+        )
+    };
+    let home = Home::new("shadow").expect("a home of the test");
+    write_ids(home.folder(), &own_ids(&log)).expect("the ids of the home are written");
+    append(home.folder(), &log, 0..log.texts.len());
+    let serving = start(home.folder(), true);
+    let router: Vec<RouterSessionView> = serving.all("/v1/router/sessions");
+    assert!(!router.is_empty(), "the log {name} holds sessions");
+    let undecided: Vec<_> = router
+        .iter()
+        .filter(|item| !matches!(item.decision, RouterDecision::Decided { .. }))
+        .map(|item| item.session)
+        .collect();
+    assert_eq!(undecided, Vec::new(), "every session of {name} is decided");
+    let first = shadow_decisions(&serving);
+    assert!(!first.is_empty(), "the start wrote shadow decisions");
+    serving.stop();
+    let serving = start(home.folder(), true);
+    assert_eq!(
+        shadow_decisions(&serving),
+        first,
+        "a second start decides nothing again"
+    );
+    serving.stop();
+
+    let home = Home::new("shadow-refused").expect("a home of the test");
+    write_ids(home.folder(), &own_ids(&log)).expect("the ids of the home are written");
+    append(home.folder(), &log, 0..log.texts.len());
+    let serving = start(home.folder(), false);
+    let router: Vec<RouterSessionView> = serving.all("/v1/router/sessions");
+    let wrote = shadow_decisions(&serving);
+    serving.stop();
+    assert_eq!(
+        wrote,
+        Vec::<String>::new(),
+        "a refused session is not decided"
+    );
+    let refused = router
+        .iter()
+        .filter(|item| matches!(item.decision, RouterDecision::Refused { .. }))
+        .count();
+    let decided_before = router
+        .iter()
+        .filter(|item| matches!(item.decision, RouterDecision::Decided { .. }))
+        .count();
+    assert_eq!(
+        refused + decided_before,
+        router.len(),
+        "each session of {name} that the log decided nothing for reads as refused"
+    );
+    assert!(refused > 0, "the router refused a session of {name}");
 }

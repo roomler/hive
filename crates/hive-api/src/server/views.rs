@@ -771,7 +771,7 @@ mod tests {
 
     use super::*;
     use crate::server::read::fixture::id;
-    use crate::server::read::{Unfollowed, Views, World};
+    use crate::server::read::{Unfollowed, Unmade, Views, World};
 
     /// A time of the tests.
     fn time(text: &str) -> Timestamp {
@@ -796,6 +796,7 @@ mod tests {
             tasks: &unfollowed.tasks,
             projects: &[],
             world,
+            made: &Unmade,
             here,
             at,
         }
