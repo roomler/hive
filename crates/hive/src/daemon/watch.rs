@@ -381,6 +381,15 @@ impl Watched {
         self.sessions.remove(&session);
     }
 
+    /// The harness of each session that it watches, in the order of the sessions: what a climb of
+    /// `holder.rs` looks for, to tell whether a connection is a session's.
+    pub fn harnesses(&self) -> Vec<(SessionId, Held)> {
+        self.sessions
+            .iter()
+            .map(|(session, hold)| (*session, hold.held))
+            .collect()
+    }
+
     /// How many sessions it watches.
     #[cfg(test)]
     pub fn len(&self) -> usize {
