@@ -35,17 +35,21 @@ pub const MOVE_PAUSE: Duration = Duration::from_millis(100);
 
 /// The pause of `hive db` between two tries of a move onto a name that another program holds:
 /// [`MOVE_PAUSE`] on the timer of the daemon's sources, in a runtime of its own on the thread that
-/// moves, so that the store itself never waits. A runtime that cannot be made waits for nothing,
-/// and the tries stay bounded.
+/// moves, so that the store itself never waits ([`waited`]).
 pub fn pause() -> Pause {
-    Pause::new(|_| {
-        if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-        {
-            runtime.block_on(Deadline::after(MOVE_PAUSE));
-        }
-    })
+    Pause::new(|_| waited(MOVE_PAUSE))
+}
+
+/// Waits `wait` on the timer of the daemon's sources, in a runtime of its own. The timer is made
+/// inside the runtime, which it needs: the command line runs in none, and a timer made outside one
+/// panics. A runtime that cannot be made waits for nothing, and the tries stay bounded.
+fn waited(wait: Duration) {
+    if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+    {
+        runtime.block_on(async { Deadline::after(wait).await });
+    }
 }
 
 /// Runs `hive db` with the words after `db`.
@@ -176,7 +180,9 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
     use std::process::ExitCode;
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc::channel;
+    use std::sync::{Arc, Mutex, PoisonError};
     use std::time::Duration;
 
     use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
@@ -190,7 +196,7 @@ mod tests {
 
     use hive_store::sqlite::moving::Pause;
 
-    use super::{moved, part_of, run};
+    use super::{moved, part_of, run, waited};
 
     /// How long a test waits for what the writer thread sends, by the timeout of a channel: far
     /// past what it takes.
@@ -503,6 +509,57 @@ mod tests {
         );
         assert_eq!(bytes(&came), b"a file that came meanwhile");
         assert_eq!(bytes(&part), b"a copy");
+    }
+
+    /// The pause of `hive db backup` between two tries of a move makes its timer in its own
+    /// runtime: the command line runs in none, and a timer made outside one panics.
+    #[test]
+    fn the_pause_between_two_tries_waits_outside_any_runtime() {
+        waited(Duration::ZERO);
+    }
+
+    /// A copy that another program holds open is moved at the second try, after a pause on the
+    /// timer of `hive db` outside any runtime, in which the other program lets it go. On Windows the
+    /// first try is refused and the pause runs once. Linux and macOS move an open file at the first
+    /// try, and the pause does not run.
+    #[test]
+    fn a_copy_held_open_is_moved_at_the_second_try() {
+        let home = Home::new("db-move-held").expect("a home of the kit");
+        let into = home.folder().join("a backup");
+        let part = part_of(&into);
+        std::fs::write(&part, b"a copy").expect("a file is written");
+        let holder = Mutex::new(Some(held(&part)));
+        let pauses = Arc::new(AtomicU32::new(0));
+        let counted = Arc::clone(&pauses);
+        let pause = Pause::new(move |_| {
+            waited(Duration::ZERO);
+            drop(holder.lock().unwrap_or_else(PoisonError::into_inner).take());
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        moved(&part, &into, &pause).expect("the copy is moved once it is let go");
+        assert_eq!(bytes(&into), b"a copy");
+        assert!(!part.exists(), "the copy left its name beside the backup");
+        assert_eq!(
+            pauses.load(Ordering::SeqCst),
+            u32::from(cfg!(windows)),
+            "a pause between the first try and the second on Windows, and none elsewhere"
+        );
+    }
+
+    /// A file opened for reading, which on Windows another program may read and neither write,
+    /// move nor remove, as a scanner holds a new file.
+    fn held(file: &Path) -> std::fs::File {
+        let mut open = std::fs::OpenOptions::new();
+        open.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            /// `FILE_SHARE_READ`: others may read the file, and neither write, move nor remove it.
+            const SHARE_READ: u32 = 1;
+            open.share_mode(SHARE_READ);
+        }
+        open.open(file)
+            .unwrap_or_else(|error| panic!("{} opens: {error}", file.display()))
     }
 
     /// `hive db check` of a new store says its schema and its counts, and that nothing is wrong. Of
