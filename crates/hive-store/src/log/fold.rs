@@ -23,14 +23,32 @@
 //!   read, up to the position of the projections and each id once. The net of
 //!   `Followers::catch_up_folded` brings back the group of an event whose run, agent or session,
 //!   or a key that a parted projection says it names ([`Parted::names`]), no parted projection
-//!   holds, where the keys find it folded at an earlier position. An event that comes again names
-//!   its own id, which the key of an event of a folded group finds. A key of an event that no row
+//!   holds, where the keys find it folded at an earlier position. Once a group is back, the net
+//!   reads the keys of the event again over what memory then holds, and brings back what is new,
+//!   until no group comes back: so a key that only a folded group knows, such as the lineage that
+//!   the report of a session states, brings its group back too. No group comes back twice, so the
+//!   rounds are bounded by the groups, the parts and the records on disk. A taken-back record
+//!   counts as a group that came back, since it may change the keys that an event names. An
+//!   event that comes again names its own id, which the key of an event of a folded group finds. A key of an event that no row
 //!   holds finds its group through the event that the log holds of it (`Reader::get`): so a report
 //!   whose envelope names nothing of the group comes to the group of the event it is about. The
 //!   rows of a group brought back stay until the caller removes them once it stands in memory, and
 //!   a read takes a group from memory where memory holds it. A group that stands while its rows
 //!   stayed, as after a start, is never brought back again: its events would be given twice. A
 //!   parted projection is never rebuilt alone: where one must be rebuilt, every parted one is.
+//! - **A part and a record.** A group holds its parts apart from its agent and run record: a
+//!   projection may give a session that ended past the hold as a group of its own, a part, while
+//!   the agent, the run or the lineage that it is of stands, and keep a small record of what
+//!   stands ([`Parted::record`]). A part folds and comes back by its events, as any group, and
+//!   folds before the group that it is of. A group of which a parted projection keeps a record
+//!   folds with its record as a row of [`RECORDS`], and its own events are those of its sessions
+//!   and those of its runs whose envelope names no session or one of its own: the fold writes the
+//!   key of each, and a later event that names the group takes back the record and gives those
+//!   events again ([`Parted::take_back`]), never the events of its parts. A part
+//!   comes back after the groups with a record that its events name, such as the run that it is
+//!   of, so its events never make that run stand without its record. So a durable agent
+//!   costs no memory that grows with its parts. A read sees each session in one
+//!   place: in memory, or in the rows of the part or the group that folded it.
 //!
 //! The rows ([`Row`]) and the keys that find a group are written and read through [`FoldedWrite`]
 //! and [`FoldedRead`]: the store on SQLite holds them in the tables of migration 0002
@@ -56,6 +74,16 @@ pub const EVERY_MS: u64 = 3_600_000;
 
 /// The family of the rows that are keys alone: each finds its group.
 pub const KEYS: &str = "key";
+
+/// The family of the rows that hold the record of a group that a parted projection keeps
+/// ([`Parted::record`]): one row for each projection that keeps one, under the key that
+/// [`record_key`] gives.
+pub const RECORDS: &str = "record";
+
+/// The key of the row of the record that a projection keeps of a group: `<projection>/<run>`.
+pub fn record_key(projection: &str, group: RunId) -> String {
+    format!("{projection}/{group}")
+}
 
 /// The mark of the rows: the SHA-256 of the build, the price table, the zone, the version of each
 /// projection and the mark of the kinds that wrote them. Rows of another mark are written again.
@@ -229,7 +257,9 @@ impl Group {
 pub trait Parted {
     /// The groups that ended before `before`: every run and session of each holds an end, and the
     /// latest of those ends and of the last event of each session came before it. Only the
-    /// projection that names the groups gives any; one that forgets by them gives none.
+    /// projection that names the groups gives any; one that forgets by them gives none. A part, a
+    /// session that ended before it while what it is of stands, is a group of its own, given
+    /// before the group that it is of, which then holds none of it ([`Parted::record`]).
     fn ended(&self, before: Timestamp) -> Vec<Group> {
         let _ = before;
         Vec::new()
@@ -243,10 +273,35 @@ pub trait Parted {
 
     /// What an event names beyond the run, the agent and the session of its envelope, such as the
     /// harness id of a session that a lineage continues, so that the net of the catch-up brings a
-    /// folded group back when a later event names it on every path that folds. None by default.
+    /// folded group back when a later event names it on every path that folds. It is read over
+    /// what memory holds, and read again each time that the net brings a group back, so what it
+    /// names may lean on what a folded group holds. None by default.
     fn names(&self, event: &Stored) -> Vec<Key> {
         let _ = event;
         Vec::new()
+    }
+
+    /// The record that it keeps of a group as the group folds, or `None` where the group comes
+    /// back by its events alone, as by default. A group of which any parted projection keeps a
+    /// record is one that its parts fold apart from, such as a durable agent with its run: a later
+    /// event brings it back as the record, a snapshot of what it holds (L8 of #8), and its own
+    /// events, those of its sessions and those of its runs whose envelope names no session or one
+    /// of its own, never the events of a part. The record holds what the projection holds of the
+    /// group that those events do not give, such as what its folded parts leave to it, and it
+    /// is small: it grows with neither the parts nor the log. The projection names a part before
+    /// the group that it is of ([`Parted::ended`]), so a record counts the parts that fold beside
+    /// it.
+    fn record(&self, group: &Group) -> Option<String> {
+        let _ = group;
+        None
+    }
+
+    /// Takes back the record that it kept of a group ([`Parted::record`]), before the group's own
+    /// events come back. A record that it cannot read is an error, and every
+    /// projection is reset.
+    fn take_back(&mut self, group: &Group, record: &str) -> Result<(), StoreError> {
+        let _ = (group, record);
+        Ok(())
     }
 }
 
@@ -416,6 +471,25 @@ impl Row {
         };
         Self::new(KEYS, key.text(), Place { at: None, id })
     }
+
+    /// The row of the record that a projection keeps of a group ([`Parted::record`]). It stands
+    /// at no time, at an id of its key, so that its place is its own within its family.
+    pub fn record(projection: &str, group: RunId, record: String) -> Self {
+        let key = record_key(projection, group);
+        let digest: [u8; 32] = Sha256::digest(key.as_bytes()).into();
+        let mut id = [0; 16];
+        id.copy_from_slice(&digest[..16]);
+        let mut row = Self::new(
+            RECORDS,
+            key,
+            Place {
+                at: None,
+                id: Uuid::from_bytes(id),
+            },
+        );
+        row.data = Some(record);
+        row
+    }
 }
 
 /// The UUID of the bytes of an id.
@@ -536,6 +610,10 @@ pub trait FoldedRead {
     /// whose text names nothing is an error.
     fn group(&self, run: RunId) -> Result<Option<Group>, StoreError>;
 
+    /// The group that a run names, as its keys hold it under one mark, where it is folded under
+    /// that mark: a group that two marks hold may hold other keys under each.
+    fn group_under(&self, mark: &Mark, run: RunId) -> Result<Option<Group>, StoreError>;
+
     /// Every folded group, under each mark, in the order of the mark and the run.
     fn folded(&self) -> Result<Vec<FoldedAt>, StoreError>;
 }
@@ -549,6 +627,11 @@ pub trait FoldedWrite: FoldedRead {
 
     /// Removes the rows of groups under every mark: they stand in memory again.
     fn unfold(&mut self, groups: &[RunId]) -> Result<(), StoreError>;
+
+    /// Removes the rows of groups under one mark, and leaves those of every other mark: a rebuild
+    /// under a new mark removes the rows that it finds stale under its own mark, while answers may
+    /// still read the old one.
+    fn unfold_under(&mut self, mark: &Mark, groups: &[RunId]) -> Result<(), StoreError>;
 
     /// Removes every group and row of a mark, once the rows of the mark that replaces it are
     /// whole.
@@ -564,6 +647,28 @@ pub struct MemoryFolds {
 }
 
 impl MemoryFolds {
+    /// The group that a run names, as its keys hold it under the marks that `under` takes.
+    fn keys_of(
+        &self,
+        run: RunId,
+        under: impl Fn(&Mark) -> bool,
+    ) -> Result<Option<Group>, StoreError> {
+        let mut group: Option<Group> = None;
+        for (mark, family, key, held) in self.rows.keys() {
+            if family == KEYS
+                && *held == run
+                && under(mark)
+                && self.groups.contains_key(&(*mark, run))
+            {
+                let key = Key::parse(key).ok_or_else(|| {
+                    StoreError::new(format!("a folded key `{key}` names nothing"))
+                })?;
+                group.get_or_insert_with(|| Group::of(run)).add(key);
+            }
+        }
+        Ok(group)
+    }
+
     /// Removes the rows of a group under a mark.
     fn clear(&mut self, mark: Mark, group: RunId) {
         self.groups.remove(&(mark, group));
@@ -641,26 +746,32 @@ impl FoldedRead for MemoryFolds {
     }
 
     fn found(&self, key: &Key) -> Result<Vec<FoldedAt>, StoreError> {
+        // Every row belongs to a folded group, so no row stands before the least of their runs,
+        // and the rows of a key under a mark are read as a range, as an index of SQLite reads them.
+        let Some(least) = self.groups.keys().map(|(_, run)| *run).min() else {
+            return Ok(Vec::new());
+        };
+        let marks: BTreeSet<Mark> = self.groups.keys().map(|(mark, _)| *mark).collect();
         let text = key.text();
-        Ok(self
-            .rows
-            .keys()
-            .filter(|(_, family, held, _)| family == KEYS && *held == text)
-            .filter_map(|(mark, _, _, group)| self.groups.get(&(*mark, *group)).copied())
-            .collect())
+        let mut found = Vec::new();
+        for mark in marks {
+            let from = (mark, KEYS.to_owned(), text.clone(), least);
+            for (of, family, held, group) in self.rows.range(from..).map(|(held, _)| held) {
+                if *of != mark || family != KEYS || *held != text {
+                    break;
+                }
+                found.extend(self.groups.get(&(mark, *group)).copied());
+            }
+        }
+        Ok(found)
     }
 
     fn group(&self, run: RunId) -> Result<Option<Group>, StoreError> {
-        let mut group: Option<Group> = None;
-        for (mark, family, key, held) in self.rows.keys() {
-            if family == KEYS && *held == run && self.groups.contains_key(&(*mark, run)) {
-                let key = Key::parse(key).ok_or_else(|| {
-                    StoreError::new(format!("a folded key `{key}` names nothing"))
-                })?;
-                group.get_or_insert_with(|| Group::of(run)).add(key);
-            }
-        }
-        Ok(group)
+        self.keys_of(run, |_| true)
+    }
+
+    fn group_under(&self, mark: &Mark, run: RunId) -> Result<Option<Group>, StoreError> {
+        self.keys_of(run, |of| of == mark)
     }
 
     fn folded(&self) -> Result<Vec<FoldedAt>, StoreError> {
@@ -685,6 +796,13 @@ impl FoldedWrite for MemoryFolds {
         Ok(())
     }
 
+    fn unfold_under(&mut self, mark: &Mark, groups: &[RunId]) -> Result<(), StoreError> {
+        for group in groups {
+            self.clear(*mark, *group);
+        }
+        Ok(())
+    }
+
     fn drop_mark(&mut self, mark: &Mark) -> Result<(), StoreError> {
         self.groups.retain(|(of, _), _| of != mark);
         self.rows.retain(|(of, _, _, _), _| of != mark);
@@ -697,3 +815,6 @@ pub(crate) mod tests;
 
 #[cfg(test)]
 pub(crate) mod play;
+
+#[cfg(test)]
+pub(crate) mod durable;

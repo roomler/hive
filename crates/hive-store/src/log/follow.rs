@@ -22,23 +22,36 @@
 //! A projection added with [`Followers::add_parted`] parts its state by group as well
 //! ([`Parted`]): the framework folds the groups that ended past the hold ([`Followers::fold`]),
 //! and brings a group back from the log by run and by session ([`Followers::bring_back`],
-//! [`Followers::back`], and the net of [`Followers::catch_up_folded`]), as `super::fold` says.
+//! [`Followers::back`], and the net of [`Followers::catch_up_folded`]), as `super::fold` says. A
+//! rebuild of them all folds as it goes ([`Followers::rebuild_folded`]), so that it never holds
+//! every group of the log in memory, and [`refolded_as_followed`] holds it to the projections and
+//! the rows kept up.
 
 use core::any::Any;
 use core::fmt::{self, Debug};
 use core::num::NonZeroUsize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use hive_core::clock::Clock;
 use hive_core::id::RunId;
 use hive_core::time::Timestamp;
 
-use super::fold::{Folded, FoldedRead, FoldedWrite, Folding, Group, Key, Mark, Parted, Row};
+use super::fold::{
+    Folded, FoldedRead, FoldedWrite, Folding, Group, Key, Mark, Parted, RECORDS, Row, record_key,
+};
 use crate::contract::projection::MOST_PASSES;
 use crate::contract::{
     Entry, Position, Projection, ReadError, Reader, Scope, Store, StoreError, Stored,
 };
 use crate::sqlite::Pinned;
+
+mod refold;
+
+pub use refold::{GroupAnswers, Refolded, Refolding, refolded_as_followed};
+
+/// A round of a net for one event: it takes the keys that no earlier round took, and says
+/// whether it gave a group's events to the projections.
+type Round<'a> = dyn FnMut(&mut Followers, &[Key]) -> Result<bool, StoreError> + 'a;
 
 /// How many events one read of a pass asks for.
 const PAGE: NonZeroUsize = NonZeroUsize::new(512).expect("512 is not zero");
@@ -158,6 +171,8 @@ pub enum Unequal {
     Store(StoreError),
     /// These projections differ.
     Projections(Vec<Differs>),
+    /// The folded rows differ, as this says ([`refolded_as_followed`]).
+    Rows(String),
 }
 
 impl fmt::Display for Unequal {
@@ -178,6 +193,10 @@ impl fmt::Display for Unequal {
                 }
                 Ok(())
             }
+            Self::Rows(differs) => write!(
+                f,
+                "the folded rows rebuilt from the log are not those kept up: {differs}"
+            ),
         }
     }
 }
@@ -266,20 +285,19 @@ impl Followers {
             .collect()
     }
 
-    /// The groups that ended before `before`, as the parted projections name them, each once.
+    /// The groups that ended before `before`, as the parted projections name them, each once, in
+    /// the order in which they name them: a part before the group that it is of.
     pub fn ended(&self, before: Timestamp) -> Vec<Group> {
-        let mut groups: BTreeMap<RunId, Group> = BTreeMap::new();
+        let mut groups: Vec<Group> = Vec::new();
         for parted in self.parted_ones() {
             for group in parted.ended(before) {
-                match groups.get_mut(&group.run) {
+                match groups.iter_mut().find(|held| held.run == group.run) {
                     Some(held) => held.join(group),
-                    None => {
-                        groups.insert(group.run, group);
-                    }
+                    None => groups.push(group),
                 }
             }
         }
-        groups.into_values().collect()
+        groups
     }
 
     /// Whether a parted projection holds a run, an agent, a session or a harness id.
@@ -298,13 +316,193 @@ impl Followers {
         }
     }
 
+    /// The record that each parted projection keeps of a group, with the name of the projection.
+    fn records(&self, group: &Group) -> Vec<(&'static str, String)> {
+        self.parted
+            .iter()
+            .filter_map(|reach| {
+                let kept = self.kept.get(reach.index)?;
+                let record = (reach.shared)(kept.as_ref())?.record(group)?;
+                Some((kept.name(), record))
+            })
+            .collect()
+    }
+
+    /// Whether the rows of a group under `mark` hold the record that each parted projection keeps
+    /// of it now, and no other.
+    fn records_hold(
+        &self,
+        folded: &dyn FoldedRead,
+        mark: &Mark,
+        group: &Group,
+    ) -> Result<bool, StoreError> {
+        for reach in &self.parted {
+            let Some(kept) = self.kept.get(reach.index) else {
+                continue;
+            };
+            let now = (reach.shared)(kept.as_ref()).and_then(|parted| parted.record(group));
+            let key = record_key(kept.name(), group.run);
+            let held = folded.row(mark, RECORDS, &key)?.and_then(|row| row.data);
+            if held != now {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// A group as it folds under `mark` at `at`: its answers, the record that each parted
+    /// projection keeps of it, and the key of each event of it up to `at`, read through `reader`.
+    /// The events of a group without a record are those of its runs and of its sessions; those of
+    /// a group with one are those of its sessions and those of its runs whose envelope names no
+    /// session or one of its own, since the events of its parts are their own.
+    fn folded_of(
+        &self,
+        reader: &dyn Reader,
+        group: Group,
+        mark: Mark,
+        at: Position,
+        mut rows: Vec<Row>,
+    ) -> Result<Folded, StoreError> {
+        let records = self.records(&group);
+        let through = if records.is_empty() {
+            Through::All
+        } else {
+            Through::Own
+        };
+        let mut events = BTreeSet::new();
+        events_of(
+            reader,
+            &group,
+            through,
+            at.change().get(),
+            self.page,
+            &mut |event| {
+                events.insert(event.event.id());
+            },
+        )?;
+        rows.extend(events.into_iter().map(|id| Row::key(&Key::Event(id))));
+        rows.extend(
+            records
+                .into_iter()
+                .map(|(name, record)| Row::record(name, group.run, record)),
+        );
+        Ok(Folded {
+            group,
+            mark,
+            at,
+            rows,
+        })
+    }
+
+    /// Brings back a group that `folded` holds under `mark`, at changes up to `until`: by the
+    /// records that the parted projections kept of it and its own events, those of its sessions
+    /// and those of its runs that name no session or one of its own, where it has any record, and
+    /// by the events of its runs and its sessions otherwise, after the groups with a record that
+    /// those events name, which go to `back` (`Followers::records_first`). A record that a
+    /// projection cannot take back is an error.
+    fn bring_back_from(
+        &mut self,
+        reader: &dyn Reader,
+        folded: &dyn FoldedRead,
+        mark: &Mark,
+        group: &Group,
+        until: u64,
+        back: &mut Vec<RunId>,
+    ) -> Result<(), StoreError> {
+        let records = self.records_in(folded, mark, group)?;
+        if records.is_empty() {
+            self.records_first(reader, folded, mark, group, until, back)?;
+            return self.bring_back_to(reader, group, Through::All, until);
+        }
+        for (reach, record) in records {
+            if let Some(kept) = self.kept.get_mut(reach.index)
+                && let Some(parted) = (reach.mutable)(kept.as_mut())
+            {
+                parted.take_back(group, &record)?;
+            }
+        }
+        self.bring_back_to(reader, group, Through::Own, until)
+    }
+
+    /// The record that each parted projection kept of a group under `mark`, where `folded` holds
+    /// one.
+    fn records_in(
+        &self,
+        folded: &dyn FoldedRead,
+        mark: &Mark,
+        group: &Group,
+    ) -> Result<Vec<(Reach, String)>, StoreError> {
+        let mut records = Vec::new();
+        for reach in &self.parted {
+            let Some(kept) = self.kept.get(reach.index) else {
+                continue;
+            };
+            let key = record_key(kept.name(), group.run);
+            if let Some(data) = folded.row(mark, RECORDS, &key)?.and_then(|row| row.data) {
+                records.push((*reach, data));
+            }
+        }
+        Ok(records)
+    }
+
+    /// Before a group without a record comes back by its events, such as a part, brings back
+    /// each group with a record under `mark` that the envelopes of those events name, such as the
+    /// run and the agent that the part is of, and lists it in `back`: the events of a part would
+    /// otherwise make what it is of stand in memory without its record, and that group would
+    /// never come back. A group without a record is not brought back here, so a group comes back
+    /// for no key that its own events alone name, as before.
+    fn records_first(
+        &mut self,
+        reader: &dyn Reader,
+        folded: &dyn FoldedRead,
+        mark: &Mark,
+        group: &Group,
+        until: u64,
+        back: &mut Vec<RunId>,
+    ) -> Result<(), StoreError> {
+        let mut named = BTreeSet::new();
+        events_of(
+            reader,
+            group,
+            Through::All,
+            until,
+            self.page,
+            &mut |event| {
+                named.extend(stated_keys(event));
+            },
+        )?;
+        for key in named {
+            if self.holds(&key) {
+                continue;
+            }
+            for found in folded.found(&key)? {
+                if found.mark != *mark || found.change.get() > until || back.contains(&found.group)
+                {
+                    continue;
+                }
+                let Some(other) = folded.group(found.group)? else {
+                    continue;
+                };
+                if self.stands(&other) || self.records_in(folded, mark, &other)?.is_empty() {
+                    continue;
+                }
+                back.push(found.group);
+                self.bring_back_from(reader, folded, mark, &other, until, back)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Folds the groups that ended before the hold, by the hub's clock, group by group, and gives
     /// what became of them. For each group, `answers` gives its rows from the projections as they
-    /// hold it, the fold adds the key of each event of its runs and of its sessions up to the
-    /// position of the projections, read through `reader`, the store writes them with the keys of
-    /// the group under `mark` in a unit of its own, and only then does every parted projection
-    /// forget the group. So the answers of one group alone are in memory at a time. A group whose
-    /// answers fail, or whose write the store refuses, stands and blocks no other: the next fold
+    /// hold it, the fold adds the key of each event of it up to the position of the projections,
+    /// read through `reader`, and the record that each parted projection keeps of it, the store
+    /// writes them with the keys of the group under `mark` in a unit of its own, and only then
+    /// does every parted projection forget the group. The groups fold in the order in which the
+    /// projection that names them gives them, a part before the group that it is of, so that a
+    /// record counts the parts that fold beside it. So the answers of one group alone are in
+    /// memory at a time. A group whose answers fail, or whose write the store refuses, stands and
+    /// blocks no other: the next fold
     /// tries it again. Where a read fails, the groups written before it stay folded, that group
     /// and those after it stand, and the error is given. The caller runs no catch-up between its
     /// read of the projections and this call.
@@ -324,25 +522,15 @@ impl Followers {
             return Ok(folds);
         };
         for group in self.ended(folding.before_at(now)) {
-            let mut rows = match answers(self, &group) {
+            let rows = match answers(self, &group) {
                 Ok(rows) => rows,
                 Err(error) => {
                     folds.failed.push((group.run, error));
                     continue;
                 }
             };
-            let mut events = BTreeSet::new();
-            events_of(reader, &group, at.change().get(), self.page, &mut |event| {
-                events.insert(event.event.id());
-            })?;
-            rows.extend(events.into_iter().map(|id| Row::key(&Key::Event(id))));
             let run = group.run;
-            let folded = Folded {
-                group,
-                mark: *mark,
-                at,
-                rows,
-            };
+            let folded = self.folded_of(reader, group, *mark, at, rows)?;
             if let Err(error) = store.fold(core::slice::from_ref(&folded)) {
                 folds.failed.push((run, error));
                 continue;
@@ -366,7 +554,7 @@ impl Followers {
         if self.stands(group) {
             return Ok(());
         }
-        let back = self.bring_back_to(reader, group, at.change().get());
+        let back = self.bring_back_to(reader, group, Through::All, at.change().get());
         self.or_forget(back)
     }
 
@@ -393,15 +581,19 @@ impl Followers {
         };
         let mut back = Vec::new();
         let brought = self.back_to(reader, folded, keys, at.change().get(), &mut back);
-        self.or_forget(brought).map(|()| back)
+        self.or_forget(brought).map(|_| back)
     }
 
     /// [`Followers::catch_up`] with the net of the fold: an event whose run, agent or session, or
     /// a key that a parted projection says that it names ([`Parted::names`]), no parted projection
     /// holds, where the keys find its group folded at an earlier change, brings the group back
-    /// before it is applied, whatever wrote it. A parted projection that cannot take an event in
-    /// place is rebuilt with every other parted one from the whole log, so that none holds a group
-    /// that another forgot. Where the store fails, every projection is left reset.
+    /// before it is applied, whatever wrote it. After a group comes back, the keys of the event
+    /// are read again over what memory then holds, until no group comes back. A parted projection
+    /// that cannot take an event in place is rebuilt with every other parted one from the whole
+    /// log, so that none holds a group that another forgot. A rebuild from the whole log, there,
+    /// at a first call or after a position that the store no longer knows, brings every folded
+    /// group back into memory, and gives each in `back` for its rows to go. Where the store
+    /// fails, every projection is left reset.
     pub fn catch_up_folded(
         &mut self,
         reader: &dyn Reader,
@@ -607,7 +799,9 @@ impl Followers {
     }
 
     /// [`Followers::follow`], with the net of the fold where `net` gives the folded rows: the
-    /// groups that it brings back go to `back`.
+    /// groups that it brings back go to `back`. A pass that rebuilds the parted projections from
+    /// the whole log brings every folded group back into memory, so each goes to `back` too, for
+    /// its rows to go: no group stands both in memory and in the rows.
     fn follow_with(
         &mut self,
         reader: &dyn Reader,
@@ -615,13 +809,13 @@ impl Followers {
         back: &mut Vec<RunId>,
     ) -> Result<Option<Position>, StoreError> {
         let Some(mut at) = self.at else {
-            return self.pass_every(reader);
+            return self.pass_every_back(reader, net, back);
         };
         let mut alone = BTreeSet::new();
         loop {
             let page = match reader.read(&Scope::All, Some(&at), self.page) {
                 Ok(page) => page,
-                Err(ReadError::Stale(_)) => return self.pass_every(reader),
+                Err(ReadError::Stale(_)) => return self.pass_every_back(reader, net, back),
                 Err(ReadError::Store(error)) => return Err(error),
             };
             for event in page.entries.iter().filter_map(Entry::event) {
@@ -638,13 +832,34 @@ impl Followers {
             }
         }
         self.at = Some(at);
-        if self.parted.iter().any(|reach| alone.contains(&reach.index)) {
+        let whole = self.parted.iter().any(|reach| alone.contains(&reach.index));
+        if whole {
             alone.extend(self.parted.iter().map(|reach| reach.index));
         }
         for index in alone {
             self.rebuild_to(index, reader)?;
         }
+        if whole && let Some(folded) = net {
+            every_folded(folded, back)?;
+        }
         Ok(self.at)
+    }
+
+    /// [`Followers::pass_every`], after which every folded group that `net` gives stands in
+    /// memory again and goes to `back`.
+    fn pass_every_back(
+        &mut self,
+        reader: &dyn Reader,
+        net: Option<&dyn FoldedRead>,
+        back: &mut Vec<RunId>,
+    ) -> Result<Option<Position>, StoreError> {
+        let at = self.pass_every(reader)?;
+        if let Some(folded) = net
+            && !self.parted.is_empty()
+        {
+            every_folded(folded, back)?;
+        }
+        Ok(at)
     }
 
     /// The parted projections.
@@ -659,7 +874,10 @@ impl Followers {
     /// The net of the fold for one event: brings back the group of each run, agent and session
     /// that the event names in its envelope, and of each key that a parted projection says that it
     /// names, where no parted projection holds it and the keys find it folded at an earlier change,
-    /// with its events before the event's change.
+    /// with its events before the event's change. What a projection says that an event names may
+    /// lean on what a group brought back holds, such as the lineage that the report of a session
+    /// states, so the keys are read again after each round that brought a group back
+    /// ([`Followers::rounds`]).
     fn net(
         &mut self,
         reader: &dyn Reader,
@@ -670,6 +888,16 @@ impl Followers {
         if self.parted.is_empty() {
             return Ok(());
         }
+        let before = event.position.change().get() - 1;
+        self.rounds(event, &mut |followers, keys| {
+            followers.back_to(reader, folded, keys, before, back)
+        })
+    }
+
+    /// The keys that an event names over what memory holds now: the run, the agent and the
+    /// session of its envelope, each key that a parted projection says that it names, and its own
+    /// id where it comes again.
+    fn keys_of(&self, event: &Stored) -> Vec<Key> {
         let mut named = stated_keys(event);
         for parted in self.parted_ones() {
             named.extend(parted.names(event));
@@ -677,14 +905,35 @@ impl Followers {
         if event.again {
             named.push(Key::Event(event.event.id()));
         }
-        let before = event.position.change().get() - 1;
-        self.back_to(reader, folded, &named, before, back)
+        named
+    }
+
+    /// The rounds of a net for one event: `round` takes the keys that the event names and that no
+    /// earlier round took, and says whether it gave a group's events to the projections. After
+    /// such a round the keys are read again over what memory then holds, and the rounds end where
+    /// one brings no group back or no key is new. A key that a round took gives nothing again,
+    /// since the net forgets nothing: a key held stays held, and a group that a round found stands
+    /// in memory or is passed over for its change. Each round but the last brings a group back,
+    /// and no group comes back twice, so the rounds are at most one more than the groups, the parts
+    /// and the records on disk.
+    fn rounds(&mut self, event: &Stored, round: &mut Round<'_>) -> Result<(), StoreError> {
+        let mut taken = BTreeSet::new();
+        loop {
+            let keys: Vec<Key> = self
+                .keys_of(event)
+                .into_iter()
+                .filter(|key| taken.insert(key.clone()))
+                .collect();
+            if keys.is_empty() || !round(self, &keys)? {
+                return Ok(());
+            }
+        }
     }
 
     /// Brings back each group that a key finds folded at a change up to `until`, where no parted
     /// projection holds the key and the group is not in `back` already, with its events up to
-    /// `until`. A group of which a parted projection holds a run or a session stands: it is listed
-    /// in `back`, for its rows to go, and given nothing.
+    /// `until`, and says whether it brought one back. A group of which a parted projection holds a
+    /// run or a session stands: it is listed in `back`, for its rows to go, and given nothing.
     fn back_to(
         &mut self,
         reader: &dyn Reader,
@@ -692,7 +941,8 @@ impl Followers {
         keys: &[Key],
         until: u64,
         back: &mut Vec<RunId>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
+        let mut brought = false;
         for key in keys {
             if self.holds(key) {
                 continue;
@@ -704,7 +954,7 @@ impl Followers {
                 if let Key::Event(id) = key
                     && let Some(event) = reader.get(*id)?
                 {
-                    self.back_to(reader, folded, &stated_keys(&event), until, back)?;
+                    brought |= self.back_to(reader, folded, &stated_keys(&event), until, back)?;
                 }
                 continue;
             }
@@ -715,14 +965,15 @@ impl Followers {
                 if let Some(group) = folded.group(found.group)? {
                     // A group in memory whose rows stayed, as after a start or a rebuild, takes
                     // none of its events again: its rows go.
-                    if !self.stands(&group) {
-                        self.bring_back_to(reader, &group, until)?;
-                    }
                     back.push(found.group);
+                    if !self.stands(&group) {
+                        self.bring_back_from(reader, folded, &found.mark, &group, until, back)?;
+                        brought = true;
+                    }
                 }
             }
         }
-        Ok(())
+        Ok(brought)
     }
 
     /// Gives every parted projection the events of the runs and sessions of a group, at changes up
@@ -731,10 +982,11 @@ impl Followers {
         &mut self,
         reader: &dyn Reader,
         group: &Group,
+        through: Through,
         until: u64,
     ) -> Result<(), StoreError> {
         let (mut taken, page) = (BTreeSet::new(), self.page);
-        events_of(reader, group, until, page, &mut |event| {
+        events_of(reader, group, through, until, page, &mut |event| {
             if taken.insert(event.event.id()) {
                 self.give_parted(event);
             }
@@ -834,12 +1086,35 @@ fn stated_keys(event: &Stored) -> Vec<Key> {
     .collect()
 }
 
-/// Gives `each` the events of the runs of a group by `Scope::Run` and of its sessions by
-/// `Scope::Session`, at changes up to `until`, in pages of `page`: an event of two of them is
-/// given once for each.
+/// Which events of a group a read gives ([`events_of`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Through {
+    /// Those of its runs and of its sessions: a group of which no projection keeps a record.
+    All,
+    /// Those of its sessions, and those of its runs whose envelope names no session or one of its
+    /// own: the events of a group with a record, as it folds and as it comes back, since its parts
+    /// hold their own.
+    Own,
+}
+
+/// Adds each group that `folded` holds under any mark to `back`, once: a rebuild of the parted
+/// projections from the whole log brought it back into memory, so its rows go.
+fn every_folded(folded: &dyn FoldedRead, back: &mut Vec<RunId>) -> Result<(), StoreError> {
+    for found in folded.folded()? {
+        if !back.contains(&found.group) {
+            back.push(found.group);
+        }
+    }
+    Ok(())
+}
+
+/// Gives `each` the events of a group that `through` names, of its runs by `Scope::Run` and of
+/// its sessions by `Scope::Session`, at changes up to `until`, in pages of `page`: an event of two
+/// of them is given once for each.
 fn events_of(
     reader: &dyn Reader,
     group: &Group,
+    through: Through,
     until: u64,
     page: NonZeroUsize,
     each: &mut dyn FnMut(&Stored),
@@ -850,6 +1125,9 @@ fn events_of(
         .iter()
         .map(|session| Scope::Session(*session));
     for scope in runs.chain(sessions) {
+        // A part holds the events of its own sessions: the events of a run that name another
+        // session are of a part.
+        let parts_apart = through == Through::Own && matches!(scope, Scope::Run(_));
         let mut at: Option<Position> = None;
         'read: loop {
             let read = match reader.read(&scope, at.as_ref(), page) {
@@ -865,7 +1143,11 @@ fn events_of(
                 if event.position.change().get() > until {
                     break 'read;
                 }
-                each(event);
+                let of_a_part = (event.stated.session)
+                    .is_some_and(|session| !group.sessions.contains(&session));
+                if !(parts_apart && of_a_part) {
+                    each(event);
+                }
             }
             at = read.until.or(at);
             if !read.more {

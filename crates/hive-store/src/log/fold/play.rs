@@ -51,7 +51,7 @@ pub(crate) fn event_with(
 const HOUR: u64 = 3_600_000;
 
 /// The hold and the step of the daemon: a day, and an hour.
-fn folding() -> Folding {
+pub(crate) fn folding() -> Folding {
     Folding::new(
         Duration::from_millis(24 * HOUR).expect("a duration"),
         Duration::from_millis(EVERY_MS).expect("a duration"),
@@ -60,7 +60,12 @@ fn folding() -> Folding {
 
 /// [`event`], stated again at a later version of its kind, so that it comes again in place of
 /// the event of its id.
-fn again(n: u64, when: Timestamp, run: Option<RunId>, session: Option<SessionId>) -> String {
+pub(crate) fn again(
+    n: u64,
+    when: Timestamp,
+    run: Option<RunId>,
+    session: Option<SessionId>,
+) -> String {
     event(n, when, run, session, "toy.step").replace(r#""version":1"#, r#""version":2"#)
 }
 
@@ -105,7 +110,7 @@ struct RunTrack {
 /// (`harness`), the harness id of a session that it continues (`continues`), and the event that
 /// it reports on (`about`), which the event names. Its harness is `toy`.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
-struct Toy {
+pub(crate) struct Toy {
     runs: BTreeMap<RunId, RunTrack>,
     sessions: BTreeMap<SessionId, (BTreeSet<Uuid>, Option<Timestamp>)>,
     harness: BTreeMap<(HarnessName, ExternalId), SessionId>,
@@ -220,7 +225,7 @@ impl Parted for Toy {
 /// A stand-in for a projection that forgets by the groups that another names: the events of each
 /// session.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
-struct Seen(BTreeMap<SessionId, BTreeSet<Uuid>>);
+pub(crate) struct Seen(BTreeMap<SessionId, BTreeSet<Uuid>>);
 
 impl Projection for Seen {
     fn name(&self) -> &'static str {
@@ -270,7 +275,7 @@ impl Parted for Seen {
 /// A parted stand-in that counts what it is given for each session, so that an event given twice
 /// shows. It cannot take an event that comes again in place.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
-struct Tally(BTreeMap<SessionId, u64>);
+pub(crate) struct Tally(pub(crate) BTreeMap<SessionId, u64>);
 
 impl Projection for Tally {
     fn name(&self) -> &'static str {
@@ -309,7 +314,7 @@ impl Parted for Tally {
 
 /// A projection that never forgets: how many events the log holds.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
-struct Count(u64);
+pub(crate) struct Count(u64);
 
 impl Projection for Count {
     fn name(&self) -> &'static str {
@@ -335,7 +340,7 @@ impl Projection for Count {
 
 /// The projections of the tests: three that part their state, one of which counts, and one that
 /// does not.
-fn followers(parted: bool) -> Followers {
+pub(crate) fn followers(parted: bool) -> Followers {
     let mut followers = Followers::new();
     if parted {
         followers.add_parted(Toy::default()).expect("one name");
@@ -376,7 +381,7 @@ impl Bench for (MemoryStore, MemoryFolds) {
 
 /// The log of the play: run 1 ends on day 0, run 2 on day 1, and run 3 never ends. The second
 /// event of run 1 names its session alone.
-fn play() -> Vec<String> {
+pub(crate) fn play() -> Vec<String> {
     let (r1, r2, r3) = (Some(run(1)), Some(run(2)), Some(run(3)));
     let (s1, s2, s3) = (Some(session(1)), Some(session(2)), Some(session(3)));
     vec![
@@ -391,7 +396,7 @@ fn play() -> Vec<String> {
 
 /// The answers of a group: one row of the family `runs` for each of its runs, with what the
 /// stand-in holds of it.
-fn answers(followers: &Followers, group: &Group) -> Result<Vec<Row>, StoreError> {
+pub(crate) fn answers(followers: &Followers, group: &Group) -> Result<Vec<Row>, StoreError> {
     let toy = followers.get::<Toy>().expect("the stand-in is followed");
     Ok(group
         .runs
@@ -410,7 +415,7 @@ fn answers(followers: &Followers, group: &Group) -> Result<Vec<Row>, StoreError>
 }
 
 /// Folds at a time of the hub's clock, and gives the runs that folded.
-fn fold_at(
+pub(crate) fn fold_at(
     followers: &mut Followers,
     bench: &mut dyn Bench,
     folding: &mut Folding,
@@ -581,6 +586,10 @@ impl FoldedRead for Writes {
         self.rows.group(run)
     }
 
+    fn group_under(&self, mark: &Mark, run: RunId) -> Result<Option<Group>, StoreError> {
+        self.rows.group_under(mark, run)
+    }
+
     fn folded(&self) -> Result<Vec<FoldedAt>, StoreError> {
         self.rows.folded()
     }
@@ -600,6 +609,10 @@ impl FoldedWrite for Writes {
 
     fn unfold(&mut self, groups: &[RunId]) -> Result<(), StoreError> {
         self.rows.unfold(groups)
+    }
+
+    fn unfold_under(&mut self, mark: &Mark, groups: &[RunId]) -> Result<(), StoreError> {
+        self.rows.unfold_under(mark, groups)
     }
 
     fn drop_mark(&mut self, mark: &Mark) -> Result<(), StoreError> {
@@ -813,7 +826,12 @@ fn a_parted_projection_is_never_rebuilt_alone() {
                 let caught = followers
                     .catch_up_folded(reader.as_ref(), bench.folds())
                     .expect("the projections catch up");
-                assert_eq!(caught.back, [], "no folded group is named");
+                assert_eq!(
+                    caught.back,
+                    [run(1)],
+                    "no folded group is named, but the rebuild brought back the one folded"
+                );
+                bench.folds().unfold(&caught.back).expect("the rows go");
             }
         }
         same_as_never_folded(&followers, &bench, way);
@@ -990,10 +1008,10 @@ fn report(n: u64, when: Timestamp, about: Uuid) -> String {
 }
 
 /// A group in memory whose rows stayed is never brought back again, whatever brings it into
-/// memory and whatever key then finds its rows: a restart, which rebuilds every projection, then
-/// a report about one of its events or the key of that event given to `back`; and a rebuild of
-/// one parted projection, which rebuilds them all, then the report. Each lists the group, for its
-/// rows to go, and gives no projection an event twice.
+/// memory and whatever key then finds its rows: a restart, which rebuilds every projection and
+/// lists every folded group, then a report about one of its events or the key of that event given
+/// to `back`; and a rebuild of one parted projection, which rebuilds them all, then the report.
+/// Each lists the group, for its rows to go, and gives no projection an event twice.
 #[test]
 fn a_group_in_memory_whose_rows_stayed_takes_none_of_its_events_again() {
     for way in [
@@ -1008,7 +1026,11 @@ fn a_group_in_memory_whose_rows_stayed_takes_none_of_its_events_again() {
             let caught = followers
                 .catch_up_folded(reader.as_ref(), bench.folds())
                 .expect("the projections catch up");
-            assert_eq!(caught.back, [], "{way}: a rebuild has no net");
+            assert_eq!(
+                caught.back,
+                [run(1)],
+                "{way}: a rebuild from the whole log lists every folded group"
+            );
         } else {
             followers
                 .rebuild_one("seen", reader.as_ref())
@@ -1047,7 +1069,8 @@ pub(crate) struct Track {
 
 /// A parted stand-in for the golden logs, whose runs seldom end: it holds each session by the
 /// events that name it, and names a group for each session that ended, named by the run of the
-/// session's id. While it holds a session, it holds the runs and the agents that its events name.
+/// session's id and holding the agents that its events name, so two sessions of one agent share a
+/// key. While it holds a session, it holds the runs and the agents that its events name.
 /// A report names the event that it is about (`about`).
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub(crate) struct Sessions(pub(crate) BTreeMap<SessionId, Track>);
@@ -1099,9 +1122,10 @@ impl Parted for Sessions {
         self.0
             .iter()
             .filter(|(_, track)| track.ended && track.last.is_some_and(|last| last < before))
-            .map(|(session, _)| {
+            .map(|(session, track)| {
                 let mut group = Group::of(named(*session));
                 group.sessions.insert(*session);
+                group.agents.clone_from(&track.agents);
                 group
             })
             .collect()
@@ -1277,5 +1301,431 @@ fn every_golden_log_restarted_takes_a_report_about_each_folded_group_once() {
     assert!(
         reported >= 60,
         "the golden logs fold their sessions: {reported}"
+    );
+}
+
+/// What the stand-in of a lineage holds of a session.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub(crate) struct Line {
+    events: BTreeSet<Uuid>,
+    after: Option<Uuid>,
+    joined: BTreeSet<SessionId>,
+}
+
+/// A parted stand-in whose keys lean on what memory holds, as the lineage of the tree's sessions
+/// does. An event of a session may state the event that the lineage of the session continues
+/// (`after`), as the report of a session that comes before its start states the session that it
+/// resumes. The start of a session (`toy.started`) joins it to each session up its lineage that
+/// memory holds, and names the event of each step of that lineage that memory knows: so a start
+/// whose own group folded names nothing of its lineage until that group is back. It names no
+/// group, and holds each session by the events that name it.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub(crate) struct Lineage(BTreeMap<SessionId, Line>);
+
+impl Lineage {
+    /// The steps up the lineage of a session that memory knows: the event of each step, and the
+    /// session that holds it where memory holds one. A lineage that comes round to a session met
+    /// before ends there.
+    fn up(&self, session: SessionId) -> Vec<(Uuid, Option<SessionId>)> {
+        let (mut steps, mut met) = (Vec::new(), BTreeSet::from([session]));
+        let mut next = self.0.get(&session).and_then(|line| line.after);
+        while let Some(event) = next {
+            let holder = self
+                .0
+                .iter()
+                .find(|(_, line)| line.events.contains(&event))
+                .map(|(held, _)| *held);
+            steps.push((event, holder));
+            next = holder
+                .filter(|held| met.insert(*held))
+                .and_then(|held| self.0.get(&held))
+                .and_then(|line| line.after);
+        }
+        steps
+    }
+}
+
+/// Whether an event is the start of a session of the stand-ins.
+fn starts(event: &Stored) -> bool {
+    event
+        .stated
+        .kind
+        .as_ref()
+        .is_some_and(|kind| kind.as_str() == "toy.started")
+}
+
+impl Projection for Lineage {
+    fn name(&self) -> &'static str {
+        "lineage"
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn reads(&self) -> Reads {
+        Reads::All
+    }
+
+    fn apply(&mut self, event: &Stored) {
+        let Some(session) = event.stated.session else {
+            return;
+        };
+        let line = self.0.entry(session).or_default();
+        line.events.insert(event.event.id());
+        if let Some(after) = data_of(event, "after").and_then(|id| Uuid::try_parse(&id).ok()) {
+            line.after = Some(after);
+        }
+        if starts(event) {
+            for (_, holder) in self.up(session) {
+                if let Some(holder) = holder.filter(|holder| *holder != session)
+                    && let Some(line) = self.0.get_mut(&holder)
+                {
+                    line.joined.insert(session);
+                }
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl Parted for Lineage {
+    fn forget(&mut self, group: &Group) {
+        self.0
+            .retain(|session, _| !group.sessions.contains(session));
+    }
+
+    fn holds(&self, key: &Key) -> bool {
+        matches!(key, Key::Session(session) if self.0.contains_key(session))
+    }
+
+    fn names(&self, event: &Stored) -> Vec<Key> {
+        match event.stated.session {
+            Some(session) if starts(event) => self
+                .up(session)
+                .into_iter()
+                .map(|(event, _)| Key::Event(event))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// The projections of [`followers`], parted, with the stand-in of a lineage.
+pub(crate) fn lineage_followers() -> Followers {
+    let mut followers = followers(true);
+    followers.add_parted(Lineage::default()).expect("one name");
+    followers
+}
+
+/// The answers of [`answers`], with a row of the family `lineage` for each session of the group,
+/// with what the stand-in of a lineage holds of it.
+pub(crate) fn lineage_answers(
+    followers: &Followers,
+    group: &Group,
+) -> Result<Vec<Row>, StoreError> {
+    let lineage = followers
+        .get::<Lineage>()
+        .expect("the stand-in is followed");
+    let mut rows = answers(followers, group)?;
+    rows.extend(group.sessions.iter().map(|session| {
+        let place = Place {
+            at: None,
+            id: Uuid::from_bytes(*session.as_bytes()),
+        };
+        let mut row = Row::new("lineage", Key::Session(*session).text(), place);
+        row.session = Some(*session);
+        row.data = Some(format!("{:?}", lineage.0.get(session)));
+        row
+    }));
+    Ok(rows)
+}
+
+/// A bench in memory, with a store of its own for each seed.
+fn bench_of(seed: u64) -> (MemoryStore, MemoryFolds) {
+    let clock = SimulatedClock::new(Timestamp::MIN);
+    let store = MemoryStore::new(StoreId::new(
+        draw(&clock, &SeededEntropy::new(seed)).expect("a seeded draw"),
+    ));
+    (store, MemoryFolds::default())
+}
+
+/// The projections kept up and those of a twin that `make` gives, which never folds, differ in
+/// nothing.
+fn same_as_twin(followers: &Followers, bench: &dyn Bench, make: fn() -> Followers, note: &str) {
+    let mut twin = make();
+    twin.catch_up(bench.log().as_ref())
+        .expect("the twin catches up");
+    let differs = followers.differs(&twin);
+    assert!(
+        differs.is_empty(),
+        "{note}: {}",
+        crate::log::follow::Unequal::Projections(differs)
+    );
+}
+
+/// The text of the data of an event that continues the lineage of the event `after`.
+fn after(event: Uuid) -> String {
+    format!(r#"{{"after":"{event}"}}"#)
+}
+
+/// The log of a lineage across two groups: session 1 of run 1, and session 2 of run 2, whose
+/// report states that its lineage continues the first event of session 1, and both runs end on
+/// day 0. Where `round`, the report of session 1 states that its lineage continues the first
+/// event of session 2 as well, so that the two groups name each other.
+pub(crate) fn lineage_log(round: bool) -> Vec<String> {
+    let (r1, r2, s1, s2) = (
+        Some(run(1)),
+        Some(run(2)),
+        Some(session(1)),
+        Some(session(2)),
+    );
+    let mut texts = vec![
+        event(1, at(0, 10), r1, s1, "toy.step"),
+        event(2, at(0, 11), r1, None, "toy.ended"),
+        event(3, at(0, 12), r2, s2, "toy.step"),
+        event_with(4, at(0, 12), r2, s2, "toy.report", &after(id(3, 1))),
+        event(5, at(0, 13), r2, None, "toy.ended"),
+    ];
+    if round {
+        texts.push(event_with(
+            6,
+            at(0, 10),
+            r1,
+            s1,
+            "toy.report",
+            &after(id(3, 3)),
+        ));
+    }
+    texts
+}
+
+/// The bench of [`lineage_log`], with the projections of a lineage caught up and both groups
+/// folded at the change past day 0.
+fn lineage_folded(seed: u64, round: bool) -> ((MemoryStore, MemoryFolds), Followers) {
+    let mut bench = bench_of(seed);
+    bench.push(lineage_log(round));
+    let reader = bench.log();
+    let mut followers = lineage_followers();
+    followers
+        .catch_up_folded(reader.as_ref(), bench.folds())
+        .expect("the projections catch up");
+    let folded = fold_at(&mut followers, &mut bench, &mut folding(), at(1, 14));
+    assert_eq!(folded, [run(1), run(2)], "both groups fold");
+    (bench, followers)
+}
+
+/// The open case of #602, on the stand-ins: the report of a session states its lineage and folds
+/// together with its run, and the start of the session comes late, with no hub that passes a key.
+/// Memory knows the lineage only once the start's own group is back, so the net reads the keys of
+/// the start again and brings back the group that the lineage waits on, before the start is
+/// applied: the start joins the session of its lineage as in a twin that never folds.
+#[test]
+fn a_late_start_whose_report_folded_brings_back_the_group_that_its_lineage_waits_on() {
+    let (mut bench, mut followers) = lineage_folded(11, false);
+    let reader = bench.log();
+    bench.push(vec![event(
+        7,
+        at(1, 15),
+        None,
+        Some(session(2)),
+        "toy.started",
+    )]);
+    let caught = followers
+        .catch_up_folded(reader.as_ref(), bench.folds())
+        .expect("the projections catch up");
+    assert_eq!(
+        caught.back,
+        [run(2), run(1)],
+        "the start brings back its own group, and then the group of its lineage"
+    );
+    let joined = followers
+        .get::<Lineage>()
+        .and_then(|lineage| lineage.0.get(&session(1)))
+        .map(|line| line.joined.clone());
+    assert_eq!(joined, Some(BTreeSet::from([session(2)])));
+    same_as_twin(&followers, &bench, lineage_followers, "after a late start");
+}
+
+/// Two groups whose lineages name each other: the rounds of the net end once no group comes
+/// back, with each group brought back once, and the projections equal a twin that never folds.
+#[test]
+fn the_rounds_of_the_net_end_on_two_groups_that_name_each_other() {
+    let (mut bench, mut followers) = lineage_folded(12, true);
+    let reader = bench.log();
+    bench.push(vec![event(
+        7,
+        at(1, 15),
+        None,
+        Some(session(1)),
+        "toy.started",
+    )]);
+    let caught = followers
+        .catch_up_folded(reader.as_ref(), bench.folds())
+        .expect("the projections catch up");
+    assert_eq!(caught.back, [run(1), run(2)], "each group comes back once");
+    same_as_twin(
+        &followers,
+        &bench,
+        lineage_followers,
+        "after a round of two",
+    );
+}
+
+/// A group in memory whose rows stayed, which a later round of the net finds through a key that
+/// only memory knows, is never brought back again: the first late event brings the group of
+/// session 1 back and its rows stay, then a start of session 2 brings its own group back and, in
+/// the next round, finds the group of session 1 by its lineage. The group is listed for its rows
+/// to go, and no projection is given its events twice.
+#[test]
+fn a_round_of_the_net_never_brings_a_group_back_twice() {
+    let (mut bench, mut followers) = lineage_folded(13, false);
+    let reader = bench.log();
+    bench.push(vec![event(
+        7,
+        at(1, 15),
+        None,
+        Some(session(1)),
+        "toy.step",
+    )]);
+    let caught = followers
+        .catch_up_folded(reader.as_ref(), bench.folds())
+        .expect("the projections catch up");
+    assert_eq!(caught.back, [run(1)], "the rows of the group stay");
+    bench.push(vec![event(
+        8,
+        at(1, 16),
+        None,
+        Some(session(2)),
+        "toy.started",
+    )]);
+    let caught = followers
+        .catch_up_folded(reader.as_ref(), bench.folds())
+        .expect("the projections catch up");
+    assert_eq!(
+        caught.back,
+        [run(2), run(1)],
+        "the group in memory is listed, for its rows to go"
+    );
+    same_as_twin(
+        &followers,
+        &bench,
+        lineage_followers,
+        "after the second round",
+    );
+}
+
+/// The stand-ins of the golden logs, with the stand-in of a lineage.
+fn golden_lineage_followers() -> Followers {
+    let mut followers = sessions_followers();
+    followers.add_parted(Lineage::default()).expect("one name");
+    followers
+}
+
+/// Over every golden log: a report of each session states that its lineage continues the first
+/// event of the next session of the log, round to the first, so the lineages make one ring. The
+/// sessions that ended fold, and a late start of the session of the first folded group comes with
+/// no hub. Each round of the net learns the next step of the ring from the group that came back,
+/// every folded group comes back once, and the projections equal a twin that never folds.
+#[test]
+fn every_golden_log_with_its_lineages_in_a_ring_comes_back_whole_for_one_late_start() {
+    let (mut folded_at_all, mut logs, mut rings) = (0, 0, 0);
+    for (n, (name, texts)) in golden_logs().into_iter().enumerate() {
+        let mut bench = bench_of(300 + n as u64);
+        bench.push(texts.clone());
+        let reader = bench.log();
+        let mut firsts: Vec<(SessionId, Uuid, Timestamp)> = Vec::new();
+        let mut after_at: Option<crate::contract::Position> = None;
+        loop {
+            let page = reader
+                .read(&Scope::All, after_at.as_ref(), NonZeroUsize::MIN)
+                .expect("the log reads");
+            for event in page
+                .entries
+                .iter()
+                .filter_map(crate::contract::Entry::event)
+            {
+                if let (Some(session), Some(when)) = (event.stated.session, event.stated.at)
+                    && !firsts.iter().any(|(held, _, _)| *held == session)
+                {
+                    firsts.push((session, event.event.id(), when));
+                }
+            }
+            after_at = page.until.or(after_at);
+            if !page.more {
+                break;
+            }
+        }
+        if firsts.len() < 2 {
+            continue;
+        }
+        logs += 1;
+        let reports = firsts
+            .iter()
+            .enumerate()
+            .map(|(nth, (session, _, when))| {
+                let (_, next, _) = firsts[(nth + 1) % firsts.len()];
+                event_with(
+                    10_000 + nth as u64,
+                    *when,
+                    None,
+                    Some(*session),
+                    "toy.report",
+                    &after(next),
+                )
+            })
+            .collect();
+        bench.push(reports);
+        let mut followers = golden_lineage_followers();
+        followers
+            .catch_up_folded(reader.as_ref(), bench.folds())
+            .expect("the projections catch up");
+        let now = latest(&texts);
+        let folds = followers
+            .fold(
+                &SimulatedClock::new(now),
+                &mut short_hold(),
+                &mark("build-1"),
+                reader.as_ref(),
+                bench.folds(),
+                session_answers,
+            )
+            .expect("the fold writes");
+        assert_eq!(folds.failed.len(), 0, "{name}");
+        let Some(first) = folds.folded.first() else {
+            continue;
+        };
+        folded_at_all += folds.folded.len();
+        let group = bench
+            .folds()
+            .group(*first)
+            .expect("the rows read")
+            .expect("a folded group holds its keys");
+        let session = *group.sessions.first().expect("a group of a session");
+        bench.push(vec![event(20_000, now, None, Some(session), "toy.started")]);
+        let caught = followers
+            .catch_up_folded(reader.as_ref(), bench.folds())
+            .expect("the projections catch up");
+        let mut back = caught.back.clone();
+        back.sort();
+        back.dedup();
+        assert_eq!(
+            back.len(),
+            caught.back.len(),
+            "{name}: no group comes back twice"
+        );
+        let mut expected = folds.folded.clone();
+        expected.sort();
+        assert_eq!(back, expected, "{name}: every folded group comes back");
+        rings += usize::from(back.len() > 1);
+        same_as_twin(&followers, &bench, golden_lineage_followers, &name);
+    }
+    assert!(
+        logs >= 6 && rings >= 3 && folded_at_all >= 60,
+        "the golden logs hold rings: {logs} logs, {rings} brought back in more than one group, \
+         {folded_at_all} groups folded"
     );
 }

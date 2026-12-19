@@ -1,0 +1,625 @@
+//! The rebuild that folds as it goes ([`Followers::rebuild_folded`]): the start, the refold on a
+//! new price table and every other rebuild of the projections read the whole log in one pass, and
+//! fold after each page every group whose hold has passed by the latest time that the pass has
+//! read, and on the last page by the hub's clock at the call, so that a rebuild of a long log
+//! holds what stood at each point of the log and never every group. A pass that folded only by the
+//! clock at the call would bring back, at each new session of an agent, every folded group of the
+//! agent, since none of its sessions would stand in memory to hold the key of the agent.
+//!
+//! Rows of the mark that an earlier run of the daemon wrote are kept where they still hold. A group
+//! that ended is dropped from memory without writing where the rows of the mark hold it as it
+//! stands, written at a change that the pass has reached, and no entry of its runs or of its
+//! sessions follows that change. A group whose rows of the mark were written at a change that the
+//! pass has not reached waits in memory until the pass reaches it: every event that the rows hold
+//! is then given, and a later event that names the group finds it folded at an earlier change. A
+//! group waits at most as long as it stood before its fold, so the peak of memory is what stood
+//! at each point of the log, the groups of a page, and the groups that ended within about a hold
+//! of the pass. Every other group is written again. Rows of another group that its runs, agents
+//! and sessions find go where the log no longer knows their position, as after a store whose log
+//! went back, and stand otherwise, since two groups may hold one agent. Rows of another mark stand
+//! as they are, for answers that may still read them: the caller drops that mark once the rows of
+//! the new one are whole.
+//!
+//! The net of the pass reads the rows of the mark through the store that it writes. Rows written at
+//! the change of an event or after it hold the event. Rows written before it do not: they go, and a
+//! group that the pass folded comes back with its events before the event. Rows written before the
+//! pass, of a group that stands once the pass has passed their change, go as well, but for a group
+//! that ended before the hold by the hub's clock at the call: it folds later in the pass, and keeps
+//! them where they hold it.
+//!
+//! A group whose answers fail, or whose write the store refuses, stands for the rest of the pass
+//! and blocks no other, as in the fold. Where a read fails, or a removal of rows, every projection
+//! is reset and the position dropped, as for any rebuild. Each group is written or removed in a
+//! unit of its own, so a failure leaves no group half folded, and each group that stands in the
+//! rows holds every event of the log up to the change of its rows: the next rebuild keeps it or
+//! writes it again.
+
+use core::num::NonZeroUsize;
+use std::collections::{BTreeMap, BTreeSet};
+
+use hive_core::clock::Clock;
+use hive_core::id::RunId;
+use hive_core::time::Timestamp;
+
+use super::{Followers, PAGE, Unequal};
+use crate::contract::{Entry, Position, ReadError, Reader, Scope, Store, StoreError, Stored};
+use crate::log::fold::{
+    FoldedAt, FoldedRead, FoldedWrite, Folding, Group, Key, Mark, Narrow, Order, Place, Row,
+};
+
+/// What a rebuild that folds as it goes did ([`Followers::rebuild_folded`]).
+#[derive(Debug, Default)]
+pub struct Refolded {
+    /// The position reached.
+    pub at: Option<Position>,
+    /// How many groups it wrote under the mark.
+    pub written: usize,
+    /// How many groups it found written as they stand under the mark, and dropped from memory
+    /// without writing them again.
+    pub kept: usize,
+    /// The groups whose answers failed, or whose write the store refused, each with its error:
+    /// they stand, and the next fold tries them again.
+    pub failed: Vec<(RunId, StoreError)>,
+}
+
+/// The state of a pass beside the projections. It holds the groups that wait, those met with rows
+/// that the pass has not passed, and those that failed: each a group that stands, so it
+/// grows with what stands and never with the log.
+struct Pass<'a> {
+    /// The mark of the rows.
+    mark: &'a Mark,
+    /// The time before which a group may fold.
+    before: Timestamp,
+    /// The rows: the pass writes them and its net reads them.
+    store: &'a mut dyn FoldedWrite,
+    /// The groups that ended and wait for the change of rows of the mark written before the
+    /// pass, by the run that names each.
+    waits: BTreeMap<RunId, u64>,
+    /// The groups of rows of the mark written before the pass at the change of an event that
+    /// the pass gave or after it, which the pass has not folded, each with that change.
+    met: BTreeMap<RunId, u64>,
+    /// The groups whose answers failed, or whose write the store refused, with the error.
+    failed: BTreeMap<RunId, StoreError>,
+    /// How many groups the pass wrote.
+    written: usize,
+    /// How many groups the pass kept as their rows hold them.
+    kept: usize,
+    /// The hold, where the pass folds by the time of the log that it has read.
+    hold: Option<Folding>,
+    /// The latest time that an event read states.
+    latest: Option<Timestamp>,
+}
+
+impl<'a> Pass<'a> {
+    fn new(mark: &'a Mark, before: Timestamp, store: &'a mut dyn FoldedWrite) -> Self {
+        Self {
+            mark,
+            before,
+            store,
+            waits: BTreeMap::new(),
+            met: BTreeMap::new(),
+            failed: BTreeMap::new(),
+            written: 0,
+            kept: 0,
+            hold: None,
+            latest: None,
+        }
+    }
+
+    /// Notes that a group folded, or that its rows went: nothing of it waits or was met.
+    fn settled(&mut self, run: RunId) {
+        self.waits.remove(&run);
+        self.met.remove(&run);
+        self.failed.remove(&run);
+    }
+
+    /// Removes the rows of groups under the mark.
+    fn unfold(&mut self, groups: &[RunId]) -> Result<(), StoreError> {
+        if groups.is_empty() {
+            return Ok(());
+        }
+        self.store.unfold_under(self.mark, groups)?;
+        for run in groups {
+            self.waits.remove(run);
+            self.met.remove(run);
+        }
+        Ok(())
+    }
+}
+
+/// What the rows of a mark hold of a group that ended: its own rows, and the rows of each other
+/// group that one of its keys finds. Those go only where the log no longer knows their position,
+/// so a key that two groups may hold, as an agent or a harness id, takes nothing that stands.
+struct Held {
+    own: Option<FoldedAt>,
+    others: Vec<FoldedAt>,
+}
+
+impl Held {
+    fn of(store: &dyn FoldedRead, mark: &Mark, group: &Group) -> Result<Self, StoreError> {
+        let (mut own, mut others) = (None, BTreeMap::new());
+        for key in group.keys() {
+            for found in store.found(&key)? {
+                if found.mark != *mark {
+                    continue;
+                }
+                if found.group == group.run {
+                    own = Some(found);
+                } else {
+                    others.insert(found.group, found);
+                }
+            }
+        }
+        Ok(Self {
+            own,
+            others: others.into_values().collect(),
+        })
+    }
+}
+
+/// Whether the log knows the position at which rows were written. Rows at a position that the
+/// log no longer knows, as after a store whose log went back, hold nothing of it.
+fn known(reader: &dyn Reader, rows: &FoldedAt) -> Result<bool, StoreError> {
+    let at = Position::new(reader.store(), rows.change, rows.check);
+    match reader.read(&Scope::All, Some(&at), NonZeroUsize::MIN) {
+        Ok(_) => Ok(true),
+        Err(ReadError::Stale(_)) => Ok(false),
+        Err(ReadError::Store(error)) => Err(error),
+    }
+}
+
+/// Whether the log holds an event of a run or of a session of a group after the change of its
+/// rows, which the rows do not hold. A position that the store no longer knows counts as one. The
+/// notice that an event left the group counts as none: where the rows held that event, they hold
+/// the key of its id, which the event finds where it came again, and the net takes the rows away.
+fn follows(reader: &dyn Reader, group: &Group, rows: &FoldedAt) -> Result<bool, StoreError> {
+    let from = Position::new(reader.store(), rows.change, rows.check);
+    let runs = group.runs.iter().map(|run| Scope::Run(*run));
+    let sessions = group
+        .sessions
+        .iter()
+        .map(|session| Scope::Session(*session));
+    for scope in runs.chain(sessions) {
+        let mut after = from;
+        loop {
+            let page = match reader.read(&scope, Some(&after), PAGE) {
+                Ok(page) => page,
+                Err(ReadError::Stale(_)) => return Ok(true),
+                Err(ReadError::Store(error)) => return Err(error),
+            };
+            if page.entries.iter().any(|entry| entry.event().is_some()) {
+                return Ok(true);
+            }
+            match page.until {
+                Some(until) if page.more => after = until,
+                _ => break,
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The answers of a group, as the fold asks them.
+type Answers<'a> = dyn FnMut(&Followers, &Group) -> Result<Vec<Row>, StoreError> + 'a;
+
+/// What a pass shows after the net of each page and after its fold, for a test that holds it at
+/// every step.
+type Observe<'a> = dyn FnMut(&Followers, &dyn FoldedRead) + 'a;
+
+impl Followers {
+    /// Drops the state of every projection and takes the whole log in one pass through a reader
+    /// that sees one state of the store (`sqlite::Pinned`), folding as it goes: after each page,
+    /// every group that ended before the hold by the latest time that the pass has read, and on
+    /// the last page by the hub's clock at the call, but never past it, folds, as
+    /// [`Followers::fold`] folds it, into `store`, which the net of the pass reads as well. The
+    /// rows of `mark` that the store holds of a group are kept where they hold it as it stands,
+    /// and written again where they do not; the rows of another mark stand as they are. A group
+    /// whose answers fail, or whose write the store refuses, stands. Where a read or a removal of
+    /// rows fails, every projection is left reset, and the rows hold each group whole or not at
+    /// all.
+    pub fn rebuild_folded(
+        &mut self,
+        reader: &dyn Reader,
+        clock: &dyn Clock,
+        folding: &mut Folding,
+        mark: &Mark,
+        store: &mut dyn FoldedWrite,
+        mut answers: impl FnMut(&Self, &Group) -> Result<Vec<Row>, StoreError>,
+    ) -> Result<Refolded, StoreError> {
+        let now = clock.now();
+        let mut pass = Pass::new(mark, folding.before_at(now), store);
+        pass.hold = Some(folding.clone());
+        let done = self.refold(reader, &mut pass, &mut answers, &mut |_, _| {});
+        let at = self.or_forget(done)?;
+        folding.folded(now);
+        Ok(Refolded {
+            at,
+            written: pass.written,
+            kept: pass.kept,
+            failed: pass.failed.into_iter().collect(),
+        })
+    }
+
+    /// The pass of [`Followers::rebuild_folded`], which shows the projections and the rows to
+    /// `observe` after the net and the events of each page, and again after its fold.
+    fn refold(
+        &mut self,
+        reader: &dyn Reader,
+        pass: &mut Pass<'_>,
+        answers: &mut Answers<'_>,
+        observe: &mut Observe<'_>,
+    ) -> Result<Option<Position>, StoreError> {
+        self.forget();
+        let mut alone = BTreeSet::new();
+        let mut at: Option<Position> = None;
+        loop {
+            let page = match reader.read(&Scope::All, at.as_ref(), self.page) {
+                Ok(page) => page,
+                Err(ReadError::Stale(stale)) => {
+                    return Err(StoreError::new(format!(
+                        "a read of one state of the store was stale: {stale}"
+                    )));
+                }
+                Err(ReadError::Store(error)) => return Err(error),
+            };
+            for event in page.entries.iter().filter_map(Entry::event) {
+                pass.latest = pass.latest.max(event.stated.at);
+                self.refold_net(reader, pass, event)?;
+                self.give(event, false, &mut alone);
+            }
+            at = page.until.or(at);
+            self.at = at;
+            observe(self, &*pass.store);
+            if let Some(at) = at {
+                self.fold_page(reader, pass, at, !page.more, answers)?;
+            }
+            observe(self, &*pass.store);
+            if !page.more {
+                return Ok(at);
+            }
+        }
+    }
+
+    /// The net of the pass for one event: each group of the mark that a key which the event
+    /// names finds, where no parted projection holds the key. Rows written at the change of the
+    /// event or after it hold it: the pass notes the group as met. Rows written before it do not
+    /// hold the group as it stands: they go, and a group that the pass folded comes back with its
+    /// events before the event. The keys are read again after each round that brought a group
+    /// back, as in the net of the catch-up ([`Followers::rounds`]): the rows of a group that came
+    /// back are gone, so no group comes back twice.
+    fn refold_net(
+        &mut self,
+        reader: &dyn Reader,
+        pass: &mut Pass<'_>,
+        event: &Stored,
+    ) -> Result<(), StoreError> {
+        if self.parted.is_empty() {
+            return Ok(());
+        }
+        let change = event.position.change().get();
+        self.rounds(event, &mut |followers, keys| {
+            let mut brought = false;
+            for key in keys {
+                if followers.holds(key) {
+                    continue;
+                }
+                for found in pass.store.found(key)? {
+                    if found.mark != *pass.mark {
+                        continue;
+                    }
+                    if found.change.get() >= change {
+                        pass.met.entry(found.group).or_insert(found.change.get());
+                        continue;
+                    }
+                    // A group with a record that the events of this one name comes back first,
+                    // and its rows go with this one's.
+                    let mut back = vec![found.group];
+                    if let Some(group) = pass.store.group_under(pass.mark, found.group)?
+                        && !followers.stands(&group)
+                    {
+                        let (store, mark) = (&*pass.store, pass.mark);
+                        followers.bring_back_from(
+                            reader,
+                            store,
+                            mark,
+                            &group,
+                            change - 1,
+                            &mut back,
+                        )?;
+                        brought = true;
+                    }
+                    pass.unfold(&back)?;
+                }
+            }
+            Ok(brought)
+        })
+    }
+
+    /// Folds, at the end of the page that reached `at`, each group that ended before the hold by
+    /// the latest time that the pass has read, or by the hub's clock at the call where that is
+    /// earlier or the page is the last, and that waits for nothing: kept where the rows of the mark
+    /// hold it as it stands, written otherwise. The rows of another group that hold a run, an agent
+    /// or a session of it go where the log no longer knows their position, as after a store whose
+    /// log went back; other rows stand, since two groups may hold one agent, and the fold of their
+    /// own group keeps them or writes them again. A group waits only for its own rows that the log
+    /// knows. A group whose answers fail, or whose write the store refuses, stands for the rest of
+    /// the pass and blocks no other. Then the rows met that the pass has passed go, of groups that
+    /// did not fold and had not ended before the hold by the hub's clock at the call: a group that
+    /// had folds on a later page, and keeps its rows where they hold it. On the last page nothing
+    /// waits, and every row met that did not fold goes.
+    fn fold_page(
+        &mut self,
+        reader: &dyn Reader,
+        pass: &mut Pass<'_>,
+        at: Position,
+        last: bool,
+        answers: &mut Answers<'_>,
+    ) -> Result<(), StoreError> {
+        let until = at.change().get();
+        pass.waits.retain(|_, change| *change > until && !last);
+        let before = match (&pass.hold, pass.latest) {
+            (Some(hold), Some(latest)) if !last => pass.before.min(hold.before_at(latest)),
+            _ => pass.before,
+        };
+        for group in self.ended(before) {
+            if pass.waits.contains_key(&group.run) || pass.failed.contains_key(&group.run) {
+                continue;
+            }
+            let held = Held::of(&*pass.store, pass.mark, &group)?;
+            if let Some(own) = &held.own
+                && own.change.get() > until
+                && !last
+                && known(reader, own)?
+            {
+                pass.waits.insert(group.run, own.change.get());
+                continue;
+            }
+            let mut stale = Vec::new();
+            for other in &held.others {
+                if !known(reader, other)? {
+                    stale.push(other.group);
+                }
+            }
+            if let Some(own) = held.own
+                && own.change.get() <= until
+                && stale.is_empty()
+                && pass.store.group_under(pass.mark, group.run)?.as_ref() == Some(&group)
+                && self.records_hold(&*pass.store, pass.mark, &group)?
+                && !follows(reader, &group, &own)?
+            {
+                self.forget_group(&group);
+                pass.kept += 1;
+                pass.settled(group.run);
+                continue;
+            }
+            let rows = match answers(self, &group) {
+                Ok(rows) => rows,
+                Err(error) => {
+                    pass.failed.insert(group.run, error);
+                    continue;
+                }
+            };
+            pass.unfold(&stale)?;
+            let run = group.run;
+            let folded = self.folded_of(reader, group, *pass.mark, at, rows)?;
+            if let Err(error) = pass.store.fold(core::slice::from_ref(&folded)) {
+                pass.failed.insert(run, error);
+                continue;
+            }
+            self.forget_group(&folded.group);
+            pass.written += 1;
+            pass.settled(run);
+        }
+        let spared: BTreeSet<RunId> = self
+            .ended(pass.before)
+            .into_iter()
+            .map(|group| group.run)
+            .collect();
+        let passed: Vec<RunId> = pass
+            .met
+            .iter()
+            .filter(|(run, change)| {
+                last || (**change <= until
+                    && !pass.waits.contains_key(run)
+                    && !spared.contains(run))
+            })
+            .map(|(run, _)| *run)
+            .collect();
+        pass.unfold(&passed)
+    }
+}
+
+/// The answers of a group, as [`Refolding`] gives them to both folds.
+pub type GroupAnswers = dyn Fn(&Followers, &Group) -> Result<Vec<Row>, StoreError>;
+
+/// How [`refolded_as_followed`] folds.
+pub struct Refolding<'a> {
+    /// The hold and the step of the fold.
+    pub folding: Folding,
+    /// The mark of the rows.
+    pub mark: Mark,
+    /// The families of the answers, whose rows are compared in the order of their lists.
+    pub families: &'a [&'a str],
+    /// The answers of a group.
+    pub answers: &'a GroupAnswers,
+}
+
+/// The hub's clock as [`refolded_as_followed`] sets it: a time given, and no reading of the system.
+struct At(Timestamp);
+
+impl Clock for At {
+    fn now(&self) -> Timestamp {
+        self.0
+    }
+}
+
+/// The time of the text of an event, where it states one.
+fn time_of(text: &str) -> Option<Timestamp> {
+    let text: serde_json::Value = serde_json::from_str(text).ok()?;
+    serde_json::from_value(text.get("at")?.clone()).ok()
+}
+
+/// [`super::rebuilt_as_followed`] on the folded state: appends the texts to the store in batches
+/// of `batch`, and after each catches up the projections that `make` gives with the net, removes
+/// the rows of the groups that the net brought back, and folds into the first store of `rows` at
+/// the hub's clock, which is the latest time that a text appended states. Then it rebuilds a
+/// second set from the whole log, folding as it goes into the second store of `rows` at the time
+/// of the last fold, and compares the two: the projections, the groups folded under the mark with
+/// the keys of each, the groups that the key of each event of the log finds, and the rows of each
+/// family in the order of its list. The positions of the folds may differ, and are not compared.
+pub fn refolded_as_followed<S: Store>(
+    store: &mut S,
+    rows: [&mut dyn FoldedWrite; 2],
+    make: impl Fn() -> Followers,
+    texts: &[String],
+    batch: NonZeroUsize,
+    refolding: &Refolding<'_>,
+) -> Result<(), Unequal> {
+    let [kept, rebuilt_rows] = rows;
+    let reader = store.reader();
+    let (mut followed, mut folding) = (make(), refolding.folding.clone());
+    let mut now = Timestamp::MIN;
+    for texts in texts.chunks(batch.get()) {
+        store.append(texts.to_vec()).map_err(Unequal::Store)?;
+        now = texts
+            .iter()
+            .filter_map(|text| time_of(text))
+            .fold(now, Timestamp::max);
+        let caught = followed
+            .catch_up_folded(&reader, &*kept)
+            .map_err(Unequal::Store)?;
+        kept.unfold(&caught.back).map_err(Unequal::Store)?;
+        let folds = followed
+            .fold(
+                &At(now),
+                &mut folding,
+                &refolding.mark,
+                &reader,
+                &mut *kept,
+                refolding.answers,
+            )
+            .map_err(Unequal::Store)?;
+        if let Some((_, error)) = folds.failed.into_iter().next() {
+            return Err(Unequal::Store(error));
+        }
+    }
+    let mut rebuilt = make();
+    let refolded = rebuilt
+        .rebuild_folded(
+            &reader,
+            &At(now),
+            &mut refolding.folding.clone(),
+            &refolding.mark,
+            &mut *rebuilt_rows,
+            refolding.answers,
+        )
+        .map_err(Unequal::Store)?;
+    if let Some((_, error)) = refolded.failed.into_iter().next() {
+        return Err(Unequal::Store(error));
+    }
+    let differs = followed.differs(&rebuilt);
+    if !differs.is_empty() {
+        return Err(Unequal::Projections(differs));
+    }
+    match rows_differ(&reader, &*kept, &*rebuilt_rows, refolding).map_err(Unequal::Store)? {
+        Some(differs) => Err(Unequal::Rows(differs)),
+        None => Ok(()),
+    }
+}
+
+/// Every row of a family under a mark, in the order of its list.
+fn every_row(rows: &dyn FoldedRead, mark: &Mark, family: &str) -> Result<Vec<Row>, StoreError> {
+    let (mut every, all) = (Vec::new(), Narrow::default());
+    loop {
+        let after: Option<Place> = every.last().map(|row: &Row| row.place);
+        let page = rows.page(mark, family, Order::OldestFirst, after, &all, PAGE)?;
+        if page.is_empty() {
+            return Ok(every);
+        }
+        every.extend(page);
+    }
+}
+
+/// The first difference between the rows kept up and those rebuilt, under the mark, or `None`.
+fn rows_differ(
+    reader: &dyn Reader,
+    kept: &dyn FoldedRead,
+    rebuilt: &dyn FoldedRead,
+    refolding: &Refolding<'_>,
+) -> Result<Option<String>, StoreError> {
+    let mark = &refolding.mark;
+    let groups = |rows: &dyn FoldedRead| -> Result<Vec<RunId>, StoreError> {
+        Ok(rows
+            .folded()?
+            .into_iter()
+            .filter(|at| at.mark == *mark)
+            .map(|at| at.group)
+            .collect())
+    };
+    let (one, other) = (groups(kept)?, groups(rebuilt)?);
+    if one != other {
+        return Ok(Some(format!(
+            "the groups folded are {one:?} kept up and {other:?} rebuilt"
+        )));
+    }
+    for run in one {
+        let (one, other) = (
+            kept.group_under(mark, run)?,
+            rebuilt.group_under(mark, run)?,
+        );
+        if one != other {
+            return Ok(Some(format!(
+                "the group of {run} is {one:?} kept up and {other:?} rebuilt"
+            )));
+        }
+    }
+    let mut at: Option<Position> = None;
+    loop {
+        let page = reader
+            .read(&Scope::All, at.as_ref(), PAGE)
+            .map_err(|error| StoreError::new(format!("the log reads: {error}")))?;
+        for event in page.entries.iter().filter_map(Entry::event) {
+            let key = Key::Event(event.event.id());
+            let finds = |rows: &dyn FoldedRead| -> Result<Vec<RunId>, StoreError> {
+                Ok(rows
+                    .found(&key)?
+                    .into_iter()
+                    .filter(|found| found.mark == *mark)
+                    .map(|found| found.group)
+                    .collect())
+            };
+            let (one, other) = (finds(kept)?, finds(rebuilt)?);
+            if one != other {
+                return Ok(Some(format!(
+                    "the key of the event {} finds {one:?} kept up and {other:?} rebuilt",
+                    event.event.id()
+                )));
+            }
+        }
+        at = page.until.or(at);
+        if !page.more {
+            break;
+        }
+    }
+    for family in refolding.families {
+        let (one, other) = (
+            every_row(kept, mark, family)?,
+            every_row(rebuilt, mark, family)?,
+        );
+        if one != other {
+            let first = one.iter().zip(&other).position(|(one, other)| one != other);
+            let at = first.unwrap_or(one.len().min(other.len()));
+            return Ok(Some(format!(
+                "the family {family} holds {} rows kept up and {} rebuilt, and row {at} is {:?} kept up and {:?} rebuilt",
+                one.len(),
+                other.len(),
+                one.get(at),
+                other.get(at)
+            )));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests;
