@@ -38,10 +38,25 @@
 //! Ending the process where the two differ would close the race, and is not done here.
 //!
 //! A steer writes one line on the session's standard input ([`crate::steer`]): a follow-up as a
-//! prompt, a prompt under its id as a prompt with that id, and an interrupt as a control request.
-//! The answers to a permission and to a question join with the steer (B32's fourth part); until
-//! then they are refused with [`ControlError::Cannot`], as a steer that the harness cannot take.
+//! prompt, a prompt under its id as a prompt with that id, an interrupt as a control request, and
+//! an answer as the `control_response` to the request that it answers.
+//!
+//! An answer names the request by the harness's id of the call that waits, the `tool_use_id`. The
+//! control keeps, for each session, the requests that wait for Hive's answer, which the reader of
+//! its stream opens and closes ([`stream::waits`]): a launch and a carry-over start the session's
+//! with none, a stop drops them, and a reattach starts it with none and reads the stream again from
+//! its start, which opens again what still waits. The reader opens a request before the events of
+//! its line are taken, so that no answer to the request that the stream writes can come before the
+//! control holds it (T130). An answer to a permission answers any request that waits, a yes
+//! with the input of the call as the session asked for it; an answer to a question answers only a
+//! request of the tool of questions ([`steer::QUESTION_TOOL`]). Either closes the request it sent.
+//! An answer to no request that waits, one already answered, one that the session closed, or one
+//! of another session, sends nothing and is refused with [`ControlError::Gone`]: what it answers
+//! is no longer reached. Where the line of an answer does not reach the session, the request waits
+//! again, so that the person can answer it again; a session that closed the request while the line
+//! failed is not told apart, and its request waits again until the end of its turn closes it.
 
+use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
 use std::fs;
 use std::hash::BuildHasher;
@@ -55,6 +70,7 @@ use hive_adapter::{
     Launched, Reach, Sink, Steer, Tested, Untested,
 };
 use hive_core::event::Source;
+use hive_core::event::permission::PermissionVerdict;
 use hive_core::id::ExternalId;
 use hive_core::placement::{AccountRef, Placement, PlacementFields};
 
@@ -62,6 +78,7 @@ use super::args::Definition;
 use super::env::{Login, anthropic_folder, make_anthropic_folder};
 use super::profile::{LOCAL, PROJECT, SETTINGS, Settings, Where};
 use super::spawn::{Held, Lines, Spawn};
+use super::stream::{Waiting, Waits};
 use super::{Refused, Start, plan, stream};
 use crate::steer;
 
@@ -103,6 +120,10 @@ pub struct Seams {
     pub observing: Arc<dyn Observing>,
 }
 
+/// The requests that wait for Hive's answer, by the harness's id of the session as its reach holds
+/// it, then by the `tool_use_id` of the call that waits.
+type Open = Arc<Mutex<BTreeMap<String, BTreeMap<String, Waiting>>>>;
+
 /// The control of Claude Code.
 pub struct ClaudeControl {
     declaration: Declaration,
@@ -113,6 +134,8 @@ pub struct ClaudeControl {
     /// made again after a restart, which counts its requests from 1 again, gives a session that
     /// it takes up no id that an earlier control gave it.
     run: u64,
+    /// The requests of the sessions that wait for Hive's answer.
+    open: Open,
 }
 
 impl ClaudeControl {
@@ -123,6 +146,7 @@ impl ClaudeControl {
             seams,
             requests: AtomicU64::new(0),
             run: RandomState::new().hash_one(0_u8),
+            open: Open::default(),
         }
     }
 
@@ -201,12 +225,16 @@ impl ClaudeControl {
         if reported != *tested.version() {
             return Err(untested(reported, &self.declaration));
         }
+        let key = plan.session.reported().into_owned();
+        self.waiting(&key, None);
         let lines: Arc<dyn Lines> = Arc::new(Reader {
             declaration: self.declaration.clone(),
             session: plan.session.clone(),
             version: Mutex::new(Some(reported)),
             observing: Arc::clone(&self.seams.observing),
             sink,
+            key,
+            open: Arc::clone(&self.open),
         });
         let process = self
             .seams
@@ -234,6 +262,58 @@ impl ClaudeControl {
     fn request(&self) -> String {
         let count = self.requests.fetch_add(1, Ordering::Relaxed) + 1;
         format!("hive-{:016x}-{count}", self.run)
+    }
+
+    /// Starts the requests that wait in a session with none, where `waiting` is none, or puts
+    /// back one that was taken.
+    fn waiting(&self, session: &str, waiting: Option<(String, Waiting)>) {
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        match waiting {
+            None => {
+                open.remove(session);
+            }
+            Some((call, waiting)) => {
+                open.entry(session.to_owned())
+                    .or_default()
+                    .insert(call, waiting);
+            }
+        }
+    }
+
+    /// Takes the request that waits in the session under the id of its call, of the tool `tool`
+    /// where one is given, or `Gone` where none waits.
+    fn take(&self, session: &str, call: &str, tool: Option<&str>) -> Result<Waiting, ControlError> {
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        let calls = open.get_mut(session).ok_or(ControlError::Gone)?;
+        let taken = match calls.get(call) {
+            Some(waiting) if tool.is_none_or(|tool| tool == waiting.tool) => {
+                calls.remove(call).ok_or(ControlError::Gone)
+            }
+            _ => Err(ControlError::Gone),
+        };
+        if calls.is_empty() {
+            open.remove(session);
+        }
+        taken
+    }
+
+    /// Sends the answer to a request that waits in the session of `held`, and closes the
+    /// request. Where the line does not reach the session, the request waits again.
+    fn answer(
+        &self,
+        held: &Held,
+        call: &ExternalId,
+        tool: Option<&str>,
+        line: impl FnOnce(&Waiting) -> String,
+    ) -> Result<(), ControlError> {
+        let call = call.reported().into_owned();
+        let waiting = self.take(&held.session, &call, tool)?;
+        let sent = self.seams.spawn.send(&held.process, &line(&waiting));
+        if let Err(error) = sent {
+            self.waiting(&held.session, Some((call, waiting)));
+            return Err(sent_error(error));
+        }
+        Ok(())
     }
 }
 
@@ -347,6 +427,37 @@ struct Reader {
     version: Mutex<Option<HarnessVersion>>,
     observing: Arc<dyn Observing>,
     sink: Arc<dyn Sink>,
+    /// The harness's id of the session as its reach holds it, under which its requests wait.
+    key: String,
+    /// The requests of the sessions that wait for Hive's answer, which the line opens or closes
+    /// before the sink takes what it says.
+    open: Open,
+}
+
+impl Reader {
+    /// Opens or closes the requests that wait in the session, as the line says.
+    fn wait(&self, line: &[u8]) {
+        let Some(waits) = stream::waits(line) else {
+            return;
+        };
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        let calls = open.entry(self.key.clone()).or_default();
+        match waits {
+            Waits::Asked(call, waiting) => {
+                calls.insert(call, waiting);
+            }
+            Waits::Closed(closed) => {
+                for call in closed {
+                    calls.remove(&call);
+                }
+            }
+            Waits::Cancelled(request) => calls.retain(|_, waiting| waiting.request != request),
+            Waits::Ended => calls.clear(),
+        }
+        if calls.is_empty() {
+            open.remove(&self.key);
+        }
+    }
 }
 
 impl Lines for Reader {
@@ -358,6 +469,7 @@ impl Lines for Reader {
             }
             version.clone()
         };
+        self.wait(line);
         let input = Input::new(&Source::LaunchStream, line).with_stated(stated.as_ref());
         let mut observed = None;
         self.observing.with(&mut |cx: &Cx<'_>| {
@@ -406,6 +518,17 @@ impl Control for ClaudeControl {
             Steer::FollowUp(text) => steer::prompt(text, None),
             Steer::Prompt { text, prompt } => steer::prompt(text, Some(prompt)),
             Steer::Interrupt => steer::interrupt(&self.request()),
+            Steer::AnswerPermission { request, verdict } => {
+                return self.answer(&held, request, None, |waiting| match verdict {
+                    PermissionVerdict::Allow => steer::allow(&waiting.request, &waiting.input),
+                    PermissionVerdict::Deny => steer::deny(&waiting.request),
+                });
+            }
+            Steer::AnswerQuestion { question, text } => {
+                return self.answer(&held, question, Some(steer::QUESTION_TOOL), |waiting| {
+                    steer::answer(&waiting.request, &waiting.input, text)
+                });
+            }
             _ => return Err(ControlError::Cannot),
         };
         self.seams
@@ -448,6 +571,7 @@ impl Control for ClaudeControl {
     fn stop(&self, reach: &Reach, tested: &Tested) -> Result<(), ControlError> {
         self.given(tested)?;
         let held = self.reached(reach, tested)?;
+        self.waiting(&held.session, None);
         self.seams.spawn.end(&held.process).map_err(harness_error)
     }
 
@@ -456,12 +580,15 @@ impl Control for ClaudeControl {
         let session = ExternalId::from_reported(&held.session).map_err(|_| ControlError::Gone)?;
         let version =
             HarnessVersion::from_reported(&held.version).map_err(|_| ControlError::Gone)?;
+        self.waiting(&held.session, None);
         let lines: Arc<dyn Lines> = Arc::new(Reader {
             declaration: self.declaration.clone(),
             session,
             version: Mutex::new(Some(version)),
             observing: Arc::clone(&self.seams.observing),
             sink,
+            key: held.session.clone(),
+            open: Arc::clone(&self.open),
         });
         self.seams
             .spawn

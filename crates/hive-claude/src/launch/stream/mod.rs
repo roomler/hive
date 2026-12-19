@@ -22,6 +22,15 @@
 //! ([`hive_adapter::Known::standing`]). A request of a call that Hive does not hold open, and a
 //! denial of one, gives nothing, and the skip says why.
 //!
+//! In a session that Hive launched, every request of a permission is keyed by the call's
+//! `tool_use_id` (T130). The stream always opens its request under the id that the call's
+//! `tool_use_id` derives, whatever request of the hook `PermissionRequest` stands, and the
+//! control holds the request before the line's events are taken ([`waits`]), so that no answer to
+//! it can come too early. The hooks derive the same id where they can name the call (B12), so
+//! whichever source comes second opens nothing. A request of the hook that names no call is
+//! never joined to a call by its tool or its turn: until the hooks key it, a session whose hook
+//! comes first shows two requests for one call, of which the stream's is the one answered.
+//!
 //! Only `init` names the version of the harness. Every other line has the version that the reader
 //! states beside it ([`hive_adapter::Input::stated`]): the version that the session's own `init`
 //! named ([`init_version`]), and before that `init` the version that the launch read from the
@@ -29,6 +38,12 @@
 //! ([`Observed::tested`]); another, or none, is observed with a warning and gives no token.
 //!
 //! The harness states no time on these lines, so the time of an event is the clock's.
+//!
+//! The control reads the same lines for the requests that wait for Hive's answer ([`waits`]): a
+//! `can_use_tool` opens one under the `tool_use_id` of its call, with the `request_id` and the
+//! input that the answer names; the `tool_result` of the call, its `permission_denied` or a
+//! `control_cancel_request` under its `request_id` closes it, and the `result` of the turn closes
+//! every one.
 
 use hive_adapter::{
     Cx, Declaration, HarnessVersion, Input, Observed, OpenCall, Seen, Skipped, Tree, Warning,
@@ -103,9 +118,10 @@ struct System {
     tool_use_id: Option<String>,
 }
 
-/// A request of the harness that waits for an answer.
+/// A request of the harness that waits for an answer, under the id that the answer names.
 #[derive(Clone, Debug, Deserialize)]
 struct ControlRequest {
+    request_id: Option<String>,
     request: Request,
 }
 
@@ -115,6 +131,81 @@ struct Request {
     subtype: String,
     tool_name: Option<String>,
     tool_use_id: Option<String>,
+    input: Option<Value>,
+}
+
+/// A request of a call's permission that waits for Hive's answer, as the control keeps it
+/// ([`super::control`]).
+#[derive(Clone, PartialEq, Debug)]
+pub struct Waiting {
+    /// The id of the request, under which the answer goes.
+    pub request: String,
+    /// The tool of the call.
+    pub tool: String,
+    /// The input of the call as the session asked for it, an object.
+    pub input: Value,
+}
+
+/// What one line of the stream says of the requests that wait for Hive's answer.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Waits {
+    /// The harness asks for the permission of the call under this `tool_use_id`.
+    Asked(String, Waiting),
+    /// These calls ran or were refused, so no request of theirs waits any longer: a `user` line
+    /// with their `tool_result`, or a `system` `permission_denied` of one.
+    Closed(Vec<String>),
+    /// The harness took back the request under this `request_id` (`control_cancel_request`), so
+    /// it waits no longer.
+    Cancelled(String),
+    /// The turn ended (`result`), and no request of it waits any longer.
+    Ended,
+}
+
+/// What a line of the stream says of the requests that wait, or `None` where it says nothing of
+/// them. A `can_use_tool` without its `request_id`, its tool, the id of its call or its input
+/// waits for no answer that Hive could give: a yes sends the input as the session asked for it,
+/// and an input made up in its place would not be that.
+pub fn waits(line: &[u8]) -> Option<Waits> {
+    let value: Value = serde_json::from_slice(line).ok()?;
+    match value.get("type").and_then(Value::as_str)? {
+        "control_request" => {
+            let ControlRequest {
+                request_id,
+                request,
+            } = serde_json::from_value(value).ok()?;
+            if request.subtype != "can_use_tool" {
+                return None;
+            }
+            let waiting = Waiting {
+                request: request_id?,
+                tool: request.tool_name?,
+                input: request.input?,
+            };
+            Some(Waits::Asked(request.tool_use_id?, waiting))
+        }
+        "user" => {
+            let closed: Vec<String> = value
+                .pointer("/message/content")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_result"))
+                .filter_map(|block| block.get("tool_use_id").and_then(Value::as_str))
+                .map(str::to_owned)
+                .collect();
+            (!closed.is_empty()).then_some(Waits::Closed(closed))
+        }
+        "system" if value.get("subtype").and_then(Value::as_str) == Some("permission_denied") => {
+            let id = value.get("tool_use_id").and_then(Value::as_str)?;
+            Some(Waits::Closed(vec![id.to_owned()]))
+        }
+        "control_cancel_request" => {
+            let id = value.get("request_id").and_then(Value::as_str)?;
+            Some(Waits::Cancelled(id.to_owned()))
+        }
+        "result" => Some(Waits::Ended),
+        _ => None,
+    }
 }
 
 /// The session of a line, in its tree, with what the reading needs of the context.
@@ -199,7 +290,9 @@ pub fn observe(
             place.denied(system.tool_name, system.tool_use_id, &mut observed);
             None
         }
-        Line::ControlRequest(ControlRequest { request }) if request.subtype == "can_use_tool" => {
+        Line::ControlRequest(ControlRequest { request, .. })
+            if request.subtype == "can_use_tool" =>
+        {
             place.asked(request.tool_name, request.tool_use_id, &mut observed);
             None
         }
