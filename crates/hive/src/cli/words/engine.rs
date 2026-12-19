@@ -16,7 +16,8 @@
 //! and `help` with the names of a command, and `--version` alone. Each stands first: `-h runs`
 //! reads as `help runs`, and a word after `--version` is wrong (`Wrong::Alone`). The words of a [`Run::Passed`]
 //! command, and of a shim, are passed on unread: the parser never sees them, so `--` and every
-//! word after the name reach the command as they were given.
+//! word after the name reach the command as they were given, but for a first word that names a
+//! command under it, which leads to that command.
 //!
 //! The parser is built only here, and only for words that name no shim: [`BUILT`] counts each
 //! build, and `a_shim_runs_before_any_parser_is_built` holds that a hook builds none.
@@ -151,9 +152,10 @@ fn command_of(command: &'static Command) -> clap::Command {
         built = built.mut_arg(*first, |arg| arg.conflicts_with(*second));
     }
     if matches!(command.run, Run::Group) {
-        built = built
-            .subcommand_required(true)
-            .subcommands(command.subcommands.iter().map(command_of));
+        built = built.subcommand_required(true);
+    }
+    if matches!(command.run, Run::Group | Run::Passed(_)) {
+        built = built.subcommands(command.subcommands.iter().map(command_of));
     }
     built
 }

@@ -4,8 +4,8 @@
 //! The scripts are written by `clap_complete` from the parser that [`super::engine`] builds from
 //! the table, and from nothing else, so a command, a word or a value that the table gains is
 //! completed at once. A [`super::Run::Passed`] command completes the words that its entry
-//! declares. A shim is completed by its name alone. No script runs `hive` while it completes: the
-//! completions are static, and a run id or a project name is typed.
+//! declares, and the commands under it. A shim is completed by its name alone. No script runs
+//! `hive` while it completes: the completions are static, and a run id or a project name is typed.
 //!
 //! The tests hold the scripts in two ways, so that a block that adds a command to the table changes
 //! no file of this block:
@@ -574,6 +574,84 @@ mod tests {
         "A hidden command, which runs and is listed nowhere.",
         Run::Parsed(parsed),
     )];
+
+    /// A command that reads its own words, with a command under it, as `hive setup` with
+    /// `hive setup claude`.
+    static UNDER_PASSED: [Command; 1] = [Command {
+        words: &[word("--until-done", Value::Flag, false, false)],
+        subcommands: &[Command {
+            words: &[word("--all", Value::Flag, false, false)],
+            ..command(
+                "inner",
+                Kind::Local,
+                "A command under one that reads its own words.",
+                Run::Parsed(parsed),
+            )
+        }],
+        ..command(
+            "passed-on",
+            Kind::Local,
+            "Reads its own words, but for a command under it.",
+            Run::Passed(passed),
+        )
+    }];
+
+    /// [`UNDER_PASSED`] without its command under it.
+    static PASSED_ALONE: [Command; 1] = [Command {
+        words: &[word("--until-done", Value::Flag, false, false)],
+        ..command(
+            "passed-on",
+            Kind::Local,
+            "Reads its own words, but for a command under it.",
+            Run::Passed(passed),
+        )
+    }];
+
+    #[test]
+    fn a_command_that_reads_its_own_words_offers_the_commands_under_it() {
+        let table: &'static [Command] = &UNDER_PASSED;
+        for shell in Shell::ALL {
+            let wrongs_of_all = wrongs(table, &script(table, shell), shell);
+            assert!(wrongs_of_all.is_empty(), "{}", wrongs_of_all.join("\n"));
+            let wrongs_without = wrongs(table, &script(&PASSED_ALONE, shell), shell);
+            assert!(
+                wrongs_without
+                    .iter()
+                    .any(|wrong| wrong.ends_with("does not offer hive passed-on inner")),
+                "{shell:?}: {wrongs_without:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_word_that_names_a_command_under_one_that_reads_its_own_words_leads_to_it() {
+        let table: &'static [Command] = &UNDER_PASSED;
+        match crate::cli::words::engine::read(table, &["passed-on", "inner", "--all"]) {
+            Ok(crate::cli::words::Asked::Run(command, parsed)) => {
+                assert_eq!(command.name, "inner");
+                assert_eq!(parsed.path, ["passed-on", "inner"]);
+                assert!(parsed.values.contains_key("--all"), "{parsed:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // Every other word is its own, the name of the command under it too where it comes later.
+        match crate::cli::words::engine::read(table, &["passed-on", "--until-done", "inner"]) {
+            Ok(crate::cli::words::Asked::Passed(command, rest)) => {
+                assert_eq!(command.name, "passed-on");
+                assert_eq!(rest, ["--until-done", "inner"]);
+            }
+            other => panic!("{other:?}"),
+        }
+        match crate::cli::words::engine::read(table, &["help", "passed-on", "inner"]) {
+            Ok(crate::cli::words::Asked::Help(path)) => {
+                let names: Vec<&str> = path.iter().map(|command| command.name).collect();
+                assert_eq!(names, ["passed-on", "inner"]);
+            }
+            other => panic!("{other:?}"),
+        }
+        let help = crate::cli::words::help::of_one("passed-on", &UNDER_PASSED[0]);
+        assert!(help.contains("\ncommands:\n  inner"), "{help}");
+    }
 
     #[test]
     fn each_script_is_held_by_its_snapshot() {
