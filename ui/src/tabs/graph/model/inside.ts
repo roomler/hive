@@ -1,7 +1,8 @@
 // Inside a card: the timeline of its sessions, and what the agent was given and what it used, as
 // phase 1 can fill them (`docs/concepts/run.md`, Inside a card). A pure function of the answers
 // that the open card loaded (`../load.ts`): the tree, `GET /v1/agents/{agent}/uses`, and the events
-// of the agent of the kinds `session.compacted` and `skill.loaded` from `GET /v1/events`.
+// of the agent of the kinds `session.compacted`, `skill.loaded` and `session.given` from
+// `GET /v1/events`.
 //
 // **The timeline.** One bar for each session of the agent, by generation, from its start to its
 // end, or to the time of the answer for the live one; at the start of each later bar the cause of
@@ -22,9 +23,18 @@
 // loads there were, from the events of `skill.loaded`; where the page of events was cut, the list
 // says that there are more.
 //
-// **What it was given.** No event of phase 1 says what a session was given: its tools, its MCP
-// servers and the skills offered. So the card says that the list is not recorded, in words, and
-// never shows an empty list, which would say that nothing was given.
+// **What it was given.** A `session.given` says what a session was given at its start: its tools,
+// its MCP servers, the skills offered and the mode of its permissions, each as the harness names
+// it. A report is joined to the start that it names in `about` (a `session.started` of the agent),
+// and so to the session and the generation of that start; a report whose start is not among the
+// events adds nothing, and nor does one whose `on` is not a start. The reports on one start add, as
+// in B20's projection (`docs/concepts/event.md`, "One occurrence, one event"): each list is the
+// names that any report on the start states, each once, `not reported` where no report states the
+// list, and `none` where every report that states it states it empty. The mode of the permissions
+// is one value: that of the latest report that states it. The card says a line for each session
+// that has a report, by its generation, and names the sessions of the agent that have none. Where
+// no session of the agent has one, the card says that what it was given is not recorded, in words,
+// and never shows an empty list, which would say that nothing was given.
 //
 // A time of day is written in the zone of the installation, with its day before it where that day
 // is not the day of the answer. No figure moves by a clock of the page: the live bar ends at the
@@ -36,6 +46,9 @@ import { accountName, dayOf, head, money, percent, span, timeOfDay } from "../..
 /** What the card says where no event says what the agent was given. */
 export const GIVEN_NOT_RECORDED =
   "What this agent was given is not recorded: no event of its harness says which tools, MCP servers and skills a session was offered.";
+
+/** What a report says of a fact that it leaves out. */
+export const NOT_REPORTED = "not reported";
 
 /** The name under which a tool of no class stands. */
 export const UNCLASSIFIED = "unclassified";
@@ -160,9 +173,25 @@ export interface Lists {
   /** Whether more events happened than the page of events holds, so that more skills may have
    * been loaded. */
   moreSkills: boolean;
-  /** What it was given: `null` in phase 1, which the card says in the words of
-   * `GIVEN_NOT_RECORDED`. */
-  given: null;
+  /** What its sessions were given, a line for each session with a `session.given`, oldest first,
+   * or `null` where none has one, which the card says in the words of `GIVEN_NOT_RECORDED`. */
+  given: GivenLine[] | null;
+  /** The generations of the agent's sessions that no report speaks of, `g2`, where some do. */
+  unreported: string[];
+}
+
+/** What one session was given at its start. */
+export interface GivenLine {
+  /** `g3`, or `a session` where the tree does not hold it. */
+  session: string;
+  /** The time of the latest report on the start, as the other times of the card. */
+  at: string;
+  /** `Bash, Read`, `none`, or `not reported`. */
+  tools: string;
+  servers: string;
+  skills: string;
+  /** `default`, or `not reported`. */
+  mode: string;
 }
 
 /** One class of tokens of the head of the card. */
@@ -228,10 +257,18 @@ export function timelineOf(tree: RunTree, agent: AgentId, events: readonly Event
   return { from, to, bars, compactions, rows, more };
 }
 
-/** The lists of an agent from its uses and the events of its loads of skills, with the times of
- * day in the zone of the installation beside the day of the answer `at`. `more` says that the page
- * of events was cut. */
-export function listsOf(uses: Uses, events: readonly EventItem[], more: boolean, at: string, zone: string): Lists {
+/** The lists of an agent from its uses and the events of its loads of skills and of what its
+ * sessions were given, with the times of day in the zone of the installation beside the day of the
+ * answer `at`. `more` says that the page of events was cut. `generations` gives the generation of
+ * each session of the agent in the tree, by its id. */
+export function listsOf(
+  uses: Uses,
+  events: readonly EventItem[],
+  more: boolean,
+  at: string,
+  zone: string,
+  generations: ReadonlyMap<string, number> = new Map(),
+): Lists {
   const classes: ClassBlock[] = [];
   const tools = new Map<string, Uses["tools"]>();
   for (const tool of uses.tools) {
@@ -268,7 +305,83 @@ export function listsOf(uses: Uses, events: readonly EventItem[], more: boolean,
   const skills = [...loads]
     .sort(([a, one], [b, other]) => one.first - other.first || (a < b ? -1 : a > b ? 1 : 0))
     .map(([skill, seen]): SkillLine => ({ skill, first: when(seen.first, now, zone), loads: `${seen.loads} ${seen.loads === 1 ? "load" : "loads"}` }));
-  return { classes, servers, skills, moreSkills: more, given: null };
+  return { classes, servers, skills, moreSkills: more, ...givenOf(events, generations, now, zone) };
+}
+
+/** What the reports on one start state, added. */
+interface Stated {
+  /** The session of the start. */
+  session: string | null;
+  /** The time of the latest report. */
+  at: number;
+  /** The names that the reports state of each list, `null` where none states the list. */
+  lists: Map<GivenList, Set<string> | null>;
+  /** The mode, and the time of the report that states it. */
+  mode: { mode: string; at: number } | null;
+}
+
+/** The lists of a report, as the harness names them. */
+const GIVEN_LISTS = ["tools", "servers", "skills"] as const;
+type GivenList = (typeof GIVEN_LISTS)[number];
+
+/** What the sessions were given, from the events of `session.given` joined by `about` to the
+ * events of `session.started`: the reports on each start added, a line for each start, in the
+ * order of the generations; and the generations of `generations` that no report speaks of. */
+function givenOf(
+  events: readonly EventItem[],
+  generations: ReadonlyMap<string, number>,
+  now: number,
+  zone: string,
+): { given: GivenLine[] | null; unreported: string[] } {
+  const starts = new Map(read(events, "session.started").map((start) => [start.id as string, start.session ?? null]));
+  const stated = new Map<string, Stated>();
+  for (const event of read(events, "session.given")) {
+    const about = event.data["about"];
+    const on = event.data["on"] as Record<string, unknown> | undefined;
+    if (typeof about !== "string" || !starts.has(about) || on?.["kind"] !== "started") continue;
+    const at = Date.parse(event.at);
+    const start = stated.get(about) ?? { session: starts.get(about)!, at, lists: new Map(GIVEN_LISTS.map((list) => [list, null])), mode: null };
+    start.at = Math.max(start.at, at);
+    for (const list of GIVEN_LISTS) {
+      const names = on[list];
+      if (!Array.isArray(names)) continue;
+      const kept = start.lists.get(list) ?? new Set<string>();
+      for (const name of names) if (typeof name === "string") kept.add(name);
+      start.lists.set(list, kept);
+    }
+    const mode = on["permission_mode"];
+    if (typeof mode === "string" && (start.mode === null || start.mode.at <= at)) start.mode = { mode, at };
+    stated.set(about, start);
+  }
+  const generationOf = (start: Stated) => (start.session === null ? undefined : generations.get(start.session));
+  const spoken = new Set([...stated.values()].map((start) => start.session));
+  const unreported = [...generations]
+    .filter(([session]) => !spoken.has(session))
+    .map(([, generation]) => generation)
+    .sort((a, b) => a - b)
+    .map((generation) => `g${generation}`);
+  if (stated.size === 0) return { given: null, unreported: [] };
+  const given = [...stated.values()]
+    .sort((one, other) => (generationOf(one) ?? Infinity) - (generationOf(other) ?? Infinity) || one.at - other.at)
+    .map((start): GivenLine => {
+      const generation = generationOf(start);
+      return {
+        session: generation === undefined ? "a session" : `g${generation}`,
+        at: when(start.at, now, zone),
+        tools: listWords(start.lists.get("tools") ?? null),
+        servers: listWords(start.lists.get("servers") ?? null),
+        skills: listWords(start.lists.get("skills") ?? null),
+        mode: start.mode?.mode ?? NOT_REPORTED,
+      };
+    });
+  return { given, unreported };
+}
+
+/** A list of the reports in words: its names joined, `none` where it is empty, and `not reported`
+ * where no report states it. */
+function listWords(names: ReadonlySet<string> | null): string {
+  if (names === null) return NOT_REPORTED;
+  return names.size === 0 ? "none" : [...names].join(", ");
 }
 
 /** The tokens of an agent by class, for the head of its card. */
@@ -297,7 +410,7 @@ function compactionWords(data: { [key: string]: unknown }): string {
   const a = size(before);
   const b = size(after);
   if (a === null && b === null) return "context not reported";
-  return `${a ?? "not reported"} to ${b ?? "not reported"}`;
+  return `${a ?? NOT_REPORTED} to ${b ?? NOT_REPORTED}`;
 }
 
 /** A time of day in the zone, with its day before it where that is not the day of `now`. */
