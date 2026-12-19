@@ -22,6 +22,7 @@ hive-analyse = { path = "../hive-analyse" }
 hive-api = { path = "../hive-api" }
 hive-claude = { path = "../hive-claude" }
 hive-core = { path = "../hive-core" }
+hive-orch = { path = "../hive-orch" }
 hive-registry = { path = "../hive-registry" }
 hive-router = { path = "../hive-router" }
 hive-rules = { path = "../hive-rules" }

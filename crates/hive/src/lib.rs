@@ -9,6 +9,7 @@ pub mod doctor;
 pub mod import;
 pub mod node;
 pub mod rules;
+pub mod scheduler;
 pub mod selftest;
 pub mod setup;
 pub mod update;
