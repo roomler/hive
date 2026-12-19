@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 use hive::import::follow::{self, Bounds, Files, Followed, Head, Look};
-use hive::import::importer::{HEAD_TICKS, Importer, Keep, PROGRESS_TICKS, Part};
+use hive::import::importer::{HEAD_TICKS, Importer, Keep, PROGRESS_TICKS, Part, Progressing};
 use hive::import::progress::{Looked, Progress, Progressed, Summary};
 use hive::import::{background, command, folders};
 use hive_adapter::{Adapter as _, Cx, Input, Known, Observed, Resume, Tree};
@@ -750,11 +750,7 @@ impl Keep for Kept {
             .collect())
     }
 
-    fn take(
-        &mut self,
-        part: Part<'_>,
-        progress: &mut dyn FnMut(&Observed) -> Option<serde_json::Value>,
-    ) -> io::Result<Observed> {
+    fn take(&mut self, part: Part<'_>, progress: Progressing) -> io::Result<Observed> {
         if self
             .stops_after
             .is_some_and(|most| self.batches.len() >= most)
@@ -1367,7 +1363,8 @@ fn a_file_cut_is_read_again_with_the_resume_of_the_adapter() {
 }
 
 /// The keeper of the test of the recorded transcript: the adapter of Claude Code in one context,
-/// as the keeper of the daemon runs it, and the events of each batch.
+/// as the keeper of the daemon runs it, and the events of each batch. It makes the progress of each
+/// part on a thread of its own, as the keeper of the daemon makes it on the writer of the store.
 struct Adapted<'a> {
     cx: Cx<'a>,
     batches: Vec<(Vec<Event>, Option<serde_json::Value>)>,
@@ -1383,11 +1380,7 @@ impl Keep for Adapted<'_> {
             .collect())
     }
 
-    fn take(
-        &mut self,
-        part: Part<'_>,
-        progress: &mut dyn FnMut(&Observed) -> Option<serde_json::Value>,
-    ) -> io::Result<Observed> {
+    fn take(&mut self, part: Part<'_>, progress: Progressing) -> io::Result<Observed> {
         let source = Source::TranscriptImport;
         let input = match part.resume {
             Some(resume) => Input::resumed(&source, part.bytes, resume),
@@ -1396,7 +1389,9 @@ impl Keep for Adapted<'_> {
         let observed = ClaudeCode::observing()
             .observe(input, &self.cx)
             .map_err(io::Error::other)?;
-        let body = progress(&observed);
+        let given = &observed;
+        let body = std::thread::scope(|scope| scope.spawn(move || progress(given)).join())
+            .map_err(|_| io::Error::other("the progress of the part was not made"))?;
         self.batches.push((observed.events.clone(), body));
         Ok(observed)
     }

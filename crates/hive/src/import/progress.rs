@@ -409,7 +409,7 @@ pub fn transcripts(
             return ExitCode::FAILURE;
         }
         last = Some(summary);
-        pause();
+        pause(SHOW_PAUSE);
     }
 }
 
@@ -548,20 +548,28 @@ pub fn page_bodies(page: &Value) -> (Vec<Value>, Option<String>) {
     (bodies, next)
 }
 
-/// The pause between two looks: [`SHOW_PAUSE`] on the timer of the daemon's sources, in a runtime
-/// of its own. A runtime that cannot be made waits for nothing.
-fn pause() {
+/// The pause between two looks, [`SHOW_PAUSE`]: `wait` on the timer of the daemon's sources, in a
+/// runtime of its own. The timer is made inside the runtime, which it needs. A runtime that cannot
+/// be made waits for nothing.
+fn pause(wait: Duration) {
     if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
     {
-        runtime.block_on(Deadline::after(SHOW_PAUSE));
+        runtime.block_on(async { Deadline::after(wait).await });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pause of `hive import transcripts` between two looks makes its timer in its own
+    /// runtime: the command line runs in none, and a timer made outside one panics.
+    #[test]
+    fn the_pause_between_two_looks_waits_outside_any_runtime() {
+        pause(Duration::ZERO);
+    }
 
     fn progress() -> Progress {
         Progress {
