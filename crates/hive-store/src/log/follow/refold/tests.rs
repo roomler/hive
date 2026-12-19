@@ -14,8 +14,8 @@ use hive_testkit::runner::home::Home;
 use super::*;
 use crate::contract::{MemoryStore, StoreId, Writer};
 use crate::log::fold::play::{
-    self, Bench, Sessions, again, answers, event, fold_at, folding, followers, golden_logs, latest,
-    play, session_answers, short_hold,
+    self, Bench, Ends, Sessions, again, answers, event, fold_at, folding, followers, golden_logs,
+    latest, play, session_answers, short_hold,
 };
 use crate::log::fold::tests::{at, id, mark, run, session};
 use crate::log::fold::{Folded, KEYS, MemoryFolds, RECORDS, durable, record_key};
@@ -543,6 +543,71 @@ fn a_failure_of_the_store_in_mid_rebuild_loses_nothing_and_leaves_no_group_half_
         fails += 1;
     }
     assert_eq!(writes, done.written, "each write refused stands alone");
+}
+
+/// T137: a rebuild that folds gives each parted projection the end of a fold once after each page,
+/// after the groups that folded on it, whether or not a group folded, as the fold of the daemon
+/// does. A second rebuild on the same rows keeps both groups as their rows hold them, and gives the
+/// end once after each page as well, after the groups that it kept.
+#[test]
+fn a_rebuild_that_folds_ends_a_fold_after_each_page() {
+    let mut bench = (store(9), MemoryFolds::default());
+    bench.push(play());
+    let reader = bench.log();
+    let (mut pages, mut after) = (0_u64, None::<Position>);
+    loop {
+        let page = reader
+            .read(&Scope::All, after.as_ref(), NonZeroUsize::MIN)
+            .expect("the log reads");
+        after = page.until.or(after);
+        pages += u64::from(after.is_some());
+        if !page.more {
+            break;
+        }
+    }
+    assert_eq!(pages, 6, "a page for each event of the play");
+    let mut followers = followers(true).in_pages(NonZeroUsize::MIN);
+    followers.add_parted(Ends::default()).expect("one name");
+    let done = followers
+        .rebuild_folded(
+            reader.as_ref(),
+            &SimulatedClock::new(at(3, 0)),
+            &mut folding(),
+            &mark("build-1"),
+            bench.folds(),
+            answers,
+        )
+        .expect("the rebuild folds");
+    assert_eq!((done.written, done.kept), (2, 0), "two groups fold");
+    assert_eq!(
+        followers.get::<Ends>().expect("the stand-in is followed"),
+        &Ends {
+            forgot: 0,
+            ends: vec![0, 0, 0, 0, 0, 2],
+        },
+        "an end after each page, and both groups fold on the last page, before its end"
+    );
+    let mut second = play::followers(true).in_pages(NonZeroUsize::MIN);
+    second.add_parted(Ends::default()).expect("one name");
+    let done = second
+        .rebuild_folded(
+            reader.as_ref(),
+            &SimulatedClock::new(at(3, 0)),
+            &mut folding(),
+            &mark("build-1"),
+            bench.folds(),
+            answers,
+        )
+        .expect("the rebuild folds");
+    assert_eq!((done.written, done.kept), (0, 2), "both groups are kept");
+    assert_eq!(
+        second.get::<Ends>().expect("the stand-in is followed"),
+        &Ends {
+            forgot: 0,
+            ends: vec![0, 0, 0, 0, 0, 2],
+        },
+        "an end after each page, and both groups are kept on the last page, before its end"
+    );
 }
 
 /// A restart with the stand-ins of the play, at the third day, into `rows` under `mark`, held to

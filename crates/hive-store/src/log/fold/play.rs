@@ -338,6 +338,51 @@ impl Projection for Count {
     }
 }
 
+/// A parted stand-in that notes, at each end of a fold that it is given (`Parted::folded`), how
+/// many groups it was told to forget since the end before, so that both the number of the ends
+/// and their place after the forgets show. It holds nothing of a group, and a reset keeps what it
+/// noted, so that a rebuild loses none.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub(crate) struct Ends {
+    /// The groups forgotten since the last end.
+    pub(crate) forgot: u64,
+    /// For each end, the groups forgotten since the end before.
+    pub(crate) ends: Vec<u64>,
+}
+
+impl Projection for Ends {
+    fn name(&self) -> &'static str {
+        "ends"
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn reads(&self) -> Reads {
+        Reads::All
+    }
+
+    fn apply(&mut self, _: &Stored) {}
+
+    fn reset(&mut self) {}
+}
+
+impl Parted for Ends {
+    fn forget(&mut self, _: &Group) {
+        self.forgot += 1;
+    }
+
+    fn holds(&self, _: &Key) -> bool {
+        false
+    }
+
+    fn folded(&mut self) {
+        self.ends.push(self.forgot);
+        self.forgot = 0;
+    }
+}
+
 /// The projections of the tests: three that part their state, one of which counts, and one that
 /// does not.
 pub(crate) fn followers(parted: bool) -> Followers {
@@ -734,6 +779,60 @@ fn projections_that_part_nothing_fold_nothing() {
         .expect("the fold writes");
     assert_eq!(folded.folded, []);
     assert_eq!(folds, MemoryFolds::default());
+}
+
+/// T137: every fold gives each parted projection its end once, after the groups that it forgot,
+/// whether or not a group folds: a fold before the projections took any event, folds within the
+/// hold that fold no group, a fold of two groups at once, and a fold after it that folds none. So
+/// a projection that forgets at the end of a fold what it holds of no group forgets it where
+/// nothing runs and no group ever folds, and after the groups of the fold have gone.
+#[test]
+fn every_fold_ends_once_whether_or_not_a_group_folds() {
+    let clock = SimulatedClock::new(Timestamp::MIN);
+    let mut store = MemoryStore::new(StoreId::new(
+        draw(&clock, &SeededEntropy::new(4)).expect("a seeded draw"),
+    ));
+    store.append(play()).expect("the store in memory appends");
+    let mut followers = followers(true);
+    followers.add_parted(Ends::default()).expect("one name");
+    let (mut folds, mut folding) = (MemoryFolds::default(), folding());
+    let mut fold = |followers: &mut Followers, folding: &mut Folding, when| {
+        followers
+            .fold(
+                &SimulatedClock::new(when),
+                folding,
+                &mark("build-1"),
+                &store.reader(),
+                &mut folds,
+                answers,
+            )
+            .expect("the fold writes")
+            .folded
+    };
+    assert_eq!(fold(&mut followers, &mut folding, at(0, 0)), []);
+    followers
+        .catch_up(&store.reader())
+        .expect("the projections catch up");
+    for hour in [12, 13, 23] {
+        assert_eq!(
+            fold(&mut followers, &mut folding, at(0, hour)),
+            [],
+            "within the hold"
+        );
+    }
+    assert_eq!(
+        fold(&mut followers, &mut folding, at(9, 0)),
+        [run(1), run(2)]
+    );
+    assert_eq!(fold(&mut followers, &mut folding, at(9, 1)), []);
+    assert_eq!(
+        followers.get::<Ends>().expect("the stand-in is followed"),
+        &Ends {
+            forgot: 0,
+            ends: vec![0, 0, 0, 0, 2, 0],
+        },
+        "an end for each fold, the fold of two groups after its forgets"
+    );
 }
 
 /// T72: a later event that names a folded group only by a key that a parted projection says it

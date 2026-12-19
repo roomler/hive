@@ -21,8 +21,10 @@
 //!
 //! A projection added with [`Followers::add_parted`] parts its state by group as well
 //! ([`Parted`]): the framework folds the groups that ended past the hold ([`Followers::fold`]),
-//! and brings a group back from the log by run and by session ([`Followers::bring_back`],
-//! [`Followers::back`], and the net of [`Followers::catch_up_folded`]), as `super::fold` says. A
+//! gives each the end of every fold, whether or not a group folded, so that it forgets what it
+//! holds of no group and no longer needs ([`Parted::folded`]), and brings a group back from the
+//! log by run and by session ([`Followers::bring_back`], [`Followers::back`], and the net of
+//! [`Followers::catch_up_folded`]), as `super::fold` says. A
 //! rebuild of them all folds as it goes ([`Followers::rebuild_folded`]), so that it never holds
 //! every group of the log in memory, and [`refolded_as_followed`] holds it to the projections and
 //! the rows kept up.
@@ -493,6 +495,17 @@ impl Followers {
         Ok(())
     }
 
+    /// Gives every parted projection the end of a fold (`Parted::folded`).
+    fn end_fold(&mut self) {
+        for reach in &self.parted {
+            if let Some(kept) = self.kept.get_mut(reach.index)
+                && let Some(parted) = (reach.mutable)(kept.as_mut())
+            {
+                parted.folded();
+            }
+        }
+    }
+
     /// Folds the groups that ended before the hold, by the hub's clock, group by group, and gives
     /// what became of them. For each group, `answers` gives its rows from the projections as they
     /// hold it, the fold adds the key of each event of it up to the position of the projections,
@@ -502,10 +515,12 @@ impl Followers {
     /// projection that names them gives them, a part before the group that it is of, so that a
     /// record counts the parts that fold beside it. So the answers of one group alone are in
     /// memory at a time. A group whose answers fail, or whose write the store refuses, stands and
-    /// blocks no other: the next fold
-    /// tries it again. Where a read fails, the groups written before it stay folded, that group
-    /// and those after it stand, and the error is given. The caller runs no catch-up between its
-    /// read of the projections and this call.
+    /// blocks no other: the next fold tries it again. At the end, whether or not a group folded,
+    /// every parted projection forgets what it holds of no group and no longer needs
+    /// ([`Parted::folded`]), so that its memory stays bounded where no group folds. Where a read
+    /// fails, the groups written before it stay folded, that group and those after it stand, and
+    /// the error is given before that end, which the next fold gives. The caller runs no catch-up
+    /// between its read of the projections and this call.
     pub fn fold(
         &mut self,
         clock: &dyn Clock,
@@ -518,6 +533,7 @@ impl Followers {
         let now = clock.now();
         let mut folds = Folds::default();
         let Some(at) = self.at else {
+            self.end_fold();
             folding.folded(now);
             return Ok(folds);
         };
@@ -538,6 +554,7 @@ impl Followers {
             self.forget_group(&folded.group);
             folds.folded.push(run);
         }
+        self.end_fold();
         folding.folded(now);
         Ok(folds)
     }
@@ -1744,6 +1761,63 @@ mod tests {
             assert_same(&followers, &rebuilt, what);
             assert_eq!(followers.at(), rebuilt.at(), "{what}");
         }
+    }
+
+    /// T137: a fold whose read fails gives the error before the end of the fold and forgets no
+    /// group: the next fold forgets the groups, and gives the end after them.
+    #[test]
+    fn a_fold_whose_read_fails_gives_no_end_and_the_next_fold_gives_it() {
+        use crate::log::fold::MemoryFolds;
+        use crate::log::fold::play::{self, Ends};
+        use crate::log::fold::tests::{at, mark};
+
+        let mut memory = store(12);
+        memory
+            .append(play::play())
+            .expect("the store in memory appends");
+        let mut followers = play::followers(true);
+        followers.add_parted(Ends::default()).expect("one name");
+        followers
+            .catch_up(&memory.reader())
+            .expect("the projections catch up");
+        let (mut rows, mut folding) = (MemoryFolds::default(), play::folding());
+        let (clock, failing) = (
+            SimulatedClock::new(at(9, 0)),
+            Failing::new(memory.reader(), 0, false),
+        );
+        let failed = followers.fold(
+            &clock,
+            &mut folding,
+            &mark("build-1"),
+            &failing,
+            &mut rows,
+            play::answers,
+        );
+        assert!(failed.is_err(), "the read of the events of a group fails");
+        assert_eq!(
+            followers.get::<Ends>().expect("the stand-in is followed"),
+            &Ends::default(),
+            "no group is forgotten, and no end is given"
+        );
+        let folds = followers
+            .fold(
+                &clock,
+                &mut folding,
+                &mark("build-1"),
+                &memory.reader(),
+                &mut rows,
+                play::answers,
+            )
+            .expect("the fold writes");
+        assert_eq!(folds.folded.len(), 2, "the next fold folds both groups");
+        assert_eq!(
+            followers.get::<Ends>().expect("the stand-in is followed"),
+            &Ends {
+                forgot: 0,
+                ends: vec![2],
+            },
+            "and gives the end after them"
+        );
     }
 
     /// A pass that fails in its middle leaves no projection with a part of it: every projection
