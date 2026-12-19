@@ -26,14 +26,17 @@
 //! # Lines on standard input
 //!
 //! One JSON object per line, with one key: `{"follow_up":"<text>"}`, `{"interrupt":true}`,
-//! `{"stop":true}` and `{"workers_ended":true}`. The last is how a process that plays a session
-//! learns that the workers it started ended, as the bench tells the engine.
+//! `{"stop":true}`, `{"workers_ended":true}` and
+//! `{"answer":{"id":"<id>","verdict":"allow"}}`, whose verdict is `allow` or `deny`. The
+//! fourth is how a process that plays a session learns that the workers it started ended, as the
+//! bench tells the engine, and the last is the answer to the permission that the session asked
+//! for under that id, which a wait for it takes ([`Awaited::Answer`]).
 
 use serde::{Deserialize, Serialize};
 
 use super::dialect::{Dialect, Moment, Said, Started, Verdict};
 use super::engine::{Came, Emitted, Surface, Surfaces};
-use super::script::{Awaited, Step};
+use super::script::{Awaited, Decision, Step};
 
 /// The name that the native dialect reports where its script names none.
 pub const HARNESS: &str = "hive-fake";
@@ -167,6 +170,16 @@ struct Steer {
     stop: bool,
     #[serde(default, skip_serializing_if = "core::ops::Not::not")]
     workers_ended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    answer: Option<Answer>,
+}
+
+/// The answer to a permission, on standard input.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Answer {
+    id: String,
+    verdict: Decision,
 }
 
 /// The line on standard input that the native dialect takes as this, without its line feed.
@@ -186,6 +199,13 @@ pub fn input_of(came: &Came) -> String {
         },
         Came::WorkersEnded => Steer {
             workers_ended: true,
+            ..Steer::default()
+        },
+        Came::Answered { id, verdict } => Steer {
+            answer: Some(Answer {
+                id: id.clone(),
+                verdict: *verdict,
+            }),
             ..Steer::default()
         },
     };
@@ -344,32 +364,22 @@ impl Dialect for Native {
     }
 
     fn takes(&self, line: &[u8]) -> Option<Came> {
-        let steer: Steer = serde_json::from_slice(line.trim_ascii()).ok()?;
-        match steer {
-            Steer {
-                follow_up: Some(text),
-                interrupt: false,
-                stop: false,
-                workers_ended: false,
-            } => Some(Came::FollowUp(text)),
-            Steer {
-                follow_up: None,
-                interrupt: true,
-                stop: false,
-                workers_ended: false,
-            } => Some(Came::Interrupt),
-            Steer {
-                follow_up: None,
-                interrupt: false,
-                stop: true,
-                workers_ended: false,
-            } => Some(Came::Stop),
-            Steer {
-                follow_up: None,
-                interrupt: false,
-                stop: false,
-                workers_ended: true,
-            } => Some(Came::WorkersEnded),
+        let Steer {
+            follow_up,
+            interrupt,
+            stop,
+            workers_ended,
+            answer,
+        } = serde_json::from_slice(line.trim_ascii()).ok()?;
+        let mut came = follow_up
+            .map(Came::FollowUp)
+            .into_iter()
+            .chain(interrupt.then_some(Came::Interrupt))
+            .chain(stop.then_some(Came::Stop))
+            .chain(workers_ended.then_some(Came::WorkersEnded))
+            .chain(answer.map(|Answer { id, verdict }| Came::Answered { id, verdict }));
+        match (came.next(), came.next()) {
+            (Some(one), None) => Some(one),
             _ => None,
         }
     }
@@ -497,6 +507,14 @@ mod tests {
             Came::Interrupt,
             Came::Stop,
             Came::WorkersEnded,
+            Came::Answered {
+                id: "toolu_01".into(),
+                verdict: Decision::Allow,
+            },
+            Came::Answered {
+                id: String::new(),
+                verdict: Decision::Deny,
+            },
         ] {
             let line = input_of(&came);
             assert!(
@@ -512,6 +530,13 @@ mod tests {
             }
         }
         assert_eq!(input_of(&Came::Interrupt), r#"{"interrupt":true}"#);
+        assert_eq!(
+            input_of(&Came::Answered {
+                id: "toolu_01".into(),
+                verdict: Decision::Deny,
+            }),
+            r#"{"answer":{"id":"toolu_01","verdict":"deny"}}"#
+        );
         for line in [
             "",
             "{}",
@@ -521,6 +546,11 @@ mod tests {
             r#"{"interrupt":true,"stop":true}"#,
             r#"{"follow_up":"a","stop":true}"#,
             r#"{"pause":true}"#,
+            r#"{"answer":null}"#,
+            r#"{"answer":{"id":"toolu_01"}}"#,
+            r#"{"answer":{"id":"toolu_01","verdict":"maybe"}}"#,
+            r#"{"answer":{"id":"toolu_01","verdict":"allow","why":"ok"}}"#,
+            r#"{"answer":{"id":"toolu_01","verdict":"allow"},"stop":true}"#,
         ] {
             assert_eq!(
                 Native.takes(line.as_bytes()),

@@ -84,7 +84,9 @@ pub enum Step {
     },
     /// The session asks for a permission to make the tool call of this id. The engine goes on at
     /// once, as at any step: where the scenario decides the permission, the plan puts its decision
-    /// at a later place, after the person's answer, and the steps that follow after that.
+    /// at a later place, after the person's answer, and the steps that follow after that. Where
+    /// the answer comes from outside, as to a session that Hive launched, the step that follows
+    /// waits for it ([`Awaited::Answer`]).
     Permission {
         id: String,
         tool: String,
@@ -116,8 +118,9 @@ pub enum Step {
     Status,
     /// The session waits for something from outside, and says nothing until it came. What came is
     /// said at the time and the count of this step: a follow-up as the prompt of the turn that it
-    /// begins, and an interrupt as this step itself, which ends its turn. The end of the workers
-    /// and a stop are said by nothing.
+    /// begins, an interrupt as this step itself, which ends its turn, and the answer to a
+    /// permission as the harness's decision of it ([`Step::Decided`]). The end of the workers and
+    /// a stop are said by nothing.
     ///
     /// The step keeps its place in the one order until what it waits for came. So the plan puts
     /// what answers it before it: the drive that the plan pairs with it, or the last step of the
@@ -180,6 +183,10 @@ pub enum Awaited {
     Workers,
     /// A stop from outside.
     Stop,
+    /// The answer from outside to the permission that the session asked for last, a yes or a no.
+    /// A tool call of the same id that the session makes after a no is said as a call that never
+    /// ran.
+    Answer,
 }
 
 /// Why a text is no script that this build plays.

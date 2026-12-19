@@ -403,6 +403,7 @@ mod tests {
                     Awaited::Stop => Came::Stop,
                     Awaited::Interrupt => Came::Interrupt,
                     Awaited::FollowUp => Came::FollowUp("Go on.".into()),
+                    Awaited::Answer => panic!("the scripts of these plays wait for no answer"),
                 }),
                 Next::Done(_) => return said,
             }
