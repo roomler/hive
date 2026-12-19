@@ -143,7 +143,10 @@ fn each_point_replies_in_the_form_of_its_hook() {
         (
             "result-rewritten",
             Point::ToolResultBack,
-            rewritten(r#""the result, cut""#, &["one"]),
+            rewritten(
+                r#"{"stdout":"the result, cut","stderr":"","interrupted":false}"#,
+                &["one"],
+            ),
         ),
         (
             "worker-start-context",
@@ -289,4 +292,60 @@ fn the_points_lie_within_the_most_of_each_and_the_hooks_that_setup_writes() {
         capabilities(),
         [Capability::BlockingHooks, Capability::RewriteOwnToolResult]
     );
+}
+
+/// A rewrite of the input of a call that is no object would leave the call without the input that
+/// the rule meant, since `updatedInput` replaces it whole: the call is refused. The result of a
+/// call takes a rewrite of any shape.
+#[test]
+fn a_rewrite_of_the_input_of_a_call_that_is_no_object_is_refused() {
+    let token = token();
+    for raw in [r#""a text""#, "[1,2]", "7", "null"] {
+        let reply = reply(
+            Point::ToolAboutToRun,
+            &rewritten(raw, &["one"]),
+            Some(&token),
+        );
+        let value: Value = serde_json::from_slice(&reply).expect("JSON");
+        assert_eq!(
+            value,
+            specific(
+                "PreToolUse",
+                Map::from_iter([
+                    ("permissionDecision".to_owned(), Value::from("deny")),
+                    (
+                        "permissionDecisionReason".to_owned(),
+                        Value::from(NOT_AN_INPUT)
+                    ),
+                ]),
+            ),
+            "the rewrite {raw}"
+        );
+    }
+    let reply = reply(
+        Point::ToolResultBack,
+        &rewritten(r#""a text""#, &[]),
+        Some(&token),
+    );
+    let value: Value = serde_json::from_slice(&reply).expect("JSON");
+    assert_eq!(
+        value["hookSpecificOutput"]["updatedToolOutput"],
+        Value::from("a text")
+    );
+}
+
+/// An answer whose way to go this build cannot give refuses where its point can refuse, and goes
+/// on where it cannot.
+#[test]
+fn an_answer_that_this_build_cannot_give_refuses_where_its_point_can() {
+    for (point, can) in points() {
+        let name = hook_name(point).expect("a declared point names its hook");
+        let reply = unread(point, name, can);
+        if can.refuse {
+            assert_eq!(reply, super::refused(point, name, UNREAD), "{point:?}");
+            assert!(reply.is_some(), "{point:?}");
+        } else {
+            assert_eq!(reply, None, "{point:?}");
+        }
+    }
 }
