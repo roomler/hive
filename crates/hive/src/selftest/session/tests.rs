@@ -1,10 +1,11 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hive_claude::setup::{Entries, Form, Shell as Written, plan, status_line_command};
 use hive_core::id::ProfileKey;
 use hive_testkit::fake::claude::case::{Case, Run, Start};
 
 use super::*;
+use crate::selftest::Env;
 
 /// The binary of an invented prefix, as setup names it.
 fn program(system: System) -> PathBuf {
@@ -391,7 +392,7 @@ fn the_session_plays_each_point_in_order_and_the_status_line_after_the_start() {
         }
     }
     let exe = std::env::current_exe().expect("the path of the test executable");
-    let shell = Shell::of(&env);
+    let shell = Shell::of(env.system, &children.vars);
     // The status line as setup writes it: a line for the shell.
     let program = exe.display().to_string().replace('\\', "/");
     let said = recorder_words("line").join(" ");
@@ -527,4 +528,136 @@ fn the_session_names_a_folder_that_does_not_stand_so_nothing_above_the_prefix_is
         !Path::new(&cwd).exists(),
         "the folder of the session does not stand, so the daemon's search starts nowhere"
     );
+}
+
+/// The variables `vars` and nothing else.
+fn vars_of(vars: &[(&str, OsString)]) -> BTreeMap<String, OsString> {
+    vars.iter()
+        .map(|(name, value)| ((*name).to_owned(), value.clone()))
+        .collect()
+}
+
+/// A `PATH` of `folders`.
+fn path_of(folders: &[PathBuf]) -> OsString {
+    std::env::join_paths(folders).expect("a PATH")
+}
+
+#[test]
+fn git_on_the_path_alone_is_the_sign_of_git_bash() {
+    let root = PathBuf::from("tools").join("Git");
+    let bash = root.join("bin").join("bash.exe");
+    for git in [
+        root.join("cmd"),
+        root.join("bin"),
+        root.join("mingw64").join("bin"),
+    ] {
+        let env = vars_of(&[("PATH", path_of(&[PathBuf::from("elsewhere"), git.clone()]))]);
+        let files = [git.join("git.exe"), bash.clone()];
+        assert_eq!(
+            Shell::by(System::Windows, &env, &|path| files
+                .iter()
+                .any(|file| file == path)),
+            Shell::Posix(bash.clone()),
+            "git.exe in {} is the sign, and bash.exe of its root runs the line",
+            git.display()
+        );
+        let alone = [git.join("git.exe")];
+        assert!(
+            matches!(
+                Shell::by(System::Windows, &env, &|path| alone
+                    .iter()
+                    .any(|file| file == path)),
+                Shell::Posix(_)
+            ),
+            "git.exe on the PATH is the sign also where no bash.exe stands beside it, as setup reads it"
+        );
+        assert!(
+            matches!(
+                Shell::by(System::Windows, &env, &|_| false),
+                Shell::PowerShell(_)
+            ),
+            "no git.exe, no Git Bash"
+        );
+    }
+    let lower = vars_of(&[("Path", path_of(&[root.join("cmd")]))]);
+    let files = [root.join("cmd").join("git.exe"), bash.clone()];
+    assert_eq!(
+        Shell::by(System::Windows, &lower, &|path| files
+            .iter()
+            .any(|file| file == path)),
+        Shell::Posix(bash),
+        "Windows spells the PATH as it likes"
+    );
+}
+
+#[test]
+fn the_selftest_runs_the_line_in_the_shell_that_setup_wrote_it_for() {
+    use crate::setup::claude::{OsFiles, shell};
+    let home = hive_testkit::runner::home::Home::new("selftest-shell").expect("a folder");
+    let root = home.folder().to_owned();
+    let make = |path: &Path| {
+        std::fs::create_dir_all(path.parent().expect("a folder")).expect("its folder");
+        std::fs::write(path, b"").expect("a file");
+    };
+    let named = root.join("named").join("bash.exe");
+    let cmd = root.join("onpath").join("Git").join("cmd");
+    let bare = root.join("bare").join("cmd");
+    let files = root.join("files");
+    let local = root.join("local");
+    make(&named);
+    make(&cmd.join("git.exe"));
+    make(&root.join("onpath").join("Git").join("bin").join("bash.exe"));
+    make(&bare.join("git.exe"));
+    make(&files.join("Git").join("bin").join("bash.exe"));
+    make(
+        &local
+            .join("Programs")
+            .join("Git")
+            .join("bin")
+            .join("bash.exe"),
+    );
+    let os = |path: &Path| path.as_os_str().to_owned();
+    let cases: Vec<(&str, Vec<(&str, OsString)>)> = vec![
+        ("nothing", Vec::new()),
+        ("named", vec![("CLAUDE_CODE_GIT_BASH_PATH", os(&named))]),
+        (
+            "named, no file",
+            vec![("CLAUDE_CODE_GIT_BASH_PATH", os(&root.join("none.exe")))],
+        ),
+        (
+            "git on the PATH",
+            vec![("PATH", path_of(std::slice::from_ref(&cmd)))],
+        ),
+        (
+            "git alone on the PATH",
+            vec![("PATH", path_of(std::slice::from_ref(&bare)))],
+        ),
+        (
+            "no git on the PATH",
+            vec![("PATH", path_of(std::slice::from_ref(&root)))],
+        ),
+        ("Program Files", vec![("ProgramFiles", os(&files))]),
+        ("ProgramW6432", vec![("ProgramW6432", os(&files))]),
+        ("the user's programs", vec![("LOCALAPPDATA", os(&local))]),
+        ("no Git there", vec![("ProgramFiles", os(&root))]),
+    ];
+    for (case, vars) in cases {
+        // Setup reads its variables as the system gives them, in any case on Windows.
+        let vars = vars_of(&vars);
+        let written = shell(
+            &OsFiles,
+            &|name| {
+                vars.iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                    .map(|(_, value)| value.clone())
+            },
+            System::Windows,
+        );
+        let run = Shell::of(System::Windows, &vars);
+        assert_eq!(
+            matches!(run, Shell::Posix(_)),
+            written == Written::Posix,
+            "{case}: setup wrote the line for {written:?}, and the selftest runs it in {run:?}"
+        );
+    }
 }
