@@ -1,6 +1,6 @@
 //! The daemon over its socket, as its clients reach it: the examples of the contract, the door on
-//! every route, the live stream, the hooks, the definition files of the home, a restart, the start
-//! at logon, and load.
+//! every route, the live stream, the hooks, gap recovery under the fault proxy, the definition files
+//! of the home, a restart, the start at logon, and load.
 //!
 //! Each test starts a daemon of its own in a home of its own, on a port that the system picks, with
 //! the simulated clock of the test kit where the test reads what the daemon writes, and moves the
@@ -13,6 +13,7 @@
 mod commands;
 mod door;
 mod examples;
+mod gaps;
 // The golden views of the kit as the server reads its views, which the test of the server shares
 // with the test of the examples (its module doc); the examples use its views alone.
 #[path = "../server/golden.rs"]
