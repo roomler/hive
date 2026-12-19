@@ -1,0 +1,2729 @@
+{
+ "log": "ep-7",
+ "after": 10789,
+ "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+ "open": "01b8fcbd-61c0-7679-9e4a-dc91b1f79620",
+ "answers": [
+  {
+   "asked": "/v1/runs?ended=false",
+   "answer": {
+    "cursor": "m1-2f39a380217bbcdf.10789",
+    "at": "2030-01-07T22:25:00.000Z",
+    "narrowed": null,
+    "items": [
+     {
+      "run": {
+       "id": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "name": "ep-7",
+       "trigger": "person",
+       "parent": null,
+       "step": null,
+       "loop": null,
+       "started_by": {
+        "kind": "person",
+        "person": "01b8fbd1-2d00-7698-8080-bab12a02953a"
+       },
+       "owner": "01b8fbd1-2d00-7698-8080-bab12a02953a",
+       "shape": null,
+       "ticket": null,
+       "started_at": "2030-01-07T10:00:00.000Z",
+       "end": null
+      },
+      "project_path": "media",
+      "duration": 44700000,
+      "agent_time": 86940000,
+      "cost": {
+       "money": 228990196,
+       "unpriced": 0
+      },
+      "requests": 3049,
+      "agents": 16,
+      "needs_you": 0,
+      "tasks": {
+       "done": 7,
+       "of": 8
+      }
+     }
+    ],
+    "next": null
+   }
+  },
+  {
+   "asked": "/v1/runs?ended=true&limit=50",
+   "answer": {
+    "cursor": "m1-2f39a380217bbcdf.10789",
+    "at": "2030-01-07T22:25:00.000Z",
+    "narrowed": null,
+    "items": [],
+    "next": null
+   }
+  },
+  {
+   "asked": "/v1/runs/01b8fbd1-2d00-77cb-84a1-33c2d0f653fc/tree",
+   "answer": {
+    "cursor": "m1-2f39a380217bbcdf.10789",
+    "at": "2030-01-07T22:25:00.000Z",
+    "item": {
+     "run": {
+      "run": {
+       "id": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "name": "ep-7",
+       "trigger": "person",
+       "parent": null,
+       "step": null,
+       "loop": null,
+       "started_by": {
+        "kind": "person",
+        "person": "01b8fbd1-2d00-7698-8080-bab12a02953a"
+       },
+       "owner": "01b8fbd1-2d00-7698-8080-bab12a02953a",
+       "shape": null,
+       "ticket": null,
+       "started_at": "2030-01-07T10:00:00.000Z",
+       "end": null
+      },
+      "project_path": "media",
+      "duration": 44700000,
+      "agent_time": 86940000,
+      "cost": {
+       "money": 228990196,
+       "unpriced": 0
+      },
+      "requests": 3049,
+      "agents": 16,
+      "needs_you": 0,
+      "tasks": {
+       "done": 7,
+       "of": 8
+      }
+     },
+     "agents": [
+      {
+       "agent": {
+        "id": "01b8fbd1-2d00-7363-b25c-aeb7c570ef68",
+        "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+        "parent": null,
+        "step": null,
+        "template": null,
+        "name": "coordinator",
+        "role": null,
+        "hosting": "own_session",
+        "end": null
+       },
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "started_at": "2030-01-07T10:00:00.000Z",
+       "current": "01b8fbd1-2d00-75e1-803b-f45858072d0d",
+       "generations": 1,
+       "time": {
+        "total": 44700000,
+        "model": 18750000,
+        "tools": 18750000,
+        "waiting": 7200000
+       },
+       "cost": {
+        "money": 70420000,
+        "unpriced": 0
+       },
+       "requests": 664,
+       "tokens": {
+        "input": 3519760,
+        "output": 704504,
+        "cache_read": 70417200,
+        "cache_write": []
+       },
+       "tasks": {
+        "done": 0,
+        "of": 1
+       }
+      },
+      {
+       "agent": {
+        "id": "01b8fbe5-5140-780e-83ed-5da9a60fd3f1",
+        "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+        "parent": "01b8fbd1-2d00-7363-b25c-aeb7c570ef68",
+        "step": null,
+        "template": null,
+        "name": "render-1",
+        "role": null,
+        "hosting": "own_session",
+        "end": {
+         "at": "2030-01-07T11:03:00.000Z",
+         "outcome": "done"
+        }
+       },
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "started_at": "2030-01-07T10:22:00.000Z",
+       "current": "01b8fbe5-5140-7868-9a38-86729b56a4d2",
+       "generations": 1,
+       "time": {
+        "total": 2460000,
+        "model": 1000959,
+        "tools": 1459041,
+        "waiting": 0
+       },
+       "cost": {
+        "money": 9846085,
+        "unpriced": 0
+       },
+       "requests": 118,
+       "tokens": {
+        "input": 492565,
+        "output": 98412,
+        "cache_read": 9845920,
+        "cache_write": []
+       },
+       "tasks": null
+      },
+      {
+       "agent": {
+        "id": "01b8fc0a-daa0-76ed-b4f5-9f79586c7a27",
+        "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+        "parent": "01b8fbd1-2d00-7363-b25c-aeb7c570ef68",
+        "step": null,
+        "template": null,
+        "name": "pilot-review",
+        "role": null,
+        "hosting": "own_session",
+        "end": {
+         "at": "2030-01-07T11:19:00.000Z",
+         "outcome": "done"
+        }
+       },
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "started_at": "2030-01-07T11:03:00.000Z",
+       "current": "01b8fc0a-daa0-77c9-acf1-0f4bb044f0b4",
+       "generations": 1,
+       "time": {
+        "total": 960000,
+        "model": 458792,
+        "tools": 501208,
+        "waiting": 0
+       },
+       "cost": {
+        "money": 8417800,
+        "unpriced": 0
+       },
+       "requests": 119,
+       "tokens": {
+        "input": 421089,
+        "output": 84133,
+        "cache_read": 8418060,
+        "cache_write": []
+       },
+       "tasks": null
+      },
+      {
+       "agent": {
+        "id": "01b8fc0a-daa0-7fcd-90ef-51504e8a66cd",
+        "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+        "parent": "01b8fbd1-2d00-7363-b25c-aeb7c570ef68",
+        "step": null,
+        "template": null,
+        "name": "render-2",
+        "role": null,
+        "hosting": "own_session",
+        "end": {
+         "at": "2030-01-07T11:44:00.000Z",
+         "outcome": "done"
+        }
+       },
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "started_at": "2030-01-07T11:03:00.000Z",
+       "current": "01b8fc0a-daa0-76a3-9ec4-5265c0995bb8",
+       "generations": 1,
+       "time": {
+        "total": 2460000,
+        "model": 1000959,
+        "tools": 1459041,
+        "waiting": 0
+       },
+       "cost": {
+        "money": 9846085,
+        "unpriced": 0
+       },
+       "requests": 118,
+       "tokens": {
+        "input": 492565,
+        "output": 98412,
+        "cache_read": 9845920,
+        "cache_write": []
+       },
+       "tasks": null
+      },
+      {
+       "agent": {
+        "id": "01b8fc30-6400-7213-b9fc-7e3914c39218",
+        "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+        "parent": "01b8fbd1-2d00-7363-b25c-aeb7c570ef68",
+        "step": null,
+        "template": null,
+        "name": "render-3",
+        "role": null,
+        "hosting": "own_session",
+        "end": {
+         "at": "2030-01-07T12:25:00.000Z",
+         "outcome": "done"
+        }
+       },
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "started_at": "2030-01-07T11:44:00.000Z",
+       "current": "01b8fc30-6400-785f-97dd-c9558eace3db",
+       "generations": 1,
+       "time": {
+        "total": 2460000,
+        "model": 1000959,
+        "tools": 1459041,
+        "waiting": 0
+       },
+       "cost": {
+        "money": 9846085,
+        "unpriced": 0
+       },
+       "requests": 118,
+       "tokens": {
+        "input": 492565,
+        "output": 98412,
+        "cache_read": 9845920,
+        "cache_write": []
+       },
+       "tasks": null
+      },
+      {
+       "agent": {
+        "id": "01b8fc55-ed60-7961-87cc-0a7dfd6635a8",
+        "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+        "parent": "01b8fbd1-2d00-7363-b25c-aeb7c570ef68",
+        "step": null,
+        "template": null,
+        "name": "render-4",
+        "role": null,
+        "hosting": "own_session",
+        "end": {
+         "at": "2030-01-07T13:06:00.000Z",
+         "outcome": "done"
+        }
+       },
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "started_at": "2030-01-07T12:25:00.000Z",
+       "current": "01b8fc55-ed60-731d-aeb7-7612a208a4b0",
+       "generations": 1,
+       "time": {
+        "total": 2460000,
+        "model": 1005969,
+        "tools": 1454031,
+        "waiting": 0
+       },
+       "cost": {
+        "money": 9929545,
+        "unpriced": 0
+       },
+       "requests": 119,
+       "tokens": {
+        "input": 496743,
+        "output": 99246,
+        "cache_read": 9929360,
+        "cache_write": []
+       },
+       "tasks": {
+        "done": 1,
+        "of": 1
+       }
+      },
+      {
+       "agent": {
+        "id": "01b8fc74-23c0-7593-99d2-2e4b2edb9260",
+        "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+        "parent": "01b8fbd1-2d00-7363-b25c-aeb7c570ef68",
+        "step": null,
+        "template": null,
+        "name": "reader-4",
+        "role": null,
+        "hosting": "own_session",
+        "end": {
+         "at": "2030-01-07T13:19:15.000Z",
+         "outcome": "done"
+        }
+       },
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "started_at": "2030-01-07T12:58:00.000Z",
+       "current": "01b8fc74-23c0-761f-afe8-895e72ac8133",
+       "generations": 1,
+       "time": {
+        "total": 1275000,
+        "model": 453524,
+        "tools": 821476,
+        "waiting": 0
+       },
+       "cost": {
+        "money": 4828625,
+        "unpriced": 0
+       },
+       "requests": 53,
+       "tokens": {
+        "input": 241427,
+        "output": 48283,
+        "cache_read": 4828830,
+        "cache_write": []
+       },
+       "tasks": {
+        "done": 1,
+        "of": 1
+       }
+      },
+      {
+       "agent": {
+        "id": "01b8fc74-23c0-75b5-84aa-3539f3ea17aa",
+        "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+        "parent": "01b8fbd1-2d00-7363-b25c-aeb7c570ef68",
+        "step": null,
+        "template": null,
+        "name": "reader-3",
+        "role": null,
+        "hosting": "own_session",
+        "end": {
+         "at": "2030-01-07T13:19:15.000Z",
+         "outcome": "done"
+        }
+       },
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "started_at": "2030-01-07T12:58:00.000Z",
+       "current": "01b8fc74-23c0-74ac-8d72-a0a342db9eb1",
+       "generations": 1,
+       "time": {
+        "total": 1275000,
+        "model": 452960,
+        "tools": 822040,
+        "waiting": 0
+       },
+       "cost": {
+        "money": 4919725,
+        "unpriced": 0
+       },
+       "requests": 54,
+       "tokens": {
+        "input": 245981,
+        "output": 49194,
+        "cache_read": 4919940,
+        "cache_write": []
+       },
+       "tasks": null
+      },
+      {
+       "agent": {
+        "id": "01b8fc74-23c0-7bf6-9c3e-4e43959c9d1f",
+        "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+        "parent": "01b8fbd1-2d00-7363-b25c-aeb7c570ef68",
+        "step": null,
+        "template": null,
+        "name": "reader-1",
+        "role": null,
+        "hosting": "own_session",
+        "end": {
+         "at": "2030-01-07T13:19:15.000Z",
+         "outcome": "done"
+        }
+       },
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "started_at": "2030-01-07T12:58:00.000Z",
+       "current": "01b8fc74-23c0-7558-910c-bb86dcf2a195",
+       "generations": 1,
+       "time": {
+        "total": 1275000,
+        "model": 452960,
+        "tools": 822040,
+        "waiting": 0
+       },
+       "cost": {
+        "money": 4919725,
+        "unpriced": 0
+       },
+       "requests": 54,
+       "tokens": {
+        "input": 245981,
+        "output": 49194,
+        "cache_read": 4919940,
+        "cache_write": []
+       },
+       "tasks": null
+      },
+      {
+       "agent": {
+        "id": "01b8fc74-23c0-7c9b-a3a7-15893067d6b4",
+        "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+        "parent": "01b8fbd1-2d00-7363-b25c-aeb7c570ef68",
+        "step": null,
+        "template": null,
+        "name": "reader-2",
+        "role": null,
+        "hosting": "own_session",
+        "end": {
+         "at": "2030-01-07T13:19:15.000Z",
+         "outcome": "done"
+        }
+       },
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "started_at": "2030-01-07T12:58:00.000Z",
+       "current": "01b8fc74-23c0-742d-a8da-4d661318b24a",
+       "generations": 1,
+       "time": {
+        "total": 1275000,
+        "model": 452960,
+        "tools": 822040,
+        "waiting": 0
+       },
+       "cost": {
+        "money": 4919725,
+        "unpriced": 0
+       },
+       "requests": 54,
+       "tokens": {
+        "input": 245981,
+        "output": 49194,
+        "cache_read": 4919940,
+        "cache_write": []
+       },
+       "tasks": null
+      },
+      {
+       "agent": {
+        "id": "01b8fcbd-61c0-7679-9e4a-dc91b1f79620",
+        "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+        "parent": "01b8fbd1-2d00-7363-b25c-aeb7c570ef68",
+        "step": null,
+        "template": null,
+        "name": "finish",
+        "role": null,
+        "hosting": "own_session",
+        "end": {
+         "at": "2030-01-07T16:59:00.000Z",
+         "outcome": "done"
+        }
+       },
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "started_at": "2030-01-07T14:18:00.000Z",
+       "current": "01b8fd41-37c0-7723-9335-68bc392990df",
+       "generations": 10,
+       "time": {
+        "total": 9660000,
+        "model": 4446326,
+        "tools": 5213674,
+        "waiting": 0
+       },
+       "cost": {
+        "money": 28137798,
+        "unpriced": 0
+       },
+       "requests": 626,
+       "tokens": {
+        "input": 2345530,
+        "output": 468874,
+        "cache_read": 46893660,
+        "cache_write": []
+       },
+       "tasks": {
+        "done": 1,
+        "of": 1
+       }
+      },
+      {
+       "agent": {
+        "id": "01b8fd50-c820-77aa-a122-e671d0e39843",
+        "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+        "parent": "01b8fbd1-2d00-7363-b25c-aeb7c570ef68",
+        "step": null,
+        "template": null,
+        "name": "texts",
+        "role": null,
+        "hosting": "own_session",
+        "end": {
+         "at": "2030-01-07T17:13:00.000Z",
+         "outcome": "done"
+        }
+       },
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "started_at": "2030-01-07T16:59:00.000Z",
+       "current": "01b8fd50-c820-7807-b912-10247086b1e3",
+       "generations": 1,
+       "time": {
+        "total": 840000,
+        "model": 331763,
+        "tools": 508237,
+        "waiting": 0
+       },
+       "cost": {
+        "money": 2987799,
+        "unpriced": 0
+       },
+       "requests": 47,
+       "tokens": {
+        "input": 248868,
+        "output": 49820,
+        "cache_read": 4979650,
+        "cache_write": []
+       },
+       "tasks": null
+      },
+      {
+       "agent": {
+        "id": "01b8fd5d-9960-7053-99ea-181512461f87",
+        "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+        "parent": "01b8fbd1-2d00-7363-b25c-aeb7c570ef68",
+        "step": null,
+        "template": null,
+        "name": "thumbnail",
+        "role": null,
+        "hosting": "own_session",
+        "end": {
+         "at": "2030-01-07T17:39:00.000Z",
+         "outcome": "done"
+        }
+       },
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "started_at": "2030-01-07T17:13:00.000Z",
+       "current": "01b8fd69-8040-7fc3-9b1e-0f29bab9db51",
+       "generations": 2,
+       "time": {
+        "total": 1560000,
+        "model": 694590,
+        "tools": 865410,
+        "waiting": 0
+       },
+       "cost": {
+        "money": 4787799,
+        "unpriced": 0
+       },
+       "requests": 122,
+       "tokens": {
+        "input": 398991,
+        "output": 79788,
+        "cache_read": 7980020,
+        "cache_write": []
+       },
+       "tasks": {
+        "done": 1,
+        "of": 1
+       }
+      },
+      {
+       "agent": {
+        "id": "01b8fd8b-6020-7fb6-b1f0-5340ad383f35",
+        "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+        "parent": "01b8fbd1-2d00-7363-b25c-aeb7c570ef68",
+        "step": null,
+        "template": null,
+        "name": "second-pass",
+        "role": null,
+        "hosting": "own_session",
+        "end": {
+         "at": "2030-01-07T18:47:00.000Z",
+         "outcome": "done"
+        }
+       },
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "started_at": "2030-01-07T18:03:00.000Z",
+       "current": "01b8fda6-d760-705f-8013-8b7a2a1302f2",
+       "generations": 3,
+       "time": {
+        "total": 2640000,
+        "model": 1174887,
+        "tools": 1465113,
+        "waiting": 0
+       },
+       "cost": {
+        "money": 7897800,
+        "unpriced": 0
+       },
+       "requests": 170,
+       "tokens": {
+        "input": 658390,
+        "output": 131580,
+        "cache_read": 13163100,
+        "cache_write": []
+       },
+       "tasks": {
+        "done": 1,
+        "of": 1
+       }
+      },
+      {
+       "agent": {
+        "id": "01b8fde1-6f60-719e-bca6-4db6116476a3",
+        "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+        "parent": "01b8fbd1-2d00-7363-b25c-aeb7c570ef68",
+        "step": null,
+        "template": null,
+        "name": "voice",
+        "role": null,
+        "hosting": "own_session",
+        "end": {
+         "at": "2030-01-07T21:59:00.000Z",
+         "outcome": "done"
+        }
+       },
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "started_at": "2030-01-07T19:37:00.000Z",
+       "current": "01b8fe4e-6200-7334-beb7-4dcfecaf93aa",
+       "generations": 6,
+       "time": {
+        "total": 8520000,
+        "model": 3953138,
+        "tools": 4566862,
+        "waiting": 0
+       },
+       "cost": {
+        "money": 32537800,
+        "unpriced": 0
+       },
+       "requests": 393,
+       "tokens": {
+        "input": 1626893,
+        "output": 325404,
+        "cache_read": 32536470,
+        "cache_write": []
+       },
+       "tasks": {
+        "done": 1,
+        "of": 1
+       }
+      },
+      {
+       "agent": {
+        "id": "01b8fe2d-6c80-7cc8-9da1-81b7a09fceef",
+        "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+        "parent": "01b8fbd1-2d00-7363-b25c-aeb7c570ef68",
+        "step": null,
+        "template": null,
+        "name": "reshoot",
+        "role": null,
+        "hosting": "own_session",
+        "end": {
+         "at": "2030-01-07T21:52:00.000Z",
+         "outcome": "done"
+        }
+       },
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "started_at": "2030-01-07T21:00:00.000Z",
+       "current": "01b8fe4d-77a0-727b-946d-6f37ca37dc89",
+       "generations": 3,
+       "time": {
+        "total": 3120000,
+        "model": 1473078,
+        "tools": 1646922,
+        "waiting": 0
+       },
+       "cost": {
+        "money": 14747800,
+        "unpriced": 0
+       },
+       "requests": 220,
+       "tokens": {
+        "input": 737680,
+        "output": 147400,
+        "cache_read": 14748800,
+        "cache_write": []
+       },
+       "tasks": {
+        "done": 1,
+        "of": 1
+       }
+      }
+     ],
+     "sessions": [
+      {
+       "session": {
+        "id": "01b8fbd1-2d00-75e1-803b-f45858072d0d",
+        "agent": "01b8fbd1-2d00-7363-b25c-aeb7c570ef68",
+        "generation": 1,
+        "rotation": null,
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "d0ee10b8-724e-800b-858b-0a06c37f7d58",
+         "model": "opus-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T10:00:00.000Z",
+        "end": null
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "running",
+       "since": "2030-01-07T22:00:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 111351,
+        "window": 1000000,
+        "share": 111351
+       },
+       "compactions": 6,
+       "cost": {
+        "money": 70420000,
+        "unpriced": 0
+       },
+       "requests": 664,
+       "tokens": {
+        "input": 3519760,
+        "output": 704504,
+        "cache_read": 70417200,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fbe5-5140-7868-9a38-86729b56a4d2",
+        "agent": "01b8fbe5-5140-780e-83ed-5da9a60fd3f1",
+        "generation": 1,
+        "rotation": null,
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "04c41882-1893-836e-ac54-be18852a82ad",
+         "model": "opus-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T10:22:00.000Z",
+        "end": {
+         "at": "2030-01-07T11:03:00.000Z",
+         "cause": {
+          "kind": "closed"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T11:03:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 87614,
+        "window": 1000000,
+        "share": 87614
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 9846085,
+        "unpriced": 0
+       },
+       "requests": 118,
+       "tokens": {
+        "input": 492565,
+        "output": 98412,
+        "cache_read": 9845920,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fc0a-daa0-77c9-acf1-0f4bb044f0b4",
+        "agent": "01b8fc0a-daa0-76ed-b4f5-9f79586c7a27",
+        "generation": 1,
+        "rotation": null,
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "446b985c-0ff8-89f8-8bf5-6ace1478428e",
+         "model": "opus-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T11:03:00.000Z",
+        "end": {
+         "at": "2030-01-07T11:19:00.000Z",
+         "cause": {
+          "kind": "closed"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T11:19:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 74278,
+        "window": 1000000,
+        "share": 74278
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 8417800,
+        "unpriced": 0
+       },
+       "requests": 119,
+       "tokens": {
+        "input": 421089,
+        "output": 84133,
+        "cache_read": 8418060,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fc0a-daa0-76a3-9ec4-5265c0995bb8",
+        "agent": "01b8fc0a-daa0-7fcd-90ef-51504e8a66cd",
+        "generation": 1,
+        "rotation": null,
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "c60c44cc-4b13-826e-8796-bf47bb29c41b",
+         "model": "opus-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T11:03:00.000Z",
+        "end": {
+         "at": "2030-01-07T11:44:00.000Z",
+         "cause": {
+          "kind": "closed"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T11:44:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 87614,
+        "window": 1000000,
+        "share": 87614
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 9846085,
+        "unpriced": 0
+       },
+       "requests": 118,
+       "tokens": {
+        "input": 492565,
+        "output": 98412,
+        "cache_read": 9845920,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fc30-6400-785f-97dd-c9558eace3db",
+        "agent": "01b8fc30-6400-7213-b9fc-7e3914c39218",
+        "generation": 1,
+        "rotation": null,
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "4c065706-f636-8454-bb76-c1d843da3b71",
+         "model": "opus-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T11:44:00.000Z",
+        "end": {
+         "at": "2030-01-07T12:25:00.000Z",
+         "cause": {
+          "kind": "closed"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T12:25:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 87614,
+        "window": 1000000,
+        "share": 87614
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 9846085,
+        "unpriced": 0
+       },
+       "requests": 118,
+       "tokens": {
+        "input": 492565,
+        "output": 98412,
+        "cache_read": 9845920,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fc55-ed60-731d-aeb7-7612a208a4b0",
+        "agent": "01b8fc55-ed60-7961-87cc-0a7dfd6635a8",
+        "generation": 1,
+        "rotation": null,
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "1639e294-4874-8655-8805-bcb096777478",
+         "model": "opus-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T12:25:00.000Z",
+        "end": {
+         "at": "2030-01-07T13:06:00.000Z",
+         "cause": {
+          "kind": "closed"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T13:06:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 87614,
+        "window": 1000000,
+        "share": 87614
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 9929545,
+        "unpriced": 0
+       },
+       "requests": 119,
+       "tokens": {
+        "input": 496743,
+        "output": 99246,
+        "cache_read": 9929360,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fc74-23c0-761f-afe8-895e72ac8133",
+        "agent": "01b8fc74-23c0-7593-99d2-2e4b2edb9260",
+        "generation": 1,
+        "rotation": null,
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "3bcac01e-26f0-8b13-813e-f25acfc5e6e7",
+         "model": "opus-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T12:58:00.000Z",
+        "end": {
+         "at": "2030-01-07T13:19:15.000Z",
+         "cause": {
+          "kind": "closed"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T13:19:15.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 95665,
+        "window": 1000000,
+        "share": 95665
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 4828625,
+        "unpriced": 0
+       },
+       "requests": 53,
+       "tokens": {
+        "input": 241427,
+        "output": 48283,
+        "cache_read": 4828830,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fc74-23c0-74ac-8d72-a0a342db9eb1",
+        "agent": "01b8fc74-23c0-75b5-84aa-3539f3ea17aa",
+        "generation": 1,
+        "rotation": null,
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "caca9b9c-2c1c-8482-8432-361543ee3779",
+         "model": "opus-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T12:58:00.000Z",
+        "end": {
+         "at": "2030-01-07T13:19:15.000Z",
+         "cause": {
+          "kind": "closed"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T13:19:15.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 95665,
+        "window": 1000000,
+        "share": 95665
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 4919725,
+        "unpriced": 0
+       },
+       "requests": 54,
+       "tokens": {
+        "input": 245981,
+        "output": 49194,
+        "cache_read": 4919940,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fc74-23c0-7558-910c-bb86dcf2a195",
+        "agent": "01b8fc74-23c0-7bf6-9c3e-4e43959c9d1f",
+        "generation": 1,
+        "rotation": null,
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "f1aba1e7-93d5-810e-9bb1-48c69b508f4e",
+         "model": "opus-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T12:58:00.000Z",
+        "end": {
+         "at": "2030-01-07T13:19:15.000Z",
+         "cause": {
+          "kind": "closed"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T13:19:15.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 95665,
+        "window": 1000000,
+        "share": 95665
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 4919725,
+        "unpriced": 0
+       },
+       "requests": 54,
+       "tokens": {
+        "input": 245981,
+        "output": 49194,
+        "cache_read": 4919940,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fc74-23c0-742d-a8da-4d661318b24a",
+        "agent": "01b8fc74-23c0-7c9b-a3a7-15893067d6b4",
+        "generation": 1,
+        "rotation": null,
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "eaf154b8-a538-837f-9ac8-538b7a79a526",
+         "model": "opus-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T12:58:00.000Z",
+        "end": {
+         "at": "2030-01-07T13:19:15.000Z",
+         "cause": {
+          "kind": "closed"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T13:19:15.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 95665,
+        "window": 1000000,
+        "share": 95665
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 4919725,
+        "unpriced": 0
+       },
+       "requests": 54,
+       "tokens": {
+        "input": 245981,
+        "output": 49194,
+        "cache_read": 4919940,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fcbd-61c0-771a-8565-6c4fdaee50a9",
+        "agent": "01b8fcbd-61c0-7679-9e4a-dc91b1f79620",
+        "generation": 1,
+        "rotation": null,
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "e4cd9990-aafc-8dc9-b86d-a5d82f1a12eb",
+         "model": "sonnet-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T14:18:00.000Z",
+        "end": {
+         "at": "2030-01-07T14:34:00.000Z",
+         "cause": {
+          "kind": "rotated"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T14:34:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 78656,
+        "window": 1000000,
+        "share": 78656
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 2786808,
+        "unpriced": 0
+       },
+       "requests": 62,
+       "tokens": {
+        "input": 232304,
+        "output": 46438,
+        "cache_read": 4644420,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fccc-07c0-7d61-b2cd-c05a1042e5b3",
+        "agent": "01b8fcbd-61c0-7679-9e4a-dc91b1f79620",
+        "generation": 2,
+        "rotation": "context",
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "e4cd9990-aafc-8dc9-b86d-a5d82f1a12eb",
+         "model": "sonnet-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T14:34:00.000Z",
+        "end": {
+         "at": "2030-01-07T14:50:00.000Z",
+         "cause": {
+          "kind": "rotated"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T14:50:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 78656,
+        "window": 1000000,
+        "share": 78656
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 2786808,
+        "unpriced": 0
+       },
+       "requests": 62,
+       "tokens": {
+        "input": 232304,
+        "output": 46438,
+        "cache_read": 4644420,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fcda-adc0-784d-afef-b93fe0f808c8",
+        "agent": "01b8fcbd-61c0-7679-9e4a-dc91b1f79620",
+        "generation": 3,
+        "rotation": "context",
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "e4cd9990-aafc-8dc9-b86d-a5d82f1a12eb",
+         "model": "sonnet-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T14:50:00.000Z",
+        "end": {
+         "at": "2030-01-07T15:06:00.000Z",
+         "cause": {
+          "kind": "rotated"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T15:06:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 78656,
+        "window": 1000000,
+        "share": 78656
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 2786808,
+        "unpriced": 0
+       },
+       "requests": 62,
+       "tokens": {
+        "input": 232304,
+        "output": 46438,
+        "cache_read": 4644420,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fce9-53c0-7717-96f1-ead9ddef50c2",
+        "agent": "01b8fcbd-61c0-7679-9e4a-dc91b1f79620",
+        "generation": 4,
+        "rotation": "context",
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "e4cd9990-aafc-8dc9-b86d-a5d82f1a12eb",
+         "model": "sonnet-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T15:06:00.000Z",
+        "end": {
+         "at": "2030-01-07T15:22:00.000Z",
+         "cause": {
+          "kind": "rotated"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T15:22:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 78656,
+        "window": 1000000,
+        "share": 78656
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 2786808,
+        "unpriced": 0
+       },
+       "requests": 62,
+       "tokens": {
+        "input": 232304,
+        "output": 46438,
+        "cache_read": 4644420,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fcf7-f9c0-7565-9e5d-165b431c7c5f",
+        "agent": "01b8fcbd-61c0-7679-9e4a-dc91b1f79620",
+        "generation": 5,
+        "rotation": "context",
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "e4cd9990-aafc-8dc9-b86d-a5d82f1a12eb",
+         "model": "sonnet-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T15:22:00.000Z",
+        "end": {
+         "at": "2030-01-07T15:38:00.000Z",
+         "cause": {
+          "kind": "rotated"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T15:38:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 78656,
+        "window": 1000000,
+        "share": 78656
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 2786808,
+        "unpriced": 0
+       },
+       "requests": 62,
+       "tokens": {
+        "input": 232304,
+        "output": 46438,
+        "cache_read": 4644420,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fd06-9fc0-7762-9771-38e273ef157d",
+        "agent": "01b8fcbd-61c0-7679-9e4a-dc91b1f79620",
+        "generation": 6,
+        "rotation": "context",
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "e4cd9990-aafc-8dc9-b86d-a5d82f1a12eb",
+         "model": "sonnet-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T15:38:00.000Z",
+        "end": {
+         "at": "2030-01-07T15:54:00.000Z",
+         "cause": {
+          "kind": "rotated"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T15:54:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 78656,
+        "window": 1000000,
+        "share": 78656
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 2786808,
+        "unpriced": 0
+       },
+       "requests": 62,
+       "tokens": {
+        "input": 232304,
+        "output": 46438,
+        "cache_read": 4644420,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fd15-45c0-750f-98a2-390a79931546",
+        "agent": "01b8fcbd-61c0-7679-9e4a-dc91b1f79620",
+        "generation": 7,
+        "rotation": "context",
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "e4cd9990-aafc-8dc9-b86d-a5d82f1a12eb",
+         "model": "sonnet-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T15:54:00.000Z",
+        "end": {
+         "at": "2030-01-07T16:10:00.000Z",
+         "cause": {
+          "kind": "rotated"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T16:10:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 78656,
+        "window": 1000000,
+        "share": 78656
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 2786808,
+        "unpriced": 0
+       },
+       "requests": 62,
+       "tokens": {
+        "input": 232304,
+        "output": 46438,
+        "cache_read": 4644420,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fd23-ebc0-7952-9ab0-624654825343",
+        "agent": "01b8fcbd-61c0-7679-9e4a-dc91b1f79620",
+        "generation": 8,
+        "rotation": "context",
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "e4cd9990-aafc-8dc9-b86d-a5d82f1a12eb",
+         "model": "sonnet-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T16:10:00.000Z",
+        "end": {
+         "at": "2030-01-07T16:26:00.000Z",
+         "cause": {
+          "kind": "rotated"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T16:26:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 78656,
+        "window": 1000000,
+        "share": 78656
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 2786808,
+        "unpriced": 0
+       },
+       "requests": 62,
+       "tokens": {
+        "input": 232304,
+        "output": 46438,
+        "cache_read": 4644420,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fd32-91c0-7656-ba60-d8d1fccbfe23",
+        "agent": "01b8fcbd-61c0-7679-9e4a-dc91b1f79620",
+        "generation": 9,
+        "rotation": "context",
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "e4cd9990-aafc-8dc9-b86d-a5d82f1a12eb",
+         "model": "sonnet-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T16:26:00.000Z",
+        "end": {
+         "at": "2030-01-07T16:42:00.000Z",
+         "cause": {
+          "kind": "rotated"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T16:42:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 78656,
+        "window": 1000000,
+        "share": 78656
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 2786808,
+        "unpriced": 0
+       },
+       "requests": 62,
+       "tokens": {
+        "input": 232304,
+        "output": 46438,
+        "cache_read": 4644420,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fd41-37c0-7723-9335-68bc392990df",
+        "agent": "01b8fcbd-61c0-7679-9e4a-dc91b1f79620",
+        "generation": 10,
+        "rotation": "context",
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "e4cd9990-aafc-8dc9-b86d-a5d82f1a12eb",
+         "model": "sonnet-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T16:42:00.000Z",
+        "end": {
+         "at": "2030-01-07T16:59:00.000Z",
+         "cause": {
+          "kind": "closed"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T16:59:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 78656,
+        "window": 1000000,
+        "share": 78656
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 3056526,
+        "unpriced": 0
+       },
+       "requests": 68,
+       "tokens": {
+        "input": 254794,
+        "output": 50932,
+        "cache_read": 5093880,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fd50-c820-7807-b912-10247086b1e3",
+        "agent": "01b8fd50-c820-77aa-a122-e671d0e39843",
+        "generation": 1,
+        "rotation": null,
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "38854490-ec48-88cd-8c51-eee73d33cc6b",
+         "model": "sonnet-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T16:59:00.000Z",
+        "end": {
+         "at": "2030-01-07T17:13:00.000Z",
+         "cause": {
+          "kind": "closed"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T17:13:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 111245,
+        "window": 1000000,
+        "share": 111245
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 2987799,
+        "unpriced": 0
+       },
+       "requests": 47,
+       "tokens": {
+        "input": 248868,
+        "output": 49820,
+        "cache_read": 4979650,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fd5d-9960-7e1d-b917-c8122eb72197",
+        "agent": "01b8fd5d-9960-7053-99ea-181512461f87",
+        "generation": 1,
+        "rotation": null,
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "a9a0b3eb-9454-8e3b-9d1d-9f6434774743",
+         "model": "sonnet-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T17:13:00.000Z",
+        "end": {
+         "at": "2030-01-07T17:26:00.000Z",
+         "cause": {
+          "kind": "rotated"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T17:26:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 68680,
+        "window": 1000000,
+        "share": 68680
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 2393898,
+        "unpriced": 0
+       },
+       "requests": 61,
+       "tokens": {
+        "input": 199495,
+        "output": 39894,
+        "cache_read": 3990010,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fd69-8040-7fc3-9b1e-0f29bab9db51",
+        "agent": "01b8fd5d-9960-7053-99ea-181512461f87",
+        "generation": 2,
+        "rotation": "context",
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "a9a0b3eb-9454-8e3b-9d1d-9f6434774743",
+         "model": "sonnet-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T17:26:00.000Z",
+        "end": {
+         "at": "2030-01-07T17:39:00.000Z",
+         "cause": {
+          "kind": "closed"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T17:39:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 68680,
+        "window": 1000000,
+        "share": 68680
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 2393901,
+        "unpriced": 0
+       },
+       "requests": 61,
+       "tokens": {
+        "input": 199496,
+        "output": 39894,
+        "cache_read": 3990010,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fd8b-6020-74b7-88ea-8b74774242d6",
+        "agent": "01b8fd8b-6020-7fb6-b1f0-5340ad383f35",
+        "generation": 1,
+        "rotation": null,
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "ae614048-a73c-8cb9-83a8-262cce2e0ff3",
+         "model": "sonnet-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T18:03:00.000Z",
+        "end": {
+         "at": "2030-01-07T18:18:00.000Z",
+         "cause": {
+          "kind": "rotated"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T18:18:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 81302,
+        "window": 1000000,
+        "share": 81302
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 2648085,
+        "unpriced": 0
+       },
+       "requests": 57,
+       "tokens": {
+        "input": 220754,
+        "output": 44118,
+        "cache_read": 4413510,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fd99-1bc0-7ebf-885e-3ce1ba411971",
+        "agent": "01b8fd8b-6020-7fb6-b1f0-5340ad383f35",
+        "generation": 2,
+        "rotation": "context",
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "ae614048-a73c-8cb9-83a8-262cce2e0ff3",
+         "model": "sonnet-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T18:18:00.000Z",
+        "end": {
+         "at": "2030-01-07T18:33:00.000Z",
+         "cause": {
+          "kind": "rotated"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T18:33:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 81302,
+        "window": 1000000,
+        "share": 81302
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 2648085,
+        "unpriced": 0
+       },
+       "requests": 57,
+       "tokens": {
+        "input": 220754,
+        "output": 44118,
+        "cache_read": 4413510,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fda6-d760-705f-8013-8b7a2a1302f2",
+        "agent": "01b8fd8b-6020-7fb6-b1f0-5340ad383f35",
+        "generation": 3,
+        "rotation": "context",
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "ae614048-a73c-8cb9-83a8-262cce2e0ff3",
+         "model": "sonnet-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T18:33:00.000Z",
+        "end": {
+         "at": "2030-01-07T18:47:00.000Z",
+         "cause": {
+          "kind": "closed"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T18:47:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 81302,
+        "window": 1000000,
+        "share": 81302
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 2601630,
+        "unpriced": 0
+       },
+       "requests": 56,
+       "tokens": {
+        "input": 216882,
+        "output": 43344,
+        "cache_read": 4336080,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fde1-6f60-7b45-b775-86ac8ba73a6e",
+        "agent": "01b8fde1-6f60-719e-bca6-4db6116476a3",
+        "generation": 1,
+        "rotation": null,
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "cbb5d103-9df4-8eaf-8581-017b5ce4c449",
+         "model": "opus-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T19:37:00.000Z",
+        "end": {
+         "at": "2030-01-07T20:01:00.000Z",
+         "cause": {
+          "kind": "rotated"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T20:01:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 86929,
+        "window": 1000000,
+        "share": 86929
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 5464360,
+        "unpriced": 0
+       },
+       "requests": 66,
+       "tokens": {
+        "input": 273218,
+        "output": 54648,
+        "cache_read": 5464140,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fdf7-6860-789a-ab82-bcea7a0a6c87",
+        "agent": "01b8fde1-6f60-719e-bca6-4db6116476a3",
+        "generation": 2,
+        "rotation": "context",
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "cbb5d103-9df4-8eaf-8581-017b5ce4c449",
+         "model": "opus-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T20:01:00.000Z",
+        "end": {
+         "at": "2030-01-07T20:25:00.000Z",
+         "cause": {
+          "kind": "rotated"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T20:25:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 86929,
+        "window": 1000000,
+        "share": 86929
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 5464360,
+        "unpriced": 0
+       },
+       "requests": 66,
+       "tokens": {
+        "input": 273218,
+        "output": 54648,
+        "cache_read": 5464140,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fe0d-6160-7a61-a249-ae2164da8d31",
+        "agent": "01b8fde1-6f60-719e-bca6-4db6116476a3",
+        "generation": 3,
+        "rotation": "context",
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "cbb5d103-9df4-8eaf-8581-017b5ce4c449",
+         "model": "opus-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T20:25:00.000Z",
+        "end": {
+         "at": "2030-01-07T20:49:00.000Z",
+         "cause": {
+          "kind": "rotated"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T20:49:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 86929,
+        "window": 1000000,
+        "share": 86929
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 5464360,
+        "unpriced": 0
+       },
+       "requests": 66,
+       "tokens": {
+        "input": 273218,
+        "output": 54648,
+        "cache_read": 5464140,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fe23-5a60-7e4c-917e-e4912c1b160f",
+        "agent": "01b8fde1-6f60-719e-bca6-4db6116476a3",
+        "generation": 4,
+        "rotation": "context",
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "cbb5d103-9df4-8eaf-8581-017b5ce4c449",
+         "model": "opus-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T20:49:00.000Z",
+        "end": {
+         "at": "2030-01-07T21:13:00.000Z",
+         "cause": {
+          "kind": "rotated"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T21:13:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 86929,
+        "window": 1000000,
+        "share": 86929
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 5381565,
+        "unpriced": 0
+       },
+       "requests": 65,
+       "tokens": {
+        "input": 269078,
+        "output": 53820,
+        "cache_read": 5381350,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fe39-5360-7538-a33c-05f7a0549d0b",
+        "agent": "01b8fde1-6f60-719e-bca6-4db6116476a3",
+        "generation": 5,
+        "rotation": "context",
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "cbb5d103-9df4-8eaf-8581-017b5ce4c449",
+         "model": "opus-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T21:13:00.000Z",
+        "end": {
+         "at": "2030-01-07T21:36:00.000Z",
+         "cause": {
+          "kind": "rotated"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T21:36:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 86929,
+        "window": 1000000,
+        "share": 86929
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 5381565,
+        "unpriced": 0
+       },
+       "requests": 65,
+       "tokens": {
+        "input": 269078,
+        "output": 53820,
+        "cache_read": 5381350,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fe4e-6200-7334-beb7-4dcfecaf93aa",
+        "agent": "01b8fde1-6f60-719e-bca6-4db6116476a3",
+        "generation": 6,
+        "rotation": "context",
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "cbb5d103-9df4-8eaf-8581-017b5ce4c449",
+         "model": "opus-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T21:36:00.000Z",
+        "end": {
+         "at": "2030-01-07T21:59:00.000Z",
+         "cause": {
+          "kind": "closed"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T21:59:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 86929,
+        "window": 1000000,
+        "share": 86929
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 5381590,
+        "unpriced": 0
+       },
+       "requests": 65,
+       "tokens": {
+        "input": 269083,
+        "output": 53820,
+        "cache_read": 5381350,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fe2d-6c80-7b40-8b3f-605918f02fba",
+        "agent": "01b8fe2d-6c80-7cc8-9da1-81b7a09fceef",
+        "generation": 1,
+        "rotation": null,
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "27bb31e9-f324-8b93-bff1-b9127fff9ea0",
+         "model": "opus-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T21:00:00.000Z",
+        "end": {
+         "at": "2030-01-07T21:18:00.000Z",
+         "cause": {
+          "kind": "rotated"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T21:18:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 70393,
+        "window": 1000000,
+        "share": 70393
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 4960620,
+        "unpriced": 0
+       },
+       "requests": 74,
+       "tokens": {
+        "input": 248128,
+        "output": 49580,
+        "cache_read": 4960960,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fe3d-e740-7344-8c1c-159e8ae84136",
+        "agent": "01b8fe2d-6c80-7cc8-9da1-81b7a09fceef",
+        "generation": 2,
+        "rotation": "context",
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "27bb31e9-f324-8b93-bff1-b9127fff9ea0",
+         "model": "opus-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T21:18:00.000Z",
+        "end": {
+         "at": "2030-01-07T21:35:00.000Z",
+         "cause": {
+          "kind": "rotated"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T21:35:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 70393,
+        "window": 1000000,
+        "share": 70393
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 4893585,
+        "unpriced": 0
+       },
+       "requests": 73,
+       "tokens": {
+        "input": 244775,
+        "output": 48910,
+        "cache_read": 4893920,
+        "cache_write": []
+       }
+      },
+      {
+       "session": {
+        "id": "01b8fe4d-77a0-727b-946d-6f37ca37dc89",
+        "agent": "01b8fe2d-6c80-7cc8-9da1-81b7a09fceef",
+        "generation": 3,
+        "rotation": "context",
+        "placement": {
+         "kind": "observed",
+         "harness": "hive-fake",
+         "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+         "workspace": "27bb31e9-f324-8b93-bff1-b9127fff9ea0",
+         "model": "opus-5.5",
+         "effort": null,
+         "account": null
+        },
+        "harness_id": null,
+        "started_at": "2030-01-07T21:35:00.000Z",
+        "end": {
+         "at": "2030-01-07T21:52:00.000Z",
+         "cause": {
+          "kind": "closed"
+         }
+        }
+       },
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "project": "01b8fbd1-2d00-73d3-bb66-6a1e21da3fda",
+       "state": "ended",
+       "since": "2030-01-07T21:52:00.000Z",
+       "idle_for": null,
+       "cache": null,
+       "context": {
+        "tokens": 70393,
+        "window": 1000000,
+        "share": 70393
+       },
+       "compactions": 0,
+       "cost": {
+        "money": 4893595,
+        "unpriced": 0
+       },
+       "requests": 73,
+       "tokens": {
+        "input": 244777,
+        "output": 48910,
+        "cache_read": 4893920,
+        "cache_write": []
+       }
+      }
+     ]
+    }
+   }
+  },
+  {
+   "asked": "/v1/nodes",
+   "answer": {
+    "cursor": "m1-2f39a380217bbcdf.10789",
+    "at": "2030-01-07T22:25:00.000Z",
+    "narrowed": null,
+    "items": [
+     {
+      "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+      "name": "laptop",
+      "home": true,
+      "state": "online",
+      "seen_at": "2030-01-07T22:25:00.000Z",
+      "live_sessions": 1,
+      "narrowed_sessions": null,
+      "harnesses": [
+       {
+        "harness": "hive-fake",
+        "version": null
+       }
+      ]
+     }
+    ],
+    "next": null
+   }
+  },
+  {
+   "asked": "/v1/accounts",
+   "answer": {
+    "cursor": "m1-2f39a380217bbcdf.10789",
+    "at": "2030-01-07T22:25:00.000Z",
+    "narrowed": null,
+    "items": [],
+    "next": null
+   }
+  },
+  {
+   "asked": "/v1/findings?run=01b8fbd1-2d00-77cb-84a1-33c2d0f653fc&limit=1000",
+   "answer": {
+    "cursor": "m1-2f39a380217bbcdf.10789",
+    "at": "2030-01-07T22:25:00.000Z",
+    "narrowed": null,
+    "items": [],
+    "next": null
+   }
+  },
+  {
+   "asked": "/v1/agents/01b8fcbd-61c0-7679-9e4a-dc91b1f79620/uses",
+   "answer": {
+    "cursor": "m1-2f39a380217bbcdf.10789",
+    "at": "2030-01-07T22:25:00.000Z",
+    "item": {
+     "tools": [
+      {
+       "tool": "Bash",
+       "class": null,
+       "calls": 734,
+       "failures": 0,
+       "time": 5213674
+      }
+     ]
+    }
+   }
+  },
+  {
+   "asked": "/v1/events?agent=01b8fcbd-61c0-7679-9e4a-dc91b1f79620&kind=session.compacted,skill.loaded,session.given,session.started&limit=1000",
+   "answer": {
+    "cursor": "m1-2f39a380217bbcdf.10789",
+    "at": "2030-01-07T22:25:00.000Z",
+    "narrowed": null,
+    "items": [
+     {
+      "state": "read",
+      "cursor": "m1-2f39a380217bbcdf.4040",
+      "again": false,
+      "event": {
+       "id": "01b8fcbd-61c0-74f5-aa76-510ccf330696",
+       "at": "2030-01-07T14:18:00.000Z",
+       "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+       "source": "hook",
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "agent": "01b8fcbd-61c0-7679-9e4a-dc91b1f79620",
+       "session": "01b8fcbd-61c0-771a-8565-6c4fdaee50a9",
+       "turn": null,
+       "actor": null,
+       "kind": "session.started",
+       "version": 1,
+       "data": {
+        "harness": "hive-fake",
+        "workspace": "e4cd9990-aafc-8dc9-b86d-a5d82f1a12eb",
+        "harness_id": null
+       }
+      },
+      "stored_version": 1
+     },
+     {
+      "state": "read",
+      "cursor": "m1-2f39a380217bbcdf.4304",
+      "again": false,
+      "event": {
+       "id": "01b8fccc-07c0-7990-b8e1-02d5a32c8cf6",
+       "at": "2030-01-07T14:34:00.000Z",
+       "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+       "source": "hook",
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "agent": "01b8fcbd-61c0-7679-9e4a-dc91b1f79620",
+       "session": "01b8fccc-07c0-7d61-b2cd-c05a1042e5b3",
+       "turn": null,
+       "actor": null,
+       "kind": "session.started",
+       "version": 1,
+       "data": {
+        "harness": "hive-fake",
+        "workspace": "e4cd9990-aafc-8dc9-b86d-a5d82f1a12eb",
+        "harness_id": null
+       }
+      },
+      "stored_version": 1
+     },
+     {
+      "state": "read",
+      "cursor": "m1-2f39a380217bbcdf.4568",
+      "again": false,
+      "event": {
+       "id": "01b8fcda-adc0-7e9f-8806-56d4ba07e9b4",
+       "at": "2030-01-07T14:50:00.000Z",
+       "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+       "source": "hook",
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "agent": "01b8fcbd-61c0-7679-9e4a-dc91b1f79620",
+       "session": "01b8fcda-adc0-784d-afef-b93fe0f808c8",
+       "turn": null,
+       "actor": null,
+       "kind": "session.started",
+       "version": 1,
+       "data": {
+        "harness": "hive-fake",
+        "workspace": "e4cd9990-aafc-8dc9-b86d-a5d82f1a12eb",
+        "harness_id": null
+       }
+      },
+      "stored_version": 1
+     },
+     {
+      "state": "read",
+      "cursor": "m1-2f39a380217bbcdf.4832",
+      "again": false,
+      "event": {
+       "id": "01b8fce9-53c0-7d2f-a4ad-7a55623b81a4",
+       "at": "2030-01-07T15:06:00.000Z",
+       "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+       "source": "hook",
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "agent": "01b8fcbd-61c0-7679-9e4a-dc91b1f79620",
+       "session": "01b8fce9-53c0-7717-96f1-ead9ddef50c2",
+       "turn": null,
+       "actor": null,
+       "kind": "session.started",
+       "version": 1,
+       "data": {
+        "harness": "hive-fake",
+        "workspace": "e4cd9990-aafc-8dc9-b86d-a5d82f1a12eb",
+        "harness_id": null
+       }
+      },
+      "stored_version": 1
+     },
+     {
+      "state": "read",
+      "cursor": "m1-2f39a380217bbcdf.5096",
+      "again": false,
+      "event": {
+       "id": "01b8fcf7-f9c0-763a-8db0-f4f42e857331",
+       "at": "2030-01-07T15:22:00.000Z",
+       "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+       "source": "hook",
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "agent": "01b8fcbd-61c0-7679-9e4a-dc91b1f79620",
+       "session": "01b8fcf7-f9c0-7565-9e5d-165b431c7c5f",
+       "turn": null,
+       "actor": null,
+       "kind": "session.started",
+       "version": 1,
+       "data": {
+        "harness": "hive-fake",
+        "workspace": "e4cd9990-aafc-8dc9-b86d-a5d82f1a12eb",
+        "harness_id": null
+       }
+      },
+      "stored_version": 1
+     },
+     {
+      "state": "read",
+      "cursor": "m1-2f39a380217bbcdf.5360",
+      "again": false,
+      "event": {
+       "id": "01b8fd06-9fc0-712e-8da2-6c422cd417d9",
+       "at": "2030-01-07T15:38:00.000Z",
+       "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+       "source": "hook",
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "agent": "01b8fcbd-61c0-7679-9e4a-dc91b1f79620",
+       "session": "01b8fd06-9fc0-7762-9771-38e273ef157d",
+       "turn": null,
+       "actor": null,
+       "kind": "session.started",
+       "version": 1,
+       "data": {
+        "harness": "hive-fake",
+        "workspace": "e4cd9990-aafc-8dc9-b86d-a5d82f1a12eb",
+        "harness_id": null
+       }
+      },
+      "stored_version": 1
+     },
+     {
+      "state": "read",
+      "cursor": "m1-2f39a380217bbcdf.5595",
+      "again": false,
+      "event": {
+       "id": "01b8fd15-45c0-7d27-b30d-e08c5533c89c",
+       "at": "2030-01-07T15:54:00.000Z",
+       "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+       "source": "hook",
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "agent": "01b8fcbd-61c0-7679-9e4a-dc91b1f79620",
+       "session": "01b8fd15-45c0-750f-98a2-390a79931546",
+       "turn": null,
+       "actor": null,
+       "kind": "session.started",
+       "version": 1,
+       "data": {
+        "harness": "hive-fake",
+        "workspace": "e4cd9990-aafc-8dc9-b86d-a5d82f1a12eb",
+        "harness_id": null
+       }
+      },
+      "stored_version": 1
+     },
+     {
+      "state": "read",
+      "cursor": "m1-2f39a380217bbcdf.5859",
+      "again": false,
+      "event": {
+       "id": "01b8fd23-ebc0-7541-91d5-7ae2158d835b",
+       "at": "2030-01-07T16:10:00.000Z",
+       "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+       "source": "hook",
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "agent": "01b8fcbd-61c0-7679-9e4a-dc91b1f79620",
+       "session": "01b8fd23-ebc0-7952-9ab0-624654825343",
+       "turn": null,
+       "actor": null,
+       "kind": "session.started",
+       "version": 1,
+       "data": {
+        "harness": "hive-fake",
+        "workspace": "e4cd9990-aafc-8dc9-b86d-a5d82f1a12eb",
+        "harness_id": null
+       }
+      },
+      "stored_version": 1
+     },
+     {
+      "state": "read",
+      "cursor": "m1-2f39a380217bbcdf.6123",
+      "again": false,
+      "event": {
+       "id": "01b8fd32-91c0-783d-8eb6-df98abfda267",
+       "at": "2030-01-07T16:26:00.000Z",
+       "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+       "source": "hook",
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "agent": "01b8fcbd-61c0-7679-9e4a-dc91b1f79620",
+       "session": "01b8fd32-91c0-7656-ba60-d8d1fccbfe23",
+       "turn": null,
+       "actor": null,
+       "kind": "session.started",
+       "version": 1,
+       "data": {
+        "harness": "hive-fake",
+        "workspace": "e4cd9990-aafc-8dc9-b86d-a5d82f1a12eb",
+        "harness_id": null
+       }
+      },
+      "stored_version": 1
+     },
+     {
+      "state": "read",
+      "cursor": "m1-2f39a380217bbcdf.6387",
+      "again": false,
+      "event": {
+       "id": "01b8fd41-37c0-7f09-9d45-7736936ffa27",
+       "at": "2030-01-07T16:42:00.000Z",
+       "node": "01b8fbd1-2d00-73cb-a1e4-59320dd7044c",
+       "source": "hook",
+       "run": "01b8fbd1-2d00-77cb-84a1-33c2d0f653fc",
+       "agent": "01b8fcbd-61c0-7679-9e4a-dc91b1f79620",
+       "session": "01b8fd41-37c0-7723-9335-68bc392990df",
+       "turn": null,
+       "actor": null,
+       "kind": "session.started",
+       "version": 1,
+       "data": {
+        "harness": "hive-fake",
+        "workspace": "e4cd9990-aafc-8dc9-b86d-a5d82f1a12eb",
+        "harness_id": null
+       }
+      },
+      "stored_version": 1
+     }
+    ],
+    "next": null
+   }
+  }
+ ]
+}
