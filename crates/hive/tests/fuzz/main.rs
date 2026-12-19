@@ -7,7 +7,15 @@
 //! - `fuzz_event`: the text of an event, as the store reads it.
 //! - `fuzz_definitions`: a definition file in each format, and each kind of file read from it.
 //! - `fuzz_mounts`: a table of mount points, as a node of Linux gives it.
+//! - `fuzz_hooks`: the input of a hook of Claude Code, as its adapter reads it into events.
+//! - `fuzz_statusline`: the input of the status line of Claude Code, alone or in the envelope of
+//!   Hive's own command.
+//!
+//! The transcript lines and the telemetry of a harness get their targets here with the blocks that
+//! read them.
 
 mod fuzz_definitions;
 mod fuzz_event;
+mod fuzz_hooks;
 mod fuzz_mounts;
+mod fuzz_statusline;
