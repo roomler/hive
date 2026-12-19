@@ -1,0 +1,1662 @@
+//! The plan of setup and of undo, as a list of steps, and the one runner of a step.
+//!
+//! [`plan`] turns the options and what is found on the machine into the steps and the record that
+//! the run starts from, and does nothing; `--dry-run` prints them. [`run`] does them in order,
+//! writes the record of the home before each step that changes the machine and after each step,
+//! and stops at the first that fails, saying which steps ran. [`carry_out`] refuses an elevated
+//! process before it plans anything. A test runs the plan with a [`Doer`] of its own that writes
+//! into a folder of the test, so the order and the record are tested without the registry, the
+//! system's start at logon or a child process.
+//!
+//! **Setup**, in this order: the guard against a newer database; the stop of the daemon through
+//! the installed program, where one other than this program is installed; the binary; the path;
+//! `hive daemon install`, or `hive daemon start` where `--no-logon` is given or the session
+//! reaches no start at logon, since `hive setup claude` needs the node of the home, which the
+//! daemon makes at its first start; `hive setup claude` for each profile; the record.
+//!
+//! **Undo**, in the other order: `hive setup claude --undo` for each profile; `hive daemon
+//! uninstall`, or `hive daemon stop` where the daemon was started once; the path; the binary; the
+//! record; the home, with `--remove-home` alone. Where the home holds a record, the record decides
+//! what is taken back, and a word that differs from it is said and passed over. Where it holds
+//! none, each part takes back what it finds of setup's.
+
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use super::binary::{self, Placed};
+use super::guard::{self, Guarded};
+use super::harness::{self, Profile};
+use super::joins::pause;
+use super::layout::Layout;
+use super::path;
+use super::record::{self, FileDone, HarnessDone, LogonDone, PathDone, Record};
+
+/// One step of setup or undo.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Step {
+    /// Refuse where the home's database is newer than this build ([`super::guard`]).
+    Guard,
+    /// Stop the daemon of the home through the program that is installed, before it is replaced.
+    StopDaemon {
+        /// The installed program.
+        program: PathBuf,
+    },
+    /// Put the binary in place ([`super::binary`]).
+    PlaceBinary {
+        /// This program.
+        source: PathBuf,
+        /// The installed program.
+        target: PathBuf,
+    },
+    /// Put the folder on the user's path ([`super::path`]).
+    AddPath {
+        /// The folder of the binary.
+        folder: PathBuf,
+    },
+    /// Run the installed program with these words, as a child with `HIVE_HOME` set: `daemon
+    /// install`, `daemon start`, `daemon uninstall`, `daemon stop`, `setup claude ...`.
+    Child {
+        /// The installed program.
+        program: PathBuf,
+        /// The words after it.
+        words: Vec<OsString>,
+    },
+    /// Take the path back.
+    RemovePath {
+        /// The folder of the binary.
+        folder: PathBuf,
+        /// What setup did.
+        done: PathDone,
+    },
+    /// Remove the binary, its leftovers and the folders that setup made.
+    RemoveBinary {
+        /// The installed program.
+        target: PathBuf,
+        /// The folders that setup made.
+        made: Vec<PathBuf>,
+    },
+    /// Remove the home, with its database and logs (`--remove-home`), and then the folders that
+    /// setup made for the binary where they are empty, as a prefix that held the home.
+    RemoveHome {
+        /// The folders that setup made.
+        made: Vec<PathBuf>,
+    },
+    /// Write the record, or remove it at the end of undo.
+    Record,
+    /// A part that has nothing to do, or a word that the record passes over: said, and not done.
+    Skip {
+        /// The name of the part, as [`Ran::step`] names it.
+        step: &'static str,
+        /// Why.
+        says: String,
+    },
+}
+
+impl Step {
+    /// The name of the step in the [`Outcome`].
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Guard => "guard",
+            Self::StopDaemon { .. } => "stop_daemon",
+            Self::PlaceBinary { .. } => "place_binary",
+            Self::AddPath { .. } => "add_path",
+            Self::Child { words, .. } => {
+                if words.first().is_some_and(|word| word == "daemon") {
+                    "logon"
+                } else {
+                    "harness"
+                }
+            }
+            Self::RemovePath { .. } => "remove_path",
+            Self::RemoveBinary { .. } => "remove_binary",
+            Self::RemoveHome { .. } => "remove_home",
+            Self::Record => "record",
+            Self::Skip { step, .. } => step,
+        }
+    }
+
+    /// The step in a line, as `--dry-run` prints it.
+    pub fn line(&self, layout: &Layout, undo: bool) -> String {
+        match self {
+            Self::Guard => format!(
+                "refuse a database of a newer Hive in {}",
+                layout.home.display()
+            ),
+            Self::StopDaemon { program } => {
+                format!(
+                    "stop the daemon of the home with {} daemon stop",
+                    program.display()
+                )
+            }
+            Self::PlaceBinary { source, target } => format!(
+                "write the bytes of {} as {}",
+                source.display(),
+                target.display()
+            ),
+            Self::AddPath { folder } => format!("put {} on the user's path", folder.display()),
+            Self::Child { program, words } => {
+                let words: Vec<String> = words
+                    .iter()
+                    .map(|word| word.to_string_lossy().into_owned())
+                    .collect();
+                format!(
+                    "run {} {} with HIVE_HOME={}",
+                    program.display(),
+                    words.join(" "),
+                    layout.home.display()
+                )
+            }
+            Self::RemovePath { folder, .. } => {
+                format!("take {} off the user's path", folder.display())
+            }
+            Self::RemoveBinary { target, .. } => format!(
+                "remove {}, the files .old and .new beside it, and the folders that setup made where they are empty",
+                target.display()
+            ),
+            Self::RemoveHome { .. } => format!("remove the home {}", layout.home.display()),
+            Self::Record if undo => {
+                format!("remove the record {}", record::file(&layout.home).display())
+            }
+            Self::Record => format!("write the record {}", record::file(&layout.home).display()),
+            Self::Skip { says, .. } => says.clone(),
+        }
+    }
+}
+
+/// The options of setup and undo, as the words gave them.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Options {
+    /// `--undo`.
+    pub undo: bool,
+    /// `--prefix <folder>`.
+    pub prefix: Option<PathBuf>,
+    /// `--home <folder>`, the home where it is not the one of the command line.
+    pub home: Option<PathBuf>,
+    /// `--config-dir <folder>`, each time it is given.
+    pub profiles: Vec<PathBuf>,
+    /// `--no-path`.
+    pub no_path: bool,
+    /// `--no-logon`.
+    pub no_logon: bool,
+    /// `--no-harness`.
+    pub no_harness: bool,
+    /// `--remove-home`, with `--undo` alone.
+    pub remove_home: bool,
+    /// `--dry-run`.
+    pub dry_run: bool,
+    /// `--json`: the [`Outcome`] on the standard output, and nothing else there.
+    pub json: bool,
+}
+
+/// The version of the JSON of [`Outcome`].
+pub const FORMAT: u32 = 1;
+
+/// What `--json` prints:
+/// `{"setup":1,"undo":false,"steps":[{"step","state","says"}],"record":{..}}`. The format stays
+/// outside the frozen contract in phase 1 (decision D10 of block B22): its fields only grow, and a
+/// reader passes over a field and a name of a step that it does not know.
+#[derive(Clone, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Outcome {
+    /// The version of the format, [`FORMAT`].
+    pub setup: u32,
+    /// Whether it was undo.
+    pub undo: bool,
+    /// Each step, in order, with what it did.
+    pub steps: Vec<Ran>,
+    /// The record as setup left it, or `None` after undo.
+    pub record: Option<Record>,
+}
+
+impl Outcome {
+    /// Whether every step that ran was done or passed over.
+    pub fn done(&self) -> bool {
+        self.steps.iter().all(|ran| ran.state != State::Failed)
+    }
+}
+
+/// What became of a step.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    /// The step did its work.
+    Done,
+    /// The step had nothing to do.
+    Skipped,
+    /// The step failed, and the run stopped.
+    Failed,
+    /// `--dry-run`: the step would run.
+    Planned,
+}
+
+/// One step of an [`Outcome`].
+#[derive(Clone, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Ran {
+    /// The step, by its name: `guard`, `stop_daemon`, `place_binary`, `add_path`, `logon`,
+    /// `harness`, `remove_path`, `remove_binary`, `remove_home`, `record`, or `words` for a word of
+    /// undo that the record passes over.
+    pub step: String,
+    /// `done`, `skipped`, `failed`, or `planned` in a dry run.
+    pub state: State,
+    /// What it did, in a line.
+    pub says: String,
+}
+
+/// What [`plan`] knows of the machine.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Found {
+    /// The layout.
+    pub layout: Layout,
+    /// This program.
+    pub this: PathBuf,
+    /// Whether a program is installed in the layout already.
+    pub installed: bool,
+    /// Whether this program is the installed one, as setup run again from the installed binary.
+    pub this_is_installed: bool,
+    /// Whether the system has a start at logon that this session reaches
+    /// ([`super::session::logon`]).
+    pub logon: bool,
+    /// Whether the process runs as root, as SYSTEM, or with an elevated token of Windows: setup
+    /// refuses then, before any step, and says to run it as the user.
+    pub elevated: bool,
+    /// Whether the home is there.
+    pub home_exists: bool,
+    /// Whether the home holds the database of Hive (`hive_store::sqlite::FILE`). Undo with
+    /// `--remove-home` removes only a home that holds it or a record: any other folder is kept.
+    pub database: bool,
+    /// The folders of the binary and of the home that are not there, with those above them that
+    /// are not there either: setup makes them, the record names them, and undo removes each that
+    /// is empty ([`missing`]).
+    pub missing: Vec<PathBuf>,
+    /// The record of the home, where there is one.
+    pub record: Option<Record>,
+    /// Each profile that the words or the environment name, with what it holds of Hive.
+    pub profiles: Vec<(PathBuf, Profile)>,
+    /// What the path holds of setup's, found without a record: for undo of a home without one.
+    pub path: PathDone,
+}
+
+/// The steps of setup or undo, and the record that the run starts from: the record of setup, or
+/// the record of the home for undo, which `None` leaves unwritten.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Plan {
+    /// Whether it is undo.
+    pub undo: bool,
+    /// The steps, in order.
+    pub steps: Vec<Step>,
+    /// The record that the run starts from.
+    pub record: Option<Record>,
+}
+
+/// Why setup or undo is refused before any step.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refused {
+    /// The process is elevated ([`super::session::elevated`]).
+    Elevated,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Elevated => f.write_str(
+                "this process runs as root, as SYSTEM or elevated as an administrator, so the binary, the path, the start at logon and the profiles would be another user's or of rights the user cannot change. Run hive setup as yourself: it needs no rights of an administrator",
+            ),
+        }
+    }
+}
+
+/// The words of the children.
+fn words(words: &[&str]) -> Vec<OsString> {
+    words.iter().map(OsString::from).collect()
+}
+
+/// The folders of the binary and of the home in `layout` that are not there, with those above
+/// them that are not there either, the outermost first.
+pub fn missing(layout: &Layout) -> Vec<PathBuf> {
+    let mut missing: Vec<PathBuf> = [&layout.bin, &layout.home]
+        .into_iter()
+        .flat_map(|folder| {
+            folder
+                .ancestors()
+                .take_while(|above| !above.as_os_str().is_empty() && !above.exists())
+                .map(Path::to_path_buf)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    missing.sort_by(|one, other| {
+        (one.components().count(), one).cmp(&(other.components().count(), other))
+    });
+    missing.dedup();
+    missing
+}
+
+/// The steps of setup or undo, in order (the module doc).
+pub fn plan(options: &Options, found: &Found) -> Plan {
+    if options.undo {
+        plan_undo(options, found)
+    } else {
+        plan_setup(options, found)
+    }
+}
+
+/// The steps of setup.
+fn plan_setup(options: &Options, found: &Found) -> Plan {
+    let layout = &found.layout;
+    let program = layout.program();
+    let mut record = found
+        .record
+        .clone()
+        .unwrap_or_else(|| Record::new(layout.prefix.clone(), program.clone()));
+    record.setup = record::FORMAT;
+    env!("CARGO_PKG_VERSION").clone_into(&mut record.hive);
+    record.prefix.clone_from(&layout.prefix);
+    record.program.clone_from(&program);
+    record.made_home |= !found.home_exists;
+    for folder in &found.missing {
+        if !record.made.contains(folder) {
+            record.made.push(folder.clone());
+        }
+    }
+    let mut steps = vec![Step::Guard];
+    if found.installed && !found.this_is_installed {
+        steps.push(Step::StopDaemon {
+            program: program.clone(),
+        });
+    }
+    steps.push(Step::PlaceBinary {
+        source: found.this.clone(),
+        target: program.clone(),
+    });
+    if options.no_path {
+        steps.push(Step::Skip {
+            step: "add_path",
+            says: "--no-path: the path is left as it is".to_owned(),
+        });
+    } else {
+        steps.push(Step::AddPath {
+            folder: layout.bin.clone(),
+        });
+    }
+    if !options.no_logon && !found.logon {
+        steps.push(Step::Skip {
+            step: "logon",
+            says: "this session reaches no start at logon of the system (no manager of the user on Linux, no graphical session on macOS): the daemon is started once, and hive setup again from a session that reaches it installs the start at logon".to_owned(),
+        });
+    }
+    let logon = if options.no_logon || !found.logon {
+        ["daemon", "start"]
+    } else {
+        ["daemon", "install"]
+    };
+    steps.push(Step::Child {
+        program: program.clone(),
+        words: words(&logon),
+    });
+    if options.no_harness {
+        steps.push(Step::Skip {
+            step: "harness",
+            says: "--no-harness: no profile of Claude Code is set up".to_owned(),
+        });
+    } else {
+        for (profile, state) in &found.profiles {
+            match state {
+                Profile::NoFolder => steps.push(Step::Skip {
+                    step: "harness",
+                    says: format!(
+                        "{} is no folder of a profile of Claude Code, which setup leaves to Claude Code to make: run hive setup again once Claude Code has run",
+                        profile.display()
+                    ),
+                }),
+                Profile::Set => {
+                    steps.push(Step::Skip {
+                        step: "harness",
+                        says: format!(
+                            "{} holds Hive's hooks and status line for this program already",
+                            profile.display()
+                        ),
+                    });
+                    add_profile(&mut record, profile);
+                }
+                Profile::Other(_) => {
+                    steps.push(Step::Child {
+                        program: program.clone(),
+                        words: harness::words(profile, true),
+                    });
+                    steps.push(Step::Child {
+                        program: program.clone(),
+                        words: harness::words(profile, false),
+                    });
+                }
+                Profile::Clear | Profile::Unreadable(_) => steps.push(Step::Child {
+                    program: program.clone(),
+                    words: harness::words(profile, false),
+                }),
+            }
+        }
+    }
+    steps.push(Step::Record);
+    Plan {
+        undo: false,
+        steps,
+        record: Some(record),
+    }
+}
+
+/// The steps of undo.
+fn plan_undo(options: &Options, found: &Found) -> Plan {
+    let layout = &found.layout;
+    let program = found
+        .record
+        .as_ref()
+        .map_or_else(|| layout.program(), |record| record.program.clone());
+    // The children run from the installed program where it is there, and else from this one.
+    let child = if found.installed {
+        program.clone()
+    } else {
+        found.this.clone()
+    };
+    let mut steps = Vec::new();
+    match &found.record {
+        Some(record) => {
+            steps.extend(
+                differences(options, record)
+                    .into_iter()
+                    .map(|says| Step::Skip {
+                        step: "words",
+                        says,
+                    }),
+            );
+            for profile in record.profiles() {
+                steps.push(Step::Child {
+                    program: child.clone(),
+                    words: harness::words(profile, true),
+                });
+            }
+            let logon = match record.logon {
+                Some(LogonDone::Installed) => ["daemon", "uninstall"],
+                _ => ["daemon", "stop"],
+            };
+            steps.push(Step::Child {
+                program: child.clone(),
+                words: words(&logon),
+            });
+            if matches!(
+                record.path,
+                PathDone::Registry { .. } | PathDone::Files { .. }
+            ) {
+                steps.push(Step::RemovePath {
+                    folder: layout.bin.clone(),
+                    done: record.path.clone(),
+                });
+            }
+            steps.push(Step::RemoveBinary {
+                target: program,
+                made: record.made.clone(),
+            });
+        }
+        None => {
+            if !options.no_harness {
+                for (profile, state) in &found.profiles {
+                    if matches!(state, Profile::Set | Profile::Other(_)) {
+                        steps.push(Step::Child {
+                            program: child.clone(),
+                            words: harness::words(profile, true),
+                        });
+                    }
+                }
+            }
+            // A session that reaches no start at logon cannot remove an entry of it either.
+            let logon = if options.no_logon || !found.logon {
+                ["daemon", "stop"]
+            } else {
+                ["daemon", "uninstall"]
+            };
+            steps.push(Step::Child {
+                program: child,
+                words: words(&logon),
+            });
+            if !options.no_path
+                && matches!(
+                    found.path,
+                    PathDone::Registry { .. } | PathDone::Files { .. }
+                )
+            {
+                steps.push(Step::RemovePath {
+                    folder: layout.bin.clone(),
+                    done: found.path.clone(),
+                });
+            }
+            if found.installed {
+                steps.push(Step::RemoveBinary {
+                    target: program,
+                    made: Vec::new(),
+                });
+            } else {
+                steps.push(Step::Skip {
+                    step: "remove_binary",
+                    says: format!(
+                        "no program is installed at {}, and nothing is removed",
+                        program.display()
+                    ),
+                });
+            }
+        }
+    }
+    steps.push(Step::Record);
+    // Decided here, since the record is removed before the home would be.
+    let holds_hive = found.record.is_some() || found.database;
+    if options.remove_home && !holds_hive {
+        steps.push(Step::Skip {
+            step: "remove_home",
+            says: format!(
+                "the folder {} holds no Hive, neither its database nor a record of setup, and is kept",
+                layout.home.display()
+            ),
+        });
+    } else if options.remove_home {
+        steps.push(Step::RemoveHome {
+            made: found
+                .record
+                .as_ref()
+                .map_or_else(Vec::new, |record| record.made.clone()),
+        });
+    } else {
+        steps.push(Step::Skip {
+            step: "remove_home",
+            says: format!(
+                "the home {} is kept, with its database and logs: hive setup --undo --remove-home removes it",
+                layout.home.display()
+            ),
+        });
+    }
+    Plan {
+        undo: true,
+        steps,
+        record: found.record.clone(),
+    }
+}
+
+/// The words of undo that differ from the record, each said once: the record decides.
+fn differences(options: &Options, record: &Record) -> Vec<String> {
+    let mut said = Vec::new();
+    let path_done = matches!(
+        record.path,
+        PathDone::Registry { .. } | PathDone::Files { .. }
+    );
+    if options.no_path && path_done {
+        said.push("--no-path differs from the record, which put the folder on the path: the record decides, and the path is taken back".to_owned());
+    }
+    if options.no_logon && record.logon == Some(LogonDone::Installed) {
+        said.push("--no-logon differs from the record, which installed the start at logon: the record decides, and the entry is removed".to_owned());
+    }
+    if options.no_harness && !record.profiles().is_empty() {
+        said.push("--no-harness differs from the record, which set up profiles: the record decides, and they are taken back".to_owned());
+    }
+    if !options.profiles.is_empty() && options.profiles != record.profiles() {
+        said.push("--config-dir differs from the profiles of the record: the record decides, and its profiles are taken back".to_owned());
+    }
+    said
+}
+
+/// Adds a profile to the record, where it is not there.
+fn add_profile(record: &mut Record, profile: &Path) {
+    match &mut record.harness {
+        HarnessDone::Claude { profiles } => {
+            if !profiles.iter().any(|named| named == profile) {
+                profiles.push(profile.to_path_buf());
+            }
+        }
+        HarnessDone::NotAsked => {
+            record.harness = HarnessDone::Claude {
+                profiles: vec![profile.to_path_buf()],
+            };
+        }
+    }
+}
+
+/// Takes a profile out of the record.
+fn remove_profile(record: &mut Record, profile: &Path) {
+    if let HarnessDone::Claude { profiles } = &mut record.harness {
+        profiles.retain(|named| named != profile);
+        if profiles.is_empty() {
+            record.harness = HarnessDone::NotAsked;
+        }
+    }
+}
+
+/// What runs a step. The program's own is [`Real`]; a test has its own.
+pub trait Doer {
+    /// Does one step, and says what it did for the record. [`Step::Record`] and [`Step::Skip`] are
+    /// the runner's own, and never reach a doer.
+    fn step(&mut self, step: &Step, output: &mut dyn Write) -> io::Result<Done>;
+}
+
+/// What a step did, for the record and the outcome.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Done {
+    /// The step did its work, and the record holds nothing of it but the step itself.
+    Nothing,
+    /// The home holds no database.
+    NoDatabase,
+    /// The binary's step.
+    Placed(Placed),
+    /// The path's step.
+    Path(PathDone),
+    /// Windows: the binary is removed by a copy of this program once it ends (`super::remove`):
+    /// the path of the copy.
+    HandedOver(PathBuf),
+}
+
+/// Refuses an elevated process before any step, and else plans and runs (the module doc).
+pub fn carry_out(
+    options: &Options,
+    found: &Found,
+    doer: &mut dyn Doer,
+    output: &mut dyn Write,
+) -> Result<Outcome, Refused> {
+    if found.elevated {
+        return Err(Refused::Elevated);
+    }
+    let plan = plan(options, found);
+    Ok(run(&plan, &found.layout, doer, output))
+}
+
+/// The outcome of a dry run: each step planned, and nothing done.
+pub fn planned(plan: &Plan, layout: &Layout) -> Outcome {
+    Outcome {
+        setup: FORMAT,
+        undo: plan.undo,
+        steps: plan
+            .steps
+            .iter()
+            .map(|step| Ran {
+                step: step.name().to_owned(),
+                state: if matches!(step, Step::Skip { .. }) {
+                    State::Skipped
+                } else {
+                    State::Planned
+                },
+                says: step.line(layout, plan.undo),
+            })
+            .collect(),
+        record: plan.record.clone(),
+    }
+}
+
+/// Runs the steps of a plan in order with a doer (the module doc), saying each on `output` as it
+/// ends. Stops at the first step that fails.
+pub fn run(plan: &Plan, layout: &Layout, doer: &mut dyn Doer, output: &mut dyn Write) -> Outcome {
+    let home = &layout.home;
+    let mut record = plan.record.clone();
+    let mut ran = Vec::new();
+    for step in &plan.steps {
+        if let Step::Skip { says, .. } = step {
+            said(&mut ran, output, step, State::Skipped, says.clone());
+            continue;
+        }
+        let before = if plan.undo || matches!(step, Step::Guard) {
+            Ok(())
+        } else {
+            record
+                .as_ref()
+                .map_or(Ok(()), |record| record::write(home, record))
+        };
+        let done = before.and_then(|()| match step {
+            Step::Record if plan.undo => record::remove(home).map(|()| Done::Nothing),
+            Step::Record => Ok(Done::Nothing),
+            _ => doer.step(step, output),
+        });
+        let done = match done {
+            Ok(done) => done,
+            Err(error) => {
+                let says = format!("{}: {error}", step.line(layout, plan.undo));
+                said(&mut ran, output, step, State::Failed, says);
+                break;
+            }
+        };
+        if let Some(record) = record.as_mut() {
+            note(record, step, &done, plan.undo);
+        }
+        let after = match step {
+            Step::Guard | Step::RemoveHome { .. } => Ok(()),
+            Step::Record if plan.undo => Ok(()),
+            _ => record
+                .as_ref()
+                .map_or(Ok(()), |record| record::write(home, record)),
+        };
+        let (state, says) = told(step, &done, layout, plan.undo);
+        if let Err(error) = after {
+            said(
+                &mut ran,
+                output,
+                step,
+                State::Failed,
+                format!(
+                    "{says}, and the record {} is not written: {error}",
+                    record::file(home).display()
+                ),
+            );
+            break;
+        }
+        said(&mut ran, output, step, state, says);
+        if plan.undo && matches!(step, Step::Record) {
+            record = None;
+        }
+    }
+    Outcome {
+        setup: FORMAT,
+        undo: plan.undo,
+        steps: ran,
+        record: if plan.undo { None } else { record },
+    }
+}
+
+/// Says how a step ended on `output`, and keeps it for the outcome.
+fn said(ran: &mut Vec<Ran>, output: &mut dyn Write, step: &Step, state: State, says: String) {
+    let _ = writeln!(output, "hive setup: {says}");
+    ran.push(Ran {
+        step: step.name().to_owned(),
+        state,
+        says,
+    });
+}
+
+/// Notes in the record what a step did. A part that a setup finds done already keeps what the
+/// record of an earlier setup says of it.
+fn note(record: &mut Record, step: &Step, done: &Done, undo: bool) {
+    match (step, done) {
+        (Step::PlaceBinary { .. }, Done::Placed(Placed::Written { made })) => {
+            for folder in made {
+                if !record.made.contains(folder) {
+                    record.made.push(folder.clone());
+                }
+            }
+        }
+        (Step::AddPath { .. }, Done::Path(found)) => {
+            record.path = merged(&record.path, found);
+        }
+        (Step::Child { words, .. }, _) => {
+            let words: Vec<&str> = words.iter().filter_map(|word| word.to_str()).collect();
+            match words.as_slice() {
+                ["daemon", "install"] => record.logon = Some(LogonDone::Installed),
+                ["daemon", "start"] => {
+                    if record.logon.is_none() {
+                        record.logon = Some(LogonDone::Started);
+                    }
+                }
+                ["daemon", "uninstall" | "stop"] if undo => record.logon = None,
+                ["setup", "claude", "--undo", "--config-dir", profile] if undo => {
+                    remove_profile(record, Path::new(profile));
+                }
+                ["setup", "claude", "--config-dir", profile] => {
+                    add_profile(record, Path::new(profile));
+                }
+                _ => {}
+            }
+        }
+        (Step::RemovePath { .. }, _) => record.path = PathDone::NotAsked,
+        (Step::RemoveBinary { .. }, _) => record.made.retain(|folder| folder.exists()),
+        _ => {}
+    }
+}
+
+/// The path's part of the record after a setup that found `found`: what it wrote, or what an
+/// earlier setup wrote where it found the folder there already.
+fn merged(earlier: &PathDone, found: &PathDone) -> PathDone {
+    match (earlier, found) {
+        (PathDone::Registry { .. } | PathDone::Files { .. }, PathDone::WasThere) => earlier.clone(),
+        (PathDone::Files { files: earlier }, PathDone::Files { files }) => {
+            let mut all: Vec<FileDone> = earlier.clone();
+            for file in files {
+                if !all.iter().any(|known| known.file == file.file) {
+                    all.push(file.clone());
+                }
+            }
+            PathDone::Files { files: all }
+        }
+        _ => found.clone(),
+    }
+}
+
+/// What a step that ended says, and its state.
+fn told(step: &Step, done: &Done, layout: &Layout, undo: bool) -> (State, String) {
+    let done_with = |says: String| (State::Done, says);
+    match (step, done) {
+        (Step::Guard, Done::NoDatabase) => done_with(format!(
+            "the home {} holds no database yet",
+            layout.home.display()
+        )),
+        (Step::Guard, _) => done_with(format!(
+            "the database of {} is of a schema that this build knows",
+            layout.home.display()
+        )),
+        (Step::StopDaemon { program }, _) => done_with(format!(
+            "the daemon of the home is stopped through {}, so that its binary can be replaced",
+            program.display()
+        )),
+        (Step::PlaceBinary { target, .. }, Done::Placed(placed)) => match placed {
+            Placed::Written { .. } => done_with(format!("{} is written", target.display())),
+            Placed::Replaced { left: None } => {
+                done_with(format!("{} is replaced", target.display()))
+            }
+            Placed::Replaced { left: Some(old) } => done_with(format!(
+                "{} is replaced, and {} is still held, as by a hook that runs it: the next setup or undo removes it",
+                target.display(),
+                old.display()
+            )),
+            Placed::Same => (
+                State::Skipped,
+                format!("{} is this program: nothing is written", target.display()),
+            ),
+        },
+        (Step::AddPath { folder }, Done::Path(found)) => match found {
+            PathDone::WasThere | PathDone::NotAsked => (
+                State::Skipped,
+                format!("{} is on the path already", folder.display()),
+            ),
+            PathDone::Registry { .. } => done_with(format!(
+                "{} is added to the user's Path: a terminal started from now on finds hive",
+                folder.display()
+            )),
+            PathDone::Files { files } => {
+                let files: Vec<String> = files
+                    .iter()
+                    .map(|file| file.file.display().to_string())
+                    .collect();
+                done_with(format!(
+                    "{} is put on PATH in {}: a shell started from now on finds hive",
+                    folder.display(),
+                    files.join(", ")
+                ))
+            }
+        },
+        (Step::Child { words, .. }, _) => {
+            let words: Vec<String> = words
+                .iter()
+                .map(|word| word.to_string_lossy().into_owned())
+                .collect();
+            let says = match words
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
+                ["daemon", "install"] => {
+                    "the daemon starts at each logon of the user, and runs now".to_owned()
+                }
+                ["daemon", "start"] => "the daemon is started once".to_owned(),
+                ["daemon", "uninstall"] => {
+                    "the start at logon is removed, and the daemon stopped".to_owned()
+                }
+                ["daemon", "stop"] => "the daemon is stopped".to_owned(),
+                ["setup", "claude", "--undo", "--config-dir", profile] => {
+                    format!("Hive's hooks and status line are taken out of {profile}")
+                }
+                ["setup", "claude", "--config-dir", profile] => {
+                    format!("Hive's hooks and status line are set up in {profile}")
+                }
+                _ => "it ended with 0".to_owned(),
+            };
+            done_with(format!("{says} (hive {})", words.join(" ")))
+        }
+        (Step::RemovePath { folder, .. }, _) => {
+            done_with(format!("{} is taken off the user's path", folder.display()))
+        }
+        (Step::RemoveBinary { target, .. }, Done::HandedOver(copy)) => done_with(format!(
+            "{} is this program, and is removed once it ends, by its copy {}",
+            target.display(),
+            copy.display()
+        )),
+        (Step::RemoveBinary { target, .. }, _) => {
+            done_with(format!("{} is removed", target.display()))
+        }
+        (Step::RemoveHome { .. }, _) => done_with(format!(
+            "the home {} is removed, with its database and logs",
+            layout.home.display()
+        )),
+        (Step::Record, _) if undo => done_with(format!(
+            "the record {} is removed",
+            record::file(&layout.home).display()
+        )),
+        (Step::Record, _) => done_with(format!(
+            "the record is written: {}",
+            record::file(&layout.home).display()
+        )),
+        (step, _) => done_with(step.line(layout, undo)),
+    }
+}
+
+/// The doer of the program: the files, the registry and the children of this machine.
+#[derive(Debug)]
+pub struct Real {
+    /// The home, which the children get as `HIVE_HOME`.
+    pub home: PathBuf,
+    /// The user's folder, which holds the start files of the shells.
+    pub user: Option<PathBuf>,
+    /// This program.
+    pub this: PathBuf,
+}
+
+impl Doer for Real {
+    fn step(&mut self, step: &Step, output: &mut dyn Write) -> io::Result<Done> {
+        match step {
+            Step::Guard => match guard::judge(&self.home) {
+                Guarded::Pass if !self.home.join(hive_store::sqlite::FILE).is_file() => {
+                    Ok(Done::NoDatabase)
+                }
+                Guarded::Pass => Ok(Done::Nothing),
+                Guarded::Newer(newer) => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{newer}. Setup changes nothing"),
+                )),
+            },
+            Step::StopDaemon { program } => self.stop(
+                program,
+                &words(&["daemon", "stop"]),
+                output,
+                STOP_MOST,
+                false,
+            ),
+            Step::PlaceBinary { source, target } => {
+                binary::place(source, target, &pause).map(Done::Placed)
+            }
+            Step::AddPath { folder } => {
+                let user = self.user.as_deref().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "the user's folder is not known")
+                })?;
+                path::add(folder, &|name| std::env::var_os(name), user).map(Done::Path)
+            }
+            // Only undo stops the daemon through a child: setup stops it with its own step.
+            Step::Child { program, words } if stops(words) => {
+                self.stop(program, words, output, STOP_MOST, true)
+            }
+            Step::Child { program, words } => self.child(program, words, output),
+            Step::RemovePath { folder, done } => path::undo(folder, done).map(|()| Done::Nothing),
+            Step::RemoveBinary { target, made } => {
+                #[cfg(windows)]
+                if binary::same_file(&self.this, target) {
+                    return super::remove::hand_over(target, made, &self.home)
+                        .map(Done::HandedOver);
+                }
+                binary::remove(target, &pause)?;
+                binary::remove_folders(made);
+                Ok(Done::Nothing)
+            }
+            Step::RemoveHome { made } => {
+                remove_home(&self.home, self.user.as_deref())?;
+                binary::remove_folders(made);
+                Ok(Done::Nothing)
+            }
+            Step::Record | Step::Skip { .. } => Ok(Done::Nothing),
+        }
+    }
+}
+
+/// Whether `words` stop the daemon: `daemon stop` and `daemon uninstall`.
+fn stops(words: &[OsString]) -> bool {
+    words.first().is_some_and(|word| word == "daemon")
+        && words
+            .get(1)
+            .is_some_and(|word| word == "stop" || word == "uninstall")
+}
+
+/// How long the stop of the daemon waits for its process to end. Only Windows waits
+/// ([`Real::stop`]), since only Windows holds a binary while it runs.
+#[cfg(windows)]
+const STOP_MOST: std::time::Duration = super::remove::STOPPED_MOST;
+#[cfg(not(windows))]
+const STOP_MOST: std::time::Duration = std::time::Duration::ZERO;
+
+/// Waits at most `most` for the process of a daemon that was told to stop, where there is one,
+/// and is the error where it still runs then: the binary that it holds cannot be replaced or
+/// removed, and setup, or its undo where `undo` is set, ends before it tries.
+#[cfg(windows)]
+fn stopped(
+    daemon: Option<super::remove::Running>,
+    most: std::time::Duration,
+    undo: bool,
+) -> io::Result<()> {
+    let Some(daemon) = daemon else {
+        return Ok(());
+    };
+    let process = daemon.process();
+    if daemon.ended(most) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "the daemon's process {process} did not end within {} s; end it and run {} again",
+                most.as_secs(),
+                if undo { "hive setup --undo" } else { "setup" }
+            ),
+        ))
+    }
+}
+
+impl Real {
+    /// Runs `program` with `words` that stop the daemon, as [`Real::child`] does. Windows holds
+    /// the binary until the process of the daemon has ended, which follows the stop that the child
+    /// waits for, so there it then waits at most `most` for that process too
+    /// (`super::remove::daemon_of`), and a process that outlives it stops setup, or its undo where
+    /// `undo` is set, before the binary is touched ([`stopped`]). The program passes
+    /// [`STOP_MOST`].
+    fn stop(
+        &self,
+        program: &Path,
+        words: &[OsString],
+        output: &mut dyn Write,
+        most: std::time::Duration,
+        undo: bool,
+    ) -> io::Result<Done> {
+        #[cfg(windows)]
+        let daemon = super::remove::daemon_of(&self.home, program);
+        let done = self.child(program, words, output)?;
+        #[cfg(windows)]
+        stopped(daemon, most, undo)?;
+        #[cfg(not(windows))]
+        let _ = (most, undo);
+        Ok(done)
+    }
+
+    /// Runs `program` with `words` and `HIVE_HOME` set to the home, and gives what it printed to
+    /// `output`. A child that ends with another code than 0 is the error, with the last lines that
+    /// it wrote on its standard error.
+    fn child(
+        &self,
+        program: &Path,
+        words: &[OsString],
+        output: &mut dyn Write,
+    ) -> io::Result<Done> {
+        let ran = std::process::Command::new(program)
+            .args(words)
+            .env(crate::daemon::home::HOME_VAR, &self.home)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("{} did not start: {error}", program.display()),
+                )
+            })?;
+        let _ = output.write_all(&ran.stdout);
+        let _ = output.write_all(&ran.stderr);
+        if ran.status.success() {
+            return Ok(Done::Nothing);
+        }
+        let errors = String::from_utf8_lossy(&ran.stderr);
+        let errors = errors.trim();
+        let code = ran
+            .status
+            .code()
+            .map_or_else(|| "no code".to_owned(), |code| format!("the code {code}"));
+        Err(io::Error::other(if errors.is_empty() {
+            format!("it ended with {code}")
+        } else {
+            format!("it ended with {code}: {errors}")
+        }))
+    }
+}
+
+/// Removes the home, which must not be a root, the user's folder or a folder above it. The two
+/// folders are compared as the system resolves them, so a home named with `..`, through a link,
+/// or on Windows in another case, is held to the same rule. A home that is not there is no error,
+/// since nothing is removed; a user's folder that is not known or does not resolve is, and the
+/// home is kept.
+fn remove_home(home: &Path, user: Option<&Path>) -> io::Result<()> {
+    let resolved = match std::fs::canonicalize(home) {
+        Ok(resolved) => resolved,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("the home {} does not resolve: {error}", home.display()),
+            ));
+        }
+    };
+    let user = user.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "the user's folder is not known, so the home {} is kept",
+                home.display()
+            ),
+        )
+    })?;
+    let user = std::fs::canonicalize(user).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "the user's folder {} does not resolve ({error}), so the home {} is kept",
+                user.display(),
+                home.display()
+            ),
+        )
+    })?;
+    if resolved.parent().is_none() || user.starts_with(&resolved) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} is a root, the user's folder or a folder above it, and is no home that setup removes",
+                home.display()
+            ),
+        ));
+    }
+    match std::fs::remove_dir_all(home) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use hive_core::place::System;
+    use hive_testkit::runner::home::Home;
+
+    use super::*;
+
+    #[test]
+    fn the_words_that_stop_the_daemon_are_stop_and_uninstall() {
+        assert!(stops(&words(&["daemon", "stop"])));
+        assert!(stops(&words(&["daemon", "uninstall"])));
+        assert!(!stops(&words(&["daemon", "start"])));
+        assert!(!stops(&words(&["daemon", "install"])));
+        assert!(!stops(&words(&["setup", "claude", "--undo"])));
+        assert!(!stops(&words(&["stop"])));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_daemon_that_outlives_its_stop_stops_setup() {
+        use std::process::{Command, Stdio};
+        use std::time::Duration;
+
+        use hive_testkit::runner::home::Home;
+
+        let home = Home::new("setup-steps-outlived").expect("a folder of the test");
+        assert!(
+            stopped(None, Duration::ZERO, false).is_ok(),
+            "no daemon, nothing to wait for"
+        );
+        let shell =
+            PathBuf::from(std::env::var_os("SystemRoot").expect("Windows names its folder"))
+                .join("System32")
+                .join("cmd.exe");
+        // The shell reads its input until it ends, and stands for a daemon that does not end.
+        let mut child = Command::new(&shell)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the shell starts");
+        let kept = crate::daemon::kept::Kept {
+            port: 1,
+            process: child.id(),
+            started_at: hive_core::time::Timestamp::from_unix_millis(1_893_456_000_000)
+                .expect("a time"),
+        };
+        crate::daemon::kept::write_kept(home.folder(), &kept).expect("the file is written");
+        let daemon = super::super::remove::daemon_of(home.folder(), &shell);
+        assert!(daemon.is_some(), "the process of the program");
+        // A wait of no time reads no clock and waits for nothing.
+        let error =
+            stopped(daemon, Duration::ZERO, false).expect_err("a process that runs stops setup");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "the daemon's process {} did not end within 0 s; end it and run setup again",
+                child.id()
+            )
+        );
+        drop(child.stdin.take());
+        let daemon = super::super::remove::daemon_of(home.folder(), &shell);
+        let ended = stopped(daemon, super::super::remove::WAIT_MOST, false);
+        let _ = child.wait();
+        ended.expect("a process that ends lets setup go on");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_stop_of_the_doer_ends_the_step_while_the_daemon_runs() {
+        use std::process::{Command, Stdio};
+        use std::time::Duration;
+
+        let home = Home::new("setup-steps-stop").expect("a folder of the test");
+        let shell =
+            PathBuf::from(std::env::var_os("SystemRoot").expect("Windows names its folder"))
+                .join("System32")
+                .join("cmd.exe");
+        // The shell reads its input until it ends, and stands for a daemon that does not end. A
+        // panic drops the input, and the shell ends with it.
+        let mut child = Command::new(&shell)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the shell starts");
+        let kept = crate::daemon::kept::Kept {
+            port: 1,
+            process: child.id(),
+            started_at: hive_core::time::Timestamp::from_unix_millis(1_893_456_000_000)
+                .expect("a time"),
+        };
+        crate::daemon::kept::write_kept(home.folder(), &kept).expect("the file is written");
+        let real = Real {
+            home: home.folder().to_owned(),
+            user: None,
+            this: shell.clone(),
+        };
+        // `cmd.exe /c rem` stands for `hive daemon stop`: it ends with 0 and stops nothing.
+        // A wait of no time reads no clock and waits for nothing.
+        let error = real
+            .stop(
+                &shell,
+                &words(&["/c", "rem"]),
+                &mut io::sink(),
+                Duration::ZERO,
+                true,
+            )
+            .expect_err("a daemon that runs on ends the step");
+        drop(child.stdin.take());
+        let _ = child.wait();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "the daemon's process {} did not end within 0 s; end it and run hive setup --undo again",
+                kept.process
+            ),
+            "undo names itself"
+        );
+    }
+
+    /// A doer of the test: it writes down each step, reads the record as each step begins, and
+    /// fails the step that it is told to.
+    struct Seen {
+        home: PathBuf,
+        steps: Vec<Step>,
+        records: Vec<Option<Record>>,
+        fail: Option<&'static str>,
+    }
+
+    impl Doer for Seen {
+        fn step(&mut self, step: &Step, _: &mut dyn Write) -> io::Result<Done> {
+            self.steps.push(step.clone());
+            self.records
+                .push(record::read(&self.home).expect("the record reads"));
+            if self.fail == Some(step.name()) {
+                return Err(io::Error::other("the test fails it"));
+            }
+            Ok(match step {
+                Step::PlaceBinary { target, .. } => Done::Placed(Placed::Written {
+                    made: vec![target.parent().expect("a folder").to_path_buf()],
+                }),
+                Step::AddPath { .. } => Done::Path(PathDone::Files {
+                    files: vec![FileDone {
+                        file: self.home.join(".profile"),
+                        made: true,
+                    }],
+                }),
+                _ => Done::Nothing,
+            })
+        }
+    }
+
+    /// What setup finds in a home of the test, on Linux, with one profile.
+    fn found(home: &Home) -> Found {
+        let layout =
+            Layout::under(System::Linux, &home.folder().join("prefix"), None).expect("a full path");
+        Found {
+            this: home.folder().join("download").join("hive"),
+            installed: false,
+            this_is_installed: false,
+            logon: true,
+            elevated: false,
+            home_exists: false,
+            database: false,
+            missing: Vec::new(),
+            record: None,
+            profiles: vec![(home.folder().join("profile"), Profile::Clear)],
+            path: PathDone::NotAsked,
+            layout,
+        }
+    }
+
+    /// A doer of the test in the home of a layout.
+    fn seen(found: &Found, fail: Option<&'static str>) -> Seen {
+        Seen {
+            home: found.layout.home.clone(),
+            steps: Vec::new(),
+            records: Vec::new(),
+            fail,
+        }
+    }
+
+    #[test]
+    fn a_failing_step_stops_the_run_and_the_record_names_the_steps_that_ran() {
+        let home = Home::new("setup-steps-fail").expect("a folder of the test");
+        let found = found(&home);
+        let mut doer = seen(&found, Some("logon"));
+        let outcome = carry_out(&Options::default(), &found, &mut doer, &mut io::sink())
+            .expect("a process that is not elevated runs");
+        assert!(!outcome.done());
+        let states: Vec<(&str, State)> = outcome
+            .steps
+            .iter()
+            .map(|ran| (ran.step.as_str(), ran.state))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                ("guard", State::Done),
+                ("place_binary", State::Done),
+                ("add_path", State::Done),
+                ("logon", State::Failed),
+            ],
+            "the run stops at the step that failed"
+        );
+        assert!(
+            outcome.steps[3].says.contains("the test fails it"),
+            "the failure says why: {}",
+            outcome.steps[3].says
+        );
+        let record = record::read(&found.layout.home)
+            .expect("the record reads")
+            .expect("the record is written");
+        assert_eq!(
+            record.made,
+            std::slice::from_ref(&found.layout.bin),
+            "the binary's step is in it"
+        );
+        assert!(
+            matches!(record.path, PathDone::Files { .. }),
+            "the path's step is in it"
+        );
+        assert_eq!(record.logon, None, "the step that failed is not");
+        assert_eq!(record.harness, HarnessDone::NotAsked);
+        assert!(record.made_home, "setup made the home");
+        assert_eq!(outcome.record, Some(record));
+    }
+
+    #[test]
+    fn the_record_is_written_after_each_step() {
+        let home = Home::new("setup-steps-record").expect("a folder of the test");
+        let found = found(&home);
+        let mut doer = seen(&found, None);
+        let outcome = carry_out(&Options::default(), &found, &mut doer, &mut io::sink())
+            .expect("a process that is not elevated runs");
+        assert!(outcome.done(), "{outcome:?}");
+        assert_eq!(doer.records[0], None, "nothing is written before the guard");
+        let seen: Vec<_> = doer
+            .records
+            .iter()
+            .skip(1)
+            .map(|record| {
+                let record = record
+                    .as_ref()
+                    .expect("a record is there as each step begins");
+                (
+                    record.made.len(),
+                    record.path != PathDone::NotAsked,
+                    record.logon,
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (0, false, None),
+                (1, false, None),
+                (1, true, None),
+                (1, true, Some(LogonDone::Installed)),
+            ],
+            "each step begins with the record of the steps before it"
+        );
+        let record = record::read(&found.layout.home)
+            .expect("it reads")
+            .expect("it is there");
+        assert_eq!(
+            record.harness,
+            HarnessDone::Claude {
+                profiles: vec![home.folder().join("profile")]
+            }
+        );
+        assert_eq!(outcome.record, Some(record));
+    }
+
+    #[test]
+    fn an_elevated_process_is_refused_before_any_step() {
+        let home = Home::new("setup-steps-elevated").expect("a folder of the test");
+        let mut found = found(&home);
+        found.elevated = true;
+        for undo in [false, true] {
+            let mut doer = seen(&found, None);
+            let options = Options {
+                undo,
+                ..Options::default()
+            };
+            assert_eq!(
+                carry_out(&options, &found, &mut doer, &mut io::sink()),
+                Err(Refused::Elevated)
+            );
+            assert!(doer.steps.is_empty(), "no step runs");
+        }
+        assert!(
+            !found.layout.home.exists(),
+            "nothing is written, not even the record"
+        );
+    }
+
+    #[test]
+    fn undo_takes_the_record_back_and_removes_it() {
+        let home = Home::new("setup-steps-undo").expect("a folder of the test");
+        let mut found = found(&home);
+        let mut doer = seen(&found, None);
+        let setup =
+            carry_out(&Options::default(), &found, &mut doer, &mut io::sink()).expect("setup runs");
+        found.record = setup.record;
+        found.installed = true;
+        let mut doer = seen(&found, Some("remove_binary"));
+        let undo = Options {
+            undo: true,
+            ..Options::default()
+        };
+        let stopped = carry_out(&undo, &found, &mut doer, &mut io::sink()).expect("undo runs");
+        assert!(!stopped.done());
+        let left = record::read(&found.layout.home)
+            .expect("it reads")
+            .expect("the record of what is left stays");
+        assert_eq!(
+            left.harness,
+            HarnessDone::NotAsked,
+            "the profile is taken back"
+        );
+        assert_eq!(left.logon, None, "the start at logon is taken back");
+        assert_eq!(left.path, PathDone::NotAsked, "the path is taken back");
+        assert_eq!(
+            left.made,
+            std::slice::from_ref(&found.layout.bin),
+            "the binary is not"
+        );
+        found.record = Some(left);
+        let mut doer = seen(&found, None);
+        let outcome = carry_out(&undo, &found, &mut doer, &mut io::sink()).expect("undo runs");
+        assert!(outcome.done(), "{outcome:?}");
+        assert_eq!(outcome.record, None);
+        assert_eq!(
+            record::read(&found.layout.home).expect("it reads"),
+            None,
+            "the record is removed last"
+        );
+        assert!(found.layout.home.is_dir(), "the home is kept");
+        assert!(!found.layout.home.join(record::FOLDER).exists());
+    }
+
+    #[test]
+    fn undo_removes_only_a_home_that_holds_hive() {
+        let home = Home::new("setup-steps-holds").expect("a folder of the test");
+        let mut found = found(&home);
+        found.home_exists = true;
+        fs::create_dir_all(&found.layout.home).expect("a folder is made");
+        fs::write(found.layout.home.join("notes.txt"), "kept").expect("a file is written");
+        let undo = Options {
+            undo: true,
+            remove_home: true,
+            ..Options::default()
+        };
+        let removes = |plan: &Plan| {
+            plan.steps
+                .iter()
+                .any(|step| matches!(step, Step::RemoveHome { .. }))
+        };
+        let plan = plan(&undo, &found);
+        assert!(!removes(&plan), "a folder with neither database nor record");
+        assert!(
+            plan.steps.iter().any(|step| matches!(
+                step,
+                Step::Skip { step: "remove_binary", says } if says.contains("no program is installed")
+            )),
+            "undo without a record and without a program removes no program: {:?}",
+            plan.steps
+        );
+        found.installed = true;
+        assert!(
+            super::plan(&undo, &found)
+                .steps
+                .iter()
+                .any(|step| matches!(step, Step::RemoveBinary { .. })),
+            "a program that is there is removed"
+        );
+        found.installed = false;
+        assert!(
+            plan.steps.iter().any(|step| matches!(
+                step,
+                Step::Skip { step: "remove_home", says } if says.contains("holds no Hive")
+            )),
+            "{:?}",
+            plan.steps
+        );
+        let mut doer = seen(&found, None);
+        let outcome = carry_out(&undo, &found, &mut doer, &mut io::sink()).expect("undo runs");
+        assert!(outcome.done(), "{outcome:?}");
+        assert!(
+            !doer
+                .steps
+                .iter()
+                .any(|step| matches!(step, Step::RemoveHome { .. })),
+            "no step removes the folder"
+        );
+        assert_eq!(
+            fs::read_to_string(found.layout.home.join("notes.txt")).expect("the file stays"),
+            "kept"
+        );
+
+        found.database = true;
+        assert!(
+            removes(&super::plan(&undo, &found)),
+            "a home with the database"
+        );
+        found.database = false;
+        let setup = carry_out(
+            &Options::default(),
+            &found,
+            &mut seen(&found, None),
+            &mut io::sink(),
+        )
+        .expect("setup runs");
+        found.record = setup.record;
+        assert!(removes(&super::plan(&undo, &found)), "a home with a record");
+    }
+
+    #[test]
+    fn the_folders_that_setup_makes_are_named_outermost_first() {
+        let home = Home::new("setup-steps-missing").expect("a folder of the test");
+        let prefix = home.folder().join("prefix");
+        let layout = Layout::under(System::Linux, &prefix, None).expect("a full path");
+        assert_eq!(
+            missing(&layout),
+            [prefix.clone(), prefix.join("bin"), prefix.join("home")]
+        );
+        fs::create_dir_all(prefix.join("home")).expect("the home is made");
+        assert_eq!(missing(&layout), [prefix.join("bin")]);
+        let mut found = found(&home);
+        found.layout = layout;
+        found.missing = vec![prefix.clone(), prefix.join("bin")];
+        let mut doer = seen(&found, None);
+        let outcome = carry_out(&Options::default(), &found, &mut doer, &mut io::sink())
+            .expect("a process that is not elevated runs");
+        assert_eq!(
+            outcome.record.expect("a record").made,
+            [prefix.clone(), prefix.join("bin")],
+            "the record names each folder once, the outermost first"
+        );
+    }
+
+    #[test]
+    fn the_home_that_is_the_users_folder_is_never_removed() {
+        let home = Home::new("setup-steps-home").expect("a folder of the test");
+        let user = home.folder().join("user");
+        fs::create_dir_all(&user).expect("a folder is made");
+        assert!(remove_home(&user, Some(&user)).is_err());
+        assert!(
+            remove_home(home.folder(), Some(&user)).is_err(),
+            "a folder above it"
+        );
+        assert!(user.is_dir());
+        let hive = user.join(".hive");
+        fs::create_dir_all(hive.join("logs")).expect("a home is made");
+        assert!(
+            remove_home(&hive, None).is_err(),
+            "a user's folder that is not known"
+        );
+        assert!(
+            remove_home(&hive, Some(&home.folder().join("nobody"))).is_err(),
+            "a user's folder that does not resolve"
+        );
+        assert!(hive.is_dir());
+        remove_home(&hive, Some(&user)).expect("a home in the user's folder is removed");
+        assert!(!hive.exists());
+        remove_home(&hive, None).expect("a home that is not there removes nothing");
+    }
+
+    #[test]
+    fn the_users_folder_named_with_dots_is_never_removed() {
+        let home = Home::new("setup-steps-home-dots").expect("a folder of the test");
+        let user = home.folder().join("user");
+        fs::create_dir_all(user.join(".hive")).expect("a folder is made");
+        let dots = user.join(".hive").join("..");
+        assert!(
+            remove_home(&dots, Some(&user)).is_err(),
+            "the user's folder"
+        );
+        assert!(
+            remove_home(&dots.join(".."), Some(&user)).is_err(),
+            "a folder above it"
+        );
+        assert!(
+            remove_home(&user, Some(&dots)).is_err(),
+            "the user's folder named with dots"
+        );
+        assert!(user.join(".hive").is_dir());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_users_folder_named_in_another_case_is_never_removed() {
+        let home = Home::new("setup-steps-home-case").expect("a folder of the test");
+        let user = home.folder().join("user");
+        fs::create_dir_all(user.join(".hive")).expect("a folder is made");
+        assert!(
+            remove_home(&home.folder().join("USER"), Some(&user)).is_err(),
+            "the user's folder"
+        );
+        assert!(
+            remove_home(&user, Some(&home.folder().join("USER"))).is_err(),
+            "the user's folder, named in another case"
+        );
+        assert!(user.join(".hive").is_dir());
+    }
+}
