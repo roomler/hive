@@ -4,11 +4,13 @@
 //! and it is worth it; otherwise the cache goes cold and the firing is idle. The request is B32's,
 //! which the daemon asks; until its seam joins, the daemon answers that it is not built.
 //!
-//! The job wants one timer for each session that has not ended and whose cache is warm at the
-//! look, standing at the session, of no key, and due [`BEFORE_COLD_MS`] before the cache goes
-//! cold. A cache whose time to go cold moves has its timer replaced, and one that went cold has its
-//! live timer cancelled as unwanted. A timer that fired at its due time is not set again, so a
-//! cache that was not kept warm gets no second timer before it goes cold.
+//! Where the settings do not allow it to keep a cache warm (`keep_warm`), the job wants no timer,
+//! since no firing of it could do anything. Otherwise it wants one timer for each session that has
+//! not ended and whose cache is warm at the look, standing at the session, of no key, and due
+//! [`BEFORE_COLD_MS`] before the cache goes cold. A cache whose time to go cold moves has its timer
+//! replaced, and one that went cold has its live timer cancelled as unwanted. A timer that fired at
+//! its due time is not set again, so a cache that was not kept warm gets no second timer before it
+//! goes cold.
 //!
 //! At a firing the job keeps the cache warm only where all of these hold:
 //!
@@ -178,6 +180,9 @@ impl Job for Cache {
 
     fn want(&self, book: &Book, seen: &Followers, now: Timestamp) -> Want {
         let _ = book;
+        if !self.keep_warm {
+            return Want::These(Vec::new());
+        }
         Want::These(Self::wishes(seen, now))
     }
 

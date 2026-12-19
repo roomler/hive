@@ -583,4 +583,23 @@ fn a_pass_that_failed_or_did_nothing_is_asked_again_later_and_one_that_ran_is_no
         ],
     );
     assert_eq!(job.want(&ran, &seen, end), Want::These(Vec::new()));
+    // A run asked as many times as it may be, each pass failed or did nothing, is asked no more;
+    // one asked a time fewer is asked again.
+    let passes = |times: usize| {
+        let fired: Vec<(i64, Timestamp, TimerOutcome)> = (0..times)
+            .map(|n| {
+                let n = i64::try_from(n).unwrap();
+                (base + 5 + n, end, TimerOutcome::Failed)
+            })
+            .collect();
+        fired_at_run(&name, place, &fired)
+    };
+    let fewer = analysis::ASKED_AT_MOST - 1;
+    assert!(
+        matches!(job.want(&passes(fewer), &seen, end), Want::These(wishes) if wishes.len() == 1)
+    );
+    assert_eq!(
+        job.want(&passes(analysis::ASKED_AT_MOST), &seen, end),
+        Want::These(Vec::new())
+    );
 }

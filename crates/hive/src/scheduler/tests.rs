@@ -80,7 +80,11 @@ fn the_scheduler_of_a_home_without_jobs_writes_nothing() {
     let folder = home("sched-folder", None);
     std::fs::create_dir(folder.folder().join(FILE)).expect("a folder under the name of the file");
     let mut scheduler = Scheduler::open(folder.folder(), end, node);
-    assert!(scheduler.unread().is_some());
+    let why = scheduler
+        .unread()
+        .expect("a folder does not read as the file")
+        .to_string();
+    assert!(why.contains(FILE), "{why}");
     assert!(scheduler.jobs().names().is_empty());
     assert_eq!(look_of(&mut scheduler, &seen, end), Looked::default());
     // A home that switches a job on gets its timers: the run of the sample, analysed by no pass.
