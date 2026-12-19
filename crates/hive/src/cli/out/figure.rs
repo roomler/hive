@@ -23,13 +23,15 @@
 //!   that has passed, and `reset at 07:50` where its reset time has passed;
 //! - a burn rate: a share an hour, `12%/h`, `<1%/h` above nothing and under one percent, or `-`
 //!   where there is none (B10's D16);
-//! - the state of a run, `needs you (2)`, and of a card, `WAITING 12m`, in the cockpit's words, of
-//!   the states that `hive_tui::page::RunState::of` and `CardState::of` make from the views;
+//! - the state of a run, `needs you (2)`, and with its times in a zone `quiet since 14:02, closes
+//!   15:02` and `closed 15:02` for a run started by hand, and of a card, `WAITING 12m`, in the
+//!   cockpit's words, of the states that `hive_tui::page::RunState::of` and `CardState::of` make
+//!   from the views;
 //! - the mark of a limit by its share, past 75 % and past 95 %.
 
 pub use hive_tui::page::words::{
     FULL, LimitMark, burn, card_state, countdown, limit_mark, money, percent, reset_at, run_state,
-    runs_out, since, span, window,
+    run_state_in, runs_out, since, span, window,
 };
 
 #[cfg(test)]

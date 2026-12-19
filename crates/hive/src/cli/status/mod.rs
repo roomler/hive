@@ -17,7 +17,9 @@
 //! that need the person, the live runs, the limits and today, in the cockpit's words and figures.
 //! The page is that of the time of the newest answer: a span that runs to now runs to it, as the
 //! command line reads no clock for a figure. Today is the day of the answer of the lists in the
-//! zone of the installation, as in the cockpit.
+//! zone of the installation, as in the cockpit. The line of the runs counts apart the live runs
+//! started by hand whose sessions all ended, `1 live, 1 quiet, 2 ended today`, and their rows
+//! stand after those that run and say when each went quiet and when it closes.
 //!
 //! With `--json` it prints one object, each member the answer of one route as the daemon gave it
 //! ([`MEMBERS`]), and `trees` a list of the answers of `runs.tree`, one for each live run: a script
@@ -30,7 +32,7 @@ use hive_tui::page::Page;
 use serde_json::Value;
 
 use super::code::Code;
-use super::look::cockpit::{self, Recorder, run_word};
+use super::look::cockpit::{self, Recorder, row_word};
 use super::out::text::{Align, Column, Table, WIDTH, cut, printable, width_of};
 use super::out::{Mark, Style, figure};
 use super::words::{Call, Command, Kind, Run};
@@ -194,12 +196,18 @@ fn needs_you(page: &Page) -> Part {
     }
 }
 
-/// How many runs are live and ended today, then the live runs.
+/// How many runs are live, how many of them are quiet where any is, and how many ended today, then
+/// the live runs, the quiet ones after those that run.
 fn runs(status: &Status, page: &Page) -> Part {
     let more = |more: bool| if more { "+" } else { "" };
+    let quiet = if page.quiet == 0 {
+        String::new()
+    } else {
+        format!(", {} quiet", page.quiet)
+    };
     let line = format!(
-        "{}{} live, {}{} ended today",
-        status.live.len(),
+        "{}{} live{quiet}, {}{} ended today",
+        page.live,
         more(page.more.live),
         status.ended_today.len(),
         more(page.more.ended)
@@ -207,7 +215,7 @@ fn runs(status: &Status, page: &Page) -> Part {
     let mut table = Table::new(&[NAME, NAME, FIGURE, NUMBER, FIGURE]);
     for block in page.runs.iter().take(status.live.len()) {
         let row = &block.row;
-        let (state, mark) = run_word(row.state);
+        let (state, mark) = row_word(row);
         table.row(vec![
             printable(&row.name).into_owned(),
             printable(&row.project).into_owned(),
@@ -418,6 +426,55 @@ mod tests {
                  \x20           cache hit 75%  cold starts 1  $0.00\n"
             )
         );
+    }
+
+    /// A live run whose sessions all ended is counted apart as quiet, stands after the run that
+    /// runs, and reads when it went quiet and when it closes, in the zone of the installation; the
+    /// JSON gives the list as the daemon gave it, with both times.
+    #[test]
+    fn status_counts_a_quiet_run_apart_and_says_when_it_closes() {
+        let running = fake::run_view(6, "session-c", "shop", 5, (0, 0), 1, 0, None);
+        let mut quiet = fake::run_view(5, "session-a", "shop", 32, (0, 0), 1, 0, None);
+        quiet["quiet_since"] = json!("2030-01-07T19:30:00.000Z");
+        quiet["closes_at"] = json!("2030-01-07T20:30:00.000Z");
+        let tree = |view: &serde_json::Value| json!({"cursor": "store.1", "at": EVENING, "item": {"run": view, "agents": [], "sessions": []}});
+        let live = fake::page_at(json!([quiet.clone(), running.clone()]), EVENING);
+        let daemon = daemon("UTC")
+            .with("/v1/runs?ended=false", live.clone())
+            .with(
+                &format!(
+                    "/v1/runs/{}/tree",
+                    running["run"]["id"].as_str().unwrap_or_default()
+                ),
+                tree(&running),
+            )
+            .with(
+                &format!(
+                    "/v1/runs/{}/tree",
+                    quiet["run"]["id"].as_str().unwrap_or_default()
+                ),
+                tree(&quiet),
+            );
+        let (code, output, errors) = ran(&daemon, &["status"]);
+        assert_eq!((code, errors.as_str()), (Code::Done, ""), "{output}");
+        let lines: Vec<&str> = output
+            .lines()
+            .skip_while(|line| !line.starts_with(" runs"))
+            .take(3)
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                " runs       1 live, 1 quiet, 0 ended today",
+                "            session-c  shop  running                           5m  $0.00",
+                "            session-a  shop  quiet since 19:30, closes 20:30  32m  $0.00",
+            ],
+            "{output}"
+        );
+        let (code, output, _) = ran(&daemon, &["status", "--json"]);
+        assert_eq!(code, Code::Done);
+        let value: serde_json::Value = serde_json::from_str(&output).expect("JSON");
+        assert_eq!(value["runs"], live, "the live runs as the daemon gave them");
     }
 
     #[test]
