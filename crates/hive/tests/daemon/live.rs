@@ -60,7 +60,7 @@ fn connect(address: SocketAddr, head: &str) -> TcpStream {
 }
 
 /// A request that the daemon answers whole, and the status and the body of its answer.
-fn ask(daemon: &impl Server, method: &str, target: &str, body: &str) -> (u16, Vec<u8>) {
+pub(super) fn ask(daemon: &impl Server, method: &str, target: &str, body: &str) -> (u16, Vec<u8>) {
     ask_with(daemon, method, target, "", body)
 }
 

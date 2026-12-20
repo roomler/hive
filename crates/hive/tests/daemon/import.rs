@@ -186,7 +186,7 @@ fn made(event: &Value) -> bool {
 
 /// The events of an import as they compare: each as its text says it, but with no id where it is
 /// made, in an order of their own.
-fn compared(events: &[Value]) -> Vec<String> {
+pub(super) fn compared(events: &[Value]) -> Vec<String> {
     let mut compared: Vec<String> = events
         .iter()
         .map(|event| {
@@ -202,7 +202,7 @@ fn compared(events: &[Value]) -> Vec<String> {
 }
 
 /// Hive launched no session, ended none and holds the start of none.
-struct Nothing;
+pub(super) struct Nothing;
 
 impl Known for Nothing {
     fn session(&self, _: &ExternalId) -> Option<Tree> {
@@ -220,7 +220,7 @@ impl Known for Nothing {
 
 /// The node and the person of the home of the daemon, from the run that its ingest opened around
 /// the session of the transcript.
-fn home_of(log: &[Value]) -> (NodeId, PersonId) {
+pub(super) fn home_of(log: &[Value]) -> (NodeId, PersonId) {
     let opened = log
         .iter()
         .find(|event| event["kind"] == "run.started")
