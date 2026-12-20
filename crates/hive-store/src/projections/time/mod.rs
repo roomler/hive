@@ -34,7 +34,10 @@
 //! the reports of a duration in it live in its [`Track`], and a group of runs that folds takes its
 //! sessions with them (`docs/concepts/storage.md`, retention). Every kind of report names a
 //! session, since each sits at the depth of a session or of a turn, so a report is kept with the
-//! session of its envelope, which is the session of the event that it is about.
+//! session of its envelope, which is the session of the event that it is about. Beside the tracks
+//! it keeps, by agent, the sessions whose requests and calls name that agent in their envelopes,
+//! made from the tracks and going with them, so that the time of one agent and what it used read
+//! the sessions in which its events may count and no other.
 
 pub mod split;
 pub mod uses;
@@ -52,6 +55,7 @@ use uuid::Uuid;
 use crate::contract::{Projection, Reads, Stored};
 use crate::log::fold::{Group, Key, Parted};
 use crate::projections::cost::report::{Precedence, precedence};
+use crate::projections::cost::spine::Spine;
 use crate::projections::cost::{Kept, Point};
 
 /// A request, as the projection of time keeps it.
@@ -148,12 +152,51 @@ type Durations = BTreeMap<Uuid, BTreeMap<Precedence, Duration>>;
 pub struct Time {
     /// Each session that a read event names.
     sessions: BTreeMap<SessionId, Track>,
+    /// The sessions whose requests and calls name each agent in their envelopes, with how many of
+    /// them do: with the sessions whose record names the agent, the sessions in which its time may
+    /// count ([`Time::counting`]), so that the time of one agent reads no other session. It is
+    /// made from the tracks alone, and goes with them.
+    named: BTreeMap<AgentId, BTreeMap<SessionId, u64>>,
     /// The duration of each request that a source reported, by the id of the request's event.
     request_durations: Durations,
     /// The duration of each tool call's end that a source reported, by the id of the end's event.
     /// Each report is kept while the session of its envelope stands, and the [`Track`] of that
     /// session names it.
     call_durations: Durations,
+}
+
+/// Counts a request or a call of a session whose envelope names an agent.
+fn name(
+    named: &mut BTreeMap<AgentId, BTreeMap<SessionId, u64>>,
+    agent: Option<AgentId>,
+    session: SessionId,
+) {
+    if let Some(agent) = agent {
+        *named.entry(agent).or_default().entry(session).or_default() += 1;
+    }
+}
+
+/// Takes back a request or a call of a session whose envelope names an agent.
+fn unname(
+    named: &mut BTreeMap<AgentId, BTreeMap<SessionId, u64>>,
+    agent: Option<AgentId>,
+    session: SessionId,
+) {
+    let Some(agent) = agent else {
+        return;
+    };
+    let Some(sessions) = named.get_mut(&agent) else {
+        return;
+    };
+    if let Some(count) = sessions.get_mut(&session) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            sessions.remove(&session);
+        }
+    }
+    if sessions.is_empty() {
+        named.remove(&agent);
+    }
 }
 
 /// The time from one moment to another, nothing where the second is not later.
@@ -388,6 +431,29 @@ impl Time {
         self.sessions.get(&session)
     }
 
+    /// The sessions in which an event may count under an agent, each once and by id, with what the
+    /// projection keeps of each: those whose requests or calls name the agent in their envelopes,
+    /// and those whose record names it (`Spine::sessions_named`), where an event whose envelope
+    /// names no agent whose run started counts. An event of any other session counts under
+    /// another agent (`Spine::counts_under`), so the time of an agent and what it used read these
+    /// and no other.
+    fn counting<'a>(
+        &'a self,
+        spine: &Spine<'_>,
+        agent: AgentId,
+    ) -> Vec<(&'a SessionId, &'a Track)> {
+        let mut sessions: BTreeSet<SessionId> = self
+            .named
+            .get(&agent)
+            .map(|named| named.keys().copied().collect())
+            .unwrap_or_default();
+        sessions.extend(spine.sessions_named(agent).iter().copied());
+        sessions
+            .into_iter()
+            .filter_map(|session| self.sessions.get_key_value(&session))
+            .collect()
+    }
+
     /// Takes a read event of a session: its point, and what it says of a request, a call or an
     /// end.
     fn take(&mut self, event: &Event, id: Uuid, session: SessionId) {
@@ -397,13 +463,14 @@ impl Time {
         track.events.insert(point);
         match &event.data {
             Data::ModelRequestCompleted(_) => {
-                track.requests.insert(
-                    point,
-                    Request {
-                        agent: event.agent,
-                        model: Duration::ZERO,
-                    },
-                );
+                let request = Request {
+                    agent: event.agent,
+                    model: Duration::ZERO,
+                };
+                if let Some(before) = track.requests.insert(point, request) {
+                    unname(&mut self.named, before.agent, session);
+                }
+                name(&mut self.named, event.agent, session);
                 track.retime(point, &self.request_durations);
             }
             Data::ToolCalled(data) => {
@@ -417,7 +484,10 @@ impl Time {
                     (call.agent, call.tool.clone(), call.class.clone()),
                     |used| used.calls += 1,
                 );
-                track.calls.insert(point, call);
+                if let Some(before) = track.calls.insert(point, call) {
+                    unname(&mut self.named, before.agent, session);
+                }
+                name(&mut self.named, event.agent, session);
                 track.unpair_from(event.at, &self.call_durations);
                 track.pair_from(event.at, &self.call_durations);
             }
@@ -552,6 +622,7 @@ impl Time {
         if track.calls.contains_key(&point) || track.ends.contains_key(&point) {
             track.unpair_from(at, &self.call_durations);
             if let Some(call) = track.calls.remove(&point) {
+                unname(&mut self.named, call.agent, session);
                 track.use_tool((call.agent, call.tool, call.class), |used| {
                     used.calls = used.calls.saturating_sub(1);
                 });
@@ -560,6 +631,7 @@ impl Time {
             track.pair_from(at, &self.call_durations);
         }
         if let Some(request) = track.requests.remove(&point) {
+            unname(&mut self.named, request.agent, session);
             track.spend(request.agent, |spent| {
                 spent.model = spent.model.saturating_sub(millis(request.model));
             });
@@ -575,14 +647,23 @@ impl Time {
     /// report of a duration that they name. A report of a forgotten session about an event of a
     /// session that stands is taken back from it as the report would be.
     fn forget_sessions(&mut self, sessions: &BTreeSet<SessionId>) {
-        let gone: Vec<Track> = sessions
+        let gone: Vec<(SessionId, Track)> = sessions
             .iter()
-            .filter_map(|session| self.sessions.remove(session))
+            .filter_map(|session| Some((*session, self.sessions.remove(session)?)))
             .collect();
-        for track in &gone {
+        for (session, track) in &gone {
+            let agents = track.requests.values().map(|request| request.agent);
+            for agent in agents.chain(track.calls.values().map(|call| call.agent)) {
+                unname(&mut self.named, agent, *session);
+            }
+        }
+        for (_, track) in &gone {
             for (id, (family, about)) in &track.abouts {
                 let (id, about) = (*id, *about);
-                if gone.iter().any(|track| track.homes.contains_key(&about)) {
+                if gone
+                    .iter()
+                    .any(|(_, track)| track.homes.contains_key(&about))
+                {
                     let durations = match family {
                         Family::Request => &mut self.request_durations,
                         Family::Call => &mut self.call_durations,
@@ -635,7 +716,8 @@ impl Parted for Time {
     }
 
     /// Whether it holds a session. It keeps nothing by a run, an agent or a harness id of its own:
-    /// the time of an agent lives in its sessions.
+    /// the time of an agent lives in its sessions, and the sessions that name an agent go with
+    /// them.
     fn holds(&self, key: &Key) -> bool {
         match key {
             Key::Session(session) => self.sessions.contains_key(session),
@@ -680,9 +762,34 @@ impl Projection for Time {
 
     fn reset(&mut self) {
         self.sessions.clear();
+        self.named.clear();
         self.request_durations.clear();
         self.call_durations.clear();
     }
+}
+
+// The tracks of sessions that a reading of the time of an agent, or of what it used, visits,
+// counted for the tests alone, which hold that such a reading of one agent visits the sessions in
+// which its events may count and no other.
+#[cfg(test)]
+thread_local! {
+    static VISITED: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// Counts a track visited, for the tests.
+#[cfg(test)]
+fn visited() {
+    VISITED.with(|visited| visited.set(visited.get() + 1));
+}
+
+/// Counts nothing outside the tests.
+#[cfg(not(test))]
+fn visited() {}
+
+/// The tracks that the readings of this thread visited since the last call, for the tests.
+#[cfg(test)]
+fn tracks_visited() -> u64 {
+    VISITED.with(|visited| visited.replace(0))
 }
 
 #[cfg(test)]
@@ -1017,6 +1124,52 @@ mod tests {
         pub(super) fn run_ended(&mut self, second: u64, run: RunId, outcome: RunOutcome) {
             let data = run::Ended { outcome };
             self.push(second, (run, None, None), Source::Hive, data.into());
+        }
+
+        /// A session started by hand that states the id of its harness, with the run and the
+        /// agent that the ingest opens around it, under the ids derived from it. It gives the
+        /// place of the session and the point of its start.
+        pub(super) fn by_hand(&mut self, second: u64, harness_id: &str) -> (Place, Point) {
+            let harness: HarnessName = "claude-code".parse().expect("a name");
+            let id = external(harness_id);
+            let session = SessionId::derived(&harness, None, &id);
+            let (run, agent) = (RunId::derived(session), AgentId::derived(session));
+            self.run(second, run);
+            self.agent(second, (run, agent), None, "root", Hosting::OwnSession);
+            let data = session::Started {
+                harness,
+                workspace: WorkspaceId::new(time(0), random(8, 1)),
+                harness_id: Some(id),
+            };
+            let tree = (run, Some(agent), Some(session));
+            let start = self.push(second, tree, Source::Hook, data.into());
+            (
+                Place {
+                    run,
+                    agent,
+                    session,
+                },
+                start,
+            )
+        }
+
+        /// The report of the hook that the session of a place, whose start is at a point,
+        /// resumed the earlier session whose harness states an id.
+        pub(super) fn resumes(&mut self, second: u64, place: Place, start: Point, earlier: &str) {
+            let data = session::Reported {
+                about: event_id(start),
+                on: session::ReportOn::Started {
+                    model: None,
+                    effort: None,
+                    account: None,
+                    derived_from: Some(vec![session::Derivation {
+                        how: session::DerivedHow::Resumed,
+                        session: external(earlier),
+                    }]),
+                },
+            };
+            let tree = (place.run, Some(place.agent), Some(place.session));
+            self.push(second, tree, Source::Hook, data.into());
         }
     }
 

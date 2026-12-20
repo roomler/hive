@@ -14,7 +14,7 @@
 use hive_core::id::{AgentId, RunId, SessionId};
 use hive_core::time::{Duration, Timestamp};
 
-use super::{Time, between, duration};
+use super::{Time, between, duration, visited};
 use crate::projections::cost::spine::Spine;
 
 /// An agent's time (`AgentTime` of the API).
@@ -47,7 +47,9 @@ pub fn waiting(total: Duration, model: Duration, tools: Duration) -> Duration {
 }
 
 impl Time {
-    /// The time of an agent at `at`, where its run started.
+    /// The time of an agent at `at`, where its run started. It reads the sessions in which an
+    /// event may count under the agent (`Time::counting`) and no other, so the time of each
+    /// agent of a list costs what its own sessions hold.
     pub fn agent(&self, spine: &Spine<'_>, agent: AgentId, at: Timestamp) -> Option<Split> {
         spine.agent(agent)?;
         let Some(total) = total(spine, agent, at) else {
@@ -59,7 +61,8 @@ impl Time {
             });
         };
         let (mut model, mut tools) = (0_u128, 0_u128);
-        for (session, track) in &self.sessions {
+        for (session, track) in self.counting(spine, agent) {
+            visited();
             let Some(counted) = spine.session(*session) else {
                 continue;
             };
@@ -94,8 +97,11 @@ impl Time {
     /// its sessions (`Spine::quiet_since`), so its duration stops there once each of its sessions
     /// has ended, whether the close an hour later has been written or not. Its agent time is the
     /// sum of the totals of its agents, each to its own end.
+    ///
+    /// The run is looked up by its id (`Spine::run`), so the time of each run of a list costs
+    /// what that run holds, whatever the number of runs.
     pub fn run(&self, spine: &Spine<'_>, run: RunId, at: Timestamp) -> Option<RunTime> {
-        let run = spine.runs().into_iter().find(|known| known.id == run)?;
+        let run = spine.run(run)?;
         let until = spine
             .quiet_since(run.id)
             .unwrap_or_else(|| run.end.as_ref().map_or(at, |end| end.at));
@@ -136,12 +142,15 @@ fn total(spine: &Spine<'_>, agent: AgentId, at: Timestamp) -> Option<Duration> {
 mod tests {
     use hive_core::event::Source;
     use hive_core::event::tool::{ToolClass, ToolOutcome};
+    use hive_core::id::RANDOM_BYTES;
     use hive_core::spine::{Hosting, RunOutcome};
 
     use super::*;
+    use crate::projections::cost::spine::runs_read;
     use crate::projections::time::tests::{
         Log, Place, agent_id, rebuilt, run_id, seconds, session_id, time,
     };
+    use crate::projections::time::tracks_visited;
 
     #[test]
     fn waiting_is_nothing_where_the_parts_pass_the_total() {
@@ -396,6 +405,212 @@ mod tests {
                 .map(|run| run.duration),
             Some(seconds(300)),
             "its duration reads to the stop"
+        );
+    }
+
+    /// The runs of the log of the test of what a list costs: enough that a reading of every run
+    /// that read every other run for each would cost a hundred times what the bound allows.
+    const LISTED: u16 = 300;
+
+    /// Ten bytes for an id of the list: its kind, and its number in bytes that neither the version
+    /// nor the variant of the id takes, so that every number of the list makes an id of its own.
+    fn listed(of: u8, number: u16) -> [u8; RANDOM_BYTES] {
+        let mut random = [0; RANDOM_BYTES];
+        random[0] = of;
+        random[3..5].copy_from_slice(&number.to_be_bytes());
+        random
+    }
+
+    /// The cost of a list of runs, as the view of each run reads it: the time of each run of a large
+    /// log, of each of its agents and what each used, reads that run, the sessions in which the
+    /// agent's events count, and nothing of the other runs and sessions. The work is counted, the
+    /// records of runs that the spine gives out and the tracks of sessions visited, so the bound
+    /// holds on every machine. A reading that collected and sorted every run for each run, as the
+    /// soak of the night found when a list of a hundred runs held the daemon for minutes, or that
+    /// walked every session for each agent, reads the square of the runs.
+    #[test]
+    fn the_time_of_each_run_of_a_list_reads_that_run_and_no_other() {
+        let mut log = Log::new();
+        for number in 0..LISTED {
+            let second = u64::from(number) * 10;
+            let run = RunId::new(time(0), listed(1, number));
+            let (coordinator, worker) = (
+                AgentId::new(time(0), listed(2, 2 * number)),
+                AgentId::new(time(0), listed(2, 2 * number + 1)),
+            );
+            let of_coordinator = Place {
+                run,
+                agent: coordinator,
+                session: SessionId::new(time(0), listed(3, number)),
+            };
+            let of_worker = Place {
+                agent: worker,
+                ..of_coordinator
+            };
+            log.run(second, run);
+            log.agent(
+                second,
+                (run, coordinator),
+                None,
+                "coordinator",
+                Hosting::OwnSession,
+            );
+            log.session(second, of_coordinator);
+            log.request(second + 1, of_coordinator);
+            log.agent(
+                second + 2,
+                (run, worker),
+                Some(coordinator),
+                "explore",
+                Hosting::InSession,
+            );
+            log.request(second + 3, of_worker);
+            log.called(second + 4, of_worker, (None, "Read"), Some(ToolClass::Read));
+            log.call_ended(second + 6, of_worker, (None, "Read"), ToolOutcome::Ok);
+            log.ended(second + 8, of_coordinator);
+            log.finished(second + 8, (run, coordinator));
+            log.run_ended(second + 8, run, RunOutcome::Met);
+        }
+        let (projection, tree) = rebuilt(&log.texts);
+        let spine = Spine::of(&tree);
+        let at = time(u64::from(LISTED) * 10);
+        let runs = spine.runs();
+        assert_eq!(runs.len(), usize::from(LISTED), "every run is listed");
+        runs_read();
+        tracks_visited();
+        for run in &runs {
+            assert_eq!(
+                projection.run(&spine, run.id, at),
+                Some(RunTime {
+                    duration: seconds(8),
+                    agent_time: seconds(14),
+                }),
+                "each run took eight seconds, its coordinator eight and its worker six"
+            );
+            for agent in spine.agents_of(run.id) {
+                let split = projection.agent(&spine, agent.id, at).expect("a time");
+                let used = projection.uses(&spine, agent.id, at);
+                assert_eq!(
+                    (split.model, split.tools, used.len()),
+                    if agent.parent.is_none() {
+                        (seconds(1), Duration::ZERO, 0)
+                    } else {
+                        (seconds(2), seconds(2), 1)
+                    },
+                    "each agent counts its own request and call, in its own session or in its host's"
+                );
+            }
+        }
+        let listed = u64::from(LISTED);
+        assert_eq!(
+            (runs_read(), tracks_visited()),
+            (listed, 4 * listed),
+            "the time of each run reads that run alone, and the time of each agent and what it used visit the one session that its events count in: Time::run in crates/hive-store/src/projections/time/split.rs, Spine::run in crates/hive-store/src/projections/cost/spine.rs, Time::counting in crates/hive-store/src/projections/time/mod.rs"
+        );
+    }
+
+    /// A request and a call whose envelope names an agent whose run never started count under
+    /// the agent that the record of their session names: the time of that agent and what it used
+    /// read the sessions that its record names, beside those whose events name it.
+    #[test]
+    fn an_event_whose_envelope_names_no_started_agent_counts_under_the_agent_of_its_session() {
+        let mut log = Log::new();
+        let (run, agent) = (run_id(1), agent_id(1));
+        let place = Place {
+            run,
+            agent,
+            session: session_id(1),
+        };
+        let unstarted = Place {
+            agent: agent_id(9),
+            ..place
+        };
+        log.run(0, run);
+        log.agent(0, (run, agent), None, "coordinator", Hosting::OwnSession);
+        log.session(0, place);
+        log.request(3, unstarted);
+        log.called(4, unstarted, (None, "Read"), Some(ToolClass::Read));
+        log.call_ended(6, unstarted, (None, "Read"), ToolOutcome::Ok);
+        let (projection, tree) = rebuilt(&log.texts);
+        let spine = Spine::of(&tree);
+        let split = projection.agent(&spine, agent, time(10)).expect("a time");
+        let used = projection.uses(&spine, agent, time(10));
+        assert_eq!(
+            (split.model, split.tools, used.len()),
+            (seconds(3), seconds(2), 1),
+            "the request and the call count under the agent of their session: Time::counting and Spine::sessions_named in crates/hive-store/src/projections/cost/spine.rs"
+        );
+    }
+
+    /// A call that is the only event of a hosted agent in the session of its host counts under
+    /// that agent: the record of the session names the host, so the call alone brings the session
+    /// to the time of the agent and to what it used.
+    #[test]
+    fn a_call_that_is_the_only_event_of_an_agent_in_a_session_counts_under_it() {
+        let mut log = Log::new();
+        let run = run_id(1);
+        let (host, worker) = (agent_id(1), agent_id(2));
+        let of_host = Place {
+            run,
+            agent: host,
+            session: session_id(1),
+        };
+        let of_worker = Place {
+            agent: worker,
+            ..of_host
+        };
+        log.run(0, run);
+        log.agent(0, (run, host), None, "coordinator", Hosting::OwnSession);
+        log.session(0, of_host);
+        log.agent(2, (run, worker), Some(host), "explore", Hosting::InSession);
+        log.called(4, of_worker, (None, "Read"), Some(ToolClass::Read));
+        log.call_ended(7, of_worker, (None, "Read"), ToolOutcome::Ok);
+        let (projection, tree) = rebuilt(&log.texts);
+        let spine = Spine::of(&tree);
+        let split = projection.agent(&spine, worker, time(10)).expect("a time");
+        let used = projection.uses(&spine, worker, time(10));
+        assert_eq!(
+            (split.model, split.tools, used.len()),
+            (Duration::ZERO, seconds(3), 1),
+            "the call counts under the worker that its envelope names: the index of Time::counting in crates/hive-store/src/projections/time/mod.rs"
+        );
+        let of_host = projection.agent(&spine, host, time(10)).expect("a time");
+        assert_eq!(
+            of_host.tools,
+            Duration::ZERO,
+            "the call of the worker counts under the worker alone"
+        );
+    }
+
+    /// A run that another absorbed has no time of its own: the session that Hive opened it around
+    /// resumed an earlier session, so the run stands in the run of that session, and the list of
+    /// runs leaves it out. Its id gives `None`, and not the run that absorbed it.
+    #[test]
+    fn a_run_that_another_absorbed_has_no_time_of_its_own() {
+        let mut log = Log::new();
+        let (first, _) = log.by_hand(0, "first");
+        let (second, start) = log.by_hand(10, "second");
+        log.resumes(11, second, start, "first");
+        let (projection, tree) = rebuilt(&log.texts);
+        let spine = Spine::of(&tree);
+        let listed: Vec<RunId> = spine.runs().iter().map(|run| run.id).collect();
+        assert_eq!(listed, [first.run], "the absorbed run is not listed");
+        assert!(
+            spine.run(second.run).is_none(),
+            "an absorbed id gives no run: Spine::run in crates/hive-store/src/projections/cost/spine.rs"
+        );
+        assert_eq!(
+            projection.run(&spine, second.run, time(20)),
+            None,
+            "an absorbed run has no time of its own"
+        );
+        assert_eq!(
+            projection.run(&spine, first.run, time(20)),
+            Some(RunTime {
+                duration: seconds(20),
+                agent_time: seconds(20),
+            }),
+            "the run that absorbed it reads from its own start"
         );
     }
 }

@@ -21,7 +21,9 @@
 //! The counts of a card are those of the test kit (`golden/standing.rs` of `hive-testkit`): of the
 //! tasks of a run, or of the tasks that an agent owns, every task but the dropped ones, and done of
 //! them those that are done, and nothing where there is none ([`Tasks::progress`],
-//! [`Tasks::progress_of`]).
+//! [`Tasks::progress_of`]). The projection keeps the tasks of each run and the tasks of each owner
+//! beside its facts, made again from the facts of a task each time they change, so that the counts
+//! of one card read the tasks of that card and no other.
 //!
 //! The ticks of the items of a checklist are not read: they are of the tasks that Hive keeps, which
 //! a later block adds, so the checklist of a record holds each item with no check. An event of
@@ -31,7 +33,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hive_core::event::{Data, ReadEvent, task};
 use hive_core::id::{AgentId, ExternalId, RunId, SessionId};
@@ -122,6 +124,24 @@ struct Facts {
 }
 
 impl Facts {
+    /// The run of the task: of its creation, or of its earliest change where none came.
+    fn run(&self) -> Option<RunId> {
+        self.made.as_ref().map_or_else(
+            || self.first_change.as_ref().and_then(|change| change.run),
+            |made| made.run,
+        )
+    }
+
+    /// The status of the task and the agent that owns it: of its latest change, or `todo` and the
+    /// owner of its creation where none came.
+    fn standing(&self) -> (TaskStatus, Option<AgentId>) {
+        match (&self.last_change, &self.made) {
+            (Some(change), _) => (change.status, change.owner),
+            (None, Some(made)) => (TaskStatus::Todo, made.data.owner),
+            (None, None) => (TaskStatus::Todo, None),
+        }
+    }
+
     /// The task as these facts give it, where they hold an event of it.
     fn state(&self, id: TaskId) -> Option<TaskState> {
         let first = match (&self.made, &self.first_change) {
@@ -137,15 +157,8 @@ impl Facts {
         .flatten()
         .max()
         .unwrap_or(first);
-        let run = self.made.as_ref().map_or_else(
-            || self.first_change.as_ref().and_then(|change| change.run),
-            |made| made.run,
-        );
-        let (status, owner) = match (&self.last_change, &self.made) {
-            (Some(change), _) => (change.status, change.owner),
-            (None, Some(made)) => (TaskStatus::Todo, made.data.owner),
-            (None, None) => (TaskStatus::Todo, None),
-        };
+        let run = self.run();
+        let (status, owner) = self.standing();
         let harness_id = self
             .made
             .as_ref()
@@ -194,22 +207,58 @@ impl Facts {
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Tasks {
     tasks: BTreeMap<TaskId, Facts>,
+    /// The tasks of each run, by the run that their facts give them ([`Facts::run`]).
+    of_run: BTreeMap<RunId, BTreeSet<TaskId>>,
+    /// The tasks that each agent owns, by their facts ([`Facts::standing`]).
+    of_owner: BTreeMap<AgentId, BTreeSet<TaskId>>,
 }
 
 impl Tasks {
     /// Every task that the projection holds, each with its state.
     fn states(&self) -> impl Iterator<Item = TaskState> + '_ {
-        self.tasks.iter().filter_map(|(id, facts)| facts.state(*id))
+        self.tasks
+            .iter()
+            .inspect(|_| read())
+            .filter_map(|(id, facts)| facts.state(*id))
+    }
+
+    /// The statuses of some tasks that the projection holds, by their ids.
+    fn statuses<'a>(
+        &'a self,
+        ids: Option<&'a BTreeSet<TaskId>>,
+    ) -> impl Iterator<Item = TaskStatus> + 'a {
+        ids.into_iter()
+            .flatten()
+            .filter_map(|id| self.tasks.get(id))
+            .inspect(|_| read())
+            .map(|facts| facts.standing().0)
     }
 
     /// The counts of the tasks of a run, or `None` where it has none.
     pub fn progress(&self, run: RunId) -> Option<Progress> {
-        counted(self.states().filter(|task| task.run == Some(run)))
+        counted(self.statuses(self.of_run.get(&run)))
     }
 
     /// The counts of the tasks that an agent owns, or `None` where it owns none.
     pub fn progress_of(&self, agent: AgentId) -> Option<Progress> {
-        counted(self.states().filter(|task| task.owner == Some(agent)))
+        counted(self.statuses(self.of_owner.get(&agent)))
+    }
+
+    /// Files a task again under its run and its owner, from where its facts filed it before they
+    /// changed.
+    fn file(&mut self, id: TaskId, before: (Option<RunId>, Option<AgentId>)) {
+        let after = self
+            .tasks
+            .get(&id)
+            .map_or((None, None), |facts| (facts.run(), facts.standing().1));
+        if after.0 != before.0 {
+            unfile(&mut self.of_run, before.0, id);
+            refile(&mut self.of_run, after.0, id);
+        }
+        if after.1 != before.1 {
+            unfile(&mut self.of_owner, before.1, id);
+            refile(&mut self.of_owner, after.1, id);
+        }
     }
 
     /// The tasks that the narrowing holds, in the order of the time of their creation, or of their
@@ -237,14 +286,14 @@ impl Tasks {
 }
 
 /// The counts of some tasks, or `None` where there are none.
-fn counted(tasks: impl Iterator<Item = TaskState>) -> Option<Progress> {
+fn counted(statuses: impl Iterator<Item = TaskStatus>) -> Option<Progress> {
     let mut progress: Option<Progress> = None;
-    for task in tasks {
+    for status in statuses {
         let entry = progress.get_or_insert(Progress { done: 0, of: 0 });
-        if task.status != TaskStatus::Dropped {
+        if status != TaskStatus::Dropped {
             entry.of = entry.of.saturating_add(1);
         }
-        if task.status == TaskStatus::Done {
+        if status == TaskStatus::Done {
             entry.done = entry.done.saturating_add(1);
         }
     }
@@ -269,6 +318,15 @@ impl Projection for Tasks {
             return;
         };
         let at = (event.at, stored.event.id());
+        let id = match &event.data {
+            Data::TaskCreated(created) => created.id,
+            Data::TaskUpdated(updated) => updated.task,
+            _ => return,
+        };
+        let before = self
+            .tasks
+            .get(&id)
+            .map_or((None, None), |facts| (facts.run(), facts.standing().1));
         match &event.data {
             Data::TaskCreated(created) => {
                 let facts = self.tasks.entry(created.id).or_default();
@@ -307,9 +365,55 @@ impl Projection for Tasks {
             }
             _ => {}
         }
+        self.file(id, before);
     }
 
     fn reset(&mut self) {
         self.tasks.clear();
+        self.of_run.clear();
+        self.of_owner.clear();
     }
+}
+
+/// Takes a task out of the tasks filed under a key.
+fn unfile<K: Ord>(filed: &mut BTreeMap<K, BTreeSet<TaskId>>, key: Option<K>, id: TaskId) {
+    let Some(key) = key else {
+        return;
+    };
+    if let Some(ids) = filed.get_mut(&key) {
+        ids.remove(&id);
+        if ids.is_empty() {
+            filed.remove(&key);
+        }
+    }
+}
+
+/// Files a task under a key.
+fn refile<K: Ord>(filed: &mut BTreeMap<K, BTreeSet<TaskId>>, key: Option<K>, id: TaskId) {
+    if let Some(key) = key {
+        filed.entry(key).or_default().insert(id);
+    }
+}
+
+// The facts of tasks that the counts of a card read, counted for the tests alone, which hold that
+// the counts of one run or one agent read the tasks of that card and no other.
+#[cfg(test)]
+thread_local! {
+    static READ: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// Counts the facts of a task read, for the tests.
+#[cfg(test)]
+fn read() {
+    READ.with(|read| read.set(read.get() + 1));
+}
+
+/// Counts nothing outside the tests.
+#[cfg(not(test))]
+fn read() {}
+
+/// The facts of tasks that the counts of this thread read since the last call, for the tests.
+#[cfg(test)]
+fn tasks_read() -> u64 {
+    READ.with(|read| read.replace(0))
 }
