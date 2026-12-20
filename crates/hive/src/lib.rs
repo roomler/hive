@@ -13,3 +13,4 @@ pub mod scheduler;
 pub mod selftest;
 pub mod setup;
 pub mod update;
+pub mod vault;
