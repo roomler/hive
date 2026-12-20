@@ -26,7 +26,10 @@
 //! (`409 command_conflict` of the contract), and runs nothing. An id whose job wrote and whose
 //! write was then not kept is forgotten, so that the client that sends it again is answered anew.
 //! The ledger is held in the memory of the daemon: a daemon that starts again knows no id from
-//! before its start.
+//! before its start. Of what a command sent it keeps only what it needs to tell the same command
+//! from another, the SHA-256 of its path and body ([`Sent`]), which the hub takes of the request
+//! in place, with no copy of the body: a body may hold a secret, as the token of a grant that a use
+//! of a secret sends, and no copy of it stays in memory for the hours of the ledger.
 //!
 //! # A part that writes
 //!
@@ -88,6 +91,7 @@ use hive_core::clock::Clock;
 use hive_core::event::{Data, EventId, Source};
 use hive_core::time::Timestamp;
 use hive_store::contract::{Position, Projection, Reader, Store, StoreError, Writer, catch_up};
+use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 
 use super::hub::{Hub, NotWritten};
@@ -226,11 +230,28 @@ pub(crate) struct Ledger {
     order: VecDeque<(Timestamp, AnyUuid)>,
 }
 
-/// One command of the ledger: its path and body, what it decided, and when it was handed.
+/// One command of the ledger: the digest of its path and body, what it decided, and when it was
+/// handed.
 struct Kept {
-    asked: Vec<u8>,
+    sent: Sent,
     decided: Decided,
     at: Timestamp,
+}
+
+/// What a command sent, as the ledger keeps it (the module doc): the SHA-256 of its path, a line
+/// feed and its body, which tells the same command from another and gives nothing of the body back.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Sent([u8; 32]);
+
+impl Sent {
+    /// The digest of the command sent to `path` with `body`, taken of both in place.
+    pub(crate) fn of(path: &str, body: &[u8]) -> Self {
+        let mut digest = Sha256::new();
+        digest.update(path.as_bytes());
+        digest.update(b"\n");
+        digest.update(body);
+        Self(digest.finalize().into())
+    }
 }
 
 /// What the ledger knows of a command.
@@ -250,9 +271,9 @@ fn kept_millis() -> u64 {
 }
 
 impl Ledger {
-    /// What the ledger knows of the command `id`, sent with `asked` at `at`, once it forgot each
+    /// What the ledger knows of the command `id`, which sent `sent` at `at`, once it forgot each
     /// command handed [`KEPT_HOURS`] or more before `at`.
-    pub(crate) fn find(&mut self, id: AnyUuid, asked: &[u8], at: Timestamp) -> Found {
+    pub(crate) fn find(&mut self, id: AnyUuid, sent: Sent, at: Timestamp) -> Found {
         while let Some(&(handed, first)) = self.order.front() {
             if at
                 .since(handed)
@@ -267,14 +288,14 @@ impl Ledger {
         }
         match self.kept.get(&id) {
             None => Found::New,
-            Some(kept) if kept.asked == asked => Found::Again(kept.decided.clone()),
+            Some(kept) if kept.sent == sent => Found::Again(kept.decided.clone()),
             Some(_) => Found::Conflict,
         }
     }
 
-    /// Keeps what the command `id`, sent with `asked` and handed at `at`, decided.
-    pub(crate) fn keep(&mut self, id: AnyUuid, asked: Vec<u8>, decided: Decided, at: Timestamp) {
-        self.kept.insert(id, Kept { asked, decided, at });
+    /// Keeps what the command `id`, which sent `sent` and was handed at `at`, decided.
+    pub(crate) fn keep(&mut self, id: AnyUuid, sent: Sent, decided: Decided, at: Timestamp) {
+        self.kept.insert(id, Kept { sent, decided, at });
         self.order.push_back((at, id));
     }
 
@@ -426,10 +447,13 @@ impl Flight {
     ) {
         let mut watch = self.watch();
         loop {
+            // What the watch holds is marked as read before the stop is asked, so that a stop that
+            // begins between the two wakes the wait below and is found at the next look.
+            let aloft = *watch.borrow_and_update();
             if stops() {
                 return;
             }
-            let looked = match waits(&watch.borrow_and_update(), clock.now()) {
+            let looked = match waits(&aloft, clock.now()) {
                 Waits::Nothing => return,
                 Waits::Answers => None,
                 Waits::Quiet(rest) => Some(rest),

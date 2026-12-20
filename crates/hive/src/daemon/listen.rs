@@ -10106,4 +10106,72 @@ mod tests {
         drop(aloft);
         running.stop().expect("the keeper stops");
     }
+
+    /// The stop of the serving begins the stop of the parts ([`stop_begins`]), which wakes a body
+    /// of telemetry that gives way: a body posted while a job of the hub is in flight, which it
+    /// waits for, is handed in its parts once the daemon is asked to stop, while that job is still
+    /// in flight, and answered within the grace of the stop. A stop that only ended the live
+    /// streams would leave the body asleep past the grace, which is shorter than its bound of
+    /// giving way, and the daemon would end with the body unanswered.
+    #[test]
+    fn the_stop_of_the_serving_wakes_a_body_of_telemetry_that_gives_way() {
+        assert!(
+            Bounds::DAEMON.grace < GIVES_WAY_MOST,
+            "only a body that the stop woke is answered within the grace"
+        );
+        let home = TestHome::new("stop-wakes-a-body").expect("a home of the test");
+        let started = started(&home);
+        let file = read_api_file(home.folder()).expect("api.json is written at the start");
+        let port = started.port;
+        let (flight, notes) = {
+            let mut hub = started.hub.lock().unwrap_or_else(PoisonError::into_inner);
+            let flight = hub.flight();
+            let notes = Notes::default();
+            hub.receiving(Arc::new(Parted {
+                notes: Arc::clone(&notes),
+                flight: Arc::clone(&flight),
+                held: Arc::default(),
+            }));
+            (flight, notes)
+        };
+        let noted = || notes.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        // A job of the hub that the writer holds, as a hook in flight, through the stop.
+        let aloft = flight.flying(long_ago());
+        let (stop, served) = serving(started);
+        let token = file.token.as_str().to_owned();
+        let posting = thread::spawn(move || {
+            let mut stream = connected(port);
+            stream.set_write_timeout(Some(WAIT)).expect("a timeout");
+            let body = b"one\ntwo";
+            stream
+                .write_all(
+                    format!(
+                        "POST /telemetry/claude-code/v1/logs HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .and_then(|()| stream.write_all(body))
+                .expect("the body is written");
+            read_answer(&next_answer(&stream)).map(|answered| answered.status)
+        });
+        assert!(
+            comes(|| flight.watching() > 0),
+            "the body gives way to the job of the hub before its first part"
+        );
+        assert!(noted().is_empty(), "no part is handed before the stop");
+        let _ = stop.send(());
+        let status = posting.join().ok().flatten();
+        assert_eq!(
+            status,
+            Some(200),
+            "the body is answered once its parts are kept, within the grace of the stop"
+        );
+        assert_eq!(noted(), [b"one".to_vec(), b"two".to_vec()]);
+        served
+            .recv_timeout(WAIT)
+            .expect("the serving ends")
+            .expect("the serving ends well");
+        drop(aloft);
+    }
 }

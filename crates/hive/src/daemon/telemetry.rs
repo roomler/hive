@@ -452,20 +452,28 @@ pub fn busy(busy: Busy) -> Answer {
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, PoisonError, mpsc};
     use std::time::Duration;
 
     use hive_adapter::{Adapter, Input, Tree as SessionTree};
+    use hive_api::contract::door::{Door, Token};
     use hive_api::contract::error::ErrorCode;
+    use hive_api::server::InstallationFacts;
     use hive_claude::adapter::ClaudeCode;
+    use hive_core::actor::Actor;
+    use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
     use hive_core::event::Source;
-    use hive_core::id::ExternalId;
-    use hive_store::contract::StoreError;
+    use hive_core::id::{ExternalId, NodeId, PersonId, ProjectId};
+    use hive_core::time::Timestamp;
+    use hive_store::contract::{MemoryStore, StoreError, StoreId};
+    use hive_store::ingest::{Home, Ingest};
     use hive_store::sqlite::Durability;
 
     use super::*;
-    use crate::daemon::hub::testing::{Hubbed, code, hub_with};
-    use crate::daemon::hub::{Given, Hub, Request, Served, Waiting};
+    use crate::daemon::diagnostics::Diagnostics;
+    use crate::daemon::hub::testing::{Hubbed, ReadsFail, code, hub_with};
+    use crate::daemon::hub::{Given, Hub, Parts, Request, Served, Waiting};
     use crate::daemon::keep::testing::Holding;
     use crate::daemon::keep::{InMemory, Keeper as _};
 
@@ -1118,5 +1126,113 @@ mod tests {
                 "{case}: the body goes whole"
             );
         }
+    }
+
+    /// A receiver of the tests that reads a body as [`AsHook`] does, and has the hub say
+    /// [`ONCE`] once for the life of the daemon, as the receiver of Claude Code has it say that
+    /// requests of a word that the adapter does not know came.
+    struct SaysOnce;
+
+    /// The line that [`SaysOnce`] has the hub say once.
+    const ONCE: &str = "hive daemon: a line of the test, said once";
+
+    impl Receiver for SaysOnce {
+        fn harness(&self) -> &str {
+            HARNESS
+        }
+
+        fn takes(&self, signal: Signal, content_type: &str) -> Result<(), NotReceived> {
+            AsHook.takes(signal, content_type)
+        }
+
+        fn receive(&self, body: &[u8], cx: &Cx<'_>) -> Result<Received, NotReceived> {
+            let mut received = AsHook.receive(body, cx)?;
+            received.said_once.push(ONCE.to_owned());
+            Ok(received)
+        }
+    }
+
+    /// A body whose ingest fails, as where the append of its batch fails, does not use up the line
+    /// that the hub says once (the module doc, Claude Code): the hub says it once a job that holds
+    /// it is kept, so the body that is taken after the failed one says it, and a later one does
+    /// not say it again.
+    #[test]
+    fn a_failed_ingest_does_not_use_up_the_line_said_once() {
+        let at = Timestamp::from_unix_millis(1_893_484_800_000).expect("a time");
+        let clock = Arc::new(SimulatedClock::new(at));
+        let entropy = Arc::new(SeededEntropy::new(7));
+        let made = || draw(clock.as_ref(), entropy.as_ref()).expect("seeded entropy draws");
+        let (node, person, unfiled) = (
+            made().id(NodeId::new),
+            made().id(PersonId::new),
+            made().id(ProjectId::new),
+        );
+        let store = MemoryStore::new(StoreId::new(made()));
+        let key = Token::from_bytes([7; 32]);
+        let token = format!("Bearer {}", key.as_str());
+        let appends_fail = Arc::new(AtomicUsize::new(0));
+        let (diagnostics, said) = Diagnostics::new();
+        let mut hub = Hub::with(
+            Parts {
+                store: ReadsFail {
+                    store,
+                    fails: Arc::default(),
+                    appends_fail: Arc::clone(&appends_fail),
+                },
+                ingest: Ingest::new(Home {
+                    node,
+                    person,
+                    unfiled,
+                }),
+                adapters: vec![Arc::new(ClaudeCode::observing())],
+                door: Door::new(
+                    crate::daemon::hub::testing::PORT,
+                    key.clone(),
+                    Actor::Person { person },
+                    Vec::new(),
+                ),
+                installation: InstallationFacts {
+                    node,
+                    person,
+                    zone: "UTC".to_owned(),
+                },
+                clock,
+                entropy,
+                diagnostics,
+            },
+            Given {
+                token: Some(key),
+                ..Given::default()
+            },
+        );
+        hub.receiving(Arc::new(SaysOnce));
+        let host = format!("127.0.0.1:{}", crate::daemon::hub::testing::PORT);
+        let mut post = |body: &[u8]| {
+            hub.handle(&Request {
+                method: "POST",
+                path: &format!("/telemetry/{HARNESS}/v1/logs"),
+                query: "",
+                headers: &[("Host", &host), ("Authorization", &token), JSON],
+                body,
+            })
+        };
+        appends_fail.store(1, Ordering::SeqCst);
+        let failed = post(&logs(0));
+        assert_ne!(failed.status, 200, "the ingest of the first body fails");
+        assert!(
+            !said.taken().contains(ONCE),
+            "a body whose ingest failed says nothing once"
+        );
+        assert_eq!(post(&logs(0)).status, 200, "the same body is taken again");
+        assert_eq!(
+            said.taken().matches(ONCE).count(),
+            1,
+            "the body that is kept says the line"
+        );
+        assert_eq!(post(&logs(1)).status, 200);
+        assert!(
+            !said.taken().contains(ONCE),
+            "a later body does not say it again"
+        );
     }
 }
