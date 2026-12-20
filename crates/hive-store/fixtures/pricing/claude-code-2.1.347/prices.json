@@ -1,0 +1,17 @@
+{"as_of":"2026-12-09T00:00:00.000Z","neutral":[{"name":"service_tier","setting":"standard"},{"name":"speed","setting":"standard"}],"tokens":[
+{"model":"claude-haiku-5-5","class":{"kind":"input"},"conditions":[],"prompt_above":null,"from":"2026-12-09T00:00:00.000Z","per_million":100000},
+{"model":"claude-haiku-5-5","class":{"kind":"output"},"conditions":[],"prompt_above":null,"from":"2026-12-09T00:00:00.000Z","per_million":500000},
+{"model":"claude-haiku-5-5","class":{"kind":"cache_read"},"conditions":[],"prompt_above":null,"from":"2026-12-09T00:00:00.000Z","per_million":10000},
+{"model":"claude-haiku-5-5","class":{"kind":"cache_write","lifetime":300000},"conditions":[],"prompt_above":null,"from":"2026-12-09T00:00:00.000Z","per_million":125000},
+{"model":"claude-haiku-5-5","class":{"kind":"cache_write","lifetime":3600000},"conditions":[],"prompt_above":null,"from":"2026-12-09T00:00:00.000Z","per_million":200000},
+{"model":"claude-opus-5-5","class":{"kind":"input"},"conditions":[],"prompt_above":null,"from":"2026-12-09T00:00:00.000Z","per_million":4000000},
+{"model":"claude-opus-5-5","class":{"kind":"output"},"conditions":[],"prompt_above":null,"from":"2026-12-09T00:00:00.000Z","per_million":20000000},
+{"model":"claude-opus-5-5","class":{"kind":"cache_read"},"conditions":[],"prompt_above":null,"from":"2026-12-09T00:00:00.000Z","per_million":200000},
+{"model":"claude-opus-5-5","class":{"kind":"cache_write","lifetime":300000},"conditions":[],"prompt_above":null,"from":"2026-12-09T00:00:00.000Z","per_million":5000000},
+{"model":"claude-opus-5-5","class":{"kind":"cache_write","lifetime":3600000},"conditions":[],"prompt_above":null,"from":"2026-12-09T00:00:00.000Z","per_million":8000000},
+{"model":"claude-sonnet-5-5","class":{"kind":"input"},"conditions":[],"prompt_above":null,"from":"2026-12-09T00:00:00.000Z","per_million":2000000},
+{"model":"claude-sonnet-5-5","class":{"kind":"output"},"conditions":[],"prompt_above":null,"from":"2026-12-09T00:00:00.000Z","per_million":10000000},
+{"model":"claude-sonnet-5-5","class":{"kind":"cache_read"},"conditions":[],"prompt_above":null,"from":"2026-12-09T00:00:00.000Z","per_million":100000},
+{"model":"claude-sonnet-5-5","class":{"kind":"cache_write","lifetime":300000},"conditions":[],"prompt_above":null,"from":"2026-12-09T00:00:00.000Z","per_million":2500000},
+{"model":"claude-sonnet-5-5","class":{"kind":"cache_write","lifetime":3600000},"conditions":[],"prompt_above":null,"from":"2026-12-09T00:00:00.000Z","per_million":4000000}
+],"uses":[]}

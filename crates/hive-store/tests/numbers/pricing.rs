@@ -3,8 +3,8 @@
 //!
 //! Each folder under `fixtures/pricing` holds one version, named `<harness>-<version>`:
 //!
-//! - its transcripts, each a `transcript.jsonl` at any depth of the folder, recorded by the person
-//!   and scrubbed by the kit's scrubber, which keeps the model, the counts of each class, the
+//! - its transcripts, each a `transcript.jsonl` at any depth of the folder, recorded in a real
+//!   session and scrubbed by the kit's scrubber, which keeps the model, the counts of each class, the
 //!   conditions and the uses of every request and its id;
 //! - `reference.json`, the totals that the tool printed for them, with the tool's version, the
 //!   date of its prices and the places that it printed after the point:
@@ -413,7 +413,6 @@ fn within(
 
 /// The check of the checklist's second line, on the recorded versions.
 #[test]
-#[ignore = "its fixtures, sessions of three versions of the harness and the totals of the reference tool, come in a later change of B10, which takes this mark away"]
 fn three_versions_are_priced_to_the_totals_of_the_reference_within_rounding() {
     let folders = versions();
     assert_eq!(
@@ -470,8 +469,8 @@ const PRICES: &str = r#"{"as_of":"2030-01-01T00:00:00.000Z","neutral":[{"name":"
 /// The invented totals, as a tool prints them to the cent.
 const REFERENCE: &str = r#"{"tool":"0.0.1","priced":"2030-01-01","digits":2,"totals":{"model-a":"$0.07","model-b":"0.00"},"total":"$0.07"}"#;
 
-/// The code of the second line, on an invented request list and invented totals written here, so
-/// that it runs in every check until the recorded versions come.
+/// The code of the second line, on an invented request list and invented totals written here, which
+/// hold the reader and the bound on cases that the recorded versions need not hold.
 #[test]
 fn an_invented_request_list_is_priced_to_its_invented_totals_within_rounding() {
     let list = usages(TRANSCRIPT, &mut BTreeSet::new());
@@ -545,7 +544,7 @@ fn an_invented_request_list_is_priced_to_its_invented_totals_within_rounding() {
     let mut seen = BTreeSet::new();
     assert_eq!(usages(TRANSCRIPT, &mut seen).len(), 3);
     assert_eq!(usages(TRANSCRIPT, &mut seen).len(), 0);
-    // Each recorded version holds transcripts. Until they come, the folder holds none.
+    // Each recorded version holds transcripts.
     assert!(
         versions()
             .iter()
