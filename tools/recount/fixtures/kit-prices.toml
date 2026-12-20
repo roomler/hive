@@ -1,0 +1,50 @@
+# The price list of the test kit, `MODELS` of `crates/hive-testkit/src/runner/bench.rs`, written as a
+# price table. Amounts are US dollars per million tokens. The kit's cache writes live five minutes.
+# The test `the_kit_prices_are_the_kit_s_models` of `samples.test.mjs` holds this file to that list, and
+# the tests of the samples beside it hold its prices to the money of the views of every sample log.
+
+as_of = 2000-01-01
+
+[[model]]
+names = ["fake-model"]
+window = 200_000
+
+[[model.price]]
+from = 2000-01-01
+input = "1"
+output = "5"
+cache_read = "0.1"
+cache_write = { "5m" = "1.25" }
+
+[[model]]
+names = ["opus-5.5"]
+window = 1_000_000
+
+[[model.price]]
+from = 2000-01-01
+input = "5"
+output = "25"
+cache_read = "0.5"
+cache_write = { "5m" = "6.25" }
+
+[[model]]
+names = ["sonnet-5.5"]
+window = 1_000_000
+
+[[model.price]]
+from = 2000-01-01
+input = "3"
+output = "15"
+cache_read = "0.3"
+cache_write = { "5m" = "3.75" }
+
+[[model]]
+names = ["haiku-5.5"]
+window = 200_000
+
+[[model.price]]
+from = 2000-01-01
+input = "1"
+output = "5"
+cache_read = "0.1"
+cache_write = { "5m" = "1.25" }
