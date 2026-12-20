@@ -402,6 +402,9 @@ pub struct Tree {
     /// agents as a session of it folded as a part, or as the record of its group gives it once it
     /// is taken back. An end before it is not kept ([`fold`]).
     floors: Map<RunId, Timestamp>,
+    /// The floors that the records of groups brought back hold, until the end of the bring-back
+    /// (`fold::Tree::back_ended`): empty but within a bring-back.
+    restored: Map<RunId, Timestamp>,
     /// The session that hosts each agent of a part that came back, as the record of the part
     /// names it: what an event of the agent names leans on it, so that the session comes back
     /// with the agent ([`fold`]).

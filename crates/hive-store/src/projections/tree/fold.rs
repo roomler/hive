@@ -821,6 +821,34 @@ impl Tree {
         }
     }
 
+    /// Where every session that folded as a part of an agent is back in memory, as when a group
+    /// comes back with its parts, the agent keeps nothing of them: what they left to it (`Left`),
+    /// what its sessions keep of them (`Kept`), and the floor of its run where no other agent of
+    /// the run holds what parts left it. Memory then holds what it would hold had they never
+    /// folded, so the tree is a function of the log and not of the folds between. A part counts
+    /// in `Left` once, whether or not it came back since, and a part that came back keeps its
+    /// generation (`Kept`) until then, so the parts back are those that keep one.
+    fn all_back(&mut self, agent: AgentId) {
+        let Some(left) = self.folded.get(&agent) else {
+            return;
+        };
+        let back = (self.kept.values())
+            .filter(|kept| kept.agent == agent && kept.generation.is_some())
+            .count();
+        if u32::try_from(back).is_ok_and(|back| back < left.count) {
+            return;
+        }
+        self.folded.remove(&agent);
+        self.kept.retain(|_, kept| kept.agent != agent);
+        if let Some(run) = self.agent_run(agent) {
+            let parted = (self.of_run.get(&run).into_iter().flatten())
+                .any(|other| self.folded.contains_key(other));
+            if !parted {
+                self.floors.remove(&run);
+            }
+        }
+    }
+
     /// Forgets a session of a group, and drops it from what names it.
     fn forget_session(&mut self, session: SessionId) {
         for key in self.wants_of(session) {
@@ -1165,9 +1193,42 @@ impl Parted for Tree {
         Some(lines.join("\n"))
     }
 
-    /// Takes back what [`Tree::record`] wrote, before the events of the group come back.
+    /// Applies each floor that a record taken back held, once every group of the bring-back is
+    /// back, unless no agent of its run holds what parts left it any more, since its parts came
+    /// back with it (`Tree::all_back`): so the events of a group that comes back keep every end
+    /// of its run until it is known whether its parts stay folded. Where they stay folded, the ends
+    /// before the floor go at the end of the same catch up, so the closes of a conversation resumed
+    /// each day that comes back do not grow with the days. Where they came back, memory holds the
+    /// ends that a tree that never folded them holds.
+    fn back_ended(&mut self) {
+        for (run, floor) in core::mem::take(&mut self.restored).0 {
+            let parted = (self.of_run.get(&run).into_iter().flatten())
+                .any(|agent| self.folded.contains_key(agent));
+            if !parted {
+                continue;
+            }
+            let floor = self
+                .floors
+                .get(&run)
+                .map_or(floor, |held| (*held).max(floor));
+            self.floors.insert(run, floor);
+            if let Some(ends) = self.run_ends.get_mut(&run) {
+                ends.retain(|(at, _), _| *at >= floor);
+                if ends.is_empty() {
+                    self.run_ends.remove(&run);
+                }
+            }
+        }
+    }
+
+    /// Takes back what [`Tree::record`] wrote, before the events of the group come back. A floor
+    /// waits for the end of the bring-back ([`Parted::back_ended`]). A host that memory holds is
+    /// not kept, since [`Tree::host`] reads it there. Where every session
+    /// that folded as a part of an agent is back in memory, the agent keeps nothing of them
+    /// (`Tree::all_back`).
     fn take_back(&mut self, _: &Group, record: &str) -> Result<(), StoreError> {
         let unread = || StoreError::new(format!("the record of the tree `{record}` does not read"));
+        let mut agents = BTreeSet::new();
         for line in record.lines() {
             let words: Vec<&str> = line.split(' ').collect();
             match words.as_slice() {
@@ -1177,6 +1238,7 @@ impl Parted for Tree {
                         join: read_or_none(join).map_err(|()| unread())?,
                         generation: read_or_none(generation).map_err(|()| unread())?,
                     };
+                    agents.insert(kept.agent);
                     self.kept
                         .insert(session.parse().map_err(|_| unread())?, kept);
                 }
@@ -1186,21 +1248,28 @@ impl Parted for Tree {
                         live: live.parse().map_err(|_| unread())?,
                         end: end.parse().map_err(|_| unread())?,
                     };
-                    self.folded
-                        .insert(agent.parse().map_err(|_| unread())?, left);
+                    let agent = agent.parse().map_err(|_| unread())?;
+                    agents.insert(agent);
+                    self.folded.insert(agent, left);
                 }
                 ["floor", run, floor] => {
                     let floor = floor.parse().map_err(|_| unread())?;
-                    self.floors
-                        .insert(run.parse().map_err(|_| unread())?, floor);
+                    let run = run.parse().map_err(|_| unread())?;
+                    let restored = self.restored.entry(run).or_insert(floor);
+                    *restored = (*restored).max(floor);
                 }
                 ["host", agent, session] => {
                     let session = session.parse().map_err(|_| unread())?;
-                    self.hosts
-                        .insert(agent.parse().map_err(|_| unread())?, session);
+                    let agent = agent.parse().map_err(|_| unread())?;
+                    if !self.holds(&Key::Session(session)) {
+                        self.hosts.insert(agent, session);
+                    }
                 }
                 _ => return Err(unread()),
             }
+        }
+        for agent in agents {
+            self.all_back(agent);
         }
         Ok(())
     }
