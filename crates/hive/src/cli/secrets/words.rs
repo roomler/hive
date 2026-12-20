@@ -3,6 +3,9 @@
 //! a value that the person typed there by mistake. So no error here holds a word that the person
 //! typed. It names the place of the word, counted from the first word after `secrets`, and what
 //! would fit there. No word takes a value.
+//!
+//! A scope is never given by omission: `add` and `scope` name the projects, roles or nodes, or
+//! ask for every one with `--everywhere`, and are refused with neither.
 
 use core::fmt;
 
@@ -42,29 +45,35 @@ pub const COMMANDS: [&str; 7] = [
 pub const BACKEND: &str = "--backend";
 /// The delivery: `environment`, `helper` or `brokered`.
 pub const DELIVERY: &str = "--delivery";
-/// A project that may use the handle, by its id. Each names one, and none names every project.
+/// A project that may use the handle, by its id. Each names one, and none beside a role or a node
+/// names every project.
 pub const PROJECT: &str = "--project";
 /// A role that may use the handle, by its name.
 pub const ROLE: &str = "--role";
 /// A node that may use the handle, by its id.
 pub const NODE: &str = "--node";
+/// Every project, role and node may use the handle. It takes no value, and is given without
+/// [`PROJECT`], [`ROLE`] and [`NODE`].
+pub const EVERYWHERE: &str = "--everywhere";
 
 /// The words of `add`.
-const OF_ADD: [&str; 5] = [BACKEND, DELIVERY, PROJECT, ROLE, NODE];
+const OF_ADD: [&str; 6] = [BACKEND, DELIVERY, PROJECT, ROLE, NODE, EVERYWHERE];
 /// The words of `scope`.
-const OF_SCOPE: [&str; 3] = [PROJECT, ROLE, NODE];
+const OF_SCOPE: [&str; 4] = [PROJECT, ROLE, NODE, EVERYWHERE];
 
 /// The lines of the usage of `hive secrets`.
 pub const USAGE: &str = "\
 usage: hive secrets [list]
        hive secrets add <handle> [--backend system|file]
-                    [--delivery environment|helper|brokered]
-                    [--project <id>]... [--role <name>]... [--node <id>]...
+                    [--delivery environment|helper|brokered] <scope>
        hive secrets rotated <handle>
-       hive secrets scope <handle> [--project <id>]... [--role <name>]... [--node <id>]...
+       hive secrets scope <handle> <scope>
        hive secrets remove <handle>
        hive secrets check
        hive secrets helper <handle>
+<scope> is --everywhere, for every project, role and node, or one or more of
+--project <id>, --role <name> and --node <id>, each as often as needed; a kind
+that no word names reaches every one of its kind.
 A value is typed at the prompt, which does not echo it, or given on the standard input.
 ";
 
@@ -112,6 +121,13 @@ pub enum Wrong {
     },
     /// A list of the scope names more than it holds, or one twice.
     Scope,
+    /// The command names no project, role or node, and does not give `--everywhere`.
+    NoScope {
+        /// The command.
+        command: &'static str,
+    },
+    /// `--everywhere` is given with a project, a role or a node.
+    Everywhere,
 }
 
 impl fmt::Display for Wrong {
@@ -150,6 +166,16 @@ impl fmt::Display for Wrong {
                 "a scope names at most {} projects, roles or nodes, each once",
                 Reach::<RoleName>::MOST
             ),
+            Self::NoScope { command } => write!(
+                f,
+                "hive secrets {command} needs a scope: {PROJECT}, {ROLE} or {NODE}, or {EVERYWHERE} \
+                 for every project, role and node"
+            ),
+            Self::Everywhere => write!(
+                f,
+                "{EVERYWHERE} names every project, role and node, and is given without {PROJECT}, \
+                 {ROLE} and {NODE}"
+            ),
         }
     }
 }
@@ -185,13 +211,13 @@ pub fn read(words: &[&str]) -> Result<Asked, Wrong> {
                 handle,
                 backend: read.backend,
                 delivery: read.delivery,
-                scope: read.scope()?,
+                scope: read.scope(command)?,
             }))
         }
         "scope" => {
             let handle = handle(rest, command)?;
             let read = Flags::read(&rest[1..], 3, command, &OF_SCOPE)?;
-            Ok(Asked::Scope(handle, read.scope()?))
+            Ok(Asked::Scope(handle, read.scope(command)?))
         }
         _ => {
             let handle = handle(rest, command)?;
@@ -229,11 +255,12 @@ struct Flags {
     projects: Vec<ProjectId>,
     roles: Vec<RoleName>,
     nodes: Vec<NodeId>,
+    everywhere: bool,
 }
 
 impl Flags {
     /// Reads `words`, the first at the place `first`, each one of `allowed` with its value after
-    /// it or after an `=`.
+    /// it or after an `=`, but [`EVERYWHERE`], which takes none.
     fn read(
         words: &[&str],
         first: usize,
@@ -251,6 +278,17 @@ impl Flags {
             let Some(flag) = allowed.iter().copied().find(|flag| *flag == name) else {
                 return Err(Wrong::NotAWord { at: place, command });
             };
+            if flag == EVERYWHERE {
+                if glued.is_some() {
+                    return Err(Wrong::NotAWord { at: place, command });
+                }
+                if read.everywhere {
+                    return Err(Wrong::Twice { word: flag });
+                }
+                read.everywhere = true;
+                at += 1;
+                continue;
+            }
             let (value, value_at) = match glued {
                 Some(value) => (value, place),
                 None => {
@@ -301,8 +339,16 @@ impl Flags {
         }
     }
 
-    /// The scope that the words name: each list that no word names reaches every one.
-    fn scope(self) -> Result<Scope, Wrong> {
+    /// The scope that the words name: each list that no word names reaches every one. With no
+    /// project, role or node named, `--everywhere` must ask for that, and with one named it must
+    /// not be given.
+    fn scope(self, command: &'static str) -> Result<Scope, Wrong> {
+        let named = !(self.projects.is_empty() && self.roles.is_empty() && self.nodes.is_empty());
+        match (named, self.everywhere) {
+            (false, false) => return Err(Wrong::NoScope { command }),
+            (true, true) => return Err(Wrong::Everywhere),
+            _ => {}
+        }
         let scope = Scope {
             projects: reach(self.projects),
             roles: reach(self.roles),
