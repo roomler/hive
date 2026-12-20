@@ -68,6 +68,21 @@
 //! listens on. The daemon reads its own file so once it has written it, and does not serve behind a
 //! file that its clients refuse (the module doc of `listen.rs`, The start).
 //!
+//! # The appended file
+//!
+//! The appended file of the spool (`spool.rs`) is opened by every writer of a hook, the shim
+//! among them, and holds the input of the hooks. A writer opens it as a reader opens `api.json`,
+//! without following a link and without waiting on it, and creates it readable by its owner alone
+//! where it is not there, in one call; on Windows through `NtCreateFile` with
+//! `FILE_COMPLETE_IF_OPLOCKED`, so that a file under an oplock of another program is closed
+//! unwritten and refused as `WouldBlock`, and the writer keeps its frame apart (`spool.rs`, The
+//! appended file). It judges what it opened as a reader does, and refuses as well a file that
+//! others may read: on the systems that have file modes one with a read bit for its group or for
+//! others, and on Windows one with an ACE that lets a SID other than those that may own it read
+//! its data. A file refused so is written into by no writer ([`NotOwn`]), so a file that another
+//! put in the place of the appended file is given neither the input of a hook nor a frame of the
+//! user's.
+//!
 //! # A home that others may write
 //!
 //! The readers judge the file and not the home, so a home that others may write still serves, but
@@ -104,6 +119,9 @@ pub enum NotOwn {
     Owner,
     /// Others may change what it holds, or who may.
     Writable,
+    /// Others may read what it holds, which a file of the home that holds the input of hooks
+    /// refuses: the appended file of the spool.
+    Readable,
     /// It holds more bytes than its reader reads, which this bound names: [`API_FILE_MOST`] for
     /// `api.json`, and the bound of its reader for another file of the home.
     TooLarge(usize),
@@ -116,6 +134,7 @@ impl fmt::Display for NotOwn {
             Self::NotAFile => f.write_str("it is no plain file"),
             Self::Owner => f.write_str("its owner is another user"),
             Self::Writable => f.write_str("others may change it"),
+            Self::Readable => f.write_str("others may read it"),
             Self::TooLarge(most) => write!(f, "it holds more than {most} bytes"),
         }
     }
@@ -337,8 +356,34 @@ fn created(path: &Path) -> io::Result<fs::File> {
     options.open(path)
 }
 
+/// Opens the file at `path` to read and to append, with every share of the system, and creates it
+/// readable by its owner alone where it is not there, in one call: an open of another meets no
+/// instant in which the one that creates the file holds it alone (the module doc, The file). It
+/// opens without following a link and without waiting on it (the module doc, The appended file):
+/// a link that the system refuses to open so is the error [`NotOwn::Link`].
+#[cfg(not(windows))]
+fn appended(path: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).append(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let opened = options.open(path);
+    // Linux and macOS refuse to open a link under O_NOFOLLOW with ELOOP, the BSDs with EMLINK.
+    #[cfg(unix)]
+    if let Err(error) = &opened
+        && matches!(error.raw_os_error(), Some(libc::ELOOP | libc::EMLINK))
+    {
+        return Err(NotOwn::Link.into());
+    }
+    opened
+}
+
 #[cfg(windows)]
-use rights::{created, made, opened};
+use rights::{appended, created, made, opened};
 
 /// Reads `api.json` of the home where it is the user's own (the module doc, The readers). A file
 /// that is not is the error [`NotOwn`], and a home without the file the error `NotFound` of the
@@ -411,6 +456,31 @@ fn judged(_file: &File, _metadata: &fs::Metadata) -> io::Result<()> {
     Ok(())
 }
 
+/// Judges the open file as [`judged`] does, and refuses as well a file that others may read (the
+/// module doc, The appended file).
+#[cfg(unix)]
+fn judged_private(file: &File, metadata: &fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    judged(file, metadata)?;
+    if metadata.mode() & 0o044 != 0 {
+        return Err(NotOwn::Readable.into());
+    }
+    Ok(())
+}
+
+/// Judges the open file as [`judged`] does, and refuses as well a file that others may read (the
+/// module doc, The appended file).
+#[cfg(windows)]
+fn judged_private(file: &File, _metadata: &fs::Metadata) -> io::Result<()> {
+    rights::judged_private(file)
+}
+
+/// A system with neither file modes nor DACLs gives a writer no owner and no rights to judge.
+#[cfg(not(any(unix, windows)))]
+fn judged_private(_file: &File, _metadata: &fs::Metadata) -> io::Result<()> {
+    Ok(())
+}
+
 /// Whether a file whose owner is `owner` is the own of the user `user`: one of the user's, or of
 /// root's.
 #[cfg(unix)]
@@ -437,6 +507,37 @@ pub fn remove_api_file(home: &Path) -> io::Result<()> {
     match fs::remove_file(home.join(API_FILE)) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
+    }
+}
+
+/// Opens a file of the home that is there to read it and to append to it, without following a
+/// link and without waiting on it, as [`read_own`] opens one to read (the module doc, The
+/// readers): a segment of the spool, which the drain locks, and reads a frame of at its place
+/// (`spool.rs`). A file that another program holds under an oplock on Windows, or under a lease on
+/// Linux, is the error `WouldBlock`, and a link the error [`NotOwn::Link`].
+pub(crate) fn open_own(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        rights::opened_to_append(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let mut options = fs::OpenOptions::new();
+        options.read(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let opened = options.open(path);
+        // Linux and macOS refuse to open a link under O_NOFOLLOW with ELOOP, the BSDs with EMLINK.
+        #[cfg(unix)]
+        if let Err(error) = &opened
+            && matches!(error.raw_os_error(), Some(libc::ELOOP | libc::EMLINK))
+        {
+            return Err(NotOwn::Link.into());
+        }
+        opened
     }
 }
 
@@ -475,6 +576,44 @@ pub(crate) fn write_own(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// taken (`taken.rs`). A file of the name that is there fails it.
 pub(crate) fn create_own(path: &Path) -> io::Result<File> {
     created(path)
+}
+
+/// Creates the file at `path`, which is not there, for writing, readable by its owner alone, as
+/// [`create_own`] does, for a writer that renames it through its handle before it closes it: the
+/// segment that a writer of the spool keeps apart (`spool.rs`, The appended file). On Windows the
+/// handle holds the right of deletion, which a rename by the handle needs, and the shares of
+/// reading, writing and deleting: a pass of the drain opens the file under its new name before
+/// the writer closes it, and another program that opens the file meanwhile without the share of
+/// deletion is refused, rather than refuse the rename. A file of the name that is there fails it.
+pub(crate) fn create_own_to_rename(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        rights::created_to_rename(path)
+    }
+    #[cfg(not(windows))]
+    {
+        created(path)
+    }
+}
+
+/// Opens the file at `path` to read and to append, and creates it readable by its owner alone
+/// where it is not there, in one call, so that no writer meets the file while another creates it:
+/// the appended file of the spool (`spool.rs`), to which several processes write at once. It opens
+/// without following a link and without waiting on it, and takes a file that is there only where
+/// it is the user's own and others may neither change it nor read it (the module doc, The appended
+/// file): one that is not is the error [`NotOwn`], and one that another program holds under an
+/// oplock on Windows the error `WouldBlock`.
+pub(crate) fn append_own(path: &Path) -> io::Result<File> {
+    let file = appended(path)?;
+    let metadata = file.metadata()?;
+    if metadata.file_type().is_symlink() {
+        return Err(NotOwn::Link.into());
+    }
+    if !metadata.is_file() {
+        return Err(NotOwn::NotAFile.into());
+    }
+    judged_private(&file, &metadata)?;
+    Ok(file)
 }
 
 /// Reads a file of the home other than `api.json`, at most `most` bytes, where it is the user's own
@@ -549,12 +688,12 @@ mod rights {
 
     use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
     use windows_sys::Wdk::Storage::FileSystem::{
-        FILE_COMPLETE_IF_OPLOCKED, FILE_OPEN, FILE_OPEN_REPARSE_POINT,
+        FILE_COMPLETE_IF_OPLOCKED, FILE_OPEN, FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT,
         FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
     };
     use windows_sys::Win32::Foundation::{
-        ERROR_SUCCESS, GENERIC_ALL, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
-        OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_OPLOCK_BREAK_IN_PROGRESS,
+        ERROR_SUCCESS, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+        LocalFree, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_OPLOCK_BREAK_IN_PROGRESS,
         UNICODE_STRING,
     };
     use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
@@ -570,8 +709,8 @@ mod rights {
         WinLocalSystemSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS, FILE_APPEND_DATA,
-        FILE_ATTRIBUTE_NORMAL, FILE_WRITE_DATA, WRITE_DAC, WRITE_OWNER,
+        CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE, FILE_ALL_ACCESS, FILE_APPEND_DATA,
+        FILE_ATTRIBUTE_NORMAL, FILE_READ_DATA, FILE_WRITE_DATA, WRITE_DAC, WRITE_OWNER,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ,
@@ -739,6 +878,23 @@ mod rights {
     /// gives its owner, the user of this process, and SYSTEM every right and names no other
     /// principal.
     pub(super) fn created(path: &Path) -> io::Result<File> {
+        created_with(path, GENERIC_WRITE, 0)
+    }
+
+    /// Creates the file at `path`, which is not there, as [`created`] does, with the right of
+    /// deletion and the shares of reading, writing and deleting (`create_own_to_rename`).
+    pub(super) fn created_to_rename(path: &Path) -> io::Result<File> {
+        created_with(
+            path,
+            GENERIC_WRITE | DELETE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        )
+    }
+
+    /// Creates the file at `path`, which is not there, with the rights `access` and the shares
+    /// `share`, and a protected DACL that gives its owner, the user of this process, and SYSTEM
+    /// every right and names no other principal.
+    fn created_with(path: &Path, access: u32, share: u32) -> io::Result<File> {
         let wide = wide(path);
         private(0, |attributes| {
             // SAFETY: the name ends with a zero, and the attributes and what they point to live
@@ -746,8 +902,8 @@ mod rights {
             let handle = unsafe {
                 CreateFileW(
                     wide.as_ptr(),
-                    GENERIC_WRITE,
-                    0,
+                    access,
+                    share,
                     attributes,
                     CREATE_NEW,
                     FILE_ATTRIBUTE_NORMAL,
@@ -759,6 +915,25 @@ mod rights {
             }
             // SAFETY: the handle is a file that the call above opened and that nothing else owns.
             Ok(File::from(unsafe { OwnedHandle::from_raw_handle(handle) }))
+        })?
+    }
+
+    /// Opens the file at `path` to read and to append, with the shares of reading, writing and
+    /// deleting, and creates it where it is not there with a protected DACL that gives its owner,
+    /// the user of this process, and SYSTEM every right and names no other principal. A file that
+    /// is there keeps its own DACL, which its writer judges. A handle with the right to append and
+    /// not to write writes at the end alone. It opens without following a link and without waiting
+    /// on an oplock that another program holds on the file, as [`opened`] does (the module doc, The
+    /// appended file).
+    pub(super) fn appended(path: &Path) -> io::Result<File> {
+        private(0, |attributes| {
+            nt_opened(
+                path,
+                FILE_GENERIC_READ | FILE_APPEND_DATA,
+                FILE_OPEN_IF,
+                attributes.lpSecurityDescriptor,
+                "the appended file of the spool",
+            )
         })?
     }
 
@@ -793,9 +968,18 @@ mod rights {
         }
     }
 
+    /// The rights that read what a file holds.
+    const READS: u32 = FILE_READ_DATA | GENERIC_READ;
+
     /// Judges the owner and the DACL of the open file `file` (the module doc, The readers).
     pub(super) fn judged(file: &File) -> io::Result<()> {
         judge(file)?.map_err(io::Error::from)
+    }
+
+    /// Judges the owner and the DACL of the open file `file` as [`judged`] does, and refuses as
+    /// well one whose DACL lets another read what it holds (the module doc, The appended file).
+    pub(super) fn judged_private(file: &File) -> io::Result<()> {
+        judge_of(file, true)?.map_err(io::Error::from)
     }
 
     /// Whether others may write into the folder `home`: its owner is none of those that may own
@@ -814,11 +998,40 @@ mod rights {
     /// oplock that another program holds on it (the module doc, The readers): a file under such an
     /// oplock is closed unread and refused as `WouldBlock`.
     pub(super) fn opened(path: &Path) -> io::Result<File> {
+        nt_opened(path, FILE_GENERIC_READ, FILE_OPEN, ptr::null(), "api.json")
+    }
+
+    /// Opens the file at `path`, which is there, to read and to append, with the shares of
+    /// reading, writing and deleting, without following a link and without waiting on an oplock
+    /// that another program holds on it, as [`opened`] does: a segment of the spool (`spool.rs`).
+    pub(super) fn opened_to_append(path: &Path) -> io::Result<File> {
+        nt_opened(
+            path,
+            FILE_GENERIC_READ | FILE_APPEND_DATA,
+            FILE_OPEN,
+            ptr::null(),
+            "a segment of the spool",
+        )
+    }
+
+    /// Opens the file at `path` with the rights `access`, the shares of reading, writing and
+    /// deleting, and the disposition `disposition` of `NtCreateFile`, which creates it with the
+    /// descriptor `descriptor` where the disposition creates it, without following a link and
+    /// without waiting on an oplock that another program holds on it (the module doc, The
+    /// readers): a file under such an oplock is closed as it was opened and refused as
+    /// `WouldBlock`. `what` names the file in an error.
+    fn nt_opened(
+        path: &Path,
+        access: u32,
+        disposition: u32,
+        descriptor: *const c_void,
+        what: &str,
+    ) -> io::Result<File> {
         let name = nt_name(path)?;
         let length = u16::try_from(name.len() * 2).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "the path of api.json is longer than the system takes",
+                format!("the path of {what} is longer than the system takes"),
             )
         })?;
         let unicode = UNICODE_STRING {
@@ -831,24 +1044,24 @@ mod rights {
             RootDirectory: ptr::null_mut(),
             ObjectName: &raw const unicode,
             Attributes: OBJ_CASE_INSENSITIVE,
-            SecurityDescriptor: ptr::null(),
+            SecurityDescriptor: descriptor.cast::<SECURITY_DESCRIPTOR>(),
             SecurityQualityOfService: ptr::null(),
         };
         let mut handle: HANDLE = ptr::null_mut();
         let mut status_block = IO_STATUS_BLOCK::default();
-        // SAFETY: the name and the attributes live through the call, which writes the handle that
-        // it opened into `handle` and its status into `status_block`. The handle is synchronous,
-        // as `File` takes one.
+        // SAFETY: the name, the attributes and the descriptor that they point to, where there is
+        // one, live through the call, which writes the handle that it opened into `handle` and its
+        // status into `status_block`. The handle is synchronous, as `File` takes one.
         let status = unsafe {
             NtCreateFile(
                 &raw mut handle,
-                FILE_GENERIC_READ,
+                access,
                 &raw const attributes,
                 &raw mut status_block,
                 ptr::null(),
                 FILE_ATTRIBUTE_NORMAL,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                FILE_OPEN,
+                disposition,
                 FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT | FILE_COMPLETE_IF_OPLOCKED,
                 ptr::null(),
                 0,
@@ -867,7 +1080,7 @@ mod rights {
             drop(file);
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "another program holds the file api.json under an oplock",
+                format!("another program holds the file {what} under an oplock"),
             ));
         }
         Ok(file)
@@ -896,6 +1109,13 @@ mod rights {
     /// Judges the owner and the DACL of the open file or folder `file`: `Ok(Err(why))` where they
     /// let another change it (the module doc, The readers).
     fn judge(file: &File) -> io::Result<Result<(), NotOwn>> {
+        judge_of(file, false)
+    }
+
+    /// Judges the owner and the DACL of the open file or folder `file` as [`judge`] does, and with
+    /// `private` gives `Ok(Err(NotOwn::Readable))` as well where the DACL lets another read what it
+    /// holds (the module doc, The appended file).
+    fn judge_of(file: &File, private: bool) -> io::Result<Result<(), NotOwn>> {
         let own = own()?;
         let mut owner: PSID = ptr::null_mut();
         let mut dacl: *mut ACL = ptr::null_mut();
@@ -923,8 +1143,11 @@ mod rights {
             return Ok(Err(NotOwn::Owner));
         }
         // A DACL that is null lets everyone do all.
-        if dacl.is_null() || written(dacl, &own)? {
+        if dacl.is_null() || granted(dacl, &own, WRITES)? {
             return Ok(Err(NotOwn::Writable));
+        }
+        if private && granted(dacl, &own, READS)? {
+            return Ok(Err(NotOwn::Readable));
         }
         Ok(Ok(()))
     }
@@ -936,11 +1159,11 @@ mod rights {
             .any(|one| unsafe { EqualSid(sid, one.as_psid()) } != 0)
     }
 
-    /// Whether an ACE of `dacl` that applies to its file lets a SID other than those of `own`
-    /// change what the file holds or who may ([`WRITES`]). An ACE that denies is passed over, and
-    /// an ACE of a type that the judge does not read, which the DACL of a file does not hold,
-    /// counts as one that lets another write.
-    fn written(dacl: *const ACL, own: &[Sid]) -> io::Result<bool> {
+    /// Whether an ACE of `dacl` that applies to its file gives a SID other than those of `own` one
+    /// of the rights `rights`: [`WRITES`], which change what the file holds or who may, or
+    /// [`READS`]. An ACE that denies is passed over, and an ACE of a type that the judge does not
+    /// read, which the DACL of a file does not hold, counts as one that gives them.
+    fn granted(dacl: *const ACL, own: &[Sid], rights: u32) -> io::Result<bool> {
         let mut size = ACL_SIZE_INFORMATION::default();
         let length = u32::try_from(size_of::<ACL_SIZE_INFORMATION>()).map_err(io::Error::other)?;
         // SAFETY: the DACL is whole, and the call writes its sizes into `size`, of `length` bytes.
@@ -971,7 +1194,7 @@ mod rights {
                             (&raw mut (*allowed).SidStart).cast::<c_void>(),
                         )
                     };
-                    if mask & WRITES != 0 && !is_own(sid, own) {
+                    if mask & rights != 0 && !is_own(sid, own) {
                         return Ok(true);
                     }
                 }
@@ -1007,6 +1230,38 @@ pub(crate) mod testing {
             path,
             &format!("D:P(A;;FA;;;{})(A;;FA;;;SY)(A;;FW;;;BU)", acl::user_text()),
         );
+    }
+
+    /// The rights of a file of the home that only its owner may read, as the test of `api.json`
+    /// holds them: the mode `0600`, or on Windows a protected DACL of its owner and SYSTEM alone.
+    pub(crate) fn is_owners_alone(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(path)
+                .unwrap_or_else(|why| panic!("{} is there: {why}", path.display()))
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o777,
+                0o600,
+                "only its owner reads {}",
+                path.display()
+            );
+        }
+        #[cfg(windows)]
+        {
+            let dacl = acl::dacl_of(path);
+            assert!(
+                dacl.protected
+                    && dacl.others.is_empty()
+                    && dacl.owned_by_the_user
+                    && dacl.names_the_owner
+                    && dacl.names_system,
+                "{} is owned by its user, and its protected DACL names that owner and SYSTEM alone: {dacl:?}",
+                path.display()
+            );
+        }
     }
 
     /// An oplock that another program holds on a file, as a scanner or a user who may write into
@@ -1398,9 +1653,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
     use std::sync::mpsc;
-    #[cfg(unix)]
     use std::time::Duration;
 
     use hive_api::contract::MAJOR;
@@ -1410,6 +1663,7 @@ mod tests {
 
     #[cfg(windows)]
     use super::testing::acl;
+    use super::testing::is_owners_alone;
     use super::*;
 
     /// A file that the daemon keeps reaches the disk whole before it takes its name, and the folder
@@ -1467,8 +1721,8 @@ mod tests {
         })
     }
 
-    /// The wait of a test for a reader, a channel timeout: far past what a read takes.
-    #[cfg(unix)]
+    /// The wait of a test for a reader or a writer, a channel timeout: far past what an open
+    /// takes.
     const WAIT: Duration = Duration::from_secs(30);
 
     /// The SID of SYSTEM, of the users of the computer, `BUILTIN\Users`, and of its Administrators,
@@ -1950,8 +2204,6 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn on_windows_an_api_json_under_an_oplock_is_refused_at_once() {
-        use std::sync::mpsc;
-        use std::time::Duration;
         let test = Home::new("oplock").expect("a folder of the test");
         let home = test.folder().join("hive");
         write_api_file(&home, &api_file()).expect("api.json is written");
@@ -2017,38 +2269,6 @@ mod tests {
         write_api_file(&open, &api_file()).expect("api.json is written");
         assert_eq!(read_api_file(&open).expect("api.json reads"), api_file());
     }
-    /// The rights of a file of the home that only its owner may read, as the test of `api.json`
-    /// holds them: the mode `0600`, or on Windows a protected DACL of its owner and SYSTEM alone.
-    fn is_owners_alone(path: &Path) {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let mode = fs::metadata(path)
-                .unwrap_or_else(|why| panic!("{} is there: {why}", path.display()))
-                .permissions()
-                .mode();
-            assert_eq!(
-                mode & 0o777,
-                0o600,
-                "only its owner reads {}",
-                path.display()
-            );
-        }
-        #[cfg(windows)]
-        {
-            let dacl = acl::dacl_of(path);
-            assert!(
-                dacl.protected
-                    && dacl.others.is_empty()
-                    && dacl.owned_by_the_user
-                    && dacl.names_the_owner
-                    && dacl.names_system,
-                "{} is owned by its user, and its protected DACL names that owner and SYSTEM alone: {dacl:?}",
-                path.display()
-            );
-        }
-    }
-
     #[test]
     fn a_file_of_the_home_is_written_whole_for_its_owner_alone() {
         let test = Home::new("own").expect("a folder of the test");
@@ -2083,6 +2303,156 @@ mod tests {
         assert!(
             !home.join(format!("{FILE}.new")).exists(),
             "the file written beside its place is moved onto it"
+        );
+    }
+
+    /// A file that several writers append to, as the appended file of the spool, is created for
+    /// its owner alone by whichever opens it first, is opened again by another while the first
+    /// holds it, and every handle writes at its end.
+    #[test]
+    fn a_file_to_append_to_is_created_for_its_owner_alone_and_each_handle_writes_at_its_end() {
+        use std::io::Write as _;
+        let test = Home::new("append").expect("a folder of the test");
+        let home = test.folder().join("hive");
+        make_own_folder(&home).expect("the home is made");
+        let path = home.join("open.log");
+        let mut one = append_own(&path).expect("the file is created");
+        let mut two = append_own(&path).expect("another writer opens it while the first holds it");
+        one.write_all(b"one ").expect("a write");
+        two.write_all(b"two ").expect("a write");
+        one.write_all(b"three").expect("a write");
+        drop((one, two));
+        assert_eq!(fs::read(&path).expect("the file reads"), b"one two three");
+        is_owners_alone(&path);
+    }
+
+    /// A file to append to that is there is taken only where it is the user's own and others may
+    /// neither change it nor read it, and its open follows no link and waits on nothing (the module
+    /// doc, The appended file): a writer of the spool writes no input of a hook into a file that
+    /// another put in its place.
+    #[cfg(unix)]
+    #[test]
+    fn on_unix_a_file_to_append_to_that_others_may_read_or_change_a_link_or_a_fifo_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let test = Home::new("append-refused").expect("a folder of the test");
+        let home = test.folder().join("hive");
+        make_own_folder(&home).expect("the home is made");
+        let path = home.join("open.log");
+        for (mode, why) in [
+            (0o666, NotOwn::Writable),
+            (0o620, NotOwn::Writable),
+            (0o644, NotOwn::Readable),
+            (0o604, NotOwn::Readable),
+        ] {
+            drop(append_own(&path).expect("the file is created"));
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode))
+                .expect("the mode of the file is set");
+            assert_eq!(
+                append_own(&path).err().as_ref().and_then(NotOwn::of),
+                Some(why),
+                "a file of the mode {mode:o} is refused"
+            );
+            fs::remove_file(&path).expect("the file is removed");
+        }
+        let real = home.join("real.log");
+        drop(append_own(&real).expect("the daemon's own file is created"));
+        std::os::unix::fs::symlink(&real, &path).expect("a link is made");
+        assert_eq!(
+            append_own(&path).err().as_ref().and_then(NotOwn::of),
+            Some(NotOwn::Link),
+            "a link is not followed, even to a file of the user's own"
+        );
+        fs::remove_file(&path).expect("the link is removed");
+        super::testing::fifo::make(&path);
+        let (judged, came) = mpsc::channel();
+        let fifo = path.clone();
+        std::thread::spawn(move || {
+            let _ = judged.send(append_own(&fifo).err().as_ref().and_then(NotOwn::of));
+        });
+        assert_eq!(
+            came.recv_timeout(WAIT),
+            Ok(Some(NotOwn::NotAFile)),
+            "a FIFO is no plain file, and its open waits on nothing"
+        );
+        fs::remove_file(&path).expect("the FIFO is removed");
+        drop(append_own(&path).expect("the file is created"));
+        is_owners_alone(&path);
+        assert!(
+            append_own(&path).is_ok(),
+            "a file of the user's own that only its owner reads is taken"
+        );
+    }
+
+    /// A file to append to whose DACL lets others read it or change it is refused (the module doc,
+    /// The appended file), and one of the user's own alone is taken.
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_a_file_to_append_to_whose_dacl_lets_others_read_or_change_it_is_refused() {
+        let test = Home::new("append-dacls").expect("a folder of the test");
+        let home = test.folder().join("hive");
+        make_own_folder(&home).expect("the home is made");
+        let path = home.join("open.log");
+        drop(append_own(&path).expect("the file is created"));
+        let own = format!("D:P(A;;FA;;;{})(A;;FA;;;SY)", acl::user_text());
+        for (ace, why) in [
+            ("(A;;FW;;;BU)", NotOwn::Writable),
+            ("(A;;FR;;;WD)", NotOwn::Readable),
+            ("(A;;GR;;;BU)", NotOwn::Readable),
+        ] {
+            acl::set_dacl(&path, &format!("{own}{ace}"));
+            assert_eq!(
+                append_own(&path).err().as_ref().and_then(NotOwn::of),
+                Some(why),
+                "a file whose DACL holds {ace} is refused"
+            );
+        }
+        acl::set_dacl(&path, &own);
+        assert!(
+            append_own(&path).is_ok(),
+            "a file of the user's own that only its owner and SYSTEM may read is taken"
+        );
+        let real = home.join("real.log");
+        drop(append_own(&real).expect("the daemon's own file is created"));
+        let linked = home.join("linked.log");
+        // Windows makes a link for a user who holds the right to, or in its mode for developers.
+        if std::os::windows::fs::symlink_file(&real, &linked).is_ok() {
+            assert_eq!(
+                append_own(&linked).err().as_ref().and_then(NotOwn::of),
+                Some(NotOwn::Link),
+                "a link is not followed, even to a file of the user's own"
+            );
+        }
+    }
+
+    /// A file to append to under an oplock that another program holds is refused at once as held,
+    /// and its open does not wait for the break (the module doc, The appended file).
+    #[cfg(windows)]
+    #[test]
+    fn on_windows_a_file_to_append_to_under_an_oplock_is_refused_at_once() {
+        let test = Home::new("append-oplock").expect("a folder of the test");
+        let home = test.folder().join("hive");
+        make_own_folder(&home).expect("the home is made");
+        let path = home.join("open.log");
+        drop(append_own(&path).expect("the file is created"));
+        let held = super::testing::oplock::hold(&path);
+        let (judged, judge) = mpsc::channel();
+        let opening = path.clone();
+        std::thread::spawn(move || {
+            let _ = judged.send(append_own(&opening).map(drop).map_err(|error| error.kind()));
+        });
+        // A channel timeout, far past what an open takes: only an open that waits on the oplock
+        // reaches it.
+        let opened = judge.recv_timeout(WAIT);
+        // The writer that waited, where the rule is broken, ends once the oplock goes.
+        drop(held);
+        assert_eq!(
+            opened,
+            Ok(Err(io::ErrorKind::WouldBlock)),
+            "a file to append to under an oplock that another program holds is refused at once as held"
+        );
+        assert!(
+            append_own(&path).is_ok(),
+            "the file opens once the oplock is gone"
         );
     }
 
