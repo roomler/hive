@@ -2689,3 +2689,418 @@ fn a_folder_above_a_parent_name_is_not_known_by_its_text() {
     }
     case(memory);
 }
+
+/// A session that telemetry names before any hook, as the second session of the recorded sitting
+/// `i1-sitting` (decisions T153 and T155): the requests of telemetry, the start of the session by
+/// a hook, and the reading of cost that the views of the API make.
+mod telemetry_first {
+    use hive_core::account::Account;
+    use hive_core::cost::{Billing, Count, TokenCountFields, TokenCounts};
+    use hive_core::event::{ReportKey, model_request};
+    use hive_core::placement::DialSetting;
+    use hive_core::spine::Session;
+    use hive_store::contract::rebuild;
+    use hive_store::projections::cost::Cost;
+    use hive_store::projections::cost::amounts::Amounts;
+    use hive_store::projections::cost::day::Zone;
+    use hive_store::projections::cost::spine::Spine;
+    use hive_testkit::runner::bench;
+    use hive_testkit::scenario::expand::MODEL;
+
+    use super::*;
+
+    /// Where the meeting of a session is written, and where the tree takes it.
+    const MEETING: &str = "Ingest::met in crates/hive-store/src/ingest/mod.rs, and Tree::session_opened in crates/hive-store/src/projections/tree/mod.rs";
+
+    impl ByHand {
+        /// A request of the session that telemetry writes, a side request such as the title, at a
+        /// second of the tests: its `model_request.completed` under the id derived from the
+        /// harness's id of the request, and telemetry's report on it.
+        fn side_request(&self, node: NodeId, second: u64, request: &str) -> [Event; 2] {
+            let request = ExternalId::from_reported(request).expect("an id");
+            let about = self.key::<model_request::Completed>(&request);
+            let count = |n: u64| Count::new(n).expect("a count");
+            let tokens = TokenCounts::new(TokenCountFields {
+                input: count(1_000),
+                output: count(100),
+                cache_read: Count::ZERO,
+                cache_write: Vec::new(),
+            })
+            .expect("a count of tokens");
+            let completed = model_request::Completed {
+                harness_id: Some(request),
+                model: DialSetting::from_reported(MODEL).expect("a model"),
+                tokens,
+                billing: Billing::NONE,
+            };
+            let completed = self.event(
+                node,
+                second,
+                Source::Telemetry,
+                (about, None),
+                completed.into(),
+            );
+            [completed, self.report(node, second, about)]
+        }
+
+        /// Telemetry's report on a request of the main thread, whose `model_request.completed`
+        /// only the transcript writes, at a second of the tests.
+        fn main_thread_report(&self, node: NodeId, second: u64, request: &str) -> Event {
+            let request = ExternalId::from_reported(request).expect("an id");
+            self.report(node, second, self.key::<model_request::Completed>(&request))
+        }
+
+        /// Telemetry's report on the request of an id.
+        fn report(&self, node: NodeId, second: u64, about: EventId) -> Event {
+            let id = EventId::reported(&ReportKey {
+                about,
+                kind: KindName::of::<model_request::Reported>(),
+                source: Source::Telemetry,
+            });
+            let data = model_request::Reported {
+                about,
+                on: model_request::ReportOn::Completed {
+                    asked: None,
+                    effort: None,
+                    first_token: None,
+                    duration: Some(Duration::from_millis(900).expect("a duration")),
+                    thinking: None,
+                    harness_cost: None,
+                },
+            };
+            self.event(node, second, Source::Telemetry, (id, None), data.into())
+        }
+
+        /// Takes what telemetry gives of the session, as the daemon hands it with the harness of
+        /// the adapter that read it (`Ingest::take_given_of`).
+        fn hand<S: Store>(&self, daemon: &mut Daemon<S>, events: Vec<Event>) {
+            let node = daemon.home.node;
+            self.hand_given(daemon, self.told(node, events));
+        }
+
+        /// Takes a batch with the harness of the session given, as the daemon hands what an
+        /// adapter read (`Ingest::take_given_of`).
+        fn hand_given<S: Store>(&self, daemon: &mut Daemon<S>, given: Given) {
+            let harness = self.harness.clone();
+            daemon
+                .with(|ingest, tree, store, around| {
+                    ingest.take_given_of(Some(&harness), given, tree, store, around)
+                })
+                .unwrap_or_else(|why| panic!("the ingest took no batch: {why:?}"));
+        }
+
+        /// What telemetry says of the session as it observes it: the harness's id, and no folder.
+        fn told(&self, node: NodeId, events: Vec<Event>) -> Given {
+            Given {
+                events,
+                seen: vec![self.seen(node, None)],
+            }
+        }
+    }
+
+    /// The sessions of the root agent of a session started by hand, as the tree holds them.
+    fn sessions<S: Store>(daemon: &Daemon<S>, by_hand: &ByHand) -> Vec<Session> {
+        daemon
+            .tree
+            .sessions(by_hand.agent())
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    /// The sums of cost of a run and of the whole log, as the views of the API read them: the lines
+    /// of the projection of cost against the tree of the moment (`hive_api::server::views`).
+    fn sums<S: Store>(daemon: &Daemon<S>, run: RunId) -> (Amounts, Amounts, Amounts) {
+        let mut cost = Cost::new(bench::prices(Timestamp::MIN), Zone::utc());
+        rebuild(&mut cost, &daemon.store.store.reader()).expect("the store reads");
+        let spine = Spine::of(&daemon.tree);
+        let accounts: Vec<Account> = Vec::new();
+        let read = cost.lines(&spine, &accounts);
+        let (mut of_run, mut total) = (Amounts::default(), Amounts::default());
+        for line in &read.lines {
+            total.add(&line.amounts);
+            if line.run == run {
+                of_run.add(&line.amounts);
+            }
+        }
+        (of_run, total, read.waiting)
+    }
+
+    /// A session that telemetry alone names is a session of the log: the ingest opens its run, its
+    /// root agent and the session itself at its first event, the session shows under its root
+    /// agent in the workspace of no folder of its node, as started when Hive met it, and its
+    /// request counts in its session, its run and the sums of the log. A hook that comes later
+    /// fills its folder and its start, with no second session, no second run and no second
+    /// meeting, and a rebuild of the tree from the log shows the same.
+    #[test]
+    fn a_session_that_telemetry_alone_names_is_a_session_of_the_log() {
+        fn case<S: Store>(make: impl Fn() -> S) {
+            let mut daemon = Daemon::new(make());
+            let node = daemon.home.node;
+            // The first session of the sitting is hooked.
+            let hooked = ByHand::new("first-conversation");
+            daemon.take(Given {
+                events: vec![hooked.start(node, 1, Source::Hook)],
+                seen: vec![hooked.seen(node, Some(FOLDER))],
+            });
+            let side = ByHand::new("second-conversation");
+            // Two batches of telemetry: the session is met in the first, which opens its run,
+            // and in no other.
+            side.hand(
+                &mut daemon,
+                side.side_request(node, 10, "req_title").to_vec(),
+            );
+            side.hand(
+                &mut daemon,
+                vec![side.main_thread_report(node, 11, "req_main")],
+            );
+            let held = daemon.held();
+            let of_side: Vec<&'static str> = held
+                .iter()
+                .filter(|stored| event(stored).run == Some(side.run()))
+                .map(|stored| event(stored).data.name())
+                .collect();
+            assert_eq!(
+                of_side,
+                [
+                    "run.started",
+                    "agent.started",
+                    "session.met",
+                    "model_request.completed",
+                    "model_request.reported",
+                    "model_request.reported",
+                ],
+                "the ingest meets the session once, right after the run and its root agent: {MEETING}"
+            );
+            let [session] =
+                sessions(&daemon, &side)
+                    .try_into()
+                    .unwrap_or_else(|all: Vec<Session>| {
+                        panic!(
+                            "one session under the root agent, not {}: {MEETING}",
+                            all.len()
+                        )
+                    });
+            assert_eq!(session.id, side.session);
+            assert_eq!(session.harness_id, Some(side.harness_id.clone()));
+            assert_eq!(session.started_at, time(10), "started when Hive met it");
+            assert_eq!(
+                session.placement.workspace(),
+                WorkspaceId::unplaced(node),
+                "in the workspace of no folder of its node until a source says its folder"
+            );
+            assert!(
+                !daemon.tree.started(side.session),
+                "a meeting is no start, so a hook writes the start: {MEETING}"
+            );
+            let (run, total, waiting) = sums(&daemon, side.run());
+            assert_eq!(
+                (run.requests, run.unpriced),
+                (1, 0),
+                "the side request counts in the run of its session, at a known cost"
+            );
+            assert!(run.money > 0, "the side request has a cost: {run:?}");
+            assert_eq!(total.money, run.money, "and in the sums of the log");
+            assert_eq!(waiting.requests, 0, "no request waits for its session");
+
+            // A hook of the session comes later, with its folder.
+            daemon.take(Given {
+                events: vec![side.start(node, 30, Source::Hook)],
+                seen: vec![side.seen(node, Some(FOLDER))],
+            });
+            let check = |daemon: &Daemon<S>, when: &str| {
+                let [session] =
+                    sessions(daemon, &side)
+                        .try_into()
+                        .unwrap_or_else(|all: Vec<Session>| {
+                            panic!(
+                                "{when}: one session after the hook, not {}: {MEETING}",
+                                all.len()
+                            )
+                        });
+                assert_eq!(session.id, side.session, "{when}");
+                assert_eq!(
+                    session.placement.workspace(),
+                    WorkspaceId::derived(node, FOLDER),
+                    "{when}: the start says the folder, over the meeting: {MEETING}"
+                );
+                assert_eq!(
+                    session.started_at,
+                    time(30),
+                    "{when}: the start says the start"
+                );
+                assert!(daemon.tree.started(side.session), "{when}");
+            };
+            check(&daemon, "after the hook");
+            let held = daemon.held();
+            let count = |kind: &str| {
+                held.iter()
+                    .filter(|stored| event(stored).run == Some(side.run()))
+                    .filter(|stored| event(stored).data.name() == kind)
+                    .count()
+            };
+            assert_eq!(
+                (
+                    count("run.started"),
+                    count("session.met"),
+                    count("session.started")
+                ),
+                (1, 1, 1),
+                "one run, one meeting and one start: {OPENING}"
+            );
+            let (run, total, _) = sums(&daemon, side.run());
+            assert_eq!(run.requests, 1, "the request still counts once in its run");
+            assert_eq!(total.money, run.money);
+
+            // The projections rebuilt from the log, as after a restart, show the same.
+            let mut tree = Tree::default();
+            rebuild(&mut tree, &daemon.store.store.reader()).expect("the store reads");
+            daemon.tree = tree;
+            check(&daemon, "after a rebuild");
+        }
+        case(memory);
+    }
+
+    /// The harness of a meeting is the one that the caller gives, where it derives the session.
+    /// Without it the ingest writes no meeting, though the tree holds a start of another session of
+    /// the harness, and the session waits for its start, as before: a harness guessed from the
+    /// tree would make the log depend on the order in which the batches came. With the harness
+    /// given, a batch that starts the session writes no meeting, wherever the start stands in it.
+    #[test]
+    fn the_harness_of_a_meeting_is_the_one_that_the_caller_gives() {
+        fn case<S: Store>(make: impl Fn() -> S) {
+            let met = |daemon: &Daemon<S>| {
+                kinds(&daemon.held())
+                    .iter()
+                    .filter(|kind| **kind == "session.met")
+                    .count()
+            };
+            let side = ByHand::new("only-told");
+            let hooked = ByHand::new("hooked");
+            // No harness given, with a start of the harness in the tree.
+            let mut daemon = Daemon::new(make());
+            let node = daemon.home.node;
+            daemon.take(vec![hooked.start(node, 1, Source::Hook)]);
+            daemon.take(side.told(node, side.side_request(node, 10, "req_title").to_vec()));
+            assert_eq!(met(&daemon), 0, "no harness is given: {MEETING}");
+            assert!(
+                sessions(&daemon, &side).is_empty(),
+                "the session waits for its start"
+            );
+            // The harness given by the caller.
+            let mut daemon = Daemon::new(make());
+            side.hand(
+                &mut daemon,
+                side.side_request(node, 10, "req_title").to_vec(),
+            );
+            assert_eq!(
+                met(&daemon),
+                1,
+                "the harness given derives the session: {MEETING}"
+            );
+            assert_eq!(sessions(&daemon, &side).len(), 1);
+            // A harness given that does not derive the session is not taken for it.
+            let mut daemon = Daemon::new(make());
+            let given = side.told(node, side.side_request(node, 10, "req_title").to_vec());
+            let other: HarnessName = "codex".parse().expect("a name");
+            daemon
+                .with(|ingest, tree, store, around| {
+                    ingest.take_given_of(Some(&other), given, tree, store, around)
+                })
+                .unwrap_or_else(|why| panic!("the ingest took no batch: {why:?}"));
+            assert_eq!(
+                met(&daemon),
+                0,
+                "another harness does not derive it: {MEETING}"
+            );
+            assert!(sessions(&daemon, &side).is_empty());
+            // The harness given, and the batch starts the session: a start of a hook on its own,
+            // and telemetry with the start of its session after it, write no meeting.
+            let mut daemon = Daemon::new(make());
+            hooked.hand_given(
+                &mut daemon,
+                Given {
+                    events: vec![hooked.start(node, 40, Source::Hook)],
+                    seen: vec![hooked.seen(node, Some(FOLDER))],
+                },
+            );
+            assert_eq!(
+                met(&daemon),
+                0,
+                "a batch that starts its session meets it in no event: {MEETING}"
+            );
+            assert!(daemon.tree.started(hooked.session));
+            let mut events = side.side_request(node, 50, "req_title").to_vec();
+            events.push(side.start(node, 51, Source::Hook));
+            side.hand_given(
+                &mut daemon,
+                Given {
+                    events,
+                    seen: vec![side.seen(node, Some(FOLDER))],
+                },
+            );
+            assert_eq!(
+                met(&daemon),
+                0,
+                "the start later in the batch is a start of the session: {MEETING}"
+            );
+            assert!(daemon.tree.started(side.session));
+        }
+        case(memory);
+    }
+
+    /// A run is filed by the event that opens it (`docs/concepts/run.md`, adopted runs): the run of
+    /// a session that telemetry opened, which names no folder, is filed under unfiled work, and a
+    /// later hook that names a folder that a project declares does not file it again, before a
+    /// rebuild and after it. A session whose hook comes first is filed by its folder.
+    #[test]
+    fn a_run_that_telemetry_opened_stays_filed_under_unfiled_work() {
+        fn case<S: Store>(make: impl Fn() -> S) {
+            let shop = project(0xb1);
+            let mut daemon = Daemon::new(make());
+            let node = daemon.home.node;
+            let system = daemon.places.system();
+            daemon.declarations = Box::new(Declared(vec![(
+                node,
+                Spelling::of(system, &folder(FOLDER)),
+                shop,
+            )]));
+            let told_first = ByHand::new("told-first");
+            told_first.hand(
+                &mut daemon,
+                told_first.side_request(node, 10, "req_a").to_vec(),
+            );
+            daemon.take(Given {
+                events: vec![told_first.start(node, 20, Source::Hook)],
+                seen: vec![told_first.seen(node, Some(FOLDER))],
+            });
+            let hooked_first = ByHand::new("hooked-first");
+            daemon.take(Given {
+                events: vec![hooked_first.start(node, 30, Source::Hook)],
+                seen: vec![hooked_first.seen(node, Some(FOLDER))],
+            });
+            hooked_first.hand(
+                &mut daemon,
+                hooked_first.side_request(node, 40, "req_b").to_vec(),
+            );
+            let unfiled = daemon.home.unfiled;
+            assert_eq!(
+                (filed(&daemon, &told_first), filed(&daemon, &hooked_first)),
+                (unfiled, shop),
+                "a run is filed once, by the event that opens it: {FILING}"
+            );
+            let mut tree = Tree::default();
+            rebuild(&mut tree, &daemon.store.store.reader()).expect("the store reads");
+            let projects = |tree: &Tree| {
+                [&told_first, &hooked_first]
+                    .map(|by_hand| tree.run(by_hand.run()).map(|run| run.project))
+            };
+            assert_eq!(
+                projects(&tree),
+                projects(&daemon.tree),
+                "a rebuild files the same"
+            );
+        }
+        case(memory);
+    }
+}

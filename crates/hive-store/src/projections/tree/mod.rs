@@ -293,6 +293,11 @@ struct SessionStart {
     /// The placement observed at the start: its harness, node and workspace, with no model, effort
     /// or account, which the reports fill.
     placement: Placement,
+    /// Whether a `session.met` says it, and no start: Hive met the session first in an event that
+    /// is not its start, and shows it in the workspace of no folder of its node
+    /// (`WorkspaceId::unplaced`) and as started when it met it, until the first start of it, which
+    /// replaces it whatever its time.
+    met: bool,
 }
 
 /// The tree of every run that the log holds.
@@ -382,8 +387,9 @@ pub struct Tree {
     numbers: Numbers,
     /// The places of the workspaces.
     places: Places,
-    /// The harnesses that a start named: the world, kept whatever folds, so that the lineage of a
-    /// session whose start memory does not hold names its ids under each of them ([`fold`]).
+    /// The harnesses that a start or a meeting of a session named: the world, kept whatever folds,
+    /// so that the lineage of a session whose start memory does not hold names its ids under each
+    /// of them ([`fold`]).
     harnesses: BTreeSet<HarnessName>,
     /// What the sessions that folded as parts of their own leave to the agent that they stood
     /// under: how many folded, and the latest life and end among them ([`fold`]).
@@ -580,9 +586,13 @@ impl Tree {
             .collect()
     }
 
-    /// Whether the log holds a start of the session, whether or not the start of its agent came.
+    /// Whether the log holds a start of the session, whether or not the start of its agent came. A
+    /// meeting of the session (`session.met`) is no start: a source that writes a start where the
+    /// log holds none writes it for a session that Hive only met.
     pub fn started(&self, session: SessionId) -> bool {
-        self.session_starts.contains_key(&session)
+        self.session_starts
+            .get(&session)
+            .is_some_and(|(_, start)| !start.met)
     }
 
     /// The run, the agent and the session of the id that a harness gave a session, where the log
@@ -935,6 +945,32 @@ impl Tree {
         data: &session::Started,
         dirty: &mut Dirty,
     ) {
+        self.session_opened(said, event, data, false, dirty);
+    }
+
+    /// Takes a `session.met`: the session as a start of it that says the harness and the harness's
+    /// id, in the workspace of no folder of the node of the event, which the first start of the
+    /// session replaces.
+    fn session_met(&mut self, said: Said, event: &Event, data: &session::Met, dirty: &mut Dirty) {
+        let data = session::Started {
+            harness: data.harness.clone(),
+            workspace: WorkspaceId::unplaced(event.node),
+            harness_id: Some(data.harness_id.clone()),
+        };
+        self.session_opened(said, event, &data, true, dirty);
+    }
+
+    /// Takes a start of a session, or a meeting of it where `met`. Of two starts the earlier
+    /// stands, and of two meetings the earlier; a start stands over a meeting whatever their times,
+    /// so that a hook that comes after telemetry fills the folder and the start of the session.
+    fn session_opened(
+        &mut self,
+        said: Said,
+        event: &Event,
+        data: &session::Started,
+        met: bool,
+        dirty: &mut Dirty,
+    ) {
         let (Some(agent), Some(id)) = (event.agent, event.session) else {
             return;
         };
@@ -954,6 +990,7 @@ impl Tree {
             harness: data.harness.clone(),
             harness_id: data.harness_id.clone(),
             placement,
+            met,
         };
         let wanted = self.wants_of(id);
         let before = self.session_starts.get(&id).cloned();
@@ -965,9 +1002,18 @@ impl Tree {
             .chain([data.workspace])
             .map(|workspace| (workspace, self.places.place(workspace)))
             .collect();
-        if !keep(&mut self.session_starts, id, said, start, Stands::Earlier) {
+        let stands = match &before {
+            None => true,
+            Some((held, kept)) => match (kept.met, met) {
+                (false, true) => false,
+                (true, false) => true,
+                _ => said < *held,
+            },
+        };
+        if !stands {
             return;
         }
+        self.session_starts.insert(id, (said, start));
         if let Some(((at, _), before)) = &before {
             let workspace = before.placement.workspace();
             self.places.drop_start(workspace, *at, id);
@@ -2298,10 +2344,15 @@ impl Projection for Tree {
             self.sessions_in.entry(run).or_default().insert(session);
             self.in_runs.entry(session).or_default().insert(run);
         }
-        if let Data::SessionStarted(data) = &event.data
-            && !self.harnesses.contains(&data.harness)
+        let harness = match &event.data {
+            Data::SessionStarted(data) => Some(&data.harness),
+            Data::SessionMet(data) => Some(&data.harness),
+            _ => None,
+        };
+        if let Some(harness) = harness
+            && !self.harnesses.contains(harness)
         {
-            self.harnesses.insert(data.harness.clone());
+            self.harnesses.insert(harness.clone());
         }
         match &event.data {
             Data::RunStarted(data) => self.run_started(said, event, data, &mut dirty),
@@ -2322,6 +2373,7 @@ impl Projection for Tree {
                 }
             }
             Data::SessionStarted(data) => self.session_started(said, event, data, &mut dirty),
+            Data::SessionMet(data) => self.session_met(said, event, data, &mut dirty),
             Data::SessionEnded(data) => {
                 if let Some(session) = event.session {
                     let end = SessionEnd {
@@ -5413,5 +5465,49 @@ mod tests {
                  {one_name}: {few} and {many} entries: {NUMBERS}"
             );
         }
+    }
+
+    /// A start of a session replaces a meeting of it (`session.met`) and leaves nothing of it
+    /// behind, whichever of the two the log holds first: the sessions of the agent, of the id of
+    /// the harness and of each workspace, and the starts of the places, are those of a log that
+    /// holds the start alone.
+    #[test]
+    fn a_start_that_replaces_a_meeting_leaves_nothing_of_it() {
+        let held = |meeting: Option<bool>| {
+            let mut log = Log::new();
+            let id = ExternalId::from_reported("met-first").expect("an id");
+            let session = SessionId::derived(&log.harness, None, &id);
+            let (run, agent) = (RunId::derived(session), AgentId::derived(session));
+            log.run(10, run, "session-met-first");
+            log.agent(10, (run, agent), None, "root", Hosting::OwnSession);
+            let met = session::Met {
+                harness: log.harness.clone(),
+                harness_id: id,
+            };
+            let ids = (run, Some(agent), Some(session));
+            if meeting == Some(true) {
+                log.push(10, ids, None, met.clone().into());
+            }
+            log.named(30, (run, agent), "met-first", false);
+            if meeting == Some(false) {
+                log.push(10, ids, None, met.into());
+            }
+            let mut follower = Follower::new();
+            follower.take(&log.texts);
+            let tree = follower.tree;
+            assert!(tree.started(session), "{meeting:?}");
+            (tree.own.0, tree.by_harness.0, tree.named_at.0, tree.places)
+        };
+        let alone = held(None);
+        assert_eq!(
+            held(Some(true)),
+            alone,
+            "the meeting first: Tree::session_opened in crates/hive-store/src/projections/tree/mod.rs"
+        );
+        assert_eq!(
+            held(Some(false)),
+            alone,
+            "the start first: Tree::session_opened in crates/hive-store/src/projections/tree/mod.rs"
+        );
     }
 }

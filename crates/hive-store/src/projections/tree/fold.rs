@@ -228,17 +228,17 @@ impl Tree {
         self.places.held() + self.harnesses.len()
     }
 
-    /// The keys that an event names, by which the hub and the net of the catch-up
-    /// (`Parted::names`) find a folded group to bring back before the event is taken: the run, the
-    /// agent and the session of its envelope, the parent that an `agent.started` names, the
-    /// session that a `session.launched` continues, the id of the harness that a start states, and
-    /// each id that the lineage of a report names. A start also names each id of the lineage that
-    /// memory holds of its session, under its harness, since its session waits on those ids from
-    /// its start on. The ids of a lineage of a report are those of the harness of its session,
-    /// where memory holds its start, and are named under each harness that a start named
-    /// otherwise: on a path without the hub, the net takes the keys of a report on a folded
-    /// session before the group that holds its start comes back. The id of an end is that of a
-    /// prompt and names no session.
+    /// The keys that an event names, by which the hub and the net of the catch-up (`Parted::names`)
+    /// find a folded group to bring back before the event is taken: the run, the agent and the
+    /// session of its envelope, the parent that an `agent.started` names, the session that a
+    /// `session.launched` continues, the id of the harness that a start or a meeting of a session
+    /// states, and each id that the lineage of a report names. A start or a meeting also names each
+    /// id of the lineage that memory holds of its session, under its harness, since its session
+    /// waits on those ids from its start on. The ids of a lineage of a report are those of the
+    /// harness of its session, where memory holds its start, and are named under each harness that
+    /// a start named otherwise: on a path without the hub, the net takes the keys of a report on a
+    /// folded session before the group that holds its start comes back. The id of an end is that of
+    /// a prompt and names no session.
     pub fn named(&self, event: &Event) -> Vec<Key> {
         let mut keys: Vec<Key> = [
             event.run.map(Key::Run),
@@ -258,6 +258,18 @@ impl Tree {
                 for derivation in lineage.into_iter().flatten() {
                     keys.push(Key::Harness(
                         started.harness.clone(),
+                        derivation.session.clone(),
+                    ));
+                }
+            }
+            // A meeting of a session names what a start of it names: the id of the harness, and
+            // the lineage that memory holds of the session.
+            Data::SessionMet(met) => {
+                keys.push(Key::Harness(met.harness.clone(), met.harness_id.clone()));
+                let lineage = event.session.and_then(|session| self.lineage(session));
+                for derivation in lineage.into_iter().flatten() {
+                    keys.push(Key::Harness(
+                        met.harness.clone(),
                         derivation.session.clone(),
                     ));
                 }
