@@ -6,12 +6,13 @@
 # budgets and the soak on each system, every test once more under the profile that tries a failed
 # test again and then the kill tests of the night, every fuzz target under libFuzzer on Linux
 # x86_64, the mutants of the pure cores on Linux x86_64, on one system the exported schema of an
-# event against its reader, and the flows of the web UI in Chromium, Firefox and WebKit on Linux
-# x86_64. The job `record` takes in every result, adds the night to the history of the nights on
-# the branch nightly-history, and keeps one ticket for each lane that fails. A run on a Sunday is
-# the week, in which the soak plays a larger week, the fuzz targets run longer and every pure core
-# is mutated whole. A block adds a test to a lane by a file or a module of the lane's name, never by
-# a line here. docs/testing.md says what the night holds and how a failing lane reports. No lane
+# event against its reader, the flows of the web UI in Chromium, Firefox and WebKit on Linux
+# x86_64, and the page of the coverage ledger against what its generator writes, on Linux x86_64.
+# The job `record` takes in every result, adds the night to the history of the nights on the
+# branch nightly-history, and keeps one ticket for each lane that fails. A run on a Sunday is the
+# week, in which the soak plays a larger week, the fuzz targets run longer and every pure core is
+# mutated whole. A block adds a test to a lane by a file or a module of the lane's name, never by a
+# line here. docs/testing.md says what the night holds and how a failing lane reports. No lane
 # calls a model, and none runs in the checks of a pull request.
 
 name: nightly
@@ -26,7 +27,7 @@ on:
         type: boolean
         default: false
       lanes:
-        description: "The lanes of block B23 to run, by name (measure, tests, fuzz, mutants, schema, browsers), or all"
+        description: "The lanes of block B23 to run, by name (measure, tests, fuzz, mutants, schema, browsers, ledger), or all"
         type: string
         default: all
 
@@ -523,12 +524,50 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+  # The page of the coverage ledger, docs/testing/ledger.md, against what its generator writes from
+  # the sources of the branch, and every thing of it by a test or a written reason. A pull request
+  # holds the second alone, since the page lists every skipped test and almost every change would
+  # have to write it. The page is written the same on every system, so it is read on one.
+  ledger:
+    name: the coverage ledger (${{ matrix.system }})
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.lanes), 'ledger')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: linux-x86_64, runner: ubuntu-24.04 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - name: Check out the branch of the run
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE }}
+      - name: The page of the ledger against what its generator writes
+        env:
+          SYSTEM: ${{ matrix.system }}
+          NIGHT: ${{ needs.plan.outputs.night }}
+        run: node tools/nightly/lane.mjs ledger --system "$SYSTEM" --night "$NIGHT"
+      - name: Keep the result
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nightly-ledger-${{ matrix.system }}
+          path: nightly-out/
+          if-no-files-found: warn
+          retention-days: 30
+
   # Takes in every result, adds the night to the history of the nights, and keeps one ticket for
   # each lane that fails. Only a run on the schedule on the main branch writes the history and the
   # tickets; any other run writes what it would do to its summary.
   record:
     name: record of the night
-    needs: [plan, measure, tests, fuzz, mutants, schema, browsers]
+    needs: [plan, measure, tests, fuzz, mutants, schema, browsers, ledger]
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15

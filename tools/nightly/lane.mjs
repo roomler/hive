@@ -1,4 +1,4 @@
-// Usage: node tools/nightly/lane.mjs <measure|tests|kill|schema> --system <name> --night <date> [--scale <n>] [--tries <n>]
+// Usage: node tools/nightly/lane.mjs <measure|tests|kill|schema|ledger> --system <name> --night <date> [--scale <n>] [--tries <n>]
 //
 // Runs one lane of the night on one system, and writes a result for each ticket of the lane to
 // nightly-out/<ticket>-<system>.json, beside the report of nextest of each run, which is
@@ -31,6 +31,13 @@
 //             the build, then a clean install of tools/nightly/schema from its lock, then its judge
 //             on the cases: the ticket `schema`, which names each fault of the judge. A step
 //             after one that failed does not run.
+//   ledger    the page of the coverage ledger, docs/testing/ledger.md, against what its generator
+//             writes from the sources of the checkout (tools/ledger/ledger.mjs check), and every
+//             thing of it by a test or a written reason: the ticket `ledger`, which names each line
+//             that the check printed. A pull request holds only that every thing has a test or a
+//             reason, since the page lists every skipped test and almost every change would have to
+//             write it; a change in the name of block B23 writes it again with
+//             `node tools/ledger/ledger.mjs write`. It runs no cargo and writes no report.
 //
 // A block adds a test to these lanes by a file or a module of that name, never by a line of the
 // workflow. The filter of a lane names a test binary only where the workspace holds one of that
@@ -40,6 +47,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { isMain } from "../ci/main.mjs";
+import { main as ledgerMain } from "../ledger/ledger.mjs";
 import { flagsOf, NIGHT_SCALE } from "./plan.mjs";
 
 /** The tests of the soak in a module named `soak`, at any depth. */
@@ -216,6 +224,34 @@ export function faultsOf(judged) {
  */
 export const imageOf = (env) => (env.ImageOS && env.ImageVersion ? `${env.ImageOS}-${env.ImageVersion}` : null);
 
+/** A system as the matrix names it. */
+const SYSTEM = /^[a-z0-9_]+(-[a-z0-9_]+)+$/;
+
+/**
+ * Runs the lane ledger: the check of the page of the coverage ledger, which writes nothing to the
+ * checkout, and writes its result to nightly-out/ledger-<system>.json. Each line that the check
+ * printed as an error is a failure, named by its system: the page that differs, a thing with neither
+ * a test nor a written reason, a line `Ledger:` that names no thing, a source that does not read.
+ * @param {{ system: string, night: string, image?: string | null, root: string }} how
+ * @param {(argv: string[], io: { root: string, error: (line: string) => void, log: (line: string) => void }) => Promise<number>} [check] the command of the ledger, which a test replaces
+ * @param {{ log: (line: string) => void, error: (line: string) => void }} [say] where the lane prints the totals and the failures of the check, the log of its job
+ * @returns {Promise<boolean>} whether the page is what the generator writes and nothing is missing
+ */
+export async function runLedger(how, check = (argv, io) => ledgerMain(argv, io), say = console) {
+  if (!SYSTEM.test(how.system)) throw new Error(`a system is named as the matrix names it, as linux-x86_64, not ${JSON.stringify(how.system)}`);
+  /** @type {string[]} */
+  const errors = [];
+  const code = await check(["check"], { root: how.root, error: (line) => errors.push(line), log: (line) => say.log(line) });
+  for (const line of errors) say.error(line);
+  const failures = errors.map((line) => `${how.system}: ${line}`);
+  if (code !== 0 && failures.length === 0) failures.push(`${how.system}: the check of the ledger ended with code ${code} and named no failure`);
+  const result = { lane: "ledger", of: "ledger", system: how.system, night: how.night, image: how.image ?? null, passed: failures.length === 0, failures, flaky: [], reports: [] };
+  const out = path.join(how.root, OUT);
+  fs.mkdirSync(out, { recursive: true });
+  fs.writeFileSync(path.join(out, `ledger-${how.system}.json`), `${JSON.stringify(result, null, 2)}\n`);
+  return result.passed;
+}
+
 /**
  * Runs a lane and writes its results.
  * @param {string} lane
@@ -224,7 +260,7 @@ export const imageOf = (env) => (env.ImageOS && env.ImageVersion ? `${env.ImageO
  * @returns {boolean} whether every ticket of the lane passed
  */
 export function runLane(lane, how, spawn = (argv, env) => spawnSync(argv[0], argv.slice(1), { cwd: how.root, env: { ...process.env, ...env }, stdio: "inherit" }).status) {
-  if (!/^[a-z0-9_]+(-[a-z0-9_]+)+$/.test(how.system)) throw new Error(`a system is named as the matrix names it, as linux-x86_64, not ${JSON.stringify(how.system)}`);
+  if (!SYSTEM.test(how.system)) throw new Error(`a system is named as the matrix names it, as linux-x86_64, not ${JSON.stringify(how.system)}`);
   const out = path.join(how.root, OUT);
   fs.mkdirSync(out, { recursive: true });
   const junit = path.join(how.target, "nextest", "nightly", "junit.xml");
@@ -266,6 +302,9 @@ if (isMain(import.meta.url)) {
   const target = process.env.CARGO_TARGET_DIR ? path.resolve(process.env.CARGO_TARGET_DIR) : path.join(root, "target");
   const number = (/** @type {string | undefined} */ value, /** @type {number} */ otherwise) => (value === undefined ? otherwise : Number.parseInt(value, 10));
   const image = imageOf(process.env);
-  const passed = runLane(lane ?? "", { system: flags.system ?? "", night: flags.night ?? "", image, scale: number(flags.scale, NIGHT_SCALE), tries: number(flags.tries, TRIES), targets: targetsOf(lane ?? "", root), root, target });
+  const passed =
+    lane === "ledger"
+      ? await runLedger({ system: flags.system ?? "", night: flags.night ?? "", image, root })
+      : runLane(lane ?? "", { system: flags.system ?? "", night: flags.night ?? "", image, scale: number(flags.scale, NIGHT_SCALE), tries: number(flags.tries, TRIES), targets: targetsOf(lane ?? "", root), root, target });
   process.exitCode = passed ? 0 : 1;
 }

@@ -5,7 +5,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { CASES_VAR, casesOf, commandsOf, faultsOf, filterOf, imageOf, KILL, LOAD, LOAD_SECONDS, OUT, resultOf, runLane, SCALE_VAR, SCHEMA_TESTS, SECONDS_VAR, SOAK, targetsOf, testTargetsOf } from "./lane.mjs";
+import { main as ledger, PAGE, pageOf, ROWS, Unread } from "../ledger/ledger.mjs";
+import { CASES_VAR, casesOf, commandsOf, faultsOf, filterOf, imageOf, KILL, LOAD, LOAD_SECONDS, OUT, resultOf, runLane, runLedger, SCALE_VAR, SCHEMA_TESTS, SECONDS_VAR, SOAK, targetsOf, testTargetsOf } from "./lane.mjs";
+import { outcomesOf } from "./record.mjs";
 
 /** A report of nextest, in its form of JUnit, with invented tests. */
 const REPORT = `<?xml version="1.0" encoding="UTF-8"?>
@@ -306,4 +308,35 @@ test("the job of the lane tests installs on Linux the secret service that the st
   assert.match(steps[install], /\n {8}if: runner\.os == 'Linux'\n/, "on Linux alone");
   assert.ok(install < at(/node tools\/nightly\/lane\.mjs tests /), "before the lane tests");
   assert.ok(install < at(/node tools\/nightly\/lane\.mjs kill /), "and before the lane kill");
+});
+
+test("the lane ledger fails where the page differs from what the generator writes, or a thing is missing, and its ticket names each line", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hive-lane-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  // The ledger of a checkout with nothing in it: the check of the ledger itself, on a reader that a test gives.
+  const empty = { rows: Object.fromEntries(ROWS.map((row) => [row, { lines: [] }])), missing: [], problems: [] };
+  const on = (/** @type {() => Promise<any>} */ read) => (/** @type {string[]} */ argv, /** @type {any} */ io) => ledger(argv, { ...io, read });
+  const quiet = { log: () => {}, error: () => {} };
+  const how = { system: "linux-x86_64", night: "2027-03-07", image: "ubuntu24-20270301.1", root };
+  const result = () => JSON.parse(fs.readFileSync(path.join(root, OUT, "ledger-linux-x86_64.json"), "utf8"));
+  fs.mkdirSync(path.join(root, path.dirname(PAGE)), { recursive: true });
+  fs.writeFileSync(path.join(root, PAGE), pageOf(empty.rows));
+  assert.equal(await runLedger(how, on(async () => empty), quiet), true, "the page that the generator writes passes");
+  assert.deepEqual(result(), { lane: "ledger", of: "ledger", system: "linux-x86_64", night: "2027-03-07", image: "ubuntu24-20270301.1", passed: true, failures: [], flaky: [], reports: [] });
+  fs.writeFileSync(path.join(root, PAGE), `${pageOf(empty.rows)}A line that a change added and the generator does not write.\n`);
+  assert.equal(await runLedger(how, on(async () => empty), quiet), false, "a page that differs fails the lane");
+  assert.deepEqual(result().failures, ["linux-x86_64: docs/testing/ledger.md is not what the ledger writes from this checkout: run node tools/ledger/ledger.mjs write."]);
+  assert.equal(fs.readFileSync(path.join(root, PAGE), "utf8").endsWith("the generator does not write.\n"), true, "the lane writes no page");
+  // The ticket of the lane fails with the line of the page, and the plan reads the lane on its one system.
+  const outcomes = outcomesOf([{ ...result(), folder: root }], { lanes: ["ledger"], jobs: { ledger: { result: "failure" } } });
+  assert.deepEqual(outcomes.get("ledger"), { passed: false, failures: result().failures });
+  assert.equal(outcomes.get("tests"), null);
+  fs.writeFileSync(path.join(root, PAGE), pageOf(empty.rows));
+  assert.equal(await runLedger(how, on(async () => ({ ...empty, missing: ["kind run.paused"] })), quiet), false, "a thing with neither a test nor a reason fails it too");
+  assert.deepEqual(result().failures, ["linux-x86_64: missing: kind run.paused has neither a test nor a written reason"]);
+  assert.equal(await runLedger(how, on(async () => { throw new Unread("x.rs: does not read"); }), quiet), false, "and so does a source that does not read");
+  assert.deepEqual(result().failures, ["linux-x86_64: The ledger could not be read: x.rs: does not read"]);
+  assert.equal(await runLedger(how, async () => 1, quiet), false);
+  assert.deepEqual(result().failures, ["linux-x86_64: the check of the ledger ended with code 1 and named no failure"]);
+  await assert.rejects(runLedger({ ...how, system: "a machine" }, on(async () => empty), quiet), /as the matrix names it/);
 });
