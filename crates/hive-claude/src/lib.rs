@@ -10,6 +10,7 @@ pub mod hooks;
 pub mod launch;
 pub mod render;
 pub mod reply;
+pub mod sessions;
 pub mod setup;
 pub mod statusline;
 pub mod steer;

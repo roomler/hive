@@ -1111,6 +1111,7 @@ dependencies = [
  "hive-core",
  "hive-rules",
  "hive-testkit",
+ "libc",
  "proptest",
  "serde",
  "serde_json",
