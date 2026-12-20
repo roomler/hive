@@ -7,40 +7,88 @@
 //!   by its id, both descending. The server narrows and pages the list (`hive_api::server`).
 //! - **A refusal** is the one that the writer of shadow mode keeps for the session's own agent
 //!   ([`Shadow::refused`]): a session refused with no dial of its tier on its harness reads as
-//!   `refused` with `no_dial`. The daemon runs no writer yet, so it keeps no refusal, and every
-//!   session that the log decided nothing for reads as `undecided`.
+//!   `refused` with `no_dial`. The writer keeps its refusals in memory, so a restart forgets them
+//!   until its first pass over the log decides again.
+//!
+//! **The writer of shadow mode** runs in the daemon (B19's `hive_router::shadow::writer`), in a
+//! pass of its own: a job of the writer of the store that catches up the ledger as the writer sees
+//! it and appends the shadow decision of every subject that it holds pending ([`decisions`]), so
+//! the next pass decides nothing again (`Hub::decide_shadow`). The hub asks for a pass once a job
+//! that answers a request, or a batch of the scheduler, is kept, and when the policies change
+//! (`Hub::shadow_due`), and a task of the serving runs it, one at a time: what is asked while a
+//! pass runs makes one pass more after it (`listen.rs`, The serving). So the job of a hook holds
+//! no work of the writer, and its answer never waits for a pass: under load one pass decides what
+//! many hooks started, with one read of the log and one append. A start is kept before its
+//! decision, so a daemon that stops between the two leaves the session undecided until the pass of
+//! its next start. At its start the daemon runs one pass over the whole log, which decides the
+//! sessions that ran while no writer ran. Each pass asks only the subjects that came to wait since
+//! the pass before, and after new policies those that the writer refused or found no policy for
+//! (B19's `Shadow::decide`), so what it costs does not grow with the log. A pass whose decisions
+//! are not written gives them back to the writer (B19's `Shadow::unwritten`), and the next pass
+//! asks them again.
+//!
+//! **The policy of a session** is the one that the snapshot of the registry that stands gives its
+//! project, with the router file of the checkout of its workspace as its own where the tree knows
+//! that checkout (D15 of B19, [`Policies`]). Where the daemon reads the files of the person, the
+//! snapshot is the one that stands when the job decides, and the writer first asks the registry
+//! for the checkout of the workspace of each subject, once for each workspace in a run of the
+//! daemon (`Checkouts::below`): so a session that starts below a checkout, a worker in it, and a
+//! session that the start decides after a restart, before any hook made that checkout a root of
+//! the registry again, are each decided by the files of that checkout and never by a part of the
+//! files. The policies and the writer's memory are kept under one lock ([`Writing`]), so a new
+//! snapshot, which makes the writer forget its refusals and the sessions that had no policy (D16
+//! of B19), cannot come between the policies by which a job decides and what it keeps. Where the
+//! ledger holds a subject with more than one shadow decision, which no writer writes, the daemon
+//! says how many in its log ([`Ledger::twice`]), once each time the count rises.
 //! - **The drift** judges each request by the spellings of the models that the build ships
 //!   ([`files::spellings`]).
 //! - **A sum past what the API holds** refuses the list with `500 internal`, as the cost refuses a
 //!   table that it cannot sum.
 
 use core::cmp::Reverse;
+use core::fmt;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::router::RouterSessionView;
+use hive_core::clock::{Clock, Entropy, draw};
+use hive_core::event::{Event, EventId};
+use hive_core::id::{NodeId, WorkspaceId};
+use hive_core::place::Folder;
+use hive_router::contract::Policy;
 use hive_router::rules::files;
+use hive_router::shadow::decide::{Facts, ShadowEvent};
 use hive_router::shadow::drift::Spellings;
 use hive_router::shadow::ledger::Ledger;
 use hive_router::shadow::writer::Shadow;
+use hive_store::contract::StoreError;
 use hive_store::projections::cost::Cost;
+use hive_store::projections::tree::Tree;
 
+use super::hub::Checkouts;
 use crate::cli::router::view::view_of;
 
 /// What the daemon keeps for the list of the router beside its projections: the memory of the
 /// writer of shadow mode, with its refusals, and the spellings by which a drift is judged.
 #[derive(Clone, Debug)]
 pub struct Routing {
-    /// The writer's memory, whose refusals the list shows.
-    pub shadow: Shadow,
+    /// The writer of shadow mode, whose refusals the list shows, shared with the jobs of the
+    /// writer.
+    pub shadow: Arc<Mutex<Writing>>,
     /// The spellings of the models, one model each.
     pub spellings: Spellings,
 }
 
 impl Routing {
-    /// What a daemon keeps at its start: no refusal, and the spellings of the models of the build.
-    pub fn new() -> Self {
+    /// What a daemon keeps at its start: no refusal, the policies `policies`, and the spellings
+    /// of the models of the build.
+    pub fn new(policies: Arc<dyn Policies>) -> Self {
         Self {
-            shadow: Shadow::new(),
+            shadow: Arc::new(Mutex::new(Writing {
+                shadow: Shadow::new(),
+                policies,
+            })),
             spellings: files::spellings(),
         }
     }
@@ -48,7 +96,7 @@ impl Routing {
 
 impl Default for Routing {
     fn default() -> Self {
-        Self::new()
+        Self::new(Arc::new(NoPolicies))
     }
 }
 
@@ -67,7 +115,12 @@ impl Routed<'_> {
     /// The items of the list, newest first, or the refusal of a list with a sum past what the API
     /// holds.
     pub fn items(&self) -> Result<Vec<RouterSessionView>, Problem> {
-        let refused = self.routing.shadow.refused();
+        let writing = self
+            .routing
+            .shadow
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let refused = writing.shadow.refused();
         let mut items = Vec::new();
         for session in self.ledger.sessions() {
             let why = self
@@ -91,5 +144,106 @@ impl Routed<'_> {
         }
         items.sort_by_key(|item| Reverse((item.started_at, item.session)));
         Ok(items)
+    }
+}
+
+/// The policies by which the writer of shadow mode decides a session: those of one snapshot of the
+/// registry (`defined.rs`), or none.
+pub trait Policies: Send + Sync {
+    /// The policy of a session's facts, the checkout of its workspace being `checkout` where the
+    /// tree knows it, or `None` where there is none and the session waits.
+    fn policy(&self, facts: &Facts, checkout: Option<&Folder>) -> Option<Policy>;
+}
+
+/// The writer of shadow mode: its memory, and the policies of the snapshot of the registry that
+/// stands, by which it decides where the daemon reads no files of the person, under one lock (the
+/// module doc).
+pub struct Writing {
+    /// The writer's memory, whose refusals the list shows.
+    pub shadow: Shadow,
+    /// The policies that the registry gave last (`Hub::define_policies`).
+    pub policies: Arc<dyn Policies>,
+}
+
+impl fmt::Debug for Writing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Writing")
+            .field("shadow", &self.shadow)
+            .finish_non_exhaustive()
+    }
+}
+
+/// No policy: the writer decides nothing, as before the registry gives one.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoPolicies;
+
+impl Policies for NoPolicies {
+    fn policy(&self, _: &Facts, _: Option<&Folder>) -> Option<Policy> {
+        None
+    }
+}
+
+/// The texts of the shadow decisions of every subject that came to wait in `ledger` since the
+/// writer of `writing` last decided, or that it is to ask again, and that it does not refuse, each
+/// under an id made from `clock` and `entropy`, on the node `node`. The checkout of a session's
+/// workspace is the one that `tree` records for it, where the workspace is a folder of `node`, the
+/// node of the home whose registry gives the policies. Where the daemon reads the files of the
+/// person (`checkouts`), the policies are those of the snapshot that stands, once the registry was
+/// asked for the checkout of each workspace not in `asked`, which then holds it (the module doc).
+///
+/// It gives the texts with the decisions that they write, which the caller gives back to the writer
+/// where it does not write the texts (`Shadow::unwritten`).
+///
+/// # Errors
+///
+/// A source of randomness that gives nothing, or a decision that is no event, which no writer of
+/// B19 makes: the writer is then given back every decision of the call, and the next asks them
+/// again.
+pub fn decisions(
+    writing: &mut Writing,
+    ledger: &mut Ledger,
+    (tree, asked): (&Tree, &mut BTreeSet<WorkspaceId>),
+    checkouts: Option<&dyn Checkouts>,
+    node: NodeId,
+    (clock, entropy): (&dyn Clock, &dyn Entropy),
+) -> Result<(Vec<String>, Vec<ShadowEvent>), StoreError> {
+    let Writing { shadow, policies } = writing;
+    let decided = shadow.decide(ledger, &mut |facts| {
+        let workspace = facts.found.workspace();
+        let place = tree.place(workspace).filter(|place| place.node == node);
+        let Some(checkouts) = checkouts else {
+            let checkout = place.and_then(|place| place.checkout);
+            return policies.policy(facts, checkout.as_ref());
+        };
+        if let Some(place) = &place
+            && asked.insert(workspace)
+        {
+            // The checkout that holds the folder becomes a root of the registry, where one does.
+            checkouts.below(&place.folder);
+        }
+        let checkout = place.and_then(|place| place.checkout);
+        checkouts.policies().policy(facts, checkout.as_ref())
+    });
+    let texts = decided
+        .iter()
+        .cloned()
+        .map(|event| {
+            let id = draw(clock, entropy)
+                .map_err(|error| StoreError::new(format!("no id for a shadow decision: {error}")))?
+                .id(EventId::new);
+            let event = Event::new(event.fields(id, node)).map_err(|error| {
+                StoreError::new(format!("a shadow decision is no event: {error}"))
+            })?;
+            serde_json::to_string(&event).map_err(|error| {
+                StoreError::new(format!("a shadow decision is not written: {error}"))
+            })
+        })
+        .collect::<Result<Vec<String>, StoreError>>();
+    match texts {
+        Ok(texts) => Ok((texts, decided)),
+        Err(error) => {
+            shadow.unwritten(&decided);
+            Err(error)
+        }
     }
 }

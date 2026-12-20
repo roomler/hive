@@ -17,6 +17,7 @@
 //! the clock past that time and waits for the scan within [`WAIT`], through the deadline of the
 //! kit.
 
+use std::collections::BTreeMap;
 use std::io::{self, Read as _, Write as _};
 use std::net::{Ipv4Addr, TcpStream};
 use std::path::Path;
@@ -31,7 +32,7 @@ use hive::daemon::listen::{Config, serve, start};
 use hive::daemon::sources::pause;
 use hive_api::contract::door::ApiFile;
 use hive_api::contract::views::{Page, RunView, SessionView};
-use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
+use hive_core::clock::{Clock as _, SeededEntropy, SimulatedClock, draw};
 use hive_core::id::ProjectId;
 use hive_core::place::{Folder, Spelling};
 use hive_core::plan::DefinitionVersion;
@@ -112,7 +113,13 @@ struct Serving {
 impl Serving {
     /// A daemon started in `home`, on a simulated clock and seeded randomness.
     fn start(home: Home) -> Self {
-        let at = Timestamp::from_unix_millis(FROM_MS).expect("a time");
+        Self::start_at(home, FROM_MS, 7)
+    }
+
+    /// A daemon started in `home`, on a simulated clock from `from_ms` and the randomness of
+    /// `seed`.
+    fn start_at(home: Home, from_ms: i64, seed: u64) -> Self {
+        let at = Timestamp::from_unix_millis(from_ms).expect("a time");
         hive::daemon::kept::keep_a_port_of_the_system(home.folder(), at).expect("a port is kept");
         let clock = Arc::new(SimulatedClock::new(at));
         let (diagnostics, queue) = Diagnostics::new();
@@ -128,7 +135,7 @@ impl Serving {
                 dev: None,
             },
             Arc::clone(&clock) as _,
-            Arc::new(SeededEntropy::new(7)),
+            Arc::new(SeededEntropy::new(seed)),
             diagnostics,
         )
         .unwrap_or_else(|why| panic!("the daemon of the test does not start: {why}"));
@@ -176,6 +183,21 @@ impl Serving {
             .and_then(|status| status.parse().ok())
             .expect("a status");
         (status, serde_json::from_str(body).expect("a body of JSON"))
+    }
+
+    /// Stops the daemon, and starts another in the same home an hour later on the clock, with
+    /// other randomness, as a restart does.
+    fn restarted(mut self) -> Self {
+        self.ended()
+            .unwrap_or_else(|why| panic!("the serving did not end within {WAIT:?}: {why}"))
+            .unwrap_or_else(|why| panic!("the serving ended badly: {why}"));
+        let later = self.clock.now().unix_millis().saturating_add(3_600_000);
+        let home = std::mem::replace(
+            &mut self.home,
+            Home::new("registry-spare").expect("a home of the test"),
+        );
+        drop(self);
+        Self::start_at(home, later, 8)
     }
 
     /// The paths of the projects of the views, in their order.
@@ -768,4 +790,128 @@ const ROLE_AFTER: &str = "---\ntier: deep\n---\nYou review a change.\n";
 fn version_in(folder: &Path, path: &str) -> DefinitionVersion {
     let text = std::fs::read_to_string(folder.join(path)).expect("the file of a definition");
     version_of(&text)
+}
+
+/// A router file of a checkout of the test: its default tier `tier`, with a dial of that tier on
+/// Claude Code to the model `model`, which the files of the home lack.
+fn routed(tier: &str, model: &str) -> String {
+    format!(
+        "[default]\ntier = \"{tier}\"\n\n[tiers.claude-code]\n{tier} = {{ model = \"{model}\", effort = \"low\" }}\n"
+    )
+}
+
+/// The decision of the list of the router for the session of each project, by the id of the
+/// project, once the list holds a session of each of `projects` and that of the first is decided,
+/// within [`WAIT`]: the pass of shadow mode that decides a session runs after its hook is answered
+/// (the module doc of `daemon/router.rs`).
+fn decisions_of(serving: &Serving, projects: &[&str]) -> BTreeMap<String, String> {
+    let bound = Deadline::after(WAIT);
+    loop {
+        let (status, page) = serving.get("/v1/router/sessions?limit=100");
+        assert_eq!(status, 200, "{page}");
+        let decided: BTreeMap<String, String> = page["items"]
+            .as_array()
+            .expect("the items of a page")
+            .iter()
+            .map(|item| {
+                (
+                    item["project"].as_str().expect("a project").to_owned(),
+                    item["decision"].to_string(),
+                )
+            })
+            .collect();
+        if projects
+            .iter()
+            .all(|project| decided.contains_key(*project))
+            && projects
+                .first()
+                .and_then(|first| decided.get(*first))
+                .is_some_and(|decision| decision.contains("\"decided\""))
+        {
+            return decided;
+        }
+        assert!(
+            !bound.passed(),
+            "the list of the router holds no session of each project within {WAIT:?}: {decided:?}"
+        );
+        pause(Duration::from_millis(20));
+    }
+}
+
+/// A session that starts below a checkout is decided in shadow mode by the router file of that
+/// checkout, which the files of the home lack (D15 of B19), by the pass after the hook that starts
+/// it, though no scan gave the hub the checkout yet. A session whose checkout's router file never
+/// loaded waits undecided (D14 of B19); once the file loads, the start of the daemon after a
+/// restart, whose registry holds the home alone, decides it by that file, and decides the first
+/// session nothing again. A decision made on the files of the home alone would name the shipped
+/// default, the tier `standard`, and neither model of the checkouts.
+#[test]
+fn a_session_below_a_checkout_is_decided_in_shadow_by_the_router_file_of_the_checkout() {
+    let work = Home::new("registry-checkouts").expect("a folder of the work of the test");
+    let projects = [
+        "019af463-8f9b-7003-8203-040506070809",
+        "019af463-8f9b-7004-8203-040506070809",
+    ];
+    let (first, second) = (work.folder().join("first"), work.folder().join("second"));
+    for (checkout, (id, name)) in [&first, &second]
+        .into_iter()
+        .zip(projects.iter().zip(["first", "second"]))
+    {
+        std::fs::create_dir_all(checkout.join("src")).expect("the folders of a checkout");
+        write(
+            checkout,
+            ".hive/project.toml",
+            &format!("id = \"{id}\"\nname = \"{name}\"\n"),
+        );
+    }
+    write(
+        &first,
+        ".hive/router.toml",
+        &routed("deep", "claude-first-checkout"),
+    );
+    write(&second, ".hive/router.toml", "[default\n");
+    let serving = Serving::start(Home::new("registry-router").expect("a home of the test"));
+    // The second session starts first, so the pass that decides the first has asked the second.
+    for (session, checkout) in [("second", &second), ("first", &first)] {
+        let hook = serde_json::json!({
+            "hook_event_name": "SessionStart",
+            "session_id": session,
+            "cwd": checkout.join("src").display().to_string(),
+            "source": "startup",
+        });
+        serving.hook(&hook);
+    }
+    let at_the_hooks = decisions_of(&serving, &projects);
+    let first_decided = &at_the_hooks[projects[0]];
+    assert!(
+        first_decided.contains("\"decided\"")
+            && first_decided.contains("claude-first-checkout")
+            && first_decided.contains("\"deep\""),
+        "decided at the hook by the router file of its checkout: {first_decided}"
+    );
+    assert!(
+        at_the_hooks[projects[1]].contains("\"undecided\""),
+        "a router file of the checkout that never loaded withholds the policy: {}",
+        at_the_hooks[projects[1]]
+    );
+
+    write(
+        &second,
+        ".hive/router.toml",
+        &routed("fast", "claude-second-checkout"),
+    );
+    let serving = serving.restarted();
+    let at_the_start = decisions_of(&serving, &projects);
+    let second_decided = &at_the_start[projects[1]];
+    assert!(
+        second_decided.contains("\"decided\"")
+            && second_decided.contains("claude-second-checkout")
+            && second_decided.contains("\"fast\""),
+        "decided at the start by the router file of its checkout: {second_decided}"
+    );
+    assert_eq!(
+        at_the_start[projects[0]], *first_decided,
+        "the start decides the first session nothing again"
+    );
+    serving.stop();
 }
