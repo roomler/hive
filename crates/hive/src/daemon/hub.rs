@@ -156,6 +156,7 @@ use hive_core::clock::{Clock, Entropy, draw};
 use hive_core::cost::{PriceTable, PriceTableFields};
 use hive_core::event::{Data, Event, EventFields, EventId, Source};
 use hive_core::id::{ExternalId, NodeId, ProjectId, ReportedName, SessionId, TurnId, WorkspaceId};
+use hive_core::name::HarnessName;
 use hive_core::spine::{EndCause, Project, ProjectFields};
 use hive_core::time::{Duration, Timestamp};
 use hive_orch::inbox::record::Inbox;
@@ -922,6 +923,9 @@ fn inboxed<S: Store>(
     let mut appended = Vec::new();
     viewed.catch_up(writer, view)?;
     let raised = items::raises(&viewed.inbox, writer, &words).map_err(unwritten)?;
+    // The inbox hands the ingest no harness, here and for what falls due below: what it writes
+    // names sessions and runs that the log already holds, so its batches open no run and meet no
+    // session (`session.met`), and no adapter or receiver read them.
     if !raised.is_empty() {
         appended.extend(
             ingest
@@ -2348,7 +2352,13 @@ where
             };
             let around = taking.around(declarations.as_ref());
             ingest
-                .take_given(Handed { events, seen }, &viewed.tree, writer, &around)
+                .take_given_of(
+                    Some(&adapter.declaration().harness),
+                    Handed { events, seen },
+                    &viewed.tree,
+                    writer,
+                    &around,
+                )
                 .map_err(not_taken)?;
             *lock(&giving) = Some(observed);
             Ok(Took::Written)
@@ -2752,9 +2762,12 @@ where
             };
             let around = taking.around(declarations.as_ref());
             let ended = stamp.map(|stamp| ends_of(&events, stamp, &harness, &body));
+            // The harness of the adapter that read the input, which a session that the batch opens
+            // and does not start is met under (`session.met`).
+            let named = &adapter.declaration().harness;
             let handed = Handed { events, seen };
             let mut appended = ingest
-                .take_given(handed, &viewed.tree, writer, &around)
+                .take_given_of(Some(named), handed, &viewed.tree, writer, &around)
                 .map_err(not_taken)?;
             if let Some((session, end, opened)) = late {
                 // The end that the late input came before, taken again after it (the module doc,
@@ -2781,7 +2794,7 @@ where
                     // Its changes are of this job: the record of the take holds the newest.
                     appended.extend(
                         ingest
-                            .take_given(handed, &viewed.tree, writer, &around)
+                            .take_given_of(Some(named), handed, &viewed.tree, writer, &around)
                             .map_err(not_taken)?,
                     );
                 }
@@ -2914,6 +2927,9 @@ where
         let receiver = Arc::clone(&telemetering.receiver);
         let content_type = telemetering.content_type.clone();
         let harness = telemetering.harness.clone();
+        // The harness of the receiver that reads the body, which a session that telemetry alone
+        // names is met under (`session.met`). A name that is not one of a harness meets nobody.
+        let named: Option<HarnessName> = harness.parse().ok();
         let taking = Taking::of(None, &self.clock, &self.entropy);
         let declarations = Arc::clone(&self.declarations);
         let checkouts = self.checkouts.clone();
@@ -2965,7 +2981,8 @@ where
                     .unwrap_or(declarations)
             };
             ingest
-                .take_given(
+                .take_given_of(
+                    named.as_ref(),
                     Handed { events, seen },
                     &viewed.tree,
                     writer,

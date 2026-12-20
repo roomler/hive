@@ -4,9 +4,13 @@
 //! the side requests, the effort and the harness's own cost of each request; a body that does not
 //! read is refused `400 bad_body` and writes nothing, as do a body of metrics (`404`) and one of
 //! protobuf (`415`); the telemetry of a session that the log does not know opens the run of the
-//! session, which its hooks then join; a request that telemetry wrote ahead of the import of the
-//! transcript that holds it is counted once; a body taken in parts holds each request once, and
-//! sent again doubles nothing; and requests of a word that the adapter does not know are said once.
+//! session and meets the session, which its hooks then join; a hook that is not the start of a
+//! session whose start Hive missed meets the session once; a session met before a restart is met
+//! once and started once by its hook, kept in the spool and sent again; a request that telemetry wrote ahead
+//! of the import of the transcript that holds it is counted once, and a session that telemetry
+//! alone names is listed and counts its requests; a body taken in parts holds each request once,
+//! and sent again doubles nothing; and requests of a word that the adapter does not know are said
+//! once.
 //!
 //! The bodies are those of the recorded sitting of release 2.1.347 of the fixtures of the adapter
 //! of Claude Code, out of the staged form of the scrub as the exporter posted them, as the tests of
@@ -24,21 +28,25 @@ use std::process::Command;
 use std::time::Duration;
 
 use hive::daemon::home::HOME_VAR;
+use hive::daemon::spool::{BOUND, Kept, keep};
+use hive::daemon::stamp::{SEED_BYTES, Stamp};
 use hive::daemon::telemetry::PART_RECORDS;
 use hive_adapter::{Adapter as _, Cx, Input, Skipped};
 use hive_claude::adapter::ClaudeCode;
 use hive_claude::telemetry::UNKNOWN_SOURCE;
 use hive_core::clock::{SeededEntropy, SimulatedClock};
 use hive_core::event::Source;
+use hive_core::id::{NodeId, WorkspaceId};
 use hive_core::time::Timestamp;
 use hive_testkit::runner::home::Home;
 use hive_testkit::runner::process::Ended;
 use hive_testkit::runner::server::{Daemon, Server};
 use serde_json::{Value, json};
 
-use super::commands::run;
+use super::commands::{Started, run, until};
 use super::import::{Nothing, compared, home_of};
 use super::live::{ask, every_event_in_order, hook};
+use super::restart::OfTheHome;
 
 /// The wait of the start and the stop of a daemon.
 const WAIT: Duration = Duration::from_secs(30);
@@ -146,6 +154,8 @@ fn attribute(record: &Value, key: &str) -> Option<String> {
 struct Asked {
     /// The harness's id of the request.
     id: String,
+    /// The harness's id of the session of the request.
+    session: String,
     /// Its word of `query_source`.
     source: String,
     /// Its effort.
@@ -169,6 +179,7 @@ fn asked(bodies: &[String]) -> Vec<Asked> {
             };
             asked.push(Asked {
                 id: named("request_id"),
+                session: named("session.id"),
                 source: named("query_source"),
                 effort: named("effort"),
                 micros: named("cost_usd_micros")
@@ -520,22 +531,14 @@ const SHOP: &str = "019af463-8f9b-7001-8203-040506070809";
 /// session whose hook comes first is filed by its folder, under the project that declares it, and
 /// its telemetry joins its run. The concept pages say nothing of the order: the run of a session
 /// "belongs to the project that declares the folder of its session" (`docs/concepts/run.md`).
+///
+/// The ingest meets the session that telemetry names first (`session.met`), under the harness of
+/// the receiver that the daemon hands it, before the hook starts it, and meets no session that a
+/// hook started. After the hook the views hold one session of it, the one that was met, in the
+/// workspace of the folder that the hook named.
 #[test]
 fn telemetry_of_a_session_that_the_log_does_not_know_opens_its_run_and_its_hooks_join_it() {
-    let daemon = daemon_with(|home| {
-        let work = home.join("work");
-        fs::create_dir_all(&work).unwrap_or_else(|why| panic!("the folder of work: {why}"));
-        let project = home.join("projects").join("shop");
-        fs::create_dir_all(&project).unwrap_or_else(|why| panic!("the folder of a project: {why}"));
-        fs::write(
-            project.join("project.toml"),
-            format!(
-                "id = \"{SHOP}\"\n\n[[workspace]]\npath = '{}'\n",
-                work.display()
-            ),
-        )
-        .unwrap_or_else(|why| panic!("the project file: {why}"));
-    });
+    let daemon = daemon_of_the_shop();
     let work = daemon.home().join("work");
     let unfiled = project_at(&daemon, "unfiled");
     post_all(&daemon, &[told_of("telemetry-first", 10)]);
@@ -591,7 +594,211 @@ fn telemetry_of_a_session_that_the_log_does_not_know_opens_its_run_and_its_hooks
         opened(&first) < started("telemetry-first"),
         "telemetry opened the run before the hook started the session"
     );
+    let met = of_kind(&log, "session.met");
+    let [met] = met.as_slice() else {
+        panic!("the ingest meets the session that telemetry named first, and no other: {met:?}");
+    };
+    assert_eq!(met["data"]["harness_id"], "telemetry-first", "{met}");
+    assert_eq!(met["run"], first.as_str(), "{met}");
+    let meeting = log
+        .iter()
+        .position(|event| event["kind"] == "session.met")
+        .expect("the meeting");
+    assert!(
+        opened(&first) < meeting && meeting < started("telemetry-first"),
+        "telemetry met the session in the run that it opened, before the hook started it"
+    );
+    let page = viewed(&daemon, "/v1/sessions?limit=100");
+    let listed: Vec<&Value> = page["items"]
+        .as_array()
+        .expect("the items of a page")
+        .iter()
+        .filter(|item| item["session"]["harness_id"] == "telemetry-first")
+        .collect();
+    let [listed] = listed.as_slice() else {
+        panic!("one session of telemetry-first after its hook: {page}");
+    };
+    assert_eq!(listed["session"]["id"], met["session"], "{listed}");
+    assert_eq!(listed["run"], first.as_str(), "{listed}");
+    in_the_workspace_of(&log, listed, &work);
     stop(daemon);
+}
+
+/// A daemon of a test in whose home the project [`SHOP`] declares the folder `work` of the home.
+fn daemon_of_the_shop() -> Daemon {
+    daemon_with(|home| {
+        let work = home.join("work");
+        fs::create_dir_all(&work).unwrap_or_else(|why| panic!("the folder of work: {why}"));
+        let project = home.join("projects").join("shop");
+        fs::create_dir_all(&project).unwrap_or_else(|why| panic!("the folder of a project: {why}"));
+        fs::write(
+            project.join("project.toml"),
+            format!(
+                "id = \"{SHOP}\"\n\n[[workspace]]\npath = '{}'\n",
+                work.display()
+            ),
+        )
+        .unwrap_or_else(|why| panic!("the project file: {why}"));
+    })
+}
+
+/// A hook of a session of the test that is not its start: the prompt `prompt` of the person, in
+/// the folder `work`.
+fn prompted_in(session: &str, prompt: &str, work: &Path) -> String {
+    json!({
+        "hook_event_name": "UserPromptSubmit",
+        "session_id": session,
+        "cwd": work.to_str().expect("a folder of a test is UTF-8"),
+        "prompt_id": prompt,
+        "permission_mode": "default",
+        "model": "a-model",
+        "prompt": "Mend the gate",
+    })
+    .to_string()
+}
+
+/// A hook that is not the start of a session whose start Hive missed, as where the hooks were set
+/// up while the session ran, opens the run of the session and meets the session once, under the
+/// harness of the adapter of the hooks that the daemon hands the ingest: `/v1/sessions` lists it,
+/// in the workspace of no folder of the node (`WorkspaceId::unplaced`), as no start of it said its
+/// folder, and the run is filed by the folder that the hook named, under the project that declares
+/// it. A later hook of the session, and the same hook again, meet it no second time.
+#[test]
+fn a_hook_that_is_not_the_start_of_a_session_whose_start_was_missed_meets_it_once() {
+    let daemon = daemon_of_the_shop();
+    let work = daemon.home().join("work");
+    hook(&daemon, &prompted_in("start-missed", "prompt-one", &work));
+    hook(&daemon, &prompted_in("start-missed", "prompt-one", &work));
+    hook(&daemon, &prompted_in("start-missed", "prompt-two", &work));
+    let log = logged(&daemon);
+    assert!(
+        of_kind(&log, "session.started").is_empty(),
+        "no hook started the session: {log:?}"
+    );
+    let opened = of_kind(&log, "run.started");
+    let [opened] = opened.as_slice() else {
+        panic!("the first hook opens one run: {opened:?}");
+    };
+    assert_eq!(
+        opened["data"]["project"], SHOP,
+        "the run is filed by the folder that the hook named: {opened}"
+    );
+    let met = of_kind(&log, "session.met");
+    let [met] = met.as_slice() else {
+        panic!("the hooks meet the session once: {met:?}");
+    };
+    assert_eq!(met["data"]["harness_id"], "start-missed", "{met}");
+    assert_eq!(met["data"]["harness"], "claude-code", "{met}");
+    assert_eq!(met["run"], opened["run"], "{met}");
+    let item = session_of(&daemon, "start-missed");
+    assert_eq!(item["session"]["id"], met["session"], "{item}");
+    assert_eq!(item["run"], met["run"], "{item}");
+    let node: NodeId = serde_json::from_value(met["node"].clone()).expect("the node of the home");
+    assert_eq!(
+        item["session"]["placement"]["workspace"],
+        WorkspaceId::unplaced(node).to_string(),
+        "until a start of it says its folder, the session is in the workspace of no folder: {item}"
+    );
+    stop(daemon);
+}
+
+/// The workspace of the views of a session, held to the folder that a hook named: the log records
+/// that workspace once, for `folder`.
+fn in_the_workspace_of(log: &[Value], item: &Value, folder: &Path) {
+    let folder = folder.to_str().expect("a folder of a test is UTF-8");
+    let placed: Vec<&Value> = of_kind(log, "workspace.recorded")
+        .into_iter()
+        .filter(|event| event["data"]["workspace"] == item["session"]["placement"]["workspace"])
+        .collect();
+    assert!(
+        matches!(placed.as_slice(), [recorded] if recorded["data"]["folder"] == folder),
+        "the session is in the workspace of the folder that the hook named: {item} {placed:?}"
+    );
+}
+
+/// Telemetry that meets a session, a restart before the first hook of the session, the same body
+/// again, the start of the session kept in the spool while no daemon ran and taken at the next
+/// start, and then the same start again live, the same body once more and another restart: the log
+/// holds one meeting of the session, one start of it and one run, and the views one session of it,
+/// the one that was met, in the run that telemetry opened and in the workspace of the folder that
+/// the hook named, with its request counted once in its session and in the totals.
+#[test]
+fn a_session_met_before_a_restart_is_met_once_and_started_once_by_its_hook_kept_in_the_spool() {
+    let home = Started::new("met-restart");
+    let work = home.folder.join("work");
+    fs::create_dir_all(&work).unwrap_or_else(|why| panic!("the folder of work: {why}"));
+    let daemon = OfTheHome {
+        folder: home.folder.clone(),
+    };
+    let told = told_of("met-restart", 10);
+    let started = started_in("met-restart", &work);
+    let command = |words: &[&str]| {
+        let ran = run(&home.folder, words);
+        assert_eq!(ran.code(), Some(0), "{words:?}: {ran:?}");
+    };
+    command(&["daemon", "start"]);
+    post_all(&daemon, std::slice::from_ref(&told));
+    let item = session_of(&daemon, "met-restart");
+    let met = of_kind(&logged(&daemon), "session.met")
+        .first()
+        .map(|met| (*met).clone())
+        .expect("telemetry meets the session");
+    let node: NodeId = serde_json::from_value(met["node"].clone()).expect("the node of the home");
+    assert_eq!(
+        item["session"]["placement"]["workspace"],
+        WorkspaceId::unplaced(node).to_string(),
+        "before its hook, the session is in the workspace of no folder: {item}"
+    );
+    command(&["daemon", "restart"]);
+    post_all(&daemon, std::slice::from_ref(&told));
+    command(&["daemon", "stop"]);
+    let stamp = Stamp {
+        at: Timestamp::from_unix_millis(1_893_456_020_000).expect("a time"),
+        seed: [0x3c; SEED_BYTES],
+    };
+    let kept = keep(
+        &home.folder,
+        "claude-code",
+        &stamp,
+        started.as_bytes(),
+        &BOUND,
+    )
+    .expect("the hook is kept");
+    assert!(matches!(kept, Kept::File(_)), "{kept:?}");
+    command(&["daemon", "start"]);
+    assert!(
+        until(|| !of_kind(&logged(&daemon), "session.started").is_empty()),
+        "the daemon takes the start that the spool kept once it serves"
+    );
+    hook(&daemon, &started);
+    post_all(&daemon, std::slice::from_ref(&told));
+    command(&["daemon", "restart"]);
+    let log = logged(&daemon);
+    let count = |kind: &str| of_kind(&log, kind).len();
+    assert_eq!(
+        (
+            count("session.met"),
+            count("session.started"),
+            count("run.started")
+        ),
+        (1, 1, 1),
+        "one meeting of the session, one start of it and one run: {log:?}"
+    );
+    let item = session_of(&daemon, "met-restart");
+    assert_eq!(item["session"]["id"], met["session"], "{item}");
+    assert_eq!(item["run"], met["run"], "{item}");
+    in_the_workspace_of(&log, &item, &work);
+    assert_eq!(
+        cost_at(&item, ""),
+        (1, 0, 1),
+        "the session counts its request once, of a model with no price"
+    );
+    assert_eq!(
+        cost_at(&viewed(&daemon, "/v1/cost"), "/total"),
+        (1, 0, 1),
+        "the totals count the request once"
+    );
+    command(&["daemon", "stop"]);
 }
 
 /// The transcript of the sitting in a folder of a temporary home of its own, as Claude Code keeps
@@ -623,31 +830,50 @@ fn transcripts(word: &str) -> (Home, PathBuf, Vec<u8>, String) {
 /// A word of `query_source` that the adapter does not know, as a later release may bring.
 const NEW_WORD: &str = "a_part_of_a_later_release";
 
-/// The session of the views whose harness's id is `harness_id`: its id, and its cost, as the
-/// requests, the sum of those whose cost is known, and the number of those whose cost is unknown.
-fn cost_of_the_session(daemon: &impl Server, harness_id: &str) -> (String, (u64, u64, u64)) {
+/// The view of the session in `/v1/sessions` whose harness's id is `harness_id`.
+fn session_of(daemon: &impl Server, harness_id: &str) -> Value {
     let (status, page) = ask(daemon, "GET", "/v1/sessions?limit=100", "");
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&page));
     let page: Value = serde_json::from_slice(&page).expect("a page of sessions");
-    let item = page["items"]
+    page["items"]
         .as_array()
         .expect("the items of a page")
         .iter()
         .find(|item| item["session"]["harness_id"] == harness_id)
-        .unwrap_or_else(|| panic!("the session {harness_id} in the views: {page}"));
-    let count = |pointer: &str| {
-        item.pointer(pointer)
+        .unwrap_or_else(|| panic!("the session {harness_id} in the views: {page}"))
+        .clone()
+}
+
+/// The cost of a view whose cost and requests stand at `pointer`: its requests, the sum of those
+/// whose cost is known, and the number of those whose cost is unknown.
+fn cost_at(view: &Value, pointer: &str) -> (u64, u64, u64) {
+    let count = |at: &str| {
+        view.pointer(&format!("{pointer}{at}"))
             .and_then(Value::as_u64)
-            .unwrap_or_else(|| panic!("{pointer} of {item}"))
+            .unwrap_or_else(|| panic!("{pointer}{at} of {view}"))
     };
     (
-        item["session"]["id"].as_str().expect("an id").to_owned(),
-        (
-            count("/requests"),
-            count("/cost/money"),
-            count("/cost/unpriced"),
-        ),
+        count("/requests"),
+        count("/cost/money"),
+        count("/cost/unpriced"),
     )
+}
+
+/// The session of the views whose harness's id is `harness_id`: its id, and its cost, as the
+/// requests, the sum of those whose cost is known, and the number of those whose cost is unknown.
+fn cost_of_the_session(daemon: &impl Server, harness_id: &str) -> (String, (u64, u64, u64)) {
+    let item = session_of(daemon, harness_id);
+    (
+        item["session"]["id"].as_str().expect("an id").to_owned(),
+        cost_at(&item, ""),
+    )
+}
+
+/// The view of `path`, which answers `200`.
+fn viewed(daemon: &impl Server, path: &str) -> Value {
+    let (status, page) = ask(daemon, "GET", path, "");
+    assert_eq!(status, 200, "{path}: {}", String::from_utf8_lossy(&page));
+    serde_json::from_slice(&page).unwrap_or_else(|why| panic!("{path} answers JSON: {why}"))
 }
 
 /// Telemetry of the sitting is taken before the import of its transcript reads the same requests,
@@ -663,7 +889,11 @@ fn cost_of_the_session(daemon: &impl Server, harness_id: &str) -> (String, (u64,
 /// counts its request.
 ///
 /// The sitting holds a second session that telemetry alone names, which no hook and no transcript
-/// of the fixtures starts: the test counts the session of the transcript.
+/// of the fixtures starts. The ingest meets it (`session.met`) under the harness of the receiver
+/// that the daemon hands it, so `/v1/sessions` lists it, in the workspace of no folder of the node
+/// (`WorkspaceId::unplaced`) until a hook names its folder, and its side request, the title of the
+/// session, counts in its session, its run and the totals. Its request of the main thread, which
+/// no transcript holds, is a report that counts no request (`model_request.reported`).
 #[test]
 fn telemetry_held_ahead_of_the_import_of_the_transcript_counts_each_request_once() {
     let mut bodies = posted();
@@ -802,6 +1032,68 @@ fn telemetry_held_ahead_of_the_import_of_the_transcript_counts_each_request_once
         cost,
         (requests.len() as u64, known, unknown.len() as u64),
         "each request is counted once: those of known cost at the harness's own figure, the others as unknown"
+    );
+    // The second session, which telemetry alone names.
+    let alone: Vec<&str> = asked
+        .iter()
+        .map(|request| request.session.as_str())
+        .filter(|named| *named != session)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let [alone] = alone.as_slice() else {
+        panic!("the sitting holds one session besides that of the transcript: {alone:?}");
+    };
+    let side: Vec<&Asked> = asked
+        .iter()
+        .filter(|request| request.session == *alone && SIDE.contains(&request.source.as_str()))
+        .collect();
+    let side_cost = (
+        side.len() as u64,
+        side.iter().map(|request| request.micros).sum::<u64>(),
+        0,
+    );
+    assert_eq!(
+        side_cost,
+        (1, 134, 0),
+        "the session that telemetry alone names asked one side request, the title, at 134 micro-dollars"
+    );
+    // Telemetry comes first here, so the ingest meets the session of the transcript as well.
+    let met: Vec<&Value> = of_kind(&log, "session.met")
+        .into_iter()
+        .filter(|event| event["data"]["harness_id"] == *alone)
+        .collect();
+    let [met] = met.as_slice() else {
+        panic!("the ingest meets the session that telemetry alone names once: {met:?}");
+    };
+    let item = session_of(&daemon, alone);
+    assert_eq!(item["session"]["id"], met["session"], "{item}");
+    let node: NodeId = serde_json::from_value(met["node"].clone()).expect("the node of the home");
+    assert_eq!(
+        item["session"]["placement"]["workspace"],
+        WorkspaceId::unplaced(node).to_string(),
+        "until a hook names its folder, the session is in the workspace of no folder: {item}"
+    );
+    assert_eq!(
+        cost_at(&item, ""),
+        side_cost,
+        "its session counts its side request"
+    );
+    let run = item["run"].as_str().expect("the run of the session");
+    assert_eq!(
+        cost_at(&viewed(&daemon, &format!("/v1/runs/{run}")), "/item"),
+        side_cost,
+        "its run counts its side request"
+    );
+    let total = cost_at(&viewed(&daemon, "/v1/cost"), "/total");
+    assert_eq!(
+        total,
+        (
+            requests.len() as u64 + side_cost.0,
+            known + side_cost.1,
+            unknown.len() as u64
+        ),
+        "the totals count the requests of both sessions, each once"
     );
     let said = stop(daemon);
     assert_eq!(
