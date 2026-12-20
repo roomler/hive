@@ -208,6 +208,56 @@ pub trait Reader: Send {
         limit: NonZeroUsize,
     ) -> Result<Page, ReadError>;
 
+    /// The ids of the events of a scope at changes up to `until`, each with the session that its
+    /// text states ([`Stated::session`]), in the order of their changes: what a read of the scope
+    /// from the beginning gives of those events, without their texts, for a caller that keeps no
+    /// more of them, as the fold keeps the keys of the events of a group. By default it reads the
+    /// scope in pages of `page`; a store that can give the ids alone gives the same without
+    /// reading a text.
+    ///
+    /// Where the default reads more than one page, each page sees the store as it stood when its
+    /// read began, so the answer is several views of the store and not one, as a read of a scope
+    /// page by page is: an event replaced between two pages may be left out or given twice. A
+    /// store whose `more` names no `until` past the position the read started after is refused
+    /// with an error, and never read again.
+    fn ids_of(
+        &self,
+        scope: &Scope,
+        until: u64,
+        page: NonZeroUsize,
+    ) -> Result<Vec<(Uuid, Option<SessionId>)>, StoreError> {
+        let mut ids = Vec::new();
+        let mut at: Option<Position> = None;
+        loop {
+            let read = self
+                .read(scope, at.as_ref(), page)
+                .map_err(|error| match error {
+                    ReadError::Stale(stale) => StoreError::new(format!(
+                        "a read of the ids of {scope:?} from the beginning was stale: {stale}"
+                    )),
+                    ReadError::Store(error) => error,
+                })?;
+            for event in read.entries.iter().filter_map(Entry::event) {
+                if event.position.change().get() > until {
+                    return Ok(ids);
+                }
+                ids.push((event.event.id(), event.stated.session));
+            }
+            if !read.more {
+                return Ok(ids);
+            }
+            match read.until {
+                Some(next) if at != Some(next) => at = Some(next),
+                _ => {
+                    return Err(StoreError::new(format!(
+                        "a read of the ids of {scope:?} after {at:?} holds more and ends at {:?}, where it started: the store reads no further",
+                        read.until
+                    )));
+                }
+            }
+        }
+    }
+
     /// The event an id holds, or `None` where the store holds no event of that id. It is given
     /// with [`Stored::again`] unset.
     fn get(&self, id: Uuid) -> Result<Option<Stored>, StoreError>;
@@ -471,8 +521,84 @@ impl std::error::Error for StoreError {
 
 #[cfg(test)]
 mod tests {
+    use core::cell::Cell;
+    use core::num::NonZeroU64;
+
     use super::*;
     use crate::contract::blobs::BlobError;
+
+    /// A reader whose every page is empty, holds more, and ends at the same place.
+    struct Stuck {
+        until: Option<Position>,
+        reads: Cell<u32>,
+    }
+
+    impl Reader for Stuck {
+        fn store(&self) -> StoreId {
+            StoreId::from_uuid(Uuid::nil())
+        }
+
+        fn read(
+            &self,
+            _scope: &Scope,
+            _after: Option<&Position>,
+            _limit: NonZeroUsize,
+        ) -> Result<Page, ReadError> {
+            self.reads.set(self.reads.get() + 1);
+            if self.reads.get() > 3 {
+                return Err(ReadError::Store(StoreError::new("read a fourth time")));
+            }
+            Ok(Page {
+                entries: Vec::new(),
+                until: self.until,
+                more: true,
+            })
+        }
+
+        fn get(&self, _id: Uuid) -> Result<Option<Stored>, StoreError> {
+            Ok(None)
+        }
+
+        fn counts(&self) -> Result<Counts, StoreError> {
+            Ok(Counts::default())
+        }
+
+        fn difference(&self, _id: Uuid) -> Result<Option<Difference>, StoreError> {
+            Ok(None)
+        }
+
+        fn run_named(
+            &self,
+            _project: ProjectId,
+            _name: &RunName,
+        ) -> Result<Option<RunId>, StoreError> {
+            Ok(None)
+        }
+    }
+
+    /// The default of `ids_of` refuses a store that says it holds more and gives no place past
+    /// the one it started after, where it would read the same page for ever.
+    #[test]
+    fn the_ids_of_a_store_that_reads_no_further_are_an_error() {
+        let at = Position::new(StoreId::from_uuid(Uuid::nil()), NonZeroU64::MIN, 0);
+        for (until, reads) in [(None, 1), (Some(at), 2)] {
+            let stuck = Stuck {
+                until,
+                reads: Cell::new(0),
+            };
+            let got = stuck.ids_of(&Scope::All, u64::MAX, NonZeroUsize::MIN);
+            assert!(
+                got.as_ref()
+                    .is_err_and(|error| error.to_string().contains("reads no further")),
+                "a store that ends every page at {until:?} and holds more gave {got:?}: look at the default of Reader::ids_of in crates/hive-store/src/contract/events.rs"
+            );
+            assert_eq!(
+                stuck.reads.get(),
+                reads,
+                "a store that ends every page at {until:?} is read until a page gives no new place, and no more"
+            );
+        }
+    }
 
     /// An error that keeps a cause gives it as its source, so that a chain of errors reads on.
     #[test]
