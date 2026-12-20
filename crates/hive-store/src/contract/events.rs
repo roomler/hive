@@ -208,6 +208,42 @@ pub trait Reader: Send {
         limit: NonZeroUsize,
     ) -> Result<Page, ReadError>;
 
+    /// The ids of the events of a scope at changes up to `until`, each with the session that its
+    /// text states ([`Stated::session`]), in the order of their changes: what a read of the scope
+    /// from the beginning gives of those events, without their texts, for a caller that keeps no
+    /// more of them, as the fold keeps the keys of the events of a group. By default it reads the
+    /// scope in pages of `page`; a store that can give the ids alone gives the same without
+    /// reading a text.
+    fn ids_of(
+        &self,
+        scope: &Scope,
+        until: u64,
+        page: NonZeroUsize,
+    ) -> Result<Vec<(Uuid, Option<SessionId>)>, StoreError> {
+        let mut ids = Vec::new();
+        let mut at: Option<Position> = None;
+        loop {
+            let read = self
+                .read(scope, at.as_ref(), page)
+                .map_err(|error| match error {
+                    ReadError::Stale(stale) => StoreError::new(format!(
+                        "a read of the ids of {scope:?} from the beginning was stale: {stale}"
+                    )),
+                    ReadError::Store(error) => error,
+                })?;
+            for event in read.entries.iter().filter_map(Entry::event) {
+                if event.position.change().get() > until {
+                    return Ok(ids);
+                }
+                ids.push((event.event.id(), event.stated.session));
+            }
+            at = read.until.or(at);
+            if !read.more {
+                return Ok(ids);
+            }
+        }
+    }
+
     /// The event an id holds, or `None` where the store holds no event of that id. It is given
     /// with [`Stored::again`] unset.
     fn get(&self, id: Uuid) -> Result<Option<Stored>, StoreError>;
