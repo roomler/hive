@@ -43,7 +43,9 @@
 //! - **A worker in a run of its own** (`Tree::worker_part`): an agent whose parent is an agent of
 //!   the group in another run, with what is of its run, while its parent stands. It is named by the
 //!   least of its runs that stand as themselves. The session of its parent that hosts it may fold
-//!   as a part once the worker has folded, and comes back with the worker.
+//!   as a part once the worker has folded, or in the fold in which the worker folds, after it, and
+//!   comes back with the worker: which sessions fold as parts does not depend on whether a fold
+//!   came between the end of a worker and the end of its host.
 //!
 //! A piece folds as a part only where it ended before the time of the fold, each of its agents,
 //! runs and sessions is absorbed into or stands under one of its own or what it is cut from, and
@@ -71,11 +73,15 @@
 //! back its record and keeps the generation that it folded with, so it is not counted twice. The
 //! tree holds a run or an agent by its own facts alone ([`Parted::holds`]), not by what the events
 //! of a part add. What an event names leans on the agent that each session it names stands under,
-//! and, for its agent and each agent of each run that it names, on the parent of that agent and
-//! on the session that hosts it where the record of a part that came back names one
+//! and on the agent of the session around which Hive opened each run that it names; and, for
+//! its agent and each agent of each run that it names, on the parent of that agent and on the
+//! session that hosts it where the record of a part that came back names one
 //! ([`Parted::names`]). So a part that comes back brings back, in the next round of the net, the
-//! group that it is of, and a worker the session that hosts it, by which [`Tree::host`] and
-//! [`Tree::end`] read, whether the event names the worker or its run alone.
+//! group that it is of, also by an event that names its run alone, such as the close that the
+//! ingest writes late, so the run of the part is absorbed again into the run of that group; and a
+//! worker brings back the session that hosts it, by which [`Tree::host`] and [`Tree::end`] read,
+//! whether the event names the worker or its run alone. A host that the record names goes once
+//! its session is back ([`Parted::back_ended`]).
 //!
 //! Four cases are left. A session that starts late, before sessions of its agent that folded,
 //! does not move their generations, so their rows show the generations that they folded with. A
@@ -445,12 +451,16 @@ impl Tree {
         latest < before
     }
 
-    /// The parts of a group that may fold before `before` while the rest of it stands: each
-    /// session that stands under an agent of the group between its first and its latest
-    /// ([`Tree::session_part`]), those after the first in the order of their generations up to
-    /// the first that may not, and those that came back as parts; and each worker in a run of
-    /// its own whose parent is an agent of the group ([`Tree::worker_part`]).
-    fn parts(&self, whole: &Group, before: Timestamp) -> Vec<Group> {
+    /// The parts of a group that may fold before `before` while the rest of it stands, the
+    /// workers and then the sessions: each worker in a run of its own whose parent is an agent of
+    /// the group ([`Tree::worker_part`]); and each session that stands under an agent of the
+    /// group between its first and its latest ([`Tree::session_part`]), those after the first in
+    /// the order of their generations up to the first that may not, and those that came back as
+    /// parts. The workers come first, so a session that hosts only workers that fold here folds
+    /// beside them, as it does once they folded before: which sessions fold as parts does not
+    /// depend on whether a fold came between the end of a worker and the end of its host. Gives
+    /// the parts with how many of them, first, are workers.
+    fn parts(&self, whole: &Group, before: Timestamp) -> (Vec<Group>, usize) {
         let mut parts: Vec<Group> = Vec::new();
         let mut taken: BTreeSet<SessionId> = BTreeSet::new();
         let mut take = |part: Group, parts: &mut Vec<Group>| {
@@ -465,6 +475,17 @@ impl Tree {
             free
         };
         for agent in &whole.agents {
+            for child in self.children.get(agent).into_iter().flatten() {
+                if let Some(part) = self.worker_part(*agent, *child, before) {
+                    take(part, &mut parts);
+                }
+            }
+        }
+        let workers = parts.len();
+        let folding: BTreeSet<AgentId> = (parts.iter())
+            .flat_map(|part| part.agents.iter().copied())
+            .collect();
+        for agent in &whole.agents {
             let under: Vec<SessionId> = (self.of_agent.get(agent).into_iter().flatten())
                 .map(|(_, session)| *session)
                 .collect();
@@ -474,19 +495,14 @@ impl Tree {
                 if !back && !open {
                     continue;
                 }
-                let folds = match self.session_part(*session, *agent, before) {
+                let folds = match self.session_part(*session, *agent, before, &folding) {
                     Some(part) => take(part, &mut parts),
                     None => false,
                 };
                 open &= folds || back;
             }
-            for child in self.children.get(agent).into_iter().flatten() {
-                if let Some(part) = self.worker_part(*agent, *child, before) {
-                    take(part, &mut parts);
-                }
-            }
         }
-        parts
+        (parts, workers)
     }
 
     /// What is left of a group once its parts fold: its runs, agents and sessions but theirs,
@@ -614,8 +630,14 @@ impl Tree {
     /// brought and that the agent it continues absorbed. `None` where that piece may not fold
     /// ([`Tree::may_fold`]), where another agent of it holds what parts of its own left it, where
     /// an end of it could stand again once it has folded, or where a worker that stands is hosted
-    /// in it.
-    fn session_part(&self, session: SessionId, agent: AgentId, before: Timestamp) -> Option<Group> {
+    /// in it and does not fold as a part beside it, among the agents `folding`.
+    fn session_part(
+        &self,
+        session: SessionId,
+        agent: AgentId,
+        before: Timestamp,
+        folding: &BTreeSet<AgentId>,
+    ) -> Option<Group> {
         let home = self.agent_run(agent)?;
         let others = (self.of_agent.get(&agent).into_iter().flatten())
             .map(|(_, other)| *other)
@@ -670,6 +692,7 @@ impl Tree {
                 (self.absorbed_into.get(&agent).into_iter().flatten())
                     .flat_map(|absorbed| self.children.get(absorbed).into_iter().flatten()),
             )
+            .filter(|child| !folding.contains(child))
             .any(|child| {
                 self.host(*child)
                     .is_some_and(|host| part.sessions.contains(&host.id))
@@ -828,6 +851,13 @@ impl Tree {
     /// folded, so the tree is a function of the log and not of the folds between. A part counts
     /// in `Left` once, whether or not it came back since, and a part that came back keeps its
     /// generation (`Kept`) until then, so the parts back are those that keep one.
+    ///
+    /// The floor goes only where the parts fold on their own while the rest of their group stands,
+    /// as after the lift of the daemon's predicate that holds a part back: under that predicate a
+    /// part folds with the rest, and a floor that comes back with the rest waits in `restored`
+    /// until the end of the bring-back, by when the parts are back too. It walks every `Kept`
+    /// once, for each agent that a record taken back names: a cost of a bring-back alone, bounded
+    /// by the sessions that stand and keep a part.
     fn all_back(&mut self, agent: AgentId) {
         let Some(left) = self.folded.get(&agent) else {
             return;
@@ -893,7 +923,9 @@ impl Tree {
         if let Some(join) = self.joins.remove(&session) {
             drop_from(&mut self.joined_by, join, &session);
         }
-        self.joined_by.remove(&session);
+        // The sessions that continue it keep it as the session that they continue (`Kept`), so
+        // they stay among those that continue it (`joined_by`), which a join that did not change
+        // does not write again: so it leaves itself to them again when it comes back and folds.
         if let Some((at, agent)) = self.stands.remove(&session) {
             drop_from(&mut self.of_agent, agent, &(at, session));
         }
@@ -989,28 +1021,33 @@ struct Walls {
 }
 
 impl Parted for Tree {
-    /// The parts that ended before `before`, and then the groups whose rest ended before it, each
-    /// once and in the order of the runs that name them (`Tree::parts`).
+    /// The parts that ended before `before`, the workers and then the sessions, and then the
+    /// groups whose rest ended before it, each once and in the order of the runs that name them
+    /// (`Tree::parts`). A worker folds before a session that hosts it, so its record names that
+    /// session ([`Parted::record`]), as where the worker folded in an earlier fold.
     fn ended(&self, before: Timestamp) -> Vec<Group> {
         let mut seen: BTreeSet<RunId> = BTreeSet::new();
-        let (mut parts, mut groups) = (Vec::new(), Vec::new());
+        let (mut workers, mut sessions, mut groups) = (Vec::new(), Vec::new(), Vec::new());
         for run in self.shown.keys() {
             if seen.contains(run) {
                 continue;
             }
             let whole = self.closure(*run);
             seen.extend(whole.runs.iter().copied());
-            let found = self.parts(&whole, before);
+            let (mut found, of_workers) = self.parts(&whole, before);
             let rest = self.rest(whole, &found);
             if self.ended_before(&rest, before) {
                 groups.push(rest);
             }
-            parts.extend(found);
+            sessions.extend(found.split_off(of_workers));
+            workers.extend(found);
         }
-        parts.sort_by_key(|part| part.run);
-        groups.sort_by_key(|group| group.run);
-        parts.extend(groups);
-        parts
+        for parts in [&mut workers, &mut sessions, &mut groups] {
+            parts.sort_by_key(|part| part.run);
+        }
+        workers.extend(sessions);
+        workers.extend(groups);
+        workers
     }
 
     /// Forgets every fact of the group and what the tree made of them, and keeps the earliest
@@ -1084,11 +1121,14 @@ impl Parted for Tree {
     }
 
     /// What an event names, as [`Tree::named`] gives it, and what it leans on where memory holds
-    /// it: the agent that each session it names stands under, and for its agent and each agent of
-    /// each run that it names, the parent of that agent and the session that hosts it where the
-    /// record of a part that came back names one. So a part that comes back brings back the group
-    /// that it is of, and a worker the session that hosts it, in the next round of the net, on
-    /// every path that folds, whether the event names the worker or its run alone.
+    /// it: the agent that each session it names stands under, and the agent of the session around
+    /// which Hive opened each run that it names; and for its agent and each agent of each run that
+    /// it names, the parent of that agent and the session that hosts it where the record
+    /// of a part that came back names one. So a part that comes back brings back the group that it
+    /// is of, also by an event that names its run alone, such as a late close of the ingest, and a
+    /// worker the session that hosts it, in the next round of the net, on every path that folds,
+    /// whether the event names the worker or its run alone. It costs a lookup more for each run
+    /// that an event names.
     fn names(&self, event: &Stored) -> Vec<Key> {
         let ReadEvent::Read(event) = &event.event else {
             return Vec::new();
@@ -1096,12 +1136,16 @@ impl Parted for Tree {
         let mut keys = self.named(event);
         let mut sessions: Vec<SessionId> = event.session.into_iter().collect();
         for key in &keys {
-            if let Key::Harness(harness, harness_id) = key {
-                let stating = self
-                    .by_harness
-                    .get(harness)
-                    .and_then(|ids| ids.get(harness_id));
-                sessions.extend(stating.into_iter().flatten().map(|(_, session)| *session));
+            match key {
+                Key::Harness(harness, harness_id) => {
+                    let stating = self
+                        .by_harness
+                        .get(harness)
+                        .and_then(|ids| ids.get(harness_id));
+                    sessions.extend(stating.into_iter().flatten().map(|(_, session)| *session));
+                }
+                Key::Run(run) => sessions.extend(self.opened.get(run).copied()),
+                _ => {}
             }
         }
         let mut leans: Vec<Key> = Vec::new();
@@ -1200,7 +1244,22 @@ impl Parted for Tree {
     /// before the floor go at the end of the same catch up, so the closes of a conversation resumed
     /// each day that comes back do not grow with the days. Where they came back, memory holds the
     /// ends that a tree that never folded them holds.
+    ///
+    /// It also drops each host that a record taken back named and that memory now holds, as a
+    /// session that hosts a worker comes back after the worker: [`Tree::host`] reads it in memory,
+    /// so the tree keeps a host only while its session is folded, whichever came back first. It
+    /// walks the hosts kept, which are those of the workers of parts that came back while their
+    /// host stays folded, at the end of each catch up through the net.
     fn back_ended(&mut self) {
+        let held: Vec<AgentId> = (self.hosts.keys())
+            .filter(|agent| {
+                (self.hosts.get(*agent)).is_some_and(|host| self.holds(&Key::Session(*host)))
+            })
+            .copied()
+            .collect();
+        for agent in held {
+            self.hosts.remove(&agent);
+        }
         for (run, floor) in core::mem::take(&mut self.restored).0 {
             let parted = (self.of_run.get(&run).into_iter().flatten())
                 .any(|agent| self.folded.contains_key(agent));
@@ -1223,7 +1282,8 @@ impl Parted for Tree {
 
     /// Takes back what [`Tree::record`] wrote, before the events of the group come back. A floor
     /// waits for the end of the bring-back ([`Parted::back_ended`]). A host that memory holds is
-    /// not kept, since [`Tree::host`] reads it there. Where every session
+    /// not kept, since [`Tree::host`] reads it there, and one that comes back later goes at the
+    /// end of the bring-back. Where every session
     /// that folded as a part of an agent is back in memory, the agent keeps nothing of them
     /// (`Tree::all_back`).
     fn take_back(&mut self, _: &Group, record: &str) -> Result<(), StoreError> {
