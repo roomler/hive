@@ -57,9 +57,14 @@ fn a_restart_keeps_the_port_and_takes_what_was_spooled_once_it_serves() {
         .expect("daemon.json is written");
     assert_eq!(second.port, first.port, "the restart keeps the port");
     assert_ne!(second.process, first.process, "another process serves");
-    // The test asks the daemon through its API, and reads the spool once the daemon stopped: on
-    // Windows a listing that a pass renames a file beside may name it under neither name (the
-    // module doc of the spool).
+    // The test asks the daemon through its API until the hooks of the spool are in the tree, and
+    // then reads the spool until the drain removed what it took: a pass removes a segment once
+    // the store is synced through its takes, after the tree shows its hooks, and a pass whose read
+    // the system refused for an instant leaves the segment to the next pass, a tick later (the
+    // module doc of the spool). The rename of `open.log` to a segment, beside which a listing on
+    // Windows may name neither name, came before the hooks reached the tree, so a listing after it
+    // names each segment that stands. A stop before the removal would leave a segment that the
+    // next start takes again, which the record of the hooks taken keeps from being taken twice.
     assert!(
         until(|| {
             let tree = run(&home.folder, &["tree"]);
@@ -67,6 +72,11 @@ fn a_restart_keeps_the_port_and_takes_what_was_spooled_once_it_serves() {
         }),
         "the hooks of the spool are in the tree once the daemon serves: {:?}",
         run(&home.folder, &["tree"])
+    );
+    assert!(
+        until(|| waiting(&home.folder).is_ok_and(|hooks| hooks.is_empty())),
+        "the drain removes what it took from the spool once it serves: {:?} left",
+        waiting(&home.folder).map(|hooks| hooks.len())
     );
     let stopped = run(&home.folder, &["daemon", "stop"]);
     assert_eq!(stopped.code(), Some(0), "{stopped:?}");
@@ -195,8 +205,9 @@ impl Drop for Ends {
 /// return, it waits for that before it hands the next, so that what it spools while no daemon
 /// answers is the same on every runner, and the test holds the rule and not the speed of the
 /// runner: the hooks are handed before, during and after the restart all the same, and every one
-/// of them is held to the rule. Once the spool is drained, the log holds the start of each worker once, under the id
-/// that the shim's hook gives it, no id holds two texts, and the log holds the end of nothing.
+/// of them is held to the rule. Once the spool is drained, the log holds the start of each worker
+/// once, under the id that the shim's hook gives it, no id holds two texts, and the log holds the
+/// end of nothing.
 #[test]
 fn a_restart_under_load_loses_nothing_and_ends_no_session() {
     let home = Started::new("loaded");

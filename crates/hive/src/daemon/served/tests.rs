@@ -3,24 +3,29 @@
 //! phase 1: the test hands it to its `Serve` in place of the server
 //! (`Hub::serving_in_place_of_the_server`), and the machinery does not look at its method.
 
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use hive_api::contract::command::Accepted;
 use hive_api::contract::resource::Resource;
 use hive_api::server::{Answer, Asking};
 use hive_core::actor::Actor;
+use hive_core::clock::SimulatedClock;
 use hive_core::event::EventId;
 use hive_core::time::Timestamp;
 use hive_store::contract::MemoryStore;
 use hive_store::contract::{Appended, Position, Projection, Reads, Store, StoreError, Stored};
 use hive_testkit::mock_api::golden::GoldenLog;
+use sha2::{Digest as _, Sha256};
 
-use super::{Command, Decided, Found, Ledger, Own, Reply, Serving, Through, Write, Writing};
+use super::{
+    Command, Decided, Flight, Found, Ledger, Own, Reply, Sent, Serving, Through, Write, Writing,
+};
 use crate::daemon::hub::testing::{Cutting, DROPPED, Hubbed, NOT_COMMITTED, hub_with};
 use crate::daemon::hub::{Hub, Request, Served};
 use crate::daemon::keep::{InMemory, QUEUE_OF_JOBS};
 use crate::daemon::parts::Serve;
+use crate::daemon::sources::Deadline;
 
 /// The path of the route that stands in for a command.
 const ROUTE: &str = "/v1/findings";
@@ -408,22 +413,23 @@ fn an_id_is_kept_for_24_hours_and_a_write_not_kept_is_forgotten() {
         |millis: i64| Timestamp::from_unix_millis(at.unix_millis() + millis).expect("a time");
     let id = ID.parse().expect("an id");
     let decided = Decided::Refused(answer(422));
+    let (a, b) = (Sent::of("/v1/x", b"a"), Sent::of("/v1/x", b"b"));
     let mut ledger = Ledger::default();
-    assert_eq!(ledger.find(id, b"a", at), Found::New);
-    ledger.keep(id, b"a".to_vec(), decided.clone(), at);
+    assert_eq!(ledger.find(id, a, at), Found::New);
+    ledger.keep(id, a, decided.clone(), at);
     let day = 24 * 3_600_000;
     assert_eq!(
-        ledger.find(id, b"a", later(day - 1)),
+        ledger.find(id, a, later(day - 1)),
         Found::Again(decided.clone())
     );
-    assert_eq!(ledger.find(id, b"b", later(day - 1)), Found::Conflict);
-    assert_eq!(ledger.find(id, b"a", later(day)), Found::New);
-    ledger.keep(id, b"a".to_vec(), decided.clone(), later(day));
+    assert_eq!(ledger.find(id, b, later(day - 1)), Found::Conflict);
+    assert_eq!(ledger.find(id, a, later(day)), Found::New);
+    ledger.keep(id, a, decided.clone(), later(day));
     // A write that was not kept forgets the id that it kept, and no later one.
     ledger.forget(id, at);
-    assert_eq!(ledger.find(id, b"a", later(day)), Found::Again(decided));
+    assert_eq!(ledger.find(id, a, later(day)), Found::Again(decided));
     ledger.forget(id, later(day));
-    assert_eq!(ledger.find(id, b"a", later(day)), Found::New);
+    assert_eq!(ledger.find(id, a, later(day)), Found::New);
 }
 
 #[test]
@@ -447,4 +453,82 @@ fn a_part_writes_through_the_hub_and_the_projections_follow() {
     assert!(lock(&hub).knows(&at));
     let failed = writer.write(Box::new(|_| Err(StoreError::new("the part fails"))));
     assert!(failed.is_err());
+}
+
+/// The ledger keeps of a command the SHA-256 of its path, a line feed and its body, and no byte
+/// of the body: a use of a secret, whose body holds the token of a grant, is told from the same
+/// use with another token, and from the same body at another path, by that digest alone.
+#[test]
+fn the_ledger_keeps_the_digest_of_what_a_command_sent_and_no_body() {
+    let path = "/v1/secrets/s-one/use";
+    let body = br#"{"grant":"a-token-of-the-test"}"#;
+    let sent = Sent::of(path, body);
+    let whole: [u8; 32] = Sha256::digest([path.as_bytes(), b"\n", body].concat()).into();
+    assert_eq!(
+        sent,
+        Sent(whole),
+        "the digest of the path, a line feed and the body"
+    );
+    assert_eq!(
+        sent,
+        Sent::of(path, body),
+        "the same command, the same digest"
+    );
+    assert_ne!(
+        sent,
+        Sent::of(path, br#"{"grant":"a-token-of-the-tesu"}"#),
+        "another token, another digest"
+    );
+    assert_ne!(
+        sent,
+        Sent::of("/v1/secrets/s-two/use", body),
+        "another path, another digest"
+    );
+    assert_eq!(
+        std::mem::size_of::<Sent>(),
+        32,
+        "what the ledger keeps of a command is its digest alone"
+    );
+}
+
+/// How long a test of the pace waits, a bound of a timer that a test that passes never reaches.
+const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A stop that begins after a part that gives way asked whether the daemon stops, and before it
+/// waits, as one that begins between the two looks of [`Flight::give_way`], ends the wait: the
+/// stop wakes the watch, the part finds the stop at its next look, and it gives way no more while
+/// a job of the hub is still in flight. The stop of the test begins inside the first look at it,
+/// which still answers that the daemon does not stop, so it stands in for a stop that begins just
+/// after that look; a part that marked the watch as read after that look would miss the wake and
+/// wait for the job or its bound.
+#[test]
+fn a_stop_that_begins_between_the_looks_of_a_part_that_gives_way_ends_its_wait() {
+    let at = Timestamp::from_unix_millis(1_893_484_800_000).expect("a time");
+    let clock = SimulatedClock::new(at);
+    let flight = Arc::new(Flight::default());
+    // A job of the hub that the writer holds through the stop.
+    let aloft = flight.flying(at);
+    let (looks, stopped) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let stops = || {
+        if looks.fetch_add(1, Ordering::SeqCst) == 0 {
+            stopped.store(true, Ordering::SeqCst);
+            flight.wake();
+            return false;
+        }
+        stopped.load(Ordering::SeqCst)
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime of the test");
+    runtime.block_on(async {
+        let mut most = Deadline::after(WAIT);
+        flight.give_way(&clock, &mut most, &stops).await;
+    });
+    assert_eq!(
+        looks.load(Ordering::SeqCst),
+        2,
+        "the part looked at the stop again once the stop woke it, and found it before its bound"
+    );
+    drop(aloft);
 }

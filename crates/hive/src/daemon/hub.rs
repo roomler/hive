@@ -198,7 +198,7 @@ use super::parts::Serve;
 use super::paths::{Own, installation_only};
 use super::router::{NoPolicies, Policies, Routed, Routing, Writing, decisions};
 use super::served::{
-    Command, Decided, Flight, Found, Handing, Ledger, On, PartJob, Reply, Serving, Viewing,
+    Command, Decided, Flight, Found, Handing, Ledger, On, PartJob, Reply, Sent, Serving, Viewing,
 };
 use super::stamp::{SEED_BYTES, STAMP, Sources, Stamp, StampClock, StampEntropy};
 use super::taken::Taken;
@@ -2185,19 +2185,21 @@ where
             ));
         };
         let at = self.clock.now();
-        let asked = [request.path.as_bytes(), b"\n", request.body].concat();
+        // The ledger keeps the digest of what the command sent, and no copy of its body, which
+        // may hold a secret (`served.rs`, A command).
+        let sent = Sent::of(request.path, request.body);
         let Command { job, conflict } = command;
         let (ledger, settled) = (Arc::clone(&self.commands), Arc::clone(&self.commands));
         let wrote = Arc::new(AtomicBool::new(false));
         let kept_by_this = Arc::clone(&wrote);
         let job = move |writer: &mut S, view: Viewing<S>| {
-            let found = lock(&ledger).find(id, &asked, at);
+            let found = lock(&ledger).find(id, sent, at);
             let decided = match found {
                 Found::Again(decided) => decided,
                 Found::Conflict => Decided::Refused(conflict),
                 Found::New => {
                     let decided = job(&mut On { writer, view })?;
-                    lock(&ledger).keep(id, asked, decided.clone(), at);
+                    lock(&ledger).keep(id, sent, decided.clone(), at);
                     kept_by_this.store(true, Ordering::Release);
                     decided
                 }
