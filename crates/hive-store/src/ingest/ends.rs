@@ -1,6 +1,7 @@
 //! The two ends that no harness reports, which the ingest writes from the source `hive` with a
 //! made id and no actor: the close of a run that it opened, and the loss of a session whose
-//! process is gone. The daemon calls both on the tick of its sources.
+//! process is gone, at the last time that it showed life. The daemon calls both on the tick of its
+//! sources.
 
 use hive_core::clock::draw;
 use hive_core::event::{Data, Event, EventFields, EventId, Source, run, session};
@@ -36,10 +37,17 @@ impl Ingest {
     }
 
     /// Ends a session whose process is gone and that never reported its end: `session.ended` with
-    /// the cause `lost` and no harness id, at the time of the clock, in the run and under the agent
-    /// that the tree holds it in. It writes nothing where the tree holds no start of the session,
-    /// no start of the agent it stands under, or an end of it. An end that a harness reported
-    /// stands over this one whenever it comes, and a later resume of the session takes it back.
+    /// the cause `lost` and no harness id, in the run and under the agent that the tree holds it
+    /// in, at the last time that the session showed life ([`Tree::lost_at`]) and not at the time
+    /// of the clock: so the time of the session, and the close of its run [`CLOSE_AFTER_MS`] after
+    /// it, do not grow with the time that Hive took to find it gone. Where that time is after the
+    /// clock, as where the clock of a harness runs ahead, the end is at the time of the clock: Hive
+    /// presumes no end later than its own time, and what waits on an end, as the inbox, waits on
+    /// that clock. It writes nothing where the
+    /// tree holds no start of the session, no start of the agent it stands under, or an end of it.
+    /// An end that a harness reported stands over this one whenever it comes, and an event by which
+    /// the session goes on at a later time takes it back, as a line of its transcript that the
+    /// import reads late does (the module doc of the tree, What block B09 adds).
     pub fn lost<W: Writer>(
         &self,
         session: SessionId,
@@ -61,8 +69,13 @@ impl Ingest {
             cause: EndCause::Lost {},
             harness_id: None,
         };
+        let Some(at) = tree.lost_at(session) else {
+            return Ok(Vec::new());
+        };
+        // Never after the clock that presumes the loss, as where the clock of a harness runs ahead.
+        let at = at.min(around.clock.now());
         let tree_of = (run, Some(agent), Some(session));
-        let event = self.made(around.clock.now(), tree_of, data.into(), around)?;
+        let event = self.made(at, tree_of, data.into(), around)?;
         self.append(vec![event], writer, around)
     }
 
