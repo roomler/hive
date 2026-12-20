@@ -97,6 +97,15 @@
 //! switch on that is built as far as the inbox, so the check asks the inbox as any resource that
 //! a server names and holds the routes of `secrets` to `501 not_built` on it.
 //!
+//! A server built further than the mock names a resource of a later phase that the mock leaves
+//! out, as `secrets` once the daemon serves the vault. The example of `installation.get` lets it
+//! name such a resource beside those of the example, each in the order of the contract
+//! ([`Resource::ALL`]), and no resource of phase 1, reserved or unknown that the example has not.
+//! The example of each of its routes holds only that the mock does not serve it, `501 not_built`,
+//! so it holds nothing of that server and is not asked: a command of it would write to the log,
+//! which the check reads as still. The door, the paths and the refusals ask its routes as those of
+//! any resource that a server names, and the tests of the server hold its answers.
+//!
 //! No server of this build turns the setting steer on, so the check holds the four commands of a
 //! session to `422 command_refused`, which the door gives before their path, their query and their
 //! body ([`hive_api::contract::launch`]).
@@ -2003,6 +2012,11 @@ impl Check {
                 self.example_unserved(whole, &place, &example);
                 continue;
             }
+            // The example of a resource that the mock leaves out holds nothing of a server that
+            // serves it (the module doc, "A resource that the server does not serve yet").
+            if mock_leaves_out(&example.answer) {
+                continue;
+            }
             match self.answer_of(whole, &example.request, &example.route) {
                 Err(why) => self.fail(&place, why),
                 Ok((status, body)) => {
@@ -2702,18 +2716,36 @@ fn same(want: &Value, got: &Value, whole: &Whole, at: &str) -> Result<(), String
 /// The answer of the example of `installation.get` as a server gives it that serves what `got`
 /// names: the example's, its `serves` without the resources that the server does not name. The
 /// example holds every resource that the mock serves, and a server that is not built that far
-/// names fewer (the module doc, "A resource that the server does not serve yet"). What it names
-/// is still held to the example: each in its order, and none that the example has not.
+/// names fewer (the module doc, "A resource that the server does not serve yet"). A server built
+/// further names beside them a resource of a later phase that is built behind the switch of its
+/// phase and that the mock leaves out ([`Resource::built`]). What it names is still held to the
+/// example: each in the order of the contract, which is the order of the example, and none of
+/// phase 1, reserved or unknown that the example has not.
 fn serving(example: &Value, got: &Value) -> Value {
-    let named: Vec<&Value> = got["serves"]
-        .as_array()
-        .map(|serves| serves.iter().collect())
-        .unwrap_or_default();
+    let names =
+        |value: &Value| -> Vec<Value> { value["serves"].as_array().cloned().unwrap_or_default() };
+    let (mocked, named) = (names(example), names(got));
     let mut want = example.clone();
     if let Some(serves) = want.get_mut("serves").and_then(Value::as_array_mut) {
-        serves.retain(|resource| named.contains(&resource));
+        *serves = Resource::ALL
+            .into_iter()
+            .filter(|resource| {
+                let name = Value::from(resource.name());
+                let later = resource.phase().is_some_and(|phase| phase > 1) && resource.built();
+                named.contains(&name) && (mocked.contains(&name) || later)
+            })
+            .map(|resource| Value::from(resource.name()))
+            .collect();
     }
     want
+}
+
+/// Whether the answer of an example is that of a resource that the mock leaves out:
+/// `501 not_built`.
+fn mock_leaves_out(answer: &ExampleAnswer) -> bool {
+    let code = ErrorCode::NotBuilt;
+    answer.status == code.status()
+        && answer.body.get("error").and_then(Value::as_str) == Some(code.name())
 }
 
 /// Reads every example of a folder, by its file, in the order of the files.
@@ -3584,6 +3616,58 @@ mod tests {
                 "a server that names its resources {why} is not what the example holds"
             );
         }
+    }
+
+    #[test]
+    fn the_example_of_the_installation_lets_a_server_name_a_built_resource_of_a_later_phase() {
+        let example =
+            serde_json::json!({ "zone": "UTC", "serves": ["installation", "runs", "inbox"] });
+        let beside =
+            serde_json::json!({ "zone": "UTC", "serves": ["installation", "runs", "secrets"] });
+        assert_eq!(
+            serving(&example, &beside),
+            beside,
+            "a server that names beside those of the example a resource of a later phase that is built behind its switch and that the mock leaves out is held to the example with it"
+        );
+        for (wrong, why) in [
+            (
+                serde_json::json!({ "zone": "UTC", "serves": ["installation", "secrets", "runs"] }),
+                "out of the order of the contract",
+            ),
+            (
+                serde_json::json!({ "zone": "UTC", "serves": ["installation", "runs", "schedules"] }),
+                "with a reserved resource",
+            ),
+            (
+                serde_json::json!({ "zone": "UTC", "serves": ["installation", "runs", "nodes"] }),
+                "with a resource of phase 1 that the example has not",
+            ),
+        ] {
+            assert_ne!(
+                serving(&example, &wrong),
+                wrong,
+                "a server that names its resources {why} is not what the example holds"
+            );
+        }
+    }
+
+    #[test]
+    fn an_example_of_a_resource_that_the_mock_leaves_out_is_its_501() {
+        let read = read_examples(&examples()).expect("the examples read");
+        let left: BTreeSet<&str> = read
+            .iter()
+            .filter(|(_, example)| mock_leaves_out(&example.answer))
+            .map(|(_, example)| example.route.as_str())
+            .collect();
+        let secrets: BTreeSet<&str> = ROUTES
+            .iter()
+            .filter(|route| route.resource == Resource::Secrets)
+            .map(|route| route.id)
+            .collect();
+        assert_eq!(
+            left, secrets,
+            "the examples that the mock answers 501 not_built are those of secrets, which it leaves out"
+        );
     }
 
     #[test]
