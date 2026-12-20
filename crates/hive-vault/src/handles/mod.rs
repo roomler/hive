@@ -127,6 +127,56 @@ impl From<Mark> for String {
     }
 }
 
+/// The id of a key of a vault, the key of the encrypted files or the key of the matcher: 16 bytes,
+/// in lower-case hexadecimal, that the key gives and nothing else does. The id names the entry that
+/// keeps its key, so two writers that each make a key at once make two entries and never write
+/// over the key of the other, and the vault records it once, so that every writer takes the key
+/// that was recorded first (decision T171).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct KeyId([u8; KeyId::BYTES]);
+
+impl KeyId {
+    /// The number of bytes of an id.
+    pub const BYTES: usize = 16;
+
+    /// The id of these 16 bytes.
+    pub fn of_bytes(bytes: [u8; Self::BYTES]) -> Self {
+        Self(bytes)
+    }
+
+    /// Its 16 bytes.
+    pub fn bytes(&self) -> [u8; Self::BYTES] {
+        self.0
+    }
+
+    /// The id of a text of 32 lower-case hexadecimal digits, or none for any other text.
+    pub fn from_text(text: &str) -> Option<Self> {
+        let digits = text.as_bytes();
+        if digits.len() != 2 * Self::BYTES {
+            return None;
+        }
+        let digit = |byte: u8| match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            _ => None,
+        };
+        let mut bytes = [0; Self::BYTES];
+        for (byte, pair) in bytes.iter_mut().zip(digits.as_chunks::<2>().0) {
+            *byte = (digit(pair[0])? << 4) | digit(pair[1])?;
+        }
+        Some(Self(bytes))
+    }
+}
+
+impl core::fmt::Display for KeyId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for byte in self.0 {
+            write!(f, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
 /// A text that is no mark of an entry.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct NotAMark;
@@ -150,9 +200,12 @@ impl core::fmt::Display for NotAnId {
 /// The name of an entry in a store, made from the id of a vault, a handle and the mark of the
 /// entry, and from nothing else: `hive/<vault id>/vault:client/reports-db.<mark>`. No name of a
 /// handle holds a dot, so the mark is told from the handle, and two adds of one handle name two
-/// entries. Two more entries of each vault are named by no handle: the key of the matcher,
-/// `hive/<vault id>/matcher` ([`EntryName::matcher`]), and the identity of the encrypted files,
-/// `hive/<vault id>/file-key` ([`EntryName::file_key`]).
+/// entries. The keys of each vault are in entries that no handle names, each named by the id of
+/// its key ([`KeyId`]): the key of the matcher, `hive/<vault id>/matcher.<key id>`
+/// ([`EntryName::matcher`]), and the identity of the encrypted files,
+/// `hive/<vault id>/file-key.<key id>` ([`EntryName::file_key`]). A build before the ids kept each
+/// in one entry without an id, `hive/<vault id>/matcher` and `hive/<vault id>/file-key`, which the
+/// vault still reads ([`EntryName::matcher_without_id`], [`EntryName::file_key_without_id`]).
 ///
 /// Each store reads its parts as it names an entry: on Windows the target of a generic
 /// credential is [`EntryName::text`]; on macOS the service is [`EntryName::service`] and the
@@ -163,70 +216,96 @@ impl core::fmt::Display for NotAnId {
 pub struct EntryName {
     vault: VaultId,
     of: Of,
+    /// The account: `<handle>.<mark>`, or the name of a key and its id where it has one.
+    account: String,
 }
 
 /// What an entry keeps.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 enum Of {
-    /// The value of a handle, and the account `<handle>.<mark>`.
+    /// The value of a handle.
     Handle {
         /// The handle.
         handle: Handle,
         /// The mark of the entry.
         mark: Mark,
-        /// The account, `<handle>.<mark>`.
-        account: String,
     },
-    /// The key of the fingerprints of the matcher.
-    Matcher,
-    /// The identity of the encrypted files, where a store of the system keeps it.
-    FileKey,
+    /// The key of the fingerprints of the matcher, by its id, or none in the entry that a build
+    /// before the ids made.
+    Matcher(Option<KeyId>),
+    /// The identity of the encrypted files, where a store of the system keeps it, by its id, or
+    /// none in the entry that a build before the ids made.
+    FileKey(Option<KeyId>),
 }
 
 impl EntryName {
     /// The prefix of every name of an entry of every vault.
     pub const PREFIX: &'static str = "hive/";
 
-    /// The account of the entry of the key of the matcher. Every handle begins `vault:`, so no
-    /// handle is this account.
+    /// The account of the entry of the key of the matcher, before the dot and the id of the key.
+    /// Every handle begins `vault:`, so no handle is this account.
     pub const MATCHER: &'static str = "matcher";
 
-    /// The account of the entry of the identity of the encrypted files. Every handle begins
-    /// `vault:`, so no handle is this account.
+    /// The account of the entry of the identity of the encrypted files, before the dot and the id
+    /// of the key. Every handle begins `vault:`, so no handle is this account.
     pub const FILE_KEY: &'static str = "file-key";
 
     /// The name of the entry of `handle` under `mark` in the vault `vault`.
     pub fn new(vault: &VaultId, handle: &Handle, mark: &Mark) -> Self {
         Self {
             vault: vault.clone(),
+            account: format!("{}.{}", handle.as_str(), mark.as_str()),
             of: Of::Handle {
                 handle: handle.clone(),
                 mark: mark.clone(),
-                account: format!("{}.{}", handle.as_str(), mark.as_str()),
             },
         }
     }
 
     /// The name of the entry that keeps the key of the fingerprints of the matcher of the vault
-    /// `vault`, which no handle names: `hive/<vault id>/matcher`, and the file
-    /// `matcher.key.age` of the encrypted file, which no value is in: the file of a value ends in
-    /// a mark of 16 hexadecimal digits and `.age`.
-    pub fn matcher(vault: &VaultId) -> Self {
+    /// `vault` whose id is `id`, which no handle names: `hive/<vault id>/matcher.<key id>`, and
+    /// the file `matcher.<key id>.key.age` of the encrypted file, which no value is in: the file
+    /// of a value ends in a mark of 16 hexadecimal digits and `.age`.
+    pub fn matcher(vault: &VaultId, id: KeyId) -> Self {
         Self {
             vault: vault.clone(),
-            of: Of::Matcher,
+            account: format!("{}.{id}", Self::MATCHER),
+            of: Of::Matcher(Some(id)),
+        }
+    }
+
+    /// The entry in which a build before the ids kept the key of the matcher of the vault
+    /// `vault`: `hive/<vault id>/matcher`, and the file `matcher.key.age` of the encrypted file.
+    pub fn matcher_without_id(vault: &VaultId) -> Self {
+        Self {
+            vault: vault.clone(),
+            account: Self::MATCHER.to_owned(),
+            of: Of::Matcher(None),
         }
     }
 
     /// The name of the entry in which a store of the system keeps the identity of the encrypted
-    /// files of the vault `vault`, which no handle names: `hive/<vault id>/file-key`. The
-    /// encrypted file never keeps it, since it would be encrypted to itself; its path
-    /// [`EntryName::file`] is `file.key.age`, which no value is in, since the file of a value ends
-    /// in a mark of 16 hexadecimal digits and `.age`, and the encrypted file refuses it.
-    pub fn file_key(vault: &VaultId) -> Self {
+    /// files of the vault `vault` whose id is `id`, which no handle names:
+    /// `hive/<vault id>/file-key.<key id>`. The encrypted file never keeps it, since it would be
+    /// encrypted to itself; its path [`EntryName::file`] is `file.<key id>.key.age`, which no
+    /// value is in, since the file of a value ends in a mark of 16 hexadecimal digits and `.age`,
+    /// and the encrypted file refuses it.
+    pub fn file_key(vault: &VaultId, id: KeyId) -> Self {
         Self {
             vault: vault.clone(),
-            of: Of::FileKey,
+            account: format!("{}.{id}", Self::FILE_KEY),
+            of: Of::FileKey(Some(id)),
+        }
+    }
+
+    /// The entry in which a build before the ids kept the identity of the encrypted files of the
+    /// vault `vault` in a store of the system: `hive/<vault id>/file-key`, whose path is
+    /// `file.key.age`, which the encrypted file refuses as well.
+    pub fn file_key_without_id(vault: &VaultId) -> Self {
+        Self {
+            vault: vault.clone(),
+            account: Self::FILE_KEY.to_owned(),
+            of: Of::FileKey(None),
         }
     }
 
@@ -235,7 +314,20 @@ impl EntryName {
     pub fn handle(&self) -> Option<&Handle> {
         match &self.of {
             Of::Handle { handle, .. } => Some(handle),
-            Of::Matcher | Of::FileKey => None,
+            Of::Matcher(_) | Of::FileKey(_) => None,
+        }
+    }
+
+    /// Whether the entry keeps the identity of the encrypted files, with an id or without.
+    pub fn keeps_the_file_key(&self) -> bool {
+        matches!(self.of, Of::FileKey(_))
+    }
+
+    /// The id of the key that the entry keeps, where it is the entry of a key named by its id.
+    pub fn key_id(&self) -> Option<KeyId> {
+        match self.of {
+            Of::Matcher(id) | Of::FileKey(id) => id,
+            Of::Handle { .. } => None,
         }
     }
 
@@ -244,14 +336,11 @@ impl EntryName {
         &self.vault
     }
 
-    /// The account of the entry in its service: the handle and the mark, [`EntryName::MATCHER`] or
-    /// [`EntryName::FILE_KEY`].
+    /// The account of the entry in its service: the handle and the mark, or
+    /// [`EntryName::MATCHER`] or [`EntryName::FILE_KEY`] with the dot and the id of the key where
+    /// it has one.
     pub fn account(&self) -> &str {
-        match &self.of {
-            Of::Handle { account, .. } => account,
-            Of::Matcher => Self::MATCHER,
-            Of::FileKey => Self::FILE_KEY,
-        }
+        &self.account
     }
 
     /// The whole name: `hive/<vault id>/<account>`.
@@ -268,12 +357,12 @@ impl EntryName {
     /// the last a file of that name, the mark and the ending `.age`, as
     /// `client/reports-db.<mark>.age`.
     /// A name of a handle is safe as the name of a file on the three systems, so the path never
-    /// leaves the folder. The key of the matcher is the file `matcher.key.age`, whose middle name
-    /// is no mark.
+    /// leaves the folder. The key of the matcher is the file `matcher.<key id>.key.age`, or
+    /// `matcher.key.age` without an id, whose name before `.age` ends in no mark.
     pub fn file(&self, files: &Path) -> PathBuf {
         let mut file = files.to_path_buf();
         match &self.of {
-            Of::Handle { handle, mark, .. } => {
+            Of::Handle { handle, mark } => {
                 let mut names = handle.as_str().trim_start_matches("vault:").split('/');
                 let last = names.next_back().unwrap_or_default();
                 for name in names {
@@ -281,8 +370,10 @@ impl EntryName {
                 }
                 file.push(format!("{last}.{}.age", mark.as_str()));
             }
-            Of::Matcher => file.push("matcher.key.age"),
-            Of::FileKey => file.push("file.key.age"),
+            Of::Matcher(None) => file.push("matcher.key.age"),
+            Of::Matcher(Some(id)) => file.push(format!("matcher.{id}.key.age")),
+            Of::FileKey(None) => file.push("file.key.age"),
+            Of::FileKey(Some(id)) => file.push(format!("file.{id}.key.age")),
         }
         file
     }

@@ -8,9 +8,10 @@
 //! | `vault.json` | the id of the vault, made once, which the name of every entry in a store of the system carries ([`crate::handles::VaultId`]) |
 //! | `handles.json` | the record of every handle ([`crate::handles::Book`]) |
 //! | `known.json` | the keyed fingerprints of each value in each of its forms (`matcher`) |
-//! | `key.txt` | the identity of the encrypted files, in the format of age, made at their first need where no store of the system answers on the node, and kept where it was made before one did; elsewhere the store of the system keeps the identity in the entry `hive/<vault id>/file-key`, which the person reads and backs up as [`crate::backends`] says |
-//! | `files/<names>.age` | one value that the encrypted file keeps, one file for each handle |
-//! | `files/matcher.key.age` | the key of the fingerprints of the matcher, where the vault keeps it in the encrypted file ([`crate::backends::Backends::matcher_key`]) |
+//! | `key.txt` | the identity of the encrypted files, in the format of age, made at their first need where no store of the system answers on the node, and kept where it was made before one did; elsewhere the store of the system keeps the identity in the entry `hive/<vault id>/file-key.<key id>`, which the person reads and backs up as [`crate::backends`] says |
+//! | `key.json` | the id of the identity of the encrypted files, recorded once, under the lock, by the writer that recorded first, which every file of a value names ([`crate::backends::file`]); it holds nothing of the key |
+//! | `files/<names>.age` | one value that the encrypted file keeps, one file for each handle, whose first line names the id of its key |
+//! | `files/matcher.<key id>.key.age` | the key of the fingerprints of the matcher, where the vault keeps it in the encrypted file ([`crate::backends::Backends::matcher_key`]); `known.json` records its id |
 //! | `grants/<id>.json` | what a launched session may take from the helper (`deliver`) |
 //! | `vault.lock` | the lock that one writer of the record holds at a time ([`Folder::lock`]) |
 //!
@@ -343,6 +344,11 @@ impl Folder {
     /// `key.txt`, the identity of the encrypted files.
     pub fn file_key(&self) -> PathBuf {
         self.root.join("key.txt")
+    }
+
+    /// `key.json`, the record of the id of the identity of the encrypted files.
+    pub fn key_record(&self) -> PathBuf {
+        self.root.join("key.json")
     }
 
     /// `files`, the folder of the encrypted files.

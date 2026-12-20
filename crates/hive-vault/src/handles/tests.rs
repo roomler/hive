@@ -19,6 +19,10 @@ fn mark() -> impl Strategy<Value = Mark> {
     any::<[u8; Mark::BYTES]>().prop_map(Mark::of_bytes)
 }
 
+fn key_id() -> impl Strategy<Value = KeyId> {
+    any::<[u8; KeyId::BYTES]>().prop_map(KeyId::of_bytes)
+}
+
 fn record() -> impl Strategy<Value = Record> {
     (
         (
@@ -196,18 +200,54 @@ proptest! {
     }
 
     #[test]
-    fn no_handle_names_the_entry_of_the_key_of_the_matcher(
+    fn no_handle_names_the_entry_of_a_key(
         vault in vault_id(),
         handle in handle(),
         mark in mark(),
+        id in key_id(),
     ) {
         let files = Path::new("home").join("vault").join("files");
-        let (key, value) = (EntryName::matcher(&vault), EntryName::new(&vault, &handle, &mark));
-        prop_assert_ne!(key.text(), value.text());
-        prop_assert_ne!(key.account(), value.account());
-        prop_assert_ne!(key.file(&files), value.file(&files));
-        prop_assert_ne!(&key, &value);
-        prop_assert_eq!(key.service(), value.service());
+        let value = EntryName::new(&vault, &handle, &mark);
+        prop_assert_eq!(value.key_id(), None);
+        prop_assert!(!value.keeps_the_file_key());
+        let keys = [
+            EntryName::matcher(&vault, id),
+            EntryName::matcher_without_id(&vault),
+            EntryName::file_key(&vault, id),
+            EntryName::file_key_without_id(&vault),
+        ];
+        for key in &keys {
+            prop_assert_ne!(key.text(), value.text());
+            prop_assert_ne!(key.account(), value.account());
+            prop_assert_ne!(key.file(&files), value.file(&files));
+            prop_assert_ne!(key, &value);
+            prop_assert_eq!(key.service(), value.service());
+            prop_assert_eq!(key.handle(), None);
+        }
+        for (at, key) in keys.iter().enumerate() {
+            for other in &keys[at + 1..] {
+                prop_assert_ne!(key.text(), other.text());
+                prop_assert_ne!(key.file(&files), other.file(&files));
+            }
+        }
+        prop_assert_eq!(keys[0].key_id(), Some(id));
+        prop_assert_eq!(keys[2].key_id(), Some(id));
+        prop_assert_eq!(keys[1].key_id(), None);
+        prop_assert_eq!(
+            keys.iter().map(EntryName::keeps_the_file_key).collect::<Vec<_>>(),
+            [false, false, true, true]
+        );
+    }
+
+    #[test]
+    fn a_key_id_reads_what_it_wrote(id in key_id(), other in "[0-9a-f]{0,40}") {
+        prop_assert_eq!(KeyId::from_text(&id.to_string()), Some(id));
+        prop_assert_eq!(id.to_string().len(), 2 * KeyId::BYTES);
+        prop_assert_eq!(KeyId::of_bytes(id.bytes()), id);
+        if other.len() != 2 * KeyId::BYTES {
+            prop_assert_eq!(KeyId::from_text(&other), None);
+        }
+        prop_assert_eq!(KeyId::from_text(&id.to_string().to_uppercase()).is_some(), id.to_string() == id.to_string().to_uppercase());
     }
 
     #[test]

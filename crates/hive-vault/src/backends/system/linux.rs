@@ -384,7 +384,10 @@ mod tests {
             found[HANDLE],
             "two values of one handle are two items"
         );
-        assert_eq!(attributes(&EntryName::matcher(&vault))[HANDLE], "matcher");
+        assert_eq!(
+            attributes(&EntryName::matcher_without_id(&vault))[HANDLE],
+            "matcher"
+        );
     }
 
     #[test]

@@ -21,6 +21,14 @@ impl MemoryStore {
             most,
         }
     }
+
+    /// The names of the entries that it holds, in order.
+    pub fn names(&self) -> Vec<String> {
+        self.entries
+            .lock()
+            .map(|entries| entries.keys().cloned().collect())
+            .unwrap_or_default()
+    }
 }
 
 impl Backend for MemoryStore {

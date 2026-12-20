@@ -42,7 +42,7 @@ use std::fmt;
 use hive_core::event::secret::{Delivery, Guard};
 use hive_core::handle::{Handle, Scope};
 
-use super::{Added, Vault, VaultError, carried, taken_back};
+use super::{ANOTHER_KEY, Added, Taken, Vault, VaultError, carried, taken_back};
 use crate::backends::{Backend, MOST, Secret};
 use crate::deliver::SHORTEST;
 use crate::handles::{EntryName, Mark, Record};
@@ -96,8 +96,10 @@ impl fmt::Debug for Printed {
 enum Printing<'a> {
     /// It leaves them.
     Keep,
-    /// It joins the prints of a new value to those the handle has, before the book is written.
-    Join(&'a Printed),
+    /// It joins the prints of a new value to those the handle has, before the book is written,
+    /// where `known.json` records their key, or records the key that the writer read, the second
+    /// field, and holds no print.
+    Join(&'a Printed, Option<[u8; 16]>),
     /// It takes the prints of a new value out of those of the handle after the book is written,
     /// or, where they are not there to take, every print of the handle, and the record that the
     /// book is given is then unseen.
@@ -147,33 +149,68 @@ impl Vault {
         if let Err(error) = store.put(&entry, &value) {
             return Err(taken_back(store, &entry, error.into()));
         }
-        let printed = match guard {
-            Guard::Guarded => self
-                .printed(&book, handle, &value)
-                .map(|(key, prints)| Some(Printed { key, prints })),
+        let taken = match guard {
+            Guard::Guarded => self.printed(&book, handle, &value).map(Some),
             Guard::TooShort => Ok(None),
         };
-        drop(value);
-        let printed = match printed {
-            Ok(printed) => printed,
+        let mut taken = match taken {
+            Ok(taken) => taken,
             Err(error) => return Err(taken_back(store, &entry, error)),
         };
         let after = Record {
             mark,
             guard,
-            seen: printed.is_some(),
+            seen: taken.is_some(),
             rotated: Some(self.clock.now()),
             ..before.clone()
         };
-        let printing = printed.as_ref().map_or(Printing::Keep, Printing::Join);
-        match self.switch(handle, Some(&before), Some(after.clone()), printing) {
+        let mut switched = self.rotated(handle, &before, &after, taken.as_ref());
+        if matches!(switched, Err(VaultError::Matcher(ANOTHER_KEY)))
+            && let Some(lost) = taken.take()
+        {
+            // Another writer recorded its key of the matcher first (decision T171).
+            switched = self.again(&book, handle, &value, &lost).and_then(|again| {
+                let switched = self.rotated(handle, &before, &after, Some(&again));
+                taken = Some(again);
+                switched
+            });
+        }
+        drop(value);
+        match switched {
             Ok(()) => Ok(Change::Rotated {
                 before,
                 after,
-                printed,
+                printed: taken.map(|taken| Printed {
+                    key: taken.key,
+                    prints: taken.prints,
+                }),
             }),
-            Err(error) => Err(taken_back(store, &entry, error)),
+            Err(error) => Err(taken_back(
+                store,
+                &entry,
+                self.unmade(taken.as_ref(), error),
+            )),
         }
+    }
+
+    /// Switches the record of a rotation from `before` to `after` and joins the prints `taken`
+    /// of its new value, under the lock, as [`Vault::rotate`] says.
+    fn rotated(
+        &self,
+        handle: &Handle,
+        before: &Record,
+        after: &Record,
+        taken: Option<&Taken>,
+    ) -> Result<(), VaultError> {
+        let printed = taken.map(|taken| Printed {
+            key: taken.key,
+            prints: taken.prints.clone(),
+        });
+        let read = taken.and_then(|taken| taken.read);
+        let printing = printed
+            .as_ref()
+            .map_or(Printing::Keep, |printed| Printing::Join(printed, read));
+        self.switch(handle, Some(before), Some(after.clone()), printing)
     }
 
     /// Gives `handle` a new scope, under the lock. No store is called.
@@ -291,8 +328,8 @@ impl Vault {
         }
         let narrowed = match printing {
             Printing::Keep => None,
-            Printing::Join(printed) => {
-                let mut known = self.known_under(printed.key)?;
+            Printing::Join(printed, read) => {
+                let mut known = self.known_under(printed.key, read)?;
                 let mut prints = prints_of(&known, handle);
                 prints.extend(printed.prints.iter().cloned());
                 known.put(handle, prints);
