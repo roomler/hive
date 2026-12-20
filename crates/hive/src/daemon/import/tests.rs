@@ -771,9 +771,21 @@ fn an_importer_that_does_not_start_is_said_and_the_start_goes_on() {
     );
 }
 
-/// The daemon starts the importer among its parts, after the export.
+/// The daemon starts the importer among its parts, after the export. The list is shared
+/// (`parts.rs`): a block adds the line of its own part, so the test holds the place of the
+/// importer and not the whole list.
 #[test]
 fn the_daemon_names_the_importer_among_its_parts() {
     let names: Vec<&str> = parts::parts().iter().map(|part| part.name()).collect();
-    assert_eq!(names, ["export", "import"]);
+    let export = names.iter().position(|named| *named == "export");
+    let import = names.iter().position(|named| *named == "import");
+    assert_eq!(
+        names.iter().filter(|named| **named == "import").count(),
+        1,
+        "the importer is named once: {names:?}"
+    );
+    assert!(
+        export.is_some() && export < import,
+        "the importer starts after the export: {names:?}"
+    );
 }

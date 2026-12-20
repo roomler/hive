@@ -6166,11 +6166,23 @@ mod tests {
         }
     }
 
+    /// The resources of the crates that the daemon names beside the server of phase 1
+    /// (`parts::serves`), which a block adds by its line there.
+    fn wired() -> Vec<Resource> {
+        crate::daemon::parts::serves()
+            .iter()
+            .flat_map(|serve| serve.resources().iter().copied())
+            .collect()
+    }
+
+    /// A route of a resource that neither the server of phase 1 nor a crate that the daemon names
+    /// serves answers `501 not_built`, and a route of one that either serves does not.
     #[test]
     fn a_route_that_is_not_served_is_not_built() {
         let clock = Arc::new(SimulatedClock::new(start()));
         let (mut hub, bearer) = hub(&clock);
         let host = host();
+        let wired = wired();
         for route in ROUTES {
             let path = route.example_path();
             let method = route.method.name();
@@ -6181,7 +6193,7 @@ mod tests {
                 &path,
                 b"",
             );
-            if SERVES.contains(&route.resource) {
+            if SERVES.contains(&route.resource) || wired.contains(&route.resource) {
                 assert_ne!(
                     answer.status, 501,
                     "{method} {path} is a route of a resource that the daemon serves"
@@ -6360,8 +6372,13 @@ mod tests {
             answered,
             "GET /v1/installation names the resources whose routes the daemon answers"
         );
+        // Beside the resources of the server, in the order of the contract: those of the crates
+        // that the daemon names, and the resource of the Serve plugged in, each once.
+        let wired = wired();
         let mut named = SERVES.to_vec();
-        named.push(Resource::Inbox);
+        named.extend(Resource::ALL.into_iter().filter(|resource| {
+            (*resource == Resource::Inbox || wired.contains(resource)) && !SERVES.contains(resource)
+        }));
         assert_eq!(
             installation.serves, named,
             "the resource of the Serve is named once, after those of the server"
