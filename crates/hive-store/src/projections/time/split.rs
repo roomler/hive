@@ -1,17 +1,20 @@
 //! The durations of the cards: an agent's time split into model, tools and waiting, a run's
 //! duration and its agent time, kept apart, and a session's duration.
 //!
-//! An agent's total runs from its start to its end, or to the time of the reading, as the tree
-//! counts them: the start of its first session, or for an agent hosted in the session of another,
-//! its own start. An agent without a start has no time yet: its total and its parts are nothing.
-//! Its model time and tool time are those of the requests and the calls that count under it, in
-//! every session, with each call that has not ended counted up to the end of its session or the
-//! reading, whichever is earlier. Its waiting is what is left of the total, and nothing where the
-//! parts pass it, as they do at a checkpoint after an end written early (the note of B06). A run's
-//! duration runs from its start to its end or the reading; its agent time is the sum of its
-//! agents' totals, which may be longer than its duration and is never added to it.
+//! An agent's total runs from its start to its end, as the tree counts them: the start of its
+//! first session, or for an agent hosted in the session of another, its own start. An agent with
+//! no end counts to the end of its run at the latest, where the run's duration stops, and to the
+//! reading while its run goes on, so the time of a run that ended stops moving. An agent without a
+//! start has no time yet: its total and its parts are nothing. Its model time and tool time are
+//! those of the requests and the calls that count under it, in every session, with each call that
+//! has not ended counted up to the end of its session, or where its session has none, to the end
+//! of the run or the reading, whichever is earlier. Its waiting is what is left of the total, and
+//! nothing where the parts pass it, as they do at a checkpoint after an end written early (the note
+//! of B06). A run's duration runs from its start to its end or the reading; its agent time is the
+//! sum of its agents' totals, which may be longer than its duration and is never added to it.
 
 use hive_core::id::{AgentId, RunId, SessionId};
+use hive_core::spine::Run;
 use hive_core::time::{Duration, Timestamp};
 
 use super::{Time, between, duration, visited};
@@ -20,7 +23,7 @@ use crate::projections::cost::spine::Spine;
 /// An agent's time (`AgentTime` of the API).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Split {
-    /// From its start to its end or the reading.
+    /// From its start to its end, or to the end of its run or the reading where it has none.
     pub total: Duration,
     /// The time its requests took.
     pub model: Duration,
@@ -48,11 +51,15 @@ pub fn waiting(total: Duration, model: Duration, tools: Duration) -> Duration {
 
 impl Time {
     /// The time of an agent at `at`, where its run started. It reads the sessions in which an
-    /// event may count under the agent (`Time::counting`) and no other, so the time of each
-    /// agent of a list costs what its own sessions hold.
+    /// event may count under the agent (`Time::counting`) and no other, and where its run stops
+    /// (`Spine::quiet_since`): for a run that Hive opened around a session started by hand, that
+    /// walks the agents and the sessions of that run, and for a run that Hive launched nothing. So
+    /// the time of each agent of a list costs what its own sessions and its own run hold, and no
+    /// other run.
     pub fn agent(&self, spine: &Spine<'_>, agent: AgentId, at: Timestamp) -> Option<Split> {
-        spine.agent(agent)?;
-        let Some(total) = total(spine, agent, at) else {
+        let (_, run) = spine.agent(agent)?;
+        let ran = until(spine, run, at).min(at);
+        let Some(total) = total(spine, agent, ran) else {
             return Some(Split {
                 total: Duration::ZERO,
                 model: Duration::ZERO,
@@ -76,7 +83,7 @@ impl Time {
                 .session
                 .end
                 .as_ref()
-                .map_or(at, |end| end.at.min(at));
+                .map_or(ran, |end| end.at.min(at));
             for (point, call) in track.open_calls() {
                 if spine.counts_under(call.agent, *session) == Some(agent) {
                     tools += u128::from(between(point.0, until).as_millis());
@@ -96,23 +103,23 @@ impl Time {
     /// the outcome of a run that Hive opened around a session started by hand is the last end of
     /// its sessions (`Spine::quiet_since`), so its duration stops there once each of its sessions
     /// has ended, whether the close an hour later has been written or not. Its agent time is the
-    /// sum of the totals of its agents, each to its own end.
+    /// sum of the totals of its agents, each to its own end, and one with no end to where the
+    /// duration stops, so the agent time of a run that ended stops moving too.
     ///
     /// The run is looked up by its id (`Spine::run`), so the time of each run of a list costs
     /// what that run holds, whatever the number of runs.
     pub fn run(&self, spine: &Spine<'_>, run: RunId, at: Timestamp) -> Option<RunTime> {
         let run = spine.run(run)?;
-        let until = spine
-            .quiet_since(run.id)
-            .unwrap_or_else(|| run.end.as_ref().map_or(at, |end| end.at));
+        let stops = until(spine, run, at);
+        let ran = stops.min(at);
         let agent_time = spine
             .agents_of(run.id)
             .iter()
-            .filter_map(|agent| total(spine, agent.id, at))
+            .filter_map(|agent| total(spine, agent.id, ran))
             .map(|total| u128::from(total.as_millis()))
             .sum();
         Some(RunTime {
-            duration: between(run.started_at, until),
+            duration: between(run.started_at, stops),
             agent_time: duration(agent_time),
         })
     }
@@ -130,11 +137,19 @@ impl Time {
     }
 }
 
-/// The total of an agent at `at`: from its start to its end or the reading, `None` while it
-/// has no start.
-fn total(spine: &Spine<'_>, agent: AgentId, at: Timestamp) -> Option<Duration> {
+/// Where the time of a run stops at `at`: where it went quiet (`Spine::quiet_since`), else its
+/// end, else the reading.
+pub(super) fn until(spine: &Spine<'_>, run: &Run, at: Timestamp) -> Timestamp {
+    spine
+        .quiet_since(run.id)
+        .unwrap_or_else(|| run.end.as_ref().map_or(at, |end| end.at))
+}
+
+/// The total of an agent: from its start to its end, or where it has none to `ran`, the end of
+/// its run or the reading, whichever is earlier. `None` while it has no start.
+fn total(spine: &Spine<'_>, agent: AgentId, ran: Timestamp) -> Option<Duration> {
     let started = spine.started_at(agent)?;
-    let until = spine.end(agent).map_or(at, |end| end.at);
+    let until = spine.end(agent).map_or(ran, |end| end.at);
     Some(between(started, until))
 }
 
@@ -311,8 +326,9 @@ mod tests {
 
     /// The duration of a run that Hive opened around a session started by hand stops at the last
     /// end of its sessions, before the close an hour later and after it, while a run that Hive
-    /// launched runs to its outcome. The agent time is the sum of the totals of its agents as
-    /// before: the root agent runs on until the close, and then ends at that last end.
+    /// launched runs to its outcome. The agent time is the sum of the totals of its agents, and
+    /// the root agent, which has no end before the close, counts to where the duration stops, the
+    /// last end, before the close and after it.
     #[test]
     fn a_quiet_runs_duration_stops_at_the_last_end_of_its_sessions() {
         let hour = 3600;
@@ -363,7 +379,7 @@ mod tests {
         log.ended(100, of_coordinator);
         assert_eq!(
             times(&log.texts, 200),
-            [run_time(100, 200), run_time(200, 200)],
+            [run_time(100, 100), run_time(200, 200)],
             "a quiet run's duration stops at the last end before the close: time::split::Time::run in crates/hive-store/src/projections/time/split.rs"
         );
         log.run_ended(100 + hour, opened, RunOutcome::Closed);
@@ -371,6 +387,150 @@ mod tests {
             times(&log.texts, 2 * hour),
             [run_time(100, 100), run_time(2 * hour, 2 * hour)],
             "and after it, where the root agent ends at that end as well"
+        );
+    }
+
+    /// An agent with no `agent.finished` counts its time to the end of its run at the latest,
+    /// where the run's duration stops, so the answer of a run that ended reads the same at its end
+    /// and an hour later, a call that never ended in a session that never ended included, in its
+    /// time and in what it used, and a reading before that end counts to the reading. An agent
+    /// that finished before the end of its run keeps its own end, and an agent of a run that goes
+    /// on counts to the reading.
+    #[test]
+    fn an_agent_with_no_finish_counts_to_the_end_of_its_run_at_the_latest() {
+        let hour = 3600;
+        let mut log = Log::new();
+        let (ended, coordinator, worker) = (run_id(1), agent_id(1), agent_id(2));
+        let of_coordinator = Place {
+            run: ended,
+            agent: coordinator,
+            session: session_id(1),
+        };
+        let of_worker = Place {
+            run: ended,
+            agent: worker,
+            session: session_id(2),
+        };
+        log.run(0, ended);
+        log.agent(
+            0,
+            (ended, coordinator),
+            None,
+            "coordinator",
+            Hosting::OwnSession,
+        );
+        log.session(0, of_coordinator);
+        log.agent(
+            10,
+            (ended, worker),
+            Some(coordinator),
+            "developer-1",
+            Hosting::OwnSession,
+        );
+        log.session(10, of_worker);
+        log.called(20, of_coordinator, (None, "Bash"), Some(ToolClass::Execute));
+        log.ended(40, of_worker);
+        log.finished(40, (ended, worker));
+        log.run_ended(100, ended, RunOutcome::Met);
+        let (going, root) = (run_id(3), agent_id(3));
+        log.run(0, going);
+        log.agent(0, (going, root), None, "coordinator", Hosting::OwnSession);
+        log.session(
+            0,
+            Place {
+                run: going,
+                agent: root,
+                session: session_id(3),
+            },
+        );
+        let (projection, tree) = rebuilt(&log.texts);
+        let spine = Spine::of(&tree);
+        let read = |second: u64| {
+            (
+                projection.run(&spine, ended, time(second)),
+                [coordinator, worker].map(|agent| projection.agent(&spine, agent, time(second))),
+            )
+        };
+        assert_eq!(
+            read(100 + hour),
+            read(100),
+            "the answer of a run that ended stops moving: total and Time::agent in crates/hive-store/src/projections/time/split.rs"
+        );
+        assert_eq!(
+            read(100 + hour),
+            (
+                Some(RunTime {
+                    duration: seconds(100),
+                    agent_time: seconds(130),
+                }),
+                [
+                    Some(Split {
+                        total: seconds(100),
+                        model: Duration::ZERO,
+                        tools: seconds(80),
+                        waiting: seconds(20),
+                    }),
+                    Some(Split {
+                        total: seconds(30),
+                        model: Duration::ZERO,
+                        tools: Duration::ZERO,
+                        waiting: seconds(30),
+                    }),
+                ],
+            ),
+            "the coordinator and its open call count to the end of the run, the worker to its own finish"
+        );
+        let used = |second: u64| {
+            projection
+                .uses(&spine, coordinator, time(second))
+                .iter()
+                .map(|used| (used.tool.as_str().to_owned(), used.time))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            [used(100), used(100 + hour)],
+            [
+                vec![("Bash".to_owned(), seconds(80))],
+                vec![("Bash".to_owned(), seconds(80))],
+            ],
+            "what the coordinator used counts its open call to the end of the run as its time does: Time::uses in crates/hive-store/src/projections/time/uses.rs"
+        );
+        // A reading before the end of the run counts to the reading, not to the end it has not
+        // reached.
+        assert_eq!(
+            (
+                projection
+                    .run(&spine, ended, time(50))
+                    .map(|run| run.agent_time),
+                projection
+                    .agent(&spine, coordinator, time(50))
+                    .map(|split| (split.total, split.tools)),
+                used(50),
+            ),
+            (
+                Some(seconds(80)),
+                Some((seconds(50), seconds(30))),
+                vec![("Bash".to_owned(), seconds(30))],
+            ),
+            "a reading before the end of the run counts to the reading: the min of ran in Time::agent, Time::run and Time::uses"
+        );
+        let growing = |second: u64| {
+            (
+                projection
+                    .run(&spine, going, time(second))
+                    .map(|run| run.agent_time),
+                projection
+                    .agent(&spine, root, time(second))
+                    .map(|split| split.total),
+            )
+        };
+        assert_eq!(
+            [growing(100), growing(100 + hour)],
+            [
+                (Some(seconds(100)), Some(seconds(100))),
+                (Some(seconds(100 + hour)), Some(seconds(100 + hour))),
+            ],
+            "an agent of a run that goes on counts to the reading"
         );
     }
 

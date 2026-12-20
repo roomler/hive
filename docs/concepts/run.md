@@ -109,7 +109,7 @@ Every card has a duration, and every surface shows it: the graph, the cockpit's 
 | Card | Its duration is |
 |---|---|
 | run | from the trigger to the outcome, or to now. The outcome of an adopted run is the last end of its sessions, so once every session of it has ended its duration reads to that end, before the close an hour later and after it. An adopted run that a person or a rule stopped reads to the stop |
-| agent | from the start of its first session to its end, or to now, split into model, tools and waiting |
+| agent | from the start of its first session to its end, or to now, split into model, tools and waiting. An agent with no end counts to the end of its run at the latest, where the duration of the run stops, so the time of a run that ended stops moving, while an agent of a run that goes on counts to now |
 | plan, analysis | the time the pass took, including the time it waited for the person |
 | script | the wall time of the process |
 | gate, wait | the time it waited |
