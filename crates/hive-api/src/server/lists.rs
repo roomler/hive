@@ -10,7 +10,9 @@
 //! - **Paging.** A list of runs, agents, sessions and placements is paged by a place in its order,
 //!   a time and an id ([`Place`]), which a token names as `p.<milliseconds>.<id>` and never as a
 //!   row, so the next page starts after that place whether its row is still there or not. A token
-//!   that this server did not make is `400 bad_parameter`.
+//!   that this server did not make is `400 bad_parameter`. The views read one page after the place
+//!   and say whether more follow ([`paged`]), so that no list builds a view that its page does not
+//!   give.
 //! - **The order** of each list is that of the golden views and of the mock of the test kit: runs,
 //!   sessions and placements newest first, agents by their starts, projects in the order of the
 //!   tree, accounts in the person's order, nodes with the home first.
@@ -24,6 +26,8 @@ use uuid::Uuid;
 use crate::contract::cursor::PageToken;
 use crate::contract::error::{ErrorCode, Problem};
 use crate::contract::query::{BadParameter, Paging, ProjectSet};
+use crate::contract::tasks::TaskView;
+use crate::contract::views::{AgentView, PlacementView, RunView, SessionView};
 
 /// A place in the order of a list: a time, then an id. An agent that has not started has no time,
 /// and stands after every time in a list that runs oldest first.
@@ -45,7 +49,7 @@ impl Place {
     }
 
     /// The key of the order: the time in milliseconds, and no time after every time.
-    fn key(self) -> (i64, Uuid) {
+    pub(crate) fn key(self) -> (i64, Uuid) {
         (self.at.map_or(i64::MAX, Timestamp::unix_millis), self.id)
     }
 }
@@ -61,7 +65,7 @@ pub enum Order {
 
 impl Order {
     /// Whether `place` comes after `named` in this order.
-    fn after(self, place: Place, named: Place) -> bool {
+    pub(crate) fn after(self, place: Place, named: Place) -> bool {
         match self {
             Self::NewestFirst => place.key() < named.key(),
             Self::OldestFirst => place.key() > named.key(),
@@ -81,6 +85,31 @@ pub fn expanded(
     .transpose()
 }
 
+/// The place of a run in the list of the runs.
+pub fn run_place(view: &RunView) -> Place {
+    Place::of(Some(view.run.started_at), view.run.id.as_bytes())
+}
+
+/// The place of an agent in the list of the agents.
+pub fn agent_place(view: &AgentView) -> Place {
+    Place::of(view.started_at, view.agent.id.as_bytes())
+}
+
+/// The place of a session in the list of the sessions.
+pub fn session_place(view: &SessionView) -> Place {
+    Place::of(Some(view.session.started_at), view.session.id.as_bytes())
+}
+
+/// The place of a placement in the list of the placements.
+pub fn placement_place(view: &PlacementView) -> Place {
+    Place::of(Some(view.at), view.event.as_bytes())
+}
+
+/// The place of a task in the list of the tasks.
+pub fn task_place(view: &TaskView) -> Place {
+    Place::of(Some(view.created_at), view.task.id.as_bytes())
+}
+
 /// Whether a project is in the expanded set, or the request named none.
 pub fn within(set: Option<&BTreeSet<ProjectId>>, project: ProjectId) -> bool {
     set.is_none_or(|set| set.contains(&project))
@@ -95,25 +124,47 @@ pub fn page<T>(
     order: Order,
     place: impl Fn(&T) -> Place,
 ) -> Result<(Vec<T>, Option<PageToken>), Problem> {
-    let mut items: Vec<T> = match &paging.next {
-        None => items,
-        Some(token) => {
-            let named = named_place(token).ok_or_else(|| {
+    paged(
+        paging,
+        |after, most| {
+            let mut items: Vec<T> = items
+                .into_iter()
+                .filter(|item| after.is_none_or(|named| order.after(place(item), named)))
+                .take(most.saturating_add(1))
+                .collect();
+            let more = items.len() > most;
+            items.truncate(most);
+            Ok((items, more))
+        },
+        &place,
+    )
+}
+
+/// One page of a list that `read` gives in its order: `read` takes the place that the token of
+/// `paging` names and how many items it gives at most, the limit, and gives them with whether
+/// more follow, so that no view is built past the page. The page holds those items and the token
+/// of the place of the last one where more follow. A token that names no place is refused before
+/// `read` is called.
+pub fn paged<T>(
+    paging: &Paging,
+    read: impl FnOnce(Option<Place>, usize) -> Result<(Vec<T>, bool), Problem>,
+    place: impl Fn(&T) -> Place,
+) -> Result<(Vec<T>, Option<PageToken>), Problem> {
+    let after = paging
+        .next
+        .as_ref()
+        .map(|token| {
+            named_place(token).ok_or_else(|| {
                 BadParameter::new(
                     "next",
                     "the token names no place of a list: hand back the next of a page as it came, or start from the first page",
                 )
                 .problem()
-            })?;
-            items
-                .into_iter()
-                .filter(|item| order.after(place(item), named))
-                .collect()
-        }
-    };
+            })
+        })
+        .transpose()?;
     let limit = usize::try_from(paging.limit).unwrap_or(usize::MAX);
-    let more = items.len() > limit;
-    items.truncate(limit);
+    let (items, more) = read(after, limit)?;
     let next = match items.last() {
         Some(last) if more => Some(
             PageToken::try_from(token_of(place(last)))

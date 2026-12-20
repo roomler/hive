@@ -1,4 +1,4 @@
-//! The golden views of the test kit as the server reads its views (`server::read::Views`): a golden
+//! The golden views of the test kit as the server reads its views (`server::read::Whole`): a golden
 //! log in a store of its own, and the views of one of its checkpoints, so that the server answers
 //! from what the mock of the kit answers from.
 //!
@@ -19,7 +19,7 @@ use hive_api::contract::views::{
     Uses,
 };
 use hive_api::server::InstallationFacts;
-use hive_api::server::read::Views;
+use hive_api::server::read::Whole;
 use hive_core::actor::Actor;
 use hive_core::event::{Data, ReadEvent};
 use hive_core::id::{AgentId, ProjectId, RunId};
@@ -177,7 +177,7 @@ impl Golden {
     }
 }
 
-impl Views for Golden {
+impl Whole for Golden {
     fn projects(&self) -> &[Project] {
         &self.trees[self.at]
     }

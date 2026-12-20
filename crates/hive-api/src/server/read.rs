@@ -1,15 +1,17 @@
-//! What the server answers from: every view of phase 1 as of one cursor ([`Views`]), and the
-//! daemon's own views, made from its projections and its world ([`Projected`]).
+//! What the server answers from: the views of phase 1 as of one cursor, read where they are asked
+//! for ([`Views`]), and the daemon's own views, made from its projections and its world
+//! ([`Projected`]).
 //!
-//! The server answers every route but those of events from [`Views`], the lists of the contract
-//! unnarrowed and in the order of each route, as the golden views of the test kit hold them
-//! (`hive_testkit::mock_api::golden::Views`). It narrows, filters and pages them itself
-//! (`lists.rs`). So one server answers from two sources alike:
+//! The server answers every route but those of events from [`Views`]: a list as one page after a
+//! place, with the filters of its query, in the order of its route, and one run, agent or session
+//! by its id. So no answer builds a view that it does not give (`lists::paged`). One server
+//! answers from two sources alike:
 //!
 //! - the daemon's [`Projected`]: the tree and the activity of the run tree (block B09), cost, time,
 //!   limits and tasks (block B10), mapped into the views in `views.rs`, with the world that the
 //!   files of the person say ([`World`], block B11);
-//! - in a test, the golden views of a checkpoint, behind a type of the test that holds them.
+//! - in a test, the golden views of a checkpoint, behind a type of the test that holds them as
+//!   whole lists ([`Whole`]), which the server filters and pages as the lists of the mock are.
 //!
 //! The list of the router and the list of the findings are made by the daemon's own crate, from
 //! projections that this crate does not know: the ledger of shadow mode (block B19) beside the
@@ -18,11 +20,13 @@
 //!
 //! The events are read from the store itself (`events.rs`), never from a view.
 
+use std::collections::BTreeSet;
+
 use hive_core::account::Account;
 use hive_core::cost::{Count, PriceTable, PriceTableFields};
-use hive_core::id::{AgentId, NodeId, ProfileKey, ProjectId, RunId};
+use hive_core::id::{AgentId, NodeId, ProfileKey, ProjectId, RunId, SessionId};
 use hive_core::placement::{AccountRef, DialSetting};
-use hive_core::spine::Project;
+use hive_core::spine::{Agent, Project, Run, Session};
 use hive_core::time::{Duration, Timestamp};
 use hive_store::contract::Position;
 use hive_store::projections::cost::Cost;
@@ -34,6 +38,7 @@ use hive_store::projections::tree::Tree;
 use hive_store::projections::tree::activity::Activity;
 use hive_store::projections::tree::decisions::Decisions;
 
+use super::lists::{self, Order, Place, within};
 use super::views;
 use crate::contract::cost::CostLine;
 use crate::contract::error::Problem;
@@ -42,17 +47,121 @@ use crate::contract::query::Day;
 use crate::contract::router::RouterSessionView;
 use crate::contract::tasks::TaskView;
 use crate::contract::views::{
-    AccountView, AgentView, NodeView, PlacementView, ProjectView, RunTree, RunView, SessionView,
-    Uses,
+    AccountView, AgentView, NodeView, PlacementView, ProjectView, RunTree, RunView, SessionState,
+    SessionView, Uses,
 };
 
-/// Every view of phase 1, as of the cursor of the answer.
+/// The views of phase 1 as of the cursor of the answer, read where they are asked for: a page of
+/// a list, the items that [`Keep`] keeps after a place in the order of the list, and one item by
+/// its id. A view that cannot be read is refused.
 pub trait Views {
     /// The project tree as it stands now, in its order.
     fn projects(&self) -> &[Project];
 
     /// The project tree as it stood at a position of the log, by which a narrowed read of events
     /// admits the event at that position (`Narrowing::admits`).
+    fn projects_at(&self, position: &Position) -> &[Project];
+
+    /// The project of a run, as its start says, or `None` where its start has not come.
+    fn project_of(&self, run: RunId) -> Option<ProjectId>;
+
+    /// The projects, in the order of the tree.
+    fn project_views(&self) -> Vec<ProjectView>;
+
+    /// The runs that `keep` keeps, newest first, after the place `after`, at most `most`,
+    /// and whether more follow.
+    fn runs(
+        &self,
+        keep: &Keep,
+        after: Option<Place>,
+        most: usize,
+    ) -> Result<(Vec<RunView>, bool), Problem>;
+
+    /// One run of the list of the runs, or `None` where the list holds none of this id.
+    fn run(&self, run: RunId) -> Result<Option<RunView>, Problem>;
+
+    /// The tree of one run, or `None` where the log holds no start of it.
+    fn run_tree(&self, run: RunId) -> Result<Option<RunTree>, Problem>;
+
+    /// The agents that `keep` keeps, by their starts, after the place `after`, at most `most`,
+    /// and whether more follow.
+    fn agents(
+        &self,
+        keep: &Keep,
+        after: Option<Place>,
+        most: usize,
+    ) -> Result<(Vec<AgentView>, bool), Problem>;
+
+    /// One agent of the list of the agents, or `None` where the list holds none of this id.
+    fn agent(&self, agent: AgentId) -> Result<Option<AgentView>, Problem>;
+
+    /// What one agent used, or `None` where it used nothing.
+    fn uses(&self, agent: AgentId) -> Result<Option<Uses>, Problem>;
+
+    /// The sessions that `keep` keeps, newest first, after the place `after`, at most `most`,
+    /// and whether more follow.
+    fn sessions(
+        &self,
+        keep: &Keep,
+        after: Option<Place>,
+        most: usize,
+    ) -> Result<(Vec<SessionView>, bool), Problem>;
+
+    /// One session of the list of the sessions, or `None` where the list holds none of this id.
+    fn session(&self, session: SessionId) -> Result<Option<SessionView>, Problem>;
+
+    /// The placements that `keep` keeps, newest first, after the place `after`, at most `most`,
+    /// and whether more follow.
+    fn placements(
+        &self,
+        keep: &Keep,
+        after: Option<Place>,
+        most: usize,
+    ) -> Result<(Vec<PlacementView>, bool), Problem>;
+
+    /// The tasks that `keep` keeps, in the order of their creation, after the place `after`, at
+    /// most `most`, and whether more follow: `agent` keeps the tasks that it owns.
+    fn tasks(
+        &self,
+        keep: &Keep,
+        after: Option<Place>,
+        most: usize,
+    ) -> Result<(Vec<TaskView>, bool), Problem>;
+
+    /// The accounts, in the person's order, each with `narrowed_today` left `None`.
+    fn accounts(&self) -> Result<Vec<AccountView>, Problem>;
+
+    /// The nodes, the home first, each with the sessions that have not ended in the projects of
+    /// `narrowed` as `narrowed_sessions`, or with it left `None` where no project is chosen.
+    fn nodes(&self, narrowed: Option<&BTreeSet<ProjectId>>) -> Result<Vec<NodeView>, Problem>;
+
+    /// The cost lines, the finest grain of cost, which the server sums by `cost::table`: at least
+    /// those of the days from `from` to `to`, each where it is given.
+    fn cost_lines(&self, from: Option<&Day>, to: Option<&Day>) -> Result<Vec<CostLine>, Problem>;
+
+    /// The day of the answer in the zone of the installation, in which the share of a day is
+    /// counted (`narrowed_today`).
+    fn today(&self) -> Day;
+
+    /// The list of the router: one item for each session that the server knows, newest first by
+    /// the start of the session and then by its id, as `sessions.list` orders its items. A list
+    /// that cannot be made, as one with a sum past what the API holds, is refused.
+    fn router_sessions(&self) -> Result<Vec<RouterSessionView>, Problem>;
+
+    /// The findings of the detectors: one item for each finding about a run whose project the
+    /// server knows, newest first by its time and then by the id of its event, as
+    /// `placements.list` orders its items.
+    fn findings(&self) -> Vec<FindingView>;
+}
+
+/// Every view of phase 1 as whole lists, unnarrowed and in the order of each route: the golden
+/// views of the test kit hold them so (`hive_testkit::mock_api::golden::Views`). A type that
+/// gives them is read as [`Views`] by filtering and paging each list, as the mock reads its views.
+pub trait Whole {
+    /// The project tree as it stands now, in its order.
+    fn projects(&self) -> &[Project];
+
+    /// The project tree as it stood at a position of the log ([`Views::projects_at`]).
     fn projects_at(&self, position: &Position) -> &[Project];
 
     /// The project of a run, as its start says, or `None` where its start has not come.
@@ -88,22 +197,327 @@ pub trait Views {
     /// The nodes, the home first, each with `narrowed_sessions` left `None`.
     fn nodes(&self) -> Vec<NodeView>;
 
-    /// The cost lines, the finest grain of cost, which the server sums by `cost::table`.
+    /// The cost lines, the finest grain of cost.
     fn cost_lines(&self) -> Vec<CostLine>;
 
-    /// The day of the answer in the zone of the installation, in which the share of a day is
-    /// counted (`narrowed_today`).
+    /// The day of the answer in the zone of the installation.
     fn today(&self) -> Day;
 
-    /// The list of the router: one item for each session that the server knows, newest first by
-    /// the start of the session and then by its id, as `sessions.list` orders its items. A list
-    /// that cannot be made, as one with a sum past what the API holds, is refused.
+    /// The list of the router ([`Views::router_sessions`]).
     fn router_sessions(&self) -> Result<Vec<RouterSessionView>, Problem>;
 
-    /// The findings of the detectors: one item for each finding about a run whose project the
-    /// server knows, newest first by its time and then by the id of its event, as
-    /// `placements.list` orders its items.
+    /// The findings of the detectors ([`Views::findings`]).
     fn findings(&self) -> Vec<FindingView>;
+}
+
+/// What a list keeps: each filter that is set holds, and a list sets only those of its query.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Keep {
+    /// The project of the item is in this set: the expanded set of the query.
+    pub projects: Option<BTreeSet<ProjectId>>,
+    /// The run of the item: of an agent its own run, of a session and a placement the run that
+    /// the list shows it in, of a task its run.
+    pub run: Option<RunId>,
+    /// The agent of a session, or the agent that owns a task.
+    pub agent: Option<AgentId>,
+    /// The session of a placement or of a task.
+    pub session: Option<SessionId>,
+    /// The node of a session.
+    pub node: Option<NodeId>,
+    /// The name of a run or of an agent.
+    pub name: Option<String>,
+    /// A run that ended (`true`) or not (`false`).
+    pub ended: Option<bool>,
+    /// A run that ended at this time or after it.
+    pub ended_since: Option<Timestamp>,
+    /// The state of a session is one of these.
+    pub states: Option<BTreeSet<SessionState>>,
+    /// A session that needs the person (`true`) or not (`false`).
+    pub needs_you: Option<bool>,
+}
+
+impl Keep {
+    /// Whether the set of projects, where one is chosen, holds a project.
+    pub fn projects_hold(&self, project: ProjectId) -> bool {
+        within(self.projects.as_ref(), project)
+    }
+
+    /// Whether it keeps a run.
+    pub fn run(&self, view: &RunView) -> bool {
+        self.run_record(&view.run)
+    }
+
+    /// Whether it keeps the record of a run.
+    pub fn run_record(&self, run: &Run) -> bool {
+        self.projects_hold(run.project)
+            && self.ended.is_none_or(|ended| run.end.is_some() == ended)
+            && self
+                .ended_since
+                .is_none_or(|since| run.end.as_ref().is_some_and(|end| end.at >= since))
+            && self
+                .name
+                .as_ref()
+                .is_none_or(|name| name == run.name.as_str())
+    }
+
+    /// Whether it keeps an agent.
+    pub fn agent(&self, view: &AgentView) -> bool {
+        self.agent_record(view.project, &view.agent)
+    }
+
+    /// Whether it keeps the record of an agent of a run in `project`.
+    pub fn agent_record(&self, project: ProjectId, agent: &Agent) -> bool {
+        self.projects_hold(project)
+            && self.run.is_none_or(|run| run == agent.run)
+            && self
+                .name
+                .as_ref()
+                .is_none_or(|name| name == agent.name.as_str())
+    }
+
+    /// Whether it keeps a session.
+    pub fn session(&self, view: &SessionView) -> bool {
+        self.session_record(view.project, view.run, &view.session, || {
+            (view.state, view.needs_you())
+        })
+    }
+
+    /// Whether it keeps the record of a session that the list shows in the run `run` of
+    /// `project`, with `state` its state and whether it needs the person, which it asks only where
+    /// a filter reads them.
+    pub fn session_record(
+        &self,
+        project: ProjectId,
+        run: RunId,
+        session: &Session,
+        state: impl FnOnce() -> (SessionState, bool),
+    ) -> bool {
+        let kept = self.projects_hold(project)
+            && self.run.is_none_or(|id| id == run)
+            && self.agent.is_none_or(|agent| agent == session.agent)
+            && self
+                .node
+                .is_none_or(|node| node == session.placement.node());
+        if !kept || (self.states.is_none() && self.needs_you.is_none()) {
+            return kept;
+        }
+        let (shown, needs) = state();
+        self.states
+            .as_ref()
+            .is_none_or(|states| states.contains(&shown))
+            && self.needs_you.is_none_or(|needs_you| needs_you == needs)
+    }
+
+    /// Whether it keeps a placement.
+    pub fn placement(&self, view: &PlacementView) -> bool {
+        self.placement_record(view.project, view.run, view.session)
+    }
+
+    /// Whether it keeps a placement of a session that the list shows in the run `run` of
+    /// `project`.
+    pub fn placement_record(&self, project: ProjectId, run: RunId, session: SessionId) -> bool {
+        self.projects_hold(project)
+            && self.run.is_none_or(|id| id == run)
+            && self.session.is_none_or(|id| id == session)
+    }
+
+    /// Whether it keeps a task of a run in `project`: a task whose run has no project is kept by
+    /// no list.
+    pub fn task(&self, view: &TaskView, project: Option<ProjectId>) -> bool {
+        project.is_some_and(|project| self.projects_hold(project))
+            && self.run.is_none_or(|run| run == view.task.run)
+            && self
+                .agent
+                .is_none_or(|agent| Some(agent) == view.task.owner)
+            && self
+                .session
+                .is_none_or(|session| Some(session) == view.session)
+    }
+}
+
+/// The items of a whole list after `after` in `order` that `keep` keeps, at most `most`, and
+/// whether more follow.
+fn kept<T>(
+    items: Vec<T>,
+    after: Option<Place>,
+    most: usize,
+    order: Order,
+    place: impl Fn(&T) -> Place,
+    keep: impl Fn(&T) -> bool,
+) -> (Vec<T>, bool) {
+    let mut items: Vec<T> = items
+        .into_iter()
+        .filter(|item| keep(item) && after.is_none_or(|after| order.after(place(item), after)))
+        .take(most.saturating_add(1))
+        .collect();
+    let more = items.len() > most;
+    items.truncate(most);
+    (items, more)
+}
+
+impl<W: Whole> Views for W {
+    fn projects(&self) -> &[Project] {
+        Whole::projects(self)
+    }
+
+    fn projects_at(&self, position: &Position) -> &[Project] {
+        Whole::projects_at(self, position)
+    }
+
+    fn project_of(&self, run: RunId) -> Option<ProjectId> {
+        Whole::project_of(self, run)
+    }
+
+    fn project_views(&self) -> Vec<ProjectView> {
+        Whole::project_views(self)
+    }
+
+    fn runs(
+        &self,
+        keep: &Keep,
+        after: Option<Place>,
+        most: usize,
+    ) -> Result<(Vec<RunView>, bool), Problem> {
+        let runs = Whole::runs(self);
+        Ok(kept(
+            runs,
+            after,
+            most,
+            Order::NewestFirst,
+            lists::run_place,
+            |view| keep.run(view),
+        ))
+    }
+
+    fn run(&self, run: RunId) -> Result<Option<RunView>, Problem> {
+        Ok(Whole::runs(self)
+            .into_iter()
+            .find(|view| view.run.id == run))
+    }
+
+    fn run_tree(&self, run: RunId) -> Result<Option<RunTree>, Problem> {
+        Ok(Whole::run_tree(self, run))
+    }
+
+    fn agents(
+        &self,
+        keep: &Keep,
+        after: Option<Place>,
+        most: usize,
+    ) -> Result<(Vec<AgentView>, bool), Problem> {
+        let agents = Whole::agents(self);
+        Ok(kept(
+            agents,
+            after,
+            most,
+            Order::OldestFirst,
+            lists::agent_place,
+            |view| keep.agent(view),
+        ))
+    }
+
+    fn agent(&self, agent: AgentId) -> Result<Option<AgentView>, Problem> {
+        Ok(Whole::agents(self)
+            .into_iter()
+            .find(|view| view.agent.id == agent))
+    }
+
+    fn uses(&self, agent: AgentId) -> Result<Option<Uses>, Problem> {
+        Ok(Whole::uses(self, agent))
+    }
+
+    fn sessions(
+        &self,
+        keep: &Keep,
+        after: Option<Place>,
+        most: usize,
+    ) -> Result<(Vec<SessionView>, bool), Problem> {
+        let sessions = Whole::sessions(self);
+        Ok(kept(
+            sessions,
+            after,
+            most,
+            Order::NewestFirst,
+            lists::session_place,
+            |view| keep.session(view),
+        ))
+    }
+
+    fn session(&self, session: SessionId) -> Result<Option<SessionView>, Problem> {
+        Ok(Whole::sessions(self)
+            .into_iter()
+            .find(|view| view.session.id == session))
+    }
+
+    fn placements(
+        &self,
+        keep: &Keep,
+        after: Option<Place>,
+        most: usize,
+    ) -> Result<(Vec<PlacementView>, bool), Problem> {
+        let placements = Whole::placements(self);
+        Ok(kept(
+            placements,
+            after,
+            most,
+            Order::NewestFirst,
+            lists::placement_place,
+            |view| keep.placement(view),
+        ))
+    }
+
+    fn tasks(
+        &self,
+        keep: &Keep,
+        after: Option<Place>,
+        most: usize,
+    ) -> Result<(Vec<TaskView>, bool), Problem> {
+        let tasks = Whole::tasks(self);
+        Ok(kept(
+            tasks,
+            after,
+            most,
+            Order::OldestFirst,
+            lists::task_place,
+            |view| keep.task(view, Whole::project_of(self, view.task.run)),
+        ))
+    }
+
+    fn accounts(&self) -> Result<Vec<AccountView>, Problem> {
+        Ok(Whole::accounts(self))
+    }
+
+    fn nodes(&self, narrowed: Option<&BTreeSet<ProjectId>>) -> Result<Vec<NodeView>, Problem> {
+        let mut nodes = Whole::nodes(self);
+        if let Some(set) = narrowed {
+            let sessions = Whole::sessions(self);
+            for item in &mut nodes {
+                let live = sessions.iter().filter(|view| {
+                    view.session.end.is_none()
+                        && view.session.placement.node() == item.node
+                        && set.contains(&view.project)
+                });
+                item.narrowed_sessions = Some(u32::try_from(live.count()).unwrap_or(u32::MAX));
+            }
+        }
+        Ok(nodes)
+    }
+
+    fn cost_lines(&self, _from: Option<&Day>, _to: Option<&Day>) -> Result<Vec<CostLine>, Problem> {
+        Ok(Whole::cost_lines(self))
+    }
+
+    fn today(&self) -> Day {
+        Whole::today(self)
+    }
+
+    fn router_sessions(&self) -> Result<Vec<RouterSessionView>, Problem> {
+        Whole::router_sessions(self)
+    }
+
+    fn findings(&self) -> Vec<FindingView> {
+        Whole::findings(self)
+    }
 }
 
 /// The lists that the daemon makes beside its projections, from what this crate does not know:
@@ -257,44 +671,92 @@ impl Views for Projected<'_> {
         views::projects(self)
     }
 
-    fn runs(&self) -> Vec<RunView> {
-        views::runs(self)
+    fn runs(
+        &self,
+        keep: &Keep,
+        after: Option<Place>,
+        most: usize,
+    ) -> Result<(Vec<RunView>, bool), Problem> {
+        Ok(views::runs_page(self, keep, after, most))
     }
 
-    fn run_tree(&self, run: RunId) -> Option<RunTree> {
-        views::run_tree(self, run)
+    fn run(&self, run: RunId) -> Result<Option<RunView>, Problem> {
+        Ok(views::run(self, run))
     }
 
-    fn agents(&self) -> Vec<AgentView> {
-        views::agents(self)
+    fn run_tree(&self, run: RunId) -> Result<Option<RunTree>, Problem> {
+        Ok(views::run_tree(self, run))
     }
 
-    fn uses(&self, agent: AgentId) -> Option<Uses> {
-        views::uses(self, agent)
+    fn agents(
+        &self,
+        keep: &Keep,
+        after: Option<Place>,
+        most: usize,
+    ) -> Result<(Vec<AgentView>, bool), Problem> {
+        Ok(views::agents_page(self, keep, after, most))
     }
 
-    fn sessions(&self) -> Vec<SessionView> {
-        views::sessions(self)
+    fn agent(&self, agent: AgentId) -> Result<Option<AgentView>, Problem> {
+        Ok(views::agent(self, agent))
     }
 
-    fn placements(&self) -> Vec<PlacementView> {
-        views::placements(self)
+    fn uses(&self, agent: AgentId) -> Result<Option<Uses>, Problem> {
+        Ok(views::uses(self, agent))
     }
 
-    fn tasks(&self) -> Vec<TaskView> {
-        views::tasks(self)
+    fn sessions(
+        &self,
+        keep: &Keep,
+        after: Option<Place>,
+        most: usize,
+    ) -> Result<(Vec<SessionView>, bool), Problem> {
+        Ok(views::sessions_page(self, keep, after, most))
     }
 
-    fn accounts(&self) -> Vec<AccountView> {
-        views::accounts(self)
+    fn session(&self, session: SessionId) -> Result<Option<SessionView>, Problem> {
+        Ok(views::session(self, session))
     }
 
-    fn nodes(&self) -> Vec<NodeView> {
-        views::nodes(self)
+    fn placements(
+        &self,
+        keep: &Keep,
+        after: Option<Place>,
+        most: usize,
+    ) -> Result<(Vec<PlacementView>, bool), Problem> {
+        Ok(views::placements_page(self, keep, after, most))
     }
 
-    fn cost_lines(&self) -> Vec<CostLine> {
-        views::cost_lines(self)
+    fn tasks(
+        &self,
+        keep: &Keep,
+        after: Option<Place>,
+        most: usize,
+    ) -> Result<(Vec<TaskView>, bool), Problem> {
+        let tasks = views::tasks(self, |task| {
+            after.is_none_or(|after| Order::OldestFirst.after(lists::task_place(task), after))
+                && keep.task(task, self.project_of(task.task.run))
+        });
+        Ok(kept(
+            tasks,
+            None,
+            most,
+            Order::OldestFirst,
+            lists::task_place,
+            |_| true,
+        ))
+    }
+
+    fn accounts(&self) -> Result<Vec<AccountView>, Problem> {
+        Ok(views::accounts(self))
+    }
+
+    fn nodes(&self, narrowed: Option<&BTreeSet<ProjectId>>) -> Result<Vec<NodeView>, Problem> {
+        Ok(views::nodes(self, narrowed))
+    }
+
+    fn cost_lines(&self, from: Option<&Day>, to: Option<&Day>) -> Result<Vec<CostLine>, Problem> {
+        Ok(views::cost_lines_within(self, from, to))
     }
 
     /// The day of the answer in the zone in which the projection of cost counts its days.
@@ -308,6 +770,82 @@ impl Views for Projected<'_> {
 
     fn findings(&self) -> Vec<FindingView> {
         self.made.findings()
+    }
+}
+
+/// Every view of the daemon's projections as a whole list, built for every run, agent and session
+/// that they hold, as the server read them before it read pages: what a test holds the pages and
+/// the reads of [`Projected`] to. No route reads it.
+#[derive(Clone, Copy)]
+pub struct Every<'a>(pub Projected<'a>);
+
+impl Whole for Every<'_> {
+    fn projects(&self) -> &[Project] {
+        Views::projects(&self.0)
+    }
+
+    fn projects_at(&self, position: &Position) -> &[Project] {
+        Views::projects_at(&self.0, position)
+    }
+
+    fn project_of(&self, run: RunId) -> Option<ProjectId> {
+        self.0.tree.run(run).map(|record| record.project)
+    }
+
+    fn project_views(&self) -> Vec<ProjectView> {
+        views::projects(&self.0)
+    }
+
+    fn runs(&self) -> Vec<RunView> {
+        views::every_run(&self.0)
+    }
+
+    fn run_tree(&self, run: RunId) -> Option<RunTree> {
+        views::run_tree(&self.0, run)
+    }
+
+    fn agents(&self) -> Vec<AgentView> {
+        views::every_agent(&self.0)
+    }
+
+    fn uses(&self, agent: AgentId) -> Option<Uses> {
+        views::uses(&self.0, agent)
+    }
+
+    fn sessions(&self) -> Vec<SessionView> {
+        views::every_session(&self.0)
+    }
+
+    fn placements(&self) -> Vec<PlacementView> {
+        views::every_placement(&self.0)
+    }
+
+    fn tasks(&self) -> Vec<TaskView> {
+        views::tasks(&self.0, |task| self.0.tree.run(task.task.run).is_some())
+    }
+
+    fn accounts(&self) -> Vec<AccountView> {
+        views::accounts(&self.0)
+    }
+
+    fn nodes(&self) -> Vec<NodeView> {
+        views::nodes(&self.0, None)
+    }
+
+    fn cost_lines(&self) -> Vec<CostLine> {
+        views::cost_lines(&self.0)
+    }
+
+    fn today(&self) -> Day {
+        Views::today(&self.0)
+    }
+
+    fn router_sessions(&self) -> Result<Vec<RouterSessionView>, Problem> {
+        self.0.made.router_sessions()
+    }
+
+    fn findings(&self) -> Vec<FindingView> {
+        self.0.made.findings()
     }
 }
 
@@ -378,7 +916,7 @@ pub(crate) mod fixture {
         id(0x300 + n)
     }
 
-    impl Views for Fixed {
+    impl Whole for Fixed {
         fn projects(&self) -> &[Project] {
             &self.projects
         }
