@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { EXIT, SHIPPED, main, parse } from "./main.mjs";
+import { EXIT, NO_TABLE, SHIPPED, main, parse } from "./main.mjs";
 import { heldCost } from "./compare.mjs";
 import { requestOf } from "./hive.mjs";
 import { laidOver, readTable } from "./prices.mjs";
@@ -175,6 +175,49 @@ test("the_results_stay_in_the_home_and_an_out_elsewhere_is_refused", async () =>
   }
 });
 
+test("an_out_through_a_link_or_a_junction_that_leads_out_of_the_home_is_refused", async () => {
+  const b = bench();
+  /** @type {string[]} */
+  const links = [];
+  /** A link of the kind of the system: a junction on Windows, a symbolic link elsewhere. */
+  const link = (target, at) => {
+    fs.symlinkSync(target, at, "junction");
+    links.push(at);
+  };
+  try {
+    const recountTo = (out, io = b.io) => main(["recount", "--session", SESSION, "--projects", b.projects, "--prices", fileURLToPath(SHIPPED), "--prices", b.homeTable, "--out", out], io);
+    const outside = path.join(b.root, "outside");
+    fs.mkdirSync(outside);
+    link(outside, path.join(b.home, "link"));
+    assert.equal(await recountTo(path.join(b.home, "link", "x")), EXIT.usage);
+    assert.equal(await recountTo(path.join(b.home, "link")), EXIT.usage);
+    assert.deepEqual(fs.readdirSync(outside), []);
+    // A link that leads nowhere is refused, and nothing is made where it would lead.
+    link(path.join(b.root, "nowhere"), path.join(b.home, "dangling"));
+    assert.equal(await recountTo(path.join(b.home, "dangling", "x")), EXIT.usage);
+    assert.ok(!fs.existsSync(path.join(b.root, "nowhere")));
+    assert.match(b.said.err, /^(--out names a folder under Hive's home: the results stay in the home on the node\n){3}$/);
+    // A link under the home that leads to a folder of the home is taken, and said under <home>.
+    fs.mkdirSync(path.join(b.home, "kept"));
+    link(path.join(b.home, "kept"), path.join(b.home, "inner"));
+    assert.equal(await recountTo(path.join(b.home, "inner", "first")), EXIT.within);
+    assert.ok(fs.existsSync(path.join(b.home, "kept", "first", "recount.json")));
+    assert.match(b.said.out, /the results are in <home>\/kept\/first\n$/);
+    // A home that is itself reached through a link takes a folder under it.
+    const real = path.join(b.root, "real-home");
+    fs.mkdirSync(real);
+    link(real, path.join(b.root, "linked-home"));
+    const io = { ...b.io, env: { HIVE_HOME: path.join(b.root, "linked-home") } };
+    assert.equal(await recountTo(path.join(b.root, "linked-home", "mine"), io), EXIT.within);
+    assert.ok(fs.existsSync(path.join(real, "mine", "recount.json")));
+    assert.match(b.said.out, /the results are in <home>\/mine\n$/);
+    assert.ok(!b.said.out.includes(b.root) && !b.said.err.includes(b.root));
+  } finally {
+    for (const at of links.reverse()) fs.unlinkSync(at);
+    b.done();
+  }
+});
+
 test("a_file_that_does_not_read_is_said_by_its_kind_and_its_ordinal_and_no_path", async () => {
   const b = bench();
   try {
@@ -182,7 +225,16 @@ test("a_file_that_does_not_read_is_said_by_its_kind_and_its_ordinal_and_no_path"
     fs.writeFileSync(bad, "as_of = 2030-01-01\nwindow = 1.5.0\n");
     const argv = ["recount", "--session", SESSION, "--projects", b.projects, "--prices", fileURLToPath(SHIPPED), "--prices", bad];
     assert.equal(await main(argv, b.io), EXIT.unread);
-    assert.match(b.said.err, /^the price table does not read: the table of --prices number 2, line 2: /);
+    assert.equal(b.said.err, `the price table does not read: the table of --prices number 2, line 2: ${NO_TABLE}\n`);
+    // A table that does not read is said by its kind and its line, and never by its text.
+    for (const text of ["as_of = 2030-01-01\ninvented_key = 1\n", 'as_of = 2030-01-01\n[[model]]\nnames = ["invented-model", "invented-model"]\n']) {
+      fs.writeFileSync(bad, text);
+      b.said.err = "";
+      assert.equal(await main(argv, b.io), EXIT.unread);
+      assert.match(b.said.err, /^the price table does not read: the table of --prices number 2(, line \d+)?: it does not read as a price table\n$/, text);
+      assert.ok(!b.said.err.includes("invented"), text);
+    }
+    b.said.err = "";
     const gone = path.join(b.root, "no-such-table.toml");
     assert.equal(await main(["recount", "--session", SESSION, "--projects", b.projects, "--prices", gone], b.io), EXIT.unread);
     assert.match(b.said.err, /the price table does not read: the table of --prices number 1: ENOENT\n$/);
@@ -213,6 +265,23 @@ test("compare_stops_at_a_session_of_the_run_whose_transcript_is_missing", async 
   try {
     assert.equal(await main(["compare", "--run", RUN.name, "--projects", b.projects, "--prices", fileURLToPath(SHIPPED), "--prices", b.homeTable], b.io), EXIT.unread);
     assert.equal(b.said.err, "1 sessions have no transcript and 0 have two under the folder of projects\n");
+    assert.ok(!fs.existsSync(path.join(b.home, "recount")));
+  } finally {
+    await server.close();
+    b.done();
+  }
+});
+
+test("compare_stops_at_a_session_of_the_run_whose_transcript_is_found_twice", async () => {
+  const b = bench();
+  const table = readTable(fs.readFileSync(SHIPPED, "utf8"), "shipped");
+  const server = await api(b.home, table);
+  try {
+    const twin = path.join(b.projects, "invented-project-two");
+    fs.mkdirSync(twin);
+    fs.copyFileSync(path.join(b.projects, "invented-project", `${SESSION}.jsonl`), path.join(twin, `${SESSION}.jsonl`));
+    assert.equal(await main(["compare", "--run", RUN.name, "--projects", b.projects, "--prices", fileURLToPath(SHIPPED), "--prices", b.homeTable], b.io), EXIT.unread);
+    assert.equal(b.said.err, "0 sessions have no transcript and 1 have two under the folder of projects\n");
     assert.ok(!fs.existsSync(path.join(b.home, "recount")));
   } finally {
     await server.close();

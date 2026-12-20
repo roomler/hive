@@ -5,8 +5,9 @@
 // the versions of Hive and of the harness, and ordinals. An agent is `agent 1` for the first root
 // and `agent 2` on in the order of its money, with the word `coordinator` for a root and `worker`
 // for the rest; no name, role or id of it. A model that the table does not name is
-// `an unlisted model` with an ordinal. A version is printed only where it is of the form
-// `1.2.3`, of two to four numbers; any other is printed as `unknown-version`, and counted.
+// `an unlisted model` with an ordinal. A version is printed only where it is of the form `1.2.3`,
+// of three numbers, which Hive's builds and the harness's versions are; any other, an address of
+// four numbers among them, is printed as `unknown-version`, and counted.
 //
 // The gate holds the text once more before it is written to the file that leaves. It is an
 // allow-list of shapes: once the models of the table and the products that the docs name are taken
@@ -16,8 +17,9 @@
 // name, id and path that the run read (the segments of the paths of its files and of its working
 // folders and of the folder of its project, its branches, the ids of its sessions, workers,
 // requests, agents and runs, of the node and of the person of the home, the names of its agents and
-// its run, the user's name and the computer's name), written with its digits grouped or not, on a
-// text shaped as an id, and on a text shaped as a path. A failing gate writes nothing.
+// its run, the user's name and the computer's name), written with its digits grouped by commas,
+// points or spaces or not grouped, on a text shaped as an id, and on a text shaped as a path. A
+// failing gate writes nothing.
 
 import { dollars } from "./money.mjs";
 import { CAUSES, VERDICTS, within } from "./compare.mjs";
@@ -47,8 +49,8 @@ const ID = /[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa
 /** A text shaped as a path: a drive, a share, a home, or two names joined by a separator. */
 const PATH = /[A-Za-z]:[\\/]|\\\\|~[\\/]|(?:^|[\s(`"'])[\\/][A-Za-z0-9._-]|[A-Za-z0-9._-][\\/][A-Za-z0-9._-]/;
 
-/** A version that may be published: two to four numbers joined by points. */
-export const VERSION = /^\d+(?:\.\d+){1,3}$/;
+/** A version that may be published: three numbers joined by points, as Hive's builds and the harness's versions are. */
+export const VERSION = /^\d+\.\d+\.\d+$/;
 
 /** What a version that is not of that form is published as. */
 export const UNKNOWN_VERSION = "unknown-version";
@@ -156,8 +158,9 @@ export function hold(text, names, models) {
     const line1 = index + 1;
     // The allow-list: every word is of a shape that the gate takes.
     if (!wordsOf(line).every((word) => WORDS.has(word) || SHAPES.some((shape) => shape.test(word)))) findings.push({ line: line1, what: "text" });
-    // The second net: what the run read, with the digits of a number grouped or not.
-    const ungrouped = line.replace(/(\d),(?=\d{3})/g, "$1");
+    // The second net: what the run read, with the digits of a number grouped by a comma, a point or
+    // a space, or not grouped.
+    const ungrouped = line.replace(/(\d)[,.\s](?=\d)/g, "$1");
     if ([...names].some((name) => line.includes(name) || ungrouped.includes(name))) findings.push({ line: line1, what: "name" });
     if (ID.test(line)) findings.push({ line: line1, what: "id" });
     if (PATH.test(line)) findings.push({ line: line1, what: "path" });

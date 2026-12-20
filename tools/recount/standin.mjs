@@ -1,7 +1,8 @@
 // A stand-in for the API of Hive's daemon, for the tests alone: a server on loopback, at a port
 // that the system hands out, that answers each route from a table of the test, proves every answer
 // to a well-formed `Hive-Nonce` under the key that it is given, as the daemon does, and keeps each
-// request that it was asked. It reaches no network and starts no process.
+// request that it was asked. A refusal has the body `Problem` of the API document. It reaches no
+// network and starts no process.
 
 import crypto from "node:crypto";
 import http from "node:http";
@@ -37,10 +38,10 @@ export async function standIn(answer, how = {}) {
     if (typeof nonce === "string" && /^[0-9A-Fa-f]{32}$/.test(nonce)) {
       response.setHeader("hive-proof", crypto.createHmac("sha256", Buffer.from(key, "hex")).update(Buffer.from(nonce, "hex")).digest("hex"));
     }
-    const given = request.headers.authorization === `Bearer ${TOKEN}` ? answer(url.pathname, query) : { status: 401, body: { code: "token_refused" } };
+    const given = request.headers.authorization === `Bearer ${TOKEN}` ? answer(url.pathname, query) : { status: 401, body: { error: "token_refused", message: "The request carries a token that the server does not know." } };
     response.statusCode = given?.status ?? (given === undefined ? 404 : 200);
     response.setHeader("content-type", "application/json");
-    response.end(JSON.stringify(given?.body ?? { code: "not_found" }));
+    response.end(JSON.stringify(given?.body ?? { error: "not_found", message: "No such route, or no such thing at a route." }));
   });
   await new Promise((done) => server.listen(0, "127.0.0.1", () => done(undefined)));
   const address = server.address();

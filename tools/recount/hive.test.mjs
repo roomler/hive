@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { API_FILE, COMPLETED, NotAnswered, PAGE, client, doorOf, homeOf, requestOf, sideOf } from "./hive.mjs";
+import { API_FILE, CODES, COMPLETED, NotAnswered, PAGE, client, doorOf, homeOf, requestOf, sideOf } from "./hive.mjs";
 import { KEY, TOKEN, standIn } from "./standin.mjs";
 
 /** A temporary home that the test removes. */
@@ -120,6 +120,46 @@ test("the_events_are_read_page_by_page_to_the_end_each_id_at_its_last_change", a
     );
     assert.ok(events.every((a) => a.query.run === tree.run.run.id && a.query.kind === COMPLETED && a.query.limit === String(PAGE)));
     assert.deepEqual(server.asked.find((a) => a.route === "/v1/cost").query, { run: tree.run.run.id, by: "agent,model" });
+  } finally {
+    await server.close();
+  }
+});
+
+test("a_page_of_the_log_without_items_is_refused_and_never_read_as_an_empty_page", async () => {
+  const tree = { run: { run: { id: "11111111-2222-4333-8444-555555555555", name: "invented-run", end: null } }, agents: [], sessions: [] };
+  const server = await standIn((route) => {
+    if (route === `/v1/runs/${tree.run.run.id}/tree`) return { body: { item: tree } };
+    if (route === "/v1/cost") return { body: { rows: [], total: {} } };
+    if (route === "/v1/installation") return { body: { build: "0.0.0" } };
+    if (route === "/v1/events") return { body: { next: null } };
+    return undefined;
+  });
+  try {
+    await assert.rejects(sideOf(client({ port: server.port, token: TOKEN, proof: KEY }), tree.run.run.id), (error) => error instanceof NotAnswered && error.route === "/v1/events" && error.why === "the page holds no items");
+  } finally {
+    await server.close();
+  }
+});
+
+test("a_refusal_is_said_by_a_code_that_the_api_document_names_or_as_unknown", async () => {
+  // Each code that is said is one of `ErrorCode` of the document.
+  const document = JSON.parse(fs.readFileSync(new URL("../../crates/hive-api/openapi.json", import.meta.url), "utf8"));
+  const named = new Set(document.components.schemas.ErrorCode.oneOf.map((/** @type {{ const: string }} */ one) => one.const));
+  for (const code of CODES) assert.ok(named.has(code), code);
+  const answers = {
+    "/v1/a": { status: 404, body: { error: "not_found", message: "No such thing." } },
+    "/v1/b": { status: 400, body: { error: "invented-code", message: "invented" } },
+    "/v1/c": { status: 404, body: { code: "not_found" } },
+    "/v1/d": { status: 500, body: "invented text" },
+  };
+  const server = await standIn((route) => answers[route]);
+  try {
+    const get = client({ port: server.port, token: TOKEN, proof: KEY });
+    const why = (route) => get(route).then(() => "answered", (error) => error.why);
+    assert.equal(await why("/v1/a"), "answered 404 not_found");
+    assert.equal(await why("/v1/b"), "answered 400 unknown");
+    assert.equal(await why("/v1/c"), "answered 404 unknown", "the code is the member error of the body, as the document gives it");
+    assert.equal(await why("/v1/d"), "answered 500 unknown");
   } finally {
     await server.close();
   }

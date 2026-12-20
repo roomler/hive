@@ -203,6 +203,17 @@ test("a_request_on_one_side_of_a_live_run_is_in_flight_only_within_five_minutes_
   gives(hive, ["only_in_hive"]);
 });
 
+test("the_window_of_in_flight_is_five_minutes_and_a_request_of_exactly_five_minutes_before_the_newest_is_outside_it", () => {
+  assert.equal(IN_FLIGHT_MS, 300_000);
+  const live = { run: { end: null } };
+  // Written in seconds, not from the constant: the newest request at 1000 s, Hive alone holding r9.
+  const run = recount([file("a", line({ request: "r1", time: later(1000) }))], KIT);
+  const at = (seconds) => compare(run, side([event({ request: "r1", time: later(1000) }), event({ request: "r9", time: later(seconds) })], live), KIT);
+  gives(at(701), ["in_flight"]);
+  gives(at(700), ["only_in_hive"]);
+  gives(at(400), ["only_in_hive"]);
+});
+
 test("a_request_of_telemetry_that_the_recount_set_aside_as_a_copy_is_no_side_request", () => {
   const run = recount([file("a", line({ request: "r1" }), line({ request: "r0", copyOf: "sess-z" }))], KIT);
   const c = compare(run, side([event({ request: "r1" }), event({ request: "r0", source: "telemetry" })]), KIT);
