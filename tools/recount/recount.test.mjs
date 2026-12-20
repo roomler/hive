@@ -556,10 +556,43 @@ test("a_count_of_a_use_given_as_null_is_a_use_that_nobody_counted", () => {
   assert.deepEqual([run.requests[0].usesUnreported, run.requests[0].uses], [true, {}]);
   assert.deepEqual(run.priced.get("req-1"), { known: false, why: "uses_unreported", cls: null });
   assert.equal(run.total.unpriced, 1);
-  // Uses that are null as a whole were counted by nobody either.
-  const whole = JSON.stringify({ type: "assistant", timestamp: "2030-01-09T12:00:00.000Z", sessionId: "sess-a", requestId: "req-2", message: { model: "fake-model", usage: { ...usage, server_tool_use: null } } });
-  const [request] = readFile(`${whole}\n`, "sess-a.jsonl", KIT.conditionNames).requests;
-  assert.deepEqual([request.usesUnreported, request.uses], [true, {}]);
+});
+
+test("uses_that_the_api_documents_as_nullable_given_as_null_read_as_absent", () => {
+  const line = (request, more) => JSON.stringify({ type: "assistant", timestamp: "2030-01-09T12:00:00.000Z", sessionId: "sess-a", requestId: request, message: { model: "claude-haiku-5-5", usage: { input_tokens: 1000, output_tokens: 100, ...more } } });
+  const text = file(
+    line("req-absent", {}),
+    line("req-null", { server_tool_use: null }),
+    line("req-counted", { server_tool_use: { web_search_requests: 2, web_fetch_requests: 0 } }),
+    // A null count inside the uses is a use that nobody counted, and no known cost rests on it.
+    line("req-null-count", { server_tool_use: { web_search_requests: null } }),
+  );
+  const read = readFile(text, "sess-a.jsonl", SHIPPED.conditionNames);
+  assert.deepEqual(
+    read.requests.map((r) => [r.id, r.uses, r.usesUnreported]),
+    [
+      ["req-absent", {}, false],
+      ["req-null", {}, false],
+      ["req-counted", { web_search_requests: 2 }, false],
+      ["req-null-count", {}, true],
+    ],
+  );
+  assert.deepEqual([read.counts.badUses, read.counts.badUsage, read.counts.requestLines], [0, 0, 4]);
+  const run = recount([{ file: { path: "sess-a.jsonl", kind: "session", session: "sess-a", worker: null }, text }], SHIPPED);
+  // A thousand tokens in and a hundred out of the shipped Haiku, at ten and fifty cents a million: 150
+  // micro-dollars.
+  const absent = run.priced.get("req-absent");
+  assert.deepEqual(absent && [absent.known, absent.known && absent.micros], [true, 150n]);
+  // Given as null, the uses are the field left out: the same price, with no fee of a search or a fetch.
+  assert.deepEqual(run.priced.get("req-null"), absent);
+  // Two searches at ten dollars a thousand add 20,000 micro-dollars.
+  const counted = run.priced.get("req-counted");
+  assert.deepEqual(counted && [counted.known, counted.known && counted.micros], [true, 20_150n]);
+  assert.deepEqual(run.priced.get("req-null-count"), { known: false, why: "uses_unreported", cls: null });
+  assert.deepEqual([run.total.requests, run.total.unpriced, run.total.micros], [4, 1, 150n + 150n + 20_150n]);
+  // A request whose lines give the uses once as null and once not at all states one usage.
+  const both = recount([{ file: { path: "sess-a.jsonl", kind: "session", session: "sess-a", worker: null }, text: file(line("req-1", { server_tool_use: null }), line("req-1", {})) }], SHIPPED);
+  assert.deepEqual([both.requests[0].linesDiffer, both.requests[0].usesUnreported, both.total.unpriced], [false, false, 0]);
 });
 
 test("the_recount_keeps_the_versions_folders_and_branches_that_its_lines_name", () => {
