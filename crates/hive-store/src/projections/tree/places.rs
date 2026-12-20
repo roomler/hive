@@ -14,7 +14,8 @@
 //!   such a chain of pairs reaches.
 //! - **A place is shown** by one of its workspaces: the workspace of the earliest start of a
 //!   session in the place, by the time of the start and then by the id of the session, and where
-//!   the tree holds no start of a session in the place, the least id of its workspaces. So the
+//!   the log holds no start of a session in the place, the least id of its workspaces. Each start
+//!   that the log holds counts, also one that an earlier start of its session stands before. So the
 //!   place is shown by a workspace that events name. Its folder is the resolved folder of a record
 //!   of that workspace, or the folder as reported where it did not resolve, spelled by the rules of
 //!   its system, and its key is the key of that record. Its checkout and its repository are those
@@ -29,11 +30,13 @@
 //! first met a folder and so follows the order in which the inputs arrived. A workspace that no
 //! record names has no place, and the tree shows it by its own id.
 //!
-//! The records are the world, and stay whatever folds. The starts of the sessions are not: a
-//! group of runs that folds (`crate::log::fold`) takes the starts of its sessions with it, and
-//! the places keep, for each workspace, the earliest start among the sessions that folded
-//! ([`Places::fold_start`]). So a place shows as before the fold, and the places hold one start
-//! for each workspace beside the starts that stand.
+//! The records are the world, and stay whatever folds. Of the starts, the places keep one for
+//! each workspace, the earliest that the log names there ([`Places::start`]), and keep it as a
+//! group of runs folds (`crate::log::fold`) and comes back. It is the least of a set that only
+//! grows, so it is the same whatever order the starts came in, whatever folded and came back
+//! between them, and whether a rebuild read the log in one page or in many: a session that came
+//! back, or whose later start was replaced by an earlier one, leaves nothing that a rebuild would
+//! not hold.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -92,12 +95,10 @@ pub struct Places {
     /// The workspaces whose records hold each link of a node, which the chains of a place follow.
     /// It is made from the records alone.
     linked: BTreeMap<(NodeId, Link), BTreeSet<WorkspaceId>>,
-    /// The starts of the sessions at each workspace, by their times and then by the ids of the
-    /// sessions, as the tree holds them: the start that stands of each session.
-    starts: BTreeMap<WorkspaceId, BTreeSet<(Timestamp, SessionId)>>,
-    /// The earliest start at each workspace among the sessions that folded, which shows a place as
-    /// the start itself did.
-    folded: BTreeMap<WorkspaceId, (Timestamp, SessionId)>,
+    /// The earliest start of a session at each workspace, by its time and then by the id of the
+    /// session, among every start that the log names there: of a session that stands or that
+    /// folded, and also a start that an earlier start of its session stands before.
+    first: BTreeMap<WorkspaceId, (Timestamp, SessionId)>,
 }
 
 impl Places {
@@ -146,41 +147,22 @@ impl Places {
             .collect()
     }
 
-    /// Takes the start of a session at a workspace.
+    /// Takes a start of a session at a workspace, every start that the log names, and keeps it
+    /// where it is the earliest there by its time and then by the id of its session. Nothing takes
+    /// a start back: neither a fold, which keeps it as the world, nor an earlier start of its
+    /// session, so the start kept is the least of the starts of the log at the workspace,
+    /// whatever their order and whatever folded and came back between them.
     pub fn start(&mut self, workspace: WorkspaceId, at: Timestamp, session: SessionId) {
-        self.starts
-            .entry(workspace)
-            .or_default()
-            .insert((at, session));
-    }
-
-    /// Drops the start of a session at a workspace, which another start of the session replaced.
-    pub fn drop_start(&mut self, workspace: WorkspaceId, at: Timestamp, session: SessionId) {
-        if let Some(starts) = self.starts.get_mut(&workspace) {
-            starts.remove(&(at, session));
-            if starts.is_empty() {
-                self.starts.remove(&workspace);
-            }
-        }
-    }
-
-    /// Drops the start of a session that folds, and keeps it where it is the earliest start at
-    /// its workspace that folded. A start that comes back with its session is taken again, and
-    /// shows the place as the start kept does. A start that a session that came back takes in
-    /// place of its start stays kept, so the place shows by the earlier of the two.
-    pub fn fold_start(&mut self, workspace: WorkspaceId, at: Timestamp, session: SessionId) {
-        self.drop_start(workspace, at, session);
-        let kept = self.folded.entry(workspace).or_insert((at, session));
+        let kept = self.first.entry(workspace).or_insert((at, session));
         *kept = (*kept).min((at, session));
     }
 
-    /// How many entries the places hold: each record, each link, each start and each start kept
-    /// of a session that folded.
+    /// How many entries the places hold: each record, each link and the start kept at each
+    /// workspace.
     pub fn held(&self) -> usize {
         let records: usize = self.records.values().map(BTreeMap::len).sum();
         let linked: usize = self.linked.values().map(BTreeSet::len).sum();
-        let starts: usize = self.starts.values().map(BTreeSet::len).sum();
-        records + linked + starts + self.folded.len()
+        records + linked + self.first.len()
     }
 
     /// Whether a record of the workspace came.
@@ -211,22 +193,12 @@ impl Places {
     pub fn reset(&mut self) {
         self.records.clear();
         self.linked.clear();
-        self.starts.clear();
-        self.folded.clear();
+        self.first.clear();
     }
 
-    /// The earliest start at a workspace, of a session that stands or of one that folded.
+    /// The earliest start at a workspace that the log names.
     fn first(&self, workspace: WorkspaceId) -> Option<(Timestamp, SessionId)> {
-        let standing = self
-            .starts
-            .get(&workspace)
-            .and_then(BTreeSet::first)
-            .copied();
-        let folded = self.folded.get(&workspace).copied();
-        match (standing, folded) {
-            (Some(standing), Some(folded)) => Some(standing.min(folded)),
-            (standing, folded) => standing.or(folded),
-        }
+        self.first.get(&workspace).copied()
     }
 
     /// The workspaces of the place of a workspace: every workspace that a chain of links of one
