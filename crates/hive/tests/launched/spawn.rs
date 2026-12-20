@@ -1,0 +1,1100 @@
+//! The daemon's spawn over keepers, as the control of Claude Code calls it, over the fake harness
+//! and without the hub: a session started in a keeper outlives the spawn that started it, and a
+//! spawn made again takes it up with no line lost; a session that ended while no spawn followed it
+//! is read from its file; an end leaves no process of the tree, and is no end while a tree that a
+//! killed keeper left runs, nor on Windows while a keeper whose backlog is full runs; a follower
+//! that gives up says so in the log, without the token, and one whose keeper ended while its
+//! follow was broken reads the rest of the stream from its file; the asks again are paced and
+//! counted by the daemon's clock; a keeper that tells no reach within the wait, and one whose first
+//! follow failed, is killed.
+//!
+//! Each keeper is the helper of [`super::keeper`], which runs the keeper's function, as the
+//! program runs it in its mode `keep`, or a fake keeper of this file ([`fake_keeper`]).
+
+use std::io::{BufRead as _, BufReader, ErrorKind, Write as _};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use hive::daemon::diagnostics::Diagnostics;
+use hive::daemon::launched::keeper::{Ask, REACH, Reach, STREAM, TREE, Tell, write_tell};
+use hive::daemon::launched::spawn::{AGAIN_PACE, KeeperSpawn};
+use hive::daemon::sources::SystemClock;
+use hive_api::contract::proof::{Nonce, ProofKey};
+use hive_claude::launch::env::{EnvPlan, EnvValue};
+use hive_claude::launch::spawn::{Lines, Plan, Spawn};
+use hive_core::clock::SimulatedClock;
+use hive_core::id::ExternalId;
+use hive_core::time::Timestamp;
+use hive_testkit::fake::args::{DIALECT, HOME, VARIABLES};
+use hive_testkit::fake::orphan::{Orphans, kill, runs};
+use hive_testkit::runner::home::Home;
+use hive_testkit::runner::process::Deadline;
+
+use super::keeper::{HELPER, ROLE, waiting};
+use super::tree::{SESSION, WAIT, gone, gone_within, installed, the_orphan};
+
+/// The lines that a spawn gives, each with its byte, as the test hears them. The channel closes
+/// as the follower that held them ends.
+struct Heard(Mutex<Sender<(u64, Vec<u8>)>>);
+
+impl Lines for Heard {
+    fn line(&self, at: u64, line: &[u8]) {
+        let _ = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .send((at, line.to_vec()));
+    }
+}
+
+/// Where the test hears the lines that a spawn gives, each with its byte.
+type Hears = Receiver<(u64, Vec<u8>)>;
+
+/// Lines to give a spawn, and where the test hears them.
+fn heard() -> (Arc<dyn Lines>, Hears) {
+    let (sender, receiver) = mpsc::channel();
+    (Arc::new(Heard(Mutex::new(sender))), receiver)
+}
+
+/// The spawn of the daemon, whose keepers are the helper of this executable.
+fn spawn() -> KeeperSpawn {
+    KeeperSpawn::new(
+        std::env::current_exe().expect("the path of the test executable"),
+        vec![HELPER.into(), "--exact".into(), "--ignored".into()],
+        Arc::new(SystemClock),
+        Diagnostics::new().0,
+    )
+    .with_var(ROLE, "keep")
+}
+
+/// The environment of a session of the fake harness installed in `installed`: none of the kit's
+/// variables that the test inherited, its home, and its own dialect.
+fn env(installed: &Path) -> EnvPlan {
+    EnvPlan {
+        remove: VARIABLES.to_vec(),
+        set: vec![
+            (HOME, EnvValue::Path(installed.to_owned())),
+            // The name of the dialect, which a value of a path carries as its text.
+            (DIALECT, EnvValue::Path(PathBuf::from("native"))),
+        ],
+    }
+}
+
+/// The plan of a session of the fake harness installed in `installed`.
+fn plan(installed: &Path, home: &Home) -> Plan {
+    Plan {
+        program: hive_testkit::fake::args::program().unwrap_or_else(|why| panic!("{why:?}")),
+        args: vec!["--session-id".into(), SESSION.into()],
+        env: env(installed),
+        dir: home.folder().to_owned(),
+        folder: home.folder().join("sessions").join("one"),
+        session: ExternalId::from_reported(SESSION).expect("an id"),
+    }
+}
+
+/// The variable of the fake keeper of this file: `silent` or `closed`.
+const FAKE: &str = "HIVE_LAUNCHED_FAKE_KEEPER";
+
+/// The variable that names the file into which the fake keeper writes its id.
+const FAKE_ID: &str = "HIVE_LAUNCHED_FAKE_KEEPER_ID";
+
+/// The name of the fake keeper in this executable.
+const FAKE_HELPER: &str = "spawn::fake_keeper";
+
+/// A program of the tests below that plays a keeper: it reads its spec to the end and writes its
+/// id into the file that [`FAKE_ID`] names; then, as `closed`, it tells a reach whose port refuses
+/// each connection, and as `silent` it tells none. It never ends: it waits on a channel whose
+/// sender it holds. Without its variable it passes at once.
+#[test]
+#[ignore = "a helper program that the tests of this file start; it does nothing without its variable"]
+fn fake_keeper() {
+    let Some(role) = std::env::var_os(FAKE) else {
+        return;
+    };
+    let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+    if let Some(file) = std::env::var_os(FAKE_ID) {
+        std::fs::write(file, std::process::id().to_string()).expect("the id is written");
+    }
+    if role == "closed" {
+        // A port of this process that it closes at once, so that it refuses each connection.
+        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .and_then(|listener| listener.local_addr())
+            .expect("a port")
+            .port();
+        let reach = Reach {
+            port,
+            token: "d4".repeat(32),
+            proof: ProofKey::from_bytes([0x3c; 32]),
+            keeper: std::process::id(),
+            since: Timestamp::MIN,
+        };
+        let mut output = std::io::stdout().lock();
+        serde_json::to_writer(&mut output, &reach).expect("the reach is told");
+        output
+            .write_all(b"\n")
+            .and_then(|()| output.flush())
+            .expect("the reach is told");
+    }
+    let (_held, wait) = mpsc::channel::<()>();
+    let _ = wait.recv();
+}
+
+/// A spawn whose keepers are the fake keeper of this file as `role`, which writes its id into
+/// `id`, and which waits five seconds for a reach.
+fn fake_spawn(role: &str, id: &Path) -> KeeperSpawn {
+    KeeperSpawn::new(
+        std::env::current_exe().expect("the path of the test executable"),
+        vec![FAKE_HELPER.into(), "--exact".into(), "--ignored".into()],
+        Arc::new(SystemClock),
+        Diagnostics::new().0,
+    )
+    .with_var(FAKE, role)
+    .with_var(FAKE_ID, id)
+    .with_answer_wait(Duration::from_secs(5))
+}
+
+/// Whether the process `id` ended within ten seconds: a killed keeper ends at once, while the
+/// fake keeper, left running, would end only after a minute, as the harness of the tests writes
+/// on its closed output that it still runs.
+fn gone_soon(id: u32) -> bool {
+    let deadline = Deadline::after(Duration::from_secs(10));
+    let (_open, pause) = mpsc::channel::<()>();
+    loop {
+        if runs(id) == Ok(false) {
+            return true;
+        }
+        if deadline.passed() {
+            return false;
+        }
+        let _ = pause.recv_timeout(Duration::from_millis(20));
+    }
+}
+
+/// The id that the fake keeper wrote into `file`.
+fn fake_id(file: &Path) -> u32 {
+    std::fs::read_to_string(file)
+        .unwrap_or_else(|error| panic!("the fake keeper wrote no id within the wait: {error}"))
+        .trim()
+        .parse()
+        .expect("an id")
+}
+
+#[test]
+fn a_keeper_that_tells_no_reach_within_the_wait_is_killed() {
+    let home = Home::new("launched-spawn-silent").expect("a folder");
+    let id = home.folder().join("keeper.id");
+    let (lines, _heard) = heard();
+    let started = fake_spawn("silent", &id).start(&plan(home.folder(), &home), lines);
+    assert!(
+        started
+            .as_ref()
+            .is_err_and(|error| error.kind() == ErrorKind::TimedOut),
+        "a start whose keeper told no reach within the wait was not refused for it: {started:?}: look at reach_told in crates/hive/src/daemon/launched/spawn.rs"
+    );
+    let keeper = fake_id(&id);
+    assert!(
+        gone_soon(keeper),
+        "a keeper that told no reach within the wait runs on ({keeper}): look at keeper in crates/hive/src/daemon/launched/spawn.rs"
+    );
+}
+
+#[test]
+fn a_start_whose_first_follow_failed_kills_its_keeper() {
+    let home = Home::new("launched-spawn-unfollowed").expect("a folder");
+    let id = home.folder().join("keeper.id");
+    let (lines, _heard) = heard();
+    let started = fake_spawn("closed", &id).start(&plan(home.folder(), &home), lines);
+    assert!(
+        started.is_err(),
+        "a start whose keeper's port refuses its first follow was taken for started: {started:?}"
+    );
+    let keeper = fake_id(&id);
+    assert!(
+        gone_soon(keeper),
+        "the keeper of a start whose first follow failed runs on ({keeper}): look at start in crates/hive/src/daemon/launched/spawn.rs"
+    );
+}
+
+/// The next `count` lines heard.
+fn next(heard: &Hears, count: usize) -> Vec<(u64, Vec<u8>)> {
+    (0..count)
+        .map(|_| {
+            heard
+                .recv_timeout(WAIT)
+                .unwrap_or_else(|_| panic!("no line came within {WAIT:?}"))
+        })
+        .collect()
+}
+
+/// Every line heard until the follower ends.
+fn to_the_end(heard: &Hears) -> Vec<(u64, Vec<u8>)> {
+    let mut lines = Vec::new();
+    loop {
+        match heard.recv_timeout(WAIT) {
+            Ok(line) => lines.push(line),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return lines,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                panic!("the follower did not end within {WAIT:?}")
+            }
+        }
+    }
+}
+
+/// The lines of the stream's file in `folder`, each with its byte.
+fn file_lines(folder: &Path) -> Vec<(u64, Vec<u8>)> {
+    let bytes = std::fs::read(folder.join(STREAM)).expect("the stream's file");
+    let mut at = 0;
+    let mut lines = Vec::new();
+    for line in bytes.split_inclusive(|&byte| byte == b'\n') {
+        let text = line.strip_suffix(b"\n").unwrap_or(line);
+        lines.push((at, text.to_vec()));
+        at += line.len() as u64;
+    }
+    lines
+}
+
+/// Whether `file` is gone within [`WAIT`].
+fn removed_within(file: &Path) -> bool {
+    let deadline = Deadline::after(WAIT);
+    let (_open, pause) = mpsc::channel::<()>();
+    loop {
+        if !file.exists() {
+            return true;
+        }
+        if deadline.passed() {
+            return false;
+        }
+        let _ = pause.recv_timeout(Duration::from_millis(20));
+    }
+}
+
+/// The line of the kit that follows a session up with this text.
+fn follow_up(text: &str) -> String {
+    serde_json::json!({ "follow_up": text }).to_string()
+}
+
+#[test]
+fn a_session_outlives_its_spawn_and_a_spawn_made_again_loses_no_line_of_it() {
+    let home = Home::new("launched-spawn-again").expect("a folder");
+    let installed = installed(&home, waiting(false));
+    let orphans = Orphans::of(&installed);
+    let plan = plan(&installed, &home);
+    let (lines, first) = heard();
+    let process = spawn().start(&plan, lines).expect("the session starts");
+    let before = next(&first, 3);
+    // The daemon goes; a daemon that comes back makes its spawn again and takes the session up
+    // from the start of its stream, as the control does.
+    let (lines, again) = heard();
+    spawn()
+        .attach(&process, 0, lines)
+        .expect("the session is taken up again");
+    spawn()
+        .send(&process, &follow_up("Pick the apples."))
+        .expect("the follow-up is sent");
+    let after = to_the_end(&again);
+    assert_eq!(
+        after[..before.len()],
+        before[..],
+        "the lines of the first turn are not given again as they were"
+    );
+    assert_eq!(
+        after,
+        file_lines(&plan.folder),
+        "the lines taken up again are not the stream's file: a line was lost or given twice"
+    );
+    assert!(
+        after
+            .iter()
+            .any(|(_, line)| String::from_utf8_lossy(line).contains("Pick the apples.")),
+        "the follow-up did not reach the harness: look at send in crates/hive/src/daemon/launched/spawn.rs"
+    );
+    assert!(
+        removed_within(&plan.folder.join(REACH)),
+        "the keeper did not end with its harness"
+    );
+    spawn()
+        .end(&process)
+        .expect("an end of a session that ended is done");
+    let ids = orphans.ids().unwrap_or_else(|why| panic!("{why}"));
+    assert!(
+        ids.iter().all(|&id| gone_within(id)),
+        "an orphan of the session runs on after it ended"
+    );
+}
+
+#[test]
+fn a_session_that_ended_while_no_spawn_followed_it_is_read_from_its_file() {
+    let home = Home::new("launched-spawn-file").expect("a folder");
+    let installed = installed(&home, waiting(false));
+    let _orphans = Orphans::of(&installed);
+    let plan = plan(&installed, &home);
+    let (lines, first) = heard();
+    let process = spawn().start(&plan, lines).expect("the session starts");
+    let _ = next(&first, 1);
+    drop(first);
+    spawn()
+        .send(&process, &follow_up("Pick the apples."))
+        .expect("the follow-up is sent");
+    assert!(
+        removed_within(&plan.folder.join(REACH)),
+        "the keeper did not end with its harness"
+    );
+    let (lines, again) = heard();
+    let attached = spawn().attach(&process, 0, lines);
+    assert_eq!(
+        attached.map_err(|error| error.kind()),
+        Err(std::io::ErrorKind::NotConnected),
+        "a session whose keeper ended is taken up as if it ran"
+    );
+    assert_eq!(
+        to_the_end(&again),
+        file_lines(&plan.folder),
+        "the lines of a session that ended are not given from its file: look at attach in crates/hive/src/daemon/launched/spawn.rs"
+    );
+}
+
+#[test]
+fn an_end_leaves_no_process_of_the_tree() {
+    let home = Home::new("launched-spawn-end").expect("a folder");
+    let installed = installed(&home, waiting(true));
+    let orphans = Orphans::of(&installed);
+    let plan = plan(&installed, &home);
+    let (lines, heard) = heard();
+    let process = spawn().start(&plan, lines).expect("the session starts");
+    let orphan = the_orphan(&orphans);
+    spawn().end(&process).expect("the session ends");
+    assert!(
+        gone(orphan),
+        "the orphan ({orphan}) runs on after the end: look at end in crates/hive/src/daemon/launched/spawn.rs"
+    );
+    let _ = to_the_end(&heard);
+    assert!(
+        removed_within(&plan.folder.join(REACH)),
+        "the keeper runs on after the end"
+    );
+}
+
+#[test]
+fn the_version_is_the_word_of_the_answer_that_reads_as_one() {
+    let home = Home::new("launched-spawn-version").expect("a folder");
+    let installed = installed(&home, waiting(false));
+    let version = spawn()
+        .version(
+            &hive_testkit::fake::args::program().unwrap_or_else(|why| panic!("{why:?}")),
+            &env(&installed),
+        )
+        .expect("the program answers");
+    assert_eq!(version.as_deref(), Some("1.0.0"));
+}
+
+#[test]
+fn a_keeper_that_closes_the_connection_unanswered_is_not_taken_for_ended() {
+    // A port that closes each connection before a word, as a keeper whose places are all taken
+    // does.
+    not_taken_for_ended("launched-spawn-full", false);
+}
+
+#[test]
+fn a_keeper_that_refuses_the_hello_is_not_taken_for_ended() {
+    // A port that refuses each hello in place of its proof, as a keeper does where a nonce did not
+    // come whole within its wait.
+    not_taken_for_ended("launched-spawn-refused", true);
+}
+
+/// An end and a follow of a session whose keeper's port answers each connection with nothing, or
+/// with a refusal of the hello where `refuses`, are no end of the session and no keeper gone.
+fn not_taken_for_ended(name: &str, refuses: bool) {
+    let home = Home::new(name).expect("a folder");
+    let folder = home.folder().join("sessions").join("one");
+    std::fs::create_dir_all(&folder).expect("the session's folder");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+    let reach = Reach {
+        port: listener.local_addr().expect("the port's address").port(),
+        token: "c3".repeat(32),
+        proof: ProofKey::from_bytes([0x5e; 32]),
+        keeper: 41,
+        since: Timestamp::MIN,
+    };
+    std::fs::write(
+        folder.join(REACH),
+        serde_json::to_vec(&reach).expect("the reach as JSON"),
+    )
+    .expect("the reach is written");
+    std::fs::write(folder.join(STREAM), b"{\"type\":\"system\"}\n").expect("the stream is written");
+    let closer = std::thread::spawn(move || {
+        for _ in 0..64 {
+            if let Ok((stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(WAIT));
+                let _ = BufReader::new(&stream).read_line(&mut String::new());
+                if refuses {
+                    let refused = Tell::Refused {
+                        why: "no nonce on the first line".into(),
+                    };
+                    let _ = write_tell(&mut &stream, &refused, &[]);
+                }
+            }
+        }
+    });
+    let process = folder.to_str().expect("a folder of UTF-8").to_owned();
+    let ended = spawn().end(&process);
+    assert!(
+        ended.is_err(),
+        "an end that the keeper closed unanswered or refused was taken for a session that ended: look at end and gone in crates/hive/src/daemon/launched/spawn.rs"
+    );
+    let (lines, _heard) = heard();
+    let attached = spawn().with_again_most(1_000).attach(&process, 0, lines);
+    assert!(
+        attached
+            .as_ref()
+            .is_err_and(|error| error.kind() != ErrorKind::NotConnected),
+        "a follow that the keeper closed unanswered or refused was taken for a keeper that no longer runs: {attached:?}: look at attach in crates/hive/src/daemon/launched/spawn.rs"
+    );
+    // The port of the test closes connections on, and its thread ends with the test's process.
+    drop(closer);
+}
+
+/// The ask of a connection to a keeper of the test that proves under `key`: the nonce answered
+/// with its proof, then the token and the ask read.
+fn ask_heard(stream: &TcpStream, key: &ProofKey) -> Option<Ask> {
+    let mut reader = BufReader::new(stream);
+    let mut nonce = String::new();
+    reader.read_line(&mut nonce).ok()?;
+    let nonce = Nonce::read(nonce.trim())?;
+    let proof = key.prove(&nonce);
+    write_tell(&mut &*stream, &Tell::Proof { proof }, &[]).ok()?;
+    let (mut token, mut ask) = (String::new(), String::new());
+    reader.read_line(&mut token).ok()?;
+    reader.read_line(&mut ask).ok()?;
+    serde_json::from_str(&ask).ok()
+}
+
+#[test]
+fn a_follow_that_the_keeper_closes_unanswered_asks_again_and_loses_no_line() {
+    let home = Home::new("launched-spawn-again").expect("a folder");
+    let folder = home.folder().join("sessions").join("one");
+    std::fs::create_dir_all(&folder).expect("the session's folder");
+    let mut stream = Vec::new();
+    let mut lines = Vec::new();
+    for count in 1..=4 {
+        let line = format!("{{\"count\":{count}}}").into_bytes();
+        let at = u64::try_from(stream.len()).expect("a length");
+        stream.extend_from_slice(&line);
+        stream.push(b'\n');
+        lines.push((at, line));
+    }
+    std::fs::write(folder.join(STREAM), &stream).expect("the stream is written");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+    let key = ProofKey::from_bytes([0x44; 32]);
+    let reach = Reach {
+        port: listener.local_addr().expect("the port's address").port(),
+        token: "a7".repeat(32),
+        proof: key.clone(),
+        keeper: 41,
+        since: Timestamp::MIN,
+    };
+    std::fs::write(
+        folder.join(REACH),
+        serde_json::to_vec(&reach).expect("the reach as JSON"),
+    )
+    .expect("the reach is written");
+    // The keeper of the test gives the first two lines and lets the follower go, closes the next
+    // three asks unanswered, as a keeper whose places are all taken does, and then gives the rest
+    // from the byte asked and the end.
+    let (asked, asks) = mpsc::channel();
+    let told = lines.clone();
+    let keeper = std::thread::spawn(move || {
+        for each in 0..5 {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(WAIT));
+            if (1..=3).contains(&each) {
+                let _ = BufReader::new(&stream).read_line(&mut String::new());
+                continue;
+            }
+            let Some(Ask::Follow { from }) = ask_heard(&stream, &key) else {
+                return;
+            };
+            let _ = asked.send(from);
+            for (at, line) in told.iter().filter(|(at, _)| *at >= from) {
+                if each == 0 && *at >= told[2].0 {
+                    break;
+                }
+                let len = u64::try_from(line.len()).expect("a length");
+                let _ = write_tell(&mut &stream, &Tell::Line { at: *at, len }, line);
+            }
+            if each == 4 {
+                let _ = write_tell(&mut &stream, &Tell::Ended { code: Some(0) }, &[]);
+            }
+        }
+    });
+    let process = folder.to_str().expect("a folder of UTF-8").to_owned();
+    let (given, heard) = heard();
+    spawn()
+        .attach(&process, 0, given)
+        .expect("the follow is asked");
+    assert_eq!(
+        next(&heard, 4),
+        lines,
+        "the follow lost or repeated a line across the asks closed unanswered: look at follow and asked_again in crates/hive/src/daemon/launched/spawn.rs"
+    );
+    assert_eq!(asks.recv_timeout(WAIT), Ok(0));
+    assert_eq!(
+        asks.recv_timeout(WAIT),
+        Ok(lines[2].0),
+        "the follow was asked again from another byte than the one after its last line"
+    );
+    let _ = keeper.join();
+}
+
+/// A sink of the daemon's log that hands each line to the test.
+struct Said(Mutex<Sender<String>>);
+
+impl std::io::Write for Said {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let _ = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .send(String::from_utf8_lossy(bytes).into_owned());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_follower_that_the_keeper_keeps_out_past_its_bound_says_so_in_the_log() {
+    let home = Home::new("launched-spawn-out").expect("a folder");
+    let folder = home.folder().join("sessions").join("one");
+    std::fs::create_dir_all(&folder).expect("the session's folder");
+    std::fs::write(folder.join(STREAM), b"{\"count\":1}\n").expect("the stream is written");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+    let key = ProofKey::from_bytes([0x45; 32]);
+    let reach = Reach {
+        port: listener.local_addr().expect("the port's address").port(),
+        token: "b8".repeat(32),
+        proof: key.clone(),
+        keeper: 41,
+        since: Timestamp::MIN,
+    };
+    std::fs::write(
+        folder.join(REACH),
+        serde_json::to_vec(&reach).expect("the reach as JSON"),
+    )
+    .expect("the reach is written");
+    // The keeper of the test gives the line and lets the follower go, and then closes every ask
+    // unanswered.
+    let keeper = std::thread::spawn(move || {
+        for each in 0..64 {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(WAIT));
+            if each > 0 {
+                let _ = BufReader::new(&stream).read_line(&mut String::new());
+                continue;
+            }
+            if ask_heard(&stream, &key).is_some() {
+                let _ = write_tell(
+                    &mut &stream,
+                    &Tell::Line { at: 0, len: 11 },
+                    b"{\"count\":1}",
+                );
+            }
+        }
+    });
+    let (diagnostics, queue) = Diagnostics::new();
+    let (said, says) = mpsc::channel();
+    queue
+        .write_to(Said(Mutex::new(said)))
+        .expect("the writer of the log");
+    let spawn = KeeperSpawn::new(
+        std::env::current_exe().expect("the path of the test executable"),
+        Vec::new(),
+        Arc::new(SystemClock),
+        diagnostics,
+    )
+    .with_again_most(1_000);
+    let process = folder.to_str().expect("a folder of UTF-8").to_owned();
+    let (given, heard) = heard();
+    spawn
+        .attach(&process, 0, given)
+        .expect("the follow is asked");
+    assert_eq!(next(&heard, 1), vec![(0, b"{\"count\":1}".to_vec())]);
+    let line = says.recv_timeout(WAIT).unwrap_or_else(|_| {
+        panic!("a follower that gave up said nothing in the log: look at follow in crates/hive/src/daemon/launched/spawn.rs")
+    });
+    said_without_the_token(&line, &process, &reach, "unanswered");
+    assert!(
+        heard.recv_timeout(WAIT).is_err(),
+        "a follower that gave up gave a line more"
+    );
+    drop(keeper);
+}
+
+/// Holds a line of the log of a follower that gave up: it names the session's folder `process`
+/// and `why`, and no part of the token of `reach`.
+fn said_without_the_token(line: &str, process: &str, reach: &Reach, why: &str) {
+    assert!(
+        line.contains(process) && line.contains("no more") && line.contains(why),
+        "the log did not say which session is followed no more, and why ({why}): {line}"
+    );
+    assert!(
+        !line.contains(&reach.token[..16]) && !line.contains(&reach.token[48..]),
+        "the log holds the keeper's token: look at follow in crates/hive/src/daemon/launched/spawn.rs"
+    );
+}
+
+#[test]
+fn a_follower_whose_keeper_refuses_the_stream_says_so_in_the_log() {
+    let refused = Tell::Refused {
+        why: "the stream cannot be read".into(),
+    };
+    gives_up_and_says_so(
+        "launched-spawn-refuses",
+        Some(refused),
+        "the stream cannot be read",
+    );
+}
+
+#[test]
+fn a_follower_whose_keeper_closed_its_port_says_so_in_the_log() {
+    // The keeper's id is the test's process, which runs: on Windows a port that refuses is no
+    // proof that the keeper is gone, and the follower gives up; on Linux and macOS it is, and the
+    // follower reads the rest of the stream from its file, here no line more.
+    let why = if cfg!(windows) {
+        "asked for the stream again"
+    } else {
+        "read from its file"
+    };
+    gives_up_and_says_so("launched-spawn-closes", None, why);
+}
+
+#[test]
+fn a_follower_whose_keeper_tells_no_line_says_so_in_the_log() {
+    gives_up_and_says_so(
+        "launched-spawn-sent",
+        Some(Tell::Sent),
+        "told Sent in place of a line",
+    );
+}
+
+/// A keeper of the test gives the follower one line and lets it go, then tells `then` to the next
+/// follow after its proof, or closes its port where there is none: the follower says in the log
+/// that it follows the session no more, which session, and `why`, with no part of the token.
+fn gives_up_and_says_so(name: &str, then: Option<Tell>, why: &str) {
+    let home = Home::new(name).expect("a folder");
+    let folder = home.folder().join("sessions").join("one");
+    std::fs::create_dir_all(&folder).expect("the session's folder");
+    std::fs::write(folder.join(STREAM), b"{\"count\":1}\n").expect("the stream is written");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+    let key = ProofKey::from_bytes([0x46; 32]);
+    let reach = Reach {
+        port: listener.local_addr().expect("the port's address").port(),
+        token: "0f1e2d3c4b5a6978".repeat(4),
+        proof: key.clone(),
+        keeper: std::process::id(),
+        since: Timestamp::MIN,
+    };
+    std::fs::write(
+        folder.join(REACH),
+        serde_json::to_vec(&reach).expect("the reach as JSON"),
+    )
+    .expect("the reach is written");
+    let keeper = std::thread::spawn(move || {
+        let Ok((first, _)) = listener.accept() else {
+            return;
+        };
+        let _ = first.set_read_timeout(Some(WAIT));
+        if ask_heard(&first, &key).is_some() {
+            let line = Tell::Line { at: 0, len: 11 };
+            let _ = write_tell(&mut &first, &line, b"{\"count\":1}");
+        }
+        let Some(then) = then else {
+            drop(listener);
+            return;
+        };
+        drop(first);
+        let Ok((next, _)) = listener.accept() else {
+            return;
+        };
+        let _ = next.set_read_timeout(Some(WAIT));
+        if ask_heard(&next, &key).is_some() {
+            let _ = write_tell(&mut &next, &then, &[]);
+        }
+    });
+    let (diagnostics, queue) = Diagnostics::new();
+    let (said, says) = mpsc::channel();
+    queue
+        .write_to(Said(Mutex::new(said)))
+        .expect("the writer of the log");
+    let spawn = KeeperSpawn::new(
+        std::env::current_exe().expect("the path of the test executable"),
+        Vec::new(),
+        Arc::new(SystemClock),
+        diagnostics,
+    )
+    .with_again_most(1_000);
+    let process = folder.to_str().expect("a folder of UTF-8").to_owned();
+    let (given, heard) = heard();
+    spawn
+        .attach(&process, 0, given)
+        .expect("the follow is asked");
+    assert_eq!(next(&heard, 1), vec![(0, b"{\"count\":1}".to_vec())]);
+    let line = says.recv_timeout(WAIT).unwrap_or_else(|_| {
+        panic!("a follower that gave up said nothing in the log: look at follow in crates/hive/src/daemon/launched/spawn.rs")
+    });
+    said_without_the_token(&line, &process, &reach, why);
+    let _ = keeper.join();
+}
+
+/// An id that no process holds: Windows gives far smaller ones, and Linux and macOS read no id.
+const NO_PROCESS: u32 = 4_000_000_000;
+
+#[test]
+fn a_follower_whose_keeper_ended_while_its_follow_was_broken_reads_the_rest_from_the_file() {
+    let home = Home::new("launched-spawn-broken").expect("a folder");
+    let folder = home.folder().join("sessions").join("one");
+    std::fs::create_dir_all(&folder).expect("the session's folder");
+    std::fs::write(folder.join(STREAM), b"{\"count\":1}\n").expect("the stream is written");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+    let key = ProofKey::from_bytes([0x47; 32]);
+    let reach = Reach {
+        port: listener.local_addr().expect("the port's address").port(),
+        token: "5a69".repeat(16),
+        proof: key.clone(),
+        keeper: NO_PROCESS,
+        since: Timestamp::MIN,
+    };
+    std::fs::write(
+        folder.join(REACH),
+        serde_json::to_vec(&reach).expect("the reach as JSON"),
+    )
+    .expect("the reach is written");
+    // The keeper of the test gives the first line; then, while the connection of the follow is
+    // broken, it keeps two lines more and ends: its reach goes and its port closes, and then the
+    // connection.
+    let (stream, gone) = (folder.join(STREAM), folder.join(REACH));
+    let keeper = std::thread::spawn(move || {
+        let Ok((first, _)) = listener.accept() else {
+            return;
+        };
+        let _ = first.set_read_timeout(Some(WAIT));
+        if ask_heard(&first, &key).is_some() {
+            let line = Tell::Line { at: 0, len: 11 };
+            let _ = write_tell(&mut &first, &line, b"{\"count\":1}");
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&stream)
+            .expect("the stream");
+        file.write_all(b"{\"count\":2}\n{\"count\":3}\n")
+            .expect("two lines more");
+        drop(file);
+        let _ = std::fs::remove_file(&gone);
+        drop(listener);
+        drop(first);
+    });
+    let (diagnostics, queue) = Diagnostics::new();
+    let (said, says) = mpsc::channel();
+    queue
+        .write_to(Said(Mutex::new(said)))
+        .expect("the writer of the log");
+    let spawn = KeeperSpawn::new(
+        std::env::current_exe().expect("the path of the test executable"),
+        Vec::new(),
+        Arc::new(SystemClock),
+        diagnostics,
+    )
+    .with_again_most(1_000);
+    let process = folder.to_str().expect("a folder of UTF-8").to_owned();
+    let (given, heard) = heard();
+    spawn
+        .attach(&process, 0, given)
+        .expect("the follow is asked");
+    assert_eq!(
+        to_the_end(&heard),
+        file_lines(&folder),
+        "the lines that a keeper kept while the follow was broken were lost as it ended: look at follow in crates/hive/src/daemon/launched/spawn.rs"
+    );
+    assert_eq!(file_lines(&folder).len(), 3);
+    let line = says.recv_timeout(WAIT).unwrap_or_else(|_| {
+        panic!("a follower that read the rest from the file said nothing in the log: look at follow in crates/hive/src/daemon/launched/spawn.rs")
+    });
+    said_without_the_token(&line, &process, &reach, "read from its file");
+    let _ = keeper.join();
+}
+
+#[test]
+fn a_take_up_again_takes_a_refused_port_for_a_keeper_gone_on_windows_only_where_its_process_ended()
+{
+    let home = Home::new("launched-spawn-unread").expect("a folder");
+    let folder = home.folder().join("sessions").join("one");
+    std::fs::create_dir_all(&folder).expect("the session's folder");
+    std::fs::write(folder.join(STREAM), b"{\"count\":1}\n").expect("the stream is written");
+    // A port that refuses: the test's listener, closed.
+    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .expect("a port")
+        .local_addr()
+        .expect("the port's address")
+        .port();
+    let process = folder.to_str().expect("a folder of UTF-8").to_owned();
+    // On Windows the id 0, which names no process that a check can open, and 4, the system's own
+    // process, which runs and which an account may not be let open, are each taken for a keeper
+    // that runs, so that the rule fails closed; an id that no process holds is a keeper gone. On
+    // Linux and macOS a port that refuses says that no keeper listens.
+    for (keeper, gone) in [(0, !cfg!(windows)), (4, !cfg!(windows)), (NO_PROCESS, true)] {
+        let reach = Reach {
+            port,
+            token: "d4".repeat(32),
+            proof: ProofKey::from_bytes([0x3c; 32]),
+            keeper,
+            since: Timestamp::MIN,
+        };
+        std::fs::write(
+            folder.join(REACH),
+            serde_json::to_vec(&reach).expect("the reach as JSON"),
+        )
+        .expect("the reach is written");
+        let (lines, heard) = heard();
+        let attached = spawn().attach(&process, 0, lines);
+        assert_eq!(
+            attached
+                .as_ref()
+                .is_err_and(|error| error.kind() == ErrorKind::NotConnected),
+            gone,
+            "a take-up again of a session whose port refuses and whose keeper is the id {keeper} gave {attached:?}: look at attach and keeper_ended in crates/hive/src/daemon/launched/spawn.rs"
+        );
+        if gone {
+            assert_eq!(next(&heard, 1), vec![(0, b"{\"count\":1}".to_vec())]);
+        }
+    }
+}
+
+#[test]
+fn an_end_of_a_session_whose_keeper_was_killed_is_done_only_where_its_tree_ended() {
+    let home = Home::new("launched-spawn-killed").expect("a folder");
+    let installed = installed(&home, waiting(true));
+    let orphans = Orphans::of(&installed);
+    let plan = plan(&installed, &home);
+    let (lines, _heard) = heard();
+    let process = spawn().start(&plan, lines).expect("the session starts");
+    let orphan = the_orphan(&orphans);
+    let reach: Reach = serde_json::from_slice(
+        &std::fs::read(plan.folder.join(REACH)).expect("the reach of the keeper"),
+    )
+    .expect("a reach");
+    kill(reach.keeper);
+    let deadline = Deadline::after(WAIT);
+    let (_open, pause) = mpsc::channel::<()>();
+    while !TcpStream::connect((Ipv4Addr::LOCALHOST, reach.port))
+        .is_err_and(|error| error.kind() == ErrorKind::ConnectionRefused)
+    {
+        assert!(
+            !deadline.passed(),
+            "the port of a killed keeper did not close within {WAIT:?}"
+        );
+        let _ = pause.recv_timeout(Duration::from_millis(20));
+    }
+    let error = spawn().end(&process).expect_err(
+        "an end of a session whose killed keeper left the record of its tree was taken for done: look at ended_without_keeper in crates/hive/src/daemon/launched/spawn.rs",
+    );
+    assert!(error.to_string().contains(TREE), "{error}");
+    if cfg!(not(windows)) {
+        assert_eq!(
+            runs(orphan),
+            Ok(true),
+            "the orphan of a killed keeper's tree no longer runs, which the end did not say"
+        );
+    }
+    // The keeper's process ended, and a take-up again says so, with the lines of the file.
+    let (lines, heard) = heard();
+    let attached = spawn().attach(&process, 0, lines);
+    assert!(
+        attached
+            .as_ref()
+            .is_err_and(|error| error.kind() == ErrorKind::NotConnected),
+        "a take-up again of a session whose keeper was killed did not say that it no longer runs: {attached:?}: look at attach and keeper_ended in crates/hive/src/daemon/launched/spawn.rs"
+    );
+    assert!(
+        !to_the_end(&heard).is_empty(),
+        "a take-up again of a session whose keeper was killed gave none of the lines of its file"
+    );
+}
+
+/// On Windows a listener whose backlog is full refuses connections while it runs: an end and a
+/// take-up again of a session whose keeper's process runs, with the record of its tree left, are
+/// then no end and no keeper gone. The keeper here is a listener of the test that accepts nothing,
+/// its process the test's own.
+#[cfg(windows)]
+#[test]
+fn a_keeper_that_runs_and_refuses_connections_is_not_taken_for_gone() {
+    let home = Home::new("launched-spawn-backlog").expect("a folder");
+    let folder = home.folder().join("sessions").join("one");
+    std::fs::create_dir_all(&folder).expect("the session's folder");
+    std::fs::write(folder.join(STREAM), b"{\"count\":1}\n").expect("the stream is written");
+    std::fs::write(folder.join(TREE), b"{}").expect("the record is written");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+    let reach = Reach {
+        port: listener.local_addr().expect("the port's address").port(),
+        token: "e5".repeat(32),
+        proof: ProofKey::from_bytes([0x2a; 32]),
+        keeper: std::process::id(),
+        since: Timestamp::MIN,
+    };
+    std::fs::write(
+        folder.join(REACH),
+        serde_json::to_vec(&reach).expect("the reach as JSON"),
+    )
+    .expect("the reach is written");
+    let mut held = Vec::new();
+    loop {
+        match TcpStream::connect((Ipv4Addr::LOCALHOST, reach.port)) {
+            Ok(stream) => held.push(stream),
+            Err(error) if error.kind() == ErrorKind::ConnectionRefused => break,
+            Err(error) => panic!("a connection to the listener failed: {error}"),
+        }
+        assert!(
+            held.len() < 4096,
+            "the backlog of the listener took 4096 connections and refused none"
+        );
+    }
+    let process = folder.to_str().expect("a folder of UTF-8").to_owned();
+    let error = spawn().end(&process).expect_err(
+        "an end of a session whose keeper runs and refuses connections was taken for done: look at ended_without_keeper in crates/hive/src/daemon/launched/spawn.rs",
+    );
+    assert!(error.to_string().contains(TREE), "{error}");
+    let (lines, _heard) = heard();
+    let attached = spawn().attach(&process, 0, lines);
+    assert!(
+        attached
+            .as_ref()
+            .is_err_and(|error| error.kind() != ErrorKind::NotConnected),
+        "a keeper that runs and refuses connections was taken for one that no longer runs: {attached:?}: look at attach in crates/hive/src/daemon/launched/spawn.rs"
+    );
+    drop(held);
+}
+
+#[test]
+fn a_follower_paces_its_asks_again_by_the_daemons_clock_and_counts_them() {
+    let home = Home::new("launched-spawn-pace").expect("a folder");
+    let folder = home.folder().join("sessions").join("one");
+    std::fs::create_dir_all(&folder).expect("the session's folder");
+    std::fs::write(folder.join(STREAM), b"{\"count\":1}\n").expect("the stream is written");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+    let reach = Reach {
+        port: listener.local_addr().expect("the port's address").port(),
+        token: "c3".repeat(32),
+        proof: ProofKey::from_bytes([0x5e; 32]),
+        keeper: 41,
+        since: Timestamp::MIN,
+    };
+    std::fs::write(
+        folder.join(REACH),
+        serde_json::to_vec(&reach).expect("the reach as JSON"),
+    )
+    .expect("the reach is written");
+    // A port that closes each ask unanswered, as a keeper whose places are all taken does, and
+    // counts them. Its thread ends with the test's process.
+    let asks = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&asks);
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.set_read_timeout(Some(WAIT));
+            let _ = BufReader::new(&stream).read_line(&mut String::new());
+        }
+    });
+    let at = Timestamp::from_unix_millis(1_790_000_000_000).expect("a time");
+    let clock = Arc::new(SimulatedClock::new(at));
+    let spawn = KeeperSpawn::new(
+        std::env::current_exe().expect("the path of the test executable"),
+        Vec::new(),
+        Arc::clone(&clock) as Arc<dyn hive_core::clock::Clock>,
+        Diagnostics::new().0,
+    )
+    .with_again_most(1_000);
+    let process = folder.to_str().expect("a folder of UTF-8").to_owned();
+    let (gave, given) = mpsc::channel();
+    std::thread::spawn(move || {
+        let (lines, _heard) = heard();
+        let _ = gave.send(spawn.attach(&process, 0, lines));
+    });
+    let (_open, pause) = mpsc::channel::<()>();
+    let reached = |count: usize| {
+        let deadline = Deadline::after(WAIT);
+        while asks.load(Ordering::SeqCst) < count {
+            assert!(
+                !deadline.passed(),
+                "the follower asked {} times within {WAIT:?}, and not {count}",
+                asks.load(Ordering::SeqCst)
+            );
+            let _ = pause.recv_timeout(Duration::from_millis(10));
+        }
+    };
+    let pace = hive_core::time::Duration::from_millis(AGAIN_PACE).expect("a duration");
+    reached(1);
+    // No ask again while the daemon's clock stands, however long the real time.
+    let _ = pause.recv_timeout(Duration::from_millis(400));
+    assert_eq!(
+        asks.load(Ordering::SeqCst),
+        1,
+        "the follower asked again before the daemon's clock passed its pace: look at paused in crates/hive/src/daemon/launched/spawn.rs"
+    );
+    // The clock moved a pace, and set back to where it stood, at each other look: a pause that the
+    // follower began before the move ends at the move, and one that it began after it ends as the
+    // clock is set back, while the clock never passes the follower's bound of a second.
+    let ahead =
+        Timestamp::from_unix_millis(1_790_000_000_000 + i64::try_from(AGAIN_PACE).expect("a pace"))
+            .expect("a time");
+    let deadline = Deadline::after(WAIT);
+    let mut moved = false;
+    while asks.load(Ordering::SeqCst) < 2 {
+        assert!(
+            !deadline.passed(),
+            "the follower did not ask again within {WAIT:?} once the daemon's clock passed its pace: look at paused in crates/hive/src/daemon/launched/spawn.rs"
+        );
+        moved = !moved;
+        clock.set(if moved { ahead } else { at });
+        let _ = pause.recv_timeout(Duration::from_millis(10));
+    }
+    // The clock set back an hour: its bound by the clock is then an hour away, and the follower
+    // gives up once it asked as many times as its bound holds paces, five. The clock is moved a
+    // pace at each look, so that a follower that began its pause after the clock was set back
+    // ends it all the same, and stays an hour before the first ask, so that only the count ends
+    // the asks.
+    clock.set(Timestamp::from_unix_millis(1_790_000_000_000 - 3_600_000).expect("a time"));
+    for count in 3..=5 {
+        let deadline = Deadline::after(WAIT);
+        while asks.load(Ordering::SeqCst) < count {
+            assert!(
+                !deadline.passed(),
+                "the follower asked {} times within {WAIT:?}, and not {count}",
+                asks.load(Ordering::SeqCst)
+            );
+            clock.advance(pace);
+            let _ = pause.recv_timeout(Duration::from_millis(10));
+        }
+    }
+    let attached = given.recv_timeout(WAIT).unwrap_or_else(|_| {
+        panic!("a follower whose clock was set back asked on past the count of its bound: look at asked_again in crates/hive/src/daemon/launched/spawn.rs")
+    });
+    assert!(
+        attached
+            .as_ref()
+            .is_err_and(|error| error.kind() != ErrorKind::NotConnected),
+        "{attached:?}"
+    );
+    assert_eq!(
+        asks.load(Ordering::SeqCst),
+        5,
+        "the follower asked again past its count"
+    );
+}

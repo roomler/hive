@@ -1,0 +1,763 @@
+//! The daemon's spawn of the processes of launched sessions: each session in a keeper of its own
+//! ([`super::keeper`]), so that a restart of the daemon never ends one.
+//!
+//! [`KeeperSpawn`] gives the control of Claude Code
+//! ([`hive_claude::launch::control::ClaudeControl`]) what it asks of a [`Spawn`]:
+//!
+//! - **start:** starts a keeper detached from the daemon, with no window on Windows, out of the
+//!   daemon's job where that job lets it go, and hands it the spec of the session on its standard
+//!   input, which it then closes. It reads the keeper's reach from the keeper's standard output
+//!   within [`ANSWER_WAIT`] of real time, so it waits for no file, and follows the session's stream from its
+//!   first byte. What reaches the session again is its own folder, where the keeper writes its
+//!   reach and its stream, so a folder that is no text is refused before anything starts. A keeper
+//!   that tells no reach within the wait is killed, before it starts the harness; a start whose
+//!   first follow fails asks the keeper to end the session, and kills the keeper where the end is
+//!   not told.
+//! - **send** and **end:** one ask on a connection of its own. An end of a session whose keeper is
+//!   gone is done only where the keeper's tree ended, as the next paragraph says.
+//! - **attach:** follows the stream from the byte asked for. Where the keeper no longer runs, by
+//!   the rule of the next paragraph on Windows, it gives the lines of the stream's file from that
+//!   byte, and then the error that the process no longer runs, so that a session that ended while
+//!   the daemon was down loses none of its lines.
+//! - **version:** runs the program with `--version`, with the environment of the plan, and reads
+//!   its answer within [`ANSWER_WAIT`]; a program that still runs then is killed.
+//!
+//! A keeper removes the record of its tree ([`TREE`]) only once its tree ended, and its reach after
+//! it. So an end of a session whose keeper seems gone (its reach removed, its port refusing, or its
+//! port another program's) is done where the folder holds no record, on the three systems. A
+//! record left says that the keeper went without ending its tree, killed or after an end that left
+//! a process running, or that it runs and took no connection, as a listener whose backlog is full
+//! refuses one on Windows. The end is then an error that names the record: the tree of a killed
+//! keeper runs on, on Linux and macOS, until the keeper's part of the daemon ends it at its next
+//! start (T172), and on Windows the end of a killed keeper's process is no proof that no process of
+//! its tree runs (measured on a runner of the forge: the orphan of the tree ran on after it).
+//!
+//! A take-up again says that the keeper no longer runs where the ask found it gone and, on
+//! Windows, where the keeper's process, by the id of its reach, ended as well; any process that
+//! holds that id is taken for the keeper, so that the rule fails closed. On Linux and macOS a full
+//! backlog lets a connection wait and refuses none, so a port that refuses says there that no
+//! keeper listens. A Linux set to abort a connection that overflows the backlog
+//! (`tcp_abort_on_overflow`) resets it once it is made, in answer to the last step of its
+//! handshake: the connect or the first read or write then fails with `ConnectionReset`, which is
+//! a connection closed unanswered, never a refusal.
+//!
+//! Each follower is a thread of the daemon, which ends as the session ends or its keeper goes. A
+//! keeper that closes an ask of a follower unanswered, as it does where its places are all taken,
+//! still runs: the follower asks again after a pause of [`AGAIN_PACE`] by the daemon's clock, and
+//! gives up once [`AGAIN_MOST`] have passed by that clock, or once it asked as many times as that
+//! many paces hold, whichever comes first, so that a clock set back does not stretch it. A follower
+//! that ends for any reason but the end of the session says so in the daemon's log, naming the
+//! session's folder and no part of the keeper's token. It never takes a close for the end of the
+//! session. A follower whose follow broke, and whose keeper is then gone by the rule of a take-up
+//! again, gives the rest of the stream from its file first, as a take-up again does: a keeper that
+//! ended while the connection of its follower was broken loses it no line.
+
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::{self, BufRead as _, BufReader, Read, Seek as _, SeekFrom, Write as _};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::{Arc, mpsc};
+
+use hive_claude::launch::env::EnvPlan;
+use hive_claude::launch::spawn::{Lines, Plan, Spawn};
+use hive_core::clock::Clock;
+use hive_core::time::Duration;
+
+use super::keeper::{self, Ask, KeepSpec, REACH, Reach, STREAM, TREE, Tell, read_tell};
+use crate::daemon::diagnostics::Diagnostics;
+
+/// How long the daemon waits for a keeper's answer to a line or an end: longer than the grace and the
+/// hard bound of the end of a tree together ([`keeper::bounds`]), so that an end is answered once
+/// the tree ended, and a keeper that answers nothing is not waited on without end (T172). A start
+/// waits as long for the keeper's reach, and a version for the program's answer.
+pub const ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The room in which the spawn reads each line of a keeper's output, which wipes it once read, so
+/// that a reach is read without a move that would leave a copy unwiped: far more than a reach takes.
+const REACH_ROOM: usize = 4096;
+
+/// The most of the answer of `--version` that is read.
+const VERSION_MOST: u64 = 64 * 1024;
+
+/// How long, in milliseconds of real time, a pause between two asks waits at most before it reads
+/// the daemon's clock again.
+const PACE_LOOK: u64 = 20;
+
+/// Starts each session in a keeper of its own, and reaches it there.
+#[derive(Clone)]
+pub struct KeeperSpawn {
+    /// The program that runs a keeper: the program itself, in its mode `keep`.
+    program: PathBuf,
+    /// The words before which it runs a keeper.
+    words: Vec<OsString>,
+    /// The variables that the keeper starts with besides the daemon's own.
+    vars: Vec<(OsString, OsString)>,
+    /// The daemon's clock, by which a follower paces its asks and counts how long it asks again.
+    clock: Arc<dyn Clock>,
+    /// The daemon's log, in which a follower says that it gave up.
+    diagnostics: Diagnostics,
+    /// How long, in milliseconds by the clock, a follower asks again a keeper that closes its asks
+    /// unanswered: [`AGAIN_MOST`] unless a test makes it shorter.
+    again_most: u64,
+    /// How long a start waits for a keeper's reach, and a version for the program's answer:
+    /// [`ANSWER_WAIT`] unless a test makes it shorter.
+    answer_wait: std::time::Duration,
+}
+
+impl core::fmt::Debug for KeeperSpawn {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("KeeperSpawn")
+            .field("program", &self.program)
+            .field("words", &self.words)
+            .finish_non_exhaustive()
+    }
+}
+
+impl KeeperSpawn {
+    /// Starts each keeper as `program` with these words; its followers count by `clock` and say
+    /// in `diagnostics` where they give up.
+    pub fn new(
+        program: PathBuf,
+        words: Vec<OsString>,
+        clock: Arc<dyn Clock>,
+        diagnostics: Diagnostics,
+    ) -> Self {
+        Self {
+            program,
+            words,
+            vars: Vec::new(),
+            clock,
+            diagnostics,
+            again_most: AGAIN_MOST,
+            answer_wait: ANSWER_WAIT,
+        }
+    }
+
+    /// Its followers ask again a keeper that closes their asks unanswered for `millis` by the
+    /// clock, in place of [`AGAIN_MOST`].
+    #[must_use]
+    pub fn with_again_most(mut self, millis: u64) -> Self {
+        self.again_most = millis;
+        self
+    }
+
+    /// A start waits `wait` for a keeper's reach, and a version as long for the program's answer,
+    /// in place of [`ANSWER_WAIT`].
+    #[must_use]
+    pub fn with_answer_wait(mut self, wait: std::time::Duration) -> Self {
+        self.answer_wait = wait;
+        self
+    }
+
+    /// Starts each keeper with this variable set as well.
+    #[must_use]
+    pub fn with_var(mut self, name: impl Into<OsString>, value: impl Into<OsString>) -> Self {
+        self.vars.push((name.into(), value.into()));
+        self
+    }
+
+    /// Starts a keeper for `spec`, and gives its reach, once it told it within its answer wait,
+    /// with its process. A keeper that cannot be handed its spec, or tells no reach within the
+    /// wait, is killed: it starts the harness only once it told its reach.
+    fn keeper(&self, spec: &KeepSpec) -> io::Result<(Reach, Child)> {
+        let mut command = Command::new(&self.program);
+        command
+            .args(&self.words)
+            .envs(self.vars.iter().map(|(name, value)| (name, value)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = detached(&mut command)?;
+        let told = handed(&mut child, spec).and_then(|()| {
+            child
+                .stdout
+                .take()
+                .ok_or_else(|| io::Error::other("the keeper's output could not be read"))
+                .and_then(|output| reach_told(output, self.answer_wait))
+        });
+        match told {
+            Ok(reach) => Ok((reach, child)),
+            Err(error) => {
+                let _ = child.kill();
+                reaped(child);
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Starts `command` detached from this process: on Windows with no console, in a process group
+/// of its own, and out of this process's job where the job lets it go; on Linux and macOS the
+/// keeper makes a session of its own as it starts.
+fn detached(command: &mut Command) -> io::Result<Child> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+
+        use windows_sys::Win32::System::Threading::{
+            CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
+        };
+
+        let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+        command.creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB);
+        match command.spawn() {
+            // A job that lets no process break away refuses the start: the keeper then starts in
+            // it, and ends with the job.
+            Err(error) if error.raw_os_error() == Some(5) => {
+                command.creation_flags(flags);
+                command.spawn()
+            }
+            started => started,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        command.spawn()
+    }
+}
+
+/// Waits for a keeper's process on a thread of its own: a keeper that ended stays a process that
+/// waits to be reaped, on Linux and macOS, for as long as the daemon runs.
+fn reaped(mut child: Child) {
+    let _ = std::thread::Builder::new().spawn(move || {
+        let _ = child.wait();
+    });
+}
+
+/// Hands `spec` to the keeper on its standard input, closes it, and wipes the bytes handed, which
+/// are written into room of the size in which the keeper reads them, so that no move leaves a copy.
+fn handed(child: &mut Child, spec: &KeepSpec) -> io::Result<()> {
+    let mut input = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("the keeper's input could not be written"))?;
+    let mut text = Vec::with_capacity(keeper::SPEC_ROOM);
+    let written = serde_json::to_writer(&mut text, spec)
+        .map_err(io::Error::other)
+        .and_then(|()| input.write_all(&text))
+        .and_then(|()| input.flush());
+    text.fill(0);
+    std::hint::black_box(&text);
+    written
+}
+
+/// The reach that a keeper tells on its standard output, read on a thread of its own within
+/// `wait`.
+fn reach_told(output: ChildStdout, wait: std::time::Duration) -> io::Result<Reach> {
+    let (tell, told) = mpsc::channel();
+    std::thread::Builder::new().spawn(move || {
+        let _ = tell.send(reach_line(output));
+    })?;
+    told.recv_timeout(wait).unwrap_or_else(|_| {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "the keeper did not say where it is reached within {} ms",
+                wait.as_millis()
+            ),
+        ))
+    })
+}
+
+/// The first line of `output` that is a reach, each line read into room of its own
+/// ([`REACH_ROOM`]) and wiped once read.
+fn reach_line(mut output: impl Read) -> io::Result<Reach> {
+    let mut line = Vec::with_capacity(REACH_ROOM);
+    let mut byte = [0_u8; 1];
+    let reach = loop {
+        match output.read(&mut byte) {
+            Ok(0) => {
+                break Err(io::Error::other(
+                    "the keeper ended before it said where it is reached",
+                ));
+            }
+            Ok(_) if byte[0] != b'\n' => {
+                if line.len() < REACH_ROOM {
+                    line.push(byte[0]);
+                }
+            }
+            Ok(_) => {
+                let reach = serde_json::from_slice::<Reach>(&line);
+                line.fill(0);
+                line.clear();
+                if let Ok(reach) = reach {
+                    break Ok(reach);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => break Err(error),
+        }
+    };
+    line.fill(0);
+    byte[0] = 0;
+    std::hint::black_box((&line, &byte));
+    reach
+}
+
+/// The reach of the session whose folder is `process`, as its keeper wrote it, its bytes wiped once
+/// read.
+fn reach_of(process: &str) -> io::Result<Reach> {
+    let mut bytes = fs::read(Path::new(process).join(REACH))?;
+    let reach = serde_json::from_slice(&bytes).map_err(io::Error::other);
+    bytes.fill(0);
+    std::hint::black_box(&bytes);
+    reach
+}
+
+/// Follows the stream of the keeper at `reach` of the session in the folder `process` from
+/// `from`, on a thread of its own that gives each line to `lines` until the session ends or the
+/// keeper goes. Where the keeper lets the follower go without the end, as it does with one that
+/// took too long to read, it follows again from the byte after the last line that it gave. Where
+/// it follows no more for any reason but the end, it says so in the daemon's log. Where the keeper
+/// is gone once the follow broke, by the rule of [`Spawn::attach`], as where it ended while the
+/// connection was broken, it first gives the lines of the stream's file from that byte, as a
+/// take-up again does, so that no line that the keeper kept is lost.
+fn follow(
+    spawn: &KeeperSpawn,
+    process: &str,
+    reach: &Reach,
+    from: u64,
+    lines: Arc<dyn Lines>,
+) -> io::Result<()> {
+    let (clock, most) = (Arc::clone(&spawn.clock), spawn.again_most);
+    let mut connection = asked_again(&*clock, most, reach, &Ask::Follow { from })?;
+    let reach = reach.clone();
+    let diagnostics = spawn.diagnostics.clone();
+    let process = process.to_owned();
+    std::thread::Builder::new().spawn(move || {
+        let gave_up = |why: String| {
+            diagnostics.say(format!(
+                "The daemon follows the launched session in {process} no more: {why}"
+            ));
+        };
+        let mut next = from;
+        loop {
+            while let Ok(Some((tell, line))) = read_tell(&mut connection) {
+                match tell {
+                    Tell::Line { at, len } => {
+                        lines.line(at, &line);
+                        next = at.saturating_add(len).saturating_add(1);
+                    }
+                    Tell::Ended { .. } => return,
+                    Tell::Refused { why } => {
+                        return gave_up(format!("its keeper refused to give the stream on: {why}"));
+                    }
+                    other @ (Tell::Sent | Tell::Proof { .. }) => {
+                        return gave_up(format!(
+                            "its keeper told {other:?} in place of a line of the stream"
+                        ));
+                    }
+                }
+            }
+            match asked_again(&*clock, most, &reach, &Ask::Follow { from: next }) {
+                Ok(again) => connection = again,
+                Err(error) if gone(&error) && keeper_ended(reach.keeper) => {
+                    return gave_up(match replay(&process, next, &*lines) {
+                        Ok(()) => format!(
+                            "its keeper is gone ({error}), and the lines of the stream from byte {next} on were read from its file"
+                        ),
+                        Err(unread) => format!(
+                            "its keeper is gone ({error}), and the stream's file could not be read from byte {next}: {unread}"
+                        ),
+                    });
+                }
+                Err(error) if unanswered(&error) => {
+                    return gave_up(format!(
+                        "its keeper closed each ask of the stream unanswered for {} seconds by the daemon's clock: {error}",
+                        most / 1000
+                    ));
+                }
+                Err(error) => {
+                    return gave_up(format!(
+                        "its keeper could not be asked for the stream again: {error}"
+                    ));
+                }
+            }
+        }
+    })?;
+    Ok(())
+}
+
+/// Whether `error`, of reaching the keeper of a session, says that the keeper seems gone: its
+/// reach is removed, as it is as the keeper ends, its port refuses connections, as a closed port
+/// does and on Windows a full backlog, or the port is another program's, which cannot prove that
+/// it is the keeper. A connection that the keeper closed
+/// unanswered, as it does where its places are all taken, and a refusal of the hello in place of
+/// the proof, which `ask` gives as `ConnectionAborted`, say no such thing.
+fn gone(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::PermissionDenied
+    )
+}
+
+/// The end of the session in the folder `process`, whose keeper seems gone (`error`, as [`gone`]
+/// takes it): done where the folder holds no record of the tree, and otherwise an error that names
+/// the record (the module doc).
+fn ended_without_keeper(process: &str, error: &io::Error) -> io::Result<()> {
+    match fs::symlink_metadata(Path::new(process).join(TREE)) {
+        Err(missing) if missing.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(unread) => Err(unread),
+        Ok(_) => Err(io::Error::other(format!(
+            "no keeper of the session answered ({error}), and {TREE} is left in its folder: a process of its tree may still run, which the daemon ends at its next start once the keeper is gone"
+        ))),
+    }
+}
+
+/// Whether the keeper's process `id` ended, as Windows tells it (the module doc). On Linux and
+/// macOS a port that refuses says that no keeper listens, and nothing more is asked.
+fn keeper_ended(id: u32) -> bool {
+    #[cfg(windows)]
+    {
+        windows::ended(id)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = id;
+        true
+    }
+}
+
+/// The process checks of Windows, which the standard library does not give.
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "OpenProcess and WaitForSingleObject, by which Windows tells whether the process of an id ended"
+)]
+mod windows {
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+
+    use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+
+    /// Whether the process `id` ended: no process holds the id, or the one that holds it ended.
+    /// Any process that holds it and runs, the keeper or another to which Windows gave its id, and
+    /// one that cannot be opened for another cause, is taken for one that runs.
+    pub(super) fn ended(id: u32) -> bool {
+        if id == 0 {
+            return false;
+        }
+        // SAFETY: the call takes numbers and gives a handle or null.
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, id) };
+        if handle.is_null() {
+            let error = std::io::Error::last_os_error();
+            return error.raw_os_error() == i32::try_from(ERROR_INVALID_PARAMETER).ok();
+        }
+        // SAFETY: the handle is open and nothing else owns it, so it is closed once.
+        let process = unsafe { OwnedHandle::from_raw_handle(handle) };
+        // SAFETY: the handle is open, with the right to wait for the process.
+        let waited = unsafe { WaitForSingleObject(process.as_raw_handle(), 0) };
+        waited == WAIT_OBJECT_0
+    }
+}
+
+/// Gives the lines of the stream's file in the folder `process` from byte `from` to its end.
+fn replay(process: &str, from: u64, lines: &dyn Lines) -> io::Result<()> {
+    let mut file = File::open(Path::new(process).join(STREAM))?;
+    file.seek(SeekFrom::Start(from))?;
+    let mut reader = BufReader::new(file);
+    let mut at = from;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = reader.by_ref().read_until(b'\n', &mut line)?;
+        if read == 0 {
+            return Ok(());
+        }
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        }
+        lines.line(at, &line);
+        at += u64::try_from(read).map_err(io::Error::other)?;
+    }
+}
+
+/// How long a follower waits, in milliseconds by the daemon's clock, before it asks again a keeper
+/// that closed its ask unanswered.
+pub const AGAIN_PACE: u64 = 200;
+
+/// How long, in milliseconds by the daemon's clock, a follower asks again a keeper that closes its
+/// asks unanswered, before it gives up.
+pub const AGAIN_MOST: u64 = 60_000;
+
+/// Whether `error`, of an ask of a keeper, is a connection closed unanswered: the keeper runs, and
+/// had no place for the ask.
+fn unanswered(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset
+    )
+}
+
+/// The connection of `ask` to the keeper at `reach`, asked again after each pause of
+/// [`AGAIN_PACE`] by `clock` while the keeper closes it unanswered, until `most` milliseconds have
+/// passed by `clock` or it was asked as many times as `most` holds paces.
+fn asked_again(
+    clock: &dyn Clock,
+    most: u64,
+    reach: &Reach,
+    ask: &Ask,
+) -> io::Result<BufReader<TcpStream>> {
+    let first = clock.now();
+    let asks = (most / AGAIN_PACE).max(1);
+    let mut asked = 0;
+    loop {
+        let error = match keeper::ask(reach, ask) {
+            Err(error) if unanswered(&error) => error,
+            answered => return answered,
+        };
+        asked += 1;
+        let passed = clock.now().since(first).map_or(0, Duration::as_millis);
+        if asked >= asks || passed >= most {
+            return Err(error);
+        }
+        paused(clock, AGAIN_PACE);
+    }
+}
+
+/// Waits until `clock` reads `millis` milliseconds after it read as the pause began, reading it
+/// again after at most [`PACE_LOOK`] milliseconds of real time each: the pause is counted by the
+/// daemon's clock, which a test moves by hand. A clock set back ends the pause; the count of the
+/// asks of [`asked_again`] bounds them then.
+fn paused(clock: &dyn Clock, millis: u64) {
+    let from = clock.now();
+    let (_open, look) = mpsc::channel::<()>();
+    loop {
+        let Some(passed) = clock.now().since(from).map(Duration::as_millis) else {
+            return;
+        };
+        if passed >= millis {
+            return;
+        }
+        let wait = (millis - passed).min(PACE_LOOK);
+        let _ = look.recv_timeout(std::time::Duration::from_millis(wait));
+    }
+}
+
+/// The answer of a keeper to one ask, which ends at the first thing that it tells, within
+/// [`ANSWER_WAIT`].
+fn answered(reach: &Reach, ask: &Ask) -> io::Result<Tell> {
+    let mut connection = keeper::ask(reach, ask)?;
+    connection.get_ref().set_read_timeout(Some(ANSWER_WAIT))?;
+    match read_tell(&mut connection)? {
+        Some((Tell::Refused { why }, _)) => Err(io::Error::other(why)),
+        Some((tell, _)) => Ok(tell),
+        None => Err(io::Error::other(
+            "the keeper closed the connection unanswered",
+        )),
+    }
+}
+
+/// The answer of the program of `command` on its standard output, which it pipes: at most
+/// [`VERSION_MOST`] bytes, read on a thread of its own to the end of the output within `wait`. A
+/// program that still runs once it answered, or once the wait passed, is killed, and waited for
+/// in both cases.
+fn answer_of(mut command: Command, wait: std::time::Duration) -> io::Result<Vec<u8>> {
+    let mut child = command.spawn()?;
+    let (tell, told) = mpsc::channel();
+    let reader = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("the answer of the program could not be read"))
+        .and_then(|output| {
+            std::thread::Builder::new().spawn(move || {
+                let mut bytes = Vec::new();
+                let read = output.take(VERSION_MOST).read_to_end(&mut bytes);
+                let _ = tell.send(read.map(|_| bytes));
+            })
+        });
+    let answer = reader.and_then(|_| {
+        told.recv_timeout(wait).unwrap_or_else(|_| {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("the program gave no answer within {} ms", wait.as_millis()),
+            ))
+        })
+    });
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    answer
+}
+
+impl Spawn for KeeperSpawn {
+    fn version(&self, program: &Path, env: &EnvPlan) -> io::Result<Option<String>> {
+        let mut command = Command::new(program);
+        command
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        env.apply(&mut command);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt as _;
+            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
+        let answer = answer_of(command, self.answer_wait)?;
+        let text = String::from_utf8_lossy(&answer);
+        // The word of the answer that reads as a version, wherever the program puts its name.
+        Ok(text
+            .split_whitespace()
+            .find(|word| word.starts_with(|first: char| first.is_ascii_digit()))
+            .map(str::to_owned))
+    }
+
+    fn start(&self, plan: &Plan, lines: Arc<dyn Lines>) -> io::Result<String> {
+        let process = plan.folder.to_str().map(str::to_owned).ok_or_else(|| {
+            io::Error::other("the session's folder is no text, which its reach must be")
+        })?;
+        let (remove, set) = plan.env.handed()?;
+        let mut spec = KeepSpec {
+            program: plan.program.clone(),
+            args: plan.args.clone(),
+            remove,
+            set,
+            dir: plan.dir.clone(),
+            folder: plan.folder.clone(),
+        };
+        let started = self.keeper(&spec);
+        for (_, value) in &mut spec.set {
+            let mut bytes = std::mem::take(value).into_bytes();
+            bytes.fill(0);
+            std::hint::black_box(&bytes);
+        }
+        let (reach, mut child) = started?;
+        let followed = follow(self, &process, &reach, 0, lines);
+        if followed.is_err() && !matches!(answered(&reach, &Ask::End), Ok(Tell::Ended { .. })) {
+            // A session that is not followed is ended, and its keeper killed where it did not end
+            // it: on Linux and macOS a tree that its killed keeper left is in its record (T172).
+            let _ = child.kill();
+        }
+        reaped(child);
+        followed.map(|()| process)
+    }
+
+    fn send(&self, process: &str, line: &str) -> io::Result<()> {
+        let reach = reach_of(process)?;
+        match answered(
+            &reach,
+            &Ask::Send {
+                line: line.to_owned(),
+            },
+        )? {
+            Tell::Sent => Ok(()),
+            other => Err(io::Error::other(format!(
+                "the keeper answered a line with {other:?}"
+            ))),
+        }
+    }
+
+    fn end(&self, process: &str) -> io::Result<()> {
+        match reach_of(process).and_then(|reach| answered(&reach, &Ask::End)) {
+            Ok(Tell::Ended { .. }) => Ok(()),
+            Ok(other) => Err(io::Error::other(format!(
+                "the keeper answered an end with {other:?}"
+            ))),
+            Err(error) if gone(&error) => ended_without_keeper(process, &error),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn attach(&self, process: &str, from: u64, lines: Arc<dyn Lines>) -> io::Result<()> {
+        let (error, keeper) = match reach_of(process) {
+            Ok(reach) => match follow(self, process, &reach, from, Arc::clone(&lines)) {
+                Ok(()) => return Ok(()),
+                Err(error) => (error, Some(reach.keeper)),
+            },
+            Err(error) => (error, None),
+        };
+        // A keeper that runs and did not answer, such as one whose places are all taken, and on
+        // Windows one whose port refuses while its process runs (the module doc).
+        if !gone(&error) || keeper.is_some_and(|id| !keeper_ended(id)) {
+            return Err(error);
+        }
+        replay(process, from, &*lines)?;
+        Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "the keeper of the session no longer runs",
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use hive_testkit::fake::orphan::runs;
+    use hive_testkit::runner::home::Home;
+    use hive_testkit::runner::process::Deadline;
+
+    use super::answer_of;
+
+    /// The variable that names the file into which the helper below writes its id.
+    const SILENT: &str = "HIVE_LAUNCHED_SPAWN_SILENT";
+
+    /// A program of the test below that writes its id into the file that [`SILENT`] names, and then
+    /// answers nothing and never ends: it waits on a channel whose sender it holds. Without its
+    /// variable it passes at once.
+    #[test]
+    #[ignore = "a helper program that the tests of this module start; it does nothing without its variable"]
+    fn silent() {
+        let Some(file) = std::env::var_os(SILENT) else {
+            return;
+        };
+        std::fs::write(file, std::process::id().to_string()).expect("the id is written");
+        let (_held, wait) = mpsc::channel::<()>();
+        let _ = wait.recv();
+    }
+
+    #[test]
+    fn a_program_that_answers_nothing_within_the_wait_is_killed() {
+        let home = Home::new("launched-spawn-answer").expect("a folder");
+        let file = home.folder().join("silent.id");
+        let mut command =
+            Command::new(std::env::current_exe().expect("the path of the test executable"));
+        command
+            .args([
+                "daemon::launched::spawn::tests::silent",
+                "--exact",
+                "--ignored",
+            ])
+            .env(SILENT, &file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let (tell, told) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tell.send(answer_of(command, Duration::from_secs(5)));
+        });
+        let answer = told.recv_timeout(Duration::from_secs(60)).unwrap_or_else(|_| {
+            panic!("a program that answers nothing held its answer past 60 seconds: look at answer_of in crates/hive/src/daemon/launched/spawn.rs")
+        });
+        assert!(
+            answer
+                .as_ref()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::TimedOut),
+            "{answer:?}"
+        );
+        let id: u32 = std::fs::read_to_string(&file)
+            .expect("the helper wrote its id within the wait")
+            .trim()
+            .parse()
+            .expect("an id");
+        let deadline = Deadline::after(Duration::from_secs(10));
+        let (_open, pause) = mpsc::channel::<()>();
+        while runs(id) != Ok(false) {
+            assert!(
+                !deadline.passed(),
+                "a program that answered nothing within the wait runs on ({id}): look at answer_of in crates/hive/src/daemon/launched/spawn.rs"
+            );
+            let _ = pause.recv_timeout(Duration::from_millis(20));
+        }
+    }
+}
