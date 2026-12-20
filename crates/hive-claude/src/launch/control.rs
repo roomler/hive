@@ -14,12 +14,15 @@
 //! 3. the plan ([`super::plan`]), which refuses what breaks a rule of a launch;
 //! 4. the folder of Anthropic profiles of the session, made for its user alone and holding no
 //!    profile ([`make_anthropic_folder`]), so that no profile of the machine ranks above the login
-//!    of the placement;
+//!    of the placement, and the file of the connectors where the definition gives any, in a folder
+//!    of the session's for its user alone ([`render::write_connectors`]);
 //! 5. the version of the program, asked with the environment of the plan, which must be the
 //!    token's: another is refused with [`ControlError::Untested`] before any process of the session
 //!    starts;
-//! 6. the process, and the brief as its first prompt under the id that Hive gave it. A brief that
-//!    does not reach the process ends the process.
+//! 6. the process, and the brief as its first prompt under the id that Hive gave it
+//!    ([`render::first_prompt`]). A brief that does not reach the process ends the process.
+//!
+//! A carry-over is a launch with another start ([`crate::carry`]).
 //!
 //! The lines that the session writes go to the stream of the launch ([`super::stream`]), which
 //! turns each into what the sink takes, in the context that the seam [`Observing`] gives. Beside
@@ -80,7 +83,8 @@ use super::profile::{LOCAL, PROJECT, SETTINGS, Settings, Where};
 use super::spawn::{Held, Lines, Spawn};
 use super::stream::{Waiting, Waits};
 use super::{Refused, Start, plan, stream};
-use crate::steer;
+use crate::carry::{Carried, carried};
+use crate::{render, steer};
 
 /// The logins of the placements' accounts: the vault's seam.
 pub trait Logins: Send + Sync {
@@ -211,6 +215,9 @@ impl ClaudeControl {
         )
         .map_err(harness_error)?;
         make_anthropic_folder(&anthropic_folder(&plan.folder)).map_err(harness_error)?;
+        if let Some(config) = &definition.connectors {
+            render::write_connectors(&plan.folder, config).map_err(harness_error)?;
+        }
         let Some(version) = self
             .seams
             .spawn
@@ -241,12 +248,11 @@ impl ClaudeControl {
             .spawn
             .start(&plan, lines)
             .map_err(harness_error)?;
-        if !launch.brief.is_empty() {
-            let brief = steer::prompt(&launch.brief, launch.prompt.as_ref());
-            if let Err(error) = self.seams.spawn.send(&process, &brief) {
-                let _ = self.seams.spawn.end(&process);
-                return Err(harness_error(error));
-            }
+        if let Some(brief) = render::first_prompt(launch)
+            && let Err(error) = self.seams.spawn.send(&process, &brief)
+        {
+            let _ = self.seams.spawn.end(&process);
+            return Err(harness_error(error));
         }
         let held = Held {
             session: plan.session.reported().into_owned(),
@@ -545,26 +551,7 @@ impl Control for ClaudeControl {
     ) -> Result<Launched, ControlError> {
         self.given(tested)?;
         self.able(carry.needs())?;
-        let (launch, start) = match carry {
-            CarryOver::Resume {
-                launch,
-                from,
-                fork: false,
-            } => (launch, Start::Resume(from)),
-            CarryOver::Resume {
-                launch,
-                from,
-                fork: true,
-            } => {
-                let id = id_of(&launch)?;
-                (launch, Start::Fork { from, id })
-            }
-            CarryOver::Fresh { launch, .. } => {
-                let id = id_of(&launch)?;
-                (launch, Start::New(id))
-            }
-            _ => return Err(ControlError::Cannot),
-        };
+        let Carried { launch, start } = carried(carry)?;
         self.start(&launch, &start, tested, sink)
     }
 

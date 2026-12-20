@@ -239,6 +239,11 @@ pub struct Definition {
     /// The ways in which the person's definitions ask the session to do more. No kind of
     /// definition names one yet, so the list is empty in phase 2 but for what a role brings.
     pub widens: Vec<Widening>,
+    /// The MCP configuration of the connectors of the role and the project, as `--mcp-config`
+    /// reads it, where the person defined any: the seam through which B55 gives a launch its
+    /// connectors, chosen at the launch and fixed for the session
+    /// ([`crate::render::write_connectors`]).
+    pub connectors: Option<String>,
 }
 
 /// The widenings that the person's definition asks for. It is made from a [`Definition`] and in
@@ -254,11 +259,15 @@ impl Asked {
         Self::default()
     }
 
-    /// What a definition asks for: its own list, and the agent definition of its role.
+    /// What a definition asks for: its own list, the agent definition of its role, and the MCP
+    /// servers of its connectors.
     pub fn by(definition: &Definition) -> Self {
         let mut asked: BTreeSet<Widening> = definition.widens.iter().copied().collect();
         if definition.role.is_some() {
             asked.insert(Widening::Agents);
+        }
+        if definition.connectors.is_some() {
+            asked.insert(Widening::McpConfig);
         }
         Self { asked }
     }
