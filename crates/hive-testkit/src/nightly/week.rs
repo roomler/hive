@@ -3,10 +3,20 @@
 //! The week is made of the cases of the fake harness ([`crate::fake::claude::case`]), so what the
 //! soak posts is what the harness says in each case the kit knows, and a case that a later block
 //! adds to the fake enters the week with no change here. Each step of the week is ten minutes of the
-//! clock of the stamps from [`FROM_MS`], and each step plays a share of the cases, each as a session
-//! of its own, in a folder of one of [`FOLDERS`] invented projects. A hook carries the time of its
-//! step and a seed drawn from its place in the week, as a shim stamps it, so a week played twice
-//! gives the same events under the same ids.
+//! clock of the stamps from the first time of the week, and each step plays a share of the cases,
+//! each as a session of its own, in a folder of one of [`FOLDERS`] invented projects. A hook carries
+//! the time of its step and a seed drawn from its place in the week, as a shim stamps it, so a week
+//! played twice gives the same events under the same ids.
+//!
+//! # The clock of the week
+//!
+//! [`Week::at`] starts the week at [`FROM_MS`], past every time that the kit plays, for what plays
+//! it into no clock. A real daemon closes a run and folds a group by its own clock, which reads the
+//! time of the system: a week stamped in 2030 lies in its future, so no run of it would close and no
+//! group of it would fold. The soak so asks the daemon for its present, the time of its clock at an
+//! answer of the API, and plays [`Week::ending_at`] a time before that present: the same week, every
+//! hook moved by one span, whose last step ends at that time. The closes and the folds then come at
+//! the ticks of the daemon, and no code of the test reads the clock of the system.
 //!
 //! The scale says how many sessions a step starts. At scale 1 the week is 1,008 steps of one
 //! session, measured to post 8,664 hooks that the store keeps as 12,442 events. The night plays
@@ -35,7 +45,11 @@ pub const DAY: u32 = 24 * 6;
 /// The time between two steps, in milliseconds of the clock of the stamps.
 pub const STEP_MS: i64 = 10 * 60 * 1000;
 
-/// The first time of the week: 2030-01-01T00:00:00.000Z, past every time that the kit plays.
+/// The span of a week, from the start of its first step to the end of its last, in milliseconds.
+pub const SPAN_MS: i64 = STEPS as i64 * STEP_MS;
+
+/// The first time of the week that [`Week::at`] gives: 2030-01-01T00:00:00.000Z, past every time
+/// that the kit plays.
 pub const FROM_MS: i64 = 1_893_456_000_000;
 
 /// How many invented projects the sessions of the week work in.
@@ -76,14 +90,38 @@ pub struct Hook {
 pub struct Week {
     /// How many sessions a step starts.
     pub scale: u32,
+    /// The first time of the week, the start of its first step, in unix milliseconds.
+    pub from_ms: i64,
 }
 
 impl Week {
-    /// The week at `scale`, at least 1.
+    /// The week at `scale`, at least 1, from [`FROM_MS`].
     pub fn at(scale: u32) -> Self {
         Self {
             scale: scale.max(1),
+            from_ms: FROM_MS,
         }
+    }
+
+    /// The same week, moved so that its last step ends at `present_ms`, in unix milliseconds: each
+    /// hook keeps its session, its case, its seed and its input, and its time moves by one span, so
+    /// that every hook of the week lies before `present_ms`.
+    pub fn ending_at(self, present_ms: i64) -> Self {
+        Self {
+            from_ms: present_ms - SPAN_MS,
+            ..self
+        }
+    }
+
+    /// The end of the week's last step, in unix milliseconds: no hook of the week is stamped at it
+    /// or after it.
+    pub fn ends_ms(&self) -> i64 {
+        self.from_ms + SPAN_MS
+    }
+
+    /// The start of the step `step`, in unix milliseconds.
+    pub fn step_from_ms(&self, step: u32) -> i64 {
+        self.from_ms + i64::from(step) * STEP_MS
     }
 
     /// The harness's id of the session `session` of the step `step`.
@@ -118,7 +156,7 @@ impl Week {
                 hooks.push(Hook {
                     session,
                     case,
-                    at_ms: FROM_MS + i64::from(step) * STEP_MS + i64::from(n),
+                    at_ms: self.step_from_ms(step) + i64::from(n),
                     seed,
                     input: fired.input,
                 });
@@ -151,7 +189,7 @@ fn scale_of(named: Option<&str>) -> u32 {
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::{DAY, STEP_MS, STEPS, Week, scale_of};
+    use super::{DAY, FROM_MS, SPAN_MS, STEP_MS, STEPS, Week, scale_of};
     use crate::fake::claude::case::Case;
 
     #[test]
@@ -200,7 +238,7 @@ mod tests {
             let mut sessions = BTreeSet::new();
             for step in 0..DAY {
                 let hooks = week.step(step);
-                let first = super::FROM_MS + i64::from(step) * STEP_MS;
+                let first = FROM_MS + i64::from(step) * STEP_MS;
                 assert!(
                     hooks
                         .iter()
@@ -219,6 +257,57 @@ mod tests {
             Week::at(0),
             Week::at(1),
             "a week has a session a step at least"
+        );
+    }
+
+    #[test]
+    fn a_week_ending_at_a_present_ends_there_and_is_the_same_week_moved() {
+        // An invented present, on the first day of 2027.
+        let present = 1_798_800_000_000 + 12_345;
+        let (first, moved) = (Week::at(2), Week::at(2).ending_at(present));
+        assert_eq!(moved.ends_ms(), present, "the week ends at the present");
+        assert_eq!(moved.from_ms, present - SPAN_MS);
+        assert_eq!(
+            first.ends_ms(),
+            FROM_MS + SPAN_MS,
+            "an unmoved week ends a week after 2030"
+        );
+        let shift = moved.from_ms - FROM_MS;
+        let mut last = i64::MIN;
+        for step in 0..STEPS {
+            let (hooks, moved_hooks) = (first.step(step), moved.step(step));
+            assert_eq!(hooks.len(), moved_hooks.len(), "the step {step}");
+            for (hook, moved_hook) in hooks.into_iter().zip(moved_hooks) {
+                assert_eq!(
+                    moved_hook.at_ms,
+                    hook.at_ms + shift,
+                    "a hook moves by one span"
+                );
+                assert!(moved_hook.at_ms < present, "a hook lies before the present");
+                last = last.max(moved_hook.at_ms);
+                assert_eq!(
+                    super::Hook {
+                        at_ms: hook.at_ms,
+                        ..moved_hook
+                    },
+                    hook,
+                    "a hook keeps its session, its case, its seed and its input"
+                );
+            }
+        }
+        assert!(
+            last >= present - STEP_MS,
+            "the last hook lies in the last ten minutes before the present: {last}"
+        );
+        assert_eq!(
+            Week::at(2).ending_at(present),
+            moved,
+            "the same seed gives the same week"
+        );
+        assert_eq!(
+            moved.ending_at(FROM_MS + SPAN_MS),
+            first,
+            "a week moved back is the week"
         );
     }
 
