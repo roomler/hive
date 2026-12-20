@@ -44,7 +44,7 @@ const HARNESS_ROLE: &str = "HIVE_LAUNCHED_TREE_HARNESS";
 const HARNESS_HELPER: &str = "tree::harness";
 
 /// The harness's id of the session that the harness plays.
-const SESSION: &str = "orchard-session";
+pub(crate) const SESSION: &str = "orchard-session";
 
 /// What the keeper says before the id of the harness's process.
 const HARNESS: &str = "the harness runs as ";
@@ -54,7 +54,7 @@ const HARNESS: &str = "the harness runs as ";
 const ENDED: &str = "the tree ended: ";
 
 /// The bound of each wait of a test: a line of the keeper, an orphan, the end of a process.
-const WAIT: Duration = Duration::from_secs(60);
+pub(crate) const WAIT: Duration = Duration::from_secs(60);
 
 /// The grace of the end in the keeper of the tests, in milliseconds.
 const GRACE: u64 = 2_000;
@@ -377,7 +377,7 @@ impl Drop for Keeper {
 }
 
 /// The folder of a harness installed under `home`, whose session plays these steps.
-fn installed(home: &Home, steps: Vec<Step>) -> PathBuf {
+pub(crate) fn installed(home: &Home, steps: Vec<Step>) -> PathBuf {
     let kit = hive_testkit::fake::args::program().unwrap_or_else(|why| panic!("{why:?}"));
     let folder = Folder::new(home.folder().join("harness"), kit)
         .unwrap_or_else(|error| panic!("the installed harness of the test: {error}"));
@@ -429,7 +429,7 @@ fn steps(new_session: bool, waits: bool) -> Vec<Step> {
 }
 
 /// The id of the one orphan of the harness, once its file is written.
-fn the_orphan(orphans: &Orphans) -> u32 {
+pub(crate) fn the_orphan(orphans: &Orphans) -> u32 {
     let deadline = Deadline::after(WAIT);
     let (_open, pause) = mpsc::channel::<()>();
     loop {
@@ -448,7 +448,7 @@ fn the_orphan(orphans: &Orphans) -> u32 {
 /// Whether the process `id` has ended: at the first look on Windows and Linux, where the end gave
 /// back once none of the tree runs, and within [`WAIT`] on macOS, where the system ends the group
 /// as it delivers the signal.
-fn gone(id: u32) -> bool {
+pub(crate) fn gone(id: u32) -> bool {
     let deadline = Deadline::after(if cfg!(target_os = "macos") {
         WAIT
     } else {
@@ -467,7 +467,7 @@ fn gone(id: u32) -> bool {
 }
 
 /// Whether the process `id` has ended within [`WAIT`].
-fn gone_within(id: u32) -> bool {
+pub(crate) fn gone_within(id: u32) -> bool {
     let deadline = Deadline::after(WAIT);
     let (_open, pause) = mpsc::channel::<()>();
     loop {
