@@ -16,6 +16,8 @@ use crate::log::fold::{
 use crate::log::follow::{Followers, Refolding, refolded_as_followed};
 use crate::projections::tree::decisions::Decisions;
 
+mod cut;
+
 /// Where the fold of the tree is made.
 const FOLD: &str = "crates/hive-store/src/projections/tree/fold.rs";
 
