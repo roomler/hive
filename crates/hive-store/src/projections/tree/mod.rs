@@ -994,14 +994,16 @@ impl Tree {
         };
         let wanted = self.wants_of(id);
         let before = self.session_starts.get(&id).cloned();
-        // The places that the start leaves and comes to, as they are shown before it: a start
-        // touches the sessions of a place only where it changes how the place shows.
-        let places: Vec<(WorkspaceId, Option<Place>)> = before
-            .iter()
-            .map(|(_, before)| before.placement.workspace())
-            .chain([data.workspace])
-            .map(|workspace| (workspace, self.places.place(workspace)))
-            .collect();
+        // The places take every start of the log, also one that another start of the session
+        // stands before, so what they keep is the log's whatever order the starts came in and
+        // whatever folded between them. A start touches the sessions of a place only where it
+        // changes how the place shows. A session that Hive met names no folder of its own, so its
+        // start counts for no place.
+        let shown = self.places.place(data.workspace);
+        if !met {
+            self.places.start(data.workspace, event.at, id);
+        }
+        let moved = self.places.place(data.workspace) != shown;
         let stands = match &before {
             None => true,
             Some((held, kept)) => match (kept.met, met) {
@@ -1011,12 +1013,14 @@ impl Tree {
             },
         };
         if !stands {
+            if moved {
+                self.touch_place(data.workspace, dirty);
+            }
             return;
         }
         self.session_starts.insert(id, (said, start));
         if let Some(((at, _), before)) = &before {
             let workspace = before.placement.workspace();
-            self.places.drop_start(workspace, *at, id);
             let placed = self
                 .placed
                 .get(&id)
@@ -1045,12 +1049,9 @@ impl Tree {
             dirty.agents.insert(before.agent);
         }
         self.own.entry(agent).or_default().insert((event.at, id));
-        self.places.start(data.workspace, event.at, id);
         self.named_at.entry(data.workspace).or_default().insert(id);
-        for (workspace, shown) in places {
-            if self.places.place(workspace) != shown {
-                self.touch_place(workspace, dirty);
-            }
+        if moved {
+            self.touch_place(data.workspace, dirty);
         }
         if let Some(harness_id) = &data.harness_id {
             self.by_harness

@@ -10,10 +10,10 @@ use hive_testkit::golden::format::GoldenLog;
 
 use super::*;
 use crate::log::fold::{
-    FoldedRead as _, FoldedWrite as _, Folding, Group, Key, Mark, MemoryFolds, Narrow, Order,
+    EVERY_MS, FoldedRead as _, FoldedWrite, Folding, Group, Key, Mark, MemoryFolds, Narrow, Order,
     Parted as _, Place as Spot, Row,
 };
-use crate::log::follow::Followers;
+use crate::log::follow::{Followers, Refolding, refolded_as_followed};
 use crate::projections::tree::decisions::Decisions;
 
 /// Where the fold of the tree is made.
@@ -2176,4 +2176,157 @@ fn a_session_whose_piece_holds_an_agent_that_parts_left_to_does_not_fold() {
         let what = format!("an agent beside an agent by hand that a turn joins, hub {hub},");
         days(daily_beside_an_agent_by_hand, 1, hub, &what);
     }
+}
+
+/// What differs between the three kept up and the three rebuilt from the whole log, as a hub
+/// takes the log in batches of 1, 3 and 64 with a fold after each, beside the rebuild of a start
+/// (`refolded_as_followed`): one line for each size of batch at which they differ.
+fn restarts(texts: &[String]) -> Vec<String> {
+    let answers = |_: &Followers, _: &Group| Ok(Vec::new());
+    let refolding = Refolding {
+        folding: Folding::new(hold(), Duration::from_millis(EVERY_MS).expect("a duration")),
+        mark: mark(),
+        families: &[],
+        answers: &answers,
+    };
+    let mut unequal = Vec::new();
+    for batch in [1, 3, 64] {
+        let mut log = store();
+        let rows: [&mut dyn FoldedWrite; 2] =
+            [&mut MemoryFolds::default(), &mut MemoryFolds::default()];
+        let size = NonZeroUsize::new(batch).expect("not zero");
+        if let Err(differs) =
+            refolded_as_followed(&mut log, rows, || followers(true), texts, size, &refolding)
+        {
+            unequal.push(format!("batches of {batch}: {differs}"));
+        }
+    }
+    unequal
+}
+
+/// Three sessions start in one second at one workspace and end, beside a session that works each
+/// day, and a late turn of one of them brings its group back after the fold, each of the three in
+/// turn. The places keep the earliest start that the log names at the workspace, which no fold
+/// and no session that comes back moves, so whichever came back, a restart over the log in
+/// batches of 1, 3 and 64 gives the projections kept up, and the answers are those of projections
+/// that never fold.
+#[test]
+fn equal_starts_at_one_workspace_keep_one_start_whichever_session_comes_back() {
+    for late in 0..3 {
+        let mut log = Log::new();
+        let (first, other) = (workspace(1), workspace(2));
+        log.record(0, first, ("/home/a/one", "/srv/one"));
+        log.record(0, other, ("/home/a/two", "/srv/one"));
+        let ended: Vec<Ids> = ["one", "two", "three"]
+            .into_iter()
+            .map(|name| log.by_hand_in(10, name, first))
+            .collect();
+        for ids in &ended {
+            log.turn(11, *ids);
+            log.end(12, *ids, EndCause::Closed {}, Source::Hook);
+            log.run_ended(12 + 3600, ids.0, RunOutcome::Closed);
+        }
+        let stays = log.by_hand_in(20, "stays", other);
+        let world = World::of(&log.texts);
+        let (mut folds, mut never) = (Daemon::new(true), Daemon::new(false));
+        take_both(&log, 0, &mut folds, &mut never);
+        for day in 2..=5 {
+            let from = log.texts.len();
+            log.turn(day * DAY, stays);
+            take_both(&log, from, &mut folds, &mut never);
+            folds.fold(time(day * DAY), hold());
+        }
+        assert_eq!(
+            folds.folded, 3,
+            "the three ended past the hold and folded: {FOLD}"
+        );
+        let from = log.texts.len();
+        log.turn(6 * DAY, ended[late]);
+        take_both(&log, from, &mut folds, &mut never);
+        assert_eq!(
+            folds.back, 1,
+            "the late turn brought its group back: {FOLD}"
+        );
+        same(&folds, &never, &world, time(6 * DAY), "after a late turn");
+        assert_eq!(
+            of(&folds.followers)
+                .0
+                .place(other)
+                .map(|place| place.workspace),
+            Some(first),
+            "the place shows by the earliest start: {FOLD}"
+        );
+        assert_eq!(
+            restarts(&log.texts),
+            Vec::<String>::new(),
+            "a late turn of session {late} of three that started in one second: {FOLD}"
+        );
+    }
+}
+
+/// A session of a run that Hive made starts at one workspace of a place, ends and folds; a start
+/// of it that is earlier, at a workspace of another place, comes late and stands in place of the
+/// first. Neither states an id of the harness, so each is an event of its own, where a start that
+/// states the id of another would be that event again and take its place in the log. Both starts
+/// count for their workspaces, whatever folded between them, so the place of the first still shows
+/// by it, before a later session of the place, as in projections that never fold and in a restart
+/// over the log in batches of 1, 3 and 64.
+#[test]
+fn a_late_earlier_start_of_a_folded_session_leaves_its_first_start_counted() {
+    let mut log = Log::new();
+    let (elsewhere, first, other) = (workspace(1), workspace(2), workspace(3));
+    log.record(0, elsewhere, ("/home/a/one", "/srv/one"));
+    log.record(0, first, ("/home/a/two", "/srv/two"));
+    log.record(0, other, ("/home/a/three", "/srv/two"));
+    let moved = (run_id(1), agent_id(1), session_id(1));
+    log.run(20, moved.0, "moved");
+    log.agent(20, (moved.0, moved.1), None, "root", Hosting::OwnSession);
+    let started = session::Started {
+        harness: log.harness.clone(),
+        workspace: first,
+        harness_id: None,
+    };
+    let envelope = (moved.0, Some(moved.1), Some(moved.2));
+    log.push(20, envelope, None, started.into());
+    log.turn(21, moved);
+    log.end(22, moved, EndCause::Closed {}, Source::Hook);
+    log.run_ended(22 + 3600, moved.0, RunOutcome::Closed);
+    let stays = log.by_hand_in(30, "stays", other);
+    let world = World::of(&log.texts);
+    let (mut folds, mut never) = (Daemon::new(true), Daemon::new(false));
+    take_both(&log, 0, &mut folds, &mut never);
+    let from = log.texts.len();
+    log.turn(2 * DAY, stays);
+    take_both(&log, from, &mut folds, &mut never);
+    assert_eq!(folds.fold(time(2 * DAY), hold()), [moved.0]);
+
+    let from = log.texts.len();
+    // The session of the tests starts at the workspace `elsewhere`.
+    log.session(10, (moved.0, moved.1), moved.2);
+    log.turn(2 * DAY + 10, stays);
+    take_both(&log, from, &mut folds, &mut never);
+    assert!(
+        folds.followers.holds(&Key::Session(moved.2)),
+        "the late start brought its group back: {FOLD}"
+    );
+    same(
+        &folds,
+        &never,
+        &world,
+        time(2 * DAY + 10),
+        "after a late start",
+    );
+    assert_eq!(
+        of(&folds.followers)
+            .0
+            .place(other)
+            .map(|place| place.workspace),
+        Some(first),
+        "the place shows by the first start of the session, which an earlier one replaced: {FOLD}"
+    );
+    assert_eq!(
+        restarts(&log.texts),
+        Vec::<String>::new(),
+        "a late earlier start of a folded session: {FOLD}"
+    );
 }

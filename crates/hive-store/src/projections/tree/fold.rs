@@ -91,8 +91,9 @@
 //! and nothing of another, but for these, each of which is kept or brought back:
 //!
 //! - **The place of a workspace** is shown by the earliest start of a session in it. The places
-//!   keep the earliest start of the sessions that folded at each workspace
-//!   ([`super::places::Places::fold_start`]), so a place shows as before. Kept: one start for each
+//!   keep the earliest start that the log names at each workspace
+//!   ([`super::places::Places::start`]), which no fold takes back, so a place shows as before,
+//!   and a session that comes back leaves what a rebuild holds. Kept: one start for each
 //!   workspace, which is the world.
 //! - **The session of an id of a harness** ([`Tree::session_of`]) is the first to start of the
 //!   sessions that state it, and a lineage joins a session to such a session, or waits on one.
@@ -827,7 +828,6 @@ impl Tree {
         }
         if let Some(((at, _), start)) = self.session_starts.remove(&session) {
             let workspace = start.placement.workspace();
-            self.places.fold_start(workspace, at, session);
             drop_from(&mut self.named_at, workspace, &session);
             drop_from(&mut self.own, start.agent, &(at, session));
             if let Some(harness_id) = start.harness_id
