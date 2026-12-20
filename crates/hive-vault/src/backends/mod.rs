@@ -28,6 +28,7 @@
 
 pub mod contract;
 pub mod file;
+pub mod system;
 
 #[cfg(test)]
 mod memory;
@@ -176,13 +177,15 @@ impl Backends {
     /// answers and in the encrypted file where none does. It is never a plain file.
     ///
     /// The store of the system is asked first and the encrypted file next, and the first that holds
-    /// the entry gives it. A store that fails, or would ask the person, is the answer, and no key is
-    /// made in place of one that was not read. Where no store holds the entry, a key of
-    /// [`MATCHER_KEY`] random bytes from `keys` is made in the store of [`Backends::default_kind`]
-    /// when `make` says so, which the vault says only where it holds no fingerprints yet, so that a
-    /// lost key is said and never replaced by one under which no fingerprint matches; where `make`
-    /// does not, the answer is [`BackendError::Missing`]. A key is made by the one writer of the
-    /// vault, under the lock of its folder.
+    /// the entry gives it. A store that fails, at the opening or at the call, or would ask the
+    /// person, is the answer, and no key is made in place of one that was not read: only a store of
+    /// the system that the opening found missing ([`BackendError::Unavailable`]) is passed over.
+    /// Where no store holds the entry, a key of [`MATCHER_KEY`] random bytes from `keys` is made in
+    /// the store of [`Backends::default_kind`] when `make` says so, which the vault says only where
+    /// it holds no fingerprints yet, so that a lost key is said and never replaced by one under
+    /// which no fingerprint matches; where `make` does not, the answer is
+    /// [`BackendError::Missing`]. A key is made by the one writer of the vault, under the lock of
+    /// its folder.
     ///
     /// The matcher reads it with `key.expose(|bytes| <[u8; MATCHER_KEY]>::try_from(bytes))`.
     pub fn matcher_key(
@@ -192,12 +195,12 @@ impl Backends {
         make: bool,
     ) -> Result<Secret, BackendError> {
         let entry = EntryName::matcher(vault);
-        let stores = self
-            .system
-            .as_deref()
-            .into_iter()
-            .chain([self.file.as_ref()]);
-        for store in stores {
+        let system = match &self.system {
+            Ok(store) => Some(store.as_ref()),
+            Err(BackendError::Unavailable(_)) => None,
+            Err(error) => return Err(error.clone()),
+        };
+        for store in system.into_iter().chain([self.file.as_ref()]) {
             match store.get(&entry) {
                 Ok(key) if key.len() == MATCHER_KEY => return Ok(key),
                 Ok(_) => {
@@ -224,16 +227,21 @@ impl Backends {
         Ok(key)
     }
 
-    /// The backend of a new handle where the person names none: the store of the system where one
-    /// answers, and the encrypted file where none does.
+    /// The backend of a new handle where the person names none: the store of the system, and the
+    /// encrypted file only where the opening said that no store of the system answers
+    /// ([`BackendError::Unavailable`]). A store that refused at the opening is still the store of
+    /// the node, so its refusal is the answer of every call to it, and the vault never takes the
+    /// file in its place.
     pub fn default_kind(&self) -> BackendKind {
-        if self.system.is_ok() {
-            BackendKind::System
-        } else {
-            BackendKind::File
+        match self.system {
+            Err(BackendError::Unavailable(_)) => BackendKind::File,
+            Ok(_) | Err(_) => BackendKind::System,
         }
     }
 }
+
+#[cfg(test)]
+mod scan;
 
 #[cfg(test)]
 mod tests;
