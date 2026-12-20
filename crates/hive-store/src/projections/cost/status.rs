@@ -20,7 +20,7 @@
 //! - **its model** is that of the latest reading that states one, the model of that line;
 //! - **its cache and its context**: [`Cost::cache`] and [`Cost::context`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hive_core::cost::Money;
 use hive_core::event::session::StatusRead;
@@ -75,6 +75,15 @@ impl Cost {
             .keys()
             .copied()
             .filter(|session| !self.has_requests(*session))
+    }
+
+    /// Of `sessions`, those that [`Cost::sessions_by_status`] gives, in its order.
+    pub(crate) fn sessions_by_status_of<'s>(
+        &'s self,
+        sessions: &'s BTreeSet<SessionId>,
+    ) -> impl Iterator<Item = SessionId> + 's {
+        (sessions.iter().copied())
+            .filter(|session| self.readings.contains_key(session) && !self.has_requests(*session))
     }
 
     /// The latest fact of a kind that the readings of a session with no requests of its own
