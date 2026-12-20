@@ -16,9 +16,10 @@ use hive_core::id::{AgentId, RunId, SessionId, TurnId};
 use hive_core::needs::{Answer, NeedsYouKind, RaisedItem};
 use hive_core::time::Timestamp;
 
-/// The number of an item, as the person types it: its place among every item that the inbox
-/// holds, by the time it was raised and then by its id, from 1. It does not depend on the order in
-/// which events came, and it does not move while the clock runs. Only an item raised earlier that
+/// The number of an item, as the person types it: its place among every item raised, by the time
+/// it was raised and then by its id, from 1. The inbox keeps that place for every item, also once
+/// the fold has forgotten the rest of it. It does not depend on the order in which events came,
+/// and it does not move while the clock runs or as a group folds. Only an item raised earlier that
 /// arrives late moves the numbers after it, and a client therefore answers by id, never by number.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Number(pub u32);

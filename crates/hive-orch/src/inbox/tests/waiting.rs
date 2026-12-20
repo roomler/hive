@@ -1,0 +1,271 @@
+//! The index of what waits gives the answers of the walk over every item: generated logs that mix
+//! requests with and without the harness's id, calls, decisions, turns, ends of sessions, raises,
+//! answers, expiries, withdrawals and deferrals are read through the index and through the walk
+//! that the inbox made before it, and both give the same items that wait, the same requests that
+//! wait for an item, the same raises, the same things due and the same next deadline.
+
+use hive_core::event::EventId;
+use hive_core::needs::NeedsYouKind;
+use hive_core::time::Timestamp;
+use serde_json::{Value, json};
+
+use super::super::due::{Due, cause, due, next};
+use super::super::item::{Entry, Outcome, State};
+use super::super::record::Inbox;
+use super::super::source::{done, permissions};
+use super::*;
+
+/// A generator of numbers that is the same on every run: no randomness of the system.
+struct Draws(u64);
+
+impl Draws {
+    /// A number below `below`.
+    fn below(&mut self, below: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) % below
+    }
+
+    /// One of `among`.
+    fn of<T: Copy>(&mut self, among: &[T]) -> T {
+        let place = usize::try_from(self.below(u64::try_from(among.len()).unwrap())).unwrap();
+        among[place]
+    }
+}
+
+/// The sessions of a generated log, and the turns, each of one session.
+const SESSIONS: u8 = 4;
+const TURNS: u8 = 12;
+const ITEMS: u8 = 40;
+
+fn session_of(turn: u8) -> u8 {
+    (turn - 1) % SESSIONS + 1
+}
+
+/// A log of `events` events of every kind that the inbox reads, one a minute, with the ids of
+/// its requests and of its events.
+fn generated(seed: u64, events: i64) -> (Vec<String>, Vec<EventId>) {
+    let mut draw = Draws(seed);
+    let (mut log, mut requests, mut causes) = (Vec::new(), Vec::new(), Vec::new());
+    let mut seen = std::collections::BTreeSet::new();
+    let calls = ["c1", "c2", "c3", "c4", "c5", "c6"];
+    let tools = ["Bash", "Read"];
+    for minute in 1..=events {
+        let t = u8::try_from(draw.below(u64::from(TURNS)) + 1).unwrap();
+        let s = session_of(t);
+        let n = u8::try_from(draw.below(u64::from(ITEMS)) + 1).unwrap();
+        let call = if draw.below(3) == 0 {
+            None
+        } else {
+            Some(draw.of(&calls))
+        };
+        let text = match draw.below(16) {
+            0 => turn_started(minute, (s, t)),
+            1 | 2 => called(minute, 1, (s, t), call, draw.of(&tools)),
+            3 | 4 => requested(minute, 1, (s, t), call, draw.of(&tools)),
+            5 | 6 => decided(minute, 1, (s, t), call, draw.of(&["allow", "deny"])),
+            7..=9 => {
+                let place = draw.of(&[At::Installation, At::Session(s), At::Turn(s, t)]);
+                // A failure sits at the session that crashed.
+                let (place, kind) = match (draw.below(4), requests.last()) {
+                    (0, Some(request)) => {
+                        (place, json!({"kind": "permission", "request": request}))
+                    }
+                    (1, _) => (place, json!({"kind": "done"})),
+                    (2, _) => (
+                        At::Session(s),
+                        json!({"kind": "failure", "cause": {"kind": "crashed"}}),
+                    ),
+                    _ => (place, question()),
+                };
+                let later = i64::try_from(draw.below(20)).unwrap();
+                let deadline = (draw.below(2) == 0).then_some(minute + 1 + later);
+                raised(minute, n, place, kind, deadline)
+            }
+            10 => answered(
+                minute,
+                n,
+                if draw.below(2) == 0 { person() } else { rule() },
+                0,
+            ),
+            11 => expired(minute, n),
+            12 => {
+                let cause = causes.last().copied().unwrap_or_else(|| event_id(0, 1));
+                withdrawn(minute, n, cause)
+            }
+            13 => deferred(minute, n, minute + 10, 1),
+            14 => turn_ended(minute, (s, t)),
+            _ => {
+                if draw.below(3) == 0 {
+                    session_ended(minute, s)
+                } else {
+                    launched(minute, s)
+                }
+            }
+        };
+        // An id derived from the harness's id of a call comes once: a second is a turn that starts.
+        let id: EventId =
+            serde_json::from_value(serde_json::from_str::<Value>(&text).unwrap()["id"].clone())
+                .unwrap();
+        let text = if seen.insert(id) {
+            text
+        } else {
+            turn_started(minute, (s, t))
+        };
+        if text.contains(r#""kind":"permission.requested""#) {
+            requests.push(id);
+        }
+        let id: Value = serde_json::from_str::<Value>(&text).unwrap()["id"].clone();
+        causes.push(serde_json::from_value(id).unwrap());
+        log.push(text);
+    }
+    (log, requests)
+}
+
+/// The items that wait, as the walk over every item gave them.
+fn waiting_walked(inbox: &Inbox) -> Vec<Entry> {
+    let mut entries = inbox.entries();
+    entries.retain(|entry| entry.state().waits());
+    entries
+}
+
+/// The requests that no item is about and that wait, as the walk over every request gave them.
+fn unasked_walked(inbox: &Inbox, requests: &[EventId]) -> Vec<EventId> {
+    let mut unasked: Vec<(Timestamp, EventId)> = requests
+        .iter()
+        .filter_map(|id| inbox.request(*id))
+        .filter(|request| inbox.items_about(request.event).is_empty())
+        .filter(|request| inbox.outcome(request.event) == Outcome::Pending)
+        .map(|request| (request.at, request.event))
+        .collect();
+    unasked.sort_unstable();
+    unasked.dedup();
+    unasked.into_iter().map(|(_, id)| id).collect()
+}
+
+/// What falls due, as the walk over every item gave it.
+fn due_walked(inbox: &Inbox, now: Timestamp) -> Vec<Due> {
+    waiting_walked(inbox)
+        .iter()
+        .filter_map(|entry| {
+            let item = entry.raised.id;
+            let cause = cause(inbox, entry).filter(|(at, _)| *at <= now);
+            let deadline = entry
+                .raised
+                .deadline
+                .filter(|deadline| *deadline <= now && entry.state() == State::Open);
+            match (cause, deadline) {
+                (Some((at, _)), Some(deadline)) if deadline < at => Some(Due::Expire { item }),
+                (Some((_, cause)), _) => Some(Due::Withdraw { item, cause }),
+                (None, Some(_)) => Some(Due::Expire { item }),
+                (None, None) => None,
+            }
+        })
+        .collect()
+}
+
+/// The next deadline, as the walk over every item gave it.
+fn next_walked(inbox: &Inbox, now: Timestamp) -> Option<Timestamp> {
+    waiting_walked(inbox)
+        .iter()
+        .filter(|entry| entry.state() == State::Open)
+        .filter_map(|entry| entry.raised.deadline)
+        .filter(|deadline| *deadline > now)
+        .min()
+}
+
+/// The sessions done, as the walk over every item gave them.
+fn done_walked(inbox: &Inbox, idles: &Idles) -> Vec<Option<hive_core::id::SessionId>> {
+    let entries = inbox.entries();
+    idles
+        .0
+        .iter()
+        .filter(|idle| inbox.launched(idle.session))
+        .filter(|idle| {
+            !entries.iter().any(|entry| {
+                matches!(entry.raised.kind, NeedsYouKind::Done {})
+                    && entry.session == Some(idle.session)
+                    && entry.raised_at >= idle.ended_at
+            })
+        })
+        .map(|idle| Some(idle.session))
+        .collect()
+}
+
+/// Every answer of the inbox, read through the index and through the walk, at every `now` of the
+/// log: equal, over logs of many seeds and of each length up to the whole.
+#[test]
+fn the_index_of_what_waits_gives_the_answers_of_the_walk_over_every_item() {
+    let mut waited = (0, 0, 0, 0);
+    for seed in 0..40 {
+        let (log, requests) = generated(seed, 160);
+        for length in [20, 60, 100, 160] {
+            let inbox = inbox_of(&log[..length]);
+            let waiting = inbox.waiting();
+            assert_eq!(
+                waiting,
+                waiting_walked(&inbox),
+                "seed {seed}, {length} events"
+            );
+            let unasked: Vec<EventId> = inbox.unasked().iter().map(|asked| asked.event).collect();
+            assert_eq!(
+                unasked,
+                unasked_walked(&inbox, &requests),
+                "seed {seed}, {length} events"
+            );
+            assert_eq!(
+                permissions(&inbox).len(),
+                unasked.len(),
+                "a raise for each request that waits"
+            );
+            let idles = Idles((1..=SESSIONS).map(|s| idle(s, 30)).collect());
+            let sessions: Vec<_> = done(&inbox, &idles)
+                .iter()
+                .map(|raise| raise.session)
+                .collect();
+            assert_eq!(sessions, done_walked(&inbox, &idles), "seed {seed}");
+            for now in [0, 10, 40, 90, 170, 400] {
+                let now = at(now);
+                assert_eq!(
+                    due(&inbox, now),
+                    due_walked(&inbox, now),
+                    "seed {seed}, {now}"
+                );
+                assert_eq!(
+                    next(&inbox, now),
+                    next_walked(&inbox, now),
+                    "seed {seed}, {now}"
+                );
+            }
+            for entry in inbox.entries() {
+                assert_eq!(
+                    inbox
+                        .number(entry.raised.id)
+                        .and_then(|n| inbox.by_number(n)),
+                    Some(entry.raised.id),
+                    "seed {seed}: a number names its item"
+                );
+            }
+            waited.0 += waiting.len();
+            waited.1 += unasked.len();
+            waited.2 += inbox.entries().len() - waiting.len();
+            waited.3 += due(&inbox, at(170)).len();
+        }
+    }
+    // The logs hold every case: items that wait and that closed, requests that wait, and
+    // things due.
+    assert!(
+        waited.0 > 100 && waited.1 > 20 && waited.2 > 100 && waited.3 > 20,
+        "{waited:?}"
+    );
+}
+
+/// The index depends only on the set of events: a generated log, taken in any order, gives the
+/// same inbox.
+#[test]
+fn the_index_keeps_the_order_of_arrival_rule() {
+    let (log, _) = generated(7, 60);
+    check_order_of_arrival(store, Inbox::new, Clone::clone, &log);
+}

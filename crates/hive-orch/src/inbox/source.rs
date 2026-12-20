@@ -125,13 +125,12 @@ pub trait Waits {
 /// An item for each launched session that is done and waits, where no item of a done session
 /// was raised at it since its last turn ended.
 pub fn done(inbox: &Inbox, waits: &dyn Waits) -> Vec<Raise> {
-    let entries = inbox.entries();
     waits
         .idle()
         .into_iter()
         .filter(|idle| inbox.launched(idle.session))
         .filter(|idle| {
-            !entries.iter().any(|entry| {
+            !inbox.entries_at(idle.session).iter().any(|entry| {
                 matches!(entry.raised.kind, NeedsYouKind::Done {})
                     && entry.session == Some(idle.session)
                     && entry.raised_at >= idle.ended_at
