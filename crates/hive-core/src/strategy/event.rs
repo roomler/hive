@@ -33,6 +33,7 @@ use crate::event::{
     route, schedule, session, task, template, tool, turn,
 };
 use crate::id::{AgentId, LoopId, NodeId, RunId, SessionId, TurnId, WorkspaceId};
+use crate::name::HarnessName;
 use crate::needs::NeedsYouId;
 use crate::time::Duration;
 
@@ -111,6 +112,12 @@ fn spine_kinds() -> Vec<Generator> {
         ),
         kind(Just(session::Interrupted {})),
         kind(session_given()),
+        kind(
+            (name::<HarnessName>(), external_id()).prop_map(|(harness, harness_id)| session::Met {
+                harness,
+                harness_id,
+            }),
+        ),
         kind(
             proptest::option::of(external_id()).prop_map(|harness_id| turn::Started { harness_id }),
         ),
@@ -767,7 +774,7 @@ pub const ALSO_HIVE: [&str; 3] = ["agent.started", "agent.finished", "session.en
 /// `hive`. This is no check on a source when an event is made, since a source is an open name: the
 /// record of a workspace, the progress of an import, the events of a timer and the record of the
 /// definitions of a run alone hold their source in their own checks.
-pub const ONLY_HIVE: [&str; 41] = [
+pub const ONLY_HIVE: [&str; 42] = [
     "session.launched",
     "placement.decided",
     "schedule.fired",
@@ -809,6 +816,7 @@ pub const ONLY_HIVE: [&str; 41] = [
     "session.prompted",
     "session.interrupted",
     "run.defined",
+    "session.met",
 ];
 
 /// The named sources of a harness: every named source but Hive.
@@ -967,6 +975,11 @@ fn fields(data: Data, source: Source, parts: Parts, fit: bool) -> EventFields {
     {
         let node = (random[1] % 2 == 0).then_some(node);
         event.session = Some(SessionId::derived(&start.harness, node, harness_id));
+    }
+    // A session that Hive met is the one derived from its harness and the harness's id.
+    if fit && let Data::SessionMet(met) = &event.data {
+        let node = (random[1] % 2 == 0).then_some(node);
+        event.session = Some(SessionId::derived(&met.harness, node, &met.harness_id));
     }
     // The start or the end of a worker is about the agent derived from it.
     if fit

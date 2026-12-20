@@ -1222,6 +1222,14 @@ pub(crate) const TABLE: &[Row] = &[
         Keying::Unkeyed,
         &[By::Nobody],
     ),
+    (
+        "session.met",
+        Depth::Session,
+        Depth::Session,
+        Who::Absent,
+        Keying::Unkeyed,
+        &[By::Nobody],
+    ),
 ];
 
 /// A case where a field of a kind's data narrows its actor: the kind, the field, the values it

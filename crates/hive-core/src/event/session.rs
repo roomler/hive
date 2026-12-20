@@ -688,6 +688,55 @@ impl Kind for Given {
     }
 }
 
+/// `session.met`: Hive met a session first in an event that is not its start, a kind that only
+/// Hive writes.
+///
+/// The ingest opens the run and the root agent of a session that a person started by hand at the
+/// first event of it that Hive takes, whatever its source. Where that event comes from a source
+/// that names no folder, as telemetry, and neither the log nor the batch holds a start of the
+/// session, the ingest writes this kind right after the start of the run and of its root agent, at
+/// the time of the event that opens them: the session is then a session of the log, under its root
+/// agent, and its requests count in it. It says what such a source knows of every session: the
+/// harness and the harness's own id of the session. The folder and the start are a start's to say
+/// (`session.started`), and the first start of the session that Hive takes says them for it, so a
+/// hook that comes later fills them in without a second session: the session's id is derived from
+/// the harness and the harness's id in both ([`SessionId::derived`]). Until a start comes, a
+/// reader shows the session in the workspace of no folder of its node ([`WorkspaceId::unplaced`])
+/// and as started when Hive met it.
+///
+/// The kind has no key and a made id, comes from the source `hive` alone, and names no actor. A
+/// writer refuses a session other than the one derived from the harness and the harness's id, with
+/// the node of the event or without it, as for a start. Serialised as
+/// `{"harness":"claude-code","harness_id":"..."}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Met {
+    /// The harness the session runs in.
+    pub harness: HarnessName,
+    /// The harness's own id of the session.
+    pub harness_id: ExternalId,
+}
+
+impl Kind for Met {
+    const NAME: &'static str = "session.met";
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = (Depth::Session, Depth::Session);
+    const WHO: Who = Who::Absent;
+    const KEYING: Keying = Keying::Unkeyed;
+
+    /// The session is the one derived from the harness and the harness's id, with the node of the
+    /// event or without it ([`EventError::SessionId`]).
+    fn check_making(&self, event: &EventFields) -> Result<(), EventError> {
+        let derived = |node| SessionId::derived(&self.harness, node, &self.harness_id);
+        match event.session {
+            Some(session) if session == derived(None) || session == derived(Some(event.node)) => {
+                Ok(())
+            }
+            _ => Err(EventError::SessionId),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -958,6 +1007,43 @@ mod tests {
             Depth::Session,
         )
         .replace(SESSION, &session.to_string())
+    }
+
+    /// A meeting of a session comes from Hive, with a made id, under the session derived from its
+    /// harness and the harness's id, with the node or without it, and is read as it is written.
+    #[test]
+    fn hive_meets_a_session_under_the_id_derived_from_its_harness() {
+        let harness = HarnessName::try_from("claude-code".to_owned()).unwrap();
+        let harness_id = ExternalId::try_from("sess-9f86d081".to_owned()).unwrap();
+        let node: NodeId = NODE.parse().unwrap();
+        let data = r#"{"harness":"claude-code","harness_id":"sess-9f86d081"}"#;
+        let met = |session: &str, source: &str| {
+            text(EVENT, "session.met", data, "null", Depth::Session)
+                .replace(SESSION, session)
+                .replace(r#""source":"hook""#, &format!(r#""source":"{source}""#))
+        };
+        for session in [
+            SessionId::derived(&harness, None, &harness_id),
+            SessionId::derived(&harness, Some(node), &harness_id),
+        ] {
+            let event = round_trip(&met(&session.to_string(), "hive"));
+            assert_eq!(
+                event.data,
+                Data::from(Met {
+                    harness: harness.clone(),
+                    harness_id: harness_id.clone(),
+                })
+            );
+            assert!(
+                made(&met(&session.to_string(), "hive")).is_ok(),
+                "{session}"
+            );
+        }
+        assert_eq!(
+            made(&met(SESSION, "hive")).unwrap_err(),
+            EventError::SessionId,
+            "a session that the harness and its id do not derive"
+        );
     }
 
     #[test]
