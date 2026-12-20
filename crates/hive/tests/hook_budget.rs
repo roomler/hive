@@ -1,7 +1,8 @@
 //! The shim and the status line command through the binary, as the harness runs them: a session
 //! that the fake harness of the test kit plays through the settings that setup writes, into a
-//! daemon of the test, whole and with the daemon stopped halfway; the budget of a hook; the form
-//! of the command; the stamp; and the end of a status line that the harness cancels. The hooks of
+//! daemon of the test, whole and with the daemon stopped halfway; the start of a session and its
+//! first reading of the status line in either order; the budget of a hook; the form of the
+//! command; the stamp; and the end of a status line that the harness cancels. The hooks of
 //! the form `http`, which the harness posts itself, are played and measured alike.
 //!
 //! The fake harness plays the cases of Claude Code of the test kit (`hive_testkit::fake::claude`)
@@ -22,14 +23,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use hive::cli::statusline::{Shell, git_bash, reading_file, shell};
+use hive::cli::statusline::{Around, Hold, Posted, Shell, git_bash, reading_file, shell, show};
 use hive::daemon::diagnostics::Diagnostics;
 use hive::daemon::home::{HOME_VAR, write_api_file};
 use hive::daemon::kept::keep_a_port_of_the_system;
 use hive::daemon::listen::{Bounds, Config, serve_within, start};
 use hive::daemon::sources::{created, process};
 use hive::daemon::spool;
-use hive::daemon::stamp::STAMP;
+use hive::daemon::stamp::{SEED_BYTES, STAMP, Stamp};
 use hive::daemon::watch::HARNESS_PROCESS;
 use hive::import::folders;
 use hive::import::importer::{Importer, Keep, Part, Progressing};
@@ -1095,9 +1096,20 @@ fn settled(home: &Path, ends: usize) -> Vec<Value> {
 /// Each is without its id and its time, which the stamp of its hook or the line of its transcript
 /// gives, in a sorted order. A reading of the status line that the daemon did not take is not kept
 /// for it.
+///
+/// A meeting of a session (`session.met`) is left out where a start of the same session comes
+/// after it, in the log or in the import that follows the log, as that start replaces it and the
+/// tree of the store leaves nothing of it. A meeting that comes after a start of its session is
+/// kept, so that a daemon that meets a session whose start it holds fails the test
+/// ([`a_meeting_after_the_start_of_its_session_stays_in_the_tree`]). The harness runs its
+/// status line as soon as it fired the start of a session, and does not wait for the hook of the
+/// start, which setup writes `async`: so a daemon takes the first reading of the session before its
+/// start or after it, and meets the session where the reading comes first
+/// ([`a_reading_taken_before_the_start_leaves_the_tree_of_the_start_taken_first`]). A session that
+/// the log and the import meet twice fails the test.
 fn tree(log: &[Value], imported: Vec<Value>) -> Vec<String> {
     let mut ids: BTreeSet<String> = log.iter().map(|event| event["id"].to_string()).collect();
-    let mut tree: Vec<String> = log
+    let events: Vec<Value> = log
         .iter()
         .cloned()
         .chain(
@@ -1105,9 +1117,33 @@ fn tree(log: &[Value], imported: Vec<Value>) -> Vec<String> {
                 .into_iter()
                 .filter(|event| ids.insert(event["id"].to_string())),
         )
-        .filter(|event| {
+        .collect();
+    let sessions = |kind: &str| -> Vec<String> {
+        events
+            .iter()
+            .filter(|event| event["kind"] == kind)
+            .map(|event| event["session"].to_string())
+            .collect()
+    };
+    let met = sessions("session.met");
+    assert_eq!(
+        met.iter().collect::<BTreeSet<_>>().len(),
+        met.len(),
+        "the log and the import meet each session once at most: {met:?}"
+    );
+    let started_after = |at: usize, session: &Value| {
+        events[at + 1..]
+            .iter()
+            .any(|later| later["kind"] == "session.started" && later["session"] == *session)
+    };
+    let mut tree: Vec<String> = events
+        .iter()
+        .enumerate()
+        .filter(|(at, event)| {
             let kind = event["kind"].as_str().unwrap_or("");
+            let replaced = kind == "session.met" && started_after(*at, &event["session"]);
             kind != "session.status_read"
+                && !replaced
                 && [
                     "session.",
                     "turn.",
@@ -1120,7 +1156,8 @@ fn tree(log: &[Value], imported: Vec<Value>) -> Vec<String> {
                 .iter()
                 .any(|of| kind.starts_with(of))
         })
-        .map(|mut event| {
+        .map(|(_, event)| {
+            let mut event = event.clone();
             if let Some(fields) = event.as_object_mut() {
                 fields.remove("id");
                 fields.remove("at");
@@ -1263,7 +1300,9 @@ fn context<'a>(
 /// with one reading of the whole transcript: the sessions, the turns, the agents and the runs of
 /// both processes of the session, and the requests to a model and the mode of permissions that only
 /// the transcript names. The status line posts no reading while the daemon is down, and no reading
-/// is kept for it, so the readings are left out of what the two trees hold.
+/// is kept for it, so the readings are left out of what the two trees hold. Each daemon takes the
+/// first reading of the session before its start or after it, and meets the session where the
+/// reading comes first, so the meeting that a start replaces is left out as well ([`tree`]).
 ///
 /// The daemon does not run the importer as its part yet: the keeper of the store that it gives a
 /// part and the line of the importer among its parts are joins in the name of block B14. So the
@@ -1413,6 +1452,151 @@ fn with_the_daemon_stopped_mid_scenario_the_tree_is_complete_after_the_import() 
     assert_eq!(
         got, expected,
         "the log after the start and the import hold the tree of the session that a daemon that ran throughout holds with one reading of the transcript"
+    );
+}
+
+/// A reading of the status line that the daemon takes before the start of its session meets the
+/// session (`session.met`), and the start that comes after it replaces the meeting: the tree that
+/// [`tree`] gives is the one of a daemon that took the start first and met nobody. The harness
+/// does not wait for the hook of the start, so each of the two daemons of
+/// [`with_the_daemon_stopped_mid_scenario_the_tree_is_complete_after_the_import`] takes the start
+/// and the first reading in an order of its own. Here each order is played by hand, into a daemon
+/// of its own: the start of the case through the command that setup registers, as the harness
+/// starts it, and its first reading through the status line in the process of the test, each once
+/// the daemon took the one before it.
+#[test]
+fn a_reading_taken_before_the_start_leaves_the_tree_of_the_start_taken_first() {
+    let _turn = turn();
+    let place = Home::new("reading-first").expect("a folder of the test");
+    let work = made(place.folder().join("shop"));
+    let at = Timestamp::from_unix_millis(AT_MS).expect("a time");
+    let played = |name: &str, reading_first: bool| -> Vec<Value> {
+        let home = made(place.folder().join(name));
+        let served = Served::start(&home);
+        let profile = set_up(
+            Path::new(HIVE),
+            place.folder().join(format!("profile-{name}")),
+            &home,
+        );
+        let settings = Settings::of(&profile).expect("the settings of the profile read");
+        let run = run_of(PLAYED, Start::New, &work, &profile, Order::Harness);
+        let beats = Case::Prompt.beats(&run);
+        let start = beats
+            .iter()
+            .find_map(|beat| match beat {
+                Beat::Fire(fired) if fired.point == "SessionStart" => Some(fired),
+                _ => None,
+            })
+            .expect("the case starts its session");
+        let reading = beats
+            .iter()
+            .find_map(|beat| match beat {
+                Beat::Status { input, .. } => Some(input),
+                _ => None,
+            })
+            .expect("the case runs its status line");
+        let holds = |kind: &str| {
+            until(|| {
+                logged(&home)
+                    .iter()
+                    .any(|event| event["kind"] == kind)
+                    .then_some(())
+            })
+            .unwrap_or_else(|| panic!("within {WAIT:?} the log of {name} holds a {kind}"));
+        };
+        let take_start = || {
+            let hook = hook_of(&settings, &profile, &work, start)
+                .expect("setup registers a hook at the start");
+            let (code, _) = ran(hook, start.input.as_bytes());
+            assert_eq!(code, Some(0), "the shim of the start ends with the code 0");
+            holds("session.started");
+        };
+        let take_reading = || {
+            let around = Around {
+                shell: shell(git_bash(&|name| std::env::var_os(name), &Path::is_file)),
+                stamp: Some(Stamp {
+                    at,
+                    seed: [0x5a; SEED_BYTES],
+                }),
+                wait: WAIT,
+                hold: Hold::OnceMade,
+            };
+            let shown = show(
+                &profile_key(&profile),
+                Some(&home),
+                &mut reading.as_bytes(),
+                &mut Vec::new(),
+                &around,
+            );
+            assert_eq!(shown.posted, Posted::Taken, "the daemon takes the reading");
+            holds("session.status_read");
+        };
+        if reading_first {
+            take_reading();
+            take_start();
+        } else {
+            take_start();
+            take_reading();
+        }
+        let log = logged(&home);
+        served.stop();
+        log
+    };
+    let start_first = played("start-first", false);
+    let reading_first = played("reading-first", true);
+    let met = |log: &[Value]| {
+        log.iter()
+            .filter(|event| event["kind"] == "session.met")
+            .count()
+    };
+    assert_eq!(
+        (met(&start_first), met(&reading_first)),
+        (0, 1),
+        "the daemon that took the reading first met the session, and the other met nobody"
+    );
+    assert_eq!(
+        tree(&reading_first, Vec::new()),
+        tree(&start_first, Vec::new()),
+        "the start replaces the meeting in the tree, whichever of the two the daemon took first"
+    );
+}
+
+/// A meeting of a session stays in the tree that [`tree`] gives where it comes after a start of
+/// its session, in the log or in the import that follows the log, so that a daemon that meets a
+/// session whose start it holds makes a tree of its own. A meeting that comes before the start is
+/// left out, as the start replaces it.
+#[test]
+fn a_meeting_after_the_start_of_its_session_stays_in_the_tree() {
+    let event = |id: &str, kind: &str| {
+        serde_json::json!({
+            "id": id,
+            "at": "2026-01-01T00:00:00Z",
+            "kind": kind,
+            "session": "session-of-the-case",
+        })
+    };
+    let started = || event("one", "session.started");
+    let met = || event("two", "session.met");
+    let whole = tree(&[started()], Vec::new());
+    assert_eq!(
+        tree(&[met(), started()], Vec::new()),
+        whole,
+        "the start that comes after a meeting in the log replaces it"
+    );
+    assert_eq!(
+        tree(&[met()], vec![started()]),
+        whole,
+        "the start in the import, which follows the log, replaces a meeting in the log"
+    );
+    assert_ne!(
+        tree(&[started(), met()], Vec::new()),
+        whole,
+        "a meeting after the start of its session in the log stays in the tree"
+    );
+    assert_ne!(
+        tree(&[started()], vec![met()]),
+        whole,
+        "a meeting in the import after the start of its session in the log stays in the tree"
     );
 }
 
