@@ -1,6 +1,7 @@
 //! The daemon over its socket, as its clients reach it: the examples of the contract, the door on
 //! every route, the live stream, the hooks, gap recovery under the fault proxy, the definition files
-//! of the home, a restart, the start at logon, the export of telemetry, and load.
+//! of the home, a restart, the start at logon, the export of telemetry, the import of transcripts,
+//! and load.
 //!
 //! Each test starts a daemon of its own in a home of its own, on a port that the system picks, with
 //! the simulated clock of the test kit where the test reads what the daemon writes, and moves the
@@ -25,6 +26,7 @@ mod gaps;
 )]
 mod golden;
 mod hooks;
+mod import;
 mod live;
 mod load;
 mod logon;

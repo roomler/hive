@@ -419,6 +419,7 @@ mod tests {
             clock: &clock,
             port: PORT,
             log: &*hub,
+            grace: std::time::Duration::ZERO,
         });
         (started, queue, hub)
     }

@@ -151,9 +151,9 @@ use hive_api::server::read::{Made, Projected, Rows, Views, World};
 use hive_api::server::rows::Named;
 use hive_api::server::stream::{Next, Stream};
 use hive_api::server::{self, Answer, Answered, Asking, InstallationFacts, State};
-use hive_core::clock::{Clock, Entropy};
+use hive_core::clock::{Clock, Entropy, draw};
 use hive_core::cost::{PriceTable, PriceTableFields};
-use hive_core::event::{Data, Event, Source};
+use hive_core::event::{Data, Event, EventFields, EventId, Source};
 use hive_core::id::{ExternalId, NodeId, ProjectId, ReportedName, SessionId, TurnId, WorkspaceId};
 use hive_core::spine::{EndCause, Project, ProjectFields};
 use hive_core::time::{Duration, Timestamp};
@@ -194,7 +194,9 @@ use super::open::{Opens, Outstanding, opens};
 use super::parts::Serve;
 use super::paths::{Own, installation_only};
 use super::router::{NoPolicies, Policies, Routed, Routing, Writing, decisions};
-use super::served::{Command, Decided, Found, Ledger, On, PartJob, Reply, Serving, Viewing};
+use super::served::{
+    Command, Decided, Flight, Found, Handing, Ledger, On, PartJob, Reply, Serving, Viewing,
+};
 use super::stamp::{SEED_BYTES, STAMP, Sources, Stamp, StampClock, StampEntropy};
 use super::taken::Taken;
 use super::telemetry::{self, Receiver, Signal, TELEMETRY_MOST};
@@ -253,6 +255,9 @@ pub struct Request<'a> {
 pub struct Hub<S: Store> {
     /// Where the hub writes: its store, or the keeper that owns the store.
     writes: Writes<S>,
+    /// The jobs of the hub that the keeper holds, to which an input of a part gives way
+    /// (`served.rs`, A part that hands an input).
+    flight: Arc<Flight>,
     /// The reader of the hub, through which its projections follow the log and the server reads it.
     reader: S::Reader,
     /// The reader apart, on which the log is read with no lock of the hub held: the pages of the
@@ -696,6 +701,9 @@ struct Read {
 #[derive(Debug)]
 pub struct Waiting(oneshot::Receiver<Result<Took, StoreError>>, Option<String>);
 
+/// Where the job of an input that a part handed leaves what the adapter gave ([`Hub::hand`]).
+pub type Gave = Arc<Mutex<Option<Observed>>>;
+
 /// What became of the job of a request: what it gave, once what it wrote is kept, or why it was
 /// not, with the harness of a hook that the key of the hooks admitted.
 pub struct Kept(Result<Took, NotWritten>, Option<String>);
@@ -1099,6 +1107,7 @@ where
         let taken = Arc::new(Mutex::new(Taken::in_memory(parts.clock.now())));
         let mut hub = Self {
             writes: Writes::Own(parts.store),
+            flight: Arc::default(),
             reader,
             apart,
             followers: Arc::new(Mutex::new(followers)),
@@ -1390,14 +1399,30 @@ where
     /// [`Hub::hand_off`], with the wait answered once what the job wrote is as durable as
     /// `durability` asks, and `settle` called once with whether what the job wrote is kept, before
     /// the wait is answered: `true` once the job and its group are kept, and `false` where the job
-    /// failed, its group did not commit, the job panicked, or the keeper did not take it.
+    /// failed, its group did not commit, the job panicked, or the keeper did not take it. The job
+    /// counts among the jobs in flight until it is answered, and an input that a part hands gives
+    /// way to it (`served.rs`, A part that hands an input).
     fn hand_off_settled(
         &mut self,
         job: impl FnOnce(&mut S, Viewing<S>) -> Result<Took, StoreError> + Send + 'static,
         settle: impl FnOnce(bool) + Send + 'static,
         durability: Durability,
     ) -> Result<Waiting, NotWritten> {
+        self.hand_off_counted(job, settle, durability, true)
+    }
+
+    /// [`Hub::hand_off_settled`], with the job counted among the jobs in flight where `counted`
+    /// says so: every job of the hub but the input that a part hands.
+    fn hand_off_counted(
+        &mut self,
+        job: impl FnOnce(&mut S, Viewing<S>) -> Result<Took, StoreError> + Send + 'static,
+        settle: impl FnOnce(bool) + Send + 'static,
+        durability: Durability,
+        counted: bool,
+    ) -> Result<Waiting, NotWritten> {
         let (answer, answered) = oneshot::channel();
+        let flying = (counted && matches!(self.writes, Writes::Kept(_)))
+            .then(|| self.flight.flying(self.clock.now()));
         match &mut self.writes {
             Writes::Own(store) => {
                 let took = job(store, read_own::<S>);
@@ -1428,6 +1453,9 @@ where
                                     })
                             });
                             let _ = answer.send(took);
+                            // The job is no longer in flight once it is answered, or once the
+                            // keeper drops this unanswered.
+                            drop(flying);
                         }),
                         durability,
                     )
@@ -1635,9 +1663,10 @@ where
     }
 
     /// Whether a pass of the writer of shadow mode is asked for and not handed over yet: once a job
-    /// that answers a request or a batch of the scheduler is kept, and once the policies change
-    /// (`router.rs`, The writer of shadow mode). The task that runs the passes asks it each time
-    /// that [`Hub::shadow_notice`] wakes it.
+    /// that answers a request or a batch of the scheduler is kept, once a part asks after the
+    /// inputs that it handed ([`Hub::ask_shadow`]), and once the policies change (`router.rs`, The
+    /// writer of shadow mode). The task that runs the passes asks it each time that
+    /// [`Hub::shadow_notice`] wakes it.
     pub fn shadow_due(&self) -> bool {
         self.shadow_due
     }
@@ -2070,6 +2099,126 @@ where
     /// Why what it wrote is not kept.
     pub fn written(&mut self, kept: Kept) -> Result<(), NotWritten> {
         kept.0.map(|_| self.catch_up())
+    }
+
+    /// Asks for a pass of the writer of shadow mode after inputs that a part handed ([`Hub::hand`])
+    /// and that were kept, as a kept job of a hook asks: what they wrote may start a session, which
+    /// the pass decides with no start of the daemon again (`router.rs`, The writer of shadow mode).
+    /// A part asks once after a run of inputs, as the importer of transcripts asks once after a
+    /// tick that handed some, and not once for each input (`served.rs`, A part that hands an
+    /// input).
+    pub fn ask_shadow(&mut self) {
+        self.want_shadow();
+    }
+
+    /// Hands the input of a part to the adapter of its harness on the writer of the store
+    /// (`served.rs`, A part that hands an input), as the job of a hook hands its input: over the
+    /// tree and what stands open as the writer sees them, with the clock and the source of
+    /// randomness of the daemon, and filed by the folders that declare a project as they stand
+    /// when the job is handed off. What the part adds is appended after the events of the adapter,
+    /// in the same batch. It gives the wait for the job, which [`Hub::written`] takes back once it
+    /// is kept, and where the job leaves what the adapter gave. The job is not counted among the
+    /// jobs in flight, to which it gives way, and its batch asks only to be written where it holds
+    /// an input, and for the sync where it holds none (`served.rs`, A part that hands an input).
+    ///
+    /// # Errors
+    ///
+    /// Why the keeper took no job, or that no adapter of the hub reads the harness.
+    pub fn hand(&mut self, handing: Handing) -> Result<(Waiting, Gave), NotWritten> {
+        let Handing {
+            harness,
+            source,
+            bytes,
+            resume,
+            adding,
+        } = handing;
+        // An input asks only to be written, as a hook does: a crash of the node before the sync
+        // loses its events and the progress in its batch together, and the part is read again.
+        // A batch with no input, as a progress alone, asks for the sync.
+        let durability = if bytes.is_empty() {
+            Durability::Synced
+        } else {
+            Durability::Written
+        };
+        let Some(adapter) = self
+            .adapters
+            .iter()
+            .find(|adapter| adapter.declaration().harness.as_str() == harness)
+            .cloned()
+        else {
+            return Err(NotWritten::Store(StoreError::new(format!(
+                "no adapter of the daemon reads the harness {harness}"
+            ))));
+        };
+        let taking = Taking::of(None, &self.clock, &self.entropy);
+        let declarations = Arc::clone(&self.declarations);
+        let checkouts = self.checkouts.clone();
+        let (node, person) = (self.installation.node, self.installation.person);
+        let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
+        let gave: Gave = Arc::default();
+        let giving = Arc::clone(&gave);
+        let job = move |writer: &mut S, view: Viewing<S>| {
+            let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
+            viewed.catch_up(writer, view)?;
+            let (clock, entropy) = taking.sources();
+            let known = KnownSessions {
+                tree: &viewed.tree,
+                open: &viewed.open,
+                at: clock.now(),
+                hiding: None,
+                beside: None,
+            };
+            let cx = Cx::new(node, clock, entropy, &known).with_person(Some(person));
+            let input = match &resume {
+                Some(resume) => Input::resumed(&source, &bytes, resume),
+                None => Input::new(&source, &bytes),
+            };
+            let observed = adapter.observe(input, &cx).map_err(StoreError::new)?;
+            let mut events = observed.events.clone();
+            for data in adding(&observed)? {
+                let id = draw(clock, entropy)
+                    .map_err(StoreError::new)?
+                    .id(EventId::new);
+                let event = Event::new(EventFields {
+                    id,
+                    at: clock.now(),
+                    node,
+                    source: Source::Hive,
+                    run: None,
+                    agent: None,
+                    session: None,
+                    turn: None,
+                    actor: None,
+                    data,
+                })
+                .map_err(StoreError::new)?;
+                events.push(event);
+            }
+            let seen: Vec<SeenSession> = observed.seen.iter().cloned().map(seen_of).collect();
+            // A session that starts below a checkout has the registry add the checkout before its
+            // run is filed, as for a hook (`Checkouts`).
+            let declarations = {
+                let viewed = &mut *viewed;
+                checkouts
+                    .as_deref()
+                    .and_then(|checkouts| {
+                        declared_below(checkouts, &seen, (&viewed.tree, &mut viewed.asked), node)
+                    })
+                    .unwrap_or(declarations)
+            };
+            let around = taking.around(declarations.as_ref());
+            ingest
+                .take_given(Handed { events, seen }, &viewed.tree, writer, &around)
+                .map_err(not_taken)?;
+            *lock(&giving) = Some(observed);
+            Ok(Took::Written)
+        };
+        Ok((self.hand_off_counted(job, |_| {}, durability, false)?, gave))
+    }
+
+    /// The jobs of the hub that the keeper holds, to which an input of a part gives way.
+    pub fn flight(&self) -> Arc<Flight> {
+        Arc::clone(&self.flight)
     }
 
     /// The clock of the daemon, which a part is given at its start (`parts.rs`).

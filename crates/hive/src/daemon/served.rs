@@ -35,17 +35,49 @@
 //! of a command does, and the call returns once what it wrote is kept and the projections of the
 //! hub reflect it. The call waits, so a part calls it from a thread of its own, never from the
 //! runtime of the socket, and never under the lock of the hub.
+//!
+//! # A part that hands an input
+//!
+//! A part that reads what a harness wrote, as the importer of transcripts reads its transcripts
+//! (`import.rs`), hands each input to the adapter of that harness through [`Write::hand`]. The job
+//! runs on the writer of the store as the job of a hook does (the module doc of the hub): the
+//! adapter reads the input over the tree and what stands open as the writer sees them, with the
+//! clock and the source of randomness of the daemon, and the ingest appends what it gave, filed as
+//! the events of a hook are filed. What the part adds of its own from what the adapter gave
+//! ([`Adding`]), as the importer adds the progress of a part, is made in the same job, after the
+//! adapter and before the ingest, and appended in the same batch, so the two are one change of the
+//! log. The call waits as a write does, and gives what the adapter gave once the batch is kept.
+//!
+//! What a part hands may start a session, which the writer of shadow mode decides in a pass
+//! (`router.rs`, The writer of shadow mode). The part asks for that pass ([`Write::ask_shadow`])
+//! once after a run of inputs that were kept, as the importer of transcripts asks once after a tick
+//! that handed one or more, and not once for each input: the pass is a job of the hub, to which the
+//! next input gives way, and then to the quiet after it, so a pass for each input would cost a
+//! dense import about one pass and one quiet for each part.
+//!
+//! The jobs of the hub come first. The hub counts each of its jobs that the writer of the store
+//! holds, those of the hooks, the telemetry, the commands, the timers, the closes and the writes of
+//! the parts, from its hand-off until its answer, with the time of the last hand-off on its clock
+//! ([`Flight`], [`Write::flight`]), and not the inputs that the parts hand. A part that hands
+//! inputs back to back, as the importer does, looks at it and gives way between two inputs while
+//! the jobs of the hub come (`import.rs`, The pace). The batch of an input asks only to be
+//! written, as the job of a hook asks (`keep.rs`), so a hook in its group waits for no sync of the
+//! disk; a batch with no input, as the progress of an import alone, asks for the sync, as the
+//! importer writes it before it takes a mark away (`crate::import::importer`, What a refusal
+//! marks).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use hive_adapter::{Observed, Resume};
 use hive_api::contract::command::KEPT_HOURS;
 use hive_api::contract::cursor::AnyUuid;
 use hive_api::server::{Answer, State};
 use hive_core::actor::Actor;
-use hive_core::event::EventId;
+use hive_core::event::{Data, EventId, Source};
 use hive_core::time::Timestamp;
 use hive_store::contract::{Position, Projection, Reader, Store, StoreError, Writer, catch_up};
+use tokio::sync::watch;
 
 use super::hub::{Hub, NotWritten};
 
@@ -256,6 +288,107 @@ pub trait Write: Send + Sync {
     /// Why what it wrote is not kept: the error of the job or of the store, a keeper that takes no
     /// job, or a job that panicked.
     fn write(&self, job: PartJob) -> Result<(), NotWritten>;
+
+    /// Hands `handing` to the adapter of its harness on the writer of the store, as the job of a
+    /// hook hands its input (the module doc, A part that hands an input), and returns what the
+    /// adapter gave once the batch is kept and the projections of the hub reflect it.
+    ///
+    /// # Errors
+    ///
+    /// Why the batch is not kept: no adapter of the daemon reads the harness, the adapter did not
+    /// take the input, what the part adds or the ingest failed, the error of the store, a keeper
+    /// that takes no job, or a job that panicked.
+    fn hand(&self, handing: Handing) -> Result<Observed, NotWritten>;
+
+    /// Asks for a pass of the writer of shadow mode, once after a run of inputs that the part
+    /// handed and that were kept (the module doc, A part that hands an input).
+    fn ask_shadow(&self);
+
+    /// The jobs of the hub that the writer holds, to which a part that hands its inputs back to
+    /// back gives way (the module doc, A part that hands an input).
+    fn flight(&self) -> Arc<Flight>;
+}
+
+/// An input that a part hands the adapter of a harness ([`Write::hand`]).
+pub struct Handing {
+    /// The harness, by the name under which the adapters of the daemon know it.
+    pub harness: String,
+    /// The source of the input.
+    pub source: Source,
+    /// The input.
+    pub bytes: Vec<u8>,
+    /// The resume of the input before it, where the adapter goes on from one.
+    pub resume: Option<Resume>,
+    /// What the part adds to the batch from what the adapter gave.
+    pub adding: Adding,
+}
+
+/// What a part adds to the batch of an input that it hands, from what the adapter gave: the data
+/// of events of Hive's own, each appended from the source `hive` after the events of the adapter,
+/// under a made id, at the time of the job, in no run and with no actor. It is called once, on
+/// the writer of the store, and its error drops the batch.
+pub type Adding = Box<dyn FnOnce(&Observed) -> Result<Vec<Data>, StoreError> + Send>;
+
+/// The jobs of the hub that the writer of the store holds, each from its hand-off until its answer,
+/// and the time of the last hand-off (the module doc, A part that hands an input). A part watches
+/// it ([`Flight::watch`]) to give way to those jobs.
+#[derive(Debug)]
+pub struct Flight(watch::Sender<Aloft>);
+
+/// What a [`Flight`] holds at one time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Aloft {
+    /// The jobs of the hub that the writer holds.
+    pub jobs: usize,
+    /// When the hub last handed one to the writer, on the clock of the hub, or `None` before the
+    /// first.
+    pub last: Option<Timestamp>,
+}
+
+impl Default for Flight {
+    fn default() -> Self {
+        Self(watch::Sender::new(Aloft::default()))
+    }
+}
+
+impl Flight {
+    /// Counts one job more, handed at `at`, until the guard that it gives goes: once the job is
+    /// answered, or once the keeper drops it unanswered.
+    pub fn flying(self: &Arc<Self>, at: Timestamp) -> Flying {
+        self.0.send_modify(|aloft| {
+            aloft.jobs += 1;
+            aloft.last = Some(aloft.last.map_or(at, |last| last.max(at)));
+        });
+        Flying(Arc::clone(self))
+    }
+
+    /// A watch of what it holds, woken at each change.
+    pub fn watch(&self) -> watch::Receiver<Aloft> {
+        self.0.subscribe()
+    }
+
+    /// How many watches of it stand: the parts that look at it now.
+    pub fn watching(&self) -> usize {
+        self.0.receiver_count()
+    }
+
+    /// Wakes each watch, so that a part that gives way looks again at what else it waits for, as
+    /// the stop of the daemon.
+    pub fn wake(&self) {
+        self.0.send_modify(|_| {});
+    }
+}
+
+/// One job of the hub that the writer holds ([`Flight::flying`]).
+#[derive(Debug)]
+pub struct Flying(Arc<Flight>);
+
+impl Drop for Flying {
+    fn drop(&mut self) {
+        self.0
+            .0
+            .send_modify(|aloft| aloft.jobs = aloft.jobs.saturating_sub(1));
+    }
 }
 
 /// The writer of the store through the hub that holds it: the [`Write`] of the parts.
@@ -277,6 +410,35 @@ where
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .written(kept)
+    }
+
+    fn hand(&self, handing: Handing) -> Result<Observed, NotWritten> {
+        let (waiting, gave) = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .hand(handing)?;
+        let kept = waiting.kept_now();
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .written(kept)?;
+        let observed = gave.lock().unwrap_or_else(PoisonError::into_inner).take();
+        observed.ok_or(NotWritten::Lost)
+    }
+
+    fn ask_shadow(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ask_shadow();
+    }
+
+    fn flight(&self) -> Arc<Flight> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .flight()
     }
 }
 

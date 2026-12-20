@@ -19,7 +19,7 @@
 //! block adds the lines that name its own part or its own resource, and changes no other line. In
 //! phase 1 it names the parts of phase 1 that run in the daemon: the receiver of telemetry
 //! ([`receivers`]), the export of telemetry of block B21 (`export.rs`) and the importer of
-//! transcripts of block B13, which add their lines. The drain of the spool is no
+//! transcripts of block B13 (`import.rs`), which add their lines. The drain of the spool is no
 //! part: the server runs it on a thread of its own once it serves (`listen.rs`, The start).
 
 use std::io;
@@ -51,6 +51,9 @@ pub struct With<'a> {
     pub port: u16,
     /// The log, as a part reads it beside the hub ([`Log`]).
     pub log: &'a dyn Log,
+    /// The grace of the stop of the daemon: a part whose stop waits for a thread of its own waits
+    /// no longer (`listen.rs`, [`Bounds::grace`](super::listen::Bounds::grace)).
+    pub grace: std::time::Duration,
 }
 
 /// The log of the daemon as a part reads it beside the hub: on a reader of its own, woken as the
@@ -102,7 +105,10 @@ pub trait Serve: Send + Sync {
 
 /// The parts of the daemon, in the order of their starts.
 pub fn parts() -> Vec<Box<dyn Part>> {
-    vec![Box::new(super::export::Export::default())]
+    vec![
+        Box::new(super::export::Export::default()),
+        Box::new(super::import::Import::default()),
+    ]
 }
 
 /// The crates that serve resources beside the server of phase 1.
