@@ -1,7 +1,7 @@
 //! Appending events, reading them, the counts, and the record of a difference.
 
 use core::fmt;
-use core::num::NonZeroUsize;
+use core::num::{NonZeroU64, NonZeroUsize};
 use std::collections::BTreeSet;
 
 use hive_core::event::{NotAnEvent, ReadEvent, Stated};
@@ -258,6 +258,27 @@ pub trait Reader: Send {
         }
     }
 
+    /// The earlier places of an id: for each change of the id below `before` that is no longer its
+    /// last, in the order of the changes, the run and the session that the text of that change
+    /// stated ([`Stated::run`], [`Stated::session`]). The change that the id holds now gives none,
+    /// and an id that the store never held gives none.
+    ///
+    /// They are the places from which a read of a run or of a session gives the notice that an id
+    /// left it ([`Entry::Left`]). A caller that keeps something of an event by the run or the
+    /// session that it stated finds by them where an event that comes again elsewhere stood
+    /// before, as the fold of the daemon finds the group that held it, and keeps no key of the
+    /// event for that.
+    ///
+    /// By default it gives an error that says that the store does not give the earlier places of
+    /// an id, so that a store that keeps no such places answers no caller wrongly. A store that
+    /// keeps them gives them.
+    fn earlier(&self, id: Uuid, before: u64) -> Result<Vec<Earlier>, StoreError> {
+        let _ = (id, before);
+        Err(StoreError::new(NotGiven {
+            store: self.store(),
+        }))
+    }
+
     /// The event an id holds, or `None` where the store holds no event of that id. It is given
     /// with [`Stored::again`] unset.
     fn get(&self, id: Uuid) -> Result<Option<Stored>, StoreError>;
@@ -280,6 +301,37 @@ pub trait Reader: Send {
     /// never does.
     fn run_named(&self, project: ProjectId, name: &RunName) -> Result<Option<RunId>, StoreError>;
 }
+
+/// An earlier place of an id ([`Reader::earlier`]): a change of the id that is no longer its last,
+/// and the run and the session that the text of that change stated.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Earlier {
+    /// The change.
+    pub change: NonZeroU64,
+    /// The run that its text stated ([`Stated::run`]).
+    pub run: Option<RunId>,
+    /// The session that its text stated ([`Stated::session`]).
+    pub session: Option<SessionId>,
+}
+
+/// The error of a store that does not give the earlier places of an id, which the default body of
+/// [`Reader::earlier`] gives. The suite of the stores knows it by its type.
+#[derive(Debug)]
+pub(crate) struct NotGiven {
+    store: StoreId,
+}
+
+impl fmt::Display for NotGiven {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the store {} does not give the earlier places of an id (Reader::earlier)",
+            self.store
+        )
+    }
+}
+
+impl std::error::Error for NotGiven {}
 
 /// Which events a read gives.
 ///
@@ -598,6 +650,64 @@ mod tests {
                 "a store that ends every page at {until:?} is read until a page gives no new place, and no more"
             );
         }
+    }
+
+    /// A reader that gives the store's id and nothing more, for the default bodies of the trait.
+    struct Bare(StoreId);
+
+    impl Reader for Bare {
+        fn store(&self) -> StoreId {
+            self.0
+        }
+
+        fn read(
+            &self,
+            _: &Scope,
+            _: Option<&Position>,
+            _: NonZeroUsize,
+        ) -> Result<Page, ReadError> {
+            Err(ReadError::Store(StoreError::new(
+                "a bare reader reads nothing",
+            )))
+        }
+
+        fn get(&self, _: Uuid) -> Result<Option<Stored>, StoreError> {
+            Err(StoreError::new("a bare reader reads nothing"))
+        }
+
+        fn counts(&self) -> Result<Counts, StoreError> {
+            Err(StoreError::new("a bare reader reads nothing"))
+        }
+
+        fn difference(&self, _: Uuid) -> Result<Option<Difference>, StoreError> {
+            Err(StoreError::new("a bare reader reads nothing"))
+        }
+
+        fn run_named(&self, _: ProjectId, _: &RunName) -> Result<Option<RunId>, StoreError> {
+            Err(StoreError::new("a bare reader reads nothing"))
+        }
+    }
+
+    /// A store that does not give the earlier places of an id says so, and names itself, with an
+    /// error that the suite knows by its type, so that it answers no caller wrongly.
+    #[test]
+    fn a_store_that_keeps_no_earlier_places_says_so() {
+        let store = StoreId::from_uuid(Uuid::from_u128(7));
+        let error = Bare(store)
+            .earlier(Uuid::nil(), u64::MAX)
+            .expect_err("the default body of Reader::earlier gives no places");
+        let cause = std::error::Error::source(&error);
+        assert!(
+            cause.is_some_and(|cause| cause.is::<NotGiven>()),
+            "the default body of Reader::earlier gives the error NotGiven as its cause, which the suite knows: {error}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "the store failed: the store {store} does not give the earlier places of an id (Reader::earlier)"
+            ),
+            "the error of the default body names the store and what it does not give"
+        );
     }
 
     /// An error that keeps a cause gives it as its source, so that a chain of errors reads on.
