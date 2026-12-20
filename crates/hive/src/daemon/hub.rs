@@ -157,14 +157,15 @@ use hive_core::event::{Data, Event, EventFields, EventId, Source};
 use hive_core::id::{ExternalId, NodeId, ProjectId, ReportedName, SessionId, TurnId, WorkspaceId};
 use hive_core::spine::{EndCause, Project, ProjectFields};
 use hive_core::time::{Duration, Timestamp};
+use hive_orch::inbox::record::Inbox;
 use hive_orch::timers::book::Book;
 use hive_orch::timers::drive::{Answer as JobAnswer, Outside, Pending, Stopped};
 use hive_orch::timers::plan::LOOK_EVERY;
 use hive_router::shadow::ledger::Ledger as ShadowLedger;
 use hive_rules::contract::{Answer as RuleAnswer, Ask};
 use hive_store::contract::{
-    Appended, Position, Projection, ReadError, Reader, Reads, Scope, Stale, Store, StoreError,
-    Stored, catch_up,
+    Appended, NoSanitizer, Position, Projection, ReadError, Reader, Reads, Sanitizer, Scope, Stale,
+    Store, StoreError, Stored, catch_up,
 };
 use hive_store::ingest::attribute::{Declarations, NoDeclarations};
 use hive_store::ingest::door::Open;
@@ -188,6 +189,7 @@ use super::diagnostics::Diagnostics;
 use super::ends::{Ends, KeptEnd};
 use super::findings::{Found as Findings, Recorded};
 use super::hook_key::{self, Ask as KeyAsk, Judged, Keys, NotGiven, gone_on};
+use super::inbox::{self as items, Unwritten};
 use super::keep::{Busy, Keeper};
 use super::live::{Ending, Growth, OwnReader, Place, Places, Watch};
 use super::open::{Opens, Outstanding, opens};
@@ -350,6 +352,9 @@ pub struct Hub<S: Store> {
     /// what the folded groups name of the world ([`Hub::read_rows`]), or `None` while no group
     /// folds: every answer then reads the projections alone.
     rows: Option<Folds>,
+    /// The sanitizer that passes the words of the items of the inbox (`inbox.rs`, Words): the one
+    /// that the hub was given, or the sanitizer of phase 1, which passes nothing.
+    sanitizer: Arc<dyn Sanitizer>,
 }
 
 /// The scheduler of the hub, with what it was opened with, so that the hub opens it again after
@@ -412,6 +417,10 @@ pub struct Given {
     /// the findings shows (`findings.rs`), or `None` to read no rating: each detector is then
     /// shown as the build puts it by default.
     pub home: Option<PathBuf>,
+    /// The sanitizer that passes the words of the items of the inbox before the store takes them,
+    /// or `None` for the sanitizer of phase 1, which passes nothing: the words then stay out of
+    /// the store (`inbox.rs`, Words).
+    pub sanitizer: Option<Arc<dyn Sanitizer>>,
 }
 
 /// Where the hub writes (the module doc).
@@ -511,20 +520,22 @@ fn read_own<S: Store>(store: &S, read: &mut dyn FnMut(&dyn Reader)) {
     read(&store.reader());
 }
 
-/// The tree, and what stands open in each session, as the writer sees them: what the commits and
-/// the jobs before the job that reads them in its open group wrote. They start from the projections
-/// of the hub, and each job of the ingest catches them up through the writer's own view before it
-/// reads them, the three of them at one position, so that a catch up reads the log once for them
-/// ([`Caught`]). Where a group is rolled back, the position names a change that the store no
-/// longer holds, and the next catch up builds them again from the log
-/// (`hive_store::contract::catch_up`).
+/// The tree, what stands open in each session, the ledger of shadow mode and the inbox
+/// (`inbox.rs`), as the writer sees them: what the commits and the jobs before the job that reads
+/// them in its open group wrote. They start from the projections of the hub, and each job of the
+/// ingest catches them up through the writer's own view before it reads them, the four of them at
+/// one position, so that a catch up reads the log once for them ([`Caught`]). Where a group is
+/// rolled back, the position names a change that the store no longer holds, and the next catch up
+/// builds them again from the log (`hive_store::contract::catch_up`).
 #[derive(Default)]
 struct Viewed {
     tree: Tree,
     open: Outstanding,
     /// The ledger of shadow mode, which the writer of shadow mode decides over ([`decide_shadow`]).
     ledger: ShadowLedger,
-    /// The position of the three.
+    /// The inbox, which the jobs of the writer ask what to raise and what falls due (`inbox.rs`).
+    inbox: Inbox,
+    /// The position of the four.
     at: Option<Position>,
     /// The workspaces whose checkout the writer asked the registry for, in this run of the daemon
     /// (`router.rs`, The policy of a session).
@@ -535,18 +546,19 @@ struct Viewed {
 
 impl Viewed {
     /// Takes what the writer holds after the position of the projections, through its own view,
-    /// in one read of the log for the three. Where the store fails, they start again from the
+    /// in one read of the log for the four. Where the store fails, they start again from the
     /// beginning of the log at the next catch up.
     fn catch_up<S>(&mut self, writer: &S, view: Viewing<S>) -> Result<(), StoreError> {
         let mut caught = Ok(None);
         let at = self.at;
-        let mut three = Caught {
+        let mut four = Caught {
             tree: &mut self.tree,
             open: &mut self.open,
             ledger: &mut self.ledger,
+            inbox: &mut self.inbox,
         };
         view(writer, &mut |reader| {
-            caught = catch_up(&mut three, reader, at.as_ref());
+            caught = catch_up(&mut four, reader, at.as_ref());
         });
         match caught {
             Ok(reached) => {
@@ -564,19 +576,25 @@ impl Viewed {
 }
 
 /// The projections of the writer's view as one, so that a catch up reads each page of the log once
-/// for the three ([`Viewed::catch_up`]): each takes the events of the kinds it reads, and an
+/// for the four ([`Viewed::catch_up`]): each takes the events of the kinds it reads, and an
 /// event that comes again goes to each in turn, where the first that cannot take it in place has
-/// the three built again.
+/// the four built again.
 struct Caught<'v> {
     tree: &'v mut Tree,
     open: &'v mut Outstanding,
     ledger: &'v mut ShadowLedger,
+    inbox: &'v mut Inbox,
 }
 
 impl Caught<'_> {
-    /// The three, in a fixed order.
-    fn each(&mut self) -> [&mut dyn Projection; 3] {
-        [&mut *self.tree, &mut *self.open, &mut *self.ledger]
+    /// The four, in a fixed order.
+    fn each(&mut self) -> [&mut dyn Projection; 4] {
+        [
+            &mut *self.tree,
+            &mut *self.open,
+            &mut *self.ledger,
+            &mut *self.inbox,
+        ]
     }
 }
 
@@ -683,6 +701,8 @@ enum Took {
     Shadow,
     /// The ends of the sessions whose harness is gone ([`Hub::lose_gone`]).
     Lost,
+    /// What fell due in the inbox ([`Hub::fall_due`]).
+    Fell,
     /// A command by its id, and what its job decided, or what the ledger kept of it
     /// (`served.rs`).
     Command { id: AnyUuid, decided: Decided },
@@ -758,6 +778,7 @@ impl std::fmt::Debug for Took {
             Self::Written => "Written",
             Self::Lost => "Lost",
             Self::Timers(_) => "Timers",
+            Self::Fell => "Fell",
         })
     }
 }
@@ -867,6 +888,51 @@ fn not_taken(not: NotTaken) -> StoreError {
     }
 }
 
+/// What the inbox writes after the events of a job, where its setting is on (`inbox.rs`): the
+/// items that the writer's own copy of the inbox raises now, and then what falls due at the time
+/// of `around`, both through the ingest, each catching the writer's views up after it, so that
+/// what falls due reads the items just raised. It gives what it appended, which is nothing where
+/// the setting is off.
+fn inboxed<S: Store>(
+    sanitizer: Option<&Arc<dyn Sanitizer>>,
+    viewed: &mut Viewed,
+    writer: &mut S,
+    view: Viewing<S>,
+    (ingest, node): (Ingest, NodeId),
+    around: &Around<'_>,
+) -> Result<Vec<Appended>, StoreError> {
+    let Some(sanitizer) = sanitizer else {
+        return Ok(Vec::new());
+    };
+    let words = items::Around {
+        node,
+        clock: around.clock,
+        entropy: around.entropy,
+        sanitizer: sanitizer.as_ref(),
+    };
+    let unwritten = |error: Unwritten| StoreError::new(error);
+    let mut appended = Vec::new();
+    viewed.catch_up(writer, view)?;
+    let raised = items::raises(&viewed.inbox, writer, &words).map_err(unwritten)?;
+    if !raised.is_empty() {
+        appended.extend(
+            ingest
+                .take_given(raised.into(), &viewed.tree, writer, around)
+                .map_err(not_taken)?,
+        );
+        viewed.catch_up(writer, view)?;
+    }
+    let due = items::falls_due(&viewed.inbox, around.clock.now(), &words).map_err(unwritten)?;
+    if !due.is_empty() {
+        appended.extend(
+            ingest
+                .take_given(due.into(), &viewed.tree, writer, around)
+                .map_err(not_taken)?,
+        );
+        viewed.catch_up(writer, view)?;
+    }
+    Ok(appended)
+}
 /// Why the ingest refused a batch in a way that the same input always gives: the events of a hook
 /// or of a body of telemetry that comes again, from its shim or from the spool, are refused again.
 /// A request so refused is `400 bad_body`, and a drain of the spool moves its file aside
@@ -1164,6 +1230,7 @@ where
             commands: Arc::default(),
             scheduling: None,
             rows: None,
+            sanitizer: given.sanitizer.unwrap_or_else(|| Arc::new(NoSanitizer)),
         };
         hub.catch_up();
         // The writer sees what the projections read, before the first job (the module doc).
@@ -1173,6 +1240,7 @@ where
                 tree: tree_of(&followers).clone(),
                 open: one_of::<Outstanding>(&followers).clone(),
                 ledger: one_of::<ShadowLedger>(&followers).clone(),
+                inbox: one_of::<Inbox>(&followers).clone(),
                 at: followers.at().copied(),
                 asked: BTreeSet::new(),
                 twice: 0,
@@ -1254,6 +1322,13 @@ where
     /// the body (the module doc of `listen.rs`, The serving).
     pub fn door(&self) -> &Door {
         &self.door
+    }
+
+    /// The sanitizer of the inbox where the installation's setting steer is on ([`Door::steer`]),
+    /// which switches on what the daemon does for the needs-you items of phase 2 (`inbox.rs`), and
+    /// `None` where it is off, as no daemon of this build turns it on.
+    fn inbox(&self) -> Option<Arc<dyn Sanitizer>> {
+        self.door.steer.then(|| Arc::clone(&self.sanitizer))
     }
 
     /// Asks `processes` what runs, in place of the system, for the watch of the harnesses.
@@ -2530,6 +2605,7 @@ where
                 }
             }
         };
+        let inbox = self.inbox();
         let watch = Arc::clone(&self.watch);
         let job = move |writer: &mut S, view: Viewing<S>| {
             let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2664,6 +2740,16 @@ where
                     );
                 }
             }
+            // What the inbox raises and what falls due, after the events of the input (`inbox.rs`).
+            let around = taking.around(declarations.as_ref());
+            appended.extend(inboxed(
+                inbox.as_ref(),
+                &mut viewed,
+                writer,
+                view,
+                (ingest, node),
+                &around,
+            )?);
             drop(hiding);
             drop(kept_ends);
             if let Some(ended) = ended {
@@ -2876,6 +2962,7 @@ where
         let taking = Taking::of(None, &self.clock, &self.entropy);
         let declarations = Arc::clone(&self.declarations);
         let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
+        let (inbox, node) = (self.inbox(), self.installation.node);
         let watch = Arc::clone(&self.watch);
         let job = move |writer: &mut S, view: Viewing<S>| {
             let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2909,6 +2996,15 @@ where
                 // The tree of the writer takes the end before the next one, so that each reads it.
                 viewed.catch_up(writer, view)?;
             }
+            // An end takes the cause of an item of its session away (`inbox.rs`).
+            inboxed(
+                inbox.as_ref(),
+                &mut viewed,
+                writer,
+                view,
+                (ingest, node),
+                &around,
+            )?;
             Ok(Took::Lost)
         };
         self.hand_off(job).ok()
@@ -3119,6 +3215,51 @@ where
         }
     }
 
+    /// Writes what falls due in the inbox at the time of the clock of the daemon, where its setting
+    /// is on (`inbox.rs`): the expiry of an item whose deadline passed with no answer, at its
+    /// deadline, and the withdrawal of an item whose cause went away, at the time of that cause.
+    /// The socket asks for it on the tick of the ends (`listen.rs`), so the tick bounds only how
+    /// late it is written; the job of each hook writes what falls due after its events. It is
+    /// `None` where the setting is off, where the projections hold nothing due, or where the keeper
+    /// takes no job now, and the next tick looks again; otherwise it is the wait for the job, which
+    /// reads the inbox as the writer sees it, and which the caller hands back to [`Hub::fell_due`].
+    pub fn fall_due(&mut self) -> Option<Waiting> {
+        let inbox = self.inbox()?;
+        let now = self.clock.now();
+        if hive_orch::inbox::due::due(one_of::<Inbox>(&self.projections()), now).is_empty() {
+            return None;
+        }
+        let taking = Taking::of(None, &self.clock, &self.entropy);
+        let declarations = Arc::clone(&self.declarations);
+        let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
+        let node = self.installation.node;
+        let job = move |writer: &mut S, view: Viewing<S>| {
+            let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
+            let around = taking.around(declarations.as_ref());
+            inboxed(
+                Some(&inbox),
+                &mut viewed,
+                writer,
+                view,
+                (ingest, node),
+                &around,
+            )?;
+            Ok(Took::Fell)
+        };
+        self.hand_off(job).ok()
+    }
+
+    /// Brings the projections up to what fell due in the inbox, once its job is kept, and says why
+    /// where it was not: the next tick asks again.
+    pub fn fell_due(&mut self, kept: Kept) {
+        match kept.0 {
+            Ok(_) => self.catch_up(),
+            Err(not) => self.diagnostics.say(format!(
+                "hive daemon: what fell due in the inbox was not written, and the next tick tries again: {not}"
+            )),
+        }
+    }
+
     /// The answer to a request whose job on the writer of the store is kept, or why it was not:
     /// once the job is kept, the projections catch up, so that a read that follows the answer sees
     /// what it wrote, and then what the hook took is answered as its harness reads an answer, or
@@ -3234,6 +3375,10 @@ where
                 ErrorCode::Internal,
                 "An end of the sessions whose harness is gone answers no request.",
             ),
+            Took::Fell => refused(
+                ErrorCode::Internal,
+                "What fell due in the inbox answers no request.",
+            ),
         }
     }
 
@@ -3345,6 +3490,7 @@ fn followed(zone: &str, prices: Option<PriceTable>) -> Followers {
         followers.add(ShadowLedger::new())?;
         followers.add(Recorded::default())?;
         followers.add(Outstanding::default())?;
+        followers.add(Inbox::new())?;
         scheduler::follow(&mut followers)
     })();
     added.unwrap_or_else(|Twice(name)| unreachable!("the projection {name} is added once"));
@@ -4149,6 +4295,9 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 pub(crate) mod closer;
+
+#[cfg(test)]
+mod inboxed;
 
 #[cfg(test)]
 mod late;

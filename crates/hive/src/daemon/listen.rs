@@ -2366,10 +2366,10 @@ async fn drain_on_the_tick(tick: mpsc::SyncSender<()>, every: Duration) {
 
 /// The tick of the ends: every [`CLOSE_EVERY`], the hub rebuilds its projections apart where they
 /// do not follow the log or price by another table than the registry gave last (`Hub::refold`),
-/// closes the runs that are due, and then ends the sessions whose harness is gone, and the job of
-/// each is waited for outside its lock, and then forgets the takes that are due (the module doc,
-/// The serving). It runs until the runtime of
-/// the serving ends.
+/// closes the runs that are due, ends the sessions whose harness is gone, and then writes what
+/// falls due in the inbox where its setting is on (`Hub::fall_due`), and the job of each is waited
+/// for outside its lock, and then forgets the takes that are due (the module doc, The serving). It
+/// runs until the runtime of the serving ends.
 async fn close_on_the_tick(hub: Arc<Mutex<Hub<SqliteStore>>>) {
     loop {
         Deadline::after(CLOSE_EVERY).await;
@@ -2385,6 +2385,10 @@ async fn close_on_the_tick(hub: Arc<Mutex<Hub<SqliteStore>>>) {
         if let Some(Some(waiting)) = on_the_hub(&hub, Hub::lose_gone).await {
             let kept = waiting.kept().await;
             let _ = on_the_hub(&hub, move |hub| hub.lost(kept)).await;
+        }
+        if let Some(Some(waiting)) = on_the_hub(&hub, Hub::fall_due).await {
+            let kept = waiting.kept().await;
+            let _ = on_the_hub(&hub, move |hub| hub.fell_due(kept)).await;
         }
         let _ = on_the_hub(&hub, Hub::forget_takes).await;
     }
@@ -4300,6 +4304,7 @@ mod tests {
             stand_in: None,
             hook_keys: None,
             home: None,
+            sanitizer: None,
         };
         (Arc::new(Mutex::new(Hub::with(parts, given))), token)
     }

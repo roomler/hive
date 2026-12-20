@@ -58,6 +58,8 @@
 //!   switches on.
 //! - [`import`]: the importer of transcripts, a part of the daemon that follows the folders on its
 //!   list and writes through the writer of the store.
+//! - [`inbox`]: what the jobs of the writer write for the needs-you items of the inbox, off until
+//!   phase 2, and the words of an item, which reach the store only where a sanitizer passed them.
 //!
 //! `hive daemon` runs in the foreground: it serves until it is interrupted, or with
 //! `--until-stdin-ends` until its standard input ends, which is how a program that started it
@@ -78,6 +80,7 @@ pub mod hook_key;
 pub mod hub;
 pub mod ids;
 pub mod import;
+pub mod inbox;
 pub mod install;
 pub mod keep;
 pub mod kept;
