@@ -10,8 +10,20 @@
 //!   reads the head of to know ([`SameLength`]);
 //! - a file whose byte before what was read no longer ends a line was changed below what was read:
 //!   it is read again from its start;
-//! - otherwise what lies after what was read is read, up to the last `\n` and at most [`PART_MOST`]
-//!   bytes, and a line that is not whole is left for the next look.
+//! - otherwise what lies after what was read is read in whole lines, at most [`PART_MOST`] bytes
+//!   and [`PART_LINES_MOST`] lines, and a line that is not whole is left for the next look.
+//!
+//! # The size of a part
+//!
+//! A part is one batch of the store, which the daemon's writer, and the hub that brings its views
+//! up to the batch, each hold whole while the hooks wait. So a part ends before the line that would
+//! take it past either cap: the cap of bytes bounds the reading of the adapter, and the cap of
+//! lines bounds the events of the part, as a line gives a few events at most (two for a request,
+//! and two for a prompt that starts a turn, with what waited for a line that states a time). The
+//! next part starts at the line after the last of the part, which its progress names, and a line
+//! longer than the cap of bytes is a part of its own. The caps are chosen so that one part of the
+//! densest history, a request on each line, holds the writer and the hub well under the bar of
+//! 100 ms on a hold of the hub ([`PART_LINES_MOST`]).
 //!
 //! A line longer than a part is handed on alone, as a part of its own, up to [`LINE_MOST`] bytes,
 //! and a longer line is passed over and counted ([`Look::Appended::passed`]), so that no line of
@@ -38,8 +50,15 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
-/// The most bytes of one part: a long history is read in parts of this size, each its own batch.
+/// The most bytes of one part of several lines: a long history is read in parts of at most this
+/// size, each its own batch (the module doc, The size of a part).
 pub const PART_MOST: usize = 1024 * 1024;
+
+/// The most lines of one part, which bound its events (the module doc, The size of a part). A part
+/// of 48 lines of a request each, 96 events, held the writer about 9 ms and the hub about 3 ms at
+/// the median beside a load of hooks, against about 135 ms and 35 ms for a part of a mebibyte of
+/// such lines, 1,170 events, in a build for tests on a Windows machine that other work shared.
+pub const PART_LINES_MOST: usize = 48;
 
 /// The most bytes of the first line that the head digests.
 pub const HEAD_MOST: usize = 4096;
@@ -53,6 +72,8 @@ pub const LINE_MOST: usize = 64 * 1024 * 1024;
 pub struct Bounds {
     /// The most bytes of a part of several lines.
     pub part: usize,
+    /// The most lines of a part.
+    pub lines: usize,
     /// The most bytes of one line.
     pub line: usize,
     /// The most bytes of the first line that the head digests.
@@ -62,18 +83,20 @@ pub struct Bounds {
 /// The bounds of a look on the node.
 pub const BOUNDS: Bounds = Bounds {
     part: PART_MOST,
+    lines: PART_LINES_MOST,
     line: LINE_MOST,
     head: HEAD_MOST,
 };
 
 impl Bounds {
-    /// The bounds as a look takes them: the head at least one byte, a part at least the head, and
-    /// a line at least a part.
+    /// The bounds as a look takes them: the head at least one byte, a part at least the head and
+    /// at least one line, and a line at least a part.
     pub fn held(self) -> Self {
         let head = self.head.max(1);
         let part = self.part.max(head);
         Self {
             part,
+            lines: self.lines.max(1),
             line: self.line.max(part),
             head,
         }
@@ -161,8 +184,9 @@ pub enum Look {
     },
     /// Whole lines appended after what was read.
     Appended {
-        /// The lines: at most a part of whole lines, or one line longer than a part. Empty where
-        /// the one line that was appended was passed over.
+        /// The lines: at most a part of whole lines, [`Bounds::part`] bytes and [`Bounds::lines`]
+        /// lines, or one line longer than a part. Empty where the one line that was appended was
+        /// passed over.
         bytes: Vec<u8>,
         /// How the file stands once they are taken.
         then: Followed,
@@ -325,7 +349,7 @@ pub fn look_as(
                 return Ok(Look::Again);
             }
             let chunk = read.split_off(before);
-            match chunk.iter().rposition(|&byte| byte == b'\n') {
+            match part_end(&chunk, bounds.lines) {
                 Some(end) => {
                     let bytes = chunk.get(..=end).unwrap_or_default().to_vec();
                     (Long::Kept(bytes), chunk)
@@ -388,6 +412,18 @@ pub fn look_as(
         },
         passed,
     })
+}
+
+/// Where the part of the lines of `chunk` ends: at the `\n` of its line `lines`, or of its last
+/// whole line where it holds fewer. `None` where it holds no whole line.
+fn part_end(chunk: &[u8], lines: usize) -> Option<usize> {
+    chunk
+        .iter()
+        .enumerate()
+        .filter(|(_, byte)| **byte == b'\n')
+        .take(lines)
+        .last()
+        .map(|(end, _)| end)
 }
 
 /// What the head of a file is now, against the head that was kept.
@@ -514,6 +550,7 @@ mod tests {
     fn the_bounds_hold_a_part_at_least_the_head_and_a_line_at_least_a_part() {
         let held = Bounds {
             part: 2,
+            lines: 0,
             line: 1,
             head: 0,
         }
@@ -522,6 +559,7 @@ mod tests {
             held,
             Bounds {
                 part: 2,
+                lines: 1,
                 line: 2,
                 head: 1
             }
