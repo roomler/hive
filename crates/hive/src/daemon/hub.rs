@@ -5983,8 +5983,22 @@ mod tests {
     /// A worker hosted in its parent's session whose SubagentStop never came ends with the session
     /// that hosts it: its time counts to the end of that session, and it shows as running no
     /// longer. A worker that stopped before the session ended keeps its own end.
+    ///
+    /// The times of the coordinator, which has no end before the close of its run, and of the run
+    /// are read at the end of the session, where every reading of the time of an agent with no end
+    /// agrees. An hour later the test holds the ends of the agents and the times of the workers,
+    /// which their own ends fix.
     #[test]
     fn a_worker_without_a_stop_ends_with_the_session_that_hosts_it() {
+        fn endings(tree: &RunTree) -> Vec<Ending<'_>> {
+            tree.agents
+                .iter()
+                .map(|view| {
+                    let end = view.agent.end.as_ref().map(|end| (end.at, end.outcome));
+                    (view.agent.name.as_str(), end, view.time.total)
+                })
+                .collect()
+        }
         let clock = Arc::new(SimulatedClock::new(start()));
         let (mut hub, bearer) = hub(&clock);
         post(
@@ -5996,33 +6010,47 @@ mod tests {
                 worker("SubagentStart", "coordinator", "a1", "Explore"),
                 worker("SubagentStart", "coordinator", "a2", "reviewer"),
                 worker("SubagentStop", "coordinator", "a2", "reviewer"),
-                r#"{"hook_event_name":"SessionEnd","session_id":"coordinator","reason":"prompt_input_exit"}"#.to_owned(),
             ],
         );
-        // The answer comes an hour after the session ended at second 4.
-        clock.advance(seconds(3600));
-        let tree = newest_tree(&mut hub, &bearer);
+        // The session ends at second 4, and the first answer comes at that second.
+        let end = r#"{"hook_event_name":"SessionEnd","session_id":"coordinator","reason":"prompt_input_exit"}"#;
+        let (status, body) = ask(&mut hub, &bearer, "POST", "/hooks/claude-code", end);
+        assert_eq!((status, body.as_slice()), (200, &b""[..]), "{end}");
         let at = |second: i64| {
             Timestamp::from_unix_millis(start().unix_millis() + second * 1000).expect("a time")
         };
-        let ends: Vec<Ending<'_>> = tree
-            .agents
-            .iter()
-            .map(|view| {
-                let end = view.agent.end.as_ref().map(|end| (end.at, end.outcome));
-                (view.agent.name.as_str(), end, view.time.total)
-            })
-            .collect();
+        let ended = newest_tree(&mut hub, &bearer);
+        let expected = [
+            ("coordinator", None, seconds(4)),
+            ("explore", Some((at(4), AgentOutcome::Closed)), seconds(3)),
+            ("reviewer", Some((at(3), AgentOutcome::Done)), seconds(1)),
+        ];
         assert_eq!(
-            ends,
-            [
-                ("coordinator", None, seconds(3605)),
-                ("explore", Some((at(4), AgentOutcome::Closed)), seconds(3)),
-                ("reviewer", Some((at(3), AgentOutcome::Done)), seconds(1)),
-            ],
+            (endings(&ended), ended.run.agent_time),
+            (expected.to_vec(), seconds(8)),
             "the explorer ends with the session that hosts it, the reviewer by its own stop"
         );
-        assert_eq!(tree.run.agent_time, seconds(3609));
+        // An hour later the ends stand, and so do the times of the workers.
+        clock.advance(seconds(3600));
+        let tree = newest_tree(&mut hub, &bearer);
+        let later = endings(&tree);
+        assert_eq!(
+            (
+                later
+                    .iter()
+                    .map(|(name, end, _)| (*name, *end))
+                    .collect::<Vec<_>>(),
+                &later[1..],
+            ),
+            (
+                expected
+                    .iter()
+                    .map(|(name, end, _)| (*name, *end))
+                    .collect(),
+                &expected[1..],
+            ),
+            "the ends stand an hour later, and the workers count to them"
+        );
         assert_eq!(
             render(&tree),
             "session-coordina · unfiled · 3 agents · needs you: 0\n\
