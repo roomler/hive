@@ -12,10 +12,11 @@ publish.workspace = true
 workspace = true
 
 [features]
-# The contract suite of a store, `hive_store::contract::suite`, and the generators of hive-core that
-# the suite draws from. A crate with a store names it under [dev-dependencies] alone, so the binary
-# is built without it. The store in memory is built without the feature: the daemon writes to it
-# until block B08 brings the database.
+# The contract suite of a store, `hive_store::contract::suite`, the double of a sanitizer that
+# passes every body, `hive_store::blobs::clean`, and the generators of hive-core that the suite
+# draws from. They serve tests alone: a crate names the feature under [dev-dependencies] alone, so
+# the binary is built without it. The store in memory is built without the feature: the daemon
+# writes to it until block B08 brings the database.
 suite = ["dep:proptest", "hive-core/testing"]
 
 [dependencies]
