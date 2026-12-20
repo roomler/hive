@@ -23,7 +23,8 @@ use crate::backends::{Backend, BackendError, BackendKind, MATCHER_KEY, MOST, Sec
 use crate::deliver::{Ask, GrantToken, VariableName};
 use crate::folder::scratch::Scratch;
 use crate::folder::{Files, Folder, PlainFiles, SeededKeys};
-use crate::handles::{Book, EntryName};
+use crate::handles::{Book, EntryName, KeyId};
+use crate::matcher::Known;
 use crate::scope::{Line, Step, Tree, UseOf};
 
 /// The seed of the canary values of every test here, so that a child process draws them again.
@@ -1081,13 +1082,29 @@ fn adding(handle: &Handle) -> Add {
     }
 }
 
-/// The names of the entries of values that `kept` holds, and the value of each: not the key of the
-/// matcher.
+/// Whether the whole name `name` of an entry is one of a key of the matcher, with an id or without.
+fn is_matcher_key(name: &str) -> bool {
+    let account = name.rsplit('/').next().unwrap_or_default();
+    account == EntryName::MATCHER || account.starts_with(&format!("{}.", EntryName::MATCHER))
+}
+
+/// The names of the entries of keys of the matcher in `kept`.
+fn matcher_keys(kept: &Kept) -> Vec<String> {
+    let entries = kept.entries.lock().unwrap();
+    entries
+        .keys()
+        .filter(|name| is_matcher_key(name))
+        .cloned()
+        .collect()
+}
+
+/// The names of the entries of values that `kept` holds, and the value of each: not the keys of
+/// the matcher.
 fn entries(kept: &Kept) -> BTreeMap<String, Vec<u8>> {
     let entries = kept.entries.lock().unwrap();
     entries
         .iter()
-        .filter(|(name, _)| !name.ends_with("/matcher"))
+        .filter(|(name, _)| !is_matcher_key(name))
         .map(|(name, value)| (name.clone(), bytes(value)))
         .collect()
 }
@@ -1243,7 +1260,9 @@ fn an_add_that_loses_the_race_removes_its_own_entry_and_says_so() {
 }
 
 /// An add that finds the lock held after it stored its value removes the entry again and says
-/// that the vault is busy; where the store does not remove it, the add says which entry is left.
+/// that the vault is busy, and so it removes the key of the matcher that it made, which no
+/// `known.json` records (decision T171); where the store does not remove them, the add says
+/// which entries are left.
 #[test]
 fn an_add_that_does_not_finish_removes_its_entry_or_says_it_is_left() {
     for removes in [true, false] {
@@ -1268,6 +1287,11 @@ fn an_add_that_does_not_finish_removes_its_entry_or_says_it_is_left() {
                 entries(&kept).is_empty(),
                 "the entry of an add that did not finish stays"
             );
+            assert_eq!(
+                matcher_keys(&kept),
+                Vec::<String>::new(),
+                "the key of the matcher that no known.json records stays: Vault::add"
+            );
         } else {
             let left = entries(&kept);
             let Some(VaultError::Left {
@@ -1278,12 +1302,23 @@ fn an_add_that_does_not_finish_removes_its_entry_or_says_it_is_left() {
             else {
                 panic!("an entry left is not said: {error:?}");
             };
+            let VaultError::Left {
+                error,
+                entry: key,
+                removal: key_removal,
+            } = *error
+            else {
+                panic!("the key of the matcher left is not said");
+            };
             assert_eq!(*error, VaultError::Busy);
             assert_eq!(left.keys().collect::<Vec<_>>(), [&entry]);
-            assert_eq!(
-                removal,
-                BackendError::Failed("the store refused".to_owned())
-            );
+            assert_eq!(matcher_keys(&kept), [key]);
+            for removal in [removal, key_removal] {
+                assert_eq!(
+                    removal,
+                    BackendError::Failed("the store refused".to_owned())
+                );
+            }
         }
         drop(held);
     }
@@ -1548,9 +1583,22 @@ fn found(vault: &Vault, text: &[u8]) -> Vec<Handle> {
 }
 
 impl Kit {
-    /// The name of the entry of the key of the matcher.
+    /// The id of the key of the matcher that `known.json` records, or none.
+    fn recorded(&self) -> Option<KeyId> {
+        std::fs::read(self.scratch.folder().known())
+            .ok()
+            .and_then(|bytes| Known::from_text(&bytes))
+            .and_then(|known| known.key())
+            .map(KeyId::of_bytes)
+    }
+
+    /// The name of the entry of the key of the matcher that `known.json` records, or of the entry
+    /// without an id where it records none.
     fn key_entry(&self) -> String {
-        EntryName::matcher(self.vault.id()).text()
+        match self.recorded() {
+            Some(id) => EntryName::matcher(self.vault.id(), id).text(),
+            None => EntryName::matcher_without_id(self.vault.id()).text(),
+        }
     }
 
     /// The bytes of the key of the matcher in the store, or `None`.
@@ -1811,3 +1859,4 @@ fn a_check_writes_nothing_where_another_command_changed_the_prints_meanwhile() {
 }
 
 mod changes;
+mod race;

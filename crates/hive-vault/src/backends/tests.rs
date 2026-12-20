@@ -8,12 +8,12 @@ use age::x25519;
 use hive_core::handle::Handle;
 
 use super::contract::{self, Broken};
-use super::file::FileStore;
+use super::file::{FileStore, KEY_LINE, key_id};
 use super::memory::MemoryStore;
 use super::*;
 use crate::folder::scratch::Scratch;
 use crate::folder::{Files, PlainFiles, SeededKeys};
-use crate::handles::{Mark, VaultId};
+use crate::handles::{KeyId, Mark, VaultId};
 
 fn vault() -> VaultId {
     VaultId::of_bytes([29; VaultId::BYTES])
@@ -34,6 +34,40 @@ fn invented(len: usize) -> Secret {
 
 fn file_store(scratch: &Scratch, files: Arc<dyn Files>) -> FileStore {
     FileStore::new(scratch.folder(), files)
+}
+
+/// The id of the key that `key.json` of the folder of `scratch` records.
+fn recorded(scratch: &Scratch) -> KeyId {
+    let text: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(scratch.folder().key_record()).unwrap()).unwrap();
+    KeyId::from_text(text["key"].as_str().unwrap()).unwrap()
+}
+
+/// The entry of the store of the system that keeps the key that the vault of `scratch` records.
+fn recorded_entry(scratch: &Scratch) -> EntryName {
+    EntryName::file_key(&vault(), recorded(scratch))
+}
+
+/// The file of age in a file of a value, after the line that names its key, as
+/// `tail -n +2 <file>` gives it, and the id that the line names.
+fn age_part(file: &[u8]) -> (KeyId, &[u8]) {
+    let rest = file
+        .strip_prefix(KEY_LINE.as_bytes())
+        .expect("the file names its key");
+    let end = rest.iter().position(|b| *b == b'\n').unwrap();
+    let id = KeyId::from_text(std::str::from_utf8(&rest[..end]).unwrap()).unwrap();
+    (id, &rest[end + 1..])
+}
+
+/// The identity in the text of an identity file of age.
+fn identity_in_text(text: &[u8]) -> x25519::Identity {
+    std::str::from_utf8(text)
+        .unwrap()
+        .lines()
+        .find(|line| line.starts_with("AGE-SECRET-KEY-1"))
+        .unwrap()
+        .parse()
+        .unwrap()
 }
 
 /// The plain files, which refuse to read the key file while `refuse` is set, as the files of a
@@ -153,7 +187,10 @@ fn the_encrypted_file_reads_with_the_age_library_and_its_key_file() {
         .join("client")
         .join("reports-db.0707070707070707.age");
     assert_eq!(entry.file(&folder.files()), path);
-    let encrypted = std::fs::read(&path).unwrap();
+    let file = std::fs::read(&path).unwrap();
+    // The first line names the key that the vault records, and the file of age follows it.
+    let (named, encrypted) = age_part(&file);
+    assert_eq!(named, recorded(&scratch));
     assert!(encrypted.starts_with(b"age-encryption.org/v1\n"));
     let plain = value.expose(<[u8]>::to_vec);
     assert!(
@@ -163,8 +200,14 @@ fn the_encrypted_file_reads_with_the_age_library_and_its_key_file() {
         "the file does not hold the value in the clear"
     );
 
-    // As `age -d -i key.txt <file>` reads it: the identity file of age, and its decryptor.
+    // As `tail -n +2 <file> | age -d -i key.txt` reads it: the identity file of age, and its
+    // decryptor.
     let key = std::fs::read(folder.file_key()).unwrap();
+    assert_eq!(
+        key_id(&identity_in_text(&key)),
+        named,
+        "the id is the key's"
+    );
     assert!(
         key.split(|b| *b == b'\n')
             .any(|line| line.starts_with(b"# public key: age1"))
@@ -174,7 +217,7 @@ fn the_encrypted_file_reads_with_the_age_library_and_its_key_file() {
         .into_identities()
         .unwrap();
     let mut read = Vec::new();
-    age::Decryptor::new(encrypted.as_slice())
+    age::Decryptor::new(encrypted)
         .unwrap()
         .decrypt(identities.iter().map(|identity| identity.as_ref()))
         .unwrap()
@@ -263,7 +306,7 @@ fn a_value_larger_than_the_store_keeps_is_refused_with_its_limit() {
 }
 
 #[test]
-fn a_file_that_another_vault_encrypted_does_not_decrypt() {
+fn a_file_that_names_another_key_than_the_vault_records_is_refused_with_its_cause() {
     let (one, two) = (Scratch::new("file-one"), Scratch::new("file-two"));
     let entry = entry("vault:moved");
     file_store(&one, Arc::new(PlainFiles))
@@ -275,10 +318,40 @@ fn a_file_that_another_vault_encrypted_does_not_decrypt() {
         entry.file(&one.folder().files()),
         entry.file(&two.folder().files()),
     );
-    std::fs::copy(from, to).unwrap();
-    assert!(
-        matches!(other.get(&entry), Err(BackendError::Failed(why)) if why.contains("does not decrypt"))
+    let theirs = std::fs::read(&from).unwrap();
+    std::fs::copy(&from, &to).unwrap();
+    let (ids, mine) = (
+        [recorded(&one).to_string(), recorded(&two).to_string()],
+        "the vault records the key",
     );
+    match other.get(&entry) {
+        Err(BackendError::Failed(why)) => assert!(
+            why.contains("names the key")
+                && why.contains(mine)
+                && ids.iter().all(|id| why.contains(id.as_str()))
+                && !why.contains("does not decrypt"),
+            "the refusal names both keys, and is no decryption that failed"
+        ),
+        Err(_) => panic!("a file that names another key is refused in other words"),
+        Ok(_) => panic!("a file that names another key is read"),
+    }
+
+    // A file that names the key recorded and was encrypted under another does not decrypt.
+    let (_, age) = age_part(&theirs);
+    let mut forged = format!("{KEY_LINE}{}\n", recorded(&two)).into_bytes();
+    forged.extend_from_slice(age);
+    std::fs::write(&to, &forged).unwrap();
+    assert!(matches!(
+        other.get(&entry),
+        Err(BackendError::Failed(why)) if why.contains("does not decrypt with the key that it names")
+    ));
+
+    // A file that names a key while the vault records none says that the record is missing.
+    std::fs::remove_file(two.folder().key_record()).unwrap();
+    assert!(matches!(
+        other.get(&entry),
+        Err(BackendError::Failed(why)) if why.contains("records no key") && why.contains("key.json")
+    ));
 }
 
 #[test]
@@ -339,11 +412,11 @@ fn a_store_that_refused_at_the_opening_is_never_traded_for_the_file() {
     );
     let keys = SeededKeys::new(61);
     assert_eq!(
-        backends.matcher_key(&vault(), &keys, true).err(),
+        backends.matcher_key(&vault(), None, &keys, true).err(),
         Some(refused.clone())
     );
     assert_eq!(
-        backends.matcher_key(&vault(), &keys, false).err(),
+        backends.matcher_key(&vault(), None, &keys, false).err(),
         Some(refused)
     );
     assert!(
@@ -514,10 +587,126 @@ fn a_key_made_by_a_second_writer_never_replaces_the_first() {
     assert_eq!(std::fs::read(folder.file_key()).unwrap(), key);
 }
 
+/// The plain files, where another writer of the store records its key and keeps a value between
+/// the first read of `key.json`, which finds none, and the rest of the put.
+struct StaleRecord {
+    other: FileStore,
+    first: AtomicBool,
+}
+
+impl Files for StaleRecord {
+    fn folder(&self, path: &Path) -> io::Result<()> {
+        PlainFiles.folder(path)
+    }
+
+    fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        PlainFiles.write(path, bytes)
+    }
+
+    fn create(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        PlainFiles.create(path, bytes)
+    }
+
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        if path.ends_with("key.json") && self.first.swap(false, Ordering::SeqCst) {
+            assert!(self.other.put(&entry("vault:first"), &invented(10)).is_ok());
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        }
+        PlainFiles.read(path)
+    }
+
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        PlainFiles.remove(path)
+    }
+
+    fn list(&self, folder: &Path) -> io::Result<Vec<PathBuf>> {
+        PlainFiles.list(folder)
+    }
+}
+
+/// A writer that read no record, and finds no key it may take while the folder holds a file,
+/// reads the record again, as another writer records its key before it writes a file: it keeps
+/// its value under the key recorded since, and is not told that the key is lost.
+#[test]
+fn a_writer_whose_first_read_of_the_record_is_stale_takes_the_key_recorded_since() {
+    let scratch = Scratch::new("file-stale-record");
+    let keeper = Arc::new(MemoryStore::new(MOST));
+    let keeping = |files: Arc<dyn Files>| {
+        file_store(&scratch, files).keeping_its_key_in(Ok(keeper.clone()), &vault())
+    };
+    let store = keeping(Arc::new(StaleRecord {
+        other: keeping(Arc::new(PlainFiles)),
+        first: AtomicBool::new(true),
+    }));
+    let late = entry("vault:late");
+    assert!(
+        store.put(&late, &invented(20)).is_ok(),
+        "the writer takes the key recorded since its first read"
+    );
+    let plain = keeping(Arc::new(PlainFiles));
+    for (kept, value) in [(entry("vault:first"), invented(10)), (late, invented(20))] {
+        assert_eq!(
+            plain.get(&kept).map(|value| bytes(&value)).ok(),
+            Some(bytes(&value))
+        );
+    }
+    assert_eq!(keeper.names(), [recorded_entry(&scratch).text()]);
+}
+
+/// A store of the system that says it kept an entry, holds none, and does not remove it.
+struct Stuck;
+
+impl Backend for Stuck {
+    fn kind(&self) -> BackendKind {
+        BackendKind::System
+    }
+
+    fn most(&self) -> usize {
+        MOST
+    }
+
+    fn put(&self, _: &EntryName, _: &Secret) -> Result<(), BackendError> {
+        Ok(())
+    }
+
+    fn get(&self, _: &EntryName) -> Result<Secret, BackendError> {
+        Err(BackendError::Missing)
+    }
+
+    fn remove(&self, _: &EntryName) -> Result<(), BackendError> {
+        Err(BackendError::Failed(
+            "the store of the test removes nothing".to_owned(),
+        ))
+    }
+}
+
+/// A key that a writer made and does not use, in an entry that the store does not remove, is
+/// said with the name of that entry, which a person then removes with the tool of the store.
+#[test]
+fn a_key_that_the_store_does_not_remove_is_said_with_its_entry() {
+    let scratch = Scratch::new("key-stuck");
+    let store = file_store(&scratch, Arc::new(PlainFiles))
+        .keeping_its_key_in(Ok(Arc::new(Stuck)), &vault());
+    let prefix = format!("hive/{}/file-key.", vault().as_str());
+    assert!(matches!(
+        store.put(&entry("vault:client/stuck"), &invented(8)),
+        Err(BackendError::Failed(why))
+            if why.contains("did not keep") && why.contains(&prefix) && why.contains("not removed")
+    ));
+    assert!(
+        !scratch.folder().key_record().exists(),
+        "no key is recorded"
+    );
+}
+
 #[test]
 fn writers_without_the_lock_never_lose_a_value_or_the_key() {
     let scratch = Scratch::new("file-threads");
     let store = file_store(&scratch, Arc::new(PlainFiles));
+    // Once the key is recorded, no writer of a value takes the lock (`race` holds the first).
+    store
+        .put(&entry("vault:thread/first"), &invented(19))
+        .unwrap();
     let entries: Vec<EntryName> = (0..6)
         .map(|at| entry(&format!("vault:thread/t{at}")))
         .collect();
@@ -568,9 +757,9 @@ impl Backend for Asking {
 #[test]
 fn the_key_of_the_matcher_is_kept_as_a_value_in_an_entry_that_no_handle_names() {
     let keys = SeededKeys::new(59);
-    let matcher = EntryName::matcher(&vault());
-    assert_eq!(matcher.text(), format!("hive/{}/matcher", vault().as_str()));
-    assert_eq!(matcher.handle(), None);
+    let before = EntryName::matcher_without_id(&vault());
+    assert_eq!(before.text(), format!("hive/{}/matcher", vault().as_str()));
+    assert_eq!(before.handle(), None);
 
     // Where no store of the system answers: in the encrypted file, never in a plain file.
     let scratch = Scratch::new("matcher-file");
@@ -580,31 +769,43 @@ fn the_key_of_the_matcher_is_kept_as_a_value_in_an_entry_that_no_handle_names() 
         file: Box::new(file_store(&scratch, Arc::new(PlainFiles))),
     };
     assert_eq!(
-        file.matcher_key(&vault(), &keys, false).unwrap_err(),
+        file.matcher_key(&vault(), None, &keys, false).unwrap_err(),
         BackendError::Missing
     );
-    let made = bytes(&file.matcher_key(&vault(), &keys, true).unwrap());
+    let made = file.matcher_key(&vault(), None, &keys, true).unwrap();
+    assert!(made.made, "the key is made");
+    let id = made.entry.key_id().expect("its entry is named by its id");
+    let made = bytes(&made.key);
     assert_eq!(made.len(), MATCHER_KEY);
+    let mut array = [0; MATCHER_KEY];
+    array.copy_from_slice(&made);
     assert_eq!(
-        bytes(&file.matcher_key(&vault(), &keys, true).unwrap()),
-        made
+        id,
+        KeyId::of_bytes(crate::matcher::MatchKey::from_bytes(array).id())
     );
+    let matcher = EntryName::matcher(&vault(), id);
     assert_eq!(
-        bytes(&file.matcher_key(&vault(), &keys, false).unwrap()),
-        made
+        matcher.text(),
+        format!("hive/{}/matcher.{id}", vault().as_str())
     );
-    let kept = folder.files().join("matcher.key.age");
+    for make in [true, false] {
+        let read = file.matcher_key(&vault(), Some(id), &keys, make).unwrap();
+        assert_eq!(
+            (bytes(&read.key), read.made, read.entry.clone()),
+            (made.clone(), false, matcher.clone())
+        );
+    }
+    let kept = folder.files().join(format!("matcher.{id}.key.age"));
     assert_eq!(matcher.file(&folder.files()), kept);
-    assert!(
-        std::fs::read(&kept)
-            .unwrap()
-            .starts_with(b"age-encryption.org/v1\n")
-    );
+    let file = std::fs::read(&kept).unwrap();
+    let (_, age) = age_part(&file);
+    assert!(age.starts_with(b"age-encryption.org/v1\n"));
     let mut plain = vec![
         folder.id_file(),
         folder.book(),
         folder.known(),
         folder.file_key(),
+        folder.key_record(),
         kept,
     ];
     plain.push(folder.root().join("matcher.key"));
@@ -623,15 +824,67 @@ fn the_key_of_the_matcher_is_kept_as_a_value_in_an_entry_that_no_handle_names() 
         system: Ok(Box::new(MemoryStore::new(MOST))),
         file: Box::new(file_store(&other, Arc::new(PlainFiles))),
     };
-    let made = bytes(&system.matcher_key(&vault(), &keys, true).unwrap());
+    let made = system.matcher_key(&vault(), None, &keys, true).unwrap();
     let held = system
         .of(BackendKind::System)
         .unwrap()
-        .get(&matcher)
+        .get(&made.entry)
         .unwrap();
-    assert_eq!(bytes(&held), made);
-    assert!(!matcher.file(&other.folder().files()).exists());
+    assert_eq!(bytes(&held), bytes(&made.key));
+    assert!(!made.entry.file(&other.folder().files()).exists());
     assert!(!other.folder().file_key().exists());
+
+    // A second key made where none is read is made in an entry of its own, beside the first, and
+    // forgetting it leaves the first.
+    let second = system.matcher_key(&vault(), None, &keys, true).unwrap();
+    assert!(second.made);
+    assert_ne!(second.entry, made.entry, "a key never replaces a key");
+    system.forget_matcher_key(&second.entry).unwrap();
+    assert_eq!(
+        system
+            .of(BackendKind::System)
+            .unwrap()
+            .get(&second.entry)
+            .err(),
+        Some(BackendError::Missing)
+    );
+    assert_eq!(
+        bytes(
+            &system
+                .matcher_key(&vault(), made.entry.key_id(), &keys, false)
+                .unwrap()
+                .key
+        ),
+        bytes(&made.key)
+    );
+
+    // A key kept in the entry without an id, by a build before the ids, is read, also after the
+    // id of another key that is missing; a key that is in the entry of its id comes first.
+    let legacy = Secret::new(vec![5; MATCHER_KEY]);
+    system
+        .of(BackendKind::System)
+        .unwrap()
+        .put(&before, &legacy)
+        .unwrap();
+    let missing = KeyId::of_bytes([1; KeyId::BYTES]);
+    for recorded in [None, Some(missing)] {
+        let read = system
+            .matcher_key(&vault(), recorded, &keys, false)
+            .unwrap();
+        assert_eq!(
+            (bytes(&read.key), read.made, read.entry.clone()),
+            (bytes(&legacy), false, before.clone())
+        );
+    }
+    assert_eq!(
+        bytes(
+            &system
+                .matcher_key(&vault(), made.entry.key_id(), &keys, false)
+                .unwrap()
+                .key
+        ),
+        bytes(&made.key)
+    );
 }
 
 #[test]
@@ -644,7 +897,7 @@ fn a_key_of_the_matcher_that_is_not_read_is_said_and_none_is_made() {
         file: Box::new(file_store(&scratch, Arc::new(PlainFiles))),
     };
     assert_eq!(
-        asking.matcher_key(&vault(), &keys, true).unwrap_err(),
+        asking.matcher_key(&vault(), None, &keys, true).unwrap_err(),
         BackendError::Asks
     );
     assert!(!scratch.folder().files().exists());
@@ -655,13 +908,13 @@ fn a_key_of_the_matcher_that_is_not_read_is_said_and_none_is_made() {
         system: Err(BackendError::Unavailable("no session bus".to_owned())),
         file: Box::new(file_store(&scratch, Arc::new(PlainFiles))),
     };
-    let matcher = EntryName::matcher(&vault());
+    let matcher = EntryName::matcher_without_id(&vault());
     short
         .file
         .put(&matcher, &invented(MATCHER_KEY - 1))
         .unwrap();
     assert!(matches!(
-        short.matcher_key(&vault(), &keys, true),
+        short.matcher_key(&vault(), None, &keys, true),
         Err(BackendError::Failed(why)) if why.contains("32 bytes")
     ));
     assert_eq!(
@@ -690,31 +943,31 @@ fn the_encrypted_file_keeps_its_key_in_the_store_of_the_system_and_writes_no_key
     store.put(&kept, &value).unwrap();
     assert_eq!(bytes(&store.get(&kept).unwrap()), bytes(&value));
     assert!(!folder.file_key().exists(), "no plain key file");
-    assert!(!EntryName::file_key(&vault()).file(&folder.files()).exists());
+    assert!(!recorded_entry(&scratch).file(&folder.files()).exists());
 
-    // The store keeps an identity file of age, which reads the file as `age -d` reads it.
-    let key = bytes(&keeper.get(&EntryName::file_key(&vault())).unwrap());
+    // The store keeps an identity file of age in the entry named by the id that the vault
+    // records, which reads the file as `age -d` reads it after its first line.
+    let key = bytes(&keeper.get(&recorded_entry(&scratch)).unwrap());
+    assert_eq!(key_id(&identity_in_text(&key)), recorded(&scratch));
+    assert_eq!(keeper.names(), [recorded_entry(&scratch).text()]);
+    let file = std::fs::read(kept.file(&folder.files())).unwrap();
+    let (named, age) = age_part(&file);
+    assert_eq!(named, recorded(&scratch));
     let mut read = Vec::new();
-    age::Decryptor::new(
-        std::fs::read(kept.file(&folder.files()))
-            .unwrap()
-            .as_slice(),
-    )
-    .unwrap()
-    .decrypt(identities_of(&key).iter().map(AsRef::as_ref))
-    .unwrap()
-    .read_to_end(&mut read)
-    .unwrap();
+    age::Decryptor::new(age)
+        .unwrap()
+        .decrypt(identities_of(&key).iter().map(AsRef::as_ref))
+        .unwrap()
+        .read_to_end(&mut read)
+        .unwrap();
     assert_eq!(read, bytes(&value));
 
     // A second value is encrypted to the same key: no key replaces it.
     store
         .put(&entry("vault:client/other"), &invented(5))
         .unwrap();
-    assert_eq!(
-        bytes(&keeper.get(&EntryName::file_key(&vault())).unwrap()),
-        key
-    );
+    assert_eq!(bytes(&keeper.get(&recorded_entry(&scratch)).unwrap()), key);
+    assert_eq!(keeper.names(), [recorded_entry(&scratch).text()]);
 }
 
 #[test]
@@ -733,57 +986,154 @@ fn a_key_file_made_before_the_store_is_kept_and_no_key_is_made_beside_it() {
     let second = entry("vault:client/second");
     store.put(&second, &invented(9)).unwrap();
     assert_eq!(
-        keeper.get(&EntryName::file_key(&vault())).err(),
-        Some(BackendError::Missing),
+        keeper.names(),
+        Vec::<String>::new(),
         "no key is made in the store beside the key file"
     );
+    assert_eq!(recorded(&scratch), key_id(&identity_in_text(&key_file)));
     assert_eq!(std::fs::read(folder.file_key()).unwrap(), key_file);
     assert_eq!(bytes(&store.get(&first).unwrap()), bytes(&invented(7)));
     assert_eq!(bytes(&store.get(&second).unwrap()), bytes(&invented(9)));
 }
 
-#[test]
-fn a_file_is_read_with_every_identity_of_the_vault() {
-    let scratch = Scratch::new("key-both");
-    let under_the_file = entry("vault:client/under-the-file");
-    file_store(&scratch, Arc::new(PlainFiles))
-        .put(&under_the_file, &invented(11))
+/// Writes `value` as a build before the ids wrote the file of `entry`: the file of age alone,
+/// encrypted to `identity`.
+fn written_before_the_ids(
+    scratch: &Scratch,
+    entry: &EntryName,
+    identity: &x25519::Identity,
+    value: &[u8],
+) {
+    let path = entry.file(&scratch.folder().files());
+    PlainFiles.folder(path.parent().unwrap()).unwrap();
+    PlainFiles
+        .write(&path, &age::encrypt(&identity.to_public(), value).unwrap())
         .unwrap();
+}
 
-    let keeper = Arc::new(MemoryStore::new(MOST));
+/// The text of an identity file of age of `identity`.
+fn identity_file(identity: &x25519::Identity) -> Secret {
+    Secret::new(format!("{}\n", identity.to_string().expose_secret()).into_bytes())
+}
+
+/// A vault of the key file made before the ids: its files read as they are, a read records
+/// nothing, and the first value that it keeps after the change records the id of its key file,
+/// under which the new file is encrypted and which it names. The key file stays as it is.
+#[test]
+fn a_key_file_made_before_the_ids_reads_and_is_recorded_at_the_first_value() {
+    let scratch = Scratch::new("key-file-before-ids");
+    let folder = scratch.folder();
     let made = x25519::Identity::generate();
-    let text = format!("{}\n", made.to_string().expose_secret());
-    keeper
-        .put(
-            &EntryName::file_key(&vault()),
-            &Secret::new(text.into_bytes()),
+    PlainFiles.folder(folder.root()).unwrap();
+    PlainFiles
+        .create(
+            &folder.file_key(),
+            identity_file(&made).expose(<[u8]>::to_vec).as_slice(),
         )
         .unwrap();
-    let store = file_store(&scratch, Arc::new(PlainFiles)).keeping_its_key_in(Ok(keeper), &vault());
-    let under_the_store = entry("vault:client/under-the-store");
-    store.put(&under_the_store, &invented(13)).unwrap();
+    let key_file = std::fs::read(folder.file_key()).unwrap();
+    let old = entry("vault:client/old");
+    written_before_the_ids(&scratch, &old, &made, b"an invented old value");
+
+    let store = file_store(&scratch, Arc::new(PlainFiles));
+    assert_eq!(bytes(&store.get(&old).unwrap()), b"an invented old value");
+    assert!(!folder.key_record().exists(), "a read records nothing");
+
+    let new = entry("vault:client/new");
+    store.put(&new, &invented(17)).unwrap();
     assert_eq!(
-        bytes(&store.get(&under_the_file).unwrap()),
-        bytes(&invented(11))
+        recorded(&scratch),
+        key_id(&made),
+        "the key made before is recorded"
     );
-    assert_eq!(
-        bytes(&store.get(&under_the_store).unwrap()),
-        bytes(&invented(13))
+    let (named, _) = age_part(&std::fs::read(new.file(&folder.files())).unwrap());
+    assert_eq!(named, key_id(&made));
+    assert_eq!(bytes(&store.get(&old).unwrap()), b"an invented old value");
+    assert_eq!(bytes(&store.get(&new).unwrap()), bytes(&invented(17)));
+    assert_eq!(std::fs::read(folder.file_key()).unwrap(), key_file);
+}
+
+/// A vault whose store of the system kept the key in the entry without an id, made before the
+/// ids, with files made under it and under a key file beside it: every file reads, with every key
+/// that has no id; the first value that it keeps after the change records the key of the store,
+/// as the key that a new file was encrypted to before, and no entry named by an id is made. A
+/// reader of the key file alone reads the files of the key file.
+#[test]
+fn a_key_of_the_store_made_before_the_ids_reads_and_is_recorded_at_the_first_value() {
+    let scratch = Scratch::new("key-store-before-ids");
+    let under_the_file = entry("vault:client/under-the-file");
+    let in_file = x25519::Identity::generate();
+    PlainFiles.folder(scratch.folder().root()).unwrap();
+    PlainFiles
+        .create(
+            &scratch.folder().file_key(),
+            identity_file(&in_file).expose(<[u8]>::to_vec).as_slice(),
+        )
+        .unwrap();
+    written_before_the_ids(
+        &scratch,
+        &under_the_file,
+        &in_file,
+        b"an invented value of the file",
     );
 
-    // A new file is encrypted to the identity of the store, which the store of the system keeps.
+    let keeper = Arc::new(MemoryStore::new(MOST));
+    let in_store = x25519::Identity::generate();
+    let before = EntryName::file_key_without_id(&vault());
+    keeper.put(&before, &identity_file(&in_store)).unwrap();
+    let under_the_store = entry("vault:client/under-the-store");
+    written_before_the_ids(
+        &scratch,
+        &under_the_store,
+        &in_store,
+        b"an invented value of the store",
+    );
+    let store =
+        file_store(&scratch, Arc::new(PlainFiles)).keeping_its_key_in(Ok(keeper.clone()), &vault());
+    for (entry, value) in [
+        (&under_the_file, b"an invented value of the file".as_slice()),
+        (
+            &under_the_store,
+            b"an invented value of the store".as_slice(),
+        ),
+    ] {
+        assert_eq!(bytes(&store.get(entry).unwrap()), value);
+    }
+    assert!(
+        !scratch.folder().key_record().exists(),
+        "a read records nothing"
+    );
+
+    let new = entry("vault:client/new");
+    store.put(&new, &invented(13)).unwrap();
+    assert_eq!(recorded(&scratch), key_id(&in_store));
+    assert_eq!(keeper.names(), [before.text()], "the key stays where it is");
     let mut read = Vec::new();
-    age::Decryptor::new(
-        std::fs::read(under_the_store.file(&scratch.folder().files()))
-            .unwrap()
-            .as_slice(),
-    )
-    .unwrap()
-    .decrypt(std::iter::once(&made as &dyn age::Identity))
-    .unwrap()
-    .read_to_end(&mut read)
-    .unwrap();
+    let file = std::fs::read(new.file(&scratch.folder().files())).unwrap();
+    age::Decryptor::new(age_part(&file).1)
+        .unwrap()
+        .decrypt(std::iter::once(&in_store as &dyn age::Identity))
+        .unwrap()
+        .read_to_end(&mut read)
+        .unwrap();
     assert_eq!(read, bytes(&invented(13)));
+    for (entry, value) in [
+        (&under_the_file, b"an invented value of the file".as_slice()),
+        (
+            &under_the_store,
+            b"an invented value of the store".as_slice(),
+        ),
+    ] {
+        assert_eq!(bytes(&store.get(entry).unwrap()), value);
+    }
+    assert_eq!(
+        bytes(
+            &file_store(&scratch, Arc::new(PlainFiles))
+                .get(&under_the_file)
+                .unwrap()
+        ),
+        b"an invented value of the file"
+    );
 }
 
 #[test]
@@ -801,26 +1151,40 @@ fn a_store_that_asks_for_the_key_is_the_answer_and_no_key_is_made() {
 
 #[test]
 fn the_encrypted_file_never_keeps_its_own_key() {
-    let key = EntryName::file_key(&vault());
-    assert_eq!(key.text(), format!("hive/{}/file-key", vault().as_str()));
-    assert_eq!(key.handle(), None);
+    let id = KeyId::of_bytes([3; KeyId::BYTES]);
     let scratch = Scratch::new("key-own");
-    assert_eq!(
-        key.file(&scratch.folder().files()),
-        scratch.folder().files().join("file.key.age")
-    );
     let store = file_store(&scratch, Arc::new(PlainFiles));
-    for answer in [
-        store.put(&key, &invented(3)),
-        store.get(&key).map(|_| ()),
-        store.remove(&key),
+    for (key, name, file) in [
+        (
+            EntryName::file_key(&vault(), id),
+            format!("file-key.{id}"),
+            format!("file.{id}.key.age"),
+        ),
+        (
+            EntryName::file_key_without_id(&vault()),
+            "file-key".to_owned(),
+            "file.key.age".to_owned(),
+        ),
     ] {
-        assert!(
-            matches!(answer, Err(BackendError::Failed(ref why)) if why.contains("its own key")),
-            "{answer:?}"
+        assert_eq!(key.text(), format!("hive/{}/{name}", vault().as_str()));
+        assert_eq!(key.handle(), None);
+        assert_eq!(
+            key.file(&scratch.folder().files()),
+            scratch.folder().files().join(file)
         );
+        for answer in [
+            store.put(&key, &invented(3)),
+            store.get(&key).map(|_| ()),
+            store.remove(&key),
+        ] {
+            assert!(
+                matches!(answer, Err(BackendError::Failed(ref why)) if why.contains("its own key")),
+                "{answer:?}"
+            );
+        }
     }
     assert!(!scratch.folder().file_key().exists());
+    assert!(!scratch.folder().key_record().exists());
 }
 
 #[test]
@@ -830,7 +1194,7 @@ fn the_encrypted_file_that_keeps_its_key_in_the_store_keeps_the_contract() {
     let store =
         file_store(&scratch, Arc::new(PlainFiles)).keeping_its_key_in(Ok(keeper.clone()), &vault());
     assert_eq!(contract::check(&store, &vault()), Ok(()));
-    assert!(keeper.get(&EntryName::file_key(&vault())).is_ok());
+    assert!(keeper.get(&recorded_entry(&scratch)).is_ok());
     assert!(!scratch.folder().file_key().exists());
 }
 
@@ -902,6 +1266,10 @@ fn a_key_that_the_store_did_not_keep_is_said_and_no_value_is_written_under_it() 
     ));
     assert!(!entry.file(&scratch.folder().files()).exists());
     assert!(!scratch.folder().file_key().exists());
+    assert!(
+        !scratch.folder().key_record().exists(),
+        "no key is recorded"
+    );
 }
 
 #[test]
@@ -912,11 +1280,12 @@ fn a_key_lost_from_the_store_while_files_hold_values_is_said_and_none_is_made() 
         file_store(&scratch, Arc::new(PlainFiles)).keeping_its_key_in(Ok(keeper.clone()), &vault());
     let first = entry("vault:client/first");
     store.put(&first, &invented(6)).unwrap();
-    keeper.remove(&EntryName::file_key(&vault())).unwrap();
+    let place = recorded_entry(&scratch);
+    keeper.remove(&place).unwrap();
 
     // The words name the entry of the store, where the key is put back, and never a key file.
     let second = entry("vault:client/second");
-    let place = EntryName::file_key(&vault()).text();
+    let place = place.text();
     for answer in [
         store.put(&second, &invented(7)),
         store.get(&first).map(|_| ()),
@@ -934,58 +1303,97 @@ fn a_key_lost_from_the_store_while_files_hold_values_is_said_and_none_is_made() 
         }
     }
     assert_eq!(
-        keeper.get(&EntryName::file_key(&vault())).err(),
-        Some(BackendError::Missing),
+        keeper.names(),
+        Vec::<String>::new(),
         "no key is made in the store"
     );
     assert!(!scratch.folder().file_key().exists(), "nor in a key file");
     assert!(!second.file(&scratch.folder().files()).exists());
+
+    // Where the record is lost too, no key is made while the files hold values.
+    std::fs::remove_file(scratch.folder().key_record()).unwrap();
+    match store.put(&second, &invented(7)) {
+        Err(BackendError::Failed(why)) => assert!(
+            why.contains("missing") && why.contains("key.json") && why.contains("backup"),
+            "the loss of the key and its record is said"
+        ),
+        _ => panic!("the loss of the key and its record is said in other words"),
+    }
+    assert_eq!(keeper.names(), Vec::<String>::new());
+    assert!(!scratch.folder().key_record().exists());
 }
 
 #[test]
 fn a_key_in_the_store_that_holds_no_key_of_age_is_refused_in_words_that_name_the_entry() {
-    let scratch = Scratch::new("key-short");
-    let folder = scratch.folder();
     let short = b"AGE-SECRET-KEY-1SHORT".to_vec();
-    let keeper = Arc::new(MemoryStore::new(MOST));
-    let key = EntryName::file_key(&vault());
-    keeper.put(&key, &Secret::new(short.clone())).unwrap();
-    let store =
-        file_store(&scratch, Arc::new(PlainFiles)).keeping_its_key_in(Ok(keeper.clone()), &vault());
-
-    // A put finds no file under `files`, where a key read as no key would be made in its place.
-    let put = entry("vault:client/short-put");
-    let answer = store.put(&put, &invented(5));
-    // A get finds a file, so it reads the key.
-    let held = entry("vault:client/short-held");
-    let encrypted = age::encrypt(&x25519::Identity::generate().to_public(), b"invented").unwrap();
-    PlainFiles
-        .folder(held.file(&folder.files()).parent().unwrap())
-        .unwrap();
-    PlainFiles
-        .write(&held.file(&folder.files()), &encrypted)
-        .unwrap();
-    for answer in [answer, store.get(&held).map(|_| ())] {
-        match answer {
-            Err(BackendError::Failed(why)) => assert!(
-                why.contains(&key.text())
-                    && why.contains("store of the system")
-                    && why.contains("holds no key of age")
-                    && !why.contains("key file")
-                    && !why.contains("AGE-SECRET-KEY")
-                    && !why.contains("SHORT"),
-                "the refusal names the entry and the store, and holds no part of the key"
-            ),
-            other => panic!("a key that holds no key of age is refused, not {other:?}"),
+    // The entry without an id of a build before the ids, and the entry named by the id that the
+    // vault records.
+    let recorded_id = KeyId::of_bytes([4; KeyId::BYTES]);
+    for (test, key, record) in [
+        ("key-short", EntryName::file_key_without_id(&vault()), false),
+        (
+            "key-short-named",
+            EntryName::file_key(&vault(), recorded_id),
+            true,
+        ),
+    ] {
+        let scratch = Scratch::new(test);
+        let folder = scratch.folder();
+        let keeper = Arc::new(MemoryStore::new(MOST));
+        keeper.put(&key, &Secret::new(short.clone())).unwrap();
+        if record {
+            PlainFiles.folder(folder.root()).unwrap();
+            let text = format!("{{\"version\": 1, \"key\": \"{recorded_id}\"}}\n");
+            PlainFiles
+                .create(&folder.key_record(), text.as_bytes())
+                .unwrap();
         }
+        let store = file_store(&scratch, Arc::new(PlainFiles))
+            .keeping_its_key_in(Ok(keeper.clone()), &vault());
+
+        // A put finds no file under `files`, where a key read as no key would be made in its
+        // place.
+        let put = entry("vault:client/short-put");
+        let answer = store.put(&put, &invented(5));
+        // A get finds a file, so it reads the key.
+        let held = entry("vault:client/short-held");
+        let other = x25519::Identity::generate();
+        if record {
+            let encrypted = age::encrypt(&other.to_public(), b"invented").unwrap();
+            let mut file = format!("{KEY_LINE}{recorded_id}\n").into_bytes();
+            file.extend_from_slice(&encrypted);
+            PlainFiles
+                .folder(held.file(&folder.files()).parent().unwrap())
+                .unwrap();
+            PlainFiles
+                .write(&held.file(&folder.files()), &file)
+                .unwrap();
+        } else {
+            written_before_the_ids(&scratch, &held, &other, b"invented");
+        }
+        for answer in [answer, store.get(&held).map(|_| ())] {
+            match answer {
+                Err(BackendError::Failed(why)) => assert!(
+                    why.contains(&key.text())
+                        && why.contains("store of the system")
+                        && why.contains("holds no key of age")
+                        && !why.contains("key file")
+                        && !why.contains("AGE-SECRET-KEY")
+                        && !why.contains("SHORT"),
+                    "the refusal names the entry and the store, and holds no part of the key"
+                ),
+                other => panic!("a key that holds no key of age is refused, not {other:?}"),
+            }
+        }
+        assert_eq!(
+            bytes(&keeper.get(&key).unwrap()),
+            short,
+            "the entry is kept"
+        );
+        assert_eq!(keeper.names(), [key.text()], "no key is made beside it");
+        assert!(!folder.file_key().exists(), "no key file is made");
+        assert!(!put.file(&folder.files()).exists(), "no value is written");
     }
-    assert_eq!(
-        bytes(&keeper.get(&key).unwrap()),
-        short,
-        "the entry is kept"
-    );
-    assert!(!folder.file_key().exists(), "no key file is made");
-    assert!(!put.file(&folder.files()).exists(), "no value is written");
 }
 
 #[test]
@@ -1034,7 +1442,7 @@ fn the_opener_shares_the_store_of_the_system_with_the_encrypted_file() {
     let key = backends
         .of(BackendKind::System)
         .unwrap()
-        .get(&EntryName::file_key(&vault()));
+        .get(&recorded_entry(&scratch));
     assert!(
         key.is_ok(),
         "the key is in the store that the backends hold"

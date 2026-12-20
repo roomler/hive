@@ -36,8 +36,12 @@
 //!
 //! An add takes the prints of a guarded value ([`Known::prints_of`]) before the value is wiped,
 //! under the key of the matcher, which it reads outside the lock as it reads the store, and makes
-//! where the vault holds no prints yet. Under the lock it writes them into `known.json`, beside
-//! the id of their key, and the record says that the value is seen. [`Vault::matcher`] makes the
+//! where the vault holds no prints yet, in a fresh entry named by the id of the key. Under the lock
+//! it writes them into `known.json`, beside the id of their key, and the record says that the
+//! value is seen. The id that `known.json` records is the key of the vault, and it takes a new
+//! key only over the record that its writer read: an add that finds there another key that a
+//! writer made and recorded first, with prints or with none, removes the key that it made, and
+//! takes the prints again under the key recorded (decision T171). [`Vault::matcher`] makes the
 //! matcher of the prints, and fails closed: it makes none where the key is missing, where the
 //! prints were taken under another key, or where a guarded value of the node has no prints, and
 //! the sanitizer then holds back every text, as it does whenever the matcher cannot run, until
@@ -58,12 +62,14 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 use crate::backends::file::FileStore;
-use crate::backends::{Backend, BackendError, BackendKind, Backends, MATCHER_KEY, MOST, Secret};
+use crate::backends::{
+    Backend, BackendError, BackendKind, Backends, MATCHER_KEY, MOST, MatcherKey, Secret,
+};
 use crate::deliver::{
     Ask, Delivered, Environment, Grant, GrantId, GrantToken, SHORTEST, VariableName, same_tag,
 };
 use crate::folder::{Files, Folder, Keys, LockError, VaultLock};
-use crate::handles::{Book, BookError, EntryName, Mark, Record, VaultId};
+use crate::handles::{Book, BookError, EntryName, KeyId, Mark, Record, VaultId};
 use crate::matcher::{Known, MatchKey, Matcher, Print};
 use crate::scope::{UseOf, allows};
 
@@ -128,9 +134,10 @@ pub enum VaultError {
     /// Another command added the handle while this add stored its value, outside the lock. This
     /// add removed its own entry again and left the record of the other.
     Raced(Handle),
-    /// An add did not finish, and the store did not remove the entry that it had stored the value
-    /// in. No record names that entry, so no delivery reads it, but the value stays there until the
-    /// person removes the entry with the store's own tool.
+    /// An add, a rotation or a check did not finish, and the store did not remove the entry that
+    /// it had made: the value of the add or the rotation, or a key of the matcher that no
+    /// `known.json` records (decision T171). No record names that entry, so no delivery reads it,
+    /// but what it keeps stays there until the person removes the entry with the store's own tool.
     Left {
         /// Why the add did not finish.
         error: Box<VaultError>,
@@ -235,6 +242,22 @@ impl From<io::Error> for VaultError {
 struct IdText {
     version: u32,
     vault: VaultId,
+}
+
+/// The key of the matcher, and its entry where the call that read it made it.
+struct Keyed {
+    key: MatchKey,
+    made: Option<EntryName>,
+}
+
+/// The prints of a value, the id of the key they were taken under, the id of the key that
+/// `known.json` recorded when the call read it, and the entry of the key where the call that
+/// took them made it, which it removes where `known.json` records another.
+pub(crate) struct Taken {
+    pub(crate) key: [u8; 16],
+    pub(crate) prints: Vec<Print>,
+    pub(crate) read: Option<[u8; 16]>,
+    pub(crate) made: Option<EntryName>,
 }
 
 /// The vault of a node.
@@ -382,8 +405,7 @@ impl Vault {
             Guard::Guarded => self.printed(&book, &add.handle, &value).map(Some),
             Guard::TooShort => Ok(None),
         };
-        drop(value);
-        let printed = match printed {
+        let mut printed = match printed {
             Ok(printed) => printed,
             Err(error) => return Err(taken_back(store, &entry, error)),
         };
@@ -399,27 +421,45 @@ impl Vault {
             stored: self.clock.now(),
             rotated: None,
         };
-        let written = self
-            .folder
-            .lock()
-            .map_err(VaultError::from)
-            .and_then(|lock| {
-                let mut book = self.book()?;
-                if book.get(&record.handle).is_some() {
-                    return Err(VaultError::Raced(record.handle.clone()));
-                }
-                if let Some((key, prints)) = printed {
-                    let mut known = self.known_under(key)?;
-                    known.put(&record.handle, prints);
-                    self.write_known(&known, &lock)?;
-                }
-                book.put(record.clone());
-                self.write_book(&book, &lock)
-            });
+        let mut written = self.write_added(&record, printed.as_ref());
+        if matches!(written, Err(VaultError::Matcher(ANOTHER_KEY)))
+            && let Some(lost) = printed.take()
+        {
+            written = self
+                .again(&book, &record.handle, &value, &lost)
+                .and_then(|again| {
+                    let written = self.write_added(&record, Some(&again));
+                    printed = Some(again);
+                    written
+                });
+        }
+        drop(value);
         match written {
             Ok(()) => Ok(Added { record }),
-            Err(error) => Err(taken_back(store, &entry, error)),
+            Err(error) => Err(taken_back(
+                store,
+                &entry,
+                self.unmade(printed.as_ref(), error),
+            )),
         }
+    }
+
+    /// Writes the prints of an add and its record, under the lock: refused where another command
+    /// added the handle since ([`VaultError::Raced`]), and where `known.json` holds prints under
+    /// another key than `printed` ([`ANOTHER_KEY`]).
+    fn write_added(&self, record: &Record, printed: Option<&Taken>) -> Result<(), VaultError> {
+        let lock = self.folder.lock()?;
+        let mut book = self.book()?;
+        if book.get(&record.handle).is_some() {
+            return Err(VaultError::Raced(record.handle.clone()));
+        }
+        if let Some(printed) = printed {
+            let mut known = self.known_under(printed.key, printed.read)?;
+            known.put(&record.handle, printed.prints.clone());
+            self.write_known(&known, &lock)?;
+        }
+        book.put(record.clone());
+        self.write_book(&book, &lock)
     }
 
     /// The matcher of the prints of the folder as they are now ([`crate::matcher`]), for the
@@ -443,7 +483,7 @@ impl Vault {
         if known.prints().is_empty() {
             return Ok(Matcher::empty());
         }
-        let key = self.match_key(false)?;
+        let key = self.match_key(known.key(), false)?.key;
         if known.key() != Some(key.id()) {
             return Err(VaultError::Matcher(ANOTHER_KEY));
         }
@@ -455,19 +495,22 @@ impl Vault {
     /// that opens a matcher that failed closed, and on macOS after an update, where the person
     /// gives the new build the yes of each entry.
     ///
-    /// Where the key of the matcher is missing it makes a new one, and where the key is new, or the
-    /// prints were taken under another key or do not read, it takes every print anew: a handle
+    /// Where the key of the matcher that `known.json` records is missing, or its entry holds
+    /// another key, it makes a new one in a fresh entry, and where the key is new, or the prints
+    /// were taken under another key or do not read, it takes every print anew: a handle
     /// whose value does not read is then unseen and keeps no print, and the matcher stays closed
     /// until a later check reads it. Under a key that stays, a handle whose value does not read
     /// keeps the prints that it had. The values are read and the key is made outside the lock,
     /// which is then taken to write the prints and the records; where another command changed the
     /// prints in the meantime, or switched a record that the check read to another entry, as a
-    /// rotation does, nothing is written, and the check says [`VaultError::Busy`].
+    /// rotation does, nothing is written, and the check says [`VaultError::Busy`]; a key that it
+    /// made is then removed again, as no other writer names it (decision T171).
     pub fn check(&self) -> Result<Vec<Checked>, VaultError> {
         let book = self.book()?;
         let before = self.known_if_read()?;
-        let key = match self.match_key(false) {
-            Err(VaultError::Matcher(MISSING_KEY)) => self.match_key(true)?,
+        let recorded = before.as_ref().and_then(Known::key);
+        let Keyed { key, made } = match self.match_key(recorded, false) {
+            Err(VaultError::Matcher(MISSING_KEY | ANOTHER_KEY)) => self.match_key(None, true)?,
             key => key?,
         };
         let id = key.id();
@@ -489,30 +532,50 @@ impl Vault {
             });
         }
         drop(key);
-        let lock = self.folder.lock()?;
-        let now = self.known_if_read()?;
-        if now != before {
-            return Err(VaultError::Busy);
-        }
-        // A record that another command switched to a new entry since the book was read, as a
-        // rotation from another opening does, holds a value that the check did not read: its
-        // prints would be those of the value before alone.
-        let mut current = self.book()?;
-        let moved = book
-            .records()
-            .iter()
-            .filter(|record| record.node == self.node && record.guard == Guard::Guarded)
-            .any(|record| current.get(&record.handle).map(|now| &now.mark) != Some(&record.mark));
-        if moved {
-            return Err(VaultError::Busy);
-        }
-        let mut known = match now {
-            Some(known) if known.key() == Some(id) => known,
-            _ => Known::under(id),
+        let prepared = self
+            .folder
+            .lock()
+            .map_err(VaultError::from)
+            .and_then(|lock| {
+                let now = self.known_if_read()?;
+                if now != before {
+                    return Err(VaultError::Busy);
+                }
+                // A record that another command switched to a new entry since the book was read, as a
+                // rotation from another opening does, holds a value that the check did not read: its
+                // prints would be those of the value before alone.
+                let current = self.book()?;
+                let moved = book
+                    .records()
+                    .iter()
+                    .filter(|record| record.node == self.node && record.guard == Guard::Guarded)
+                    .any(|record| {
+                        current.get(&record.handle).map(|now| &now.mark) != Some(&record.mark)
+                    });
+                if moved {
+                    return Err(VaultError::Busy);
+                }
+                let mut known = match now {
+                    Some(known) if known.key() == Some(id) => known,
+                    _ => Known::under(id),
+                };
+                for (handle, prints) in taken {
+                    known.put(&handle, prints);
+                }
+                Ok((lock, known, current))
+            });
+        let (lock, known, mut current) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let made = made.map(|entry| Taken {
+                    key: id,
+                    prints: Vec::new(),
+                    read: None,
+                    made: Some(entry),
+                });
+                return Err(self.unmade(made.as_ref(), error));
+            }
         };
-        for (handle, prints) in taken {
-            known.put(&handle, prints);
-        }
         self.write_known(&known, &lock)?;
         for record in current.records().to_vec() {
             if record.node == self.node && record.guard == Guard::Guarded {
@@ -818,12 +881,17 @@ impl Vault {
     }
 
     /// The prints that new prints taken under the key whose id is `key` join: those of the file
-    /// where they were taken under the same key, and none where the file holds none.
-    fn known_under(&self, key: [u8; 16]) -> Result<Known, VaultError> {
+    /// where they were taken under the same key, and none where the file holds none and still
+    /// records `read`, the key that the writer read before it took its prints. So the file takes
+    /// a new key only over the record that the writer read, and the first writer to record a key
+    /// wins, also where it recorded no print, as a check of a vault with nothing to print does
+    /// (decision T171). Otherwise the answer is [`ANOTHER_KEY`], and the writer takes its prints
+    /// again under the key recorded.
+    fn known_under(&self, key: [u8; 16], read: Option<[u8; 16]>) -> Result<Known, VaultError> {
         let known = self.known()?;
         if known.key() == Some(key) {
             Ok(known)
-        } else if known.prints().is_empty() {
+        } else if known.prints().is_empty() && known.key() == read {
             Ok(Known::under(key))
         } else {
             Err(VaultError::Matcher(ANOTHER_KEY))
@@ -835,34 +903,93 @@ impl Vault {
         Ok(self.files.write(&self.folder.known(), &known.to_text())?)
     }
 
-    /// The prints of `value`, the guarded value of `handle`, and the id of the key they were taken
-    /// under. The key is read as a value is, outside the lock, and made where neither the prints
-    /// of the vault nor `book` hold a print of this node yet.
-    fn printed(
-        &self,
-        book: &Book,
-        handle: &Handle,
-        value: &Secret,
-    ) -> Result<([u8; 16], Vec<Print>), VaultError> {
-        let fresh = self.known()?.prints().is_empty()
+    /// The prints of `value`, the guarded value of `handle`, the id of the key they were taken
+    /// under, and the entry of that key where this call made it. The key is the one that
+    /// `known.json` records, read as a value is, outside the lock, and made where neither the
+    /// prints of the vault nor `book` hold a print of this node yet.
+    fn printed(&self, book: &Book, handle: &Handle, value: &Secret) -> Result<Taken, VaultError> {
+        let known = self.known()?;
+        let fresh = known.prints().is_empty()
             && !book
                 .records()
                 .iter()
                 .any(|record| record.node == self.node && record.seen);
-        let key = self.match_key(fresh)?;
+        let Keyed { key, made } = self.match_key(known.key(), fresh)?;
         let prints = value
             .expose(|bytes| Known::prints_of(&key, handle, bytes))
             .map_err(|_| VaultError::TooShort)?;
-        Ok((key.id(), prints))
+        Ok(Taken {
+            key: key.id(),
+            prints,
+            read: known.key(),
+            made,
+        })
     }
 
-    /// The key of the matcher from its store ([`Backends::matcher_key`]), made there where `make`
-    /// says so. A key that is missing is [`VaultError::Matcher`].
-    fn match_key(&self, make: bool) -> Result<MatchKey, VaultError> {
-        let key = match self
-            .backends
-            .matcher_key(&self.id, self.keys.as_ref(), make)
-        {
+    /// Another writer recorded its key of the matcher in `known.json` before this one, whose
+    /// prints `lost` are under another key: where this call made that key, it removes it, as no
+    /// other writer names it and no print that the vault keeps is under it, and it takes the
+    /// prints of `value` again under the key recorded (decision T171).
+    pub(crate) fn again(
+        &self,
+        book: &Book,
+        handle: &Handle,
+        value: &Secret,
+        lost: &Taken,
+    ) -> Result<Taken, VaultError> {
+        if let Err((entry, removal)) = self.forget(Some(lost)) {
+            return Err(VaultError::Left {
+                error: Box::new(VaultError::Matcher(ANOTHER_KEY)),
+                entry,
+                removal,
+            });
+        }
+        self.printed(book, handle, value)
+    }
+
+    /// `error`, once the key of the matcher that this call made for `printed` is removed where
+    /// `known.json` does not record it: no other writer names it, and no print that the vault
+    /// keeps is under it (decision T171). Where the store does not remove it, the answer is
+    /// [`VaultError::Left`] with its entry.
+    pub(crate) fn unmade(&self, printed: Option<&Taken>, error: VaultError) -> VaultError {
+        match self.forget(printed) {
+            Ok(()) => error,
+            Err((entry, removal)) => VaultError::Left {
+                error: Box::new(error),
+                entry,
+                removal,
+            },
+        }
+    }
+
+    /// Removes the key of the matcher that the call that took `printed` made, where
+    /// `known.json` does not record it. Where the store does not remove it, the answer is the
+    /// name of its entry and why.
+    fn forget(&self, printed: Option<&Taken>) -> Result<(), (String, BackendError)> {
+        let Some(entry) = printed.and_then(|printed| printed.made.as_ref()) else {
+            return Ok(());
+        };
+        let recorded = self.known().ok().and_then(|known| known.key());
+        if recorded.is_some_and(|key| Some(KeyId::of_bytes(key)) == entry.key_id()) {
+            return Ok(());
+        }
+        self.backends
+            .forget_matcher_key(entry)
+            .map_err(|removal| (entry.text(), removal))
+    }
+
+    /// The key of the matcher from its store ([`Backends::matcher_key`]): the one that
+    /// `known.json` records as `recorded`, and made in a fresh entry where `make` says so and
+    /// none is found. A key that is missing is [`VaultError::Matcher`] with [`MISSING_KEY`], and
+    /// a key that is not the one recorded, in the entry of its id or in the entry without an id,
+    /// is [`VaultError::Matcher`] with [`ANOTHER_KEY`].
+    fn match_key(&self, recorded: Option<[u8; 16]>, make: bool) -> Result<Keyed, VaultError> {
+        let MatcherKey { key, entry, made } = match self.backends.matcher_key(
+            &self.id,
+            recorded.map(KeyId::of_bytes),
+            self.keys.as_ref(),
+            make,
+        ) {
             Err(BackendError::Missing) => return Err(VaultError::Matcher(MISSING_KEY)),
             key => key?,
         };
@@ -872,7 +999,13 @@ impl Vault {
         let key = MatchKey::from_bytes(bytes);
         // The array is copied into the key, so this copy is the caller's to wipe.
         bytes.zeroize();
-        Ok(key)
+        if !made && recorded.is_some_and(|recorded| recorded != key.id()) {
+            return Err(VaultError::Matcher(ANOTHER_KEY));
+        }
+        Ok(Keyed {
+            key,
+            made: made.then_some(entry),
+        })
     }
 
     /// The file of a grant.

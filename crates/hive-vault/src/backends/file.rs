@@ -1,11 +1,11 @@
 //! The encrypted file: one file in the format of age for each handle, under the folder `files` of
 //! the vault, encrypted to one X25519 identity of the vault. Where the node has a store of the
 //! system, that store keeps the identity, as it keeps a value, in the entry
-//! [`EntryName::file_key`], which no handle names ([`FileStore::keeping_its_key_in`]). Where the
-//! opening says that no store of the system answers ([`BackendError::Unavailable`]), the identity
-//! is the file `key.txt` of the folder. A store that refused at the opening is still the store of
-//! the node: its refusal is the answer of every read of the key, and no key file is made in its
-//! place.
+//! [`EntryName::file_key`] named by the id of the key, which no handle names
+//! ([`FileStore::keeping_its_key_in`]). Where the opening says that no store of the system answers
+//! ([`BackendError::Unavailable`]), the identity is the file `key.txt` of the folder. A store that
+//! refused at the opening is still the store of the node: its refusal is the answer of every read
+//! of the key, and no key file is made in its place.
 //!
 //! The identity is made at the first value that this backend keeps, with the age library
 //! (`age::x25519::Identity::generate`), and written as age writes an identity file, the line
@@ -18,26 +18,54 @@
 //! the key file or the entry of the store, as [`crate::backends`] says: a vault whose key is lost
 //! has lost the values of its encrypted files.
 //!
+//! # One key, recorded once
+//!
+//! The key has an id ([`KeyId`]): the first 16 bytes of SHA-256 of a fixed text and the public
+//! key, random as the key is, which says nothing of the secret key and which a key read from a
+//! place is checked against. The vault records the id of its key once, in `key.json`, and a value
+//! is encrypted only under the key that it records (decision T171). The first line of the file of
+//! a value names the id of its key, `hive-key <id>`, and the file of age follows it.
+//!
+//! The key is made outside the lock of the folder, as every write of a store is since decision
+//! T88, by a writer that finds no key recorded and none made before the ids: in the store of the
+//! system in a fresh entry named by its id, which no other writer names, and as a key file only
+//! where none is ([`Files::create`]). The writer then takes the lock and records the id where no
+//! id is recorded yet, also only where no record is, so the first to record wins. A writer that
+//! finds another id recorded lost: it removes the key that it made, where no file is encrypted
+//! under it, and encrypts under the key recorded. So two writers that each find no key never
+//! write over the key of the other, and both values are kept under the one key. A writer that does
+//! not take the lock, as another command holds it, records nothing and is refused, and removes a
+//! key that it made in the store, which no other writer names; a key file that it made stays, as
+//! another writer may have read it to record it, and the next writer records it. A key is made
+//! only where no key is recorded and the folder `files` holds no file: a key that is lost is said,
+//! with the place to put it back, and no key is made under which a value would never be read
+//! again.
+//!
+//! A writer that ends between making its key in the store and recording it, as a process that is
+//! killed does, leaves the entry `file-key.<key id>`, which no record names and under which no
+//! file is encrypted. The next writer makes and records a key of its own and keeps its value, and
+//! nothing removes that entry, as no writer can tell a writer that ended from one that records
+//! its key next. A person removes an entry `file-key.<key id>` whose id `key.json` does not
+//! record with the tool of the store. A key file that such a writer leaves is recorded by the next
+//! writer, and is the key of the vault.
+//!
+//! A file whose first line names another id than the one recorded, as a file of another vault or
+//! of a key that lost, is refused with words that say so, and never tried under the key of the
+//! vault. A file without the line was made before the ids, and is read with every key that has no
+//! id in its place, as before: the entry `hive/<vault id>/file-key` of the store of the system and
+//! the key file, so that no file made under either is lost.
+//!
+//! # A store made before the ids
+//!
+//! A vault whose key was made before the ids, in the key file or in the entry without an id of the
+//! store of the system, records its id at the first value that it keeps after the change, under
+//! the lock, as a key just made is recorded, and keeps the key where it is. Until then, and after,
+//! every file made before reads. A vault whose `key.txt` was made before its node had a store of
+//! the system goes on encrypting to it, and no key is made in the store beside it.
+//!
 //! A value is written whole beside its file and moved onto it, so a reader sees the old value or
 //! the new one. A value is read by decrypting its file, and nothing is kept: the key is read from
 //! where it is kept at each call, and its text is wiped when the call ends.
-//!
-//! The key is made by the one writer of the vault at the first value that the file keeps, outside
-//! the lock of its folder, as every write of a store is since decision T88. In the key file it
-//! fails closed where two writers meet: a key file is written only where none is
-//! ([`Files::create`]), so a key never replaces a key, and a second writer that finds one made
-//! reads it. In the store of the system a `put` replaces what the entry holds, so there nothing
-//! holds that a key never replaces a key where two writers meet, as nothing does for the key of
-//! the matcher ([`Backends::matcher_key`](crate::backends::Backends::matcher_key)): two writers
-//! that each find no key may each make one, and a value written under the key that the other
-//! replaced is not read again. A key is made only where the folder `files` holds no file: a value
-//! kept under a key that is lost is said, with the place to put the key back, and no key is made
-//! under which it would never be read again.
-//!
-//! A key never replaces a key, also between the two places: a vault whose `key.txt` was made
-//! before its node had a store of the system goes on encrypting to it, and no key is made in the
-//! store beside it. A file is read with every identity of the vault that is found, the one of the
-//! store and the one of `key.txt`, so no file made under either is lost.
 //!
 //! The value is wiped wherever this crate holds it, but not everywhere the age library does: age
 //! 0.11.5 encrypts through a buffer of the plain chunk that it does not wipe
@@ -53,14 +81,25 @@ use std::sync::Arc;
 
 use age::secrecy::ExposeSecret as _;
 use age::x25519;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use zeroize::Zeroizing;
 
-use crate::backends::{Backend, BackendError, BackendKind, Secret};
+use crate::backends::{Backend, BackendError, BackendKind, Secret, unmade_key};
 use crate::folder::{Files, Folder};
-use crate::handles::{EntryName, VaultId};
+use crate::handles::{EntryName, KeyId, VaultId};
 
 /// The start of the line of the secret key in an identity file of age.
 const SECRET_KEY: &str = "AGE-SECRET-KEY-1";
+
+/// The start of the first line of the file of a value, before the id of its key.
+pub(crate) const KEY_LINE: &str = "hive-key ";
+
+/// The fixed text before the public key of an identity, whose hash is the id of the key.
+const NAMING: &[u8] = b"hive-vault: the id of a key of the encrypted files\n";
+
+/// The version of `key.json` that this build writes, and the one it reads.
+const RECORD: u32 = 1;
 
 /// The encrypted file of a vault.
 pub struct FileStore {
@@ -75,10 +114,42 @@ enum Keeper {
     /// The file `key.txt` of the folder, since no store of the system answers on the node.
     KeyFile,
     /// The store of the system, in the entry [`EntryName::file_key`] of the vault.
-    Store(Arc<dyn Backend>, EntryName),
+    Store(Arc<dyn Backend>, VaultId),
     /// The store of the system, which refused at the opening: its refusal is the answer of every
     /// read of the key.
     Refused(BackendError),
+}
+
+/// What a writer made of a key that no record named, which it removes where the vault records
+/// another key first.
+enum Made {
+    /// Nothing: the key was there.
+    Nothing,
+    /// The key file.
+    KeyFile,
+    /// The entry of the store of the system named by the id of the key.
+    Entry(EntryName),
+}
+
+/// The text of `key.json`.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyRecord {
+    version: u32,
+    key: String,
+}
+
+/// The id of the key `identity`: the first 16 bytes of SHA-256 of a fixed text and its public
+/// key. It is random as the key is, and says nothing of its secret part.
+pub(crate) fn key_id(identity: &x25519::Identity) -> KeyId {
+    let digest: [u8; 32] = Sha256::new()
+        .chain_update(NAMING)
+        .chain_update(identity.to_public().to_string().as_bytes())
+        .finalize()
+        .into();
+    let mut id = [0; KeyId::BYTES];
+    id.copy_from_slice(&digest[..KeyId::BYTES]);
+    KeyId::of_bytes(id)
 }
 
 impl FileStore {
@@ -105,135 +176,386 @@ impl FileStore {
         vault: &VaultId,
     ) -> Self {
         self.keeper = match opened {
-            Ok(store) => Keeper::Store(store, EntryName::file_key(vault)),
+            Ok(store) => Keeper::Store(store, vault.clone()),
             Err(BackendError::Unavailable(_)) => Keeper::KeyFile,
             Err(error) => Keeper::Refused(error),
         };
         self
     }
 
-    /// The identity that the store of the system keeps, where one keeps it and holds it. An entry
-    /// that holds no key of age is refused in words that name the entry and hold none of its text,
-    /// and it is never read as no key, in whose place a key would be made.
-    fn kept(&self) -> Result<Option<x25519::Identity>, BackendError> {
-        match &self.keeper {
-            Keeper::KeyFile => Ok(None),
-            Keeper::Refused(error) => Err(error.clone()),
-            Keeper::Store(store, entry) => match store.get(entry) {
-                Ok(text) => match text.expose(identity_in) {
-                    Some(identity) => Ok(Some(identity)),
-                    None => Err(BackendError::Failed(format!(
-                        "the entry {} of the store of the system, which keeps the key of the encrypted files, holds no key of age",
-                        entry.text()
-                    ))),
-                },
-                Err(BackendError::Missing) => Ok(None),
-                Err(error) => Err(error),
-            },
+    /// The id of the key that the vault records, or none where no writer recorded one yet. A
+    /// record that does not read is refused, and never read as none, in whose place another key
+    /// would be recorded.
+    fn recorded(&self) -> Result<Option<KeyId>, BackendError> {
+        match self.files.read(&self.folder.key_record()) {
+            Ok(bytes) => serde_json::from_slice::<KeyRecord>(&bytes)
+                .ok()
+                .filter(|record| record.version == RECORD)
+                .and_then(|record| KeyId::from_text(&record.key))
+                .map(Some)
+                .ok_or_else(|| {
+                    BackendError::Failed(
+                        "the record of the key of the encrypted files, key.json, does not read: put it back from its backup".to_owned(),
+                    )
+                }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(failed(
+                "the record of the key of the encrypted files, key.json, was not read",
+                &error,
+            )),
         }
     }
 
-    /// The key is missing where this store keeps it while the folder `files` holds values made
-    /// under it: the words name that place, and how the person puts the key back.
-    fn lost(&self) -> BackendError {
+    /// Records `id` as the key of the vault, under the lock of the folder, where no writer
+    /// recorded one yet, and answers the id that the vault records now: `id`, or the one of the
+    /// writer that recorded first (decision T171). The record is written only where none is
+    /// ([`Files::create`]), so it never replaces another, and the first to record wins.
+    fn record(&self, id: KeyId) -> Result<KeyId, BackendError> {
+        let _lock = self.folder.lock().map_err(|error| {
+            BackendError::Failed(format!(
+                "the key of the encrypted files was not recorded: {error}"
+            ))
+        })?;
+        let mut text = serde_json::to_vec_pretty(&KeyRecord {
+            version: RECORD,
+            key: id.to_string(),
+        })
+        .expect("a record of a key is always written");
+        text.push(b'\n');
+        match self.files.create(&self.folder.key_record(), &text) {
+            Ok(()) => Ok(id),
+            // Another writer recorded first, or a step after the record failed while the record
+            // is in place: the record is the answer, so that no key it names goes.
+            Err(error) => self
+                .recorded()?
+                .ok_or_else(|| failed("the key of the encrypted files was not recorded", &error)),
+        }
+    }
+
+    /// The identity in the key file, or none where there is no key file. A key file that is
+    /// refused or holds no identity is an error.
+    fn key_file(&self) -> Result<Option<x25519::Identity>, BackendError> {
+        match self.files.read(&self.folder.file_key()) {
+            Ok(bytes) => read_identity(&Zeroizing::new(bytes)).map(Some),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(refused_key(&error)),
+        }
+    }
+
+    /// The key whose id is `id`, from where this store keeps keys: the key file, the entry of the
+    /// store of the system named by the id, and the entry without an id that a build before the
+    /// ids made. None where none of them holds it. A key file, or the entry without an id, that
+    /// holds another key is passed over; the entry named by the id that holds another key is
+    /// refused, as it is not what its name says.
+    fn find(&self, id: KeyId) -> Result<Option<x25519::Identity>, BackendError> {
+        let store = match &self.keeper {
+            Keeper::Refused(error) => return Err(error.clone()),
+            Keeper::KeyFile => None,
+            Keeper::Store(store, vault) => Some((store.as_ref(), vault)),
+        };
+        if let Some(identity) = self.key_file()?
+            && key_id(&identity) == id
+        {
+            return Ok(Some(identity));
+        }
+        let Some((store, vault)) = store else {
+            return Ok(None);
+        };
+        let named = EntryName::file_key(vault, id);
+        if let Some(identity) = kept_in(store, &named)? {
+            if key_id(&identity) == id {
+                return Ok(Some(identity));
+            }
+            return Err(BackendError::Failed(format!(
+                "the entry {} of the store of the system holds another key of the encrypted files than its name says",
+                named.text()
+            )));
+        }
+        match kept_in(store, &EntryName::file_key_without_id(vault))? {
+            Some(identity) if key_id(&identity) == id => Ok(Some(identity)),
+            _ => Ok(None),
+        }
+    }
+
+    /// A key that the vault does not record yet: the one of the entry without an id of the store
+    /// of the system, which a build before the ids made, else the key file, made before the ids or
+    /// by a writer that has not recorded it yet. None where neither holds one.
+    fn unrecorded(&self) -> Result<Option<x25519::Identity>, BackendError> {
         match &self.keeper {
-            Keeper::KeyFile => BackendError::Failed(
-                "the key file of the encrypted files is missing, and the files hold values made under it: put the key file back from its backup".to_owned(),
-            ),
-            Keeper::Store(_, entry) => BackendError::Failed(format!(
-                "the key of the encrypted files is missing from the entry {} of the store of the system, and the files hold values made under it: put the key back into that entry from its backup",
-                entry.text()
+            Keeper::Refused(error) => return Err(error.clone()),
+            Keeper::Store(store, vault) => {
+                if let Some(identity) =
+                    kept_in(store.as_ref(), &EntryName::file_key_without_id(vault))?
+                {
+                    return Ok(Some(identity));
+                }
+            }
+            Keeper::KeyFile => {}
+        }
+        self.key_file()
+    }
+
+    /// Every key under which a file made before the ids may be encrypted: the one of the entry
+    /// without an id of the store of the system and the one of the key file. Where neither is, the
+    /// key is said to be lost.
+    fn before_ids(&self) -> Result<Vec<x25519::Identity>, BackendError> {
+        let mut found = Vec::new();
+        match &self.keeper {
+            Keeper::Refused(error) => return Err(error.clone()),
+            Keeper::Store(store, vault) => {
+                found.extend(kept_in(
+                    store.as_ref(),
+                    &EntryName::file_key_without_id(vault),
+                )?);
+            }
+            Keeper::KeyFile => {}
+        }
+        found.extend(self.key_file()?);
+        if found.is_empty() {
+            // A file of a value is read only where it is, so the files hold a value.
+            return Err(self.lost_unrecorded());
+        }
+        Ok(found)
+    }
+
+    /// The key that the vault records as `id`, or the words that say it is lost and where to put
+    /// it back.
+    fn recorded_key(&self, id: KeyId) -> Result<(KeyId, x25519::Identity), BackendError> {
+        self.find(id)?
+            .map(|identity| (id, identity))
+            .ok_or_else(|| self.lost(id))
+    }
+
+    /// The key that the vault records as `id` is missing where this store keeps keys: the words
+    /// name that place, and how the person puts the key back.
+    fn lost(&self, id: KeyId) -> BackendError {
+        match &self.keeper {
+            Keeper::KeyFile => BackendError::Failed(format!(
+                "the key {id} of the encrypted files, which the vault records, is missing from the key file: put the key file back from its backup, since the values of the files are encrypted under it"
+            )),
+            Keeper::Store(_, vault) => BackendError::Failed(format!(
+                "the key {id} of the encrypted files, which the vault records, is missing from the entry {} of the store of the system: put the key back into that entry from its backup, since the values of the files are encrypted under it",
+                EntryName::file_key(vault, id).text()
             )),
             Keeper::Refused(error) => error.clone(),
         }
     }
 
-    /// Every identity of the vault that is found: the one of the store of the system, and the one
-    /// of the key file. A store or a key file that is refused is an error.
-    fn identities(&self) -> Result<Vec<x25519::Identity>, BackendError> {
-        let mut found: Vec<x25519::Identity> = self.kept()?.into_iter().collect();
-        match self.files.read(&self.folder.file_key()) {
-            Ok(bytes) => found.push(read_identity(&Zeroizing::new(bytes))?),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(refused_key(&error)),
+    /// No key is recorded or found while the folder `files` holds values made under one: the
+    /// words name the place of the key, and how the person puts it back.
+    fn lost_unrecorded(&self) -> BackendError {
+        match &self.keeper {
+            Keeper::KeyFile => BackendError::Failed(
+                "the key file of the encrypted files is missing, and the files hold values made under it: put the key file back from its backup".to_owned(),
+            ),
+            Keeper::Store(_, vault) => BackendError::Failed(format!(
+                "the key of the encrypted files is missing: key.json records none, and the entry {} of the store of the system holds none, while the files hold values made under one: put key.json and the key back from their backup",
+                EntryName::file_key_without_id(vault).text()
+            )),
+            Keeper::Refused(error) => error.clone(),
         }
-        if found.is_empty() {
-            // A file of a value is read only where it is, so the files hold a value.
-            return Err(self.lost());
-        }
-        Ok(found)
     }
 
-    /// The identity to which a file is encrypted: the one of the store of the system, else the one
-    /// of the key file. Where neither is, a new identity is made, but only where the folder `files`
-    /// holds no file, and the key is said to be missing where it holds one. A key that is refused
-    /// or holds no identity is an error, and no key is made in its place.
-    fn identity(&self) -> Result<x25519::Identity, BackendError> {
-        if let Some(kept) = self.kept()? {
-            return Ok(kept);
+    /// The key under which a new file is encrypted, and its id: the key that the vault records,
+    /// and no other (decision T171). Where none is recorded, a key made before the ids is recorded,
+    /// else a key is made and recorded, but only where the folder `files` holds no file, and the
+    /// key is said to be missing where it holds one. A writer that finds another key recorded
+    /// first removes the one it made and takes the one recorded. A key that is refused or holds no
+    /// identity is an error, and no key is made in its place.
+    fn identity(&self) -> Result<(KeyId, x25519::Identity), BackendError> {
+        if let Some(id) = self.recorded()? {
+            return self.recorded_key(id);
         }
-        let path = self.folder.file_key();
-        match self.files.read(&path) {
-            Ok(bytes) => read_identity(&Zeroizing::new(bytes)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+        let (identity, made) = match self.unrecorded()? {
+            Some(identity) => (identity, Made::Nothing),
+            None => {
                 if holds_a_file(&self.folder.files())
                     .map_err(|error| failed("the folder of the files was not read", &error))?
                 {
-                    // A writer makes the key before it writes a file, so a key that another made
-                    // since the first read is there now.
-                    if let Some(kept) = self.kept()? {
-                        return Ok(kept);
-                    }
-                    return match self.files.read(&path) {
-                        Ok(bytes) => read_identity(&Zeroizing::new(bytes)),
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(self.lost()),
-                        Err(error) => Err(refused_key(&error)),
+                    // A writer records its key before it writes a file, so a key that another
+                    // recorded since the first read is recorded now.
+                    return match self.recorded()? {
+                        Some(id) => self.recorded_key(id),
+                        None => Err(self.lost_unrecorded()),
                     };
                 }
-                self.made(&path)
+                self.made()?
             }
-            Err(error) => Err(refused_key(&error)),
+        };
+        let id = key_id(&identity);
+        match self.record(id) {
+            Ok(recorded) if recorded == id => Ok((id, identity)),
+            Ok(recorded) => {
+                // Another writer recorded its key first: no file is encrypted under this one.
+                self.unmade(made)?;
+                self.recorded_key(recorded)
+            }
+            Err(error) => {
+                // Nothing is recorded by this writer. A key that it made in the store is named by
+                // no other writer, so it goes; a key file stays, as another may have read it.
+                if let (Made::Entry(entry), Keeper::Store(store, _)) = (&made, &self.keeper) {
+                    return Err(unmade_key(store.as_ref(), entry, error));
+                }
+                Err(error)
+            }
         }
     }
 
-    /// Makes an identity and keeps it: in the store of the system where one keeps it, read back
-    /// from there, and in the key file where none does and where no key file is. Where another
-    /// writer wrote a key file first, its identity is read, and the one made here is dropped.
-    fn made(&self, path: &Path) -> Result<x25519::Identity, BackendError> {
+    /// Makes an identity and keeps it: in the store of the system in a fresh entry named by its
+    /// id, read back from there, and in the key file where none does and where no key file is.
+    /// Where another writer wrote a key file first, its identity is taken, and the one made here
+    /// is dropped.
+    fn made(&self) -> Result<(x25519::Identity, Made), BackendError> {
         let identity = x25519::Identity::generate();
+        let id = key_id(&identity);
         let secret = identity.to_string();
-        if let Keeper::Store(store, entry) = &self.keeper {
-            let text = Zeroizing::new(format!(
-                "# The key of the encrypted files of a vault of Hive.\n# public key: {}\n{}\n",
-                identity.to_public(),
-                secret.expose_secret()
-            ));
-            store.put(entry, &Secret::new(text.as_bytes().to_vec()))?;
-            return self.kept()?.ok_or_else(|| {
-                BackendError::Failed(
-                    "the store of the system did not keep the key of the encrypted files"
-                        .to_owned(),
-                )
-            });
-        }
-        let text = Zeroizing::new(format!(
-            "# The key of the encrypted files of a vault of Hive. Read a value with: age -d -i key.txt <file>\n# public key: {}\n{}\n",
-            identity.to_public(),
-            secret.expose_secret()
-        ));
         self.files
             .folder(self.folder.root())
             .map_err(|error| failed("the folder of the vault was not made", &error))?;
-        match self.files.create(path, text.as_bytes()) {
-            Ok(()) => Ok(identity),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                match self.files.read(path) {
-                    Ok(bytes) => read_identity(&Zeroizing::new(bytes)),
-                    Err(error) => Err(refused_key(&error)),
+        match &self.keeper {
+            Keeper::Refused(error) => Err(error.clone()),
+            Keeper::Store(store, vault) => {
+                let entry = EntryName::file_key(vault, id);
+                let text = Zeroizing::new(format!(
+                    "# The key of the encrypted files of a vault of Hive.\n# public key: {}\n{}\n",
+                    identity.to_public(),
+                    secret.expose_secret()
+                ));
+                let kept = store
+                    .put(&entry, &Secret::new(text.as_bytes().to_vec()))
+                    .and_then(|()| kept_in(store.as_ref(), &entry));
+                match kept {
+                    Ok(Some(kept)) if key_id(&kept) == id => Ok((kept, Made::Entry(entry))),
+                    answer => {
+                        // A put that failed may have written; no other writer names the entry.
+                        let error = answer.err().unwrap_or_else(|| {
+                            BackendError::Failed(
+                                "the store of the system did not keep the key of the encrypted files"
+                                    .to_owned(),
+                            )
+                        });
+                        Err(unmade_key(store.as_ref(), &entry, error))
+                    }
                 }
             }
-            Err(error) => Err(failed("the key file was not written", &error)),
+            Keeper::KeyFile => {
+                let text = Zeroizing::new(format!(
+                    "# The key of the encrypted files of a vault of Hive. Read a value with: tail -n +2 <file> | age -d -i key.txt\n# public key: {}\n{}\n",
+                    identity.to_public(),
+                    secret.expose_secret()
+                ));
+                let path = self.folder.file_key();
+                match self.files.create(&path, text.as_bytes()) {
+                    Ok(()) => Ok((identity, Made::KeyFile)),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        match self.key_file()? {
+                            Some(identity) => Ok((identity, Made::Nothing)),
+                            None => Err(BackendError::Failed(
+                                "the key file was there and is gone".to_owned(),
+                            )),
+                        }
+                    }
+                    Err(error) => Err(failed("the key file was not written", &error)),
+                }
+            }
         }
+    }
+
+    /// Removes the key that this writer made, once the vault records another: no file is
+    /// encrypted under it, as a file is encrypted only under the key recorded. Where it is not
+    /// removed, the words name its place.
+    fn unmade(&self, made: Made) -> Result<(), BackendError> {
+        match (made, &self.keeper) {
+            (Made::KeyFile, _) => self
+                .files
+                .remove(&self.folder.file_key())
+                .map_err(|error| {
+                    failed(
+                        "the key file that lost to the key that the vault records was not removed",
+                        &error,
+                    )
+                }),
+            (Made::Entry(entry), Keeper::Store(store, _)) => {
+                store.remove(&entry).map_err(|error| {
+                    BackendError::Failed(format!(
+                        "the key in the entry {} of the store of the system lost to the key that the vault records and was not removed: {error}",
+                        entry.text()
+                    ))
+                })
+            }
+            (Made::Nothing | Made::Entry(_), _) => Ok(()),
+        }
+    }
+
+    /// The identities that read a file whose first line names `named`, or that names none, and
+    /// the words of a file that they do not decrypt. A file that names another id than the one
+    /// recorded is refused, and never tried under the key of the vault.
+    fn readers(
+        &self,
+        named: Option<KeyId>,
+    ) -> Result<(Vec<x25519::Identity>, &'static str), BackendError> {
+        let Some(id) = named else {
+            return Ok((
+                self.before_ids()?,
+                "the file of the value does not decrypt with the key of the vault",
+            ));
+        };
+        match self.recorded()? {
+            Some(recorded) if recorded == id => {}
+            Some(recorded) => {
+                return Err(BackendError::Failed(format!(
+                    "the file of the value names the key {id}, and the vault records the key {recorded}: it was not encrypted under the key of this vault, and it is not read"
+                )));
+            }
+            None => {
+                return Err(BackendError::Failed(format!(
+                    "the file of the value names the key {id}, and the vault records no key: put key.json back from its backup"
+                )));
+            }
+        }
+        let (_, identity) = self.recorded_key(id)?;
+        Ok((
+            vec![identity],
+            "the file of the value does not decrypt with the key that it names",
+        ))
+    }
+}
+
+/// The identity that `store` keeps in `entry`, or none where it holds no such entry. An entry that
+/// holds no key of age is refused in words that name the entry and hold none of its text, and it
+/// is never read as no key, in whose place a key would be made.
+fn kept_in(
+    store: &dyn Backend,
+    entry: &EntryName,
+) -> Result<Option<x25519::Identity>, BackendError> {
+    match store.get(entry) {
+        Ok(text) => text.expose(identity_in).map(Some).ok_or_else(|| {
+            BackendError::Failed(format!(
+                "the entry {} of the store of the system, which keeps the key of the encrypted files, holds no key of age",
+                entry.text()
+            ))
+        }),
+        Err(BackendError::Missing) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// The id of the key that a file names on its first line, and the file of age after it; none for
+/// a file made before the ids, which begins with the file of age itself. A first line that names
+/// no id that reads is refused.
+fn named_key(file: &[u8]) -> Result<(Option<KeyId>, &[u8]), BackendError> {
+    let Some(rest) = file.strip_prefix(KEY_LINE.as_bytes()) else {
+        return Ok((None, file));
+    };
+    let end = rest.iter().position(|byte| *byte == b'\n');
+    let id = end
+        .and_then(|end| core::str::from_utf8(&rest[..end]).ok())
+        .and_then(KeyId::from_text);
+    match (id, end) {
+        (Some(id), Some(end)) => Ok((Some(id), &rest[end + 1..])),
+        _ => Err(BackendError::Failed(
+            "the first line of the file of the value names no key that reads".to_owned(),
+        )),
     }
 }
 
@@ -282,7 +604,7 @@ fn refused_key(error: &io::Error) -> BackendError {
 
 /// The encrypted file never keeps its own identity, which would be encrypted to itself.
 fn never_its_own_key(entry: &EntryName) -> Result<(), BackendError> {
-    if entry.account() == EntryName::FILE_KEY {
+    if entry.keeps_the_file_key() {
         return Err(BackendError::Failed(
             "the encrypted file never keeps its own key".to_owned(),
         ));
@@ -308,12 +630,15 @@ impl Backend for FileStore {
         if value.len() > self.most() {
             return Err(BackendError::TooLarge { most: self.most() });
         }
-        let recipient = self.identity()?.to_public();
+        let (id, identity) = self.identity()?;
+        let recipient = identity.to_public();
         let encrypted = value
             .expose(|bytes| age::encrypt(&recipient, bytes))
             .map_err(|error| {
                 BackendError::Failed(format!("the value was not encrypted: {error}"))
             })?;
+        let mut file = format!("{KEY_LINE}{id}\n").into_bytes();
+        file.extend_from_slice(&encrypted);
         let path = entry.file(&self.folder.files());
         if let Some(parent) = path.parent() {
             self.files
@@ -321,41 +646,36 @@ impl Backend for FileStore {
                 .map_err(|error| failed("the folder of the file was not made", &error))?;
         }
         self.files
-            .write(&path, &encrypted)
+            .write(&path, &file)
             .map_err(|error| failed("the file of the value was not written", &error))
     }
 
     fn get(&self, entry: &EntryName) -> Result<Secret, BackendError> {
         never_its_own_key(entry)?;
-        let encrypted = match self.files.read(&entry.file(&self.folder.files())) {
+        let file = match self.files.read(&entry.file(&self.folder.files())) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(BackendError::Missing);
             }
             Err(error) => return Err(failed("the file of the value was not read", &error)),
         };
-        let identities = self.identities()?;
-        let wrong = |_| {
-            BackendError::Failed(
-                "the file of the value does not decrypt with the key of the vault".to_owned(),
-            )
-        };
-        let decryptor = age::Decryptor::new_buffered(encrypted.as_slice()).map_err(wrong)?;
+        let (named, encrypted) = named_key(&file)?;
+        let (identities, wrong) = self.readers(named)?;
+        let refused = |_| BackendError::Failed(wrong.to_owned());
+        let decryptor = age::Decryptor::new_buffered(encrypted).map_err(refused)?;
         let mut reader = decryptor
             .decrypt(
                 identities
                     .iter()
                     .map(|identity| identity as &dyn age::Identity),
             )
-            .map_err(wrong)?;
+            .map_err(refused)?;
         // The value is shorter than its file, so the vector is never grown, and no copy of a part
         // of it is left behind; a read that fails wipes what it read.
         let mut value = Zeroizing::new(Vec::with_capacity(encrypted.len()));
-        reader.read_to_end(&mut value).map_err(|_| {
-            BackendError::Failed(
-                "the file of the value does not decrypt with the key of the vault".to_owned(),
-            )
-        })?;
+        reader
+            .read_to_end(&mut value)
+            .map_err(|_| BackendError::Failed(wrong.to_owned()))?;
         Ok(Secret::new(core::mem::take(&mut *value)))
     }
 
