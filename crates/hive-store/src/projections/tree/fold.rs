@@ -413,6 +413,47 @@ impl Tree {
         }
     }
 
+    /// The parts of the group of `run` that ended before `before`, the workers and then the
+    /// sessions, each in the order of their runs, and then the rest of the group where it ended
+    /// before it: what [`Parted::ended`] gives of that group, read from the group alone. None
+    /// where the tree holds nothing of the run ([`Tree::group`]), or where its group shows no run,
+    /// which `ended` gives none of. A session that folds as a part is named by the run of its id
+    /// ([`RunId::derived`]). Where the tree holds nothing of that run, as where no run was opened
+    /// around the session, the part is read through a run of its group that the tree holds, such
+    /// as the run of its rest, and its own run gives none. So a caller that holds the groups that
+    /// ended at an earlier point reads again, through a run of each that the tree holds, whether
+    /// each still did, and how, at the cost of the group and not of the tree.
+    pub fn ended_of(&self, run: RunId, before: Timestamp) -> Vec<Group> {
+        if !self.holds_run(run) {
+            return Vec::new();
+        }
+        let whole = self.closure(run);
+        if !whole.runs.iter().any(|run| self.shown.contains_key(run)) {
+            return Vec::new();
+        }
+        let (mut workers, mut sessions, rest) = self.ended_of_whole(whole, before);
+        workers.sort_by_key(|part| part.run);
+        sessions.sort_by_key(|part| part.run);
+        workers.extend(sessions);
+        workers.extend(rest);
+        workers
+    }
+
+    /// The parts of a whole group that ended before `before`, the workers and then the sessions
+    /// ([`Tree::parts`]), and its rest where it ended before it ([`Parted::ended`],
+    /// [`Tree::ended_of`]).
+    fn ended_of_whole(
+        &self,
+        whole: Group,
+        before: Timestamp,
+    ) -> (Vec<Group>, Vec<Group>, Option<Group>) {
+        let (mut workers, of_workers) = self.parts(&whole, before);
+        let rest = self.rest(whole, &workers);
+        let rest = self.ended_before(&rest, before).then_some(rest);
+        let sessions = workers.split_off(of_workers);
+        (workers, sessions, rest)
+    }
+
     /// Whether a group ended before a time, as the module doc says.
     fn ended_before(&self, group: &Group, before: Timestamp) -> bool {
         let mut latest = Timestamp::MIN;
@@ -1034,13 +1075,10 @@ impl Parted for Tree {
             }
             let whole = self.closure(*run);
             seen.extend(whole.runs.iter().copied());
-            let (mut found, of_workers) = self.parts(&whole, before);
-            let rest = self.rest(whole, &found);
-            if self.ended_before(&rest, before) {
-                groups.push(rest);
-            }
-            sessions.extend(found.split_off(of_workers));
+            let (found, parts, rest) = self.ended_of_whole(whole, before);
             workers.extend(found);
+            sessions.extend(parts);
+            groups.extend(rest);
         }
         for parts in [&mut workers, &mut sessions, &mut groups] {
             parts.sort_by_key(|part| part.run);

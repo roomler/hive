@@ -2332,3 +2332,221 @@ fn a_late_earlier_start_of_a_folded_session_leaves_its_first_start_counted() {
         "a late earlier start of a folded session: {FOLD}"
     );
 }
+
+/// That the groups of `tree` that ended before `before`, read a group at a time
+/// (`Tree::ended_of`, from each run that the tree shows), are those that `Parted::ended` reads
+/// from the whole tree, and that each read gives its groups in the order in which the whole tree
+/// gives them: the workers, the sessions, and then the rest. Each group whose run the tree holds
+/// (`Tree::group`) is read by that run. A group whose run the tree holds nothing of is a session
+/// that folds as a part, named by the run of its id, and that run gives none: the part is read
+/// through another run of its group, as above. Gives how many such parts there are.
+fn ended_of_reads_as_ended(tree: &Tree, before: Timestamp, when: &str) -> usize {
+    let mut ended = tree.ended(before);
+    let mut by_another = 0;
+    for group in &ended {
+        let by_its_run = tree.ended_of(group.run, before);
+        if tree.group(group.run).is_some() {
+            assert!(
+                by_its_run.contains(group),
+                "{when}: a group whose run the tree holds is read by that run, {:?}: {FOLD}",
+                group.run
+            );
+            continue;
+        }
+        assert!(
+            (group.sessions.iter()).any(|session| RunId::derived(*session) == group.run),
+            "{when}: a group named by a run that the tree holds nothing of is a session that folds \
+             as a part, named by the run of its id, {:?}: {FOLD}",
+            group.run
+        );
+        assert!(
+            by_its_run.is_empty(),
+            "{when}: the run of the id of a session that folds as a part, which the tree holds \
+             nothing of, gives no group, {:?}: {FOLD}",
+            group.run
+        );
+        by_another += 1;
+    }
+    let mut read: Vec<Group> = Vec::new();
+    for shown in tree.runs() {
+        let groups = tree.ended_of(shown.id, before);
+        let in_order: Vec<&Group> = (ended.iter())
+            .filter(|group| groups.contains(group))
+            .collect();
+        assert_eq!(
+            in_order,
+            groups.iter().collect::<Vec<_>>(),
+            "{when}: a read of one group gives its groups in the order of the whole tree: {FOLD}"
+        );
+        for group in groups {
+            if !read.contains(&group) {
+                read.push(group);
+            }
+        }
+    }
+    ended.sort_by_key(|group| group.run);
+    read.sort_by_key(|group| group.run);
+    assert_eq!(
+        read, ended,
+        "{when}: the groups read a group at a time are those that the whole tree gives: {FOLD}"
+    );
+    by_another
+}
+
+/// The groups that ended, read a group at a time (`Tree::ended_of`), are those that the whole
+/// tree gives (`Parted::ended`), on every golden log at each of its checkpoints and thirty days
+/// after the latest start of a run in it, so that a caller that found them once reads again
+/// whether each still ended at the cost of that group alone. Each group whose run the tree holds
+/// is read by that run, and a session that folds as a part, whose own run the tree holds nothing
+/// of, is read through another run of its group: some do so in the golden logs. A run that the
+/// tree holds nothing of gives none.
+#[test]
+fn the_groups_that_ended_read_a_group_at_a_time_are_those_of_the_whole_tree() {
+    let mut groups = 0;
+    let mut by_another = 0;
+    for folder in golden() {
+        let log = GoldenLog::read(&folder).unwrap_or_else(|why| panic!("{why}"));
+        let name = folder.display().to_string();
+        let mut never = Daemon::new(false);
+        let mut from = 0;
+        for checkpoint in &log.views.checkpoints {
+            let until = checkpoint.after as usize;
+            for batch in log.texts[from..until].chunks(BATCH) {
+                never.take(batch);
+            }
+            from = until;
+            let (tree, _, _) = of(&never.followers);
+            let when = format!("{name} at {until}");
+            by_another += ended_of_reads_as_ended(tree, checkpoint.at, &when);
+        }
+        for batch in log.texts[from..].chunks(BATCH) {
+            never.take(batch);
+        }
+        let (tree, _, _) = of(&never.followers);
+        let latest = (tree.runs().iter())
+            .map(|run| run.started_at)
+            .max()
+            .unwrap_or(Timestamp::MIN);
+        let after =
+            Timestamp::from_unix_millis(latest.unix_millis() + 30 * 86_400_000).expect("a time");
+        by_another += ended_of_reads_as_ended(tree, after, &format!("{name} at its end"));
+        groups += tree.ended(after).len();
+        let none = by_hand_of(&Log::new(), "a session that no log of the kit holds").0;
+        assert!(
+            tree.ended_of(none, after).is_empty(),
+            "{name}: a run that the tree holds nothing of gives no group: {FOLD}"
+        );
+    }
+    assert!(groups > 0, "the golden logs end groups");
+    assert!(
+        by_another > 0,
+        "the golden logs end a session as a part whose own run the tree holds nothing of"
+    );
+}
+
+/// The lead of [`daily`] for three days, which on the second day starts two workers in runs of
+/// their own, hosted in its session, whose runs stand in the other order from their agents: the
+/// worker of the lesser agent has the greater run. Both finish with their runs that day.
+fn two_workers_out_of_order(log: &mut Log, day: u8, before: Option<u8>, second: u64) {
+    daily(log, day, before, second);
+    if day != 1 {
+        return;
+    }
+    for (run, worker) in [(run_id(202), agent_id(101)), (run_id(201), agent_id(102))] {
+        log.run(second + 2, run, "worker");
+        let parent = Some(agent_id(1));
+        log.agent(
+            second + 2,
+            (run, worker),
+            parent,
+            "worker",
+            Hosting::InSession,
+        );
+        log.finished(second + 3, (run, worker));
+        log.run_ended(second + 4, run, RunOutcome::Met);
+    }
+}
+
+/// The workers of a group that ended, read from the group alone (`Tree::ended_of`), come in the
+/// order of their runs, as the whole tree gives them (`Parted::ended`), also where the order of
+/// their agents, in which the tree finds them, is the other.
+#[test]
+fn the_workers_of_one_group_come_in_the_order_of_their_runs() {
+    let mut log = Log::new();
+    for day in 0..3 {
+        two_workers_out_of_order(&mut log, day, None, u64::from(day) * DAY + 100);
+    }
+    let mut never = Daemon::new(false);
+    give(&mut never, &log.texts, true);
+    let (tree, _, _) = of(&never.followers);
+    let before = time(4 * DAY);
+    let workers: Vec<RunId> = (tree.ended(before).iter())
+        .map(|group| group.run)
+        .filter(|run| [run_id(201), run_id(202)].contains(run))
+        .collect();
+    assert_eq!(
+        workers,
+        [run_id(201), run_id(202)],
+        "the two workers end as parts, in the order of their runs: {FOLD}"
+    );
+    let read = tree.ended_of(run_id(1), before);
+    let workers: Vec<RunId> = (read.iter())
+        .map(|group| group.run)
+        .filter(|run| [run_id(201), run_id(202)].contains(run))
+        .collect();
+    assert_eq!(
+        workers,
+        [run_id(201), run_id(202)],
+        "the workers of one group read from it alone come in the order of their runs: {FOLD}"
+    );
+    ended_of_reads_as_ended(
+        tree,
+        before,
+        "two workers whose runs stand against their agents",
+    );
+}
+
+/// An agent of [`daily`] whose run never starts, for four days: the tree holds the run, which
+/// the start of the agent names, and shows it not.
+fn daily_in_a_run_that_never_starts(log: &mut Log, day: u8, _: Option<u8>, second: u64) {
+    let (run, agent) = (run_id(1), agent_id(1));
+    if day == 0 {
+        log.agent(second, (run, agent), None, "daily", Hosting::OwnSession);
+    }
+    let ids = (run, agent, session_id(100 + day));
+    log.session(second + 1, (run, agent), ids.2);
+    log.turn(second + 2, ids);
+    log.end(second + 3, ids, EndCause::Closed {}, Source::Hook);
+}
+
+/// A group that the tree holds but that shows no run gives none, read from any of its runs, as
+/// the whole tree, which reads the runs that it shows, gives none of it: also where sessions of
+/// its agent between the first and the latest ended.
+#[test]
+fn a_group_that_shows_no_run_gives_none() {
+    let mut log = Log::new();
+    for day in 0..4 {
+        daily_in_a_run_that_never_starts(&mut log, day, None, u64::from(day) * DAY + 100);
+    }
+    let mut never = Daemon::new(false);
+    give(&mut never, &log.texts, true);
+    let (tree, _, _) = of(&never.followers);
+    let before = time(5 * DAY);
+    let group = tree
+        .group(run_id(1))
+        .expect("the tree holds the run that the agent names");
+    assert!(
+        tree.runs().is_empty(),
+        "the tree shows no run of the group: {FOLD}"
+    );
+    assert!(
+        tree.ended(before).is_empty(),
+        "the whole tree gives none: {FOLD}"
+    );
+    for run in &group.runs {
+        assert!(
+            tree.ended_of(*run, before).is_empty(),
+            "a group that shows no run gives none, read from {run:?}: {FOLD}"
+        );
+    }
+}
