@@ -42,7 +42,8 @@ use uuid::Uuid;
 
 use super::blobs::{BlobError, Blobs, Checked, NoSanitizer, NotPassed, Passed, Sanitizer};
 use super::events::{
-    Appended, Claim, Counts, Entry, Part, ReadError, Reader, Refusal, Scope, Store, Stored,
+    Appended, Claim, Counts, Earlier, Entry, NotGiven, Part, ReadError, Reader, Refusal, Scope,
+    Store, StoreError, Stored,
 };
 use super::held::{Candidate, held_first};
 use super::position::{Position, Stale};
@@ -82,6 +83,7 @@ macro_rules! store_suite {
             a_read_by_run_or_session_holds_unread_events,
             a_follower_of_a_scope_ends_with_what_a_new_reader_gets,
             the_ids_of_a_scope_are_those_that_a_read_of_it_gives,
+            the_earlier_places_of_an_id_are_those_that_reads_gave,
             every_append_is_answered_and_counted_as_the_rules_say,
             a_reader_sees_every_append_that_returned,
             a_position_reads_back_from_its_text,
@@ -1749,6 +1751,130 @@ pub fn the_ids_of_a_scope_are_those_that_a_read_of_it_gives<S: Store>(make: impl
             Ok(())
         },
     );
+}
+
+/// A property: the earlier places of an id below a change (`Reader::earlier`) are, for each change
+/// of the id below it that is no longer its last, in the order of the changes, the run and the
+/// session that the text of that change stated, which a read of the store gave for the id while
+/// that change was its last. It runs for every id of the texts and for one that no text names,
+/// below every change of the store and one past it, over texts from the generators and up to two
+/// twins of each that differ in their data or their tree, so that an event moves from one run or
+/// session to another and on, appended in any order and batches.
+///
+/// A store that does not give the earlier places of an id, as the default body of the method,
+/// passes where it says so at every call, with the error of that body, and gives no answer at all.
+/// Each store of this crate gives them, and holds that in a test of its own.
+pub fn the_earlier_places_of_an_id_are_those_that_reads_gave<S: Store>(make: impl Fn() -> S) {
+    let cases = texts().prop_flat_map(|texts| {
+        let n = texts.len();
+        (
+            Just(texts),
+            proptest::collection::vec(proptest::collection::vec(different(), 0..=2), n),
+            proptest::collection::vec(any::<u32>(), 3 * n),
+            proptest::collection::vec(1..=4_usize, 1..4),
+        )
+    });
+    hold::<S, _>(
+        "the_earlier_places_of_an_id_are_those_that_reads_gave",
+        "the earlier places of an id below a change are the run and the session that each of its changes below it that is no longer its last stated, as reads of the store gave them",
+        "the doc of Reader::earlier in crates/hive-store/src/contract/events.rs",
+        cases,
+        |(texts, twins, keys, sizes)| {
+            let mut all = texts.clone();
+            for (text, twins) in texts.iter().zip(twins) {
+                all.extend(twins.iter().map(|twin| twin.of(text)));
+            }
+            let mut keyed: Vec<(u32, String)> = keys.iter().copied().zip(all).collect();
+            keyed.sort_by_key(|(key, _)| *key);
+            let arrived: Vec<String> = keyed.into_iter().map(|(_, text)| text).collect();
+            let mut store = make();
+            let reader = store.reader();
+            // Each change of each id, with the run and the session that its text stated.
+            let mut places: BTreeMap<Uuid, Vec<Earlier>> = BTreeMap::new();
+            for batch in batches(&arrived, sizes) {
+                let made = append(&mut store, batch.clone())?;
+                let mut changed = BTreeSet::new();
+                for (text, made) in batch.iter().zip(&made) {
+                    let (Appended::New(at) | Appended::Replaced { position: at, .. }) = made else {
+                        continue;
+                    };
+                    let read = reading(text);
+                    let id = read.event.id();
+                    places.entry(id).or_default().push(Earlier {
+                        change: at.change(),
+                        run: read.stated.run,
+                        session: read.stated.session,
+                    });
+                    changed.insert(id);
+                }
+                for id in changed {
+                    let last = places.get(&id).and_then(|places| places.last().copied());
+                    let held = reader.get(id).map_err(store_failed)?.map(|stored| Earlier {
+                        change: stored.position.change(),
+                        run: stored.stated.run,
+                        session: stored.stated.session,
+                    });
+                    if held != last {
+                        return fail(format!(
+                            "After a batch, the id {id} holds {held:?}, and the answers of the store and the text of its last change say {last:?}. Next: hold the event of the last change of an id"
+                        ));
+                    }
+                }
+            }
+            let end = places
+                .values()
+                .flatten()
+                .map(|place| place.change.get())
+                .max()
+                .unwrap_or(0);
+            let unknown = (0..=u128::from(u32::MAX))
+                .map(Uuid::from_u128)
+                .find(|id| !places.contains_key(id))
+                .unwrap_or_else(Uuid::max);
+            places.entry(unknown).or_default();
+            let mut refuses = None;
+            for (id, changes) in &places {
+                let replaced = &changes[..changes.len().saturating_sub(1)];
+                for before in 0..=end + 1 {
+                    let want: Vec<Earlier> = (replaced.iter())
+                        .filter(|place| place.change.get() < before)
+                        .copied()
+                        .collect();
+                    match reader.earlier(*id, before) {
+                        Ok(got) => {
+                            if refuses == Some(true) {
+                                return fail(format!(
+                                    "The store gave the earlier places of {id} below the change {before} after it said that it does not give them. Next: give them at every call, or at none"
+                                ));
+                            }
+                            refuses = Some(false);
+                            if got != want {
+                                return fail(format!(
+                                    "The earlier places of {id} below the change {before} are {got:?}, and its changes stated {want:?}. Next: give each change of the id below the bound that is no longer its last, in the order of the changes, with the run and the session that its text stated"
+                                ));
+                            }
+                        }
+                        Err(error) if not_given(&error) => {
+                            if refuses == Some(false) {
+                                return fail(format!(
+                                    "The store said that it does not give the earlier places of {id} below the change {before}, after it gave them for another call. Next: give them at every call, or at none"
+                                ));
+                            }
+                            refuses = Some(true);
+                        }
+                        Err(error) => return Err(store_failed(error)),
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// Whether an error is the one of a store that does not give the earlier places of an id, as the
+/// default body of `Reader::earlier` gives it.
+fn not_given(error: &StoreError) -> bool {
+    std::error::Error::source(error).is_some_and(|cause| cause.is::<NotGiven>())
 }
 
 /// A property: a follower of a scope, which reads page after page, each after the `until` of the

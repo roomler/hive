@@ -17,8 +17,8 @@ use uuid::Uuid;
 
 use super::blobs::{BlobError, Blobs, Passed};
 use super::events::{
-    Appended, Claim, Counts, Difference, Entry, Page, ReadError, Reader, Refusal, Scope, Store,
-    StoreError, Stored, Writer,
+    Appended, Claim, Counts, Difference, Earlier, Entry, Page, ReadError, Reader, Refusal, Scope,
+    Store, StoreError, Stored, Writer,
 };
 use super::held::{Candidate, differs, held_first};
 use super::position::{Position, Stale, StoreId};
@@ -40,7 +40,8 @@ pub struct MemoryReader {
 }
 
 /// An event an id holds, the first change at which its id held one, and what each change of the
-/// id stated of its envelope, by the number of the change, for the notice that an id left a scope.
+/// id stated of its envelope, by the number of the change, for the notice that an id left a scope
+/// and for the earlier places of the id.
 #[derive(Clone, Debug)]
 struct Held {
     stored: Stored,
@@ -346,6 +347,26 @@ impl Reader for MemoryReader {
         })
     }
 
+    fn earlier(&self, id: Uuid, before: u64) -> Result<Vec<Earlier>, StoreError> {
+        let state = lock(&self.state)?;
+        let Some(held) = state.held.get(&id) else {
+            return Ok(Vec::new());
+        };
+        let last = held.stored.position.change().get();
+        Ok(held
+            .history
+            .iter()
+            .filter(|(change, _)| *change < before && *change != last)
+            .filter_map(|(change, stated)| {
+                Some(Earlier {
+                    change: NonZeroU64::new(*change)?,
+                    run: stated.run,
+                    session: stated.session,
+                })
+            })
+            .collect())
+    }
+
     fn get(&self, id: Uuid) -> Result<Option<Stored>, StoreError> {
         let state = lock(&self.state)?;
         Ok(state.held.get(&id).map(|held| held.stored.clone()))
@@ -395,4 +416,16 @@ mod tests {
     }
 
     crate::store_suite!(make, MemoryStore::copy);
+
+    /// The store in memory gives the earlier places of an id, which the suite holds wherever a
+    /// store gives them (`Reader::earlier`): an id that it never held has none.
+    #[test]
+    fn the_store_in_memory_gives_the_earlier_places_of_an_id() {
+        use crate::contract::events::{Reader as _, Store as _};
+        let earlier = make().reader().earlier(uuid::Uuid::nil(), u64::MAX);
+        assert!(
+            matches!(earlier.as_deref(), Ok([])),
+            "the store in memory gives the earlier places of an id, and none of an id that it never held: {earlier:?}. Look at its Reader::earlier in crates/hive-store/src/contract/memory.rs"
+        );
+    }
 }
