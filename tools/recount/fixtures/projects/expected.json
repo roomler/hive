@@ -1,0 +1,12 @@
+{
+  "about": "The recount of the invented session sess-a and its worker w1 under kit-prices.toml, worked by hand. req-1 is written over two lines and counts once. The synthetic line and req-0, a copy of the history of sess-z, are set aside.",
+  "requests": 3,
+  "set_aside": { "synthetic": 1, "copied": ["req-0"] },
+  "files": {
+    "sess-a.jsonl": { "requests": 2, "micros": 64000 },
+    "sess-a/subagents/agent-w1.jsonl": { "requests": 1, "micros": 56250 }
+  },
+  "tokens": { "input": 4500, "output": 2100, "cache_read": 40000, "cache_write": { "300000": 81000 } },
+  "by_class_micros": { "input": 4500, "output": 10500, "cache_read": 4000, "cache_write:300000": 101250 },
+  "micros": 120250
+}
