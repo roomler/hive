@@ -39,8 +39,8 @@
 //! the next opening, which alone knows whether the commit is on the disk
 //! (`Files::leave_to_the_sweep`).
 
-#[cfg(test)]
-pub(crate) mod clean;
+#[cfg(any(test, feature = "suite"))]
+pub mod clean;
 
 use std::collections::BTreeSet;
 use std::io::Write as _;
