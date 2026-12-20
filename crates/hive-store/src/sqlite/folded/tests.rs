@@ -81,7 +81,11 @@ fn indexes(store: &SqliteStore) -> Vec<String> {
 /// The two tables of the folded rows, with no row, every index of them, and the version of the
 /// last migration.
 fn empty_and_current(store: &SqliteStore) {
-    assert_eq!(number(store, "PRAGMA user_version"), 4);
+    assert_eq!(
+        number(store, "PRAGMA user_version"),
+        i64::from(schema::known())
+    );
+    assert_eq!(number(store, "SELECT count(*) FROM folded_marks"), 0);
     assert_eq!(number(store, "SELECT count(*) FROM folded_groups"), 0);
     assert_eq!(number(store, "SELECT count(*) FROM folded_rows"), 0);
     assert_eq!(indexes(store), INDEXES);
@@ -94,6 +98,79 @@ fn migrations_2_and_3_make_the_folded_tables_and_their_indexes_on_a_new_store() 
     assert!(opened.made);
     empty_and_current(&opened.store);
     opened.store.close().expect("the store closes");
+}
+
+/// Writes groups as a build before migration 5 wrote them, on a store of version 2, 3 or 4: each
+/// group and each row with its mark of 32 bytes, through the statements of that build, in one
+/// transaction.
+fn fold_before_marks(store: &SqliteStore, groups: &[Folded]) {
+    let connection = &store.connection;
+    connection
+        .execute_batch("BEGIN")
+        .expect("a transaction begins");
+    for folded in groups {
+        let (mark, run) = (
+            folded.mark.as_bytes().as_slice(),
+            folded.group.run.as_bytes().as_slice(),
+        );
+        connection
+            .execute(
+                "DELETE FROM folded_rows WHERE mark = ?1 AND \"group\" = ?2",
+                rusqlite::params![mark, run],
+            )
+            .expect("the rows of the group go");
+        connection
+            .execute(
+                "INSERT INTO folded_groups (mark, \"group\", change, \"check\") \
+                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT (mark, \"group\") \
+                 DO UPDATE SET change = excluded.change, \"check\" = excluded.\"check\"",
+                rusqlite::params![
+                    mark,
+                    run,
+                    i64::try_from(folded.at.change().get()).expect("small"),
+                    i64::from(folded.at.check())
+                ],
+            )
+            .expect("the group is written");
+        for held in folded.all_rows() {
+            let id = |bytes: Option<&[u8; 16]>| bytes.map(|bytes| bytes.to_vec());
+            let (at, place) = held.place.key();
+            connection
+                .execute(
+                    "INSERT INTO folded_rows (mark, family, key, \"group\", at, id, project, \
+                     run, agent, session, node, name, ended, data) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    rusqlite::params![
+                        mark,
+                        held.family,
+                        held.key,
+                        run,
+                        at,
+                        place.as_bytes().as_slice(),
+                        id(held.project.as_ref().map(|id| id.as_bytes())),
+                        id(held.run.as_ref().map(RunId::as_bytes)),
+                        id(held.agent.as_ref().map(|id| id.as_bytes())),
+                        id(held.session.as_ref().map(|id| id.as_bytes())),
+                        id(held.node.as_ref().map(|id| id.as_bytes())),
+                        held.name,
+                        held.ended.map(Timestamp::unix_millis),
+                        held.data,
+                    ],
+                )
+                .expect("the row is written");
+        }
+    }
+    connection
+        .execute_batch("COMMIT")
+        .expect("the transaction commits");
+}
+
+/// The rows in memory of groups: what every read of the rows on SQLite gives once they are
+/// written there.
+fn in_memory(groups: &[Folded]) -> MemoryFolds {
+    let mut memory = MemoryFolds::default();
+    memory.fold(groups).expect("the groups fold in memory");
+    memory
 }
 
 /// The counts of the store, as its writer reads them.
@@ -117,7 +194,7 @@ fn migration_2_keeps_every_event_of_a_store_that_holds_the_seed_log() {
 
     let opened = open_with(&home, schema::MIGRATIONS).expect("the store migrates");
     let migrated = opened.migrated.as_ref().expect("the file is migrated");
-    assert_eq!((migrated.from, migrated.to), (1, 4));
+    assert_eq!((migrated.from, migrated.to), (1, schema::known()));
     assert!(
         migrated.copy.is_file(),
         "the copy before the migration is there"
@@ -478,44 +555,47 @@ fn filters() -> Vec<Narrow> {
     filters
 }
 
-/// Migration 3 indexes a store of version 2 that holds folded rows, once: the store migrates with
-/// a copy beside it, reads every row as before through each filter, and a second opening runs no
-/// migration.
+/// Migration 3 indexes a store of version 2 that holds folded rows, once: the store migrates to
+/// the last version with a copy beside it, reads every row through each filter as the rows in
+/// memory give it, and a second opening runs no migration.
 #[test]
 fn migration_3_indexes_the_rows_of_a_store_of_version_2_once() {
     let home = Home::new("folded-indexes").expect("a home of the kit");
     let rows_of = mark("build-1");
-    let mut before = open_with(&home, &schema::MIGRATIONS[..2])
+    let before = open_with(&home, &schema::MIGRATIONS[..2])
         .expect("the store of version 2 opens")
         .store;
     let groups = listed_groups(&before, rows_of, 30, 4);
-    before.fold(&groups).expect("the groups fold");
+    fold_before_marks(&before, &groups);
     assert_eq!(number(&before, "PRAGMA user_version"), 2);
     assert_eq!(indexes(&before).len(), 5, "version 2 has the five indexes");
-    let read = |store: &SqliteStore| -> Vec<Vec<Row>> {
+    let read = |store: &dyn FoldedRead| -> Vec<Vec<Row>> {
         filters()
             .iter()
             .map(|narrow| narrowed(store, &rows_of, narrow, Order::NewestFirst, 4))
             .collect()
     };
-    let held = read(&before);
+    let held = read(&in_memory(&groups));
     assert!(held.iter().filter(|rows| !rows.is_empty()).count() > 30);
     before.close().expect("the store closes");
 
-    let opened = open_with(&home, &schema::MIGRATIONS[..3]).expect("the store migrates");
+    let opened = open_with(&home, schema::MIGRATIONS).expect("the store migrates");
     let migrated = opened.migrated.as_ref().expect("the file is migrated");
-    assert_eq!((migrated.from, migrated.to), (2, 3));
+    assert_eq!((migrated.from, migrated.to), (2, schema::known()));
     assert!(
         migrated.copy.is_file(),
         "the copy before the migration is there"
     );
     let store = opened.store;
-    assert_eq!(number(&store, "PRAGMA user_version"), 3);
+    assert_eq!(
+        number(&store, "PRAGMA user_version"),
+        i64::from(schema::known())
+    );
     assert_eq!(indexes(&store), INDEXES);
     assert_eq!(read(&store), held, "the migration keeps every row");
     store.close().expect("the store closes");
 
-    let again = open_with(&home, &schema::MIGRATIONS[..3]).expect("the store opens again");
+    let again = open_with(&home, schema::MIGRATIONS).expect("the store opens again");
     assert!(
         again.migrated.is_none() && !again.made,
         "the migration runs once"
@@ -559,6 +639,10 @@ fn a_page_over_a_set_of_projects_reads_what_the_store_in_memory_reads() {
 /// What `EXPLAIN QUERY PLAN` says of a statement, one line for each step of its plan. The plan does
 /// not depend on the values bound, since no `ANALYZE` wrote statistics, so each parameter is bound
 /// to NULL.
+/// The step of a plan that reads the number of a mark by the mark, through the key of the marks.
+const MARK_BY_KEY: &str =
+    "SEARCH folded_marks USING COVERING INDEX sqlite_autoindex_folded_marks_1 (mark=?)";
+
 fn plan(connection: &rusqlite::Connection, sql: &str) -> Vec<String> {
     let mut statement = connection
         .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
@@ -926,9 +1010,19 @@ fn each_filter_of_a_list_reads_the_index_of_its_column() {
                     } else {
                         Vec::new()
                     };
+                    // The number of the mark is read once, by the key of the marks (migration 5).
+                    let (number, rest): (Vec<&String>, Vec<&String>) =
+                        steps[1..].iter().partition(|step| {
+                            step.starts_with("SCALAR SUBQUERY ") || step.as_str() == MARK_BY_KEY
+                        });
                     assert_eq!(
-                        steps[1..],
-                        then[..],
+                        number.len(),
+                        2,
+                        "{narrow:?} reads the number of its mark once, by its key: {steps:?}"
+                    );
+                    assert_eq!(
+                        rest,
+                        then.iter().collect::<Vec<_>>(),
                         "{narrow:?} {order:?} after {after:?}: {steps:?}"
                     );
                     if after.is_some() && !sorted {
@@ -944,12 +1038,10 @@ fn each_filter_of_a_list_reads_the_index_of_its_column() {
     store.close().expect("the store closes");
 }
 
-/// A group of the measure of the work of a write, of 24 rows: the keys of its run, its session and
-/// its harness id, the answer of its run and the keys of twenty of its events, at the change of its
-/// number.
+/// A group of the measure of the work of a write, of 4 rows as a fold writes them: the keys of its
+/// run, its session and its harness id, and the answer of its run, at the change of its number.
 fn measured(store: &SqliteStore, mark: Mark, n: u64) -> Folded {
-    let mut rows = vec![run_row(n, 1, 1, true, "a row")];
-    rows.extend((0..20).map(|event| Row::key(&Key::Event(id(6, n * 32 + event)))));
+    let rows = vec![run_row(n, 1, 1, true, "a row")];
     Folded {
         group: group(n),
         mark,
@@ -996,8 +1088,8 @@ fn the_write_of_a_group_takes_as_many_steps_over_two_thousand_groups_as_over_non
     }
     assert_eq!(
         number(&store, "SELECT count(*) FROM folded_rows"),
-        1_999 * 24,
-        "1,999 groups of 24 rows stand"
+        1_999 * 4,
+        "1,999 groups of 4 rows stand"
     );
     let last = steps_of_write(&store, &measured(&store, mark, 2_000));
     let last_again = steps_of_write(&store, &measured(&store, mark, 2_000));
@@ -1101,8 +1193,8 @@ fn the_unfold_of_a_group_takes_as_many_steps_beside_two_thousand_groups_as_besid
     }
     assert_eq!(
         number(&store, "SELECT count(*) FROM folded_rows"),
-        1_999 * 24,
-        "1,999 groups of 24 rows stand"
+        1_999 * 4,
+        "1,999 groups of 4 rows stand"
     );
     let last = measure(&mut store);
     for (what, first, last) in [
@@ -1144,30 +1236,30 @@ fn each_statement_of_an_unfold_reads_the_index_of_the_rows_of_a_group() {
 }
 
 /// Migration 4 keys the index of the rows of a group by the group on a store of version 3 that
-/// holds folded rows, once: the store migrates with a copy beside it, the index holds the group
+/// holds folded rows, once: the store migrates to the last version with a copy beside it, the index holds the group
 /// alone, every group reads its keys as before, and a second opening runs no migration.
 #[test]
 fn migration_4_keys_the_index_of_the_rows_of_a_group_by_the_group_once() {
     let home = Home::new("folded-rows-of-group").expect("a home of the kit");
     let mark = mark("build-1");
-    let mut before = open_with(&home, &schema::MIGRATIONS[..3])
+    let before = open_with(&home, &schema::MIGRATIONS[..3])
         .expect("the store of version 3 opens")
         .store;
     let groups: Vec<Folded> = (1..=40).map(|n| measured(&before, mark, n)).collect();
-    before.fold(&groups).expect("the groups fold");
+    fold_before_marks(&before, &groups);
     assert_eq!(number(&before, "PRAGMA user_version"), 3);
-    let keys = |store: &SqliteStore| -> Vec<Option<Group>> {
+    let keys = |store: &dyn FoldedRead| -> Vec<Option<Group>> {
         (1..=40)
             .map(|n| store.group(run(n)).expect("the rows read"))
             .collect()
     };
-    let held = keys(&before);
+    let held = keys(&in_memory(&groups));
     assert!(held.iter().all(Option::is_some), "every group is folded");
     before.close().expect("the store closes");
 
     let opened = open_with(&home, schema::MIGRATIONS).expect("the store migrates");
     let migrated = opened.migrated.as_ref().expect("the file is migrated");
-    assert_eq!((migrated.from, migrated.to), (3, 4));
+    assert_eq!((migrated.from, migrated.to), (3, schema::known()));
     assert!(
         migrated.copy.is_file(),
         "the copy before the migration is there"
@@ -1192,5 +1284,125 @@ fn migration_4_keys_the_index_of_the_rows_of_a_group_by_the_group_once() {
         "the migration runs once"
     );
     assert_eq!(keys(&again.store), held);
+    again.store.close().expect("the store closes");
+}
+
+/// Migration 5 names the mark of each folded group and row by a number, and leaves out the keys of
+/// the events, on a store of version 4 that holds rows of the earlier form under two marks, with
+/// answers, keys of runs, sessions and harness ids, and keys of events: the store migrates with a
+/// copy beside it, holds one number for each mark and no key of an event, and gives every answer
+/// as the same groups in memory give it without the keys of their events, through each filter of a
+/// list, each row by its key, each key, each group under any mark and under each, and the groups
+/// folded. The numbers serve the writes after it, a new mark takes one and a dropped mark gives its
+/// own up, and a second opening runs no migration.
+#[test]
+fn migration_5_numbers_the_marks_and_leaves_out_the_keys_of_events() {
+    let home = Home::new("folded-marks").expect("a home of the kit");
+    let marks = [mark("build-1"), mark("build-2")];
+    let before = open_with(&home, &schema::MIGRATIONS[..4])
+        .expect("the store of version 4 opens")
+        .store;
+    let mut groups = listed_groups(&before, marks[0], 30, 4);
+    groups.extend(listed_groups(&before, marks[1], 6, 2));
+    let events = |n: u64| (0..5).map(move |event| Key::Event(id(6, n * 8 + event)));
+    for (at, folded) in groups.iter_mut().enumerate() {
+        let n = u64::try_from(at).expect("small");
+        folded.rows.extend(events(n).map(|key| Row::key(&key)));
+    }
+    fold_before_marks(&before, &groups);
+    assert_eq!(number(&before, "PRAGMA user_version"), 4);
+    let event_keys = "SELECT count(*) FROM folded_rows WHERE family = 'key' AND key LIKE 'event/%'";
+    assert_eq!(
+        number(&before, event_keys),
+        36 * 5,
+        "the rows hold keys of events"
+    );
+    before.close().expect("the store closes");
+    let without_events: Vec<Folded> = groups
+        .iter()
+        .map(|folded| Folded {
+            rows: (folded.rows.iter())
+                .filter(|row| !row.key.starts_with("event/"))
+                .cloned()
+                .collect(),
+            ..folded.clone()
+        })
+        .collect();
+    let memory = in_memory(&without_events);
+
+    let answers = |store: &dyn FoldedRead| {
+        let mut read = Vec::new();
+        for mark in &marks {
+            for narrow in filters() {
+                for order in [Order::NewestFirst, Order::OldestFirst] {
+                    read.push(format!("{:?}", narrowed(store, mark, &narrow, order, 4)));
+                }
+            }
+            for folded in &groups {
+                for row in &folded.rows {
+                    let held = store
+                        .row(mark, &row.family, &row.key)
+                        .expect("the row reads");
+                    read.push(format!("{held:?}"));
+                }
+                let under = store.group_under(mark, folded.group.run).expect("reads");
+                read.push(format!("{under:?}"));
+            }
+        }
+        for folded in &groups {
+            for key in folded.group.keys().into_iter().chain(events(0)) {
+                read.push(format!("{:?}", store.found(&key).expect("the key reads")));
+            }
+            let any = store.group(folded.group.run).expect("the group reads");
+            read.push(format!("{any:?}"));
+        }
+        read.push(format!("{:?}", store.folded().expect("the groups read")));
+        read
+    };
+    let held = answers(&memory);
+    assert!(
+        held.iter().any(|answer| answer.contains("runs")),
+        "the answers hold rows"
+    );
+
+    let opened = open_with(&home, schema::MIGRATIONS).expect("the store migrates");
+    let migrated = opened.migrated.as_ref().expect("the file is migrated");
+    assert_eq!((migrated.from, migrated.to), (4, 5));
+    assert!(
+        migrated.copy.is_file(),
+        "the copy before the migration is there"
+    );
+    let mut store = opened.store;
+    assert_eq!(number(&store, "PRAGMA user_version"), 5);
+    assert_eq!(indexes(&store), INDEXES);
+    assert_eq!(number(&store, "SELECT count(*) FROM folded_marks"), 2);
+    assert_eq!(number(&store, event_keys), 0, "no key of an event is left");
+    assert_eq!(
+        number(&store, "SELECT count(*) FROM pragma_foreign_key_check"),
+        0,
+        "every row names a group of its mark"
+    );
+    assert_eq!(answers(&store), held, "the migration keeps every answer");
+
+    let third = mark("build-3");
+    store
+        .fold(&listed_groups(&store, third, 2, 1))
+        .expect("a group folds under a new mark");
+    assert_eq!(number(&store, "SELECT count(*) FROM folded_marks"), 3);
+    store.drop_mark(&third).expect("the new mark drops");
+    assert_eq!(number(&store, "SELECT count(*) FROM folded_marks"), 2);
+    assert_eq!(
+        answers(&store),
+        held,
+        "a mark dropped takes its own rows alone"
+    );
+    store.close().expect("the store closes");
+
+    let again = open_with(&home, schema::MIGRATIONS).expect("the store opens again");
+    assert!(
+        again.migrated.is_none() && !again.made,
+        "the migration runs once"
+    );
+    assert_eq!(answers(&again.store), held);
     again.store.close().expect("the store closes");
 }

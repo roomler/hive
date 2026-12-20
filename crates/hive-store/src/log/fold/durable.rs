@@ -613,9 +613,9 @@ fn a_durable_agent_holds_no_more_on_the_fifty_sixth_day_than_on_the_second() {
             "every {gap} days: the run of the agent folds and comes back"
         );
         assert!(
-            event_keys(&pair.rows, run(1)) <= 1,
-            "every {gap} days: the rows of the run hold the key of its own event alone, never of \
-             the events of its parts: {FOLLOW}"
+            event_keys(&pair.rows, run(1)) == 0,
+            "every {gap} days: the rows of the run hold no key of an event, of its own or of its \
+             parts: {FOLLOW}"
         );
     }
 }

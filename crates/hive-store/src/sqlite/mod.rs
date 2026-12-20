@@ -121,8 +121,8 @@ use uuid::Uuid;
 
 use crate::blobs::Files;
 use crate::contract::{
-    Appended, BlobError, Blobs, Claim, Counts, Difference, Page, Passed, Position, ReadError,
-    Reader, Scope, Store, StoreError, StoreId, Stored, Writer,
+    Appended, BlobError, Blobs, Claim, Counts, Difference, Earlier, Page, Passed, Position,
+    ReadError, Reader, Scope, Store, StoreError, StoreId, Stored, Writer,
 };
 use local::{NotLocal, Roots};
 use rollup::{NotRolled, RollUp, RolledUp};
@@ -1608,6 +1608,10 @@ macro_rules! reader {
                 self.reading(|connection| read::ids_of(connection, scope, until))
             }
 
+            fn earlier(&self, id: Uuid, before: u64) -> Result<Vec<Earlier>, StoreError> {
+                self.reading(|connection| read::earlier(connection, id, before))
+            }
+
             fn get(&self, id: Uuid) -> Result<Option<Stored>, StoreError> {
                 let store = Reads::id(self);
                 self.reading(|connection| read::get(connection, store, id))
@@ -1861,6 +1865,7 @@ mod tests {
                 "differences",
                 "events",
                 "folded_groups",
+                "folded_marks",
                 "folded_rows",
                 "latest",
                 "moved",

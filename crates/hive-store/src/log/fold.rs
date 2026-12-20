@@ -14,8 +14,7 @@
 //! - **The hold and the tick** are the hub's: [`Folding`] takes the time from the clock that the
 //!   hub gives, and says before which time a group may fold and whether a batch folds.
 //! - **The fold** (`Followers::fold`) goes group by group: it asks the caller for the answers of
-//!   the group, writes them with the keys of the group and the key of each of its events under a
-//!   [`Mark`] in a unit of its own, and only then makes every parted projection forget the group.
+//!   the group, writes them with the keys of the group under a [`Mark`] in a unit of its own, and only then makes every parted projection forget the group.
 //!   A group whose answers fail, or whose write the store refuses, stands and blocks no other.
 //!   At its end, whether or not a group folded, every parted projection forgets what it holds of
 //!   no group and no longer needs ([`Parted::folded`]), so its memory stays bounded where nothing
@@ -32,11 +31,13 @@
 //!   the report of a session states, brings its group back too. No group comes back twice, so the
 //!   rounds are bounded by the groups, the parts and the records on disk. A taken-back record
 //!   counts as a group that came back, since it may change the keys that an event names. An
-//!   event that comes again names its own id, which the key of an event of a folded group finds. A key of an event that no row
-//!   holds finds its group through the event that the log holds of it (`Reader::get`): so a report
-//!   whose envelope names nothing of the group comes to the group of the event it is about. The
-//!   rows of a group brought back stay until the caller removes them once it stands in memory, and
-//!   a read takes a group from memory where memory holds it. A group that stands while its rows
+//!   event that comes again names the runs and the sessions at which the log held it before
+//!   (`Reader::earlier`), whose keys find the group that held it when it folded, so the rows hold
+//!   no key of an event. A key of an event that a parted projection names finds its group through
+//!   the event that the log holds of it (`Reader::get`): so a report whose envelope names nothing
+//!   of the group comes to the group of the event it is about. The rows of a group brought back
+//!   stay until the caller removes them once it stands in memory, and a read takes a group from
+//!   memory where memory holds it. A group that stands while its rows
 //!   stayed, as after a start, is never brought back again: its events would be given twice. A
 //!   parted projection is never rebuilt alone: where one must be rebuilt, every parted one is.
 //! - **A part and a record.** A group holds its parts apart from its agent and run record: a
@@ -45,9 +46,8 @@
 //!   stands ([`Parted::record`]). A part folds and comes back by its events, as any group, and
 //!   folds before the group that it is of. A group of which a parted projection keeps a record
 //!   folds with its record as a row of [`RECORDS`], and its own events are those of its sessions
-//!   and those of its runs whose envelope names no session or one of its own: the fold writes the
-//!   key of each, and a later event that names the group takes back the record and gives those
-//!   events again ([`Parted::take_back`]), never the events of its parts. A part
+//!   and those of its runs whose envelope names no session or one of its own, and a later event
+//!   that names the group takes back the record and gives those events again ([`Parted::take_back`]), never the events of its parts. A part
 //!   comes back after the groups with a record that its events name, such as the run that it is
 //!   of, so its events never make that run stand without its record. So a durable agent
 //!   costs no memory that grows with its parts. A read sees each session in one

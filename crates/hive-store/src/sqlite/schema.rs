@@ -56,6 +56,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "rows-of-group",
         sql: include_str!("../../migrations/0004-rows-of-group.sql"),
     },
+    Migration {
+        version: 5,
+        name: "folded-marks",
+        sql: include_str!("../../migrations/0005-folded-marks.sql"),
+    },
 ];
 
 /// The version of the last migration of this build.

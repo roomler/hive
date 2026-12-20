@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
 
-use super::tests::{at, harness, id, mark, run, session};
+use super::tests::{at, every, harness, id, mark, run, session};
 use super::*;
 use crate::contract::{
     MemoryStore, Projection, Reader, Reads, Scope, Store, StoreId, Stored, Writer,
@@ -1187,35 +1187,39 @@ fn a_parted_projection_is_never_rebuilt_alone() {
 }
 
 /// T90: an event of a folded group that comes again with a text that names another run and
-/// another session brings the group back, by the key of its id that the fold wrote, so that no row
-/// keeps the event that the log no longer holds.
+/// another session brings the group back, so that no row keeps the event that the log no longer
+/// holds. The fold writes no key of an event: the run or the session at which the log held the
+/// event before (`Reader::earlier`) finds the group, whether the event named the run and the
+/// session, the session alone or the run alone.
 #[test]
 fn an_event_of_a_folded_group_that_comes_again_elsewhere_brings_the_group_back() {
-    let (mut bench, mut followers) = folded_play(6);
     // Event 1 names the run and the session, event 2 the session alone, and event 3 the run alone.
     for n in [1, 2, 3] {
-        let found = bench
-            .folds()
-            .found(&Key::Event(id(3, n)))
-            .expect("the key reads");
+        let (mut bench, mut followers) = folded_play(6);
+        let folded = bench.folds().folded().expect("the groups read");
+        assert_eq!(folded.len(), 1, "one group is folded");
+        let keys = every(bench.folds(), &folded[0].mark, KEYS, Order::OldestFirst, 64);
+        assert!(
+            keys.iter().all(|row| !row.key.starts_with("event/")) && !keys.is_empty(),
+            "the fold writes the keys of the group and no key of an event: {keys:?}"
+        );
+        bench.push(vec![again(n, at(0, 10), Some(run(9)), Some(session(9)))]);
+        let reader = bench.log();
+        let caught = followers
+            .catch_up_folded(reader.as_ref(), bench.folds())
+            .expect("the projections catch up");
         assert_eq!(
-            found.iter().map(|found| found.group).collect::<Vec<_>>(),
+            caught.back,
             [run(1)],
-            "the fold writes the key of each event of the group, read by run and by session: {n}"
+            "event {n}: the place at which the log held it before finds the group"
+        );
+        bench.folds().unfold(&caught.back).expect("the rows go");
+        same_as_never_folded(
+            &followers,
+            &bench,
+            &format!("after event {n} of a folded group came again"),
         );
     }
-    bench.push(vec![again(1, at(0, 10), Some(run(9)), Some(session(9)))]);
-    let reader = bench.log();
-    let caught = followers
-        .catch_up_folded(reader.as_ref(), bench.folds())
-        .expect("the projections catch up");
-    assert_eq!(caught.back, [run(1)], "the key of its id finds the group");
-    bench.folds().unfold(&caught.back).expect("the rows go");
-    same_as_never_folded(
-        &followers,
-        &bench,
-        "after an event of a folded group came again",
-    );
 }
 
 /// Design 2.2: a report whose envelope names no run, agent or session of a folded group, and only
@@ -1636,7 +1640,13 @@ fn every_golden_log_restarted_takes_a_report_about_each_folded_group_once() {
         let caught = followers
             .catch_up_folded(reader.as_ref(), bench.folds())
             .expect("the projections catch up");
-        assert_eq!(caught.back, folds.folded, "{name}: each group is listed");
+        // The run, the agent and the session of the event that a report is about find its group,
+        // and may find with it the group of a later report that holds one of them, so the order of
+        // the list need not be that of the fold.
+        let (mut listed, mut folded) = (caught.back.clone(), folds.folded.clone());
+        listed.sort();
+        folded.sort();
+        assert_eq!(listed, folded, "{name}: each group is listed once");
         let mut twin = sessions_followers();
         twin.catch_up(reader.as_ref()).expect("the twin catches up");
         let differs = followers.differs(&twin);

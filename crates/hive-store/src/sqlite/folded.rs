@@ -2,12 +2,16 @@
 //! the indexes of the filters of the lists of migration 0003, which the writer writes and every
 //! reader reads ([`FoldedWrite`], [`FoldedRead`], `crate::log::fold`).
 //!
+//! A group and a row name their mark by its number in `folded_marks` (migration 0005), which a
+//! write gives a new mark, and a statement reads the number of the mark that it is given from that
+//! table. A read gives the mark itself.
+//!
 //! A write is one unit of the writer, in the job of the group that is open or in a group of its
 //! own, as a roll-up is: all of it is kept, or none. A read is one transaction of reading, on the
 //! writer's own view, a reader's connection or a pinned one.
 
 use core::num::{NonZeroU64, NonZeroUsize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hive_core::id::RunId;
 use hive_core::time::Timestamp;
@@ -114,6 +118,24 @@ fn all<T>(
     Ok(read_all)
 }
 
+/// The number of a mark, as a term of a statement whose value is the mark.
+const NUMBER: &str = "(SELECT number FROM folded_marks WHERE mark = ?)";
+
+/// The number of a mark, where a group was ever written under it and the mark was not dropped
+/// since.
+fn number_of(connection: &Connection, mark: &Mark) -> Result<Option<i64>, StoreError> {
+    let mut statement = connection
+        .prepare("SELECT number FROM folded_marks WHERE mark = ?1")
+        .map_err(StoreError::new)?;
+    let mut rows = statement
+        .query([mark.as_bytes().as_slice()])
+        .map_err(StoreError::new)?;
+    match rows.next().map_err(StoreError::new)? {
+        Some(row) => row.get(0).map(Some).map_err(StoreError::new),
+        None => Ok(None),
+    }
+}
+
 /// The bytes of an id, as a value of SQLite.
 fn blob(bytes: &[u8; 16]) -> Value {
     Value::Blob(bytes.to_vec())
@@ -172,7 +194,7 @@ fn statement(
     narrow: &Narrow,
     limit: NonZeroUsize,
 ) -> (String, Vec<Value>) {
-    let mut sql = format!("SELECT {COLUMNS} FROM folded_rows WHERE mark = ? AND family = ?");
+    let mut sql = format!("SELECT {COLUMNS} FROM folded_rows WHERE mark = {NUMBER} AND family = ?");
     let mut values = vec![
         Value::Blob(mark.as_bytes().to_vec()),
         Value::Text(family.to_owned()),
@@ -253,7 +275,8 @@ fn row(
     key: &str,
 ) -> Result<Option<Row>, StoreError> {
     let sql = format!(
-        "SELECT {COLUMNS} FROM folded_rows WHERE mark = ?1 AND family = ?2 AND key = ?3 \
+        "SELECT {COLUMNS} FROM folded_rows \
+         WHERE mark = (SELECT number FROM folded_marks WHERE mark = ?1) AND family = ?2 AND key = ?3 \
          ORDER BY \"group\""
     );
     let mut found = all(
@@ -269,9 +292,10 @@ fn row(
 fn found(connection: &Connection, key: &Key) -> Result<Vec<FoldedAt>, StoreError> {
     all(
         connection,
-        "SELECT g.\"group\", g.mark, g.change, g.\"check\" FROM folded_rows r \
+        "SELECT g.\"group\", m.mark, g.change, g.\"check\" FROM folded_rows r \
          JOIN folded_groups g ON g.mark = r.mark AND g.\"group\" = r.\"group\" \
-         WHERE r.family = 'key' AND r.key = ?1 ORDER BY g.mark, g.\"group\"",
+         JOIN folded_marks m ON m.number = g.mark \
+         WHERE r.family = 'key' AND r.key = ?1 ORDER BY m.mark, g.\"group\"",
         params![key.text()],
         folded_at,
     )
@@ -295,9 +319,10 @@ fn group(
         )?,
         Some(mark) => all(
             connection,
-            "SELECT DISTINCT key FROM folded_rows WHERE family = ?1 AND \"group\" = ?2 \
-             AND mark = ?3 AND EXISTS \
-             (SELECT 1 FROM folded_groups WHERE \"group\" = ?2 AND mark = ?3)",
+            "WITH marked (number) AS (SELECT number FROM folded_marks WHERE mark = ?3) \
+             SELECT DISTINCT key FROM folded_rows WHERE family = ?1 AND \"group\" = ?2 \
+             AND mark = (SELECT number FROM marked) AND EXISTS \
+             (SELECT 1 FROM folded_groups WHERE \"group\" = ?2 AND mark = (SELECT number FROM marked))",
             params![KEYS, held, mark.as_bytes().as_slice()],
             text,
         )?,
@@ -318,7 +343,8 @@ fn group(
 fn folded(connection: &Connection) -> Result<Vec<FoldedAt>, StoreError> {
     all(
         connection,
-        "SELECT \"group\", mark, change, \"check\" FROM folded_groups ORDER BY mark, \"group\"",
+        "SELECT g.\"group\", m.mark, g.change, g.\"check\" FROM folded_groups g \
+         JOIN folded_marks m ON m.number = g.mark ORDER BY m.mark, g.\"group\"",
         [],
         folded_at,
     )
@@ -383,6 +409,9 @@ const ROWS_GONE: &str =
 const ROWS_GONE_UNDER_EVERY_MARK: &str = "DELETE FROM folded_rows INDEXED BY folded_rows_of_group \
      WHERE \"group\" = ?1 AND mark IN (SELECT mark FROM folded_groups WHERE \"group\" = ?1)";
 
+/// The number of a mark, which a mark that no group was written under takes.
+const MARK: &str = "INSERT INTO folded_marks (mark) VALUES (?1) ON CONFLICT (mark) DO NOTHING";
+
 /// The row of a group under a mark, which takes the change and the check of the fold in place of
 /// those that it held. It changes no column that the foreign key of the rows names, so SQLite
 /// looks for no row of the group. A replace would remove the row and write it anew, and SQLite
@@ -398,6 +427,12 @@ const ROW: &str = "INSERT INTO folded_rows (mark, family, key, \"group\", at, id
 
 /// The statements that write groups, prepared once for every group of a fold.
 struct Writing<'connection> {
+    /// The connection, for the number of a mark.
+    connection: &'connection Connection,
+    /// The number of each mark that a group of the fold was written under.
+    numbers: BTreeMap<Mark, i64>,
+    /// [`MARK`].
+    mark: rusqlite::Statement<'connection>,
     /// [`ROWS_GONE`].
     gone: rusqlite::Statement<'connection>,
     /// [`GROUP`].
@@ -411,16 +446,33 @@ impl<'connection> Writing<'connection> {
     fn new(connection: &'connection Connection) -> Result<Self, StoreError> {
         let prepare = |sql| connection.prepare(sql).map_err(StoreError::new);
         Ok(Self {
+            connection,
+            numbers: BTreeMap::new(),
+            mark: prepare(MARK)?,
             gone: prepare(ROWS_GONE)?,
             group: prepare(GROUP)?,
             row: prepare(ROW)?,
         })
     }
 
+    /// The number of a mark, which a mark that no group was written under takes first.
+    fn number(&mut self, mark: &Mark) -> Result<i64, StoreError> {
+        if let Some(number) = self.numbers.get(mark) {
+            return Ok(*number);
+        }
+        self.mark
+            .execute([mark.as_bytes().as_slice()])
+            .map_err(StoreError::new)?;
+        let number = number_of(self.connection, mark)?
+            .ok_or_else(|| StoreError::new("a mark written has no number"))?;
+        self.numbers.insert(*mark, number);
+        Ok(number)
+    }
+
     /// Writes one group under its mark, in place of what it held under that mark.
     fn write(&mut self, folded: &crate::log::fold::Folded) -> Result<(), StoreError> {
         let (mark, run) = (
-            folded.mark.as_bytes().as_slice(),
+            self.number(&folded.mark)?,
             folded.group.run.as_bytes().as_slice(),
         );
         self.gone
@@ -468,7 +520,7 @@ impl<'connection> Writing<'connection> {
     /// within them included: a measure of the rows that they read, which no clock gives.
     #[cfg(test)]
     fn steps(&self) -> i64 {
-        [&self.gone, &self.group, &self.row]
+        [&self.mark, &self.gone, &self.group, &self.row]
             .into_iter()
             .map(|statement| i64::from(statement.get_status(rusqlite::StatementStatus::VmStep)))
             .sum()
@@ -517,7 +569,9 @@ impl FoldedWrite for SqliteStore {
     fn unfold_under(&mut self, mark: &Mark, groups: &[RunId]) -> Result<(), StoreError> {
         self.unit(core::convert::identity, |connection, _| {
             savepoint(connection, "unfold", |connection| {
-                let mark = mark.as_bytes().as_slice();
+                let Some(mark) = number_of(connection, mark)? else {
+                    return Ok(());
+                };
                 for run in groups {
                     let run = run.as_bytes().as_slice();
                     for sql in UNFOLD_UNDER {
@@ -551,12 +605,15 @@ impl FoldedWrite for SqliteStore {
         }
         let dropped = self.unit(core::convert::identity, |connection, _| {
             savepoint(connection, "unmark", |connection| {
-                let mark = mark.as_bytes().as_slice();
+                let Some(number) = number_of(connection, mark)? else {
+                    return Ok(());
+                };
                 for sql in [
                     "DELETE FROM folded_rows WHERE mark = ?1",
                     "DELETE FROM folded_groups WHERE mark = ?1",
+                    "DELETE FROM folded_marks WHERE number = ?1",
                 ] {
-                    connection.execute(sql, [mark]).map_err(StoreError::new)?;
+                    connection.execute(sql, [number]).map_err(StoreError::new)?;
                 }
                 Ok(())
             })

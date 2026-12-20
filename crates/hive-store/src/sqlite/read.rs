@@ -49,7 +49,7 @@ use uuid::Uuid;
 
 use super::{append, id_of, signed};
 use crate::contract::{
-    Counts, Difference, Entry, Page, Position, Scope, Stale, StoreError, StoreId, Stored,
+    Counts, Difference, Earlier, Entry, Page, Position, Scope, Stale, StoreError, StoreId, Stored,
 };
 
 /// The counts of the store: those that its row keeps, and the ids whose events differed, one row
@@ -101,6 +101,11 @@ pub const IDS_RUN: &str =
 
 /// The ids of the events of a session up to a change, with the session that each states.
 pub const IDS_SESSION: &str = "SELECT e.id, e.session FROM events e WHERE e.session = ?1 AND e.change <= ?2 ORDER BY e.change";
+
+/// The earlier changes of an id below a change, with the run and the session that each stated, by
+/// the key of `moved`.
+pub const EARLIER: &str =
+    "SELECT change, run, session FROM moved WHERE id = ?1 AND change < ?2 ORDER BY change";
 
 /// The event that an id holds, as a read gives it.
 pub const GET: &str = r#"SELECT e.change, e.first, e.text, (SELECT c."check" FROM changes c WHERE c.change = e.change) FROM events e WHERE e.id = ?1"#;
@@ -482,6 +487,49 @@ pub fn ids_of(
                 })?),
             };
             Ok((Uuid::from_bytes(id), session))
+        })
+        .collect()
+}
+
+/// The earlier places of an id below `before`, in the order of their changes: each change of the id
+/// that is no longer its last, with the run and the session that its text stated, which the table
+/// `moved` keeps for the notice that an id left a scope (`Reader::earlier`). A bound past the
+/// changes that a number of 64 bits with a sign holds reads every earlier change.
+pub fn earlier(connection: &Connection, id: Uuid, before: u64) -> Result<Vec<Earlier>, StoreError> {
+    let before = i64::try_from(before).unwrap_or(i64::MAX);
+    type Moved = (i64, Option<[u8; 16]>, Option<[u8; 16]>);
+    let row =
+        |row: &Row<'_>| -> rusqlite::Result<Moved> { Ok((row.get(0)?, row.get(1)?, row.get(2)?)) };
+    let rows: Vec<Moved> = collect(connection, EARLIER, params![id.as_bytes(), before], row)?;
+    rows.into_iter()
+        .map(|(change, run, session)| {
+            let change = u64::try_from(change)
+                .ok()
+                .and_then(NonZeroU64::new)
+                .ok_or_else(|| {
+                    StoreError::new("the table moved holds a change that is no change")
+                })?;
+            let run = run
+                .map(|bytes| {
+                    id_of(bytes).ok_or_else(|| {
+                        StoreError::new("the table moved holds a run that is no id of a run")
+                    })
+                })
+                .transpose()?;
+            let session = session
+                .map(|bytes| {
+                    id_of(bytes).ok_or_else(|| {
+                        StoreError::new(
+                            "the table moved holds a session that is no id of a session",
+                        )
+                    })
+                })
+                .transpose()?;
+            Ok(Earlier {
+                change,
+                run,
+                session,
+            })
         })
         .collect()
 }
