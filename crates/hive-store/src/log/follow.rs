@@ -616,9 +616,40 @@ impl Followers {
         reader: &dyn Reader,
         folded: &dyn FoldedRead,
     ) -> Result<Caught, StoreError> {
+        self.catch_up_folded_then(reader, folded, |_, back| Ok(back))
+    }
+
+    /// [`Followers::catch_up_folded`] for a caller that brings back more with the groups that the
+    /// net brought back, such as the parts of each: `then` takes the groups brought back and gives
+    /// every group back, those first, and only then does every parted projection hear the end of
+    /// the bring-back (`Parted::back_ended`), once. `catch_up_folded` is this with nothing more
+    /// brought back. Where the store fails, every projection is left reset and hears no end.
+    pub fn catch_up_folded_then(
+        &mut self,
+        reader: &dyn Reader,
+        folded: &dyn FoldedRead,
+        then: impl FnOnce(&mut Self, Vec<RunId>) -> Result<Vec<RunId>, StoreError>,
+    ) -> Result<Caught, StoreError> {
         let mut back = Vec::new();
         let caught_up = self.follow_with(reader, Some(folded), &mut back);
-        self.or_forget(caught_up).map(|at| Caught { at, back })
+        let at = self.or_forget(caught_up)?;
+        let all = then(self, back);
+        let back = self.or_forget(all)?;
+        self.end_back();
+        Ok(Caught { at, back })
+    }
+
+    /// Gives every parted projection the end of a bring-back (`Parted::back_ended`): for a caller
+    /// that brought groups back by their keys (`Followers::back`), once it has brought back what
+    /// comes back with them.
+    pub fn end_back(&mut self) {
+        for reach in &self.parted {
+            if let Some(kept) = self.kept.get_mut(reach.index)
+                && let Some(parted) = (reach.mutable)(kept.as_mut())
+            {
+                parted.back_ended();
+            }
+        }
     }
 
     /// The projection of a type, where one was added.
