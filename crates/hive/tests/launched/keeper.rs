@@ -29,7 +29,7 @@ use hive_testkit::runner::process::Deadline;
 use super::tree::{SESSION, WAIT, gone_within, installed};
 
 /// The variable that makes [`keeper`] run the keeper's function.
-const ROLE: &str = "HIVE_LAUNCHED_KEEPER";
+pub(crate) const ROLE: &str = "HIVE_LAUNCHED_KEEPER";
 
 /// The value of [`ROLE`] that makes [`keeper`] wait [`SHORT_HELLO`] for what comes before an ask.
 const SHORT: &str = "short";
@@ -41,7 +41,7 @@ const SHORT_HELLO: Duration = Duration::from_secs(3);
 const ONE: &str = "one";
 
 /// The name of [`keeper`] among the tests of the executable.
-const HELPER: &str = "keeper::keeper";
+pub(crate) const HELPER: &str = "keeper::keeper";
 
 /// The variable that makes [`noisy`] play a harness that writes a line of megabytes.
 const NOISY_ROLE: &str = "HIVE_LAUNCHED_NOISY";
@@ -291,7 +291,7 @@ fn joined(lines: &[(u64, Vec<u8>)]) -> Vec<u8> {
 
 /// A session that starts an orphan, prompts, and waits for a follow-up, then for another where
 /// `twice`, and ends.
-fn waiting(twice: bool) -> Vec<Step> {
+pub(crate) fn waiting(twice: bool) -> Vec<Step> {
     let mut steps = vec![
         Step::Start { resumed_from: None },
         Step::Orphan { new_session: false },

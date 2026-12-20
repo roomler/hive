@@ -288,9 +288,45 @@ pub struct EnvPlan {
     pub set: Vec<(&'static str, EnvValue)>,
 }
 
+/// What [`EnvPlan::handed`] gives: the names of the variables removed, and each variable set
+/// with its value as the process gets it.
+pub type Handed = (Vec<String>, Vec<(String, String)>);
+
 impl EnvPlan {
+    /// The variables removed, and the variables set with each value as the process gets it, for
+    /// the keeper of the daemon, which starts the process in its turn and takes them on its
+    /// standard input. With [`Self::apply`], it is one of the two places that hand a key on; the
+    /// caller wipes what it gave once it handed it. A path that is no text, which the keeper could
+    /// not take as the process gets it, is an error, before any key is copied.
+    pub fn handed(&self) -> io::Result<Handed> {
+        if let Some((name, _)) = self
+            .set
+            .iter()
+            .find(|(_, value)| matches!(value, EnvValue::Path(path) if path.to_str().is_none()))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("the value of {name} is a path that is no text"),
+            ));
+        }
+        let remove = self.remove.iter().map(|name| (*name).to_owned()).collect();
+        let set = self
+            .set
+            .iter()
+            .map(|(name, value)| {
+                let value = match value {
+                    EnvValue::Path(path) => path.to_str().unwrap_or_default().to_owned(),
+                    EnvValue::Key(key) => key.0.clone(),
+                };
+                ((*name).to_owned(), value)
+            })
+            .collect();
+        Ok((remove, set))
+    }
+
     /// Changes the environment of a process that is about to start, and of no other: the
-    /// variables removed, then the variables set. It is the one place that hands a key on.
+    /// variables removed, then the variables set. With [`Self::handed`], it is one of the two
+    /// places that hand a key on.
     pub fn apply(&self, command: &mut Command) {
         for name in &self.remove {
             command.env_remove(name);
@@ -733,5 +769,65 @@ mod tests {
         ] {
             assert_eq!(overriding(name), None, "{name}");
         }
+    }
+
+    #[test]
+    fn what_is_handed_is_what_the_process_gets() {
+        let plan = EnvPlan {
+            remove: vec!["CLAUDE_CODE_EFFORT_LEVEL"],
+            set: vec![
+                (
+                    "CLAUDE_CONFIG_DIR",
+                    EnvValue::Path(PathBuf::from("profiles/orchard")),
+                ),
+                (
+                    "ANTHROPIC_API_KEY",
+                    EnvValue::Key(KeyValue::new("invented-key-0000".into())),
+                ),
+            ],
+        };
+        let (remove, set) = plan.handed().expect("every path is text");
+        assert_eq!(remove, ["CLAUDE_CODE_EFFORT_LEVEL"]);
+        assert_eq!(
+            set,
+            [
+                (
+                    "CLAUDE_CONFIG_DIR".to_owned(),
+                    PathBuf::from("profiles/orchard").display().to_string()
+                ),
+                (
+                    "ANTHROPIC_API_KEY".to_owned(),
+                    "invented-key-0000".to_owned()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_path_that_is_no_text_is_not_handed() {
+        #[cfg(unix)]
+        let path = {
+            use std::os::unix::ffi::OsStrExt as _;
+            PathBuf::from(std::ffi::OsStr::from_bytes(b"profiles/orch\xffard"))
+        };
+        #[cfg(windows)]
+        let path = {
+            use std::os::windows::ffi::OsStringExt as _;
+            PathBuf::from(std::ffi::OsString::from_wide(&[0x6f, 0xd800, 0x72]))
+        };
+        let plan = EnvPlan {
+            remove: Vec::new(),
+            set: vec![
+                ("CLAUDE_CONFIG_DIR", EnvValue::Path(path)),
+                (
+                    "ANTHROPIC_API_KEY",
+                    EnvValue::Key(KeyValue::new("invented-key-0000".into())),
+                ),
+            ],
+        };
+        let error = plan
+            .handed()
+            .expect_err("a path that is no text was handed as another path");
+        assert!(error.to_string().contains("CLAUDE_CONFIG_DIR"), "{error}");
     }
 }

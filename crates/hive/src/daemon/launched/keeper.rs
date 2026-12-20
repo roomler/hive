@@ -117,7 +117,7 @@ pub const WRITE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The room in which the keeper reads its spec, so that a spec within it is read without a move
 /// that would leave a copy unwiped.
-const SPEC_ROOM: usize = 64 * 1024;
+pub const SPEC_ROOM: usize = 64 * 1024;
 
 /// The stack of the thread that watches a follow ([`watched`]), which reads one byte and wakes the
 /// follow: far less than a thread of the system takes by itself.

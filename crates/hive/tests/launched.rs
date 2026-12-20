@@ -4,9 +4,14 @@
 //! - [`tree`]: a stop leaves no process of a session's tree, on the three systems.
 //! - [`keeper`]: the keeper keeps the stream whole, a daemon that comes back loses no line of it,
 //!   and an end leaves no process of the tree.
+//! - [`spawn`]: the daemon's spawn over keepers takes a session up again after the daemon went,
+//!   with no line lost, and an end leaves no process of the tree.
 
 #[path = "launched/tree.rs"]
 mod tree;
 
 #[path = "launched/keeper.rs"]
 mod keeper;
+
+#[path = "launched/spawn.rs"]
+mod spawn;
