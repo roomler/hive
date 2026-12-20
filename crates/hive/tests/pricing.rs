@@ -332,7 +332,6 @@ fn read(folder: &Path) -> Vec<Vec<u8>> {
 }
 
 #[test]
-#[ignore = "its fixtures, sessions of three versions of the harness and the totals of the reference tool, come in a later change of B10"]
 fn the_recorded_requests_of_three_versions_are_priced_to_the_totals_of_the_reference() {
     let folders = versions();
     assert_eq!(
