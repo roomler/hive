@@ -45,7 +45,8 @@ fn number(store: &SqliteStore, sql: &str) -> i64 {
 }
 
 /// The indexes of the folded rows, by name: the answers by key, the groups by run, the keys, the
-/// order of a list and the rows of a group (migration 0002), and the filters of the lists (0003).
+/// order of a list and the rows of a group (migration 0002, keyed by the group in 0004), and the
+/// filters of the lists (0003).
 const INDEXES: [&str; 12] = [
     "folded_answers",
     "folded_groups_by_group",
@@ -80,7 +81,7 @@ fn indexes(store: &SqliteStore) -> Vec<String> {
 /// The two tables of the folded rows, with no row, every index of them, and the version of the
 /// last migration.
 fn empty_and_current(store: &SqliteStore) {
-    assert_eq!(number(store, "PRAGMA user_version"), 3);
+    assert_eq!(number(store, "PRAGMA user_version"), 4);
     assert_eq!(number(store, "SELECT count(*) FROM folded_groups"), 0);
     assert_eq!(number(store, "SELECT count(*) FROM folded_rows"), 0);
     assert_eq!(indexes(store), INDEXES);
@@ -116,7 +117,7 @@ fn migration_2_keeps_every_event_of_a_store_that_holds_the_seed_log() {
 
     let opened = open_with(&home, schema::MIGRATIONS).expect("the store migrates");
     let migrated = opened.migrated.as_ref().expect("the file is migrated");
-    assert_eq!((migrated.from, migrated.to), (1, 3));
+    assert_eq!((migrated.from, migrated.to), (1, 4));
     assert!(
         migrated.copy.is_file(),
         "the copy before the migration is there"
@@ -501,7 +502,7 @@ fn migration_3_indexes_the_rows_of_a_store_of_version_2_once() {
     assert!(held.iter().filter(|rows| !rows.is_empty()).count() > 30);
     before.close().expect("the store closes");
 
-    let opened = open_with(&home, schema::MIGRATIONS).expect("the store migrates");
+    let opened = open_with(&home, &schema::MIGRATIONS[..3]).expect("the store migrates");
     let migrated = opened.migrated.as_ref().expect("the file is migrated");
     assert_eq!((migrated.from, migrated.to), (2, 3));
     assert!(
@@ -514,7 +515,7 @@ fn migration_3_indexes_the_rows_of_a_store_of_version_2_once() {
     assert_eq!(read(&store), held, "the migration keeps every row");
     store.close().expect("the store closes");
 
-    let again = open_with(&home, schema::MIGRATIONS).expect("the store opens again");
+    let again = open_with(&home, &schema::MIGRATIONS[..3]).expect("the store opens again");
     assert!(
         again.migrated.is_none() && !again.made,
         "the migration runs once"
@@ -1028,7 +1029,7 @@ fn each_removal_of_the_rows_of_a_group_reads_the_index_of_a_group() {
         let plan = plan(&store.connection, sql);
         assert!(
             plan.iter().any(|step| {
-                step == "SEARCH folded_rows USING INDEX folded_rows_of_group (mark=? AND group=?)"
+                step == "SEARCH folded_rows USING INDEX folded_rows_of_group (group=? AND mark=?)"
             }),
             "{sql}: {plan:?}"
         );
@@ -1044,4 +1045,152 @@ fn each_removal_of_the_rows_of_a_group_reads_the_index_of_a_group() {
         "the write of the row of a group reads no folded row: {plan:?}"
     );
     store.close().expect("the store closes");
+}
+
+/// The steps of the machine of SQLite that statements take, run in order with the same values in
+/// a transaction of their own that keeps what they do: the checks of the foreign key within them
+/// included, a measure of the rows that they read, which no clock gives.
+fn steps_of(store: &SqliteStore, statements: &[&str], values: &[&[u8]]) -> i64 {
+    savepoint(&store.connection, "measured", |connection| {
+        let mut steps = 0;
+        for sql in statements {
+            let mut statement = connection.prepare(sql).map_err(StoreError::new)?;
+            statement
+                .execute(params_from_iter(values.iter()))
+                .map_err(StoreError::new)?;
+            steps += i64::from(statement.get_status(rusqlite::StatementStatus::VmStep));
+        }
+        Ok::<_, StoreError>(steps)
+    })
+    .expect("the statements run")
+}
+
+/// The work of SQLite in the unfold of a group does not grow with the groups folded beside it: the
+/// removal of a group under its mark, and under every mark, beside 1,999 groups takes at most a
+/// quarter more steps than beside none. A check of the foreign key that walked every row of the
+/// mark, as the delete of the row of a group did through the primary key before migration 0004,
+/// takes about four steps for each of the 47,976 rows that stand beside it.
+#[test]
+fn the_unfold_of_a_group_takes_as_many_steps_beside_two_thousand_groups_as_beside_none() {
+    let home = Home::new("folded-unfold-level").expect("a home of the kit");
+    let mut store = open_with(&home, schema::MIGRATIONS)
+        .expect("the store opens")
+        .store;
+    let mark = mark("build");
+    let (marked, held) = (mark.as_bytes().as_slice(), run(1));
+    let held = held.as_bytes().as_slice();
+    let measure = |store: &mut SqliteStore| -> (i64, i64) {
+        let folded = measured(store, mark, 1);
+        store.fold(&[folded]).expect("the group folds");
+        let under = steps_of(store, &UNFOLD_UNDER, &[marked, held]);
+        let folded = measured(store, mark, 1);
+        store.fold(&[folded]).expect("the group folds again");
+        let every = steps_of(store, &UNFOLD, &[held]);
+        assert!(
+            store.group(run(1)).expect("the rows read").is_none(),
+            "the group is gone"
+        );
+        (under, every)
+    };
+    let first = measure(&mut store);
+    for start in (2..=2_000).step_by(100) {
+        let groups: Vec<Folded> = (start..(start + 100).min(2_001))
+            .map(|n| measured(&store, mark, n))
+            .collect();
+        store.fold(&groups).expect("the groups fold");
+    }
+    assert_eq!(
+        number(&store, "SELECT count(*) FROM folded_rows"),
+        1_999 * 24,
+        "1,999 groups of 24 rows stand"
+    );
+    let last = measure(&mut store);
+    for (what, first, last) in [
+        ("under its mark", first.0, last.0),
+        ("under every mark", first.1, last.1),
+    ] {
+        assert!(
+            last * 4 <= first * 5,
+            "the unfold of a group {what}: {first} steps beside no group, {last} beside 1,999"
+        );
+    }
+    store.close().expect("the store closes");
+}
+
+/// Each statement of an unfold reads the rows of the group through the index of the rows of a
+/// group, by the group and the mark: the delete of its rows, and the check of the foreign key that
+/// SQLite adds to the delete of its row. None walks the primary key from the mark.
+#[test]
+fn each_statement_of_an_unfold_reads_the_index_of_the_rows_of_a_group() {
+    let home = Home::new("folded-unfold-plans").expect("a home of the kit");
+    let store = open_with(&home, schema::MIGRATIONS)
+        .expect("the store opens")
+        .store;
+    for sql in UNFOLD.into_iter().chain(UNFOLD_UNDER) {
+        let plan = plan(&store.connection, sql);
+        assert!(
+            plan.iter().any(|step| {
+                step == "SEARCH folded_rows USING INDEX folded_rows_of_group (group=? AND mark=?)"
+            }),
+            "{sql}: {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .all(|step| !step.contains("folded_rows USING PRIMARY KEY")),
+            "{sql}: {plan:?}"
+        );
+    }
+    store.close().expect("the store closes");
+}
+
+/// Migration 4 keys the index of the rows of a group by the group on a store of version 3 that
+/// holds folded rows, once: the store migrates with a copy beside it, the index holds the group
+/// alone, every group reads its keys as before, and a second opening runs no migration.
+#[test]
+fn migration_4_keys_the_index_of_the_rows_of_a_group_by_the_group_once() {
+    let home = Home::new("folded-rows-of-group").expect("a home of the kit");
+    let mark = mark("build-1");
+    let mut before = open_with(&home, &schema::MIGRATIONS[..3])
+        .expect("the store of version 3 opens")
+        .store;
+    let groups: Vec<Folded> = (1..=40).map(|n| measured(&before, mark, n)).collect();
+    before.fold(&groups).expect("the groups fold");
+    assert_eq!(number(&before, "PRAGMA user_version"), 3);
+    let keys = |store: &SqliteStore| -> Vec<Option<Group>> {
+        (1..=40)
+            .map(|n| store.group(run(n)).expect("the rows read"))
+            .collect()
+    };
+    let held = keys(&before);
+    assert!(held.iter().all(Option::is_some), "every group is folded");
+    before.close().expect("the store closes");
+
+    let opened = open_with(&home, schema::MIGRATIONS).expect("the store migrates");
+    let migrated = opened.migrated.as_ref().expect("the file is migrated");
+    assert_eq!((migrated.from, migrated.to), (3, 4));
+    assert!(
+        migrated.copy.is_file(),
+        "the copy before the migration is there"
+    );
+    let store = opened.store;
+    let index: String = store
+        .connection
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE name = 'folded_rows_of_group'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("the index is there");
+    assert!(index.ends_with("ON folded_rows (\"group\")"), "{index}");
+    assert_eq!(indexes(&store), INDEXES);
+    assert_eq!(keys(&store), held, "the migration keeps every row");
+    store.close().expect("the store closes");
+
+    let again = open_with(&home, schema::MIGRATIONS).expect("the store opens again");
+    assert!(
+        again.migrated.is_none() && !again.made,
+        "the migration runs once"
+    );
+    assert_eq!(keys(&again.store), held);
+    again.store.close().expect("the store closes");
 }
