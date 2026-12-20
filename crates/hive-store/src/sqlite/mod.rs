@@ -111,7 +111,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use hive_core::body::BodyRef;
 use hive_core::clock::Draw;
 use hive_core::event::ReadEvent;
-use hive_core::id::{ProjectId, RunId};
+use hive_core::id::{ProjectId, RunId, SessionId};
 use hive_core::name::RunName;
 use rusqlite::{Connection, ErrorCode, OpenFlags, params};
 use serde_json::Value;
@@ -946,12 +946,22 @@ impl Found {
     }
 }
 
+/// The most memory, in KiB, that the writer's connection keeps of the pages of the file
+/// (`cache_size`). The rows of a folded group go into the indexes of `folded_rows` at the places of
+/// its ids, which are random, so each row reads the inner pages of up to eleven indexes on its way
+/// down. Under the 2 MiB of SQLite's default those pages no longer stayed in memory once a node
+/// folded some days of groups, and each row read them again from the file: on one machine, in the
+/// soak at scale 81, the job of a step of the fold, 32 groups, grew from 44 to 170 ms as the
+/// folded rows grew, and with 32 MiB it held at 24 to 54 ms. The readers keep the default, as
+/// each read is one short transaction over the pages that it needs.
+pub(crate) const CACHE_KIB: i64 = 32 * 1024;
+
 /// Sets the connection that writes as the store needs it: the journal of write-ahead, a commit
 /// that returns once the journal is on the disk and copies nothing of it into the file, a file of
 /// the journal cut back to [`checkpoint::LIMIT`] bytes at the first commit after the journal
-/// starts again, and the foreign keys of the schema. A connection that is not `synced`, which
-/// only a test opens ([`Care`]), syncs nothing from its first statement, the switch to the journal
-/// of write-ahead included. Its temporary storage stays the default of SQLite until the opening
+/// starts again, a page cache of [`CACHE_KIB`], and the foreign keys of the schema. A connection
+/// that is not `synced`, which only a test opens ([`Care`]), syncs nothing from its first
+/// statement, the switch to the journal of write-ahead included. Its temporary storage stays the default of SQLite until the opening
 /// is done ([`Temporary`]).
 fn set_up(connection: &Connection, file: &Path, synced: bool) -> Result<(), OpenError> {
     let failed = |error| opening(file, error);
@@ -981,6 +991,9 @@ fn set_up(connection: &Connection, file: &Path, synced: bool) -> Result<(), Open
             "PRAGMA wal_autocheckpoint = 0; PRAGMA journal_size_limit = {};",
             checkpoint::LIMIT
         ))
+        .map_err(failed)?;
+    connection
+        .execute_batch(&format!("PRAGMA cache_size = -{CACHE_KIB};"))
         .map_err(failed)?;
     flushed(connection).map_err(failed)?;
     Ok(())
@@ -1584,6 +1597,15 @@ macro_rules! reader {
                     Ok(Err(stale)) => Err(ReadError::Stale(stale)),
                     Err(error) => Err(ReadError::Store(error)),
                 }
+            }
+
+            fn ids_of(
+                &self,
+                scope: &Scope,
+                until: u64,
+                _page: NonZeroUsize,
+            ) -> Result<Vec<(Uuid, Option<SessionId>)>, StoreError> {
+                self.reading(|connection| read::ids_of(connection, scope, until))
             }
 
             fn get(&self, id: Uuid) -> Result<Option<Stored>, StoreError> {
@@ -2977,6 +2999,21 @@ mod tests {
             (vec![DEFAULT], MEMORY),
             "the opening writes with the default, and the writer keeps memory once it is open"
         );
+    }
+
+    /// The writer's connection keeps [`CACHE_KIB`] of pages, and a reader's the default of
+    /// SQLite.
+    #[test]
+    fn the_writer_keeps_its_page_cache_and_a_reader_the_default() {
+        let home = home("store-cache");
+        let store = open(&home, 1).store;
+        let reader = connect(&file_of(&home));
+        let caches = (
+            number(&store.connection, "PRAGMA cache_size"),
+            number(&reader, "PRAGMA cache_size"),
+        );
+        store.close().expect("the store closes");
+        assert_eq!(caches, (-CACHE_KIB, -2000));
     }
 
     /// A body is removed only in a job handed as synced: in a job handed as written, whose commit
