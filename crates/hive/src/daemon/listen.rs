@@ -94,9 +94,16 @@
 //!
 //! A hook of Claude Code at a point that ends a turn or a session, `Stop`, `StopFailure`,
 //! `Interrupt` or `SessionEnd`, comes after the hooks of the spool of its session from before it
-//! (`spool.rs`, Before a hook that ends a turn or a session). The handler reads the stamp of a
-//! hook first, and of its body only the point and the session, building none of the rest
-//! (`ends`). Once the body is read, and before the hub takes the hook, the handler hands through
+//! (`spool.rs`, Before a hook that ends a turn or a session). So does a `SessionStart` that takes
+//! up a session again, from the source `resume` or `compact`: the spool may hold the hooks of the
+//! process or the part of the session before it, its first start among them, whose shims' time ran
+//! out while the daemon was slow, and the start and the report that the first take of a start
+//! writes, keyed by the session, stand. A resume taken ahead of them would write them as the
+//! resume says them, a start whose origin no input named at the time of the resume, and the start
+//! of the session, taken after it, nothing. A start from `startup`, `clear` or `fork` names a
+//! session that the harness has just made, of which the spool holds no hook, and hands nothing
+//! ahead. The handler reads the stamp of a hook first, and of its body only the point, the source
+//! of a start and the session, building none of the rest (`ends`). Once the body is read, and before the hub takes the hook, the handler hands through
 //! the drain the hooks of the spool of that session whose stamps are not later than its own to the
 //! hub ahead of it, in the order of their stamps, on a thread that may block. The hooks of other
 //! sessions need not come before it, and wait for the passes. The keeper keeps the jobs in the
@@ -1831,10 +1838,13 @@ impl spool::Handing<Served> for HandsAhead<'_> {
         if self.left(held.then_some(LOCK_AGAIN_AFTER)) {
             return Ok(());
         }
+        let what = self.end.what();
         Err(io::Error::other(if held {
-            "writers held a segment of the spool past the budget of a hook that ends a turn or a session"
+            format!("writers held a segment of the spool past the budget of {what}")
         } else {
-            "the budget of a hook that ends a turn or a session ran out before the segments of the spool ahead of it were read"
+            format!(
+                "the budget of {what} ran out before the segments of the spool ahead of it were read"
+            )
         }))
     }
 
@@ -2054,8 +2064,8 @@ impl Settling {
     }
 }
 
-/// What the handler does with a hook that ends a turn or a session before the hub takes it: the
-/// drain hands the hooks of the spool of its session from before it to the hub ahead of it, within
+/// What the handler does with a hook that ends a turn or a session, or takes one up again, before
+/// the hub takes it: the drain hands the hooks of the spool of its session from before it to the hub ahead of it, within
 /// the deadline of its budget (the module doc, The serving). A handler of a test has none, or one
 /// of its own.
 type Before = Option<HandAhead>;
@@ -2064,8 +2074,8 @@ type Before = Option<HandAhead>;
 type HandAhead = Arc<dyn Fn(&End, &mut Deadline) -> Option<Ahead> + Send + Sync>;
 
 /// What the drain hands the hooks of the spool ahead of (the module doc, The serving): a hook of
-/// Claude Code with a stamp at a point that ends a turn or a session ([`ends`]), or a read of the
-/// API ([`End::read`]).
+/// Claude Code with a stamp at a point that ends a turn or a session, or at a start that takes up a
+/// session again ([`ends`]), or a read of the API ([`End::read`]).
 struct End {
     /// Its stamp: the hooks of the spool whose stamps are not later than it come before it.
     stamp: Stamp,
@@ -2079,7 +2089,7 @@ struct End {
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Whose {
     /// The hooks of Claude Code of one session, by the harness's own id of it, where the input of
-    /// a hook that ends a turn or a session names one.
+    /// a hook that ends a turn or a session, or takes one up again, names one.
     Session(Option<String>),
     /// Every hook of the spool, of every harness and every session: those that a read of the API
     /// comes after.
@@ -2110,7 +2120,7 @@ impl End {
     /// What it is, as the daemon says it where its budget ran out.
     fn what(&self) -> &'static str {
         match self.whose {
-            Whose::Session(_) => "a hook that ends a turn or a session",
+            Whose::Session(_) => "a hook that ends a turn or a session or takes one up again",
             Whose::Every => "a read of the API",
         }
     }
@@ -2130,35 +2140,57 @@ impl End {
 /// `hook_event_name`: the points that the harness waits for.
 const ENDS: [&str; 4] = ["Stop", "StopFailure", "Interrupt", "SessionEnd"];
 
-/// The budget of the hook of `point`, one of [`ENDS`], which its shim (block B12) counts from the
-/// moment at which the system made its process: the hooks of `SessionEnd` share 1.5 seconds (the
-/// page "Hooks reference" of Claude Code, "Timeouts"), and setup gives the hook of each other such
-/// point 5 seconds. Any other point is `None`.
+/// The point of Claude Code that starts a session, by the name that the harness writes in
+/// `hook_event_name`.
+const START: &str = "SessionStart";
+
+/// The sources of a start of a session of Claude Code, by the words that the harness writes in
+/// `source`, that take up a session whose earlier hooks the spool may hold: a resume, which takes
+/// up under its id the session of an earlier process or of an earlier `/resume`, and a compaction,
+/// which starts the session of its process again. A start from `startup`, `clear` or `fork` names a
+/// session that the harness has just made, of which the spool holds no hook, and so does a start of
+/// a word that no release named.
+const AGAIN: [&str; 2] = ["resume", "compact"];
+
+/// The budget of the hook of `point`, one of [`ENDS`] or [`START`], which its shim (block B12)
+/// counts from the moment at which the system made its process: the hooks of `SessionEnd` share 1.5
+/// seconds (the page "Hooks reference" of Claude Code, "Timeouts"), and setup gives the hook of each
+/// other such point 5 seconds. The harness does not wait for the hook of a start, which setup writes
+/// `async`, and its shim keeps it in the spool once its short wait passed, but the harness ends its
+/// process at that timeout. Any other point is `None`.
 fn budget(point: &str) -> Option<Duration> {
     match point {
         "SessionEnd" => Some(Duration::from_millis(1500)),
-        point if ENDS.contains(&point) => Some(Duration::from_secs(5)),
+        point if ENDS.contains(&point) || point == START => Some(Duration::from_secs(5)),
         _ => None,
     }
 }
 
-/// A hook of Claude Code with a stamp at a point that ends a turn or a session, `Stop`,
-/// `StopFailure`, `Interrupt` or `SessionEnd`, the points that the harness waits for ([`ENDS`]),
-/// before which the handler takes the hooks of the spool of its session from before it (the module
-/// doc, The serving). Any other request is `None`, and so is a hook without a stamp, which no stamp
-/// of the spool can be held against. The stamp is read first, and of the body only the point and,
-/// at such a point, the session, none of the rest built.
+/// A hook of Claude Code with a stamp before which the handler takes the hooks of the spool of its
+/// session from before it (the module doc, The serving): at a point that ends a turn or a session,
+/// `Stop`, `StopFailure`, `Interrupt` or `SessionEnd`, the points that the harness waits for
+/// ([`ENDS`]), or at a start that takes up a session again, a `SessionStart` from a source of
+/// [`AGAIN`]. Any other request is `None`, and so is a hook without a stamp, which no stamp of the
+/// spool can be held against. The stamp is read first, and of the body only the point, at a start
+/// its source, and at such a point or start the session, none of the rest built.
 fn ends(own: Option<&Own<'_>>, headers: &[(&str, &str)], body: &[u8]) -> Option<End> {
     if !matches!(own, Some(Own::Hook { harness }) if *harness == HARNESS) {
         return None;
     }
     let stamp = Stamp::read(headers).ok().flatten()?;
-    // Most hooks end nothing, and are not read as one.
+    // Most hooks end nothing and take up no session again, and are not read as one.
     let holds = |word: &[u8]| body.windows(word.len()).any(|part| part == word);
-    if !(holds(b"Stop") || holds(b"Interrupt") || holds(b"SessionEnd")) {
+    let again = holds(START.as_bytes()) && AGAIN.iter().any(|source| holds(source.as_bytes()));
+    if !(holds(b"Stop") || holds(b"Interrupt") || holds(b"SessionEnd") || again) {
         return None;
     }
-    let budget = budget(&member(body, "hook_event_name")?)?;
+    let point = member(body, "hook_event_name")?;
+    if point == START
+        && !member(body, "source").is_some_and(|source| AGAIN.contains(&source.as_str()))
+    {
+        return None;
+    }
+    let budget = budget(&point)?;
     Some(End {
         stamp,
         whose: Whose::Session(member(body, "session_id")),
@@ -3174,9 +3206,9 @@ where
             .spawn(read_after(Arc::clone(hub), Arc::clone(before)))
             .await;
     }
-    // A hook that ends a turn or a session comes after the hooks of the spool of its session from
-    // before it, which the drain hands to the hub ahead of it within the budget of the hook (the
-    // module doc, The serving).
+    // A hook that ends a turn or a session, or takes one up again, comes after the hooks of the
+    // spool of its session from before it, which the drain hands to the hub ahead of it within the
+    // budget of the hook (the module doc, The serving).
     let ending = before
         .as_ref()
         .zip(ends(own.as_ref(), &owned.headers(), &body))
@@ -5795,8 +5827,14 @@ mod tests {
 
     /// The input of the start of the session `session` of Claude Code, as its hook gives it.
     fn session_start(session: &str) -> String {
+        session_start_from(session, "startup")
+    }
+
+    /// The input of the start of the session `session` of Claude Code from the source `source`,
+    /// as its hook gives it.
+    fn session_start_from(session: &str, source: &str) -> String {
         format!(
-            r#"{{"hook_event_name":"SessionStart","session_id":"{session}","cwd":"/work/shop","source":"startup"}}"#
+            r#"{{"hook_event_name":"SessionStart","session_id":"{session}","cwd":"/work/shop","source":"{source}"}}"#
         )
     }
 
@@ -6329,6 +6367,145 @@ mod tests {
         stop_serving(stop, &served);
     }
 
+    /// Before a live start that takes up a session again, here a resume, the daemon takes the
+    /// hooks of the spool of its session from before it, as before an end (the module doc, The
+    /// serving): the start of the first process of the session and its worker, which waited in the
+    /// spool as those of shims whose time ran out, are kept ahead of the resume. So the log holds
+    /// the start as the first process gave it, at its time and as a session that the harness
+    /// started afresh, with no origin, and the resume after it. Taken first, the resume wrote the
+    /// start itself, at its own time and with an origin that no input named, and the start of the
+    /// first process, taken after it, wrote nothing. No pass of the drain runs once the first one
+    /// ended, so the start of another session waits in the spool for the read, which comes after
+    /// every hook that the spool holds.
+    #[test]
+    fn a_start_that_takes_a_session_up_again_takes_the_hooks_of_the_spool_from_before_it_first() {
+        let home = TestHome::new("resume-after-spool").expect("a home of the test");
+        let spooled = |n: u8, input: &str| {
+            let kept = spool::keep(
+                home.folder(),
+                "claude-code",
+                &stamp_of(n),
+                input.as_bytes(),
+                &spool::BOUND,
+            );
+            assert!(matches!(kept, Ok(spool::Kept::File(_))), "{kept:?}");
+        };
+        let waiting = || {
+            spool::waiting(home.folder())
+                .map(|hooks| hooks.into_iter().map(|hook| hook.stamp).collect::<Vec<_>>())
+                .unwrap_or_else(|why| panic!("the spool does not list: {why}"))
+        };
+        // A hook spooled before the start shows when the first pass ran, and no tick follows it.
+        spooled(1, &session_start("early"));
+        let started = started(&home);
+        let (port, token) = (started.port, started.token.clone());
+        let (stop, served) = serving_within(
+            started,
+            Bounds {
+                spool: NEVER,
+                ..Bounds::DAEMON
+            },
+        );
+        assert!(
+            comes(|| waiting().is_empty()),
+            "the first pass did not drain the spool"
+        );
+        spooled(2, &session_start("again"));
+        spooled(3, &of_worker("SubagentStart", "again"));
+        spooled(4, &session_start("other"));
+        let resume = session_start_from("again", "resume");
+        let (status, body) = raw(
+            port,
+            &format!(
+                "POST /hooks/claude-code HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\n{STAMP}: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resume}",
+                token.as_str(),
+                stamp_of(5).text(),
+                resume.len()
+            ),
+        );
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        // The files of the hooks handed go once the resume is answered, and the read waits for
+        // that: a read that came while the segment that holds them was still in flight would leave
+        // the hook of the other session that the segment holds to a pass.
+        let settled = comes(|| waiting() == [stamp_of(4)]);
+        let left = waiting();
+        let log = Client::find(home.folder())
+            .and_then(|client| client.ask("GET", "/v1/events?limit=1000", b"", WAIT))
+            .unwrap_or_else(|why| panic!("the daemon does not answer: {why}"));
+        let starts = of_kind(&log.body, "session.started")
+            .into_iter()
+            .filter(|start| start["data"]["harness_id"] == "again")
+            .collect::<Vec<_>>();
+        let at = serde_json::to_value(stamp_of(2).at).expect("a time is JSON");
+        assert_eq!(
+            starts.iter().map(|start| &start["at"]).collect::<Vec<_>>(),
+            [&at],
+            "the session started once, at the start of its first process: {starts:?}"
+        );
+        let reports = of_kind(&log.body, "session.reported")
+            .into_iter()
+            .filter(|report| report["data"]["about"] == starts[0]["id"])
+            .map(|report| report["data"]["on"]["derived_from"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reports,
+            [serde_json::json!([])],
+            "the start is reported as the first process gave it, a session started afresh"
+        );
+        // The starts and the resume in the order of the log, each with the harness's id of its
+        // session: the start of another session that waited in the spool came with the read, after
+        // the resume.
+        let page: serde_json::Value =
+            serde_json::from_slice(&log.body).expect("the page of the log reads");
+        let events: Vec<&serde_json::Value> = page["items"]
+            .as_array()
+            .expect("the items of a page")
+            .iter()
+            .map(|item| &item["event"])
+            .collect();
+        let named: BTreeMap<String, String> = events
+            .iter()
+            .filter(|event| event["kind"] == "session.started")
+            .map(|event| {
+                (
+                    event["session"].to_string(),
+                    event["data"]["harness_id"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned(),
+                )
+            })
+            .collect();
+        let order: Vec<String> = events
+            .iter()
+            .filter(|event| {
+                ["session.started", "session.resumed"]
+                    .contains(&event["kind"].as_str().unwrap_or(""))
+            })
+            .map(|event| {
+                let name = named
+                    .get(&event["session"].to_string())
+                    .map_or("", String::as_str);
+                format!("{} {name}", event["kind"].as_str().unwrap_or(""))
+            })
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "session.started early",
+                "session.started again",
+                "session.resumed again",
+                "session.started other"
+            ],
+            "the hooks of the session from before the resume came ahead of it, and the start of another session waited"
+        );
+        assert!(
+            settled,
+            "the files of the hooks from before the resume went, and the one of another session waited: {left:?}"
+        );
+        stop_serving(stop, &served);
+    }
+
     /// A read of the API comes after every hook that the spool holds (the module doc, The
     /// serving): the start of a session that its shim kept in the spool while the daemon serves,
     /// as one whose time ran out, is in the views that answer the next read, though no pass of the
@@ -6518,6 +6695,63 @@ mod tests {
     thread_local! {
         /// The bodies of which this thread read a member ([`member`]).
         pub(super) static MEMBERS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// A stamped start of a session of Claude Code that takes up a session again, from the source
+    /// `resume` or `compact`, comes after the hooks of the spool of its session as an end does, with
+    /// the budget of 5 seconds that setup gives its hook. A start of a session that the harness has
+    /// just made, from `startup`, `clear` or `fork`, a start of a word that no release named, one
+    /// that names no source and one without a stamp do not, and the body of a start whose text
+    /// names neither source is not read.
+    #[test]
+    fn a_stamped_start_that_takes_a_session_up_again_comes_after_the_spool_of_its_session() {
+        let stamp = stamp_of(1).text();
+        let stamped = [(STAMP, stamp.as_str())];
+        let hook = Some(Own::Hook {
+            harness: "claude-code",
+        });
+        let read = |headers: &[(&str, &str)], body: &str| {
+            ends(hook.as_ref(), headers, body.as_bytes())
+                .map(|end| (end.stamp, end.whose, end.budget))
+        };
+        for source in ["resume", "compact"] {
+            assert_eq!(
+                read(&stamped, &session_start_from("s", source)),
+                Some((
+                    stamp_of(1),
+                    Whose::Session(Some("s".to_owned())),
+                    Duration::from_secs(5)
+                )),
+                "{source}"
+            );
+        }
+        for source in ["clear", "fork", "later"] {
+            assert_eq!(
+                read(&stamped, &session_start_from("s", source)),
+                None,
+                "{source}"
+            );
+        }
+        assert_eq!(
+            read(
+                &stamped,
+                r#"{"hook_event_name":"SessionStart","session_id":"resume"}"#
+            ),
+            None,
+            "a start that names no source"
+        );
+        assert_eq!(
+            read(&[], &session_start_from("s", "resume")),
+            None,
+            "no stamp"
+        );
+        let members = MEMBERS.with(Cell::get);
+        assert_eq!(read(&stamped, &session_start("s")), None, "startup");
+        assert_eq!(
+            MEMBERS.with(Cell::get),
+            members,
+            "the body of a start from startup is not read"
+        );
     }
 
     /// A hook of Claude Code with a stamp at one of the four points that the harness waits for is

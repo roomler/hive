@@ -138,9 +138,12 @@
 //! spool would come after them. So before the hub takes the hook of a point that ends a turn or a
 //! session, the daemon renames `open.log` as a pass does, and hands the hooks of the spool of its
 //! session whose stamps are not later than its stamp to the keeper ahead of it, in the order of
-//! their stamps ([`hand_until`], from the handler of `listen.rs`, The serving). A hook of the spool
-//! with a later stamp was fired after that point, and a hook of another session need not come
-//! before it: both wait for the next pass. The one that hands ([`Handing`]) is asked before each
+//! their stamps ([`hand_until`], from the handler of `listen.rs`, The serving). The same holds
+//! before a start that takes up a session again, a resume or a compaction, since the first take of
+//! the start of a session writes what stands of it: the start of its first process, which waited
+//! in the spool, comes before the resume. A hook of the spool with a later stamp was fired after
+//! that point, and a hook of another session need not come before it: both wait for the next pass.
+//! The one that hands ([`Handing`]) is asked before each
 //! read whether to read a hook at all, so that a hook that it knows to be of another session is
 //! never read, and again after a read that the system refused now, whether to read it again. It
 //! is asked as well before the lock of each segment, and again each time that writers held that
