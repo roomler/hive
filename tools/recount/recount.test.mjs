@@ -324,7 +324,7 @@ test("every_type_of_line_is_counted_and_nothing_is_dropped_without_a_count", () 
     assistant({ request: "err", isApiErrorMessage: true }),
     assistant({ request: "copy", requestSessionId: "sess-o" }),
     // A condition that the table names and that holds no text is never taken for one that is absent.
-    assistant({ request: "null-speed", usage: { speed: null } }),
+    assistant({ request: "list-speed", usage: { speed: ["fast"] } }),
     assistant({ request: "number-tier", usage: { service_tier: 5 } }),
     // Uses that are neither an object nor null are never taken for no uses.
     assistant({ request: "array-uses", usage: { server_tool_use: [{ web_search_requests: 1 }] } }),
@@ -511,6 +511,42 @@ test("a_transcript_is_read_for_the_conditions_that_the_table_names_and_no_other_
   // A setting that the table neither prices nor names neutral makes the cost of the request unknown.
   const run = recount([{ file: { path: "sess-a.jsonl", kind: "session", session: "sess-a", worker: null }, text: `${line}\n` }], SHIPPED);
   assert.deepEqual(run.priced.get("req-1"), { known: false, why: "unknown_condition", cls: "input" });
+});
+
+test("a_condition_that_the_api_documents_as_nullable_given_as_null_reads_as_the_default", () => {
+  const line = (request, more) => JSON.stringify({ type: "assistant", timestamp: "2030-01-09T12:00:00.000Z", sessionId: "sess-a", requestId: request, message: { model: "claude-haiku-5-5", usage: { input_tokens: 10, output_tokens: 1, ...more } } });
+  const text = file(
+    line("req-plain", {}),
+    line("req-tier", { service_tier: null }),
+    line("req-speed", { speed: null }),
+    line("req-geo", { inference_geo: null }),
+    line("req-all", { service_tier: null, speed: null, inference_geo: null }),
+    // A setting of the wrong type is still no text, and is set aside and counted.
+    line("req-number", { service_tier: 5 }),
+    line("req-list", { speed: ["fast"] }),
+  );
+  const read = readFile(text, "sess-a.jsonl", SHIPPED.conditionNames);
+  assert.deepEqual(
+    read.requests.map((r) => [r.id, r.conditions]),
+    [
+      ["req-plain", {}],
+      ["req-tier", {}],
+      ["req-speed", {}],
+      ["req-geo", {}],
+      ["req-all", {}],
+    ],
+  );
+  assert.equal(read.counts.badCondition, 2);
+  const run = recount([{ file: { path: "sess-a.jsonl", kind: "session", session: "sess-a", worker: null }, text }], SHIPPED);
+  const plain = /** @type {{ known: boolean, micros: bigint }} */ (run.priced.get("req-plain"));
+  assert.equal(plain.known, true);
+  for (const id of ["req-tier", "req-speed", "req-geo", "req-all"]) assert.deepEqual(run.priced.get(id), plain, id);
+  assert.deepEqual([run.total.requests, run.total.unpriced, run.total.micros], [5, 0, 5n * plain.micros]);
+  assert.equal(run.setAside.badCondition, 2);
+  // A name that a person's table adds, which the API does not document as nullable, given as null is
+  // still set aside: only the API's word makes a null the default.
+  const own = readFile(file(line("req-own", { fallback_credit: null })), "sess-a.jsonl", new Set(["fallback_credit"]));
+  assert.deepEqual([own.requests.length, own.counts.badCondition], [0, 1]);
 });
 
 test("a_count_of_a_use_given_as_null_is_a_use_that_nobody_counted", () => {
