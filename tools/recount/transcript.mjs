@@ -24,9 +24,16 @@
 //   the harness gave as null is a use that nobody counted: the request is `usesUnreported`, and its
 //   cost is unknown, as the page says. So is a `server_tool_use` that is null as a whole. One that is
 //   neither an object nor null, such as an array, is counted as `badUses` and not read.
-// - Conditions: each field of the usage whose name the price table knows, with its text. A field of
-//   such a name that is there and holds no text, as `null` or a number, is counted as
-//   `badCondition` and not read: it is never taken for a condition that is absent.
+// - Conditions: each field of the usage whose name the price table knows, with its text. The
+//   Messages API documents three of them as a text or null: `inference_geo`, `service_tier` and
+//   `speed`. Given as `null`, such a field reads as absent, the default setting, and its request is
+//   read. Any other field of such a name that is there and holds no text, as a number, a list, or
+//   `null` where the API documents no null, is counted as `badCondition` and not read: it is never
+//   taken for a condition that is absent.
+// - Of the other fields that the API documents as nullable, `cache_creation_input_tokens` and
+//   `cache_read_input_tokens` given as `null` read as 0, and `cache_creation` given as `null` reads
+//   as absent, as the writes say. A `server_tool_use` given as `null` is the one that does not read
+//   as absent, as the uses say.
 // - `iterations`, where a line has them, are summed by class and held against the usage. A request
 //   where the two differ is counted as `iterationsDiffer`, and the usage is taken.
 // - Every other `type`, and an assistant line without usage, is counted by its type and not read.
@@ -73,7 +80,8 @@
  * @property {number} withoutId assistant lines with neither `requestId` nor `message.id`
  * @property {number} withoutTime assistant lines with no time that reads
  * @property {number} badUsage assistant lines whose usage holds a count that is no whole number
- * @property {number} badCondition assistant lines whose usage holds a condition that is no text
+ * @property {number} badCondition assistant lines whose usage holds a condition that is no text, and
+ *   no null that the API documents
  * @property {number} badUses assistant lines whose `server_tool_use` is neither an object nor null
  * @property {number} requestLines lines read into a request
  * @property {number} partial a last line without its end, which waits
@@ -97,6 +105,12 @@ const LIFETIME_FIELD = /^ephemeral_(\d+)([smh])_input_tokens$/;
 
 /** The writes of a total that states no lifetime: five minutes. */
 export const FIVE_MINUTES = String(5 * UNIT.m);
+
+/**
+ * The conditions of the usage that the Messages API documents as a text or null: given as `null`,
+ * each reads as absent, the default setting.
+ */
+export const NULLABLE_CONDITIONS = new Set(["inference_geo", "service_tier", "speed"]);
 
 /** @param {unknown} value @returns {value is Record<string, any>} */
 const isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -139,7 +153,8 @@ function writesOf(usage) {
 
 /**
  * What one line states of its request, or the kind of what it holds that does not read: a count that
- * is no count, a condition that is no text, or uses that are neither an object nor null.
+ * is no count, a condition that is no text and no null that the API documents, or uses that are
+ * neither an object nor null.
  * @param {Record<string, any>} usage
  * @param {Set<string>} conditionNames
  */
@@ -171,6 +186,7 @@ function usageOf(usage, conditionNames) {
   const conditions = {};
   for (const name of [...conditionNames].sort()) {
     if (!Object.hasOwn(usage, name)) continue;
+    if (usage[name] === null && NULLABLE_CONDITIONS.has(name)) continue;
     if (typeof usage[name] !== "string") return "badCondition";
     conditions[name] = usage[name];
   }
