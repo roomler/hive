@@ -63,8 +63,8 @@
 //! events say where it is ([`Online`]). A node is online for a time after its last report, a
 //! setting of the daemon, and the node of the daemon that asks is online for as long as it
 //! answers: an idle session there sends nothing, and its node still reports it. A session of that
-//! node whose process is gone ends by the end `lost` that the watch of its process writes
-//! (`crate::ingest::ends`), and shows as ended, with that end. No clock is read: the time of the
+//! node that the daemon finds gone ends by the end `lost` that the daemon writes, at the last time
+//! that the session showed life (`crate::ingest::ends`), and shows as ended, with that end. No clock is read: the time of the
 //! answer is given.
 
 use std::collections::{BTreeMap, BTreeSet};

@@ -598,6 +598,30 @@ impl Tree {
             .is_some_and(|(_, start)| !start.met)
     }
 
+    /// The time at which a session that ended unseen is presumed lost: the last time that it
+    /// showed life, the later of its start and of the last event by which it went on, so that its
+    /// end, and the close of its run after it, do not depend on when Hive found it gone. An event
+    /// at the time of an end takes nothing back, and a resume at that time does, so where the
+    /// session was last resumed at that time, the end is a millisecond after it. `None` where the
+    /// tree holds no record of the session.
+    pub fn lost_at(&self, session: SessionId) -> Option<Timestamp> {
+        let record = self.sessions.get(&session)?;
+        let went_on = self.went_on.get(&session).copied();
+        let last = went_on.map_or(record.started_at, |went_on| went_on.max(record.started_at));
+        match self.resumed.get(&session) {
+            Some(resumed) if *resumed >= last => {
+                resumed.checked_add(Duration::from_millis(1).ok()?)
+            }
+            _ => Some(last),
+        }
+    }
+
+    /// Whether Hive launched the session: the log holds its `session.launched`. The end of such a
+    /// session is seen by its launch, never presumed from a quiet transcript.
+    pub fn launched(&self, session: SessionId) -> bool {
+        self.launched.contains_key(&session)
+    }
+
     /// The run, the agent and the session of the id that a harness gave a session, where the log
     /// holds the start of the session and of the agent it stands under. Where two sessions state
     /// the id, the one that started first is meant.

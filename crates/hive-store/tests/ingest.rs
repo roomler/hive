@@ -1984,10 +1984,10 @@ fn a_run_whose_root_agent_ended_an_hour_ago_closes() {
 }
 
 /// The close of a run follows the last end of its sessions, and stands only while that end stands. A
-/// session is lost at 10:00, and its run closes at 11:00. The importer then brings what the
-/// transcript holds of the session: a call at 10:30, which takes back the loss and the close with
-/// it, so that the run is open again and stays open while the session is live. The session's end at
-/// 10:45 then closes the run at 11:45, and the close at 11:00 stands no more.
+/// session found gone at 10:00 is lost at its last turn, at 9:30, and its run closes at 10:30. The
+/// importer then brings what the transcript holds of the session: a call at 10:30, which takes back
+/// the loss and the close with it, so that the run is open again and stays open while the session is live. The session's end at
+/// 10:45 then closes the run at 11:45, and the close at 10:30 stands no more.
 #[test]
 fn a_close_is_taken_back_with_the_end_that_it_followed() {
     use hive_core::spine::{RunEnd, RunOutcome, SessionEnd};
@@ -2037,13 +2037,15 @@ fn a_close_is_taken_back_with_the_end_that_it_followed() {
             })
         };
 
+        // Found gone at 10:00, the session is lost at its last sign of life, the turn at 9:30, and
+        // its run closes an hour after that.
         daemon.clock.set(time(at(10, 0)));
         let lost = daemon
             .with(|ingest, tree, store, around| ingest.lost(by_hand.session, tree, store, around))
             .unwrap_or_else(|why| panic!("the ingest wrote no loss: {why:?}"));
-        assert_eq!(lost.len(), 1, "the session is lost at 10:00");
+        assert_eq!(lost.len(), 1, "the session is lost at 9:30");
         assert_eq!(tick(&mut daemon, at(11, 0)).len(), 1);
-        assert_eq!(end_of_run(&daemon), closed(at(11, 0)));
+        assert_eq!(end_of_run(&daemon), closed(at(10, 30)));
 
         // A call at 10:30 takes back the loss, and with it the close that followed the loss.
         daemon.take(vec![by_hand.call(node, at(10, 30), "prompt-2", "call-1")]);
@@ -2074,7 +2076,7 @@ fn a_close_is_taken_back_with_the_end_that_it_followed() {
         assert_eq!(
             end_of_run(&daemon),
             None,
-            "the close at 11:00 followed an end that stands no more: {FOLLOWS}"
+            "the close at 10:30 followed an end that stands no more: {FOLLOWS}"
         );
         assert!(tick(&mut daemon, at(11, 44)).is_empty());
         assert_eq!(tick(&mut daemon, at(11, 50)).len(), 1);
@@ -2088,7 +2090,10 @@ fn a_close_is_taken_back_with_the_end_that_it_followed() {
     case(memory);
 }
 
-/// A session whose process is gone ends as `lost` once, and not where it has ended.
+/// A session whose process is gone ends as `lost` once, and not where it has ended. It ends at its
+/// last sign of life, the turn at 5, and not at 20, when the daemon found its process gone: what
+/// the harness did after its last event no source saw, and the time that the daemon took to look
+/// is no time of the session.
 #[test]
 fn a_session_whose_process_is_gone_ends_as_lost_once() {
     use hive_core::spine::SessionEnd;
@@ -2134,7 +2139,7 @@ fn a_session_whose_process_is_gone_ends_as_lost_once() {
                     cause: EndCause::Lost {},
                     harness_id: None
                 }),
-                time(20),
+                time(5),
                 &Source::Hive,
                 &None,
                 (Some(gone.run()), Some(gone.agent()), Some(gone.session))
@@ -2142,7 +2147,7 @@ fn a_session_whose_process_is_gone_ends_as_lost_once() {
             "{LOST}"
         );
         let lost_at = Some(SessionEnd {
-            at: time(20),
+            at: time(5),
             cause: EndCause::Lost {},
         });
         assert_eq!(end_of(&daemon, &gone), lost_at);
@@ -2169,6 +2174,147 @@ fn a_session_whose_process_is_gone_ends_as_lost_once() {
                 at: time(30),
                 cause: EndCause::Closed {},
             })
+        );
+    }
+    case(memory);
+}
+
+/// A session that the import alone knows, as one that ran before Hive was installed, ends `lost` at
+/// its last sign of life however late Hive presumes it lost, here three weeks after it: its time
+/// stops there, and its run closes an hour after it. A line of its transcript that the import
+/// brings later takes the end back with the close, and the next loss is at that line. Where the
+/// last sign of life is a resume, the loss is a millisecond after it, since a resume at the time of
+/// an end takes that end back.
+#[test]
+fn a_session_that_the_import_alone_knows_is_lost_at_its_last_event() {
+    use hive_core::spine::{RunEnd, RunOutcome, SessionEnd};
+
+    /// Where the time of the loss is chosen.
+    const AT: &str = "Tree::lost_at in crates/hive-store/src/projections/tree/mod.rs";
+
+    /// The loss that the ingest writes at a second of the tests.
+    fn lost<S: Store>(daemon: &mut Daemon<S>, session: SessionId, second: u64) -> usize {
+        daemon.clock.set(time(second));
+        daemon
+            .with(|ingest, tree, store, around| ingest.lost(session, tree, store, around))
+            .unwrap_or_else(|why| panic!("the ingest wrote no loss: {why:?}"))
+            .len()
+    }
+
+    /// The runs that the ingest closes on a tick at a second of the tests.
+    fn tick<S: Store>(daemon: &mut Daemon<S>, second: u64) -> usize {
+        daemon.clock.set(time(second));
+        daemon
+            .with(|ingest, tree, store, around| ingest.close_runs(tree, store, around))
+            .unwrap_or_else(|why| panic!("the ingest closed no run: {why:?}"))
+            .len()
+    }
+
+    fn case<S: Store>(make: impl Fn() -> S) {
+        let mut daemon = Daemon::new(make());
+        let node = daemon.home.node;
+        let hour = CLOSE_AFTER_MS / 1000;
+        let weeks = 21 * 24 * hour;
+        let quiet = ByHand::new("quiet");
+        daemon.take(vec![
+            quiet.start(node, 0, Source::TranscriptImport),
+            quiet.call(node, 600, "prompt-1", "call-1"),
+        ]);
+        let end_of_session = |daemon: &Daemon<S>| {
+            daemon
+                .tree
+                .sessions(quiet.agent())
+                .first()
+                .and_then(|session| session.end.clone())
+        };
+        let end_of_run =
+            |daemon: &Daemon<S>| daemon.tree.run(quiet.run()).and_then(|run| run.end.clone());
+        let lost_at = |at: Timestamp| {
+            Some(SessionEnd {
+                at,
+                cause: EndCause::Lost {},
+            })
+        };
+        let closed = |at: Timestamp| {
+            Some(RunEnd {
+                at,
+                outcome: RunOutcome::Closed,
+            })
+        };
+        let close_after = Duration::from_millis(CLOSE_AFTER_MS).expect("an hour");
+
+        assert_eq!(lost(&mut daemon, quiet.session, weeks), 1);
+        assert_eq!(end_of_session(&daemon), lost_at(time(600)), "{AT}");
+        assert_eq!(tick(&mut daemon, weeks), 1, "the run closes");
+        assert_eq!(end_of_run(&daemon), closed(time(600 + hour)));
+        assert_eq!(lost(&mut daemon, quiet.session, weeks + 60), 0, "once");
+
+        // A later line of the transcript takes the loss back, and the close with it.
+        daemon.take(vec![quiet.call(node, 900, "prompt-1", "call-2")]);
+        assert_eq!(end_of_session(&daemon), None, "the session went on");
+        assert_eq!(end_of_run(&daemon), None, "the close followed the loss");
+        assert_eq!(
+            tick(&mut daemon, weeks + 120),
+            0,
+            "a live session closes no run"
+        );
+        assert_eq!(lost(&mut daemon, quiet.session, weeks + 180), 1);
+        assert_eq!(end_of_session(&daemon), lost_at(time(900)), "{AT}");
+        assert_eq!(tick(&mut daemon, weeks + 240), 1);
+        assert_eq!(end_of_run(&daemon), closed(time(900 + hour)));
+
+        // A resume takes the loss back, and the next loss is a millisecond after it.
+        let made = draw(&daemon.clock, &daemon.entropy).expect("entropy");
+        let resumed = session::Resumed {
+            rotation: None,
+            placement: None,
+        };
+        let resume = quiet.event(
+            node,
+            1200,
+            Source::Hook,
+            (made.id(EventId::new), None),
+            resumed.into(),
+        );
+        daemon.take(vec![resume]);
+        assert_eq!(end_of_session(&daemon), None, "the session was resumed");
+        assert_eq!(lost(&mut daemon, quiet.session, weeks + 300), 1);
+        let after_resume = time(1200)
+            .checked_add(Duration::from_millis(1).expect("a millisecond"))
+            .expect("a time");
+        assert_eq!(end_of_session(&daemon), lost_at(after_resume), "{AT}");
+        assert_eq!(tick(&mut daemon, weeks + 360), 1);
+        assert_eq!(
+            end_of_run(&daemon),
+            closed(after_resume.checked_add(close_after).expect("a time"))
+        );
+    }
+    case(memory);
+}
+
+/// A session whose last event is after the time of the clock, as where the clock of its harness
+/// runs ahead, is lost at the time of the clock: Hive presumes no end later than its own time.
+#[test]
+fn a_loss_is_never_after_the_clock() {
+    fn case<S: Store>(make: impl Fn() -> S) {
+        let mut daemon = Daemon::new(make());
+        let node = daemon.home.node;
+        let ahead = ByHand::new("ahead");
+        daemon.take(vec![
+            ahead.start(node, 0, Source::Hook),
+            ahead.turn(node, 90, "first"),
+        ]);
+        daemon.clock.set(time(60));
+        let lost = daemon
+            .with(|ingest, tree, store, around| ingest.lost(ahead.session, tree, store, around))
+            .unwrap_or_else(|why| panic!("the ingest wrote no loss: {why:?}"));
+        assert_eq!(lost.len(), 1);
+        let held = daemon.held();
+        let loss = event(held.last().expect("an event"));
+        assert_eq!(
+            loss.at,
+            time(60),
+            "Ingest::lost in crates/hive-store/src/ingest/ends.rs"
         );
     }
     case(memory);
