@@ -133,9 +133,9 @@
 //! group of its item. One whose envelope names neither a session nor a run is kept by its item
 //! alone. It goes when the session that asked its item as a question folds, and it does not come
 //! back with that group. One whose item no question in memory asks, as an answer to an item of no
-//! run such as a limit, moves nothing that stands and is of no group. Each fold that forgets a
-//! group forgets it (`Activity::forget_loose`), and it stays while no group folds, as in an
-//! installation where nothing runs. The daemon writes an answer after the raise that it fits, so
+//! run such as a limit, moves nothing that stands and is of no group. The end of every fold
+//! forgets it (`Activity::forget_loose`, by `Parted::folded`), whether or not a group folds, so
+//! it goes also in an installation where nothing runs. The daemon writes an answer after the raise that it fits, so
 //! its question does not come later: an answer that a log holds before its question, with a fold
 //! between the two, no longer moves the session of that question.
 //! The sessions that miss a start ([`Activity::unstarted`]) are those of the groups that stand.
@@ -1210,8 +1210,7 @@ fn read_or_none<T: core::str::FromStr>(text: &str) -> Result<Option<T>, ()> {
 impl Parted for Activity {
     /// Forgets the moves of each session of the group, the questions asked in it with their
     /// answers, that it was named and started, and each answer whose envelope names a session or
-    /// a run of the group, and then each answer of no group whose item no question in memory
-    /// asks. The last report of each node stays.
+    /// a run of the group. The last report of each node stays.
     fn forget(&mut self, group: &Group) {
         for session in &group.sessions {
             self.forget_session(*session);
@@ -1220,6 +1219,11 @@ impl Parted for Activity {
         for run in &group.runs {
             self.forget_answers(Part::Run(*run));
         }
+    }
+
+    /// Forgets at the end of every fold each answer of no group whose item no question in memory
+    /// asks, whether or not a group folded.
+    fn folded(&mut self) {
         self.forget_loose();
     }
 
