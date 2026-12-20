@@ -35,7 +35,7 @@ use serde_json::Value;
 
 use super::folders;
 use super::handle::{Handle, Kind, deny_listing};
-use super::importer::{Importer, Keep, Part};
+use super::importer::{Importer, Keep, Part, Progressing};
 use super::play::{self, Mirror, Op, Play};
 use super::reference::{Id, Listed, Sight};
 use super::walk::{Judge, What};
@@ -114,11 +114,7 @@ impl Keep for Kept {
         Ok(self.bodies.clone())
     }
 
-    fn take(
-        &mut self,
-        part: Part<'_>,
-        progress: &mut dyn FnMut(&Observed) -> Option<Value>,
-    ) -> io::Result<Observed> {
+    fn take(&mut self, part: Part<'_>, progress: Progressing) -> io::Result<Observed> {
         if !part.bytes.is_empty() {
             if self.short == Some(self.parts) {
                 return Err(io::Error::other("the store stopped the tick short"));

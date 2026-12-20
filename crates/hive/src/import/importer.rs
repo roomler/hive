@@ -129,15 +129,19 @@
 //!
 //! # What the importer asks of the daemon
 //!
-//! [`Keep`] is the handle of the keeper of the store that the daemon gives a part of its own (join
-//! J2, in the name of block B14): the bodies of the events of one kind, and one batch of the events
-//! of a part with its progress. Until it lands, the importer runs against it in its tests, and
-//! [`run`] is the body of the part, which the daemon starts on a thread of its own (join J4).
+//! [`Keep`] is the handle of the keeper of the store that the daemon gives its part of the importer
+//! (joins J2 and J4, in the name of block B14): the bodies of the events of one kind, and one batch
+//! of the events of a part with its progress. The keeper makes that progress from what the adapter
+//! gave, between the adapter and the append, on the thread that appends: in the daemon the one
+//! writer of the store, a thread of its own. So the importer hands it the making of the progress as
+//! a function that owns what it reads ([`Progressing`]), and takes back what it made once the
+//! batch is kept. [`run`] is the body of the part, which the daemon starts on a thread of its own.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use hive_adapter::{Observed, Resume};
@@ -181,6 +185,15 @@ pub struct Part<'a> {
     pub resume: Option<&'a Resume>,
 }
 
+/// How a keeper makes the progress of a part from what the adapter gave ([`Keep::take`]): the body
+/// of one event `import.progressed`, or `None` where the batch carries none. It owns what it reads,
+/// so that the keeper may call it on the thread that appends.
+pub type Progressing = Box<dyn FnOnce(&Observed) -> Option<Value> + Send>;
+
+/// What the keeper made of a part through its [`Progressing`], which the importer takes on once
+/// the batch is kept: the progress after the part, and its body where the batch carries it.
+type Made = Arc<Mutex<Option<(Progress, Option<Value>)>>>;
+
 /// What the importer asks of the keeper of the store (join J2, in the name of block B14).
 pub trait Keep {
     /// The bodies of the events of `kind` that the log holds, in its order. The importer takes the
@@ -189,14 +202,10 @@ pub trait Keep {
 
     /// Hands `part` to the adapter of its harness, as an input of the source `transcript_import`,
     /// and appends the events that the adapter gives and, where `progress` makes one from what the
-    /// adapter gave, the body of one event `import.progressed`, in one batch. It gives what the
-    /// adapter gave once the batch is kept, and an error where it is not, in which case nothing of
-    /// it is kept.
-    fn take(
-        &mut self,
-        part: Part<'_>,
-        progress: &mut dyn FnMut(&Observed) -> Option<Value>,
-    ) -> io::Result<Observed>;
+    /// adapter gave, the body of one event `import.progressed`, in one batch. It calls `progress`
+    /// once, after the adapter and before the append. It gives what the adapter gave once the batch
+    /// is kept, and an error where it is not, in which case nothing of it is kept.
+    fn take(&mut self, part: Part<'_>, progress: Progressing) -> io::Result<Observed>;
 }
 
 /// What a tick did.
@@ -933,25 +942,33 @@ impl Importer {
                         resume: progress.resume.as_ref(),
                     };
                     let due = self.due(key);
-                    let mut made = None;
-                    let taken = keep.take(part, &mut |observed| {
-                        let skipped = u64::try_from(observed.skipped.len()).unwrap_or(u64::MAX);
-                        let next = Progress {
-                            resume: observed.resume.clone(),
-                            followed: then.clone(),
-                            lines: progress.lines.saturating_add(lines),
-                            skipped: progress
-                                .skipped
-                                .saturating_add(skipped)
-                                .saturating_add(passed),
-                        };
-                        // A part that writes an event of a made id carries its progress, so that
-                        // no reading after a crash writes that event again.
-                        let made_id = observed.events.iter().any(|event| !event.id.is_derived());
-                        let body = (due || made_id).then(|| next.body(harness, key));
-                        made = Some((next, body.clone()));
-                        body
-                    });
+                    let made: Made = Arc::default();
+                    let making = Arc::clone(&made);
+                    let (before, owned_key) = (progress.clone(), key.to_owned());
+                    let taken = keep.take(
+                        part,
+                        Box::new(move |observed| {
+                            let skipped = u64::try_from(observed.skipped.len()).unwrap_or(u64::MAX);
+                            let next = Progress {
+                                resume: observed.resume.clone(),
+                                followed: then,
+                                lines: before.lines.saturating_add(lines),
+                                skipped: before
+                                    .skipped
+                                    .saturating_add(skipped)
+                                    .saturating_add(passed),
+                            };
+                            // A part that writes an event of a made id carries its progress, so
+                            // that no reading after a crash writes that event again.
+                            let made_id =
+                                observed.events.iter().any(|event| !event.id.is_derived());
+                            let body = (due || made_id).then(|| next.body(harness, &owned_key));
+                            *making.lock().unwrap_or_else(PoisonError::into_inner) =
+                                Some((next, body.clone()));
+                            body
+                        }),
+                    );
+                    let made = made.lock().unwrap_or_else(PoisonError::into_inner).take();
                     match (taken, made) {
                         (Ok(_), Some((next, body))) => {
                             if let Some(body) = body {
@@ -1048,7 +1065,8 @@ impl Importer {
             bytes: &[],
             resume: progress.resume.as_ref(),
         };
-        keep.take(part, &mut |_| Some(body.clone()))?;
+        let carried = body.clone();
+        keep.take(part, Box::new(move |_| Some(carried)))?;
         self.written
             .insert(key.to_owned(), (body, Some(self.ticks)));
         Ok(())
@@ -1354,11 +1372,7 @@ mod tests {
             Ok(Vec::new())
         }
 
-        fn take(
-            &mut self,
-            part: Part<'_>,
-            progress: &mut dyn FnMut(&Observed) -> Option<Value>,
-        ) -> io::Result<Observed> {
+        fn take(&mut self, part: Part<'_>, progress: Progressing) -> io::Result<Observed> {
             let observed = Observed::default();
             let _ = progress(&observed);
             if !part.bytes.is_empty() {
@@ -2680,11 +2694,7 @@ mod tests {
             Ok(self.bodies.clone())
         }
 
-        fn take(
-            &mut self,
-            part: Part<'_>,
-            progress: &mut dyn FnMut(&Observed) -> Option<Value>,
-        ) -> io::Result<Observed> {
+        fn take(&mut self, part: Part<'_>, progress: Progressing) -> io::Result<Observed> {
             assert!(
                 !(self.dies && !part.bytes.is_empty()),
                 "the daemon is killed here, as a test"
