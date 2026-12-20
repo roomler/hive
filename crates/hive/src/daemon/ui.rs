@@ -231,6 +231,7 @@ mod tests {
             HubServed::List(_) => panic!("a list of the events was served"),
             HubServed::Stop(_) => panic!("the stop was served"),
             HubServed::Waits(_) => panic!("a job was handed to the writer of the store"),
+            HubServed::Telemetry(_) => panic!("a body of telemetry was served"),
         }
     }
 

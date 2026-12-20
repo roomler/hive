@@ -25,11 +25,12 @@
 //!
 //! # The pace
 //!
-//! The hooks come first. Before each part of lines, the keeper gives way to the jobs of the hub
-//! ([`Flight`]): it hands the part only once the writer of the store holds none of them, and the
-//! hub has handed it none for [`QUIET`], the budget of the answer to a hook, on the clock of the
-//! daemon. It waits on the answers of those jobs and on the timer of the daemon's sources, never
-//! longer than [`GIVE_WAY_MOST`], after which it hands one part whatever comes, so that hooks that
+//! The hooks come first. Before each part of lines, the keeper gives way to the jobs of the hub by
+//! the one pace of the parts (`served.rs`, The pace, [`Flight::give_way`]): it hands the part only
+//! once the writer of the store holds none of them, and the hub has handed it none for [`QUIET`],
+//! the budget of the answer to a hook, on the clock of the daemon. It waits on the answers of those
+//! jobs and on the timer of the daemon's sources, never longer than [`GIVE_WAY_MOST`] before one
+//! part, after which it hands the part whatever comes, so that hooks that
 //! never pause hold the import back and never stop it. A progress alone does not wait. So a dense
 //! history is read in the pauses of the hooks, and at the full rate of the writer where no hook
 //! comes.
@@ -79,23 +80,20 @@ use hive_adapter::Observed;
 use hive_core::clock::Clock;
 use hive_core::event::import::Progressed;
 use hive_core::event::{Data, ReadEvent, Source};
-use hive_core::time::Timestamp;
 use hive_store::contract::{Entry, Reader, Scope, StoreError};
 use serde_json::Value;
 use tokio::sync::oneshot;
 
 use super::diagnostics::Diagnostics;
 use super::parts::{Part, With};
-use super::served::{Aloft, Flight, Handing, Write};
+#[cfg(doc)]
+use super::served::QUIET;
+use super::served::{Flight, Handing, Write};
 use super::sources::Deadline;
 use crate::import::importer::{self, Importer, Keep, Progressing};
 
 /// The entries of one page of the read of the log at the start.
 const PAGE: NonZeroUsize = NonZeroUsize::MIN.saturating_add(4095);
-
-/// How long the hub must have handed no job to the writer before the importer hands its next part
-/// (the module doc, The pace): the budget of the answer to a hook (block B12).
-pub const QUIET: Duration = Duration::from_millis(50);
 
 /// The longest that the importer gives way before one part: a minute, after which it hands the
 /// part whatever comes, so that hooks that never pause hold the import back and never stop it.
@@ -337,13 +335,11 @@ impl Keep for Keeper {
 impl Keeper {
     /// Waits until the writer holds no job of the hub and the hub has handed it none for [`QUIET`]
     /// on the clock of the daemon, until the daemon stops, or for [`GIVE_WAY_MOST`] at most, on the
-    /// timer of the daemon's sources (the module doc, The pace). Where the timer cannot be had, it
-    /// does not wait.
+    /// timer of the daemon's sources, by the one pace of the parts (`served.rs`, The pace). Where
+    /// the timer cannot be had, it does not wait.
     fn give_way(&self) {
         let flight = self.writer.flight();
-        let mut watch = flight.watch();
-        let waits = |aloft: &Aloft| waits(aloft, self.clock.now());
-        if waits(&watch.borrow_and_update()) == Waits::Nothing {
+        if !flight.holds(self.clock.now()) {
             return;
         }
         let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
@@ -352,62 +348,15 @@ impl Keeper {
         else {
             return;
         };
+        let stopping = &self.stopping;
+        let stops = move || stopping.load(Ordering::SeqCst);
         runtime.block_on(async {
             let mut most = Deadline::after(GIVE_WAY_MOST);
-            loop {
-                if self.stopping.load(Ordering::SeqCst) {
-                    return;
-                }
-                let looked = match waits(&watch.borrow_and_update()) {
-                    Waits::Nothing => return,
-                    Waits::Answers => None,
-                    Waits::Quiet(rest) => Some(rest),
-                };
-                // The rest of the quiet, on the timer; the answers of the jobs, on the watch.
-                let looked = async {
-                    match looked {
-                        Some(rest) => Deadline::after(rest).await,
-                        None => std::future::pending().await,
-                    }
-                };
-                tokio::select! {
-                    changed = watch.changed() => {
-                        if changed.is_err() {
-                            return;
-                        }
-                    }
-                    () = looked => {}
-                    () = &mut most => return,
-                }
-            }
+            flight
+                .give_way(self.clock.as_ref(), &mut most, &stops)
+                .await;
         });
     }
-}
-
-/// What the importer waits for before its next part (the module doc, The pace).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Waits {
-    /// Nothing: the writer holds no job of the hub, and the hub has handed it none for [`QUIET`],
-    /// or none ever, or its last one later than now, as a clock set back gives.
-    Nothing,
-    /// The answers of the jobs of the hub that the writer holds.
-    Answers,
-    /// The rest of the quiet after the last job that the hub handed.
-    Quiet(Duration),
-}
-
-/// What the importer waits for at `now`, where the jobs of the hub stand as `aloft` says.
-fn waits(aloft: &Aloft, now: Timestamp) -> Waits {
-    if aloft.jobs > 0 {
-        return Waits::Answers;
-    }
-    let Some(since) = aloft.last.and_then(|last| now.since(last)) else {
-        return Waits::Nothing;
-    };
-    QUIET
-        .checked_sub(Duration::from_millis(u64::from(since)))
-        .filter(|rest| !rest.is_zero())
-        .map_or(Waits::Nothing, Waits::Quiet)
 }
 
 /// The bodies of the events of `kind` that the log of `reader` holds, in its order: the data of

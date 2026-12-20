@@ -25,7 +25,7 @@ use crate::daemon::hub::{Hub, NotWritten};
 use crate::daemon::keep::{InMemory, QUEUE_OF_JOBS};
 use crate::daemon::live::Watch;
 use crate::daemon::parts::{self, Log as _};
-use crate::daemon::served::{PartJob, Through};
+use crate::daemon::served::{PartJob, QUIET, Through};
 use crate::daemon::sources::pause;
 use crate::import::folders;
 

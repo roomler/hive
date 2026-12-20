@@ -19,15 +19,16 @@
 //! ingest opens the run of a new session once, however many of its hooks share a group.
 //!
 //! What a job asks before it is answered: a job of a hook asks only that what it wrote be written
-//! ([`Keeper::try_run_as`] with `Durability::Written`), as does the opening of a reader, which
-//! writes nothing, and every other job asks that it be synced to the disk ([`Keeper::try_run`]).
-//! The writer of the store on SQLite commits a group of jobs that ask only to be written without a
-//! sync of its journal, and answers them at once, and its syncer syncs the journal behind them
-//! (the module doc of `hive_store::sqlite::syncer`): so the answer of a hook waits for no sync of
-//! the disk, whose syncs a busy disk holds for hundreds of milliseconds, but where its group holds
-//! a job that asks for one, as telemetry or a close of runs does, and the whole group then waits
-//! for that sync. What must not come before what a job wrote is on the disk, as the removal of a
-//! file of the spool whose hook a job took, waits for [`Keeper::once_synced`].
+//! ([`Keeper::try_run_as`] with `Durability::Written`), as do the opening of a reader, which
+//! writes nothing, and each part of a body of telemetry but its last (`telemetry.rs`, In parts),
+//! and every other job asks that it be synced to the disk ([`Keeper::try_run`]). The writer of the
+//! store on SQLite commits a group of jobs that ask only to be written without a sync of its
+//! journal, and answers them at once, and its syncer syncs the journal behind them (the module doc
+//! of `hive_store::sqlite::syncer`): so the answer of a hook waits for no sync of the disk, whose
+//! syncs a busy disk holds for hundreds of milliseconds, but where its group holds a job that asks
+//! for one, as the last part of a body of telemetry or a close of runs does, and the whole group
+//! then waits for that sync. What must not come before what a job wrote is on the disk, as the
+//! removal of a file of the spool whose hook a job took, waits for [`Keeper::once_synced`].
 
 use core::fmt;
 use std::io;

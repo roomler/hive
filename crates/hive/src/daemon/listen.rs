@@ -77,19 +77,20 @@
 //! a body one byte over the bound, so that it is refused after the door as too large, and a route
 //! of this build reads no body. The door and the hub are asked on a thread of the runtime that may
 //! block (`spawn_blocking`), so that a long call of the hub, or a wait for its lock, holds no
-//! thread that serves connections. The hub hands the input of a hook, and a body of telemetry,
-//! to the writer thread of the store as a job under that lock, and the handler waits for the answer
-//! of the job outside it, on the runtime, and hands it back to the hub for the answer (`keep.rs`,
-//! Jobs in flight): so the hooks in flight share one commit. That wait and the answer of the hub
-//! after it run as a task of their own on the runtime, which the call on the hub spawns as it hands
-//! the job over and the request awaits: a client that goes while its job waits, as a shim whose
-//! time ran out, or as the job is handed over, ends the request and not the task, so the views
-//! catch up with every kept job and the live streams wake to it whether or not anyone reads the
-//! answer. The drain of the spool waits for the job of each hook outside the lock alike. Every
-//! answer to a request with one well-formed nonce carries the proof of it under the proof key of
-//! `api.json` (`hive_api::contract::proof`), whatever the hub answered: the handler adds it in one
-//! place, through which every answer passes, a file of the web UI and the first answer of a
-//! stream as much as a refusal.
+//! thread that serves connections. The hub hands the input of a hook, and each part of a body of
+//! telemetry, which the handler splits on such a thread and gives way to the hooks before
+//! (`telemetry.rs`, In parts), to the writer thread of the store as a job under that lock, and the
+//! handler waits for the answer of the job outside it, on the runtime, and hands it back to the hub
+//! for the answer (`keep.rs`, Jobs in flight): so the hooks in flight share one commit. That wait
+//! and the answer of the hub after it run as a task of their own on the runtime, which the call on
+//! the hub spawns as it hands the job over and the request awaits: a client that goes while its job
+//! waits, as a shim whose time ran out, or as the job is handed over, ends the request and not the
+//! task, so the views catch up with every kept job and the live streams wake to it whether or not
+//! anyone reads the answer. The drain of the spool waits for the job of each hook outside the lock
+//! alike. Every answer to a request with one well-formed nonce carries the proof of it under the
+//! proof key of `api.json` (`hive_api::contract::proof`), whatever the hub answered: the handler
+//! adds it in one place, through which every answer passes, a file of the web UI and the first
+//! answer of a stream as much as a refusal.
 //!
 //! A hook of Claude Code at a point that ends a turn or a session, `Stop`, `StopFailure`,
 //! `Interrupt` or `SessionEnd`, comes after the hooks of the spool of its session from before it
@@ -329,8 +330,9 @@
 //!
 //! The first act of every stop is the removal of `api.json`, so that a client that looks for the
 //! daemon from then on finds none, however the rest of the stop goes. Each live stream then ends
-//! after the frame under way (`live.rs`). The daemon takes no new connection, answers the requests
-//! under way, and ends with the code 0 once they are answered or once its grace has passed
+//! after the frame under way (`live.rs`), and a body of telemetry under way gives way to the hooks
+//! no more ([`stop_begins`]). The daemon takes no new connection, answers the requests under way,
+//! and ends with the code 0 once they are answered or once its grace has passed
 //! ([`Bounds::grace`]), whichever comes first: a connection that is still under way then is closed
 //! unanswered. The waits of the handings ahead of the hooks that end a turn, which poll the timers
 //! of the runtime of the serving from threads outside it, end before that runtime shuts down
@@ -411,7 +413,7 @@ use super::home::{
 use super::hook_key::{self, Keys};
 use super::hub::{
     Given, HOOK_MOST, Hub, Kept as JobKept, Looking, NotWritten, Parts, Rebuild, Request, Served,
-    StopDoor, Waiting,
+    StopDoor, Telemetering, Waiting,
 };
 use super::ids;
 use super::keep::QUEUE_OF_JOBS;
@@ -422,12 +424,12 @@ use super::logs::{Rotating, Rotation, Stamped};
 use super::parts::{self, Part, With};
 use super::paths::Own;
 use super::readings;
-use super::served::{Through, Write};
+use super::served::{Flight, Through, Write};
 use super::sources::{Deadline, pause, proof_bytes, token_bytes};
 use super::spool::{self, Cut, Drained, SPOOL, Spooled, UNREAD};
 use super::stamp::{SEED_BYTES, STAMP, Stamp};
 use super::taken::Taken;
-use super::telemetry::TELEMETRY_MOST;
+use super::telemetry::{GIVES_WAY_MOST, TELEMETRY_MOST};
 use super::ui;
 use crate::scheduler::{self, NotJoined, Seams};
 
@@ -1098,11 +1100,16 @@ pub fn serve_within(
         watching,
     } = started;
     // The record of the hooks taken, which the stop closes before it lets go of the lock, the end
-    // of the live streams, which the stop sends without the lock of the hub, and the door of the
-    // stop, which judges and answers a stop asked through it without that lock.
-    let (takes, ending, door_of_the_stop) = {
+    // of the live streams and the jobs in flight, which the stop sends without the lock of the hub,
+    // and the door of the stop, which judges and answers a stop asked through it without that lock.
+    let (takes, ending, flight, door_of_the_stop) = {
         let hub = hub.lock().unwrap_or_else(PoisonError::into_inner);
-        (hub.takes(), hub.ending(), hub.door_of_the_stop())
+        (
+            hub.takes(),
+            hub.ending(),
+            hub.flight(),
+            hub.door_of_the_stop(),
+        )
     };
     let mut parts = match started_parts(&home, &diagnostics, port, &hub, bounds.grace) {
         Ok(parts) => parts,
@@ -1125,7 +1132,7 @@ pub fn serve_within(
         // Each live stream ends after the frame under way, so that the grace waits on none. The
         // end takes no lock of the hub, which a call under way may hold for minutes, so that the
         // grace begins here (the module doc, The stop).
-        ending.end();
+        stop_begins(&ending, &flight);
     };
     let stopping = Arc::new(Stopping::default());
     let drain = Arc::new(Drain {
@@ -1247,6 +1254,15 @@ fn drained_within(
             () = &mut grace => false,
         }
     })
+}
+
+/// Begins the stop of the serving without the lock of the hub (the module doc, The stop): each
+/// live stream ends after the frame under way, and each body of telemetry under way gives way no
+/// more, so that the rest of its parts are handed and it is answered within the grace.
+fn stop_begins(ending: &live::Ending, flight: &Flight) {
+    ending.end();
+    // A body that gives way looks again, and finds the stop.
+    flight.wake();
 }
 
 /// Shuts the runtime of the serving down without waiting for what is under way, once the stop is
@@ -1617,11 +1633,11 @@ impl Drain {
                 Err(error) if error.kind() != io::ErrorKind::InvalidData => Err(error),
                 _ => Ok(Hand::Given(Box::new(Served::Whole(answer)))),
             },
-            // A hook is answered whole or through its job, and never with a file, a stream or a
-            // list.
-            Served::Asset(_) | Served::Stream(_) | Served::List(_) => Err(io::Error::other(
-                "the hub answered a hook with neither a job nor an answer",
-            )),
+            // A hook is answered whole or through its job, and never with a file, a stream, a
+            // list or telemetry.
+            Served::Asset(_) | Served::Stream(_) | Served::List(_) | Served::Telemetry(_) => Err(
+                io::Error::other("the hub answered a hook with neither a job nor an answer"),
+            ),
         }
     }
 
@@ -1643,7 +1659,7 @@ impl Drain {
             Hand::Given(served) => match *served {
                 Served::Waits(waiting) => return (spool::Taking::Later(waiting), flying),
                 Served::Whole(answer) | Served::Stop(answer) => answer,
-                Served::Asset(_) | Served::Stream(_) | Served::List(_) => {
+                Served::Asset(_) | Served::Stream(_) | Served::List(_) | Served::Telemetry(_) => {
                     server::refuse(ErrorCode::Internal)
                 }
             },
@@ -1933,7 +1949,7 @@ impl Ahead {
             became.push(match given {
                 Served::Waits(waiting) => Became::Kept(waiting.kept().await),
                 Served::Whole(answer) | Served::Stop(answer) => Became::Answered(answer),
-                Served::Asset(_) | Served::Stream(_) | Served::List(_) => {
+                Served::Asset(_) | Served::Stream(_) | Served::List(_) | Served::Telemetry(_) => {
                     Became::Answered(server::refuse(ErrorCode::Internal))
                 }
             });
@@ -2851,6 +2867,50 @@ where
     }
 }
 
+/// The answer to a body of telemetry that its receiver takes, taken in its parts
+/// (`telemetry.rs`, In parts): the parts are made on a thread that may block, and each is handed
+/// once the writer holds no job of the hub and the hub has handed it none for the quiet
+/// ([`Flight::give_way`](super::served::Flight::give_way)), for at most [`GIVES_WAY_MOST`] over
+/// all the parts of the body, or until the daemon stops ([`stop_begins`]), and once the part
+/// before it is kept and answered. The first answer that is not `200` ends the body, and the
+/// answer of the last part answers it. `None` where a call on the hub panicked.
+async fn told_in_parts<S>(hub: Arc<Mutex<Hub<S>>>, telemetering: Telemetering) -> Option<Answer>
+where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync,
+{
+    let (flight, clock, ending) =
+        on_the_hub(&hub, |hub| (hub.flight(), hub.clock(), hub.ending())).await?;
+    let stops = move || ending.ended();
+    let telemetering = Arc::new(telemetering);
+    let splitting = Arc::clone(&telemetering);
+    let parts = tokio::task::spawn_blocking(move || splitting.parts())
+        .await
+        .ok()?;
+    let count = parts.len();
+    let mut most = Deadline::after(GIVES_WAY_MOST);
+    let mut answer = None;
+    for (n, part) in parts.into_iter().enumerate() {
+        flight.give_way(clock.as_ref(), &mut most, &stops).await;
+        let taking = Arc::clone(&telemetering);
+        let waiting = match on_the_hub(&hub, move |hub| {
+            hub.telemetry_part(&taking, part, n + 1 == count)
+        })
+        .await?
+        {
+            Ok(waiting) => waiting,
+            Err(answer) => return Some(answer),
+        };
+        let kept = waiting.kept().await;
+        let answered = on_the_hub(&hub, move |hub| hub.answer_kept(kept)).await?;
+        if answered.status != 200 {
+            return Some(answered);
+        }
+        answer = Some(answered);
+    }
+    answer
+}
+
 /// Serves the request `owned` with its body `body` on the hub: what the hub served, or the task
 /// that waits for its job and answers it, spawned as the job is handed over. Where the request is
 /// a hook that ends a turn or a session, `ending` hands the hooks of the spool of its session from
@@ -2908,6 +2968,18 @@ where
                 Served::Waits(waiting) => Ok(Handed::Answering(
                     spawning.spawn(answered_after(after, waiting, handing, budget)),
                 )),
+                // A body of telemetry is taken in its parts by a task of its own, as the job of a
+                // hook is waited for.
+                Served::Telemetry(telemetering) => {
+                    if let Some(handing) = handing {
+                        let settling = Arc::clone(&after);
+                        spawning
+                            .spawn(async move { handing.kept(&settling).await.settled().await });
+                    }
+                    Ok(Handed::Answering(
+                        spawning.spawn(told_in_parts(after, *telemetering)),
+                    ))
+                }
                 // The jobs of the hooks handed ahead of this one may hold the room of the queue.
                 Served::Whole(answer) if answer.status == 503 && handing.is_some() => {
                     Err(Box::new((handing, budget, answer)))
@@ -3186,7 +3258,9 @@ where
             }
             // The call on the hub turns every job that it hands over into the task that waits for
             // it, so none comes back here.
-            Served::Waits(_) => response(server::refuse(ErrorCode::Internal), true),
+            Served::Waits(_) | Served::Telemetry(_) => {
+                response(server::refuse(ErrorCode::Internal), true)
+            }
         },
         // A call on the hub that panicked gave nothing.
         None => response(server::refuse(ErrorCode::Internal), true),
@@ -3907,6 +3981,7 @@ mod tests {
     use crate::daemon::keep::Keeper;
     use crate::daemon::keep::testing::Holding;
     use crate::daemon::live::Feed;
+    use crate::daemon::served::{Flight, Flying as HubJob};
     use crate::daemon::stamp::{SEED_BYTES, Stamp};
     use crate::daemon::telemetry::{NotReceived, Received, Receiver, Signal};
 
@@ -9750,5 +9825,285 @@ mod tests {
         );
         drop(runtime);
         closed(started.running).expect("the store of the test closes");
+    }
+
+    /// A receiver of telemetry of the tests whose parts are the lines of a body: it notes each part
+    /// that reaches it, and at the part `hold` counts a job of the hub in flight, as a hook that
+    /// comes while the part is written, until the test lets it go.
+    struct Parted {
+        notes: Notes,
+        flight: Arc<Flight>,
+        held: Arc<Mutex<Option<HubJob>>>,
+    }
+
+    impl Receiver for Parted {
+        fn harness(&self) -> &str {
+            "claude-code"
+        }
+
+        fn takes(&self, _: Signal, _: &str) -> Result<(), NotReceived> {
+            Ok(())
+        }
+
+        fn parts(&self, body: &[u8], _: usize) -> Vec<Vec<u8>> {
+            body.split(|byte| *byte == b'\n')
+                .map(<[u8]>::to_vec)
+                .collect()
+        }
+
+        fn receive(&self, body: &[u8], _: &Cx<'_>) -> Result<Received, NotReceived> {
+            self.notes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(body.to_vec());
+            if body == b"refuse" {
+                return Err(NotReceived::Body("a part that the test refuses".to_owned()));
+            }
+            if body == b"hold" {
+                *self.held.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(self.flight.flying(long_ago()));
+            }
+            Ok(Received {
+                observed: Observed::default(),
+                said: Vec::new(),
+                said_once: Vec::new(),
+            })
+        }
+    }
+
+    /// A time an hour before the clock of [`hub_over`], so that a job of the hub handed then
+    /// leaves no quiet to wait for once it is answered.
+    fn long_ago() -> Timestamp {
+        Timestamp::from_unix_millis(1_893_456_000_000 - 3_600_000).expect("a time")
+    }
+
+    /// The hub `hub` with a keeper over its store whose queue holds `queue` jobs, and a [`Parted`]
+    /// receiver of telemetry: the keeper and what stops it, the flight of the jobs of the hub, the
+    /// notes of the parts that reach the receiver, and the job that its part `hold` holds.
+    #[allow(
+        clippy::type_complexity,
+        reason = "what a test of the parts takes apart"
+    )]
+    fn parted(
+        hub: &Arc<Mutex<Hub<MemoryStore>>>,
+        queue: NonZeroUsize,
+    ) -> (
+        crate::daemon::keep::InMemory,
+        crate::daemon::keep::InMemoryRunning,
+        Arc<Flight>,
+        Notes,
+        Arc<Mutex<Option<HubJob>>>,
+    ) {
+        let (keeper, running) = hub
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .hand_over(|store| {
+                let (keeper, running) = crate::daemon::keep::InMemory::start(store, queue)?;
+                Ok((keeper.clone(), (keeper, running)))
+            })
+            .expect("the keeper starts");
+        let flight = hub.lock().unwrap_or_else(PoisonError::into_inner).flight();
+        let (notes, held) = (Notes::default(), Arc::new(Mutex::new(None)));
+        hub.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .receiving(Arc::new(Parted {
+                notes: Arc::clone(&notes),
+                flight: Arc::clone(&flight),
+                held: Arc::clone(&held),
+            }));
+        (keeper, running, flight, notes, held)
+    }
+
+    /// The body `body` of logs of Claude Code posted to `hub` with `token`, as the hub hands it to
+    /// be taken in its parts.
+    fn telemetering(
+        hub: &Arc<Mutex<Hub<MemoryStore>>>,
+        token: &Token,
+        body: &[u8],
+    ) -> Telemetering {
+        let (host, bearer) = (
+            format!("127.0.0.1:{PORT}"),
+            format!("Bearer {}", token.as_str()),
+        );
+        let served = hub
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .serve(&Request {
+                method: "POST",
+                path: "/telemetry/claude-code/v1/logs",
+                query: "",
+                headers: &[
+                    ("Host", &host),
+                    ("Authorization", &bearer),
+                    ("Content-Type", "application/json"),
+                ],
+                body,
+            });
+        let Served::Telemetry(telemetering) = served else {
+            panic!("the hub hands the body to be taken in parts: {served:?}");
+        };
+        *telemetering
+    }
+
+    /// A runtime of a test of the parts, whose time is enabled.
+    fn runtime_of_parts() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime of the test")
+    }
+
+    /// A body of telemetry gives way to the jobs of the hub before each of its parts, by the pace
+    /// of the parts (`served.rs`, The pace): its first part is handed only once the job of the hub
+    /// that the writer holds is answered, and its second only once the job that came while the
+    /// first was written is answered. The body is answered once both are kept.
+    #[test]
+    fn a_body_of_telemetry_gives_way_to_the_jobs_of_the_hub_before_each_part() {
+        let (hub, token) = hub_over(MemoryStore::new);
+        let (_, running, flight, notes, held) = parted(&hub, QUEUE_OF_JOBS);
+        let noted = || notes.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        // A job of the hub that the writer holds, as a hook in flight.
+        let aloft = flight.flying(long_ago());
+        let telemetering = telemetering(&hub, &token, b"hold\nnext");
+        let runtime = runtime_of_parts();
+        let task = runtime.spawn(told_in_parts(Arc::clone(&hub), telemetering));
+        assert!(
+            comes(|| flight.watching() > 0),
+            "the body gives way to the job of the hub before its first part"
+        );
+        assert!(
+            noted().is_empty(),
+            "no part is handed while the job is in flight"
+        );
+        drop(aloft);
+        assert!(
+            comes(|| noted().len() == 1 && flight.watching() > 0),
+            "once the job is answered, the first part is taken, and the body gives way again to the job that came while it was written: {:?}",
+            noted()
+        );
+        assert_eq!(
+            noted(),
+            [b"hold".to_vec()],
+            "the second part waits for the job"
+        );
+        drop(held.lock().unwrap_or_else(PoisonError::into_inner).take());
+        let answer = runtime
+            .block_on(task)
+            .expect("the task of the body ends")
+            .expect("the body is answered");
+        assert_eq!(
+            answer.status, 200,
+            "the body is answered once its parts are kept"
+        );
+        assert_eq!(noted(), [b"hold".to_vec(), b"next".to_vec()]);
+        running.stop().expect("the keeper stops");
+    }
+
+    /// A part that is not taken ends the body with its answer, and no part after it is handed, so
+    /// that the exporter is not answered `200` for a body of which a part was not written.
+    #[test]
+    fn a_part_that_is_not_taken_ends_the_body_with_its_answer() {
+        let (hub, token) = hub_over(MemoryStore::new);
+        let (_, running, _, notes, _) = parted(&hub, QUEUE_OF_JOBS);
+        let telemetering = telemetering(&hub, &token, b"one\nrefuse\nthree");
+        let answer = runtime_of_parts()
+            .block_on(told_in_parts(Arc::clone(&hub), telemetering))
+            .expect("the body is answered");
+        assert_eq!(answer.status, 400, "the answer of the part not taken");
+        assert_eq!(
+            *notes.lock().unwrap_or_else(PoisonError::into_inner),
+            [b"one".to_vec(), b"refuse".to_vec()],
+            "no part after it is handed"
+        );
+        running.stop().expect("the keeper stops");
+    }
+
+    /// A part that the keeper does not take, as its queue is full, ends the body with the answer
+    /// `503`, and no part after it is handed, so that the exporter sends the whole body again and
+    /// is not answered `200` for a body of which a part was not written.
+    #[test]
+    fn a_part_that_a_full_queue_refuses_ends_the_body_with_503() {
+        let (hub, token) = hub_over(MemoryStore::new);
+        let (keeper, running, flight, notes, held) = parted(&hub, NonZeroUsize::MIN);
+        let noted = || notes.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let telemetering = telemetering(&hub, &token, b"hold\nnext\nthree");
+        let runtime = runtime_of_parts();
+        let task = runtime.spawn(told_in_parts(Arc::clone(&hub), telemetering));
+        assert!(
+            comes(|| noted().len() == 1 && flight.watching() > 0),
+            "the first part is taken, and the body gives way before its second: {:?}",
+            noted()
+        );
+        // A job holds the thread of the keeper, and another fills its queue of one.
+        let (began, beginning) = mpsc::channel::<()>();
+        let (release, released) = mpsc::channel::<()>();
+        keeper
+            .try_run(
+                move |_| {
+                    let _ = began.send(());
+                    let _ = released.recv_timeout(WAIT);
+                    Ok(())
+                },
+                |_: Result<(), StoreError>| {},
+            )
+            .expect("the keeper takes the job that holds it");
+        beginning
+            .recv_timeout(WAIT)
+            .expect("the keeper runs the job that holds it");
+        keeper
+            .try_run(|_| Ok(()), |_: Result<(), StoreError>| {})
+            .expect("the second job waits in the queue of one");
+        drop(held.lock().unwrap_or_else(PoisonError::into_inner).take());
+        let answer = runtime
+            .block_on(task)
+            .expect("the task of the body ends")
+            .expect("the body is answered");
+        assert_eq!(
+            answer.status, 503,
+            "the answer of the part that the keeper did not take"
+        );
+        assert_eq!(noted(), [b"hold".to_vec()], "no part after it is handed");
+        drop(release);
+        running.stop().expect("the keeper stops");
+    }
+
+    /// Once the stop of the daemon begins ([`stop_begins`]), a body of telemetry gives way no
+    /// more: the parts that are left are handed while a job of the hub is still in flight, and the
+    /// body is answered within the grace of the stop, not once its bound of giving way passed.
+    #[test]
+    fn a_body_of_telemetry_gives_way_no_more_once_the_daemon_stops() {
+        let (hub, token) = hub_over(MemoryStore::new);
+        let (_, running, flight, notes, _) = parted(&hub, QUEUE_OF_JOBS);
+        let noted = || notes.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let ending = hub.lock().unwrap_or_else(PoisonError::into_inner).ending();
+        // A job of the hub that the writer holds, as a hook in flight, through the stop.
+        let aloft = flight.flying(long_ago());
+        let telemetering = telemetering(&hub, &token, b"one\ntwo");
+        let runtime = runtime_of_parts();
+        let task = runtime.spawn(told_in_parts(Arc::clone(&hub), telemetering));
+        assert!(
+            comes(|| flight.watching() > 0),
+            "the body gives way to the job of the hub before its first part"
+        );
+        assert!(noted().is_empty(), "no part is handed before the stop");
+        stop_begins(&ending, &flight);
+        // Half the bound of giving way, which only a body that still gives way reaches.
+        let answered = runtime.block_on(async {
+            tokio::select! {
+                answered = task => Some(answered),
+                () = Deadline::after(GIVES_WAY_MOST / 2) => None,
+            }
+        });
+        let answer = answered
+            .expect("the body is answered before its bound of giving way passed")
+            .expect("the task of the body ends")
+            .expect("the body is answered");
+        assert_eq!(
+            answer.status, 200,
+            "the body is answered once its parts are kept"
+        );
+        assert_eq!(noted(), [b"one".to_vec(), b"two".to_vec()]);
+        drop(aloft);
+        running.stop().expect("the keeper stops");
     }
 }

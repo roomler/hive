@@ -113,6 +113,11 @@ impl Ending {
     pub fn end(&self) {
         self.0.send_replace(true);
     }
+
+    /// Whether the daemon stops: the streams were told to end.
+    pub fn ended(&self) -> bool {
+        *self.0.borrow()
+    }
 }
 
 /// What one stream watches: the newest position of the log, and the end of the streams.
