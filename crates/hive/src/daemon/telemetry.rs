@@ -5,20 +5,43 @@
 //! This module carries the requests: the token of `api.json` alone (`paths.rs`), the bound of a
 //! body ([`TELEMETRY_MOST`]), the content type, and the answer that an exporter of OpenTelemetry
 //! reads. What a body says is the receiver's of the harness ([`Receiver`], block B13 for Claude
-//! Code), which gives the events that the daemon takes as it takes those of a hook: as a job of the
-//! keeper, whose answer the socket waits for outside the lock of the hub (`keep.rs`). A harness
-//! without a receiver is answered `404`, a signal that its receiver does not take `404` as well, a
-//! content type that it does not read `415`, and a body that it refuses `400` with its reason.
-//! Receivers are named in `parts.rs`.
+//! Code). The hub asks the receiver under its lock whether it takes the signal and the content type
+//! of a request, and hands the body to the writer of the store as one job of the keeper, whose
+//! answer the socket waits for outside the lock of the hub (`keep.rs`), as it hands the input of a
+//! hook. In that job the receiver reads the body in the context of the adapter of its harness over
+//! the tree and what stands open as the writer sees them, with the clock and the source of
+//! randomness of the daemon, as a part hands an input (`served.rs`, A part that hands an input):
+//! so what the jobs before it in the group of the writer wrote is known to it, and the ingest takes
+//! what it observed in the same job, its events and the sessions that they came from, as one batch
+//! filed as the events of a hook are filed. No event of telemetry reaches the store by another way.
+//! A harness without a receiver is answered `404`, a signal that its receiver does not take `404`
+//! as well, a content type that it does not read `415`, and a body that it refuses `400` with its
+//! reason, in which case the job writes nothing. Receivers are named in `parts.rs`.
+//!
+//! The daemon says what the receiver says of a body ([`Received::said`]), and each reading that
+//! the adapter skipped as it says those of a hook: a record of an event that the adapter does not
+//! read once for each harness and name, for the life of the daemon, and any other skip each time.
+//!
+//! # Claude Code
+//!
+//! The receiver of the telemetry of Claude Code is that of block B13
+//! ([`crate::import::telemetry::Telemetry`]), and this module joins it ([`Receiver`] for it): it
+//! takes logs alone, as JSON alone, and a body that is no request of OTLP logs as JSON is refused
+//! `400`. A request of a word of `query_source` that the adapter does not know is named once in
+//! what the receiver says (decision D19 of block B13), and its skip, which counts such a request in
+//! what the adapter observed, is not said again for each request.
 //!
 //! An exporter retries an answer of `429` and `503` and drops a batch on `400`. So a busy keeper is
 //! answered `503` with `Retry-After`, and a body that does not read `400`.
 
+use hive_adapter::{Cx, Observed, Skipped};
 use hive_api::contract::door::headers;
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::server::{self, Answer};
+use hive_claude::telemetry::{NOT_OTLP, UNKNOWN_SOURCE};
 
 use super::keep::Busy;
+use crate::import::telemetry::{Refused, Telemetry};
 
 /// The most bytes of one body of telemetry: a batch of an exporter is larger than a hook.
 pub const TELEMETRY_MOST: usize = 4 * 1024 * 1024;
@@ -48,6 +71,15 @@ impl Signal {
             _ => None,
         }
     }
+
+    /// The last segment of its path.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Logs => "logs",
+            Self::Metrics => "metrics",
+            Self::Traces => "traces",
+        }
+    }
 }
 
 /// Why a receiver did not take a body.
@@ -66,13 +98,82 @@ pub trait Receiver: Send + Sync {
     /// The name of the harness, as its adapter declares it.
     fn harness(&self) -> &str;
 
-    /// The events that a body of a signal says, in the order in which they are taken.
-    fn receive(
-        &self,
-        signal: Signal,
-        content_type: &str,
-        body: &[u8],
-    ) -> Result<Vec<hive_core::event::Event>, NotReceived>;
+    /// Whether it takes a body of `signal` in `content_type`, which the hub asks under its lock
+    /// before the body goes to the writer of the store.
+    ///
+    /// # Errors
+    ///
+    /// The signal, or the content type, that it does not take.
+    fn takes(&self, signal: Signal, content_type: &str) -> Result<(), NotReceived>;
+
+    /// What a body that it takes says, as the adapter of its harness observes it in the job of the
+    /// keeper, in the context `cx` over the tree and what stands open as the writer sees them (the
+    /// module doc).
+    ///
+    /// # Errors
+    ///
+    /// Why the body does not read, in which case the job writes nothing.
+    fn receive(&self, body: &[u8], cx: &Cx<'_>) -> Result<Received, NotReceived>;
+}
+
+/// What a receiver made of one body.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Received {
+    /// What the adapter observed of it: its events, the sessions that they came from, and what it
+    /// skipped.
+    pub observed: Observed,
+    /// What the daemon says of it, beside the readings that the adapter skipped.
+    pub said: Vec<String>,
+}
+
+/// The receiver of the telemetry of Claude Code of block B13, joined (the module doc, Claude Code).
+impl Receiver for Telemetry {
+    fn harness(&self) -> &str {
+        Telemetry::harness(self)
+    }
+
+    fn takes(&self, signal: Signal, content_type: &str) -> Result<(), NotReceived> {
+        Telemetry::takes(self, signal.word(), content_type).map_err(|refused| match refused {
+            Refused::Signal => NotReceived::Signal,
+            Refused::ContentType => NotReceived::ContentType,
+        })
+    }
+
+    fn receive(&self, body: &[u8], cx: &Cx<'_>) -> Result<Received, NotReceived> {
+        let received =
+            Telemetry::receive(self, body, cx).map_err(|why| NotReceived::Body(why.to_string()))?;
+        let mut observed = received.observed;
+        if observed.skipped.contains(&NOT_OTLP) {
+            return Err(NotReceived::Body(
+                "it is no request of OTLP logs as JSON".to_owned(),
+            ));
+        }
+        // Named once in what the receiver says, and not again for each request.
+        observed
+            .skipped
+            .retain(|skipped| *skipped != UNKNOWN_SOURCE);
+        Ok(Received {
+            observed,
+            said: received.said,
+        })
+    }
+}
+
+/// The line that the daemon says of a reading of a body of telemetry of `harness` that the
+/// adapter skipped (the module doc).
+pub fn skip_line(harness: &str, skipped: &Skipped) -> String {
+    let why = match skipped {
+        Skipped::PointNotRead { point } => {
+            return format!(
+                "hive daemon: telemetry of {harness} was skipped in part: the adapter does not read the event {point}, and its later records are skipped without a word"
+            );
+        }
+        Skipped::BadId { what } => format!("{what} is no external id"),
+        Skipped::Unreadable { what } => format!("{what} is not read"),
+        Skipped::NoId { what } => format!("no id could be made for {what}"),
+        other => format!("{other:?}"),
+    };
+    format!("hive daemon: telemetry of {harness} was skipped in part: {why}")
 }
 
 /// Whether `content_type` names JSON, by its type and subtype in any case, its parameters passed
@@ -147,23 +248,20 @@ pub fn busy(busy: Busy) -> Answer {
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
-    use std::sync::{Arc, mpsc};
+    use std::sync::{Arc, Mutex, PoisonError, mpsc};
     use std::time::Duration;
 
-    use hive_adapter::{Adapter, Cx, Input, Known, Tree as SessionTree};
+    use hive_adapter::{Adapter, Input, Tree as SessionTree};
     use hive_api::contract::error::ErrorCode;
     use hive_claude::adapter::ClaudeCode;
-    use hive_core::clock::{SeededEntropy, SimulatedClock};
-    use hive_core::event::{Event, Source};
-    use hive_core::id::{ExternalId, NodeId, RANDOM_BYTES, SessionId};
-    use hive_core::spine::EndCause;
-    use hive_core::time::Timestamp;
+    use hive_core::event::Source;
+    use hive_core::id::ExternalId;
     use hive_store::contract::StoreError;
     use hive_store::sqlite::Durability;
 
     use super::*;
     use crate::daemon::hub::testing::{Hubbed, code, hub_with};
-    use crate::daemon::hub::{Given, Hub};
+    use crate::daemon::hub::{Given, Hub, Request, Served, Waiting};
     use crate::daemon::keep::testing::Holding;
     use crate::daemon::keep::{InMemory, Keeper as _};
 
@@ -174,56 +272,73 @@ mod tests {
     /// takes.
     const WAIT: Duration = Duration::from_secs(30);
 
-    /// A receiver of the tests: it reads a body of logs as the input of a hook of Claude Code, and
-    /// refuses a body that does not read so, a signal other than logs, and a content type that is
-    /// neither JSON nor protobuf, and a body of which it reads no event.
+    /// A receiver of the tests: it reads a body of logs as the input of a hook of Claude Code, in
+    /// the context that it is given, and refuses a body that is no object of JSON, a signal other
+    /// than logs, and a content type that is neither JSON nor protobuf.
     struct AsHook;
-
-    struct Nothing;
-
-    impl Known for Nothing {
-        fn session(&self, _harness_id: &ExternalId) -> Option<SessionTree> {
-            None
-        }
-
-        fn ended(&self, _session: SessionId) -> Option<EndCause> {
-            None
-        }
-
-        fn started(&self, _session: SessionId) -> bool {
-            false
-        }
-    }
 
     impl Receiver for AsHook {
         fn harness(&self) -> &str {
             HARNESS
         }
 
-        fn receive(
-            &self,
-            signal: Signal,
-            content_type: &str,
-            body: &[u8],
-        ) -> Result<Vec<Event>, NotReceived> {
+        fn takes(&self, signal: Signal, content_type: &str) -> Result<(), NotReceived> {
             if signal != Signal::Logs {
                 return Err(NotReceived::Signal);
             }
             if !is_json(content_type) && content_type != "application/x-protobuf" {
                 return Err(NotReceived::ContentType);
             }
-            let at = Timestamp::from_unix_millis(1_893_484_800_000).expect("a time");
-            let clock = SimulatedClock::new(at);
-            let entropy = SeededEntropy::new(3);
-            let node = NodeId::new(at, [3; RANDOM_BYTES]);
-            let cx = Cx::new(node, &clock, &entropy, &Nothing);
+            Ok(())
+        }
+
+        fn receive(&self, body: &[u8], cx: &Cx<'_>) -> Result<Received, NotReceived> {
+            serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(body)
+                .map_err(|why| NotReceived::Body(why.to_string()))?;
             let observed = ClaudeCode::observing()
-                .observe(Input::new(&Source::Hook, body), &cx)
+                .observe(Input::new(&Source::Hook, body), cx)
                 .map_err(|why| NotReceived::Body(format!("{why:?}")))?;
-            if observed.events.is_empty() {
-                return Err(NotReceived::Body("it says nothing".to_owned()));
-            }
-            Ok(observed.events)
+            Ok(Received {
+                observed,
+                said: Vec::new(),
+            })
+        }
+    }
+
+    /// A receiver of the tests whose body is the harness's id of a session of Claude Code: it notes
+    /// whether that session started, as the context that it is given knows it, and observes
+    /// nothing.
+    struct Starts(Arc<Mutex<Vec<bool>>>);
+
+    impl Receiver for Starts {
+        fn harness(&self) -> &str {
+            HARNESS
+        }
+
+        fn takes(&self, _: Signal, _: &str) -> Result<(), NotReceived> {
+            Ok(())
+        }
+
+        fn receive(&self, body: &[u8], cx: &Cx<'_>) -> Result<Received, NotReceived> {
+            let adapter = ClaudeCode::observing();
+            let declaration = adapter.declaration();
+            let harness_id = ExternalId::try_from(String::from_utf8_lossy(body).into_owned())
+                .map_err(|why| NotReceived::Body(format!("{why:?}")))?;
+            let session = SessionTree::by_hand(
+                &declaration.harness,
+                declaration.session_ids,
+                cx.node,
+                &harness_id,
+            )
+            .session;
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(cx.known.started(session));
+            Ok(Received {
+                observed: Observed::default(),
+                said: Vec::new(),
+            })
         }
     }
 
@@ -297,7 +412,7 @@ mod tests {
             (
                 "a harness without a receiver",
                 "POST",
-                "/telemetry/claude-code/v1/logs".to_owned(),
+                "/telemetry/no-such-harness/v1/logs".to_owned(),
                 vec![JSON],
                 body.clone(),
                 404,
@@ -401,6 +516,86 @@ mod tests {
             held,
             "the same body again writes nothing new"
         );
+    }
+
+    /// Hands `body` to the hub as a request of the token of the hub of a test, and gives the wait
+    /// for its job, which the test holds outside the hub.
+    fn handed(hubbed: &mut Hubbed, path: &str, body: &[u8]) -> Waiting {
+        let host = format!("127.0.0.1:{}", crate::daemon::hub::testing::PORT);
+        let bearer = hubbed.token.clone();
+        let headers = [
+            ("Host", host.as_str()),
+            ("Authorization", bearer.as_str()),
+            JSON,
+        ];
+        match hubbed.hub.serve(&Request {
+            method: "POST",
+            path,
+            query: "",
+            headers: &headers,
+            body,
+        }) {
+            Served::Waits(waiting) => waiting,
+            _ => panic!("{path}: the hub hands the request to the writer"),
+        }
+    }
+
+    /// The receiver reads a body in the job of the keeper, over the tree as the writer sees it: a
+    /// body of telemetry handed after a hook, while the keeper is held, is read once the job of the
+    /// hook ran, and knows the start of the session that the hook wrote in the same group, which no
+    /// read of the hub under its lock saw when the body was handed.
+    #[test]
+    fn a_body_of_telemetry_is_read_in_the_job_over_the_tree_of_the_writer() {
+        let mut hubbed = hub();
+        let noted = Arc::new(Mutex::new(Vec::new()));
+        hubbed.hub.receiving(Arc::new(Starts(Arc::clone(&noted))));
+        let (keeper, running) = hubbed
+            .hub
+            .hand_over(|store| {
+                let (keeper, running) =
+                    InMemory::start(store, NonZeroUsize::new(4).expect("a queue of four"))?;
+                Ok((keeper.clone(), (keeper, running)))
+            })
+            .expect("the keeper starts");
+        let (began, beginning) = mpsc::channel::<()>();
+        let (release, released) = mpsc::channel::<()>();
+        keeper
+            .try_run(
+                move |_| {
+                    let _ = began.send(());
+                    let _ = released.recv_timeout(WAIT);
+                    Ok(())
+                },
+                |_: Result<(), StoreError>| {},
+            )
+            .expect("the keeper takes the job that holds it");
+        beginning
+            .recv_timeout(WAIT)
+            .expect("the keeper runs the job that holds it");
+        let hooked = handed(&mut hubbed, "/hooks/claude-code", &logs(0));
+        let told = handed(
+            &mut hubbed,
+            &format!("/telemetry/{HARNESS}/v1/logs"),
+            b"one",
+        );
+        assert!(
+            noted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty(),
+            "the receiver reads nothing while the keeper is held: it reads in the job"
+        );
+        drop(release);
+        let hooked = hooked.kept_now();
+        let told = told.kept_now();
+        let (hooked, told) = (hubbed.hub.answer_kept(hooked), hubbed.hub.answer_kept(told));
+        assert_eq!((hooked.status, told.status), (200, 200));
+        assert_eq!(
+            *noted.lock().unwrap_or_else(PoisonError::into_inner),
+            [true],
+            "the body is read over the tree as the writer sees it, with the start of the session that the hook wrote before it"
+        );
+        running.stop().expect("the keeper stops");
     }
 
     /// The value of the header `Retry-After` of an answer, where it has one.

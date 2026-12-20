@@ -77,7 +77,7 @@
 //! a body one byte over the bound, so that it is refused after the door as too large, and a route
 //! of this build reads no body. The door and the hub are asked on a thread of the runtime that may
 //! block (`spawn_blocking`), so that a long call of the hub, or a wait for its lock, holds no
-//! thread that serves connections. The hub hands the input of a hook, and the events of telemetry,
+//! thread that serves connections. The hub hands the input of a hook, and a body of telemetry,
 //! to the writer thread of the store as a job under that lock, and the handler waits for the answer
 //! of the job outside it, on the runtime, and hands it back to the hub for the answer (`keep.rs`,
 //! Jobs in flight): so the hooks in flight share one commit. That wait and the answer of the hub
@@ -3904,7 +3904,7 @@ mod tests {
     use crate::daemon::keep::testing::Holding;
     use crate::daemon::live::Feed;
     use crate::daemon::stamp::{SEED_BYTES, Stamp};
-    use crate::daemon::telemetry::{NotReceived, Receiver, Signal};
+    use crate::daemon::telemetry::{NotReceived, Received, Receiver, Signal};
 
     /// The wait of each step of a request of a test, a socket timeout: far past what a step takes.
     const WAIT: Duration = Duration::from_secs(30);
@@ -5193,12 +5193,11 @@ mod tests {
             "claude-code"
         }
 
-        fn receive(
-            &self,
-            _: Signal,
-            _: &str,
-            body: &[u8],
-        ) -> Result<Vec<hive_core::event::Event>, NotReceived> {
+        fn takes(&self, _: Signal, _: &str) -> Result<(), NotReceived> {
+            Ok(())
+        }
+
+        fn receive(&self, body: &[u8], _: &Cx<'_>) -> Result<Received, NotReceived> {
             self.0
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)

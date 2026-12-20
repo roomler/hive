@@ -20,8 +20,8 @@
 //! A hook is answered after its events are in the log and in the projections, so a read that
 //! follows the answer sees them. The hub is held by one lock. It writes the store that it was made
 //! with itself, or, once the daemon handed that store to the writer thread of the store on SQLite
-//! ([`Hub::hand_over`], `keep.rs`), through jobs of that thread. The input of a hook, and the
-//! events of a body of telemetry, go to that thread as one job, and the hub gives the wait for its
+//! ([`Hub::hand_over`], `keep.rs`), through jobs of that thread. The input of a hook, and a
+//! body of telemetry, go to that thread as one job, and the hub gives the wait for its
 //! answer ([`Served::Waits`]), which the socket waits for outside the lock of the hub: so the hooks
 //! in flight share one commit. The answer of a hook decides nothing, as the skeleton runs no rule,
 //! so its job asks only that what it wrote be written (`keep.rs`): its group commits without a sync
@@ -199,7 +199,7 @@ use super::served::{
 };
 use super::stamp::{SEED_BYTES, STAMP, Sources, Stamp, StampClock, StampEntropy};
 use super::taken::Taken;
-use super::telemetry::{self, Receiver, Signal, TELEMETRY_MOST};
+use super::telemetry::{self, NotReceived, Received, Receiver, Signal, TELEMETRY_MOST};
 use super::watch::{HARNESS_PROCESS, Watched, harness_process};
 use super::{parts, ui};
 use crate::cli::hook::Dropped;
@@ -293,6 +293,9 @@ pub struct Hub<S: Store> {
     diagnostics: Diagnostics,
     /// The points that an adapter does not read that the hub said, each with its harness.
     said: Said,
+    /// The events of telemetry that an adapter does not read that the hub said, each with its
+    /// harness.
+    said_of_telemetry: Said,
     /// The credential that the paths of the daemon's own take.
     own: OwnPaths,
     /// What the files of the person say.
@@ -667,8 +670,13 @@ enum Took {
         harness: String,
         observed: Result<Box<Read>, ObserveError>,
     },
-    /// A body of telemetry, of this content type.
-    Telemetry { content_type: String },
+    /// A body of telemetry, of this content type, of the harness named: what its receiver made of
+    /// it, or why it did not read, in which case the job wrote nothing.
+    Telemetry {
+        content_type: String,
+        harness: String,
+        received: Result<Told, NotReceived>,
+    },
     /// The close of the runs whose sessions ended ([`Hub::close_runs`]).
     Closed,
     /// A pass of the writer of shadow mode ([`Hub::decide_shadow`]).
@@ -683,6 +691,13 @@ enum Took {
     /// A batch of the scheduler, with what the store answered of each of its texts
     /// ([`Hub::look_on_the_clock`]).
     Timers(Vec<Appended>),
+}
+
+/// What the receiver of a body of telemetry made of it beside its events: the readings that the
+/// adapter skipped, and what the receiver says of it.
+struct Told {
+    skipped: Vec<Skipped>,
+    said: Vec<String>,
 }
 
 /// What an adapter made of the input of a hook beside its events: the readings that it skipped, and
@@ -1125,6 +1140,7 @@ where
             entropy: parts.entropy,
             diagnostics: parts.diagnostics,
             said: Said::default(),
+            said_of_telemetry: Said::default(),
             own,
             world,
             declarations: given
@@ -1487,9 +1503,12 @@ where
         self.assets = assets;
     }
 
-    /// Takes telemetry of a harness through `receiver` beside those of `parts::receivers`.
+    /// Takes telemetry of a harness through `receiver`, in place of the receiver of
+    /// `parts::receivers` of the same harness where it names one.
     #[cfg(test)]
     pub(crate) fn receiving(&mut self, receiver: Arc<dyn Receiver>) {
+        self.receivers
+            .retain(|standing| standing.harness() != receiver.harness());
         self.receivers.push(receiver);
     }
 
@@ -2684,11 +2703,15 @@ where
     }
 
     /// Takes a body of telemetry of a harness, in the order of a route: the path, where a harness
-    /// without a receiver or a signal that it does not take is `404`; the method, `POST` alone; the
-    /// query, which telemetry does not take; the body, of at most [`TELEMETRY_MOST`] bytes; and
-    /// then what the receiver makes of it (the module doc of `telemetry.rs`). Its events go to the
-    /// ingest as the events of a hook go, with the clock and the source of randomness of the
-    /// daemon, and a keeper whose queue is full, or that stopped, answers `503` with `Retry-After`.
+    /// without a receiver or a signal that OpenTelemetry does not name is `404`; the method, `POST`
+    /// alone; the query, which telemetry does not take; the body, of at most [`TELEMETRY_MOST`]
+    /// bytes; whether the receiver takes its signal and its content type; and then what the
+    /// receiver makes of it (the module doc of `telemetry.rs`). The body goes to the writer of the
+    /// store as one job, as [`Hub::hand`] hands the input of a part: the receiver reads it over the
+    /// tree and what stands open as the writer sees them, with the clock and the source of
+    /// randomness of the daemon, and the ingest takes what it observed in the same job, filed by
+    /// the folders that declare a project as they stand when the job is handed off. A keeper whose
+    /// queue is full, or that stopped, answers `503` with `Retry-After`.
     fn telemetry(
         &mut self,
         method: &str,
@@ -2731,25 +2754,70 @@ where
             .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
             .map_or("", |(_, value)| *value)
             .to_owned();
-        let events = match receiver.receive(signal, &content_type, request.body) {
-            Ok(events) => events,
-            Err(not) => return Served::Whole(telemetry::not_received(&not)),
-        };
+        if let Err(not) = receiver.takes(signal, &content_type) {
+            return Served::Whole(telemetry::not_received(&not));
+        }
+        let body = request.body.to_vec();
+        let harness = harness.to_owned();
         let taking = Taking::of(None, &self.clock, &self.entropy);
         let declarations = Arc::clone(&self.declarations);
+        let checkouts = self.checkouts.clone();
+        let (node, person) = (self.installation.node, self.installation.person);
         let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
         let job = move |writer: &mut S, view: Viewing<S>| {
             let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
             viewed.catch_up(writer, view)?;
+            let (clock, entropy) = taking.sources();
+            let known = KnownSessions {
+                tree: &viewed.tree,
+                open: &viewed.open,
+                at: clock.now(),
+                hiding: None,
+                beside: None,
+            };
+            let cx = Cx::new(node, clock, entropy, &known).with_person(Some(person));
+            let Received { observed, said } = match receiver.receive(&body, &cx) {
+                Ok(received) => received,
+                // A body that does not read writes nothing.
+                Err(not) => {
+                    return Ok(Took::Telemetry {
+                        content_type,
+                        harness,
+                        received: Err(not),
+                    });
+                }
+            };
+            let Observed {
+                events,
+                skipped,
+                seen,
+                ..
+            } = observed;
+            let seen: Vec<SeenSession> = seen.into_iter().map(seen_of).collect();
+            // A session that starts below a checkout has the registry add the checkout before its
+            // run is filed, as for a hook (`Checkouts`).
+            let declarations = {
+                let viewed = &mut *viewed;
+                checkouts
+                    .as_deref()
+                    .and_then(|checkouts| {
+                        declared_below(checkouts, &seen, (&viewed.tree, &mut viewed.asked), node)
+                    })
+                    .unwrap_or(declarations)
+            };
             ingest
                 .take_given(
-                    events.into(),
+                    Handed { events, seen },
                     &viewed.tree,
                     writer,
                     &taking.around(declarations.as_ref()),
                 )
                 .map_err(not_taken)?;
-            Ok(Took::Telemetry { content_type })
+            Ok(Took::Telemetry {
+                content_type,
+                harness,
+                received: Ok(Told { skipped, said }),
+            })
         };
         match self.hand_off(job) {
             Ok(waiting) => Served::Waits(waiting),
@@ -3113,7 +3181,32 @@ where
             Took::Hook {
                 observed: Err(_), ..
             } => refused(ErrorCode::Internal, "The adapter did not take the hook."),
-            Took::Telemetry { content_type } => telemetry::received(&content_type),
+            Took::Telemetry {
+                received: Err(not), ..
+            } => telemetry::not_received(&not),
+            Took::Telemetry {
+                content_type,
+                harness,
+                received: Ok(told),
+            } => {
+                for line in told.said {
+                    self.diagnostics.say(line);
+                }
+                for skipped in &told.skipped {
+                    // An event that the adapter does not read is said once (the module doc of
+                    // `telemetry.rs`).
+                    if let Skipped::PointNotRead { point } = skipped
+                        && !self
+                            .said_of_telemetry
+                            .first((harness.clone(), point.clone()))
+                    {
+                        continue;
+                    }
+                    self.diagnostics
+                        .say(telemetry::skip_line(&harness, skipped));
+                }
+                telemetry::received(&content_type)
+            }
             // The close of the tick answers no request ([`Hub::closed`]), nor its ends
             // ([`Hub::lost`]).
             Took::Closed => refused(ErrorCode::Internal, "A close of runs answers no request."),

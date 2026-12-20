@@ -17,10 +17,11 @@
 //!
 //! This file is a shared path of the ownership map, by a contract change in the name of B01: a
 //! block adds the lines that name its own part or its own resource, and changes no other line. In
-//! phase 1 it names the parts of phase 1 that run in the daemon: the receiver of telemetry
-//! ([`receivers`]), the export of telemetry of block B21 (`export.rs`) and the importer of
-//! transcripts of block B13 (`import.rs`), which add their lines. The drain of the spool is no
-//! part: the server runs it on a thread of its own once it serves (`listen.rs`, The start).
+//! phase 1 it names the parts of phase 1 that run in the daemon: the receiver of the telemetry of
+//! Claude Code of block B13 ([`receivers`]), the export of telemetry of block B21 (`export.rs`) and
+//! the importer of transcripts of block B13 (`import.rs`), which add their lines. The drain of the
+//! spool is no part: the server runs it on a thread of its own once it serves (`listen.rs`, The
+//! start).
 
 use std::io;
 use std::sync::Arc;
@@ -117,7 +118,7 @@ pub fn serves() -> Vec<Box<dyn Serve>> {
 }
 
 /// The receivers of telemetry, one for each harness whose telemetry the daemon takes
-/// (`telemetry.rs`). Block B13 adds the receiver of Claude Code.
+/// (`telemetry.rs`): that of Claude Code, of block B13.
 pub fn receivers() -> Vec<Arc<dyn Receiver>> {
-    Vec::new()
+    vec![Arc::new(crate::import::telemetry::Telemetry::new())]
 }
