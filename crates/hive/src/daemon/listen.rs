@@ -158,8 +158,8 @@
 //! of the hooks taken keeps its hook from being taken twice (`taken.rs`). Where a thread holds the
 //! lock of the hub and that of the flight, it took that of the hub first (`Drain`): a file in
 //! flight leaves it as its `Flying` is dropped, which may happen under the lock of the hub, so no
-//! hand waits for the hub while it holds the flight, before it served or after, and the stop, which
-//! joins the thread of the drain, ends.
+//! hand waits for the hub while it holds the flight, before it served or after, and a stop that
+//! waits for the thread of the drain sees it end.
 //!
 //! The hook is answered once its own job and those handed ahead of it ended: what must come before
 //! it is durable, and nothing else is waited for. Where a hook handed ahead of it was not taken and
@@ -320,7 +320,12 @@
 //! then.
 //!
 //! A client with the token of `api.json` stops it too, with `POST /daemon/stop` (`paths.rs`), as
-//! `hive daemon stop` does: the stop begins once that request is answered.
+//! `hive daemon stop` does: the stop begins once that request is answered. Such a request passes
+//! the door of the stop (`StopDoor`), which the socket took from the hub at the start of the
+//! serving, and is answered there, without the lock of the hub: the port, the origins and the
+//! token of `api.json`, which are all that it judges, never change while the daemon serves. So a
+//! call that holds the hub holds no stop. Any other request on that path, as one with the
+//! credential of a page, is asked of the hub, as every other request is.
 //!
 //! The first act of every stop is the removal of `api.json`, so that a client that looks for the
 //! daemon from then on finds none, however the rest of the stop goes. Each live stream then ends
@@ -329,7 +334,8 @@
 //! ([`Bounds::grace`]), whichever comes first: a connection that is still under way then is closed
 //! unanswered. The waits of the handings ahead of the hooks that end a turn, which poll the timers
 //! of the runtime of the serving from threads outside it, end before that runtime shuts down
-//! (`Stopping`), and the handings and the drain leave the rest of the spool to the next start. It
+//! (`Stopping`), and the handings and the drain leave the rest of the spool to the next start.
+//! The drain is told to end then, and waited for within what is left of the grace alone. It
 //! stops its parts in the reverse order of their starts, ends the writer thread of the store once
 //! the jobs that wait in its queue are kept, and closes the store, so that the next opening needs
 //! no check. It then closes the file of the record of the hooks taken (`taken.rs`), which a call of
@@ -345,8 +351,12 @@
 //! handle that it took from the hub at the start of the serving (`live::Ending`), and not under the
 //! lock of the hub, which a call under way holds as long as it runs, as a read of the API over a
 //! large log may. Such a call runs on to its end on a blocking thread that the stop does not wait
-//! for. The drain is the one part of the stop that waits for the lock of the hub: a pass hands each
-//! hook under that lock, and the stop joins the drain.
+//! for. Nor does the stop wait past its grace for the drain, whose pass hands each hook under that
+//! lock: the thread of the drain says its end as it ends, the stop waits for that until the grace
+//! has passed, and goes on without it where it did not come. A hand that then has the lock of the
+//! hub hands nothing, as the daemon stops, so its hook stays in the spool, and the next start
+//! takes it (`spool.rs`). Where the serving ended before a stop began, the drain is given a grace
+//! of its own.
 
 use core::fmt;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -401,7 +411,7 @@ use super::home::{
 use super::hook_key::{self, Keys};
 use super::hub::{
     Given, HOOK_MOST, Hub, Kept as JobKept, Looking, NotWritten, Parts, Rebuild, Request, Served,
-    Waiting,
+    StopDoor, Waiting,
 };
 use super::ids;
 use super::keep::QUEUE_OF_JOBS;
@@ -1087,11 +1097,12 @@ pub fn serve_within(
         token,
         watching,
     } = started;
-    // The record of the hooks taken, which the stop closes before it lets go of the lock, and the
-    // end of the live streams, which the stop sends without the lock of the hub.
-    let (takes, ending) = {
+    // The record of the hooks taken, which the stop closes before it lets go of the lock, the end
+    // of the live streams, which the stop sends without the lock of the hub, and the door of the
+    // stop, which judges and answers a stop asked through it without that lock.
+    let (takes, ending, door_of_the_stop) = {
         let hub = hub.lock().unwrap_or_else(PoisonError::into_inner);
-        (hub.takes(), hub.ending())
+        (hub.takes(), hub.ending(), hub.door_of_the_stop())
     };
     let mut parts = match started_parts(&home, &diagnostics, port, &hub) {
         Ok(parts) => parts,
@@ -1134,6 +1145,9 @@ pub fn serve_within(
     });
     // The ticks of the drain: one waits at most, and the stop sends one more to end the thread.
     let (tick, ticks) = mpsc::sync_channel::<()>(1);
+    // The end of the thread of the drain, which it says as it ends, or as it panics, and which the
+    // stop waits for within its grace alone.
+    let (drain_ends, drain_ended) = oneshot::channel::<()>();
     let served = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -1142,7 +1156,10 @@ pub fn serve_within(
             // runtime accepts them: the drain starts once the daemon serves.
             let draining = thread::Builder::new()
                 .name("spool".to_owned())
-                .spawn(move || drain.run(&ticks));
+                .spawn(move || {
+                    drain.run(&ticks);
+                    let _ = drain_ends.send(());
+                });
             match &draining {
                 Ok(_) => {
                     runtime.spawn(drain_on_the_tick(tick.clone(), bounds.spool));
@@ -1161,15 +1178,28 @@ pub fn serve_within(
                     diagnostics.clone(),
                 ));
             }
-            let served = runtime.block_on(transport(
-                listener, hub, proof, stopped, asked, bounds, before,
+            let (served, grace) = runtime.block_on(transport(
+                listener,
+                hub,
+                proof,
+                stopped,
+                Stop {
+                    asked,
+                    door: Some(door_of_the_stop),
+                },
+                bounds,
+                before,
             ));
             // A connection still under way after the grace is dropped, not waited for. The drain
-            // ends after the hook that it hands over, and leaves the rest in the spool. A tick
-            // that waits already wakes the thread as this one does.
+            // ends after the hook that it hands over, and leaves the rest in the spool, within
+            // what is left of the grace; a drain that waits for the lock of the hub then is not
+            // waited for, and is let run on (the module doc, The stop).
+            let ended =
+                drained_within(&runtime, &stopping, &tick, drain_ended, grace, bounds.grace);
             shut_down(runtime, &stopping);
-            let _ = tick.try_send(());
-            if let Ok(draining) = draining {
+            if let Ok(draining) = draining
+                && ended
+            {
                 let _ = draining.join();
             }
             served
@@ -1189,6 +1219,34 @@ pub fn serve_within(
     let removed = remove_api_file(&home);
     let released = lock.release();
     served.and(stored).and(removed).and(released)
+}
+
+/// Tells the drain to end once the stop is set (the module doc, The stop), and says whether its
+/// thread ended within the grace. The stop ends the waits of the handings ahead of the ends first,
+/// as [`shut_down`] does. The drain, told by the stop and woken by `tick` where it waits for its
+/// tick, ends after the hook that it hands, and says so on `ended`: it is waited for on `runtime`
+/// until `grace` has passed, what is left of the grace of the stop, or a grace of `bound` where the
+/// serving ended before a stop began. A pass that waits for the lock of the hub, which a call under
+/// way may hold for minutes, so holds the stop no longer than the grace: its thread runs on, hands
+/// nothing once it has the lock, and its hook stays in the spool for the next start.
+fn drained_within(
+    runtime: &tokio::runtime::Runtime,
+    stopping: &Stopping,
+    tick: &mpsc::SyncSender<()>,
+    ended: oneshot::Receiver<()>,
+    grace: Option<Deadline>,
+    bound: Duration,
+) -> bool {
+    stopping.stop();
+    let _ = tick.try_send(());
+    runtime.block_on(async move {
+        let mut grace = grace.unwrap_or_else(|| Deadline::after(bound));
+        tokio::select! {
+            biased;
+            _ = ended => true,
+            () = &mut grace => false,
+        }
+    })
 }
 
 /// Shuts the runtime of the serving down without waiting for what is under way, once the stop is
@@ -1277,8 +1335,8 @@ fn closed(running: Running) -> io::Result<()> {
 /// a handing on a runtime that has shut down, which drops it at once, or where the hub panics. So
 /// [`Drain::hand`] takes the lock of the hub first, and no thread waits for the lock of the hub
 /// while it holds that of the flight: a drain thread cannot wait on a thread that waits on it, and
-/// the stop, which joins the drain thread, always ends. The locks of [`Drain::sessions`] and
-/// [`Drain::missed`] are held alone, and no other lock is taken under them.
+/// it ends once its pass ends. The locks of [`Drain::sessions`] and [`Drain::missed`] are held
+/// alone, and no other lock is taken under them.
 struct Drain {
     home: PathBuf,
     /// The hub, whose lock comes before that of [`Drain::flight`] where a thread holds both.
@@ -1519,8 +1577,18 @@ impl Drain {
         let bearer = format!("Bearer {}", self.token.as_str());
         let stamp = hook.stamp.text();
         let path = format!("/hooks/{}", hook.harness);
+        #[cfg(test)]
+        seam::hands(&self.home);
         // The lock of the hub first, and then that of the flight (the order of `Drain`).
         let mut hub = self.hub.lock().unwrap_or_else(PoisonError::into_inner);
+        // A hand that waited for the lock of the hub while the daemon began to stop hands nothing:
+        // the stop did not wait for it past its grace, and the store may have closed since, so
+        // its hook stays in the spool for the next start (the module doc, The stop).
+        if self.stopping.stops() {
+            #[cfg(test)]
+            seam::refuses(&self.home);
+            return Err(io::Error::other("the daemon stops"));
+        }
         let mut flight = self.flight.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(outcome) = flight.get(&hook.file) {
             return Ok(Hand::Flying(outcome.clone()));
@@ -2207,14 +2275,65 @@ fn let_go(hub: std::sync::MutexGuard<'_, Hub<SqliteStore>>) {
 
 /// The seam of the drain, for its tests: a test is told on the thread of a hand that the hand let
 /// go of the lock of the hub after it served its hook, while it still holds that of the flight
-/// ([`let_go`]).
+/// ([`let_go`]), and learns of any thread that a hand of the drain of a home is about to take the
+/// lock of the hub ([`hands`]), and that one had it only once the daemon stopped, and so handed
+/// nothing ([`refuses`]).
 #[cfg(test)]
 mod seam {
     use std::cell::RefCell;
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, PoisonError};
 
     thread_local! {
         /// What this thread is told after each hand served its hook.
         static SERVED: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    }
+
+    /// The homes of the tests whose drain began a hand, which takes the lock of the hub next. Each
+    /// test has a home of its own, so the tests that run at one moment do not meet here.
+    static HANDS: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+
+    /// The homes of the tests whose drain had a hand that took the lock of the hub once the
+    /// daemon stopped, and so handed nothing.
+    static REFUSED: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+
+    /// Says that a hand of the drain of `home` takes the lock of the hub next.
+    pub(super) fn hands(home: &Path) {
+        mark(&HANDS, home);
+    }
+
+    /// Whether a hand of the drain of `home` began, and took the lock of the hub next.
+    pub(super) fn handed(home: &Path) -> bool {
+        marked(&HANDS, home)
+    }
+
+    /// Says that a hand of the drain of `home` had the lock of the hub once the daemon stopped,
+    /// and hands nothing.
+    pub(super) fn refuses(home: &Path) {
+        mark(&REFUSED, home);
+    }
+
+    /// Whether a hand of the drain of `home` had the lock of the hub once the daemon stopped, and
+    /// handed nothing.
+    pub(super) fn refused(home: &Path) -> bool {
+        marked(&REFUSED, home)
+    }
+
+    fn mark(homes: &Mutex<Option<HashSet<PathBuf>>>, home: &Path) {
+        homes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_with(HashSet::new)
+            .insert(home.to_path_buf());
+    }
+
+    fn marked(homes: &Mutex<Option<HashSet<PathBuf>>>, home: &Path) -> bool {
+        homes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|homes| homes.contains(home))
     }
 
     /// Tells `told` on this thread after each hand served its hook.
@@ -2453,30 +2572,50 @@ pub fn stop(started: Started) -> io::Result<()> {
     removed.and(stored).and(released)
 }
 
+/// The stop as the handler knows it (the module doc, The stop): what the handler tells once it
+/// answered a stop asked through the API, and the door of the stop, which judges and answers a stop
+/// with the token of `api.json` without the lock of the hub. A handler without that door asks the
+/// hub for every stop, as the handlers of some tests do.
+#[derive(Default)]
+struct Stop {
+    /// Told once a stop asked through the API was answered.
+    asked: Arc<Notify>,
+    /// The door of the stop ([`Hub::door_of_the_stop`]).
+    door: Option<StopDoor>,
+}
+
 /// The serving: every request to the one handler, until `stopped` ends and what is under way is
-/// answered, or the grace of `bounds` has passed since.
+/// answered, or the grace of `bounds` has passed since. It gives how the serving ended, and the
+/// grace where a stop began, so that the stop waits for the drain within what is left of it alone
+/// (`shut_down`).
 async fn transport(
     listener: TcpListener,
     hub: Arc<Mutex<Hub<SqliteStore>>>,
     proof: ProofKey,
     stopped: impl Future<Output = ()> + Send + 'static,
-    asked: Arc<Notify>,
+    stop: Stop,
     bounds: Bounds,
     before: Before,
-) -> io::Result<()> {
-    listener.set_nonblocking(true)?;
-    let listener = Listening {
-        listener: tokio::net::TcpListener::from_std(listener)?,
-        bounds,
-        connections: Arc::default(),
+) -> (io::Result<()>, Option<Deadline>) {
+    let listener = match listener
+        .set_nonblocking(true)
+        .and_then(|()| tokio::net::TcpListener::from_std(listener))
+    {
+        Ok(listener) => Listening {
+            listener,
+            bounds,
+            connections: Arc::default(),
+        },
+        Err(error) => return (Err(error), None),
     };
     let proof = Arc::new(proof);
+    let stop = Arc::new(stop);
     let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
         let hub = Arc::clone(&hub);
         let proof = Arc::clone(&proof);
-        let asked = Arc::clone(&asked);
+        let stop = Arc::clone(&stop);
         let before = before.clone();
-        async move { answer(&hub, &proof, &asked, &before, request).await }
+        async move { answer(&hub, &proof, &stop, &before, request).await }
     });
     let (began, beginning) = oneshot::channel::<()>();
     let stopped = async move {
@@ -2486,17 +2625,22 @@ async fn transport(
     let serving = axum::serve(listener, app.into_make_service_with_connect_info::<Pace>())
         .with_graceful_shutdown(stopped)
         .into_future();
-    let grace = async move {
-        if beginning.await.is_ok() {
-            Deadline::after(bounds.grace).await;
-        } else {
-            std::future::pending::<()>().await;
-        }
+    tokio::pin!(serving);
+    // The grace begins with the stop. A serving that ended before, or as it began, gives no
+    // grace, and the stop then gives the drain a grace of its own.
+    let began = tokio::select! {
+        served = &mut serving => return (served, None),
+        began = beginning => began.is_ok(),
     };
-    tokio::select! {
-        served = serving => served,
-        () = grace => Ok(()),
+    if !began {
+        return (serving.await, None);
     }
+    let mut grace = Deadline::after(bounds.grace);
+    let served = tokio::select! {
+        served = &mut serving => served,
+        () = &mut grace => Ok(()),
+    };
+    (served, Some(grace))
 }
 
 /// A request as the socket took it, owned, so that the door and the hub take it on a thread of
@@ -2804,7 +2948,7 @@ where
 async fn answer<S>(
     hub: &Arc<Mutex<Hub<S>>>,
     proof: &ProofKey,
-    stopping: &Notify,
+    stop: &Stop,
     before: &Before,
     request: axum::extract::Request,
 ) -> Response
@@ -2819,7 +2963,7 @@ where
         .filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?)))
         .collect();
     let proven = proof_header(proof, &headers);
-    let mut answered = unproven(hub, stopping, before, request).await;
+    let mut answered = unproven(hub, stop, before, request).await;
     if let Some((name, value)) = proven
         && let (Ok(name), Ok(value)) = (
             HeaderName::from_bytes(name.as_bytes()),
@@ -2837,7 +2981,7 @@ where
 /// module doc, The serving).
 async fn unproven<S>(
     hub: &Arc<Mutex<Hub<S>>>,
-    stopping: &Notify,
+    stop: &Stop,
     before: &Before,
     request: axum::extract::Request,
 ) -> Response
@@ -2867,8 +3011,25 @@ where
     // does not carry (the module doc of `paths.rs`).
     let page = matches!(own, Some(Own::Page { .. }));
     let most = body_most(own.as_ref());
+    // A stop with the token of `api.json` passes the door of the stop and is answered there,
+    // without the lock of the hub, which a call under way may hold for minutes (the module doc,
+    // The stop). Any other request on its path is asked of the hub, as every other request is.
+    let stopped = stop
+        .door
+        .as_ref()
+        .filter(|_| matches!(own, Some(Own::Stop)))
+        .and_then(|door| {
+            let headers = owned.headers();
+            door.serve(&Request {
+                method: &owned.method,
+                path: &owned.path,
+                query: &owned.query,
+                headers: &headers,
+                body: &[],
+            })
+        });
     let asked = Arc::clone(&owned);
-    let admitted = on_the_hub(hub, move |hub| {
+    let door = on_the_hub(hub, move |hub| {
         let headers = asked.headers();
         let asked = Asked {
             method: &asked.method,
@@ -2889,8 +3050,14 @@ where
             }
             Err(code) => Err(code),
         }
-    })
-    .await;
+    });
+    // The door of the stop passed it as the door of the hub passes a stop: it keeps its connection
+    // until its answer, which closes it.
+    let admitted = if stopped.is_some() {
+        Some(Ok(false))
+    } else {
+        door.await
+    };
     let closes = match admitted {
         Some(Ok(closes)) => closes,
         Some(Err(ErrorCode::TokenMissing)) if page => false,
@@ -2941,7 +3108,9 @@ where
     // The handing ahead of such a hook and its serving run as a task of their own, which the
     // request awaits: a client that goes ends the request and not the task, so what was handed
     // ahead of it is answered, settled and taken out of flight once, whenever the client went.
-    let handed = if hands {
+    let handed = if let Some(stopped) = stopped {
+        Some(Handed::Served(Box::new(stopped)))
+    } else if hands {
         tokio::runtime::Handle::current()
             .spawn(serving)
             .await
@@ -2961,7 +3130,7 @@ where
                 // The stop begins once the answer is handed on: the grace of the stop lets it be
                 // written (the module doc, The stop).
                 if (200..300).contains(&answer.status) {
-                    stopping.notify_one();
+                    stop.asked.notify_one();
                 }
                 response(answer, true)
             }
@@ -4151,7 +4320,7 @@ mod tests {
             .body(Body::empty())
             .expect("a request");
         let proof = ProofKey::from_bytes([3; 32]);
-        runtime.block_on(answer(hub, &proof, &Notify::new(), &None, request))
+        runtime.block_on(answer(hub, &proof, &Stop::default(), &None, request))
     }
 
     /// The places of the streams of `hub` that are free now.
@@ -4472,7 +4641,7 @@ mod tests {
                 .expect("a request");
             let proof = ProofKey::from_bytes([3; 32]);
             let (status, body) = runtime.block_on(async {
-                let served = answer(&hub, &proof, &Notify::new(), &None, request).await;
+                let served = answer(&hub, &proof, &Stop::default(), &None, request).await;
                 let status = served.status().as_u16();
                 let body = axum::body::to_bytes(served.into_body(), usize::MAX)
                     .await
@@ -5512,7 +5681,7 @@ mod tests {
         request.extensions_mut().insert(ConnectInfo(pace.clone()));
         let asking = runtime.spawn({
             let (hub, proof) = (Arc::clone(&hub), started.proof.clone());
-            async move { answer(&hub, &proof, &Notify::new(), &None, request).await }
+            async move { answer(&hub, &proof, &Stop::default(), &None, request).await }
         });
         assert!(
             comes(|| phase(pace.now()) == Phase::Body),
@@ -6224,7 +6393,7 @@ mod tests {
             let answered = runtime.block_on(answer(
                 &hub,
                 &proof,
-                &Notify::new(),
+                &Stop::default(),
                 &before,
                 request(n, input),
             ));
@@ -6239,7 +6408,7 @@ mod tests {
                 request(6, session_end("ending")),
             );
             async move {
-                let response = answer(&hub, &proof, &Notify::new(), &before, end).await;
+                let response = answer(&hub, &proof, &Stop::default(), &before, end).await;
                 let _ = answered.send(response.status());
             }
         });
@@ -6568,7 +6737,7 @@ mod tests {
             before.clone(),
         );
         runtime.spawn(async move {
-            let response = answer(&hub, &proof, &Notify::new(), &before, request).await;
+            let response = answer(&hub, &proof, &Stop::default(), &before, request).await;
             let _ = answered.send(response.status());
         });
         answers
@@ -6988,7 +7157,7 @@ mod tests {
         let (hub, proof) = (Arc::clone(&started.hub), started.proof.clone());
         let request = hook_of(&started, &stamp_at(4), turn_end("s"));
         let client = runtime.spawn(async move {
-            answer(&hub, &proof, &Notify::new(), &before, request)
+            answer(&hub, &proof, &Stop::default(), &before, request)
                 .await
                 .status()
         });
@@ -8211,6 +8380,97 @@ mod tests {
         assert!(
             matches!(ended, Ok(Ok(()))),
             "the serving still runs {WAIT:?} after the stop, held by a call that holds the lock of the hub, where the stop ends once its grace of {SHORT:?} has passed (the module doc, The stop): {ended:?}"
+        );
+        assert!(
+            !home.folder().join(API_FILE).exists(),
+            "api.json is removed at the stop"
+        );
+    }
+
+    /// A pass of the drain that waits for the lock of the hub, which a call under way holds, holds
+    /// the stop no longer than its grace: the stop waits for the drain within the grace alone, and
+    /// the hook that the pass did not hand stays in the spool for the next start.
+    #[test]
+    fn a_pass_that_waits_for_the_hub_holds_the_stop_no_longer_than_the_grace() {
+        let home = TestHome::new("pass-held").expect("a home of the test");
+        let started = started(&home);
+        let hub = Arc::clone(&started.hub);
+        let (stop, served) = serving_within(
+            started,
+            Bounds {
+                grace: SHORT,
+                spool: TICK,
+                ..Bounds::DAEMON
+            },
+        );
+        taken(&home);
+        // The test holds the lock of the hub, as a call on the hub that runs long holds it, and a
+        // hook comes to the spool, which the next pass hands under that lock.
+        let held = hub.lock().unwrap_or_else(PoisonError::into_inner);
+        let kept = spool::keep(
+            home.folder(),
+            "claude-code",
+            &stamp_of(1),
+            session_start("held").as_bytes(),
+            &spool::BOUND,
+        );
+        assert!(matches!(kept, Ok(spool::Kept::File(_))), "{kept:?}");
+        assert!(
+            comes(|| seam::handed(home.folder())),
+            "no pass of the drain handed the hook of the spool within {WAIT:?}"
+        );
+        let _ = stop.send(());
+        let ended = served.recv_timeout(WAIT);
+        drop(held);
+        assert!(
+            matches!(ended, Ok(Ok(()))),
+            "the serving still runs {WAIT:?} after the stop, held by a pass of the drain that waits for the lock of the hub, where the stop waits for the drain within its grace of {SHORT:?} alone (the module doc, The stop): {ended:?}"
+        );
+        // The pass that waited has the lock now, after the stop, and hands nothing.
+        assert!(
+            comes(|| seam::refused(home.folder())),
+            "the pass that had the lock of the hub only after the stop handed its hook within {WAIT:?}, where it hands nothing once the daemon stops (the module doc, The stop)"
+        );
+        let left = spool::waiting(home.folder()).map(|hooks| hooks.len());
+        assert_eq!(
+            left.ok(),
+            Some(1),
+            "the hook that the pass did not hand stays in the spool for the next start"
+        );
+    }
+
+    /// A stop asked through the API while a call holds the lock of the hub is answered, and ends
+    /// the daemon within its grace: the door of the stop judges and answers it without that lock,
+    /// so `hive daemon stop` stops a daemon whose hub a long read holds.
+    #[test]
+    fn a_stop_asked_while_a_call_holds_the_hub_is_answered_and_ends_the_daemon() {
+        let home = TestHome::new("stop-held").expect("a home of the test");
+        let started = started(&home);
+        let hub = Arc::clone(&started.hub);
+        let (never, served) = serving_within(
+            started,
+            Bounds {
+                grace: SHORT,
+                ..Bounds::DAEMON
+            },
+        );
+        taken(&home);
+        let client = Client::find(home.folder()).expect("the client finds the daemon");
+        // The test holds the lock of the hub through the stop, as a call on the hub that runs
+        // long holds it, a read of the API over the log of a busy week among them.
+        let held = hub.lock().unwrap_or_else(PoisonError::into_inner);
+        let asked = client.ask("POST", crate::daemon::paths::STOP, b"", WAIT);
+        let ended = served.recv_timeout(WAIT);
+        drop(held);
+        drop(never);
+        assert!(
+            matches!(&asked, Ok(answered) if answered.status == 202),
+            "the stop is answered `202` while a call holds the lock of the hub: {:?}",
+            asked.map(|answered| answered.status)
+        );
+        assert!(
+            matches!(ended, Ok(Ok(()))),
+            "the serving still runs {WAIT:?} after a stop asked through the API while a call holds the lock of the hub, where the stop ends once its grace of {SHORT:?} has passed (the module doc, The stop): {ended:?}"
         );
         assert!(
             !home.folder().join(API_FILE).exists(),
