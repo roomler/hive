@@ -1,0 +1,1125 @@
+//! The fold in the hub: a group of runs that ended past the hold leaves the projections, and its
+//! answers stand as rows of the store (`hive_store::log::fold`), as the view code of the server
+//! makes them (`hive_api::server::rows::of_group`).
+//!
+//! - **The start** takes the log through `Followers::rebuild_folded` while the hub still writes its
+//!   store itself, so that the start holds what stood at each point of the log and never every
+//!   group, and keeps the rows of its mark that still hold.
+//! - **The fold** runs on the tick of the ends, and after a kept job once the clock of the hub
+//!   moved an hour since the last fold ([`Folding::due`]), a step at a time (T144, T176). A round of
+//!   steps starts with the search for the groups that ended, once, by a job of the writer over its
+//!   own tree and off the lock of the hub ([`Hub::find_ended`]). Each step is one hold of the hub
+//!   (`Followers::fold_given`) that takes whole rests with the parts of their group from the front
+//!   of the search, reads again from each group alone whether it still ended (`Tree::ended_of`),
+//!   and folds them until [`STEP`] groups or [`STEP_MS`] of work, their rows made from one
+//!   reading of memory for the step ([`Making`]), which the uses of each agent read too. That
+//!   reading takes the runs and the sessions of the step's groups alone, so that a step costs
+//!   what its groups hold and not what memory holds: read over the whole of memory it was some 95
+//!   percent of a step at the soak's scale, and a step past [`STEP_MS`] folded one group.
+//!   The tick waits for the job of a step outside the lock of the hub before it
+//!   takes the next, so that the hooks go between two steps. It asks the jobs of
+//!   the scheduler what they say of each group before the group leaves the projections
+//!   (`Scheduler::folding`), and says each line once, once its group folded. The hub hands the rows
+//!   of a step to the writer of the store as one job, so that the rows have one writer. The job
+//!   asks only that its rows be written, as the job of a hook does, and no sync of the journal: the
+//!   rows are a projection of the log, which a start makes again where a loss of power took them
+//!   (`Followers::rebuild_folded`), and a job that asked for a sync made the writer sync the disk
+//!   for the whole group of hooks that it committed with. Until the
+//!   writer keeps them they wait in memory, and every read and the net of the catch up read them
+//!   with the rows of the store as one ([`Joined`]), so that no answer misses a group between the
+//!   fold and the commit. A write that is not kept, or that the store refuses, waits and is handed
+//!   again at the next fold, and a group that a job before it brought back is not written.
+//! - **Parts** fold only in the fold in which the rest of their group folds ([`Wholes`]), whose
+//!   rows are made before its parts leave memory, since cost and time keep nothing of what a folded
+//!   part leaves to a run and an agent that stand. The start, which does not know the groups of
+//!   the fold, leaves a part and a rest with a part to the first tick. A group that comes back
+//!   brings its parts back with it ([`with_parts`]).
+//! - **The writer's tree** forgets each group that the job wrote, where it still ended before the
+//!   hold as the writer sees it. Every job that writes events goes through one door back
+//!   ([`Back::door`]): the job of a hook, of telemetry and of an import alike. Where its events
+//!   name a run, an agent, a session or a harness id that the writer's tree does not hold, which
+//!   the projections hold or the rows find folded, it brings the group back into the projections
+//!   (`Followers::back`), removes its rows in the same job, takes the tree alone again from the
+//!   projections and observes the input again, so that the ingest files it as it would have before
+//!   the fold and writes no second start. What stands open and the ledger of shadow mode forget no
+//!   group, so a bring-back copies neither. The hub keeps the keys of the folded groups, read at
+//!   the start, added to at each fold and taken from at each bring-back ([`Joined::know`]), so the
+//!   door and the net of the catch up read the store only for a key that a folded group holds,
+//!   and a hook of a session that never folded reads none (T144).
+//! - **What comes back.** The catch up goes through `Followers::catch_up_folded`: the rows of each
+//!   group that its net brings back, or that a rebuild of the parted projections brings back from
+//!   the whole log, are removed by jobs of the writer, at most [`UNFOLD`] groups a job, and the
+//!   rows that wait for the writer go at once.
+//! - **The mark** is that of the version of the build, the price table, the zone, the version of
+//!   each projection and the kinds of the build. A rebuild apart, by a new price table or where a
+//!   fold of the log failed, takes the whole log without folding, as before, and the next fold
+//!   writes the groups that ended under the mark of its table.
+
+use core::cmp::Ordering;
+use core::num::NonZeroUsize;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+
+use hive_api::server::read::{Unmade, World};
+use hive_api::server::rows::{FORMAT, Making, Named, SESSIONS, of_group};
+use hive_core::clock::Clock;
+use hive_core::event::Event;
+use hive_core::id::{AgentId, NodeId, RunId};
+use hive_core::spine::Project;
+use hive_core::time::{Duration, Timestamp};
+use hive_orch::timers::book::Book;
+use hive_store::contract::{Reader, Store, StoreError};
+use hive_store::log::fold::{
+    EVERY_MS, Folded, FoldedAt, FoldedRead, FoldedWrite, Folding, Group, Key, Mark, MemoryFolds,
+    Narrow, Order, Parted as _, Row,
+};
+use hive_store::log::follow::Followers;
+use hive_store::projections::cost::Cost;
+use hive_store::projections::tree::Tree;
+use sha2::{Digest as _, Sha256};
+
+use super::{Given, Hub, Parts, Took, Viewed, Viewing, Waiting, lock, projected};
+use crate::daemon::taken::HOLD_MS;
+
+/// The most groups whose rows one job of the writer removes, so that a rebuild that brings back
+/// many holds the writer for a bounded time at each.
+pub(super) const UNFOLD: usize = 256;
+
+/// The most groups that one step of the fold folds, a rest taken whole with the parts of its group
+/// (T144, T176): a fold is a step at a time, each one hold of the hub, and the hooks go between
+/// two steps ([`Hub::fold_ended`]).
+pub(super) const STEP: usize = 32;
+
+/// The most work of one step of the fold, in milliseconds on the clock of the hub: a step takes no
+/// further rest once the rows that it made took this long (T144's bar).
+pub(super) const STEP_MS: i64 = 50;
+
+/// The rows of the writer of a store that keeps them.
+pub(super) type RowsOf<S> = fn(&mut S) -> &mut dyn FoldedWrite;
+
+/// The writer of a store that keeps the rows, as its rows.
+pub(super) fn rows_of<S: FoldedWrite>(store: &mut S) -> &mut dyn FoldedWrite {
+    store
+}
+
+/// The fold of a hub whose store keeps the answer rows (`Hub::folding`).
+pub(super) struct Fold<S> {
+    /// The mark of the rows that the hub writes and reads.
+    pub(super) mark: Mark,
+    /// The hold of a day and the step of a batch, on the clock of the hub.
+    pub(super) folding: Folding,
+    /// The rows of the writer of the store.
+    pub(super) rows_of: RowsOf<S>,
+    /// The rows of the store with those that wait for the writer.
+    pub(super) joined: Arc<Joined>,
+    /// Whether the last step left groups that ended past the hold to the next step.
+    pub(super) more: bool,
+    /// The groups whose rows failed in a step of this round of steps, which its later steps leave
+    /// to the next round.
+    failed: BTreeSet<RunId>,
+    /// The search for the groups that ended, once a round of steps ([`Hub::find_ended`]).
+    search: Arc<Mutex<Search>>,
+}
+
+/// Where the search of a round of steps of the fold stands: the groups that
+/// ended are found once a round, by a job of the writer over its own tree and off the lock of the
+/// hub, and each step reads again whether the groups that it takes still ended
+/// (`Tree::ended_of`), at the cost of those groups and not of memory.
+#[derive(Default)]
+enum Search {
+    /// No round of steps stands.
+    #[default]
+    Idle,
+    /// The job of the search is handed and has not given its groups yet.
+    Asked,
+    /// The runs that name the groups found ended, but for their parts, which come with them: those
+    /// that the steps of this round have not taken yet, in their order.
+    Found(VecDeque<RunId>),
+}
+
+impl<S> Fold<S> {
+    /// The fold of a hub over `followers`, reading the rows of its store through `store`.
+    pub(super) fn new(
+        followers: &Followers,
+        zone: &str,
+        rows_of: RowsOf<S>,
+        store: Box<dyn FoldedRead + Send + Sync>,
+    ) -> Self {
+        let millis = |ms: i64| {
+            Duration::from_millis(u64::try_from(ms).unwrap_or(u64::MAX))
+                .unwrap_or_else(|_| unreachable!("an hour and a day are durations"))
+        };
+        let every = i64::try_from(EVERY_MS).unwrap_or(i64::MAX);
+        Self {
+            mark: mark_of(followers, zone),
+            folding: Folding::new(millis(HOLD_MS), millis(every)),
+            rows_of,
+            joined: Arc::new(Joined {
+                store,
+                held: Mutex::default(),
+                known: Mutex::default(),
+            }),
+            more: false,
+            failed: BTreeSet::new(),
+            search: Arc::default(),
+        }
+    }
+}
+
+/// The mark of the rows that projections write: the version of the build and the time that it
+/// was built at, where the build states one, with the format of the rows (`rows::FORMAT`), the
+/// price table of cost, the zone, the version of each projection, and the SHA-256 of the schema of
+/// the events, which names each kind and its version.
+pub(super) fn mark_of(followers: &Followers, zone: &str) -> Mark {
+    let build = format!(
+        "{} {} rows {FORMAT}",
+        env!("CARGO_PKG_VERSION"),
+        option_env!("HIVE_BUILT_AT").unwrap_or_default()
+    );
+    mark_built(followers, zone, &build)
+}
+
+/// [`mark_of`] for the build that `build` names, as a test names a build of an earlier format of
+/// the rows.
+pub(super) fn mark_built(followers: &Followers, zone: &str, build: &str) -> Mark {
+    static KINDS: OnceLock<[u8; 32]> = OnceLock::new();
+    let kinds = KINDS.get_or_init(|| {
+        Sha256::digest(hive_core::schema::event().as_value().to_string().as_bytes()).into()
+    });
+    let prices = followers
+        .get::<Cost>()
+        .and_then(|cost| serde_json::to_string(cost.prices()).ok())
+        .unwrap_or_default();
+    Mark::of(build, &prices, zone, &followers.versions(), kinds)
+}
+
+/// The rows of the store as its readers see them, with the rows that the hub handed to the writer
+/// and that it has not kept yet, read as one: a row that waits stands in place of a row of the
+/// store under its key.
+pub(super) struct Joined {
+    store: Box<dyn FoldedRead + Send + Sync>,
+    held: Mutex<Held>,
+    /// The groups whose rows hold each key but that of an event, under any mark, once the start
+    /// read them ([`Joined::know`]): a key that it does not hold finds no row of the store, so the
+    /// door and the net of the catch up read no store for an event of a session, an agent or a
+    /// run that never folded. `None` until the start read them, and where it could not, and every
+    /// key reads the store.
+    known: Mutex<Option<BTreeMap<Key, BTreeSet<RunId>>>>,
+}
+
+/// The rows that wait for the writer, and those of them to hand again at the next fold.
+#[derive(Default)]
+struct Held {
+    rows: MemoryFolds,
+    again: Vec<Folded>,
+}
+
+impl Joined {
+    /// The rows that wait, under their lock, which no other lock is taken under.
+    fn held(&self) -> MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The writes that were not kept, to hand again.
+    fn again(&self) -> Vec<Folded> {
+        core::mem::take(&mut self.held().again)
+    }
+
+    /// Takes what the writer did with `handed`: the groups `written` are in the store, and the
+    /// others wait, to be handed again, but for those brought back meanwhile.
+    fn settled(&self, mark: &Mark, written: &[RunId], handed: &[Folded]) {
+        let mut held = self.held();
+        let _ = held.rows.unfold_under(mark, written);
+        for folded in handed {
+            let run = folded.group.run;
+            let waits = matches!(held.rows.group_under(mark, run), Ok(Some(_)));
+            if !written.contains(&run) && waits {
+                held.again.push(folded.clone());
+            }
+        }
+    }
+
+    /// Whether the rows of the group of `run` still wait for the writer under `mark`: a group that
+    /// a bring-back took back waits no more.
+    fn waits(&self, mark: &Mark, run: RunId) -> bool {
+        matches!(self.held().rows.group_under(mark, run), Ok(Some(_)))
+    }
+
+    /// Lets go of the rows that wait of groups that stand in memory again: the reads and the net
+    /// take those groups from memory, and a write of them that a job still holds is not made
+    /// ([`Joined::waits`]).
+    fn let_go(&self, runs: &[RunId]) {
+        let mut held = self.held();
+        let _ = held.rows.unfold(runs);
+        held.again
+            .retain(|folded| !runs.contains(&folded.group.run));
+    }
+
+    /// Lets go of the keys of groups whose rows are gone from the store under every mark, once the
+    /// job that removed them is kept: until then a key of such a group reads
+    /// the store, which finds the rows that stayed where the job was refused or failed, so that the
+    /// door brings the group into the writer's tree before a late event of it is taken. A key kept
+    /// too long costs a read of the store; a key let go too soon would cost a second start.
+    fn forget(&self, runs: &[RunId]) {
+        if let Some(known) = self.known().as_mut() {
+            known.retain(|_, groups| {
+                groups.retain(|run| !runs.contains(run));
+                !groups.is_empty()
+            });
+        }
+    }
+
+    /// The keys of the folded groups, under their lock, which no other lock is taken under.
+    fn known(&self) -> MutexGuard<'_, Option<BTreeMap<Key, BTreeSet<RunId>>>> {
+        self.known.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Adds the keys of `folded`, as their rows are handed to the writer.
+    fn knows(&self, folded: &[Folded]) {
+        if let Some(known) = self.known().as_mut() {
+            for folded in folded {
+                add_keys(known, &folded.group);
+            }
+        }
+    }
+
+    /// Reads the keys of every folded group, of the store and of the rows that wait, under every
+    /// mark: once, at the start, after the rebuild that folds as it goes wrote its rows, and before
+    /// the hub serves. From then on a key that no folded group holds reads no store.
+    ///
+    /// # Errors
+    ///
+    /// Where the store fails, and every key reads the store, as before.
+    pub(super) fn know(&self) -> Result<(), StoreError> {
+        let mut known = BTreeMap::new();
+        for at in self.store.folded()? {
+            if let Some(group) = self.store.group_under(&at.mark, at.group)? {
+                add_keys(&mut known, &group);
+            }
+        }
+        {
+            let held = self.held();
+            for at in held.rows.folded()? {
+                if let Some(group) = held.rows.group_under(&at.mark, at.group)? {
+                    add_keys(&mut known, &group);
+                }
+            }
+        }
+        *self.known() = Some(known);
+        Ok(())
+    }
+
+    /// Whether a row of the store may hold `key`: a key of an event always may, as may every key
+    /// until the start read the keys.
+    fn may_hold(&self, key: &Key) -> bool {
+        match (key, self.known().as_ref()) {
+            (Key::Event(_), _) | (_, None) => true,
+            (key, Some(known)) => known.contains_key(key),
+        }
+    }
+}
+
+/// Adds each key of `group` but that of an event, as a key of the group.
+fn add_keys(known: &mut BTreeMap<Key, BTreeSet<RunId>>, group: &Group) {
+    for key in group.keys() {
+        if !matches!(key, Key::Event(_)) {
+            known.entry(key).or_default().insert(group.run);
+        }
+    }
+}
+
+/// The places of two rows in the order of a list.
+fn ordered(order: Order, one: &Row, other: &Row) -> Ordering {
+    if order.after(one.place, other.place) {
+        Ordering::Greater
+    } else if order.after(other.place, one.place) {
+        Ordering::Less
+    } else {
+        Ordering::Equal
+    }
+}
+
+/// Where groups are folded, each group of a mark once, the first given first, in the order of the
+/// mark and the run.
+fn each_once(mut found: Vec<FoldedAt>) -> Vec<FoldedAt> {
+    let mut seen = BTreeSet::new();
+    found.retain(|at| seen.insert((at.mark, at.group)));
+    found.sort_by_key(|at| (at.mark, at.group));
+    found
+}
+
+impl FoldedRead for Joined {
+    fn page(
+        &self,
+        mark: &Mark,
+        family: &str,
+        order: Order,
+        after: Option<hive_store::log::fold::Place>,
+        narrow: &Narrow,
+        limit: NonZeroUsize,
+    ) -> Result<Vec<Row>, StoreError> {
+        let held = self.held();
+        let mut rows = held.rows.page(mark, family, order, after, narrow, limit)?;
+        let more = limit.saturating_add(rows.len());
+        for row in self.store.page(mark, family, order, after, narrow, more)? {
+            if held.rows.row(mark, family, &row.key)?.is_none() {
+                rows.push(row);
+            }
+        }
+        rows.sort_by(|one, other| ordered(order, one, other));
+        rows.truncate(limit.get());
+        Ok(rows)
+    }
+
+    fn row(&self, mark: &Mark, family: &str, key: &str) -> Result<Option<Row>, StoreError> {
+        match self.held().rows.row(mark, family, key)? {
+            Some(row) => Ok(Some(row)),
+            None => self.store.row(mark, family, key),
+        }
+    }
+
+    fn found(&self, key: &Key) -> Result<Vec<FoldedAt>, StoreError> {
+        let mut found = self.held().rows.found(key)?;
+        if self.may_hold(key) {
+            found.extend(self.store.found(key)?);
+        }
+        Ok(each_once(found))
+    }
+
+    fn group(&self, run: RunId) -> Result<Option<Group>, StoreError> {
+        match self.held().rows.group(run)? {
+            Some(group) => Ok(Some(group)),
+            None => self.store.group(run),
+        }
+    }
+
+    fn group_under(&self, mark: &Mark, run: RunId) -> Result<Option<Group>, StoreError> {
+        match self.held().rows.group_under(mark, run)? {
+            Some(group) => Ok(Some(group)),
+            None => self.store.group_under(mark, run),
+        }
+    }
+
+    fn folded(&self) -> Result<Vec<FoldedAt>, StoreError> {
+        let mut found = self.held().rows.folded()?;
+        found.extend(self.store.folded()?);
+        Ok(each_once(found))
+    }
+}
+
+/// The rows of a fold of the hub, as `Followers::fold` writes them: they wait in the rows that
+/// [`Joined`] reads, which refuse what the store refuses of them, and are handed to the writer
+/// after the fold.
+struct Handed<'a> {
+    joined: &'a Joined,
+    folded: Vec<Folded>,
+}
+
+impl FoldedRead for Handed<'_> {
+    fn page(
+        &self,
+        mark: &Mark,
+        family: &str,
+        order: Order,
+        after: Option<hive_store::log::fold::Place>,
+        narrow: &Narrow,
+        limit: NonZeroUsize,
+    ) -> Result<Vec<Row>, StoreError> {
+        self.joined.page(mark, family, order, after, narrow, limit)
+    }
+
+    fn row(&self, mark: &Mark, family: &str, key: &str) -> Result<Option<Row>, StoreError> {
+        self.joined.row(mark, family, key)
+    }
+
+    fn found(&self, key: &Key) -> Result<Vec<FoldedAt>, StoreError> {
+        self.joined.found(key)
+    }
+
+    fn group(&self, run: RunId) -> Result<Option<Group>, StoreError> {
+        self.joined.group(run)
+    }
+
+    fn group_under(&self, mark: &Mark, run: RunId) -> Result<Option<Group>, StoreError> {
+        self.joined.group_under(mark, run)
+    }
+
+    fn folded(&self) -> Result<Vec<FoldedAt>, StoreError> {
+        self.joined.folded()
+    }
+}
+
+/// What the fold of the hub does not do: it removes no row, as only the writer does.
+fn removes_none() -> StoreError {
+    StoreError::new("the fold of the hub removes no rows: the writer of the store does")
+}
+
+impl FoldedWrite for Handed<'_> {
+    fn fold(&mut self, folded: &[Folded]) -> Result<(), StoreError> {
+        self.joined.held().rows.fold(folded)?;
+        self.joined.knows(folded);
+        self.folded.extend_from_slice(folded);
+        Ok(())
+    }
+
+    fn unfold(&mut self, _: &[RunId]) -> Result<(), StoreError> {
+        Err(removes_none())
+    }
+
+    fn unfold_under(&mut self, _: &Mark, _: &[RunId]) -> Result<(), StoreError> {
+        Err(removes_none())
+    }
+
+    fn drop_mark(&mut self, _: &Mark) -> Result<(), StoreError> {
+        Err(removes_none())
+    }
+}
+
+/// The agent that a group is a part of, where it is one: the agent of a session of the group that
+/// the group does not hold (`Tree::ended`).
+fn part_of(tree: &Tree, group: &Group) -> Option<AgentId> {
+    group.sessions.iter().find_map(|session| {
+        tree.run_and_agent(*session)
+            .map(|(_, agent)| agent)
+            .filter(|agent| !group.agents.contains(agent))
+    })
+}
+
+/// What a fold folds of a group whose sessions part: a part folds only in the fold in which the
+/// rest of its group folds, whose rows are made before its parts leave memory, so that the
+/// figures of a run and of an agent never lose a part that folded while they stand (the module
+/// doc). Where the fold does not know its groups, as at the start, a part and a rest whose
+/// agents hold a session outside it wait for the next fold.
+#[derive(Default)]
+pub(super) struct Wholes {
+    /// The groups of the fold, as the projections give them, where it knows them.
+    ended: Vec<Group>,
+    /// The rows of each rest made before its parts left memory, by the run that names it.
+    made: BTreeMap<RunId, Vec<Row>>,
+    /// The groups that wait for the rest of their group, which the fold does not say.
+    pub(super) waits: BTreeSet<RunId>,
+}
+
+impl Wholes {
+    /// The groups of a fold, as `Followers::ended` gives them.
+    pub(super) fn of(ended: Vec<Group>) -> Self {
+        Self {
+            ended,
+            ..Self::default()
+        }
+    }
+
+    /// Whether the agents of a rest hold no session outside it and the groups of the fold.
+    fn whole(&self, tree: &Tree, rest: &Group) -> bool {
+        rest.agents.iter().all(|agent| {
+            tree.sessions(*agent).iter().all(|session| {
+                rest.sessions.contains(&session.id)
+                    || self
+                        .ended
+                        .iter()
+                        .any(|part| part.sessions.contains(&session.id))
+            })
+        })
+    }
+
+    /// The rest of the group of `group` among the groups of the fold, the group itself where it is
+    /// no part, or `None` where the rest is not among them or its agents hold a session outside it
+    /// and the groups of the fold: the group then waits.
+    fn rest<'g>(&'g self, tree: &Tree, group: &'g Group) -> Option<&'g Group> {
+        let rest = match part_of(tree, group) {
+            Some(agent) => self
+                .ended
+                .iter()
+                .find(|rest| rest.agents.contains(&agent) && part_of(tree, rest).is_none())?,
+            None => group,
+        };
+        self.whole(tree, rest).then_some(rest)
+    }
+
+    /// The rows of a group as the fold writes them ([`answers`]), or an error where it waits for
+    /// the rest of its group.
+    pub(super) fn answers(
+        &mut self,
+        followers: &Followers,
+        group: &Group,
+        world: (&[Project], &World, NodeId, Timestamp),
+    ) -> Result<Vec<Row>, StoreError> {
+        let tree = super::tree_of(followers);
+        let Some(rest) = self.rest(tree, group).cloned() else {
+            self.waits.insert(group.run);
+            return Err(StoreError::new(
+                "a part folds in the fold of the rest of its group",
+            ));
+        };
+        if let Entry::Vacant(made) = self.made.entry(rest.run) {
+            made.insert(answers(followers, &rest, world)?);
+        }
+        match self.made.remove(&group.run) {
+            Some(rows) => Ok(rows),
+            None => answers(followers, group, world),
+        }
+    }
+}
+
+/// The rows of one step of a fold ([`Hub::fold_ended`]), made from one reading of memory.
+#[derive(Default)]
+struct Step {
+    /// The rows of each group of the step, or why they were not made.
+    made: BTreeMap<RunId, Result<Vec<Row>, StoreError>>,
+    /// The groups whose rows were made, in their order: a part before the rest that it is of.
+    groups: Vec<Group>,
+    /// The runs that name the groups taken off the search and left to the next step, as the work
+    /// of the step passed its bound, in their order.
+    left: Vec<RunId>,
+}
+
+impl Step {
+    /// The step of the groups found ended (`found`, [`Search::Found`]): from its front, the group
+    /// that each run names, read again from the tree as it stands (`Tree::ended_of`), each rest
+    /// that is whole with its parts ([`Wholes`]), until [`STEP`] groups, a rest and its parts
+    /// taken whole and at least one rest a step. A run whose group no longer ended, or that waits
+    /// for the rest of its group, or of which a group failed in this round, leaves the search. The
+    /// rows are made from one reading of memory for the step ([`Making`]), a rest at a time, and
+    /// no further rest is made once [`STEP_MS`] passed on `clock` since `started`: the rests
+    /// not made go back to the front of the search.
+    fn of(
+        followers: &Followers,
+        (found, before, failed): (&mut VecDeque<RunId>, Timestamp, &BTreeSet<RunId>),
+        (projects, world, here, at): (&[Project], &World, NodeId, Timestamp),
+        (clock, started): (&dyn Clock, Timestamp),
+    ) -> Self {
+        let tree = super::tree_of(followers);
+        let mut units: Vec<(RunId, Vec<Group>)> = Vec::new();
+        let mut taken = 0;
+        let mut seen: BTreeSet<RunId> = BTreeSet::new();
+        while let Some(run) = found.front().copied() {
+            let wholes = Wholes::of(tree.ended_of(run, before));
+            let unit: Vec<Group> = (wholes.ended.iter())
+                .filter(|group| wholes.rest(tree, group).is_some())
+                .cloned()
+                .collect();
+            if taken > 0 && taken + unit.len() > STEP {
+                break;
+            }
+            found.pop_front();
+            // Two runs of the search may name one group once events joined their groups.
+            let skips = |group: &Group| failed.contains(&group.run) || seen.contains(&group.run);
+            if unit.is_empty() || unit.iter().any(skips) {
+                continue;
+            }
+            seen.extend(unit.iter().map(|group| group.run));
+            taken += unit.len();
+            units.push((run, unit));
+        }
+        // A step with nothing to fold reads nothing of memory.
+        if units.is_empty() {
+            return Self::default();
+        }
+        let all: Vec<Group> = units.iter().flat_map(|(_, unit)| unit.clone()).collect();
+        let state = projected(followers, projects, world, here, at, &Unmade);
+        let making = Making::of(&state, &all);
+        let mut step = Self::default();
+        for (run, unit) in units {
+            if !step.groups.is_empty()
+                && clock.now().unix_millis() - started.unix_millis() >= STEP_MS
+            {
+                step.left.push(run);
+                continue;
+            }
+            for group in unit {
+                step.made.insert(group.run, making.rows(&group));
+                step.groups.push(group);
+            }
+        }
+        step
+    }
+}
+
+/// The rows of a group as the fold writes them, from the projections that hold it, in the world
+/// of the hub at `at`.
+pub(super) fn answers(
+    followers: &Followers,
+    group: &Group,
+    (projects, world, here, at): (&[Project], &World, NodeId, Timestamp),
+) -> Result<Vec<Row>, StoreError> {
+    of_group(
+        &projected(followers, projects, world, here, at, &Unmade),
+        group,
+    )
+}
+
+impl<S> Hub<S>
+where
+    S: Store + FoldedWrite + 'static,
+    S::Reader: Reader + FoldedRead + Send + Sync + 'static,
+{
+    /// [`Hub::with`], over a store that keeps the answer rows, which the daemon makes: the start
+    /// takes the log through the rebuild that folds as it goes, and the projections fold the groups
+    /// that ended past the hold (the module doc of `fold.rs`).
+    pub fn folding(parts: Parts<S>, given: Given) -> Self {
+        let read = Box::new(parts.store.reader());
+        Self::folding_by(parts, given, rows_of::<S>, read)
+    }
+}
+
+impl<S: Store + 'static> Hub<S>
+where
+    S::Reader: Reader + Send + Sync,
+{
+    /// Folds a step of the groups that ended past the hold, as the tick of the ends asks, and a kept
+    /// job once the clock of the hub moved an hour since the last fold (the module doc of
+    /// `fold.rs`): whole rests with the parts of their group, in the order of the search of the
+    /// round ([`Hub::find_ended`]), until [`STEP`] groups or [`STEP_MS`] of work, their rows
+    /// made from one reading of memory ([`Making`]), in one hold of the hub. It says each line that
+    /// the jobs of the scheduler say of a group that folded once, and why a group did not fold,
+    /// keeps whether groups are left to the next step ([`Hub::folds_more`]), and gives the wait for
+    /// the job of the writer that writes the rows, or `None` where no rows wait or the hub does not
+    /// fold. Where no round stands, it starts one with the search, and gives the wait for its job
+    /// with more to fold where the writer has not made it yet.
+    pub fn fold_ended(&mut self) -> Option<Waiting> {
+        let search = Arc::clone(&self.fold.as_ref()?.search);
+        let idle = matches!(*lock(&search), Search::Idle);
+        if idle && let Some(waiting) = self.find_ended() {
+            // Where the hub writes its store itself, the search is made already.
+            let asked = matches!(*lock(&search), Search::Asked);
+            if asked {
+                let fold = self.fold.as_mut()?;
+                fold.more = true;
+                return Some(waiting);
+            }
+        }
+        // Read under one hold of the lock, which the job of the search takes to keep what it found.
+        let taken = {
+            let mut state = lock(&search);
+            match core::mem::take(&mut *state) {
+                Search::Found(found) => Some(found),
+                Search::Asked => {
+                    *state = Search::Asked;
+                    None
+                }
+                Search::Idle => {
+                    drop(state);
+                    let fold = self.fold.as_mut()?;
+                    fold.more = false;
+                    return None;
+                }
+            }
+        };
+        let Some(mut found) = taken else {
+            // The search of the round is with the writer still, handed by a step whose wait was
+            // let go, as the catch up lets it go: a job that does nothing, behind the search in
+            // the queue of the writer, is the wait for it. A writer that refuses it leaves the
+            // round to the next tick.
+            let waiting = (self.hand_off_settled(
+                |_, _| Ok(Took::Folded),
+                |_| {},
+                hive_store::sqlite::Durability::Written,
+            ))
+            .ok();
+            let fold = self.fold.as_mut()?;
+            fold.more = waiting.is_some();
+            return waiting;
+        };
+        let fold = self.fold.as_mut()?;
+        let joined = Arc::clone(&fold.joined);
+        let mark = fold.mark;
+        let mut handed = Handed {
+            joined: &joined,
+            folded: joined.again(),
+        };
+        let clock = Arc::clone(&self.clock);
+        let started = clock.now();
+        let world = (
+            self.projects.as_slice(),
+            &self.world,
+            self.installation.node,
+            started,
+        );
+        let scheduler = self.scheduling.as_ref().map(|on| &on.scheduler);
+        let mut lines: Vec<(RunId, Vec<String>)> = Vec::new();
+        let mut followers = lock(&self.followers);
+        let before = fold.folding.before(clock.as_ref());
+        let mut step = Step::of(
+            &followers,
+            (&mut found, before, &fold.failed),
+            world,
+            (clock.as_ref(), started),
+        );
+        for run in step.left.iter().rev() {
+            found.push_front(*run);
+        }
+        let tried: BTreeSet<RunId> = step.made.keys().copied().collect();
+        let groups = core::mem::take(&mut step.groups);
+        let folds = followers.fold_given(
+            clock.as_ref(),
+            &mut fold.folding,
+            (&mark, &self.reader),
+            &mut handed,
+            groups,
+            |followers, group| {
+                let rows = step
+                    .made
+                    .remove(&group.run)
+                    .unwrap_or_else(|| Err(StoreError::new("the group folds in a later step")))?;
+                if let (Some(scheduler), Some(book)) = (scheduler, followers.get::<Book>()) {
+                    lines.push((group.run, scheduler.folding(group, book, followers)));
+                }
+                Ok(rows)
+            },
+        );
+        drop(followers);
+        let folds = folds.unwrap_or_else(|error| {
+            self.diagnostics.say(format!(
+                "hive daemon: a fold of the groups that ended failed, and the next fold tries again: {error}"
+            ));
+            hive_store::log::follow::Folds::default()
+        });
+        for (run, error) in folds.failed.iter().filter(|(run, _)| tried.contains(run)) {
+            fold.failed.insert(*run);
+            self.diagnostics.say(format!(
+                "hive daemon: the group of the run {run} did not fold, and the next fold tries it again: {error}"
+            ));
+        }
+        fold.more = !found.is_empty();
+        if fold.more {
+            *lock(&search) = Search::Found(found);
+        } else {
+            fold.failed.clear();
+        }
+        let mut said = BTreeSet::new();
+        for (run, lines) in lines {
+            if folds.folded.contains(&run) {
+                for line in lines {
+                    if said.insert(line.clone()) {
+                        self.diagnostics.say(line);
+                    }
+                }
+            }
+        }
+        if let Some(rows) = &mut self.rows {
+            let named = (handed.folded.iter()).try_for_each(|folded| rows.named.add(&folded.rows));
+            if let Err(error) = named {
+                self.diagnostics.say(format!(
+                    "hive daemon: what a folded group names of the world could not be read, and the lists of the accounts and of the nodes may miss it until the next start: {error}"
+                ));
+            }
+        }
+        let handed = Arc::new(handed.folded);
+        if handed.is_empty() {
+            return None;
+        }
+        let before = fold.folding.before(self.clock.as_ref());
+        let (rows_of, viewed) = (fold.rows_of, Arc::clone(&self.viewed));
+        let written: Arc<Mutex<Vec<RunId>>> = Arc::default();
+        let job = {
+            let (handed, written, joined) = (
+                Arc::clone(&handed),
+                Arc::clone(&written),
+                Arc::clone(&joined),
+            );
+            move |writer: &mut S, view: Viewing<S>| {
+                let mut kept = Vec::new();
+                for folded in handed.iter() {
+                    // A group that a job before this one brought back waits no more, and its rows
+                    // are not written.
+                    if joined.waits(&mark, folded.group.run)
+                        && rows_of(writer).fold(core::slice::from_ref(folded)).is_ok()
+                    {
+                        kept.push(&folded.group);
+                    }
+                }
+                let mut viewed = lock(&viewed);
+                viewed.catch_up(writer, view)?;
+                // Whether each group still ended as the writer sees it, read from its group alone.
+                let ended: Vec<Group> = (handed.iter())
+                    .flat_map(|folded| viewed.tree.ended_of(folded.group.run, before))
+                    .collect();
+                for group in &kept {
+                    if ended.contains(group) {
+                        viewed.tree.forget(group);
+                    }
+                }
+                *lock(&written) = kept.iter().map(|group| group.run).collect();
+                Ok(Took::Folded)
+            }
+        };
+        let settle = move |kept: bool| {
+            let written = if kept {
+                core::mem::take(&mut *lock(&written))
+            } else {
+                Vec::new()
+            };
+            joined.settled(&mark, &written, &handed);
+        };
+        self.hand_off_settled(job, settle, hive_store::sqlite::Durability::Written)
+            .ok()
+    }
+
+    /// Starts a round of steps of the fold: hands the writer the search for the groups that ended
+    /// past the hold, over the writer's own tree, which it catches up first, and off the lock of
+    /// the hub. Its job keeps the runs that name the rests found, each with its
+    /// parts, in the order of the tree, for the steps of the round ([`Search::Found`]), which read
+    /// again whether each still ended as the projections hold it. Gives the wait for the job, or
+    /// `None` where a round stands already, the hub does not fold, or the writer refused the job.
+    pub(super) fn find_ended(&mut self) -> Option<Waiting> {
+        let fold = self.fold.as_ref()?;
+        {
+            let mut search = lock(&fold.search);
+            if !matches!(*search, Search::Idle) {
+                return None;
+            }
+            *search = Search::Asked;
+        }
+        let before = fold.folding.before(self.clock.as_ref());
+        let (viewed, search) = (Arc::clone(&self.viewed), Arc::clone(&fold.search));
+        let found = Arc::clone(&search);
+        let job = move |writer: &mut S, view: Viewing<S>| {
+            let mut viewed = lock(&viewed);
+            viewed.catch_up(writer, view)?;
+            let tree = &viewed.tree;
+            let rests: VecDeque<RunId> = (tree.ended(before).iter())
+                .filter(|group| part_of(tree, group).is_none())
+                .map(|group| group.run)
+                .collect();
+            *lock(&found) = Search::Found(rests);
+            Ok(Took::Folded)
+        };
+        let settle = move |kept: bool| {
+            let mut search = lock(&search);
+            if !kept && matches!(*search, Search::Asked) {
+                *search = Search::Idle;
+            }
+        };
+        let waiting = self.hand_off_settled(job, settle, hive_store::sqlite::Durability::Written);
+        if waiting.is_err()
+            && let Some(fold) = &self.fold
+        {
+            let mut search = lock(&fold.search);
+            if matches!(*search, Search::Asked) {
+                *search = Search::Idle;
+            }
+        }
+        waiting.ok()
+    }
+
+    /// What a job that writes events needs to bring a folded group back through the one door
+    /// ([`Back::door`]), or `None` where the hub does not fold.
+    pub(super) fn back(&self) -> Option<Back<S>> {
+        self.fold.as_ref().map(|fold| Back {
+            projections: Arc::clone(&self.followers),
+            joined: Arc::clone(&fold.joined),
+            rows_of: fold.rows_of,
+            mark: fold.mark,
+        })
+    }
+
+    /// Whether the last step of the fold left groups that ended past the hold to the next step,
+    /// which the tick of the ends takes once the job of this one is kept (`listen.rs`).
+    pub fn folds_more(&self) -> bool {
+        self.fold.as_ref().is_some_and(|fold| fold.more)
+    }
+
+    /// Seeds what the folded groups name of the world from the rows of the mark, as the start
+    /// leaves them (`Named::seed`), and the keys of every folded group (`Joined::know`): once,
+    /// before the hub serves, as it reads every session row of the mark and every group. A rebuild
+    /// keeps what is named, which only grows, and the keys, and each fold adds its own.
+    pub(super) fn name_again(&mut self) {
+        let Some(fold) = &self.fold else {
+            return;
+        };
+        if let Err(error) = fold.joined.know() {
+            self.diagnostics.say(format!(
+                "hive daemon: the keys of the folded groups could not be read, and each event that memory does not hold reads the store: {error}"
+            ));
+        }
+        let named = Named::seed(fold.joined.as_ref(), &fold.mark);
+        match (named, &mut self.rows) {
+            (Ok(named), Some(rows)) => rows.named = named,
+            (Ok(_), None) => {}
+            (Err(error), _) => self.diagnostics.say(format!(
+                "hive daemon: what the folded groups name of the world could not be read, and the lists of the accounts and of the nodes may miss it until the next start: {error}"
+            )),
+        }
+    }
+
+    /// Removes the rows of the groups that the catch up brought back, which stand in memory
+    /// again: those that wait for the writer at once, and those of the store by jobs of the writer,
+    /// [`UNFOLD`] groups at most a job, the first of which takes the writer's tree again from the
+    /// projections, so that it holds the groups brought back. The keys of a job's groups leave
+    /// what the hub keeps once the job is kept, and not before ([`Joined::forget`]). A job that the
+    /// writer refuses or does not keep leaves rows that the reads leave out, as memory holds their
+    /// groups, and whose keys still read the store, so that the door of a later event finds them
+    /// and brings the group into the writer's tree; the next fold writes them again.
+    pub(super) fn unfold_back(&mut self, back: &[RunId]) {
+        let Some(fold) = &self.fold else {
+            return;
+        };
+        fold.joined.let_go(back);
+        let (rows_of, joined) = (fold.rows_of, Arc::clone(&fold.joined));
+        for (unit, runs) in back.chunks(UNFOLD).enumerate() {
+            let runs = runs.to_vec();
+            let again =
+                (unit == 0).then(|| (Arc::clone(&self.viewed), Arc::clone(&self.followers)));
+            let gone = runs.clone();
+            let job = move |writer: &mut S, view: Viewing<S>| {
+                rows_of(writer).unfold(&runs)?;
+                if let Some((viewed, projections)) = again {
+                    let tree = Viewed::taken(&lock(&projections));
+                    lock(&viewed).again(tree, writer, view)?;
+                }
+                Ok(Took::Folded)
+            };
+            let joined = Arc::clone(&joined);
+            let settle = move |kept: bool| {
+                if kept {
+                    joined.forget(&gone);
+                }
+            };
+            if (self.hand_off_settled(job, settle, hive_store::sqlite::Durability::Synced)).is_err()
+            {
+                return;
+            }
+        }
+    }
+}
+
+/// What a job of a hook needs to bring a folded group back into the writer's tree.
+pub(super) struct Back<S> {
+    pub(super) projections: Arc<Mutex<Followers>>,
+    pub(super) joined: Arc<Joined>,
+    pub(super) rows_of: RowsOf<S>,
+    pub(super) mark: Mark,
+}
+
+impl<S> Back<S> {
+    /// The one door back of every job that writes events of a group that may have folded: the job
+    /// of a hook, of telemetry and of an import of transcripts alike, so that the ingest files a late
+    /// event of a folded group as it would have before the fold, and writes no second start of its
+    /// run. Where `events` name a run, an agent, a session or a harness id that the writer's tree
+    /// does not hold, it brings back each group that they find folded ([`Back::bring`]), before
+    /// the job takes them: `true` where it did, and the job observes its input again where it
+    /// observes one.
+    pub(super) fn door(
+        &self,
+        viewed: &mut Viewed,
+        writer: &mut S,
+        view: Viewing<S>,
+        events: &[Event],
+    ) -> Result<bool, StoreError> {
+        let keys = Self::missed(&viewed.tree, events);
+        if keys.is_empty() {
+            return Ok(false);
+        }
+        self.bring(viewed, writer, view, &keys)
+    }
+
+    /// The runs, agents, sessions and harness ids that `events` name that `tree` does not hold.
+    pub(super) fn missed(tree: &Tree, events: &[Event]) -> Vec<Key> {
+        let mut keys: Vec<Key> = events
+            .iter()
+            .flat_map(|event| tree.named(event))
+            .filter(|key| !matches!(key, Key::Event(_)) && !tree.holds(key))
+            .collect();
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+
+    /// Brings back into the projections each group that `keys` find folded, removes its rows in
+    /// this job, and takes the writer's tree again from the projections, so that the job observes
+    /// its input again: `true` where it did. Where the rows find no key folded, as for a new
+    /// session, it reads no more and leaves the projections alone. A group that the projections
+    /// brought back themselves is in the writer's tree already, as the job that removed its rows
+    /// took that tree again ([`Hub::unfold_back`]).
+    pub(super) fn bring(
+        &self,
+        viewed: &mut Viewed,
+        writer: &mut S,
+        view: Viewing<S>,
+        keys: &[Key],
+    ) -> Result<bool, StoreError> {
+        let mut found = false;
+        for key in keys {
+            found = found || !self.joined.found(key)?.is_empty();
+        }
+        if !found {
+            return Ok(false);
+        }
+        let mut projections = lock(&self.projections);
+        let mut back = Ok(Vec::new());
+        view(writer, &mut |reader| {
+            let rows = self.joined.as_ref();
+            back = (projections.back(reader, rows, keys))
+                .and_then(|back| with_parts(&mut projections, reader, rows, &self.mark, back));
+        });
+        let back = back?;
+        // The end of the bring-back, once, after the parts that came back with the groups
+        // (T182): a projection that keeps parts applies there what a record that it took back
+        // holds only until they come back.
+        projections.end_back();
+        if !back.is_empty() {
+            (self.rows_of)(writer).unfold(&back)?;
+            // The writer's tree takes the groups again below, in this job, and a job that is not
+            // kept leaves them in that tree or has it built again from the log, which holds them:
+            // either way a later event of them needs no door, so their keys go here.
+            self.joined.let_go(&back);
+            self.joined.forget(&back);
+        }
+        let tree = Viewed::taken(&projections);
+        drop(projections);
+        viewed.again(tree, writer, view)?;
+        Ok(true)
+    }
+}
+
+/// How many rows of sessions a read of the parts of a group takes at a time.
+const PARTS: NonZeroUsize = NonZeroUsize::new(1000).expect("1000 is not zero");
+
+/// Brings back the parts of each group of `back` that the projections took back, so that no
+/// group stands again without what its parts hold, as its parts folded with it ([`Wholes`]): the
+/// rows of the sessions of its runs name each session of its parts, and the key of each that the
+/// projections do not hold brings its part back (`Followers::back`). Gives every group brought
+/// back, those of `back` first.
+pub(super) fn with_parts(
+    followers: &mut Followers,
+    reader: &dyn Reader,
+    rows: &dyn FoldedRead,
+    mark: &Mark,
+    back: Vec<RunId>,
+) -> Result<Vec<RunId>, StoreError> {
+    let (mut all, mut next) = (back.clone(), back);
+    while !next.is_empty() {
+        let mut keys: BTreeSet<Key> = BTreeSet::new();
+        for group in next.iter().filter_map(|run| rows.group(*run).transpose()) {
+            for run in group?.runs {
+                let narrow = Narrow {
+                    run: Some(run),
+                    ..Narrow::default()
+                };
+                let mut after = None;
+                loop {
+                    let page =
+                        rows.page(mark, SESSIONS, Order::OldestFirst, after, &narrow, PARTS)?;
+                    let tree = super::tree_of(followers);
+                    let sessions = page.iter().filter_map(|row| row.session);
+                    keys.extend(sessions.map(Key::Session).filter(|key| !tree.holds(key)));
+                    match page.last() {
+                        Some(last) if page.len() == PARTS.get() => after = Some(last.place),
+                        _ => break,
+                    }
+                }
+            }
+        }
+        if keys.is_empty() {
+            break;
+        }
+        next = followers.back(reader, rows, &keys.into_iter().collect::<Vec<_>>())?;
+        next.retain(|run| !all.contains(run));
+        all.extend(&next);
+    }
+    Ok(all)
+}
+
+#[cfg(test)]
+mod tests;

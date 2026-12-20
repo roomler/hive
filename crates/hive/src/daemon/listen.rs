@@ -230,6 +230,13 @@
 //! hooks that cannot come again and the inputs of the ends of turns of the sessions that ended
 //! (`Hub::forget_takes`, `taken.rs` and `ends.rs`, How long).
 //!
+//! On the same tick, after the ends, the groups that ended past the hold fold out of the
+//! projections into the answer rows of the store a step at a time, each step one hold of the hub of
+//! at most 32 groups or 50 ms of work, whose job of the writer is waited for outside the lock of the
+//! hub before the next step, so that the hooks go between two steps (`Hub::fold_ended`, the module
+//! doc of `hub/fold.rs`). The start makes the hub
+//! that folds (`Hub::folding`), whose projections take the log by the rebuild that folds as it goes.
+//!
 //! On the same tick, before the close, where the last fold of the log into the projections failed,
 //! or where they price by another table than the registry gave last, they are rebuilt by that table
 //! on the reader apart of the hub with no lock held, and swapped in under it (`Hub::refold`, the
@@ -762,7 +769,7 @@ fn start_from(
         .store
         .take()
         .ok_or_else(|| io::Error::other("the store of the start is gone"))?;
-    let mut hub = Hub::with(
+    let mut hub = Hub::folding(
         Parts {
             store,
             ingest: Ingest::new(home_ids),
@@ -2405,6 +2412,19 @@ async fn close_on_the_tick(hub: Arc<Mutex<Hub<SqliteStore>>>) {
         if let Some(Some(waiting)) = on_the_hub(&hub, Hub::fall_due).await {
             let kept = waiting.kept().await;
             let _ = on_the_hub(&hub, move |hub| hub.fell_due(kept)).await;
+        }
+        // The groups that ended past the hold fold a step at a time, each step one hold of the
+        // hub, and the job of each step's rows is waited for outside the lock of the hub, behind
+        // the jobs of the hooks handed before it, before the next step (`hub/fold.rs`).
+        while let Some((waiting, more)) =
+            on_the_hub(&hub, |hub| (hub.fold_ended(), hub.folds_more())).await
+        {
+            if let Some(waiting) = waiting {
+                let _ = waiting.kept().await;
+            }
+            if !more {
+                break;
+            }
         }
         let _ = on_the_hub(&hub, Hub::forget_takes).await;
     }

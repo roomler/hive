@@ -1,0 +1,2437 @@
+//! The fold in the hub (`hub/fold.rs`), over a store on SQLite: every answer of the server is the
+//! same from a hub that folds, after a fold on the tick, after a restart, and at several points of
+//! a week played through its hooks, as from a hub that holds the whole log; the start folds as it
+//! goes; a late hook of a folded session is taken as though nothing folded; the jobs of the
+//! scheduler say each line of a fold once; and what memory holds stays level over the folds of
+//! the week.
+
+use core::num::{NonZeroU64, NonZeroUsize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, mpsc};
+
+use hive_api::contract::door::{Door, Token};
+use hive_api::server::InstallationFacts;
+use hive_api::server::read::World;
+use hive_api::server::rows::{AGENTS, COSTS, PLACEMENTS, RUNS, SESSIONS, TREES, USES};
+use hive_claude::adapter::ClaudeCode;
+use hive_core::actor::Actor;
+use hive_core::clock::{Clock as _, SeededEntropy, SimulatedClock, draw};
+use hive_core::cost::Count;
+use hive_core::event::Event;
+use hive_core::event::{ReadEvent, Source};
+use hive_core::id::{NodeId, PersonId, ProjectId, RunId, SessionId};
+use hive_core::placement::DialSetting;
+use hive_core::time::Timestamp;
+use hive_orch::jobs::settings::FILE;
+use hive_store::contract::position::{Position, StoreId};
+use hive_store::contract::{
+    Projection, Reader as _, Reads, Scope, Store as _, StoreError, Stored, Writer as _,
+};
+use hive_store::ingest::{Home, Ingest};
+use hive_store::log::fold::{
+    Folded, FoldedAt, FoldedRead, FoldedWrite, Group, Key, Mark, MemoryFolds, Narrow, Order,
+    Parted, Place, Row,
+};
+use hive_store::log::writer::Log;
+use hive_store::projections::cost::Cost;
+use hive_store::projections::limits::Limits;
+use hive_store::projections::time::Time;
+use hive_store::projections::tree::Tree;
+use hive_store::projections::tree::activity::Activity;
+use hive_store::projections::tree::decisions::Decisions;
+use hive_store::sqlite::SqliteStore;
+use hive_store::sqlite::local::Roots;
+use hive_testkit::mock_api::golden::GoldenLog;
+use hive_testkit::nightly::week::{DAY, Week};
+use hive_testkit::runner::home::Home as TestHome;
+use hive_testkit::runner::process::Deadline;
+use serde_json::Value;
+
+use super::super::{Given, Hub, Parts, Request, Writes, tree_of};
+use super::{Held, Joined, STEP, rows_of};
+use crate::daemon::diagnostics::{Diagnostics, Queue};
+use crate::daemon::keep::QUEUE_OF_JOBS;
+use crate::daemon::served::Handing;
+use crate::daemon::stamp::{STAMP, Stamp};
+use crate::daemon::telemetry::{NotReceived, Received, Receiver, Signal};
+use crate::scheduler::NotJoined;
+use hive_adapter::{Cx, Observed};
+
+/// The port of the daemon of a test.
+const PORT: u16 = 4317;
+
+/// A day, in milliseconds.
+const DAY_MS: i64 = 24 * 3_600_000;
+
+/// A time `millis` after `at`.
+fn after(at: Timestamp, millis: i64) -> Timestamp {
+    Timestamp::from_unix_millis(at.unix_millis() + millis).expect("a time")
+}
+
+/// A home of a test with its store on SQLite, the clock of its hubs and their ids, all drawn from
+/// one seed, so that two benches hold stores of one id.
+struct Bench {
+    home: TestHome,
+    clock: Arc<SimulatedClock>,
+    ids: (NodeId, PersonId, ProjectId),
+    store: Option<SqliteStore>,
+    said: Option<Queue>,
+}
+
+impl Bench {
+    fn new(word: &str, at: Timestamp) -> Self {
+        let home = TestHome::new(word).expect("a home of the test");
+        let clock = Arc::new(SimulatedClock::new(at));
+        let entropy = SeededEntropy::new(11);
+        let made = || draw(clock.as_ref(), &entropy).expect("seeded entropy draws");
+        let ids = (
+            made().id(NodeId::new),
+            made().id(PersonId::new),
+            made().id(ProjectId::new),
+        );
+        let store = SqliteStore::open(
+            home.folder(),
+            made(),
+            &Roots::of_this_process(),
+            crate::cli::db::pause(),
+        )
+        .expect("the store of the test opens")
+        .store;
+        Self {
+            home,
+            clock,
+            ids,
+            store: Some(store),
+            said: None,
+        }
+    }
+
+    /// Appends the texts, those the store refuses among them, as one batch: each is a change at a
+    /// position of its own, as one at a time would be, and the batch is one commit, so that a
+    /// large log costs one sync of the disk and not one a line.
+    fn append(&mut self, texts: &[String]) {
+        let store = self.store.as_mut().expect("the bench holds its store");
+        store
+            .append(texts.to_vec())
+            .expect("the store takes the lines");
+    }
+
+    /// A hub over the store of the bench, that folds or that holds the whole log.
+    fn hub(&mut self, folds: bool) -> Hub<SqliteStore> {
+        let given = Given {
+            token: Some(Token::from_bytes([7; 32])),
+            ..Given::default()
+        };
+        let parts = self.parts();
+        if folds {
+            Hub::folding(parts, given)
+        } else {
+            Hub::with(parts, given)
+        }
+    }
+
+    /// A hub over the store of the bench that folds, and reads the rows of the store through
+    /// `read`.
+    fn hub_reading(&mut self, read: Box<dyn FoldedRead + Send + Sync>) -> Hub<SqliteStore> {
+        self.hub_by(super::rows_of::<SqliteStore>, read)
+    }
+
+    /// A hub over the store of the bench that folds, writes the rows of the store through `rows`
+    /// and reads them through `read`.
+    fn hub_by(
+        &mut self,
+        rows: super::RowsOf<SqliteStore>,
+        read: Box<dyn FoldedRead + Send + Sync>,
+    ) -> Hub<SqliteStore> {
+        let given = Given {
+            token: Some(Token::from_bytes([7; 32])),
+            ..Given::default()
+        };
+        Hub::folding_by(self.parts(), given, rows, read)
+    }
+
+    /// A reader of the rows of the store of the bench, that notes what it is asked.
+    fn counting(&self, asked: &Asked) -> Box<dyn FoldedRead + Send + Sync> {
+        let store = self.store.as_ref().expect("the bench holds its store");
+        Box::new(Counting {
+            rows: Box::new(store.reader()),
+            asked: Arc::clone(&asked.0),
+            marks: Arc::clone(&asked.1),
+        })
+    }
+
+    /// The parts of a hub over the store of the bench.
+    fn parts(&mut self) -> Parts<SqliteStore> {
+        let (node, person, unfiled) = self.ids;
+        let (diagnostics, said) = Diagnostics::new();
+        self.said = Some(said);
+        Parts {
+            store: self.store.take().expect("the bench holds its store"),
+            ingest: Ingest::new(Home {
+                node,
+                person,
+                unfiled,
+            }),
+            adapters: vec![Arc::new(ClaudeCode::observing())],
+            door: Door::new(
+                PORT,
+                Token::from_bytes([7; 32]),
+                Actor::Person { person },
+                Vec::new(),
+            ),
+            installation: InstallationFacts {
+                node,
+                person,
+                zone: "UTC".to_owned(),
+            },
+            clock: Arc::clone(&self.clock) as _,
+            entropy: Arc::new(SeededEntropy::new(12)),
+            diagnostics,
+        }
+    }
+
+    /// Takes the store back from a hub that writes it itself.
+    fn back(&mut self, hub: Hub<SqliteStore>) {
+        self.store = Some(hub.into_store().expect("the hub writes its store itself"));
+    }
+
+    /// What the hubs of the bench said since the last call.
+    fn said(&self) -> String {
+        self.said.as_ref().map(Queue::taken).unwrap_or_default()
+    }
+}
+
+/// The answer to `method target` with the token of `api.json`.
+fn asked(
+    hub: &mut Hub<SqliteStore>,
+    method: &str,
+    target: &str,
+    more: &[(&str, &str)],
+    body: &[u8],
+) -> (u16, Value) {
+    let host = format!("127.0.0.1:{PORT}");
+    let bearer = format!("Bearer {}", Token::from_bytes([7; 32]).as_str());
+    let mut headers = vec![("Host", host.as_str()), ("Authorization", bearer.as_str())];
+    headers.extend_from_slice(more);
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let answer = hub.handle(&Request {
+        method,
+        path,
+        query,
+        headers: &headers,
+        body,
+    });
+    let body = serde_json::from_slice(&answer.body)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&answer.body).into_owned()));
+    (answer.status, body)
+}
+
+/// The ids of a list, as its items name them under `field`.
+fn ids(hub: &mut Hub<SqliteStore>, list: &str, field: &str) -> Vec<String> {
+    let (_, page) = asked(hub, "GET", &format!("/v1/{list}?limit=1000"), &[], b"");
+    page["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item[field]["id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Every route that a fold could change, over what a hub answers: the lists with their filters at
+/// two limits, about twenty runs, agents and sessions of each by its id, evenly spread, with the
+/// tree and the uses, the projects, the accounts, the nodes, the cost by each of its groupings,
+/// and the events.
+fn targets(hub: &mut Hub<SqliteStore>) -> Vec<String> {
+    let runs = ids(hub, "runs", "run");
+    let agents = ids(hub, "agents", "agent");
+    let sessions = ids(hub, "sessions", "session");
+    // At most about twenty of each kind by its id, so that a large log asks no more than a small.
+    let every = |of: &[String]| of.len().div_ceil(20).max(1);
+    let mut lists: Vec<String> = [
+        "runs?",
+        "runs?ended=true&",
+        "runs?ended=false&",
+        "agents?",
+        "sessions?",
+        "sessions?state=ended&",
+        "placements?",
+        "tasks?",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    for run in runs.iter().step_by(every(&runs)) {
+        lists.extend(["agents", "sessions", "placements"].map(|list| format!("{list}?run={run}&")));
+    }
+    let mut targets: Vec<String> = lists
+        .iter()
+        .flat_map(|list| [1, 1000].map(|limit| format!("/v1/{list}limit={limit}")))
+        .collect();
+    for run in runs.iter().step_by(every(&runs)) {
+        targets.extend([format!("/v1/runs/{run}"), format!("/v1/runs/{run}/tree")]);
+    }
+    for agent in agents.iter().step_by(every(&agents)) {
+        targets.extend([
+            format!("/v1/agents/{agent}"),
+            format!("/v1/agents/{agent}/uses"),
+        ]);
+    }
+    for session in sessions.iter().step_by(every(&sessions)) {
+        targets.push(format!("/v1/sessions/{session}"));
+    }
+    targets.extend(
+        [
+            "/v1/projects",
+            "/v1/accounts",
+            "/v1/nodes",
+            "/v1/events?limit=1000",
+        ]
+        .map(str::to_owned),
+    );
+    for by in [
+        "project",
+        "run,agent",
+        "account,day,model",
+        "node,harness,session",
+    ] {
+        targets.push(format!("/v1/cost?by={by}"));
+    }
+    targets
+}
+
+/// The answer to each of `targets`.
+fn answered(hub: &mut Hub<SqliteStore>, targets: &[String]) -> Vec<(String, u16, Value)> {
+    targets
+        .iter()
+        .map(|target| {
+            let (status, body) = asked(hub, "GET", target, &[], b"");
+            (target.clone(), status, body)
+        })
+        .collect()
+}
+
+/// Asserts that two lists of answers are one, naming the first answer that differs.
+fn same(got: &[(String, u16, Value)], want: &[(String, u16, Value)], what: &str) {
+    assert_eq!(got.len(), want.len(), "{what}: the routes asked");
+    for (got, want) in got.iter().zip(want) {
+        assert_eq!(got, want, "{what}: {}", want.0);
+    }
+}
+
+/// The latest time that a text of the log states.
+fn latest(texts: &[String]) -> Timestamp {
+    texts
+        .iter()
+        .filter_map(|text| serde_json::from_str::<Value>(text).ok())
+        .filter_map(|event| event["at"].as_str().and_then(|at| at.parse().ok()))
+        .max()
+        .expect("a text of the log states a time")
+}
+
+/// The ends that close every session and run of a log that has none, a minute after its last event,
+/// as events of the log, whose ids `tag` sets apart from those of another log: the time of the
+/// ends, and the texts.
+fn ends_of(texts: &[String], tag: u16) -> (Timestamp, Vec<String>) {
+    let events: Vec<Value> = (texts.iter())
+        .map(|text| serde_json::from_str(text).expect("an event"))
+        .collect();
+    let ends = after(latest(texts), 60_000);
+    let (mut n, mut more) = (0, Vec::new());
+    let mut made = |from: &Value, kind: &str, data: Value| {
+        n += 1;
+        let mut event = from.clone();
+        event["id"] = Value::String(format!("01b90000-0000-7000-8{tag:03x}-{n:012}"));
+        event["at"] = serde_json::to_value(ends).expect("a time");
+        (event["kind"], event["data"]) = (Value::String(kind.to_owned()), data);
+        more.push(event.to_string());
+    };
+    let of_kind = |kind: &'static str| move |event: &&Value| event["kind"] == kind;
+    let ended: BTreeSet<String> = (events.iter().filter(of_kind("session.ended")))
+        .map(|end| end["session"].to_string())
+        .collect();
+    let finished: BTreeSet<String> = (events.iter().filter(of_kind("run.ended")))
+        .map(|end| end["run"].to_string())
+        .collect();
+    for start in &events {
+        if start["kind"] == "session.started" && !ended.contains(&start["session"].to_string()) {
+            made(
+                start,
+                "session.ended",
+                serde_json::json!({"cause": {"kind": "closed"}, "harness_id": null}),
+            );
+        } else if start["kind"] == "run.started" && !finished.contains(&start["run"].to_string()) {
+            made(start, "run.ended", serde_json::json!({"outcome": "met"}));
+        }
+    }
+    (ends, more)
+}
+
+/// How many groups that ended before `before` a hub holds, but for the parts of agents that
+/// stand, which fold with the rest of their group (`Wholes`).
+fn ended(hub: &Hub<SqliteStore>, before: Timestamp) -> usize {
+    let followers = hub.projections();
+    let tree = tree_of(&followers);
+    let ended = tree.ended(before).into_iter();
+    ended
+        .filter(|group| super::part_of(tree, group).is_none())
+        .count()
+}
+
+/// Folds every group that ended past the hold a step at a time, as the tick of the ends does, each
+/// step's job kept before the next: how many steps it took. A job that is not kept fails the test.
+fn fold_all(hub: &mut Hub<SqliteStore>) -> usize {
+    let mut steps = 0;
+    loop {
+        steps += 1;
+        if let Some(waiting) = hub.fold_ended() {
+            assert!(waiting.kept_now().0.is_ok(), "the rows of a step are kept");
+        }
+        if !hub.folds_more() {
+            return steps;
+        }
+    }
+}
+
+/// How many groups the rows of a hub hold.
+fn folded(hub: &Hub<SqliteStore>) -> usize {
+    let fold = hub.fold.as_ref().expect("the hub folds");
+    fold.joined.folded().expect("the rows read").len()
+}
+
+/// The golden logs of the kit and the seed of the mock, each with its name.
+fn logs() -> Vec<(String, GoldenLog)> {
+    let mut folders: Vec<std::path::PathBuf> = std::fs::read_dir(hive_testkit::golden::logs())
+        .expect("the folder of the golden logs reads")
+        .map(|entry| entry.expect("an entry of the folder").path())
+        .filter(|path| path.join(hive_testkit::golden::format::EVENTS).is_file())
+        .collect();
+    folders.sort();
+    folders.push(hive_testkit::mock_api::seed::folder());
+    folders
+        .into_iter()
+        .map(|folder| {
+            let name = folder.display().to_string();
+            let log = GoldenLog::read(&folder).unwrap_or_else(|why| panic!("{name}: {why}"));
+            (name, log)
+        })
+        .collect()
+}
+
+/// (a), (b) and the rows through the writer: on every golden log and the seed, a hub that folds
+/// answers every route as a hub that holds the whole log, after a fold on the tick of groups that
+/// ended past the hold, written by the writer of the store, and after a restart, whose start
+/// keeps the rows that hold and holds less than the whole log, and whose next fold leaves in memory
+/// no group that ended past the hold but the parts of agents whose run stands.
+#[test]
+fn every_answer_is_the_same_after_a_fold_on_the_tick_and_after_a_restart() {
+    let folds = folded_and_restarted(
+        |name| !name.ends_with("ep-7") && !name.ends_with("export-214"),
+        false,
+    );
+    assert!(folds > 0, "a group of the logs folds");
+}
+
+/// (a) and (b) on ep-7, the largest golden log, alone ([`folded_and_restarted`]), whose parts wait
+/// for the rest of their group, which stands.
+#[test]
+fn every_answer_of_ep_7_is_the_same_after_a_fold_and_after_a_restart() {
+    folded_and_restarted(|name| name.ends_with("ep-7"), false);
+}
+
+/// (a) and (b) on export-214 alone ([`folded_and_restarted`]), whose parts wait as those of ep-7.
+#[test]
+fn every_answer_of_export_214_is_the_same_after_a_fold_and_after_a_restart() {
+    folded_and_restarted(|name| name.ends_with("export-214"), false);
+}
+
+/// (a) on every golden log and the seed with every session and run ended a minute after its last
+/// event ([`ends_of`]), so that every group folds, read at the fold and an hour after it: an agent
+/// with no end counts its time to the end of its run at the latest, in memory and in the rows
+/// alike, so that a fold freezes nothing that still moves (T177, a change of B10).
+#[test]
+fn every_answer_of_whole_groups_an_hour_after_the_fold_is_that_of_memory() {
+    assert!(folded_and_restarted(|_| true, true) > 0, "the logs fold");
+}
+
+/// The body of (a) and (b) over the logs whose name `picks`, each with every session and run ended
+/// where `whole` says so ([`ends_of`]): how many groups folded. Each hub is read at the fold and an
+/// hour after it, against the whole log at the same times.
+fn folded_and_restarted(picks: impl Fn(&str) -> bool, whole: bool) -> usize {
+    let mut folds = 0;
+    for (name, mut log) in logs().into_iter().filter(|(name, _)| picks(name)) {
+        if whole {
+            let ends = ends_of(&log.texts, 0).1;
+            log.texts.extend(ends);
+        }
+        let last = latest(&log.texts);
+        let at = after(last, 2 * DAY_MS + 3_600_000);
+        let later = after(at, 3_600_000);
+        let mut bench = Bench::new("fold-all", at);
+        bench.append(&log.texts);
+        let mut whole = bench.hub(false);
+        let targets = targets(&mut whole);
+        let want = answered(&mut whole, &targets);
+        bench.clock.set(later);
+        let want_later = answered(&mut whole, &targets);
+        bench.clock.set(at);
+        let held = tree_of(&whole.projections()).held();
+        bench.back(whole);
+
+        // The fold on the tick, through the writer of the store.
+        bench.clock.set(last);
+        let mut hub = bench.hub(true);
+        let running = hub
+            .hand_over(|store| Log::start(store, QUEUE_OF_JOBS))
+            .expect("the writer of the store starts");
+        bench.clock.set(at);
+        fold_all(&mut hub);
+        let groups = folded(&hub);
+        folds += groups;
+        same(
+            &answered(&mut hub, &targets),
+            &want,
+            &format!("{name}, folded on the tick"),
+        );
+        bench.clock.set(later);
+        same(
+            &answered(&mut hub, &targets),
+            &want_later,
+            &format!("{name}, an hour after the fold"),
+        );
+        bench.clock.set(at);
+        let store = running.stop().expect("the writer stops");
+        drop(hub);
+        bench.store = Some(store);
+
+        // The restart folds as it goes and keeps the rows that hold, but for a group whose parts
+        // wait for its rest, which the next fold folds whole.
+        let mut restarted = bench.hub(true);
+        same(
+            &answered(&mut restarted, &targets),
+            &want,
+            &format!("{name}, restarted"),
+        );
+        assert_eq!(
+            folded(&restarted),
+            groups,
+            "{name}: the rows of the fold stay"
+        );
+        fold_all(&mut restarted);
+        same(
+            &answered(&mut restarted, &targets),
+            &want,
+            &format!("{name}, folded after the restart"),
+        );
+        let before = after(at, -DAY_MS);
+        assert_eq!(
+            ended(&restarted, before),
+            0,
+            "{name}: what ended folds, but for parts of what stands"
+        );
+        if groups > 0 {
+            assert!(
+                tree_of(&restarted.projections()).held() < held,
+                "{name}: the start holds less than the whole log"
+            );
+        }
+    }
+    folds
+}
+
+/// A crash in the middle of a round: the job of a step asks only that its rows be written, and
+/// waits for no sync of the journal, so a loss of power may take the commits of the last steps of
+/// a round, each step whole, as one job commits whole, and the log, which holds every event of
+/// their groups, stays. On every golden log but the two largest, and on the seed, each with every
+/// session and run ended, a round folds through the writer a step at a time, and the rows of the
+/// later half of its steps, and of its last step at the least, are then gone from the store, as a
+/// loss of those commits leaves it. The restart reads the log and keeps the rows that hold: every
+/// answer is that of a hub that never folded, and its next fold folds every group of the round
+/// again, so that the crash loses nothing.
+#[test]
+fn the_steps_that_a_crash_took_are_folded_again_after_the_restart() {
+    let mut lost = 0;
+    for (name, mut log) in logs()
+        .into_iter()
+        .filter(|(name, _)| !name.ends_with("ep-7") && !name.ends_with("export-214"))
+    {
+        log.texts.extend(ends_of(&log.texts, 0).1);
+        let last = latest(&log.texts);
+        let at = after(last, 2 * DAY_MS + 3_600_000);
+        let mut bench = Bench::new("fold-crash", at);
+        bench.append(&log.texts);
+        let mut whole = bench.hub(false);
+        let targets = targets(&mut whole);
+        let want = answered(&mut whole, &targets);
+        bench.back(whole);
+
+        bench.clock.set(last);
+        let mut hub = bench.hub(true);
+        let running = hub
+            .hand_over(|store| Log::start(store, QUEUE_OF_JOBS))
+            .expect("the writer of the store starts");
+        bench.clock.set(at);
+        let groups = |hub: &Hub<SqliteStore>| -> BTreeSet<RunId> {
+            let fold = hub.fold.as_ref().expect("the hub folds");
+            (fold.joined.folded().expect("the rows read").iter())
+                .map(|folded| folded.group)
+                .collect()
+        };
+        let mut steps: Vec<BTreeSet<RunId>> = Vec::new();
+        loop {
+            let before = groups(&hub);
+            if let Some(waiting) = hub.fold_ended() {
+                assert!(waiting.kept_now().0.is_ok(), "the rows of a step are kept");
+            }
+            steps.push(groups(&hub).difference(&before).copied().collect());
+            if !hub.folds_more() {
+                break;
+            }
+        }
+        let round = groups(&hub);
+        let mut store = running.stop().expect("the writer stops");
+        drop(hub);
+        let kept = steps.len() / 2;
+        let gone: Vec<RunId> = steps[kept..].iter().flatten().copied().collect();
+        rows_of(&mut store)
+            .unfold(&gone)
+            .expect("the rows of the lost commits go");
+        lost += gone.len();
+        bench.store = Some(store);
+
+        let mut restarted = bench.hub(true);
+        same(
+            &answered(&mut restarted, &targets),
+            &want,
+            &format!("{name}, restarted after the crash"),
+        );
+        fold_all(&mut restarted);
+        same(
+            &answered(&mut restarted, &targets),
+            &want,
+            &format!("{name}, folded after the crash"),
+        );
+        assert_eq!(
+            groups(&restarted),
+            round,
+            "{name}: every group of the round is folded again"
+        );
+    }
+    assert!(lost > 0, "a crash takes the rows of some groups");
+}
+
+/// A row written twice: on the golden logs but the two largest, and on the seed, the rows of the
+/// groups that ended, kept by the store while they still wait in memory, as between the commit of
+/// the writer's job and its settle, are read once, on every family of the rows and in either order.
+#[test]
+fn rows_kept_while_they_wait_are_read_once() {
+    let limit = NonZeroUsize::new(1_000_000).expect("a limit");
+    let small =
+        |(name, _): &(String, GoldenLog)| !name.ends_with("ep-7") && !name.ends_with("export-214");
+    for (name, log) in logs().into_iter().filter(small) {
+        let at = after(latest(&log.texts), 2 * DAY_MS + 3_600_000);
+        let mut bench = Bench::new("fold-once", at);
+        bench.append(&log.texts);
+        let hub = bench.hub(false);
+        let followers = hub.projections();
+        let world = (
+            hub.projects.as_slice(),
+            &hub.world,
+            hub.installation.node,
+            at,
+        );
+        let mark = super::mark_of(&followers, &hub.installation.zone);
+        let store =
+            StoreId::new(draw(bench.clock.as_ref(), &SeededEntropy::new(3)).expect("a draw"));
+        let folded: Vec<Folded> = (followers.ended(after(at, -DAY_MS)).into_iter())
+            .map(|group| {
+                let rows = super::answers(&followers, &group, world).expect("the rows of a group");
+                let at = Position::new(store, NonZeroU64::MIN, 0);
+                Folded {
+                    group,
+                    mark,
+                    at,
+                    rows,
+                }
+            })
+            .collect();
+        let mut kept = MemoryFolds::default();
+        kept.fold(&folded).expect("the rows are kept");
+        let joined = Joined {
+            store: Box::new(kept.clone()),
+            held: Mutex::new(Held {
+                rows: kept.clone(),
+                again: Vec::new(),
+            }),
+            known: Mutex::default(),
+        };
+        for family in [RUNS, TREES, AGENTS, USES, SESSIONS, PLACEMENTS, COSTS] {
+            for order in [Order::NewestFirst, Order::OldestFirst] {
+                let read = |rows: &dyn FoldedRead| {
+                    (rows.page(&mark, family, order, None, &Narrow::default(), limit))
+                        .expect("the rows read")
+                };
+                assert_eq!(read(&joined), read(&kept), "{name}: {family}, {order:?}");
+            }
+        }
+        let folded = |rows: &dyn FoldedRead| rows.folded().expect("the rows read").len();
+        assert_eq!(folded(&joined), folded(&kept), "{name}: the groups");
+    }
+}
+
+/// The hooks of the first session of the week at scale 1, as a shim posts them, each with its
+/// stamp.
+fn session_of_the_week() -> Vec<(Stamp, String)> {
+    Week::at(1)
+        .step(0)
+        .into_iter()
+        .map(|hook| {
+            let stamp = Stamp {
+                at: Timestamp::from_unix_millis(hook.at_ms).expect("a time of the week"),
+                seed: hook.seed,
+            };
+            (stamp, hook.input)
+        })
+        .collect()
+}
+
+/// A reader of the rows of the store that notes each key but that of an event that it is asked to
+/// find, and the mark of each page and row that it is asked to read.
+struct Counting {
+    rows: Box<dyn FoldedRead + Send + Sync>,
+    asked: Arc<Mutex<Vec<Key>>>,
+    marks: Arc<Mutex<Vec<Mark>>>,
+}
+
+/// What the readers of [`Counting`] of a test were asked: the keys, and the marks of the rows.
+#[derive(Default)]
+struct Asked(Arc<Mutex<Vec<Key>>>, Arc<Mutex<Vec<Mark>>>);
+
+impl Asked {
+    /// The keys asked since the last call.
+    fn keys(&self) -> Vec<Key> {
+        core::mem::take(&mut *self.0.lock().expect("the keys asked"))
+    }
+
+    /// The marks of the rows read since the last call.
+    fn marks(&self) -> Vec<Mark> {
+        core::mem::take(&mut *self.1.lock().expect("the marks read"))
+    }
+}
+
+impl FoldedRead for Counting {
+    fn page(
+        &self,
+        mark: &Mark,
+        family: &str,
+        order: Order,
+        after: Option<Place>,
+        narrow: &Narrow,
+        limit: NonZeroUsize,
+    ) -> Result<Vec<Row>, StoreError> {
+        self.marks.lock().expect("the marks read").push(*mark);
+        self.rows.page(mark, family, order, after, narrow, limit)
+    }
+
+    fn row(&self, mark: &Mark, family: &str, key: &str) -> Result<Option<Row>, StoreError> {
+        self.marks.lock().expect("the marks read").push(*mark);
+        self.rows.row(mark, family, key)
+    }
+
+    fn found(&self, key: &Key) -> Result<Vec<FoldedAt>, StoreError> {
+        if !matches!(key, Key::Event(_)) {
+            self.asked.lock().expect("the keys asked").push(key.clone());
+        }
+        self.rows.found(key)
+    }
+
+    fn group(&self, run: RunId) -> Result<Option<Group>, StoreError> {
+        self.rows.group(run)
+    }
+
+    fn group_under(&self, mark: &Mark, run: RunId) -> Result<Option<Group>, StoreError> {
+        self.rows.group_under(mark, run)
+    }
+
+    fn folded(&self) -> Result<Vec<FoldedAt>, StoreError> {
+        self.rows.folded()
+    }
+}
+
+/// T144 and T176: the hooks of a session that never folded read no row of the store, once some
+/// groups folded, as the hub keeps the keys of the folded groups ([`Joined::know`]); a late hook
+/// of a folded session reads the store once, which brings its group back, and its keys leave what
+/// the hub keeps, so that its next hook reads no store either.
+#[test]
+fn a_hook_of_a_session_that_never_folded_reads_no_row_of_the_store() {
+    let hooks = session_of_the_week();
+    let (first, _) = hooks[0];
+    let mut bench = Bench::new("fold-known", first.at);
+    let asked = Asked::default();
+    let mut hub = bench.hub_reading(bench.counting(&asked));
+    for (stamp, input) in &hooks {
+        post(&bench, &mut hub, stamp, input);
+    }
+    let sessions = sessions_of(tree_of(&hub.projections()));
+    let ended_at = bench.clock.now();
+    bench.clock.set(after(ended_at, 2 * DAY_MS));
+    tick(&mut hub);
+    assert!(folded(&hub) > 0, "the session folded into rows");
+    let keeps = |hub: &Hub<SqliteStore>, session: SessionId| {
+        let fold = hub.fold.as_ref().expect("the hub folds");
+        fold.joined.may_hold(&Key::Session(session))
+    };
+    assert!(
+        sessions.iter().all(|session| keeps(&hub, *session)),
+        "the hub keeps the keys of the folded session"
+    );
+    let hook: Value = serde_json::from_str(&hooks[0].1).expect("a hook");
+    let named = hook["session_id"]
+        .as_str()
+        .expect("the harness id of the session");
+    let other = "0b1e0000-0000-4000-8000-0000000000a1";
+    let base = bench.clock.now();
+    let _ = asked.keys();
+    for (stamp, input) in &hooks {
+        let mut seed = stamp.seed;
+        seed[0] ^= 0x5a;
+        let stamp = Stamp {
+            at: after(
+                base,
+                stamp.at.unix_millis() - first.at.unix_millis() + 60_000,
+            ),
+            seed,
+        };
+        post(&bench, &mut hub, &stamp, &input.replace(named, other));
+    }
+    assert!(
+        !sessions_of(tree_of(&hub.projections())).is_empty(),
+        "the other session stands"
+    );
+    assert_eq!(
+        asked.keys(),
+        Vec::<Key>::new(),
+        "the hooks of a session that never folded read no row of the store"
+    );
+    // A restart before the late hook, so that the keys that the hub keeps of
+    // the folded session are those that its start read from the store (`Joined::know`).
+    bench.back(hub);
+    let mut hub = bench.hub_reading(bench.counting(&asked));
+    assert!(
+        sessions.iter().all(|session| keeps(&hub, *session)),
+        "a restart keeps the keys of the folded session, as its start reads them from the store"
+    );
+    let _ = asked.keys();
+    let starts = starts_of(&texts(&hub));
+    let late = Stamp {
+        at: bench.clock.now(),
+        seed: [5; 16],
+    };
+    let (_, input) = hooks
+        .iter()
+        .find(|(_, input)| input.contains("UserPromptSubmit"))
+        .unwrap_or(&hooks[1]);
+    post(&bench, &mut hub, &late, input);
+    let read = asked.keys();
+    assert_eq!(
+        starts_of(&texts(&hub)),
+        starts,
+        "a late hook of a session folded before a restart writes no second start"
+    );
+    assert!(
+        sessions
+            .iter()
+            .all(|session| read.contains(&Key::Session(*session))),
+        "a late hook of a folded session reads the store: {read:?}"
+    );
+    assert!(
+        sessions
+            .iter()
+            .all(|session| sessions_of(tree_of(&hub.projections())).contains(session)),
+        "the group stands in memory again"
+    );
+    assert!(
+        sessions.iter().all(|session| !keeps(&hub, *session)),
+        "the keys of a group brought back leave what the hub keeps"
+    );
+    let _ = asked.keys();
+    let again = Stamp {
+        at: after(bench.clock.now(), 60_000),
+        seed: [6; 16],
+    };
+    post(&bench, &mut hub, &again, input);
+    assert_eq!(
+        asked.keys(),
+        Vec::<Key>::new(),
+        "a hook of a group brought back reads no row of the store"
+    );
+}
+
+/// Posts a hook under its stamp, with the hub's clock at the time of the stamp.
+fn post(bench: &Bench, hub: &mut Hub<SqliteStore>, stamp: &Stamp, input: &str) {
+    bench.clock.set(stamp.at);
+    let text = stamp.text();
+    let (status, body) = asked(
+        hub,
+        "POST",
+        "/hooks/claude-code",
+        &[(STAMP, text.as_str())],
+        input.as_bytes(),
+    );
+    assert_eq!(status, 200, "the hook is taken: {body}");
+}
+
+/// The tick of the ends at the time of the clock: the runs that are due close, and the groups that
+/// ended past the hold fold.
+fn tick(hub: &mut Hub<SqliteStore>) {
+    if let Some(waiting) = hub.close_runs() {
+        let kept = waiting.kept_now();
+        hub.closed(kept);
+    }
+    fold_all(hub);
+}
+
+/// The texts of the log of a hub.
+fn texts(hub: &Hub<SqliteStore>) -> Vec<String> {
+    let mut texts = Vec::new();
+    let mut at = None;
+    loop {
+        let page = hub
+            .reader
+            .read(
+                &Scope::All,
+                at.as_ref(),
+                core::num::NonZeroUsize::MIN.saturating_add(511),
+            )
+            .expect("the log reads");
+        texts.extend(
+            page.entries
+                .iter()
+                .filter_map(|entry| entry.event().map(|stored| stored.text.get().to_owned())),
+        );
+        match page.until {
+            Some(until) if page.more => at = Some(until),
+            _ => return texts,
+        }
+    }
+}
+
+/// How many runs a log starts.
+fn starts_of(log: &[String]) -> usize {
+    (log.iter())
+        .filter(|text| text.contains("\"kind\":\"run.started\""))
+        .count()
+}
+
+/// The sessions that a tree holds under its runs.
+fn sessions_of(tree: &Tree) -> Vec<SessionId> {
+    tree.runs()
+        .iter()
+        .flat_map(|run| tree.agents(run.id))
+        .flat_map(|node| tree.sessions(node.agent.id))
+        .map(|session| session.id)
+        .collect()
+}
+
+/// (c) and the writer's tree: a late hook of a session that folded brings its group back into the
+/// projections and the writer's tree, its rows go, and the log takes what a hub that never folded
+/// takes of the same hooks.
+#[test]
+fn a_late_hook_of_a_folded_session_is_taken_as_though_nothing_folded() {
+    let hooks = session_of_the_week();
+    let (first, _) = hooks[0];
+    let mut logs = Vec::new();
+    for folds in [false, true] {
+        let mut bench = Bench::new("fold-late", first.at);
+        let mut hub = bench.hub(folds);
+        for (stamp, input) in &hooks {
+            post(&bench, &mut hub, stamp, input);
+        }
+        let sessions = sessions_of(tree_of(&hub.projections()));
+        assert!(!sessions.is_empty(), "the hooks start a session");
+        let ended_at = bench.clock.now();
+        // The session closes on the tick, and stands for the hold of a day after its last end
+        // before it folds (T164).
+        for hours in [2, 24] {
+            bench.clock.set(after(ended_at, hours * 3_600_000));
+            tick(&mut hub);
+            let stands = sessions_of(tree_of(&hub.projections()));
+            assert!(
+                sessions.iter().all(|session| stands.contains(session)),
+                "the session stands {hours} hours after its end"
+            );
+        }
+        bench.clock.set(after(ended_at, 2 * DAY_MS));
+        tick(&mut hub);
+        if folds {
+            let writer = hub.viewed.lock().expect("the writer's tree");
+            assert!(
+                sessions
+                    .iter()
+                    .all(|session| !writer.tree.holds(&Key::Session(*session))),
+                "the writer's tree forgot the session"
+            );
+            drop(writer);
+            assert!(
+                sessions_of(tree_of(&hub.projections())).is_empty(),
+                "the session folded"
+            );
+            assert!(folded(&hub) > 0, "the session folded into rows");
+        }
+        let late = Stamp {
+            at: bench.clock.now(),
+            seed: [5; 16],
+        };
+        let (_, input) = hooks
+            .iter()
+            .find(|(_, input)| input.contains("UserPromptSubmit"))
+            .unwrap_or(&hooks[1]);
+        post(&bench, &mut hub, &late, input);
+        if folds {
+            let back = sessions_of(tree_of(&hub.projections()));
+            assert!(
+                sessions.iter().all(|session| back.contains(session)),
+                "the group stands in memory again"
+            );
+            let writer = hub.viewed.lock().expect("the writer's tree");
+            assert!(
+                sessions
+                    .iter()
+                    .all(|session| writer.tree.holds(&Key::Session(*session))),
+                "the writer's tree holds the session again"
+            );
+            drop(writer);
+            let fold = hub.fold.as_ref().expect("the hub folds");
+            let held: usize = tree_of(&hub.projections())
+                .runs()
+                .iter()
+                .map(|run| {
+                    fold.joined
+                        .found(&Key::Run(run.id))
+                        .expect("the rows read")
+                        .len()
+                })
+                .sum();
+            assert_eq!(held, 0, "no group stands both in memory and in the rows");
+        }
+        logs.push(texts(&hub));
+    }
+    assert_eq!(logs[0], logs[1], "the log is the same, folded or not");
+}
+
+/// The start through the rebuild that folds: a restart after the log moved on keeps the rows that
+/// hold their groups as they stand, as their fold wrote them, and takes none of them back.
+#[test]
+fn a_restart_keeps_the_rows_that_hold() {
+    let (name, log) = (logs().into_iter())
+        .find(|(name, _)| name.ends_with("findings"))
+        .expect("the log of the findings");
+    let at = after(latest(&log.texts), 2 * DAY_MS + 3_600_000);
+    let mut bench = Bench::new("fold-start", at);
+    bench.append(&log.texts);
+    let mut hub = bench.hub(true);
+    let written = |hub: &Hub<SqliteStore>| {
+        let fold = hub.fold.as_ref().expect("the hub folds");
+        let mut written = fold.joined.folded().expect("the rows read");
+        written.sort_by_key(|folded| folded.group);
+        written
+    };
+    let before = written(&hub);
+    assert!(!before.is_empty(), "{name}: the start folds");
+    let (stamp, input) = &session_of_the_week()[0];
+    post(&bench, &mut hub, &Stamp { at, ..*stamp }, input);
+    bench.back(hub);
+    let restarted = bench.hub(true);
+    assert_eq!(
+        written(&restarted),
+        before,
+        "{name}: the rows stay as written"
+    );
+}
+
+/// A late event of a group that ended past the hold with parts brings the group back with its
+/// parts, so that its run answers its whole figures again: ep-7, whose run and last session are
+/// ended here, folds whole, and an event that names its run comes after the fold.
+#[test]
+fn a_late_event_brings_a_group_back_with_its_parts() {
+    let (name, mut log) = (logs().into_iter())
+        .find(|(name, _)| name.ends_with("ep-7"))
+        .expect("the log ep-7");
+    let (ends, more) = ends_of(&log.texts, 0);
+    let late = (more.last().expect("the end of the run"))
+        .replace("run.ended", "later.thing")
+        .replace("-8000-", "-8001-");
+    log.texts.extend(more);
+    let at = after(ends, 2 * DAY_MS);
+    let mut bench = Bench::new("fold-parts", at);
+    bench.append(&log.texts);
+    let mut hub = bench.hub(false);
+    let (run, sessions) = {
+        let followers = hub.projections();
+        let tree = tree_of(&followers);
+        let run = (tree.runs().into_iter())
+            .max_by_key(|run| tree.agents(run.id).len())
+            .expect("a run");
+        (run.id, sessions_of(tree))
+    };
+    assert!(sessions.len() > 1, "{name}: the run has parts");
+    let figures = |hub: &mut Hub<SqliteStore>| {
+        let (status, body) = asked(hub, "GET", &format!("/v1/runs/{run}"), &[], b"");
+        assert_eq!(status, 200, "{name}: the run answers: {body}");
+        (body["requests"].clone(), body["cost"].clone())
+    };
+    let whole = figures(&mut hub);
+    bench.back(hub);
+    let mut hub = bench.hub(true);
+    tick(&mut hub);
+    let folded = sessions_of(tree_of(&hub.projections()));
+    assert!(
+        sessions.iter().all(|session| !folded.contains(session)),
+        "{name}: the run folded"
+    );
+    assert_eq!(figures(&mut hub), whole, "{name}: the rows of the run");
+    let Writes::Own(store) = &mut hub.writes else {
+        panic!("the hub writes its store");
+    };
+    store
+        .append(vec![late])
+        .expect("the store takes the late event");
+    hub.catch_up();
+    let back = sessions_of(tree_of(&hub.projections()));
+    assert!(
+        sessions.iter().all(|session| back.contains(session)),
+        "{name}: the parts came back"
+    );
+    // What the catch up brought back leaves the rows, and the writer's tree holds it again.
+    let fold = hub.fold.as_ref().expect("the hub folds");
+    assert!(
+        (fold.joined.found(&Key::Run(run)).expect("the rows read")).is_empty(),
+        "{name}: the rows of the group brought back are gone"
+    );
+    let writer = hub.viewed.lock().expect("the writer's tree");
+    assert!(
+        (sessions.iter()).all(|session| writer.tree.holds(&Key::Session(*session))),
+        "{name}: the writer's tree holds the group brought back"
+    );
+    drop(writer);
+    assert_eq!(
+        figures(&mut hub),
+        whole,
+        "{name}: the run's figures after the bring-back"
+    );
+}
+
+/// (d): a fold says once each line that the jobs of the scheduler say of the groups that folded,
+/// and a fold where nothing folds says none.
+#[test]
+fn a_fold_says_each_line_of_the_scheduler_once() {
+    let (_, seed) = logs().pop().expect("the seed");
+    let last = latest(&seed.texts);
+    let mut bench = Bench::new("fold-said", last);
+    std::fs::write(bench.home.folder().join(FILE), "[analysis]\non = true\n")
+        .expect("the file of the jobs is written");
+    bench.append(&seed.texts);
+    let mut hub = bench.hub(true);
+    hub.schedule(bench.home.folder(), last, Arc::new(NotJoined));
+    let _ = bench.said();
+    bench.clock.set(after(last, 2 * DAY_MS));
+    fold_all(&mut hub);
+    let said = bench.said();
+    let lines: Vec<&str> = said
+        .lines()
+        .filter(|line| line.contains("gives up the run"))
+        .collect();
+    assert!(
+        !lines.is_empty(),
+        "the analysis gives up a run that folded: {said}"
+    );
+    let once: BTreeSet<&str> = lines.iter().copied().collect();
+    assert_eq!(once.len(), lines.len(), "each line once: {said}");
+    assert!(folded(&hub) > 0, "a group folded");
+    fold_all(&mut hub);
+    assert!(
+        !bench.said().contains("gives up the run"),
+        "a fold where nothing folds says nothing"
+    );
+}
+
+/// What the memory of a hub holds, by what each projection that folds holds: the entries of the
+/// tree, of the activity, of the decisions and of the writer's tree, and the length of the state
+/// of cost, time and limits as they show it.
+fn held(hub: &Hub<SqliteStore>) -> [usize; 7] {
+    let followers = hub.projections();
+    let shown =
+        |state: Option<&dyn core::fmt::Debug>| state.map_or(0, |state| format!("{state:?}").len());
+    let writer = hub.viewed.lock().expect("the writer's tree").tree.held();
+    [
+        tree_of(&followers).held(),
+        followers.get::<Activity>().map_or(0, Activity::held),
+        followers.get::<Decisions>().map_or(0, Decisions::held),
+        writer,
+        shown(followers.get::<Cost>().map(|cost| cost as _)),
+        shown(followers.get::<Time>().map(|time| time as _)),
+        shown(followers.get::<Limits>().map(|limits| limits as _)),
+    ]
+}
+
+/// The days of the week that the test of memory plays.
+const DAYS: u32 = 4;
+
+/// The steps of an hour of the week, at which the test of memory ticks, as a fold is due once an
+/// hour.
+const HOUR: u32 = 6;
+
+/// What memory holds stays level over the folds of four days of the week at scale 1, played
+/// through the hooks of the hub and the writer of the store, as in the daemon, with the tick of
+/// the ends every hour: from the third day on, a day adds to each measure of [`held`] no more than
+/// a twentieth of what the first day held. At the end of the last day, every route
+/// answers from the hub that folded at every hour, from a hub that holds the whole log, and from
+/// the hub restarted, alike.
+#[test]
+fn the_memory_of_a_hub_that_folds_stays_level_over_the_days() {
+    let week = Week::at(1);
+    let start = Timestamp::from_unix_millis(hive_testkit::nightly::week::FROM_MS).expect("a time");
+    let mut bench = Bench::new("fold-week", start);
+    let mut hub = bench.hub(true);
+    // The hooks go through the writer of the store, as in the daemon, which syncs apart from them.
+    let running = hub
+        .hand_over(|store| Log::start(store, QUEUE_OF_JOBS))
+        .expect("the writer of the store starts");
+    let mut days: Vec<[usize; 7]> = Vec::new();
+    for step in 0..DAYS * DAY {
+        for hook in week.step(step) {
+            let stamp = Stamp {
+                at: Timestamp::from_unix_millis(hook.at_ms).expect("a time of the week"),
+                seed: hook.seed,
+            };
+            post(&bench, &mut hub, &stamp, &hook.input);
+        }
+        bench.clock.set(after(
+            start,
+            i64::from(step + 1) * hive_testkit::nightly::week::STEP_MS,
+        ));
+        if (step + 1) % HOUR == 0 {
+            tick(&mut hub);
+        }
+        if (step + 1) % DAY == 0 {
+            days.push(held(&hub));
+        }
+    }
+    let targets = targets(&mut hub);
+    let want = answered(&mut hub, &targets);
+    bench.store = Some(running.stop().expect("the writer stops"));
+    drop(hub);
+    let mut whole = bench.hub(false);
+    same(
+        &answered(&mut whole, &targets),
+        &want,
+        "the last day, the whole log",
+    );
+    bench.back(whole);
+    let mut restarted = bench.hub(true);
+    same(
+        &answered(&mut restarted, &targets),
+        &want,
+        "the last day, restarted",
+    );
+    eprintln!("held at the end of each day: {days:?}");
+    // From the third day on, a day adds to each measure at most a twentieth of what the first day
+    // held: without the fold a day adds about what the first day held.
+    let first = days[0];
+    for (day, pair) in days.windows(2).enumerate().skip(2) {
+        for (measure, ((was, now), first)) in pair[0].iter().zip(pair[1]).zip(first).enumerate() {
+            assert!(
+                now.saturating_sub(*was) <= first / 20,
+                "measure {measure} rose from {was} to {now} on day {}, over a twentieth of {first} of day 1: {days:?}",
+                day + 2
+            );
+        }
+    }
+}
+
+/// The first day of the week at `scale`, played through the hooks and the writer of the store with
+/// the close of the runs on each step and no fold, folded a day later a step at a time: how many
+/// groups each step folded, and how long each step held the hub, as `Hub::fold_ended` holds it.
+fn a_day_folded_in_steps(scale: u32) -> (Vec<usize>, Vec<std::time::Duration>) {
+    let week = Week::at(scale);
+    let start = Timestamp::from_unix_millis(hive_testkit::nightly::week::FROM_MS).expect("a time");
+    let mut bench = Bench::new("fold-step", start);
+    let mut hub = bench.hub(true);
+    let running = hub
+        .hand_over(|store| Log::start(store, QUEUE_OF_JOBS))
+        .expect("the writer of the store starts");
+    let close = |hub: &mut Hub<SqliteStore>| {
+        if let Some(waiting) = hub.close_runs() {
+            let kept = waiting.kept_now();
+            hub.closed(kept);
+        }
+    };
+    for step in 0..DAY {
+        for hook in week.step(step) {
+            let stamp = Stamp {
+                at: Timestamp::from_unix_millis(hook.at_ms).expect("a time of the week"),
+                seed: hook.seed,
+            };
+            post(&bench, &mut hub, &stamp, &hook.input);
+        }
+        let at = i64::from(step + 1) * hive_testkit::nightly::week::STEP_MS;
+        bench.clock.set(after(start, at));
+        close(&mut hub);
+    }
+    bench.clock.set(after(start, 2 * DAY_MS + 2 * 3_600_000));
+    close(&mut hub);
+    let (mut counts, mut holds) = (Vec::new(), Vec::new());
+    let most = std::time::Duration::from_secs(3600);
+    // The search of the round, which the catch up of the close started with the writer, off the
+    // lock of the hub: a step waits for it.
+    let search = Arc::clone(&hub.fold.as_ref().expect("the hub folds").search);
+    loop {
+        let found = matches!(*search.lock().expect("the search"), super::Search::Found(_));
+        if found {
+            break;
+        }
+        let waiting = hub.find_ended().or_else(|| hub.fold_ended());
+        let waiting = waiting.expect("the search of the round, or the wait for it");
+        assert!(waiting.kept_now().0.is_ok(), "the search is kept");
+    }
+    // The same search of the writer's tree, timed.
+    let search = {
+        let fold = hub.fold.as_ref().expect("the hub folds");
+        let before = fold.folding.before(bench.clock.as_ref());
+        let viewed = hub.viewed.lock().expect("the writer's tree");
+        let deadline = Deadline::after(most);
+        let rests = (viewed.tree.ended(before).iter())
+            .filter(|group| super::part_of(&viewed.tree, group).is_none())
+            .count();
+        let took = most.saturating_sub(deadline.left());
+        assert!(rests > 0, "the search finds the rests that ended");
+        took
+    };
+    loop {
+        let before = folded(&hub);
+        let deadline = Deadline::after(most);
+        let waiting = hub.fold_ended();
+        holds.push(most.saturating_sub(deadline.left()));
+        if let Some(waiting) = waiting {
+            assert!(waiting.kept_now().0.is_ok(), "the rows of a step are kept");
+        }
+        counts.push(folded(&hub) - before);
+        if !hub.folds_more() {
+            break;
+        }
+    }
+    let left = ended(&hub, after(bench.clock.now(), -DAY_MS));
+    bench.store = Some(running.stop().expect("the writer stops"));
+    assert_eq!(left, 0, "every group that ended past the hold folded");
+    let mut sorted = holds.clone();
+    sorted.sort();
+    eprintln!(
+        "a day at scale {scale} folded {} groups in {} steps, the search of the writer {search:?}, the hold of a step at most {:?} and at the median {:?}: steps of {counts:?}, holding the hub {holds:?}",
+        counts.iter().sum::<usize>(),
+        counts.len(),
+        sorted.last().copied().unwrap_or_default(),
+        sorted.get(sorted.len() / 2).copied().unwrap_or_default(),
+    );
+    (counts, holds)
+}
+
+/// A backlog folds a step at a time (T176): the first day of the week at scale 1, folded a day
+/// later, folds in steps of at most [`STEP`] groups, each step but the last at least half full, so
+/// that a backlog of `n` groups takes `n / STEP` steps rounded up, or one more where a rest and its
+/// parts do not fit the end of a step.
+#[test]
+fn a_backlog_folds_a_step_at_a_time() {
+    let (steps, _) = a_day_folded_in_steps(1);
+    let total: usize = steps.iter().sum();
+    assert!(
+        total > STEP,
+        "the backlog takes more than a step: {steps:?}"
+    );
+    assert!(
+        steps.iter().all(|n| *n <= STEP),
+        "a step folds at most {STEP} groups: {steps:?}"
+    );
+    let (_, full) = steps.split_last().expect("a step");
+    assert!(
+        full.iter().all(|n| *n >= STEP / 2),
+        "each step but the last is at least half full: {steps:?}"
+    );
+    assert!(
+        (total.div_ceil(STEP)..=total.div_ceil(STEP) + 1).contains(&steps.len()),
+        "{total} groups take {} steps: {steps:?}",
+        steps.len()
+    );
+}
+
+/// A receiver of telemetry of a test, which reads a body as the texts of events, one a line, as a
+/// reader of telemetry gives the events of a session that it names.
+struct Replays;
+
+impl Receiver for Replays {
+    fn harness(&self) -> &str {
+        "claude-code"
+    }
+
+    fn takes(&self, _: Signal, _: &str) -> Result<(), NotReceived> {
+        Ok(())
+    }
+
+    fn parts(&self, body: &[u8], _: usize) -> Vec<Vec<u8>> {
+        vec![body.to_vec()]
+    }
+
+    fn receive(&self, body: &[u8], _: &Cx<'_>) -> Result<Received, NotReceived> {
+        let body = core::str::from_utf8(body).map_err(|why| NotReceived::Body(why.to_string()))?;
+        let events = (body.lines())
+            .map(|text| {
+                let raw =
+                    serde_json::from_str(text).map_err(|why| NotReceived::Body(why.to_string()))?;
+                match ReadEvent::from_text(raw) {
+                    Ok(ReadEvent::Read(event)) => Ok(*event),
+                    _ => Err(NotReceived::Body("not an event of this build".to_owned())),
+                }
+            })
+            .collect::<Result<Vec<Event>, NotReceived>>()?;
+        Ok(Received {
+            observed: {
+                let mut observed = Observed::default();
+                observed.events = events;
+                observed
+            },
+            said: Vec::new(),
+            said_once: Vec::new(),
+        })
+    }
+}
+
+/// How a late event of a session comes to the hub ([`a_late_event_writes_no_second_start`]).
+#[derive(Clone, Copy, Debug)]
+enum Late {
+    /// As telemetry, through the job of telemetry, which takes events with the writer's tree.
+    Telemetry,
+    /// As a part writes, through the writer of the store.
+    Part,
+    /// As the importer of transcripts hands a transcript of the session (`Hub::hand`), which the
+    /// adapter observes with the writer's tree.
+    Import,
+}
+
+/// The recorded transcript of the kit, as the transcript of the session of the harness id `named`.
+fn transcript_of(named: &str) -> Vec<u8> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("hive-claude")
+        .join("fixtures")
+        .join("transcripts")
+        .join("first-session")
+        .join("transcript.jsonl");
+    let recorded = std::fs::read_to_string(path).expect("the recorded transcript reads");
+    let first: Value = serde_json::from_str(recorded.lines().next().expect("a first line"))
+        .expect("the first line is JSON");
+    let id = first["sessionId"]
+        .as_str()
+        .expect("the line names its session");
+    recorded.replace(id, named).into_bytes()
+}
+
+/// F2, one door back: a late event of a session that folded, written by telemetry or by a part,
+/// brings its group back before it is taken, so that the log takes what a hub that never folded
+/// takes of it, with no second start of the run, and every answer is the same. The job of a hook
+/// is (c), [`a_late_hook_of_a_folded_session_is_taken_as_though_nothing_folded`].
+fn a_late_event_writes_no_second_start(late: Late) {
+    let hooks = session_of_the_week();
+    let (first, _) = hooks[0];
+    let (mut logs, mut answers) = (Vec::new(), Vec::new());
+    let mut targets = Vec::new();
+    for folds in [false, true] {
+        let mut bench = Bench::new("fold-door", first.at);
+        let mut hub = bench.hub(folds);
+        hub.receiving(Arc::new(Replays));
+        for (stamp, input) in &hooks {
+            post(&bench, &mut hub, stamp, input);
+        }
+        let ended_at = bench.clock.now();
+        bench.clock.set(after(ended_at, 2 * DAY_MS));
+        tick(&mut hub);
+        if folds {
+            assert!(folded(&hub) > 0, "{late:?}: the session folded");
+        }
+        let turn = (texts(&hub).into_iter().rev())
+            .find(|text| text.contains("\"kind\":\"turn.started\""))
+            .expect("a turn of the session");
+        let mut event: Value = serde_json::from_str(&turn).expect("an event");
+        event["id"] = Value::String("01b90000-0000-7000-8ffe-000000000001".to_owned());
+        let text = event.to_string();
+        match late {
+            Late::Telemetry => {
+                let (status, body) = asked(
+                    &mut hub,
+                    "POST",
+                    "/telemetry/claude-code/v1/logs",
+                    &[("Content-Type", "application/json")],
+                    text.as_bytes(),
+                );
+                assert!(
+                    status < 300,
+                    "{late:?}: the telemetry is taken: {status} {body}"
+                );
+            }
+            Late::Part => {
+                let waiting = hub
+                    .write(Box::new(move |writing| {
+                        writing.writer().append(vec![text]).map(drop)
+                    }))
+                    .expect("the job of the part is taken");
+                hub.written(waiting.kept_now())
+                    .expect("the part's write is kept");
+            }
+            Late::Import => {
+                let hook: Value = serde_json::from_str(&hooks[0].1).expect("a hook");
+                let named = hook["session_id"]
+                    .as_str()
+                    .expect("the harness id of the session");
+                let (waiting, _) = hub
+                    .hand(Handing {
+                        harness: "claude-code".to_owned(),
+                        source: Source::TranscriptImport,
+                        bytes: transcript_of(named),
+                        resume: None,
+                        adding: Box::new(|_| Ok(Vec::new())),
+                    })
+                    .expect("the import is taken");
+                hub.written(waiting.kept_now()).expect("the import is kept");
+            }
+        }
+        if folds {
+            let sessions = sessions_of(tree_of(&hub.projections()));
+            assert!(!sessions.is_empty(), "{late:?}: the group stands again");
+        }
+        if targets.is_empty() {
+            targets = self::targets(&mut hub);
+        }
+        answers.push(answered(&mut hub, &targets));
+        logs.push(texts(&hub));
+    }
+    let starts = |log: &[String]| {
+        (log.iter())
+            .filter(|text| text.contains("\"kind\":\"run.started\""))
+            .count()
+    };
+    assert_eq!(
+        starts(&logs[1]),
+        starts(&logs[0]),
+        "{late:?}: no second start"
+    );
+    // An import has no stamp, so its take draws the ids of its events from the daemon's source
+    // of randomness, and the door that observes it again draws others: the log and the answers
+    // are the same once each id of the second is read as the id at its place in the first, and
+    // with no cursor, which reads the ids.
+    let drawn: BTreeMap<String, String> = if matches!(late, Late::Import) {
+        let id = |text: &String| {
+            let event: Value = serde_json::from_str(text).expect("an event");
+            event["id"].as_str().expect("an id").to_owned()
+        };
+        (logs[1].iter().map(id))
+            .zip(logs[0].iter().map(id))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+    let none = BTreeMap::new();
+    let read = |value: &mut Value, second: bool| {
+        let drawn = if second { &drawn } else { &none };
+        scrubbed(value, drawn, !drawn.is_empty());
+    };
+    let log = |log: &[String], second: bool| -> Vec<Value> {
+        (log.iter())
+            .map(|text| {
+                let mut event = serde_json::from_str(text).expect("an event");
+                read(&mut event, second);
+                event
+            })
+            .collect()
+    };
+    assert_eq!(
+        log(&logs[0], false),
+        log(&logs[1], true),
+        "{late:?}: the log is the same, folded or not"
+    );
+    let cursors = !drawn.is_empty();
+    let answer = |answers: &[(String, u16, Value)], second: bool| -> Vec<(String, u16, Value)> {
+        (answers.iter().cloned())
+            .map(|(route, status, mut body)| {
+                scrubbed(&mut body, if second { &drawn } else { &none }, cursors);
+                (route, status, body)
+            })
+            .collect()
+    };
+    same(
+        &answer(&answers[1], true),
+        &answer(&answers[0], false),
+        &format!("{late:?}: every answer"),
+    );
+}
+
+/// `value` with each string that `drawn` names read as the string it gives, and, where
+/// `cursors` says so, with no field `cursor`.
+fn scrubbed(value: &mut Value, drawn: &BTreeMap<String, String>, cursors: bool) {
+    match value {
+        Value::String(text) => {
+            if let Some(first) = drawn.get(text.as_str()) {
+                first.clone_into(text);
+            }
+        }
+        Value::Array(values) => {
+            (values.iter_mut()).for_each(|value| scrubbed(value, drawn, cursors))
+        }
+        Value::Object(fields) => {
+            if cursors {
+                fields.remove("cursor");
+            }
+            (fields.values_mut()).for_each(|value| scrubbed(value, drawn, cursors));
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// F2 for the job of telemetry ([`a_late_event_writes_no_second_start`]).
+#[test]
+fn a_late_event_of_telemetry_writes_no_second_start() {
+    a_late_event_writes_no_second_start(Late::Telemetry);
+}
+
+/// F2 for the importer of transcripts, through `Hub::hand`
+/// ([`a_late_event_writes_no_second_start`]).
+#[test]
+fn a_late_import_of_a_transcript_writes_no_second_start() {
+    a_late_event_writes_no_second_start(Late::Import);
+}
+
+/// F2 for a part that writes events itself ([`a_late_event_writes_no_second_start`]).
+#[test]
+fn a_late_event_of_a_part_writes_no_second_start() {
+    a_late_event_writes_no_second_start(Late::Part);
+}
+
+/// F3, nothing derived is frozen: on the log of the cache with its session and run ended, the
+/// windows defined after the fold give the context of the folded session the window and the share
+/// that a hub that holds the whole log gives it; and a later start at another workspace of the
+/// same place, with an earlier time, moves the workspace that shows the place of the folded
+/// session, as it moves it in memory.
+#[test]
+fn what_the_world_says_after_a_fold_is_read_as_memory_reads_it() {
+    let (_, mut log) = (logs().into_iter())
+        .find(|(name, _)| name.ends_with("cache"))
+        .expect("the log of the cache");
+    let started = (log.texts.iter())
+        .find(|text| text.contains("\"kind\":\"session.started\""))
+        .expect("a start")
+        .clone();
+    let start: Value = serde_json::from_str(&started).expect("an event");
+    let (node, w1) = (start["node"].clone(), start["data"]["workspace"].clone());
+    let w2 = "2e33a951-3bd9-8358-a370-0000000000c2";
+    for (n, (workspace, folder)) in [(w1.as_str().expect("an id"), "a"), (w2, "b")]
+        .into_iter()
+        .enumerate()
+    {
+        let record = serde_json::json!({
+            "id": format!("01b90000-0000-7000-8ffd-00000000000{n}"),
+            "at": start["at"], "node": node, "source": "hive",
+            "run": null, "agent": null, "session": null, "turn": null, "actor": null,
+            "kind": "workspace.recorded", "version": 1,
+            "data": {"workspace": workspace, "system": "macos",
+                "folder": format!("/Users/dev/{folder}"), "resolved": "/Users/dev/shop",
+                "source": null, "checkout": null, "repository": null},
+        });
+        log.texts.insert(0, record.to_string());
+    }
+    log.texts.extend(ends_of(&log.texts, 0).1);
+    // The start of another run at the second workspace of the place, an hour before the first.
+    let (run, agent, session) = (
+        start["run"].clone(),
+        start["agent"].clone(),
+        start["session"].clone(),
+    );
+    let mut later: Vec<String> = Vec::new();
+    for (n, kind) in ["run.started", "agent.started", "session.started"]
+        .into_iter()
+        .enumerate()
+    {
+        let text = (log.texts.iter())
+            .find(|text| text.contains(&format!("\"kind\":\"{kind}\"")))
+            .expect("a start of each kind");
+        let mut event: Value = serde_json::from_str(text).expect("an event");
+        event["id"] = Value::String(format!("01b90000-0000-7000-8ffc-00000000000{n}"));
+        let at: Timestamp = event["at"]
+            .as_str()
+            .expect("a time")
+            .parse()
+            .expect("a time");
+        event["at"] = serde_json::to_value(after(at, -3_600_000)).expect("a time");
+        if kind == "session.started" {
+            event["data"]["workspace"] = Value::String(w2.to_owned());
+        }
+        let text = event
+            .to_string()
+            .replace(
+                run.as_str().expect("a run"),
+                "01b9061d-e500-7c4d-a41f-0000000000b1",
+            )
+            .replace(
+                agent.as_str().expect("an agent"),
+                "01b9061d-e500-7fce-a31d-0000000000b2",
+            )
+            .replace(
+                session.as_str().expect("a session"),
+                "01b9061d-e500-7465-943b-0000000000b3",
+            );
+        later.push(text);
+    }
+    let windows = World {
+        windows: vec![(
+            DialSetting::try_from("fake-model".to_owned()).expect("a model"),
+            Count::new(200_000).expect("a count"),
+        )],
+        ..World::default()
+    };
+    let last = latest(&log.texts);
+    let at = after(last, 2 * DAY_MS + 3_600_000);
+    // Both benches start at one time, so that their stores have one id, which the cursors name.
+    let mut bench = Bench::new("fold-world", last);
+    bench.append(&log.texts);
+    bench.append(&later);
+    bench.clock.set(at);
+    let mut whole = bench.hub(false);
+    whole.define(windows.clone(), None);
+    let targets = targets(&mut whole);
+    let want = answered(&mut whole, &targets);
+    let said = format!("{want:?}");
+    assert!(said.contains("200000"), "the window of the model is read");
+    assert!(said.contains(w2), "the place shows the second workspace");
+    bench.back(whole);
+    // The hub that folds holds the log before the later start, and folds before the windows.
+    let mut bench = Bench::new("fold-world", last);
+    bench.append(&log.texts);
+    let mut hub = bench.hub(true);
+    bench.clock.set(at);
+    fold_all(&mut hub);
+    assert!(folded(&hub) > 0, "the session folded");
+    hub.define(windows, None);
+    assert!(
+        sessions_of(tree_of(&hub.projections())).is_empty(),
+        "no rebuild took it back"
+    );
+    let Writes::Own(store) = &mut hub.writes else {
+        panic!("the hub writes its store");
+    };
+    store
+        .append(later)
+        .expect("the store takes the later start");
+    hub.catch_up();
+    same(
+        &answered(&mut hub, &targets),
+        &want,
+        "the world after the fold",
+    );
+}
+
+/// Closes the runs of the hub two hours after the last hook, as the tick does, when no group has
+/// ended past the hold, so that the fold that the catch up of the close starts folds nothing, and
+/// then moves the clock two days on, with nothing caught up: the groups ended past the hold, and
+/// no step of the fold took them yet.
+fn closed_before_the_hold(bench: &Bench, hub: &mut Hub<SqliteStore>) {
+    let ended = bench.clock.now();
+    bench.clock.set(after(ended, 2 * 3_600_000));
+    if let Some(waiting) = hub.close_runs() {
+        let kept = waiting.kept_now();
+        hub.closed(kept);
+    }
+    assert_eq!(folded(hub), 0, "nothing ended past the hold at the close");
+    bench.clock.set(after(ended, 2 * DAY_MS));
+}
+
+/// A late event of the session of a log: its latest start of a turn, under an id of its own.
+fn late_turn(hub: &Hub<SqliteStore>) -> String {
+    let turn = (texts(hub).into_iter().rev())
+        .find(|text| text.contains("\"kind\":\"turn.started\""))
+        .expect("a turn of the session");
+    let mut event: Value = serde_json::from_str(&turn).expect("an event");
+    event["id"] = Value::String("01b90000-0000-7000-8ffe-000000000001".to_owned());
+    event.to_string()
+}
+
+/// A job of a part that appends `text` to the log, as the importer of transcripts does.
+fn appends(text: String) -> crate::daemon::served::PartJob {
+    Box::new(move |writing| writing.writer().append(vec![text]).map(drop))
+}
+
+/// A late hook of the first session of the week, at the time of the clock.
+fn late_hook(bench: &Bench, hub: &mut Hub<SqliteStore>, hooks: &[(Stamp, String)], seed: u8) {
+    let (_, input) = (hooks.iter())
+        .find(|(_, input)| input.contains("UserPromptSubmit"))
+        .unwrap_or(&hooks[1]);
+    let stamp = Stamp {
+        at: bench.clock.now(),
+        seed: [seed; 16],
+    };
+    post(bench, hub, &stamp, input);
+}
+
+/// Hands the store of a hub to a writer with a queue of one job: the writer and its handle.
+fn kept_by_a_queue_of_one(hub: &mut Hub<SqliteStore>) -> (Log, hive_store::log::writer::Running) {
+    hub.hand_over(|store| {
+        let (log, running) = Log::start(store, NonZeroUsize::MIN)?;
+        Ok((log.clone(), (log, running)))
+    })
+    .expect("the writer of the store starts")
+}
+
+/// Holds the writer busy with a job, and fills its queue of one with another, until it is let go
+/// ([`let_go`]): a job handed meanwhile is refused ([`Busy::Full`]).
+fn held_full(log: &Log) -> (mpsc::Sender<()>, mpsc::Receiver<()>) {
+    let (began, beginning) = mpsc::channel::<()>();
+    let (release, released) = mpsc::channel::<()>();
+    log.try_run(
+        move |_store| {
+            let _ = began.send(());
+            let _ = released.recv();
+            Ok(())
+        },
+        |_: Result<(), StoreError>| {},
+    )
+    .expect("the writer takes the job that holds it");
+    beginning.recv().expect("the writer is held");
+    let (ran, filled) = mpsc::channel::<()>();
+    log.try_run(
+        move |_store| {
+            let _ = ran.send(());
+            Ok(())
+        },
+        |_: Result<(), StoreError>| {},
+    )
+    .expect("a job fills the queue of one");
+    (release, filled)
+}
+
+/// Lets go the writer that [`held_full`] holds, and waits until it runs the job that filled its
+/// queue, so that its queue takes a job again.
+fn let_go((release, filled): (mpsc::Sender<()>, mpsc::Receiver<()>)) {
+    drop(release);
+    filled
+        .recv()
+        .expect("the writer runs the job that filled its queue");
+}
+
+thread_local! {
+    /// Whether the rows of a test fail each removal ([`Rows`]), on the thread of the test.
+    static UNFOLDS_NOT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// The rows of the store of a test: they fail each removal while [`UNFOLDS_NOT`] holds on the
+/// thread of the test, as a store that cannot remove them fails, and where `older` holds they
+/// write each row as a build of an earlier format of the rows would have, with a name and data
+/// that this build reads otherwise.
+struct Rows<'s> {
+    store: &'s mut SqliteStore,
+    older: bool,
+}
+
+/// That the store of a test removes no rows.
+fn removes_no_rows() -> StoreError {
+    StoreError::new("the store of the test removes no rows")
+}
+
+impl FoldedRead for Rows<'_> {
+    fn page(
+        &self,
+        mark: &Mark,
+        family: &str,
+        order: Order,
+        after: Option<Place>,
+        narrow: &Narrow,
+        limit: NonZeroUsize,
+    ) -> Result<Vec<Row>, StoreError> {
+        FoldedRead::page(self.store, mark, family, order, after, narrow, limit)
+    }
+
+    fn row(&self, mark: &Mark, family: &str, key: &str) -> Result<Option<Row>, StoreError> {
+        FoldedRead::row(self.store, mark, family, key)
+    }
+
+    fn found(&self, key: &Key) -> Result<Vec<FoldedAt>, StoreError> {
+        FoldedRead::found(self.store, key)
+    }
+
+    fn group(&self, run: RunId) -> Result<Option<Group>, StoreError> {
+        FoldedRead::group(self.store, run)
+    }
+
+    fn group_under(&self, mark: &Mark, run: RunId) -> Result<Option<Group>, StoreError> {
+        FoldedRead::group_under(self.store, mark, run)
+    }
+
+    fn folded(&self) -> Result<Vec<FoldedAt>, StoreError> {
+        FoldedRead::folded(self.store)
+    }
+}
+
+impl FoldedWrite for Rows<'_> {
+    fn fold(&mut self, folded: &[Folded]) -> Result<(), StoreError> {
+        if !self.older {
+            return FoldedWrite::fold(self.store, folded);
+        }
+        let older: Vec<Folded> = (folded.iter().cloned())
+            .map(|mut folded| {
+                for row in &mut folded.rows {
+                    row.name = row.name.as_ref().map(|_| "of an earlier format".to_owned());
+                    row.data = row.data.as_ref().map(|_| "{\"format\":1}".to_owned());
+                }
+                folded
+            })
+            .collect();
+        FoldedWrite::fold(self.store, &older)
+    }
+
+    fn unfold(&mut self, groups: &[RunId]) -> Result<(), StoreError> {
+        if UNFOLDS_NOT.get() {
+            return Err(removes_no_rows());
+        }
+        FoldedWrite::unfold(self.store, groups)
+    }
+
+    fn unfold_under(&mut self, mark: &Mark, groups: &[RunId]) -> Result<(), StoreError> {
+        if UNFOLDS_NOT.get() {
+            return Err(removes_no_rows());
+        }
+        FoldedWrite::unfold_under(self.store, mark, groups)
+    }
+
+    fn drop_mark(&mut self, mark: &Mark) -> Result<(), StoreError> {
+        FoldedWrite::drop_mark(self.store, mark)
+    }
+}
+
+/// The rows of the writer of a test that fail each removal while [`UNFOLDS_NOT`] holds
+/// ([`Rows`]): each call leaks the little that it borrows, as a test makes few.
+fn unfolds_not(store: &mut SqliteStore) -> &mut dyn FoldedWrite {
+    Box::leak(Box::new(Rows {
+        store,
+        older: false,
+    }))
+}
+
+/// The rows of the writer of a test that writes rows of an earlier format ([`Rows`]), as
+/// [`unfolds_not`] leaks them.
+fn older(store: &mut SqliteStore) -> &mut dyn FoldedWrite {
+    Box::leak(Box::new(Rows { store, older: true }))
+}
+
+/// How the job that removes the rows of a group that the catch up brought back does not happen.
+#[derive(Clone, Copy, Debug)]
+enum Unfold {
+    /// The writer refuses it, as a full queue refuses a job.
+    Refused,
+    /// It fails, as a store that cannot remove the rows fails it.
+    Failed,
+}
+
+/// A part writes a late event of a folded session, as the importer does, and
+/// the net of the catch up brings its group back. Where the job that removes its rows, and gives
+/// the writer's tree the group again, is refused or fails, the keys of the group stay with the
+/// hub, so that a late hook of the session reads the store, finds the rows that stayed, brings the
+/// group into the writer's tree, and writes no second start of its run.
+fn a_late_hook_after_an_unfold_that_did_not_happen_writes_no_second_start(unfold: Unfold) {
+    let hooks = session_of_the_week();
+    let (first, _) = hooks[0];
+    let mut bench = Bench::new("fold-unfold", first.at);
+    let mut hub = match unfold {
+        Unfold::Refused => bench.hub(true),
+        Unfold::Failed => {
+            let store = bench.store.as_ref().expect("the bench holds its store");
+            let read = Box::new(store.reader());
+            bench.hub_by(unfolds_not, read)
+        }
+    };
+    for (stamp, input) in &hooks {
+        post(&bench, &mut hub, stamp, input);
+    }
+    let sessions = sessions_of(tree_of(&hub.projections()));
+    bench.clock.set(after(bench.clock.now(), 2 * DAY_MS));
+    tick(&mut hub);
+    assert!(folded(&hub) > 0, "{unfold:?}: the session folded");
+    let text = late_turn(&hub);
+    let running = match unfold {
+        Unfold::Refused => {
+            let (log, running) = kept_by_a_queue_of_one(&mut hub);
+            let waiting = hub
+                .write(appends(text))
+                .expect("the job of the part is taken");
+            let kept = waiting.kept_now();
+            let held = held_full(&log);
+            hub.written(kept).expect("the part's write is kept");
+            let_go(held);
+            Some(running)
+        }
+        Unfold::Failed => {
+            UNFOLDS_NOT.set(true);
+            let waiting = hub
+                .write(appends(text))
+                .expect("the job of the part is taken");
+            let written = hub.written(waiting.kept_now());
+            UNFOLDS_NOT.set(false);
+            written.expect("the part's write is kept");
+            None
+        }
+    };
+    let stands = sessions_of(tree_of(&hub.projections()));
+    assert!(
+        sessions.iter().all(|session| stands.contains(session)),
+        "{unfold:?}: the catch up brought the group back"
+    );
+    let fold = hub.fold.as_ref().expect("the hub folds");
+    assert!(
+        (sessions.iter()).all(|session| fold.joined.may_hold(&Key::Session(*session))),
+        "{unfold:?}: the keys of the group stay with the hub while its rows stay"
+    );
+    let starts = starts_of(&texts(&hub));
+    late_hook(&bench, &mut hub, &hooks, 5);
+    assert_eq!(
+        starts_of(&texts(&hub)),
+        starts,
+        "{unfold:?}: a late hook writes no second start"
+    );
+    let writer = hub.viewed.lock().expect("the writer's tree");
+    assert!(
+        (sessions.iter()).all(|session| writer.tree.holds(&Key::Session(*session))),
+        "{unfold:?}: the writer's tree holds the group again"
+    );
+    drop(writer);
+    // The rows that stayed go with the next fold of the group, or at the next start, which
+    // writes again what no longer holds; until then each key of them still reads the store.
+    let fold = hub.fold.as_ref().expect("the hub folds");
+    assert!(
+        (sessions.iter()).all(|session| {
+            let key = Key::Session(*session);
+            fold.joined.found(&key).expect("the rows read").is_empty() || fold.joined.may_hold(&key)
+        }),
+        "{unfold:?}: no row of the store stays without its keys"
+    );
+    if let Some(running) = running {
+        running.stop().expect("the writer stops");
+    }
+}
+
+/// D1 where the writer refuses the job ([`a_late_hook_after_an_unfold_that_did_not_happen_writes_no_second_start`]).
+#[test]
+fn a_late_hook_after_a_refused_unfold_writes_no_second_start() {
+    a_late_hook_after_an_unfold_that_did_not_happen_writes_no_second_start(Unfold::Refused);
+}
+
+/// D1 where the job fails ([`a_late_hook_after_an_unfold_that_did_not_happen_writes_no_second_start`]).
+#[test]
+fn a_late_hook_after_a_failed_unfold_writes_no_second_start() {
+    a_late_hook_after_an_unfold_that_did_not_happen_writes_no_second_start(Unfold::Failed);
+}
+
+/// The job of a step writes no rows of a group that the catch up
+/// brought back after the step handed the job, so that the store holds no row of a group that
+/// stands. Here the job that would remove the rows after it is refused, as a full queue refuses
+/// it, so that the store keeps what the job of the step left.
+#[test]
+fn the_job_of_a_step_writes_no_group_brought_back_before_it_runs() {
+    let hooks = session_of_the_week();
+    let (first, _) = hooks[0];
+    let mut bench = Bench::new("fold-l1", first.at);
+    let mut hub = bench.hub(true);
+    for (stamp, input) in &hooks {
+        post(&bench, &mut hub, stamp, input);
+    }
+    let sessions = sessions_of(tree_of(&hub.projections()));
+    closed_before_the_hold(&bench, &mut hub);
+    let text = late_turn(&hub);
+    let (log, running) = kept_by_a_queue_of_one(&mut hub);
+    // A part writes a late event of the session, which the projections have not taken yet.
+    let waiting = hub
+        .write(appends(text))
+        .expect("the job of the part is taken");
+    let kept = waiting.kept_now();
+    if let Some(waiting) = hub.find_ended() {
+        assert!(
+            waiting.kept_now().0.is_ok(),
+            "the search of the round is kept"
+        );
+    }
+    let (began, beginning) = mpsc::channel::<()>();
+    let (release, released) = mpsc::channel::<()>();
+    log.try_run(
+        move |_store| {
+            let _ = began.send(());
+            let _ = released.recv();
+            Ok(())
+        },
+        |_: Result<(), StoreError>| {},
+    )
+    .expect("the writer takes the job that holds it");
+    beginning.recv().expect("the writer is held");
+    let step = hub
+        .fold_ended()
+        .expect("the step hands its rows to the writer");
+    assert!(folded(&hub) > 0, "the session folds in the step");
+    hub.written(kept).expect("the part's write is kept");
+    drop(release);
+    assert!(step.kept_now().0.is_ok(), "the job of the step is kept");
+    let stands = sessions_of(tree_of(&hub.projections()));
+    assert!(
+        sessions.iter().all(|session| stands.contains(session)),
+        "the catch up brought the group back"
+    );
+    let fold = hub.fold.as_ref().expect("the hub folds");
+    assert!(
+        (sessions.iter()).all(|session| {
+            (fold.joined.found(&Key::Session(*session)))
+                .expect("the rows read")
+                .is_empty()
+        }),
+        "the store holds no row of a group that stands"
+    );
+    running.stop().expect("the writer stops");
+}
+
+/// A step reads again whether each group that the search of its round found
+/// still ended, so that a group that a late event keeps from ending between the search and the
+/// step does not fold: here an event of the session at the time of the clock, which a part
+/// writes.
+#[test]
+fn a_group_that_a_late_event_keeps_from_its_step_does_not_fold() {
+    let hooks = session_of_the_week();
+    let (first, _) = hooks[0];
+    let mut bench = Bench::new("fold-search", first.at);
+    let mut hub = bench.hub(true);
+    for (stamp, input) in &hooks {
+        post(&bench, &mut hub, stamp, input);
+    }
+    let sessions = sessions_of(tree_of(&hub.projections()));
+    closed_before_the_hold(&bench, &mut hub);
+    if let Some(waiting) = hub.find_ended() {
+        assert!(
+            waiting.kept_now().0.is_ok(),
+            "the search of the round is kept"
+        );
+    }
+    assert!(
+        matches!(&*hub.fold.as_ref().expect("the hub folds").search.lock().expect("the search"), super::Search::Found(found) if !found.is_empty()),
+        "the search finds the session ended"
+    );
+    let mut event: Value = serde_json::from_str(&late_turn(&hub)).expect("an event");
+    event["at"] = serde_json::to_value(bench.clock.now()).expect("a time");
+    let waiting = (hub.write(appends(event.to_string()))).expect("the job of the part is taken");
+    hub.written(waiting.kept_now())
+        .expect("the part's write is kept");
+    fold_all(&mut hub);
+    assert_eq!(
+        folded(&hub),
+        0,
+        "the session that a late event kept from ending does not fold"
+    );
+    let stands = sessions_of(tree_of(&hub.projections()));
+    assert!(
+        sessions.iter().all(|session| stands.contains(session)),
+        "the session stands"
+    );
+}
+
+/// What the stand-in of [`Ends`] notes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Note {
+    /// It took an event of this session, or of none.
+    Took(Option<SessionId>),
+    /// It heard the end of a bring-back.
+    Ended,
+}
+
+/// A parted projection of a test that holds nothing, and notes each event that it takes and each
+/// end of a bring-back that it hears, in their order.
+#[derive(Debug, Default)]
+struct Ends(Arc<Mutex<Vec<Note>>>);
+
+impl PartialEq for Ends {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Projection for Ends {
+    fn name(&self) -> &'static str {
+        "the ends of a test"
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn reads(&self) -> Reads {
+        Reads::All
+    }
+
+    fn apply(&mut self, stored: &Stored) {
+        let session = match &stored.event {
+            ReadEvent::Read(event) => event.session,
+            _ => None,
+        };
+        self.0.lock().expect("the notes").push(Note::Took(session));
+    }
+
+    fn reset(&mut self) {}
+}
+
+impl Parted for Ends {
+    fn forget(&mut self, _: &Group) {}
+
+    fn back_ended(&mut self) {
+        self.0.lock().expect("the notes").push(Note::Ended);
+    }
+
+    fn holds(&self, _: &Key) -> bool {
+        false
+    }
+}
+
+/// That `heard` ends with the one end of a bring-back, after an event of each of `sessions`.
+fn ends_after(heard: &[Note], sessions: &[SessionId], place: &str) {
+    let ends = heard.iter().filter(|note| **note == Note::Ended).count();
+    assert_eq!(ends, 1, "{place}: the bring-back ends once: {heard:?}");
+    assert_eq!(
+        heard.last(),
+        Some(&Note::Ended),
+        "{place}: the end comes last: {heard:?}"
+    );
+    for session in sessions {
+        assert!(
+            heard.contains(&Note::Took(Some(*session))),
+            "{place}: the end comes after the events of the session {session}: {heard:?}"
+        );
+    }
+}
+
+/// T182 with #751: a session that the person resumes by hand three days after it ended, once its
+/// group folded, its run closed an hour after its end, and the daemon started again. The resume
+/// brings the group back through the door, and its run closes again an hour after the second end.
+/// The log is that of a hub that never folded, and so is every answer, of the hub that folded and
+/// of a start that rebuilds the whole log without a fold.
+#[test]
+fn a_session_resumed_after_a_restart_reads_as_its_log_rebuilt() {
+    let hooks = session_of_the_week();
+    let (first, _) = hooks[0];
+    let (mut logs, mut answers) = (Vec::new(), Vec::new());
+    let mut targets = Vec::new();
+    for folds in [false, true] {
+        let mut bench = Bench::new("fold-resumed", first.at);
+        let mut hub = bench.hub(folds);
+        for (stamp, input) in &hooks {
+            post(&bench, &mut hub, stamp, input);
+        }
+        let ended_at = bench.clock.now();
+        for hours in [2, 48] {
+            bench.clock.set(after(ended_at, hours * 3_600_000));
+            tick(&mut hub);
+        }
+        if folds {
+            assert!(folded(&hub) > 0, "the session folded");
+            bench.back(hub);
+            hub = bench.hub(folds);
+            assert!(
+                sessions_of(tree_of(&hub.projections())).is_empty(),
+                "the start holds the session in rows alone"
+            );
+        }
+        let resumed_at = after(ended_at, 3 * DAY_MS);
+        for (n, (stamp, input)) in hooks.iter().enumerate() {
+            let mut seed = stamp.seed;
+            seed[0] ^= 0x5a;
+            let stamp = Stamp {
+                at: after(resumed_at, i64::try_from(n).expect("a count")),
+                seed,
+            };
+            let input = input.replace("\"source\":\"startup\"", "\"source\":\"resume\"");
+            post(&bench, &mut hub, &stamp, &input);
+        }
+        let ended_again = bench.clock.now();
+        bench.clock.set(after(ended_again, 2 * 3_600_000));
+        tick(&mut hub);
+        if targets.is_empty() {
+            targets = self::targets(&mut hub);
+        }
+        answers.push(answered(&mut hub, &targets));
+        logs.push(texts(&hub));
+        if folds {
+            bench.back(hub);
+            let mut rebuilt = bench.hub(false);
+            answers.push(answered(&mut rebuilt, &targets));
+            bench.back(rebuilt);
+        }
+    }
+    assert!(
+        (logs[0].iter()).any(|text| text.contains("\"kind\":\"session.resumed\"")),
+        "the hooks resume the session"
+    );
+    assert_eq!(starts_of(&logs[1]), starts_of(&logs[0]), "no second start");
+    assert_eq!(logs[1], logs[0], "the log is the same, folded or not");
+    same(
+        &answers[1],
+        &answers[0],
+        "every answer of the hub that folded",
+    );
+    same(
+        &answers[2],
+        &answers[0],
+        "every answer of a start that rebuilds the log",
+    );
+}
+
+/// T182: the projections hear the end of a bring-back once, after the parts that come back with
+/// their group, in both places that bring a group back: the catch up of the hub, whose net brings
+/// it back as a part writes a late event of its run, and the door of a job, which brings it back
+/// by the keys of a late event of telemetry. ep-7 folds whole with its parts.
+#[test]
+fn a_bring_back_ends_once_after_its_parts_in_each_place() {
+    let (name, mut log) = (logs().into_iter())
+        .find(|(name, _)| name.ends_with("ep-7"))
+        .expect("the log ep-7");
+    let (ends, more) = ends_of(&log.texts, 0);
+    let late = (more.last().expect("the end of the run"))
+        .replace("run.ended", "later.thing")
+        .replace("-8000-", "-8001-");
+    log.texts.extend(more);
+    let turn = (log.texts.iter().rev())
+        .find(|text| text.contains("\"kind\":\"turn.started\""))
+        .expect("a turn of ep-7");
+    let mut event: Value = serde_json::from_str(turn).expect("an event");
+    event["id"] = Value::String("01b90000-0000-7000-8ffe-000000000002".to_owned());
+    let telemetry = event.to_string();
+    let mut bench = Bench::new("fold-ends", after(ends, 2 * DAY_MS));
+    bench.append(&log.texts);
+    let mut hub = bench.hub(true);
+    hub.receiving(Arc::new(Replays));
+    let notes = Arc::new(Mutex::new(Vec::new()));
+    (hub.projections())
+        .add_parted(Ends(Arc::clone(&notes)))
+        .expect("the stand-in is added once");
+    hub.catch_up();
+    let sessions = sessions_of(tree_of(&hub.projections()));
+    assert!(sessions.len() > 1, "{name}: the run has parts");
+    let heard = || core::mem::take(&mut *notes.lock().expect("the notes"));
+    let folds = |hub: &mut Hub<SqliteStore>| {
+        tick(hub);
+        let stands = sessions_of(tree_of(&hub.projections()));
+        assert!(
+            sessions.iter().all(|session| !stands.contains(session)),
+            "{name}: the run folded"
+        );
+    };
+    folds(&mut hub);
+    let Writes::Own(store) = &mut hub.writes else {
+        panic!("the hub writes its store");
+    };
+    store
+        .append(vec![late])
+        .expect("the store takes the late event");
+    let _ = heard();
+    hub.catch_up();
+    ends_after(&heard(), &sessions, "the catch up");
+    folds(&mut hub);
+    let _ = heard();
+    let (status, body) = asked(
+        &mut hub,
+        "POST",
+        "/telemetry/claude-code/v1/logs",
+        &[("Content-Type", "application/json")],
+        telemetry.as_bytes(),
+    );
+    assert!(
+        status < 300,
+        "{name}: the telemetry is taken: {status} {body}"
+    );
+    let heard = heard();
+    let door = (heard.iter())
+        .position(|note| *note == Note::Ended)
+        .expect("the door ends its bring-back");
+    ends_after(&heard[..=door], &sessions, "the door");
+    assert_eq!(
+        heard.iter().filter(|note| **note == Note::Ended).count(),
+        2,
+        "{name}: the door ends its bring-back, and the catch up after the job its own: {heard:?}"
+    );
+}
+
+/// Rows of an earlier format of the rows, which a build before
+/// `rows::FORMAT` wrote under a mark that names no format, are never read as rows of this build.
+/// The start writes each of their groups again under the mark of this build, every page and row
+/// that the routes read is of that mark, and every answer is that of the whole log, while the rows
+/// of the earlier format stay in the store.
+#[test]
+fn rows_of_an_earlier_format_are_written_again_and_never_read_as_rows_of_this_build() {
+    let hooks = session_of_the_week();
+    let (first, _) = hooks[0];
+    let mut bench = Bench::new("fold-format", first.at);
+    let store = bench.store.as_ref().expect("the bench holds its store");
+    let read = Box::new(store.reader());
+    let mut hub = bench.hub_by(older, read);
+    let built = format!(
+        "{} {}",
+        env!("CARGO_PKG_VERSION"),
+        option_env!("HIVE_BUILT_AT").unwrap_or_default()
+    );
+    let earlier = super::mark_built(&hub.projections(), "UTC", &built);
+    hub.fold.as_mut().expect("the hub folds").mark = earlier;
+    hub.rows.as_mut().expect("the hub reads rows").mark = earlier;
+    for (stamp, input) in &hooks {
+        post(&bench, &mut hub, stamp, input);
+    }
+    bench.clock.set(after(bench.clock.now(), 2 * DAY_MS));
+    tick(&mut hub);
+    let fold = hub.fold.as_ref().expect("the hub folds");
+    let written = fold.joined.folded().expect("the rows read");
+    assert!(
+        !written.is_empty() && written.iter().all(|at| at.mark == earlier),
+        "the session folds under the mark of the earlier format"
+    );
+    bench.back(hub);
+    let mut whole = bench.hub(false);
+    let targets = targets(&mut whole);
+    let want = answered(&mut whole, &targets);
+    bench.back(whole);
+    let asked = Asked::default();
+    let mut hub = bench.hub_reading(bench.counting(&asked));
+    let fold = hub.fold.as_ref().expect("the hub folds");
+    let mark = fold.mark;
+    assert_ne!(
+        mark, earlier,
+        "the mark of this build names the format of its rows"
+    );
+    for at in &written {
+        let again = fold
+            .joined
+            .group_under(&mark, at.group)
+            .expect("the rows read");
+        assert!(
+            again.is_some(),
+            "the start writes the group again under this build's mark"
+        );
+        let stays = fold
+            .joined
+            .group_under(&earlier, at.group)
+            .expect("the rows read");
+        assert!(
+            stays.is_some(),
+            "the rows of the earlier format stay in the store"
+        );
+    }
+    let _ = asked.marks();
+    let got = answered(&mut hub, &targets);
+    same(&got, &want, "the answers over the rows written again");
+    let read = asked.marks();
+    assert!(
+        !read.is_empty() && read.iter().all(|read| *read == mark),
+        "every page and row read is of this build's mark: {read:?}"
+    );
+}
+
+mod soak;

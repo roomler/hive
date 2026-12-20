@@ -14,7 +14,10 @@
 //!   or session memory holds is left out: a group brought back stands in memory while its rows
 //!   stay, and no read sees it twice.
 //! - **A part that reads the world is finished at the read**: the path of the project of a run,
-//!   and the account of a line as the accounts of the world list it.
+//!   the account of a line as the accounts of the world list it, the window of a session's context
+//!   and its share from the windows of the present settings, of which the row keeps what the log
+//!   says ([`Window`]), and the workspace that shows the place of a placement, which a later start
+//!   or record moves ([`in_place`]).
 //! - **The log is the fallback** of one run, agent or session that neither memory nor the rows of
 //!   the mark of the answers hold, where the keys find its group folded under another mark: the
 //!   group is made again from its events, read by run and by session through the indexes
@@ -31,9 +34,11 @@
 use core::num::NonZeroUsize;
 use std::collections::{BTreeMap, BTreeSet};
 
+use hive_core::account::Share;
+use hive_core::cost::Count;
 use hive_core::id::{AgentId, NodeId, ProjectId, RunId, SessionId};
 use hive_core::name::HarnessName;
-use hive_core::placement::AccountRef;
+use hive_core::placement::{AccountRef, DialSetting, Placement, PlacementFields};
 use hive_core::time::Timestamp;
 use hive_store::contract::{Projection, ReadError, Scope, StoreError, Stored};
 use hive_store::log::fold::{self, FoldedRead, Group, Key, Mark, Narrow, Parted, Row};
@@ -77,17 +82,46 @@ pub const PLACEMENTS: &str = "placement";
 /// session.
 pub const COSTS: &str = "cost";
 
+/// The format of the rows that this build writes and reads, which the mark of the rows holds, so
+/// that rows of another format are never read as these.
+pub const FORMAT: u32 = 2;
+
 /// How many rows a scan reads at a time.
 const SCAN: usize = 1000;
 
-/// A session as its row holds it: its view, and the accounts that its placements name, which the
-/// list of the accounts reads.
+/// A session as its row holds it: its view, the accounts that its placements name, which the list
+/// of the accounts reads, and what the window of its context is read from, which the read finishes
+/// with the windows of the present settings ([`Window`]).
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct SessionRow {
     /// The view.
     pub view: SessionView,
     /// The accounts that its placements name, as they name them.
     pub named: Vec<AccountRef>,
+    /// What the window of its context is read from, `None` where nothing names one.
+    pub window: Option<Window>,
+}
+
+/// What the window of a session's context is read from, as the log holds it: the window that the
+/// log states, or the model whose window the settings give. The window and the share of a folded
+/// session are finished at the read, as memory finishes them, so that a change of the windows
+/// after the fold is read as it would be from memory.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum Window {
+    /// The window that the log states.
+    Stated(Count),
+    /// The model whose window the windows of the settings give.
+    Of(DialSetting),
+}
+
+/// The tree of a run as its row holds it: the tree, and what the window of the context of each of
+/// its sessions is read from ([`Window`]).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct TreeRow {
+    /// The tree.
+    pub tree: RunTree,
+    /// What the window of each of its sessions is read from, where something names one.
+    pub windows: BTreeMap<SessionId, Window>,
 }
 
 /// What the folded groups name of the world, which the lists of the accounts and of the nodes
@@ -153,97 +187,259 @@ impl Named {
 /// sessions, the placements of its sessions and their lines of cost. A run, an agent or a session
 /// that no list shows has no row, since no answer gives it.
 pub fn of_group(state: &Projected<'_>, group: &Group) -> Result<Vec<Row>, StoreError> {
-    let reading = Reading::of(state);
-    let mut rows = Vec::new();
-    for run in &group.runs {
-        let Some(record) = state.tree.run(*run) else {
-            continue;
-        };
-        let view = views::run_view(state, &reading, record);
-        let tree = views::run_tree_with(state, &reading, *run).unwrap_or_else(|| {
-            unreachable!("a run that the tree holds has a tree");
-        });
-        let mut row = keyed(
-            TREES,
-            run.to_string(),
-            Some(record.started_at),
-            run.as_bytes(),
-        );
-        row.project = Some(record.project);
-        rows.push(with_data(row, &tree)?);
-        if record.id == *run {
-            let mut row = row_of(RUNS, run_place(&view), run.as_bytes());
-            row.project = Some(record.project);
-            row.run = Some(record.id);
-            row.name = Some(record.name.as_str().to_owned());
-            row.ended = record.end.as_ref().map(|end| end.at);
-            rows.push(with_data(row, &view)?);
-        }
-    }
-    for agent in &group.agents {
-        let Some((run, node)) = views::listed_agent(state, *agent) else {
-            continue;
-        };
-        let view = views::agent_view(state, &reading, run, node);
-        let mut row = row_of(AGENTS, agent_place(&view), agent.as_bytes());
-        row.project = Some(view.project);
-        row.run = Some(view.agent.run);
-        row.agent = Some(*agent);
-        row.name = Some(view.agent.name.as_str().to_owned());
-        rows.push(with_data(row, &view)?);
-        if let Some(uses) = views::uses(state, *agent) {
-            let row = keyed(USES, agent.to_string(), None, agent.as_bytes());
-            rows.push(with_data(row, &uses)?);
-        }
-    }
-    for session in &group.sessions {
-        let Some((run, record)) = views::listed_session(state, *session) else {
-            continue;
-        };
-        let view = views::session_view(state, run, record);
-        let named = state
-            .tree
-            .placements(*session)
+    Making::of(state, core::slice::from_ref(group)).rows(group)
+}
+
+/// What the rows of the groups of one step of the fold read of memory, read once for all of them
+/// and never once a group: the reading of cost, and the placements and the lines of cost of their
+/// sessions, each in the order of its list ([`Making::rows`]). It reads the runs and the sessions
+/// of those groups alone, and passes over every other decision by its session, so that what a step
+/// reads grows with the groups that it folds and not with what memory holds: what it says of those
+/// groups is what a reading of all memory says of them, since a group's events name no run, agent
+/// or session of another group (`Tree::group`).
+pub struct Making<'s, 'a> {
+    state: &'s Projected<'a>,
+    reading: Reading<'a>,
+    placements: Vec<PlacementView>,
+    lines: Vec<CostLine>,
+}
+
+impl<'s, 'a> Making<'s, 'a> {
+    /// What the rows of `groups` read of `state`.
+    pub fn of(state: &'s Projected<'a>, groups: &[Group]) -> Self {
+        let sessions: BTreeSet<SessionId> = groups
             .iter()
-            .filter_map(|(_, placement)| views::account_of(placement).cloned())
+            .flat_map(|group| group.sessions.iter().copied())
             .collect();
-        let mut row = row_of(SESSIONS, session_place(&view), session.as_bytes());
-        row.project = Some(view.project);
-        row.run = Some(view.run);
-        row.agent = Some(record.agent);
-        row.session = Some(*session);
-        row.node = Some(record.placement.node());
-        row.ended = record.end.as_ref().map(|end| end.at);
-        rows.push(with_data(row, &SessionRow { view, named })?);
-    }
-    for view in views::placement_records(state, &Keep::default(), None, usize::MAX) {
-        if !group.sessions.contains(&view.session) {
-            continue;
+        // The runs of the groups, with the run of each of their agents and of the agent of each
+        // of their sessions, as the tree shows each: a part of a durable agent, a group of its
+        // own, has its agent and its sessions in the run of the rest that it is of.
+        let tree = state.tree;
+        let runs: BTreeSet<RunId> = (groups.iter())
+            .flat_map(|group| {
+                let agents =
+                    (group.agents.iter()).filter_map(|agent| Some(tree.agent(*agent)?.agent.run));
+                let sessions = (group.sessions.iter())
+                    .filter_map(|session| Some(tree.run_and_agent(*session)?.0));
+                group.runs.iter().copied().chain(agents).chain(sessions)
+            })
+            .filter_map(|run| Some(tree.run(run)?.id))
+            .collect();
+        let reading = Reading::of_runs(state, &runs, &sessions);
+        let placements = views::placements_of(state, &sessions);
+        let lines = views::cost_lines_of(&reading, |session| sessions.contains(&session));
+        Self {
+            state,
+            reading,
+            placements,
+            lines,
         }
-        let mut row = row_of(PLACEMENTS, placement_place(&view), view.event.as_bytes());
-        row.project = Some(view.project);
-        row.run = Some(view.run);
-        row.agent = Some(view.agent);
-        row.session = Some(view.session);
-        rows.push(with_data(row, &view)?);
     }
-    let mut numbers: BTreeMap<SessionId, usize> = BTreeMap::new();
-    for line in views::cost_lines_of(&reading, |session| group.sessions.contains(&session)) {
-        let number = numbers.entry(line.session).or_default();
-        let key = format!("{}/{number}", line.session);
-        *number += 1;
-        let digest: [u8; 32] = Sha256::digest(key.as_bytes()).into();
-        let mut id = [0; 16];
-        id.copy_from_slice(&digest[..16]);
-        let mut row = keyed(COSTS, key, Some(line.last_at), &id);
-        row.project = Some(line.project);
-        row.run = Some(line.run);
-        row.agent = Some(line.agent);
-        row.session = Some(line.session);
-        row.node = Some(line.node);
-        rows.push(with_data(row, &line)?);
+
+    /// The rows of a group of those that it was made for ([`of_group`]).
+    pub fn rows(&self, group: &Group) -> Result<Vec<Row>, StoreError> {
+        let (state, reading) = (self.state, &self.reading);
+        let mut rows = Vec::new();
+        for run in &group.runs {
+            let Some(record) = state.tree.run(*run) else {
+                continue;
+            };
+            let view = views::run_view(state, reading, record);
+            let tree = views::run_tree_with(state, reading, *run).unwrap_or_else(|| {
+                unreachable!("a run that the tree holds has a tree");
+            });
+            let mut row = keyed(
+                TREES,
+                run.to_string(),
+                Some(record.started_at),
+                run.as_bytes(),
+            );
+            row.project = Some(record.project);
+            let windows = (tree.sessions.iter())
+                .filter_map(|view| Some((view.session.id, window_of(state, view.session.id)?)))
+                .collect();
+            rows.push(with_data(row, &TreeRow { tree, windows })?);
+            if record.id == *run {
+                let mut row = row_of(RUNS, run_place(&view), run.as_bytes());
+                row.project = Some(record.project);
+                row.run = Some(record.id);
+                row.name = Some(record.name.as_str().to_owned());
+                row.ended = record.end.as_ref().map(|end| end.at);
+                rows.push(with_data(row, &view)?);
+            }
+        }
+        for agent in &group.agents {
+            let Some((run, node)) = views::listed_agent(state, *agent) else {
+                continue;
+            };
+            let view = views::agent_view(state, reading, run, node);
+            let mut row = row_of(AGENTS, agent_place(&view), agent.as_bytes());
+            row.project = Some(view.project);
+            row.run = Some(view.agent.run);
+            row.agent = Some(*agent);
+            row.name = Some(view.agent.name.as_str().to_owned());
+            rows.push(with_data(row, &view)?);
+            if let Some(uses) = reading.uses(state, *agent) {
+                let row = keyed(USES, agent.to_string(), None, agent.as_bytes());
+                rows.push(with_data(row, &uses)?);
+            }
+        }
+        for session in &group.sessions {
+            let Some((run, record)) = views::listed_session(state, *session) else {
+                continue;
+            };
+            let view = views::session_view(state, run, record);
+            let named = state
+                .tree
+                .placements(*session)
+                .iter()
+                .filter_map(|(_, placement)| views::account_of(placement).cloned())
+                .collect();
+            let mut row = row_of(SESSIONS, session_place(&view), session.as_bytes());
+            row.project = Some(view.project);
+            row.run = Some(view.run);
+            row.agent = Some(record.agent);
+            row.session = Some(*session);
+            row.node = Some(record.placement.node());
+            row.ended = record.end.as_ref().map(|end| end.at);
+            let window = window_of(state, *session);
+            rows.push(with_data(
+                row,
+                &SessionRow {
+                    view,
+                    named,
+                    window,
+                },
+            )?);
+        }
+        for view in &self.placements {
+            if !group.sessions.contains(&view.session) {
+                continue;
+            }
+            let mut row = row_of(PLACEMENTS, placement_place(view), view.event.as_bytes());
+            row.project = Some(view.project);
+            row.run = Some(view.run);
+            row.agent = Some(view.agent);
+            row.session = Some(view.session);
+            rows.push(with_data(row, view)?);
+        }
+        let mut numbers: BTreeMap<SessionId, usize> = BTreeMap::new();
+        for line in (self.lines.iter()).filter(|line| group.sessions.contains(&line.session)) {
+            let number = numbers.entry(line.session).or_default();
+            let key = format!("{}/{number}", line.session);
+            *number += 1;
+            let digest: [u8; 32] = Sha256::digest(key.as_bytes()).into();
+            let mut id = [0; 16];
+            id.copy_from_slice(&digest[..16]);
+            let mut row = keyed(COSTS, key, Some(line.last_at), &id);
+            row.project = Some(line.project);
+            row.run = Some(line.run);
+            row.agent = Some(line.agent);
+            row.session = Some(line.session);
+            row.node = Some(line.node);
+            rows.push(with_data(row, line)?);
+        }
+        Ok(rows)
     }
-    Ok(rows)
+}
+
+/// What the window of a session's context is read from, as memory reads it (`Cost::context`): the
+/// model whose window it asks the settings for, or else the window that the log states. `None`
+/// where the session has no context or nothing names its window.
+fn window_of(state: &Projected<'_>, session: SessionId) -> Option<Window> {
+    let asked: core::cell::RefCell<Option<DialSetting>> = core::cell::RefCell::default();
+    let windows = &state.world.windows;
+    let window = |model: &DialSetting| {
+        *asked.borrow_mut() = Some(model.clone());
+        windows
+            .iter()
+            .find(|(known, _)| known == model)
+            .map(|(_, window)| *window)
+    };
+    let context = state.cost.context(session, &window)?;
+    match asked.into_inner() {
+        Some(model) => Some(Window::Of(model)),
+        None => context.window.map(Window::Stated),
+    }
+}
+
+/// The context of a session of a row, finished with the windows of the present settings, as memory
+/// finishes it: the window from what the row says it is read from, and the share of it that the
+/// context fills, in parts per million rounded down, at most the whole.
+fn context_finished(state: &Projected<'_>, view: &mut SessionView, window: Option<&Window>) {
+    let Some(context) = view.context.as_mut() else {
+        return;
+    };
+    context.window = match window {
+        Some(Window::Stated(window)) => Some(*window),
+        Some(Window::Of(model)) => (state.world.windows.iter())
+            .find(|(known, _)| known == model)
+            .map(|(_, window)| *window),
+        None => None,
+    };
+    context.share = context.window.and_then(|window| {
+        let whole = u128::from(window.get());
+        let parts = (whole != 0)
+            .then(|| (u128::from(context.tokens.get()) * 1_000_000 / whole).min(1_000_000))?;
+        Share::per_million(u32::try_from(parts).ok()?).ok()
+    });
+}
+
+/// A placement of a row in the workspace that shows its place now, as memory shows it
+/// (`Tree::place`): the place of a workspace is a read of the world, which a later start or a
+/// later record at a workspace of the same place moves, and the places stay in memory and fold
+/// nothing. The row keeps the workspace that showed the place at the fold, which stays in that
+/// place, so the place is read again from it.
+fn in_place(state: &Projected<'_>, placement: &mut Placement) {
+    let named = placement.workspace();
+    let Some(shown) = (state.tree.place(named))
+        .map(|place| place.workspace)
+        .filter(|shown| *shown != named)
+    else {
+        return;
+    };
+    let mut fields = placement.clone().into_fields();
+    match &mut fields {
+        PlacementFields::Chosen { workspace, .. } | PlacementFields::Observed { workspace, .. } => {
+            *workspace = shown;
+        }
+    }
+    if let Ok(moved) = Placement::new(fields) {
+        *placement = moved;
+    }
+}
+
+/// A tree of a row, with the context and the place of each of its sessions finished
+/// ([`context_finished`], [`in_place`]) and the path of the project of its run.
+fn tree_finished(state: &Projected<'_>, row: TreeRow) -> RunTree {
+    let TreeRow { mut tree, windows } = row;
+    tree.run = finished(state, tree.run);
+    for view in &mut tree.sessions {
+        let window = windows.get(&view.session.id);
+        context_finished(state, view, window);
+        session_in_place(state, view);
+    }
+    tree
+}
+
+/// A session of a row, with its context and its place finished ([`context_finished`],
+/// [`in_place`]).
+fn session_finished(state: &Projected<'_>, row: SessionRow) -> SessionView {
+    let SessionRow {
+        mut view, window, ..
+    } = row;
+    context_finished(state, &mut view, window.as_ref());
+    session_in_place(state, &mut view);
+    view
+}
+
+/// The session of a view in the workspace that shows its place now ([`in_place`]).
+fn session_in_place(state: &Projected<'_>, view: &mut SessionView) {
+    let mut fields = view.session.clone().into_fields();
+    in_place(state, &mut fields.placement);
+    if let Ok(session) = hive_core::spine::Session::new(fields) {
+        view.session = session;
+    }
 }
 
 /// A row of a family, keyed by the text of an id, at the place of a list.
@@ -593,9 +789,8 @@ pub(crate) fn run_tree(state: &Projected<'_>, run: RunId) -> Result<Option<RunTr
     let key = Key::Run(run);
     match state.rows {
         Some(rows) if !held(state, &key) => {
-            if let Some(mut tree) = rows.one::<RunTree>(TREES, &run.to_string())? {
-                tree.run = finished(state, tree.run);
-                return Ok(Some(tree));
+            if let Some(row) = rows.one::<TreeRow>(TREES, &run.to_string())? {
+                return Ok(Some(tree_finished(state, row)));
             }
             Ok(rows
                 .made_again(state, &key)?
@@ -750,7 +945,7 @@ pub(crate) fn sessions(
         .into_iter()
         .map(|item| match item {
             Item::Memory((run, session)) => views::session_view(state, run, session),
-            Item::Row(row) => row.view,
+            Item::Row(row) => session_finished(state, row),
         })
         .collect();
     Ok((items, more))
@@ -765,7 +960,7 @@ pub(crate) fn session(
     match state.rows {
         Some(rows) if !held(state, &key) => {
             if let Some(row) = rows.one::<SessionRow>(SESSIONS, &session.to_string())? {
-                return Ok(Some(row.view));
+                return Ok(Some(session_finished(state, row)));
             }
             Ok(rows
                 .made_again(state, &key)?
@@ -817,7 +1012,13 @@ pub(crate) fn placements(
     let items = items
         .into_iter()
         .map(|item| match item {
-            Item::Memory(view) | Item::Row(view) => view,
+            Item::Memory(view) => view,
+            Item::Row(mut view) => {
+                if let Some(runs_with) = view.runs_with.as_mut() {
+                    in_place(state, runs_with);
+                }
+                view
+            }
         })
         .collect();
     Ok((items, more))
