@@ -528,6 +528,31 @@ impl Followers {
         mark: &Mark,
         reader: &dyn Reader,
         store: &mut dyn FoldedWrite,
+        answers: impl FnMut(&Self, &Group) -> Result<Vec<Row>, StoreError>,
+    ) -> Result<Folds, StoreError> {
+        let ended = self.ended(folding.before_at(clock.now()));
+        self.fold_given(clock, folding, (mark, reader), store, ended, answers)
+    }
+
+    /// [`Followers::fold`] of the groups that the caller gives, in their order, in place of those
+    /// that the parted projections name: for a caller that found the groups that ended once and
+    /// folds them over several calls, each a bounded hold of the projections, reading again
+    /// before each call, with no catch-up in between, whether each of its groups still ended
+    /// before the hold as the parted projections name it, and how. The fold refuses a group that
+    /// no parted projection holds a run or a session of, one that folded already among them: it
+    /// goes to [`Folds::failed`], and nothing of it is written or forgotten, so its rows stay as
+    /// they were. Whether a group that stands still ended, and in which shape, is the caller's
+    /// duty alone: a group given that no longer ended folds all the same, with no event lost, as
+    /// its next event brings it back, and a session that joined it after the caller's read stays
+    /// in memory. Where no group is given, the call is the end of a fold, which bounds the memory
+    /// of the projections as a fold does where nothing folds.
+    pub fn fold_given(
+        &mut self,
+        clock: &dyn Clock,
+        folding: &mut Folding,
+        (mark, reader): (&Mark, &dyn Reader),
+        store: &mut dyn FoldedWrite,
+        groups: Vec<Group>,
         mut answers: impl FnMut(&Self, &Group) -> Result<Vec<Row>, StoreError>,
     ) -> Result<Folds, StoreError> {
         let now = clock.now();
@@ -537,7 +562,12 @@ impl Followers {
             folding.folded(now);
             return Ok(folds);
         };
-        for group in self.ended(folding.before_at(now)) {
+        for group in groups {
+            if !self.stands(&group) {
+                let error = StoreError::new("the group stands in no projection, and is not folded");
+                folds.failed.push((group.run, error));
+                continue;
+            }
             let rows = match answers(self, &group) {
                 Ok(rows) => rows,
                 Err(error) => {
