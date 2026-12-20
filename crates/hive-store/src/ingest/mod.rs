@@ -47,6 +47,18 @@
 //!    harness's id of the session, from the start or from what was seen, as the walking skeleton
 //!    names it, and from the run's own id where neither gives it: `session-` and its first eight
 //!    hexadecimal digits.
+//!
+//!    Where neither the tree nor the batch holds a start of the session, as for a session that
+//!    telemetry alone names, it writes the meeting of the session, `session.met`, right after the
+//!    start of the root agent, from the source `hive`, with a made id, at the time of the run's
+//!    start: the session is then a session of the log, under its root agent, and its requests count
+//!    in it, in its run and in every total. It shows in the workspace of no folder of its node
+//!    (`WorkspaceId::unplaced`) and as started at that time until its first start, which says its
+//!    folder and its start: a source writes that start, since a meeting is no start
+//!    (`Tree::started`), and the tree takes it over the meeting, as the same session. The harness of
+//!    the meeting is the one that the caller gives ([`Ingest::take_given_of`]), the harness of the
+//!    adapter that read the input, where it derives the session from the harness's id of it; where
+//!    none is given, nothing is written and the session waits for its start, as before.
 //! 5. **It files the run.** The project of the run is the project of the nearest folder at or
 //!    above the folder of the session that declares one ([`attribute`]): the folder as its node
 //!    resolved it, or as it was reported where it did not resolve. Where no folder declares one, or
@@ -104,12 +116,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use hive_core::actor::Actor;
 use hive_core::clock::{Clock, Entropy, NoEntropy, draw};
 use hive_core::event::{
-    Data, Event, EventError, EventFields, EventId, ReadEvent, Source, agent, run,
+    Data, Event, EventError, EventFields, EventId, ReadEvent, Source, agent, run, session,
 };
 use hive_core::id::{
     AgentId, ExternalId, NodeId, PersonId, ProjectId, RunId, SessionId, WorkspaceId,
 };
-use hive_core::name::{AgentName, RunName};
+use hive_core::name::{AgentName, HarnessName, RunName};
 use hive_core::place::Folder;
 use hive_core::spine::{Hosting, Shape, Trigger};
 use hive_core::time::Timestamp;
@@ -266,6 +278,21 @@ impl Ingest {
         writer: &mut W,
         around: &Around<'_>,
     ) -> Result<Vec<Appended>, NotTaken> {
+        self.take_given_of(None, given, tree, writer, around)
+    }
+
+    /// [`Ingest::take_given`] for an observation of the harness given: the harness of each session
+    /// that the batch opens and does not start, which the meeting of the session (`session.met`)
+    /// names. Without the harness, as from [`Ingest::take_given`], the ingest writes no meeting,
+    /// and such a session waits for its start.
+    pub fn take_given_of<W: Writer>(
+        &self,
+        harness: Option<&HarnessName>,
+        given: Given,
+        tree: &Tree,
+        writer: &mut W,
+        around: &Around<'_>,
+    ) -> Result<Vec<Appended>, NotTaken> {
         // The batch resolves each folder once: the filing of a run and the record of a workspace
         // read the same resolution.
         let places = attribute::Remembered::new(around.places);
@@ -286,6 +313,11 @@ impl Ingest {
                     batch.pass(around.door, &defined);
                 }
                 batch.pass(around.door, &agent_start);
+                let started =
+                    batch.starts.contains_key(&opened.session) || tree.started(opened.session);
+                if let Some(met) = self.met(&opened, harness, started, around)? {
+                    batch.pass(around.door, &met);
+                }
             }
             let met = batch.met(&event, tree, self.home.node);
             for record in self.records(&met, event.at, around)? {
@@ -421,6 +453,55 @@ impl Ingest {
             }
         }
         Err(NotTaken::NoName(opened.run))
+    }
+
+    /// The meeting of the session of a run that the ingest opens (`session.met`), where neither the
+    /// tree nor the batch holds a start of it and the harness's id of it is known: from the source
+    /// `hive`, with a made id, at the time of the run's start, in the run, under its root agent and
+    /// with no actor. Its harness is the one given, where it derives the session from that id, on
+    /// the node of the home or on none, as a start of it would be derived. Where no harness is given
+    /// or it does not derive the session, nothing is written, and the session waits for its start.
+    /// The harness is never guessed from the harnesses that the tree holds, which would make what
+    /// is written depend on the order in which the batches came.
+    fn met(
+        &self,
+        opened: &Opened,
+        harness: Option<&HarnessName>,
+        started: bool,
+        around: &Around<'_>,
+    ) -> Result<Option<Event>, NotTaken> {
+        let Some(harness_id) = opened.harness_id.as_ref().filter(|_| !started) else {
+            return Ok(None);
+        };
+        let derives = |harness: &&HarnessName| {
+            [None, Some(self.home.node)]
+                .into_iter()
+                .any(|node| SessionId::derived(harness, node, harness_id) == opened.session)
+        };
+        let Some(harness) = harness.filter(derives) else {
+            return Ok(None);
+        };
+        let id = draw(around.clock, around.entropy)
+            .map_err(NotTaken::NoEntropy)?
+            .id(EventId::new);
+        let data = session::Met {
+            harness: harness.clone(),
+            harness_id: harness_id.clone(),
+        };
+        Event::new(EventFields {
+            id,
+            at: opened.at,
+            node: self.home.node,
+            source: Source::Hive,
+            run: Some(opened.run),
+            agent: Some(AgentId::derived(opened.session)),
+            session: Some(opened.session),
+            turn: None,
+            actor: None,
+            data: data.into(),
+        })
+        .map(Some)
+        .map_err(NotTaken::Event)
     }
 
     /// The names that a run that the ingest opens may take, in the order in which it tries them:
