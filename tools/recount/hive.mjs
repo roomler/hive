@@ -74,6 +74,27 @@ export const COMPLETED = "model_request.completed";
  * @property {string | null} person the person of the home, `Installation.person`, for the gate
  */
 
+/**
+ * The codes of a refusal that the API document names, `ErrorCode` of revision 1.10.0, which the
+ * body of a refusal carries as `error`. Any other is said as `unknown`, so that no text of an
+ * answer reaches the terminal.
+ */
+export const CODES = new Set(["host_refused", "origin_refused", "token_missing", "token_refused", "code_refused", "token_needed", "not_found", "method_not_allowed", "bad_parameter", "cursor_malformed", "bad_body", "body_too_large", "cursor_unknown", "command_conflict", "command_refused", "not_built", "busy", "internal", "other"]);
+
+/**
+ * The code of the body of a refusal, as the terminal may say it.
+ * @param {string} text
+ * @returns {string}
+ */
+export function codeOf(text) {
+  try {
+    const code = JSON.parse(text)?.error;
+    return typeof code === "string" && CODES.has(code) ? code : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
 /** An answer of the API that is no success, or that is not the daemon's. */
 export class NotAnswered extends Error {
   /**
@@ -175,13 +196,7 @@ export function client(door, how = {}) {
             }
             const text = Buffer.concat(parts).toString("utf8");
             if (answer.statusCode !== 200) {
-              let code = "";
-              try {
-                code = JSON.parse(text)?.code ?? "";
-              } catch {
-                code = "";
-              }
-              reject(new NotAnswered(route, answer.statusCode ?? null, `answered ${answer.statusCode}${code ? ` ${code}` : ""}`));
+              reject(new NotAnswered(route, answer.statusCode ?? null, `answered ${answer.statusCode} ${codeOf(text)}`));
               return;
             }
             try {

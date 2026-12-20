@@ -114,6 +114,28 @@ test("a_version_of_another_form_is_published_as_unknown_version_and_counted", ()
   assert.ok(plain.split("\n").includes("Hive 0.4.0, Claude Code of no version read, the price table as of 2000-01-01."));
 });
 
+test("an_address_of_four_numbers_is_no_version_and_a_read_number_is_found_grouped_by_points_or_spaces", () => {
+  const line = (request, version) => JSON.stringify({ type: "assistant", sessionId: "sess-alpha", timestamp: "2030-01-09T10:00:00.000Z", requestId: request, version, message: { model: "fake-model", usage: { input_tokens: 1000, output_tokens: 100 } } });
+  // An address of documentation as a transcript's version and as Hive's build.
+  const text = [line("r1", "2.1.347"), line("r2", "192.0.2.10")].map((l) => `${l}\n`).join("");
+  const counted = recount([{ file: { path: "a.jsonl", kind: "session", session: "sess-alpha", worker: null }, text }], KIT);
+  const event = (harness) => ({ id: `ev-${harness}`, at: "2030-01-09T10:00:00.000Z", source: "transcript_import", agent: "agent-root-1", session: "s", kind: "model_request.completed", data: { harness_id: harness, model: "fake-model", tokens: { input: 1000, output: 100, cache_read: 0, cache_write: [] }, billing: { conditions: [], uses: [] } } });
+  const side = { run: { id: "r", end: { at: "2030-01-09T11:00:00.000Z" } }, agents: [], sessions: [], cost: null, requests: ["r1", "r2"].map((r) => requestOf(event(r))), unread: 0, build: "192.0.2.11" };
+  const published = table(compare(counted, side, KIT), { hive: side.build, harness: counted.seen.versions, asOf: KIT.asOf }, KIT.models);
+  assert.equal(published.split("\n").find((l) => l.startsWith("Hive ")), `Hive ${UNKNOWN_VERSION}, Claude Code 2.1.347, ${UNKNOWN_VERSION} for 1 version of another form, the price table as of 2000-01-01.`);
+  assert.doesNotMatch(published, /192\.0\.2/);
+  // Nor does the gate take one where it is written.
+  const names = namesOf({ ...READ, ids: [...READ.ids, "1234567"] });
+  const models = new Set(["fake-model"]);
+  const kinds = (/** @type {string} */ text) => [...new Set(hold(text, names, models).map((f) => f.what))].sort();
+  assert.deepEqual(kinds("Claude Code 192.0.2.10."), ["text"]);
+  assert.deepEqual(kinds("Claude Code 2.1.347."), []);
+  // A number that the run read is found grouped by commas, by points and by spaces, and bare.
+  for (const text of ["| all | 1,234,567 |", "| all | 1.234.567 |", "| all | 1 234 567 |", "| all | 1234567 |"]) assert.deepEqual(kinds(text), ["name"], text);
+  // Numbers that the run did not read stand, however they are grouped.
+  assert.deepEqual(kinds("| all | 1.234.568 | 7 654 321 | 1,000 against 1,000 |"), []);
+});
+
 test("the_published_table_holds_numbers_models_versions_and_ordinals", () => {
   const line = (request, model = "fake-model") => JSON.stringify({ type: "assistant", sessionId: "sess-alpha", timestamp: "2030-01-09T10:00:00.000Z", requestId: request, message: { model, usage: { input_tokens: 1000, output_tokens: 100 } } });
   const text = `${line("req_0123456789abcdefghij")}\n${line("req-2", "unknown-model-x")}\n`;

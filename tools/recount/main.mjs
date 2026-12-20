@@ -20,12 +20,16 @@
 // `--prices` is laid over the one before it, the first over nothing.
 //
 // The results go to `<home>/recount/<n>/`, a new folder for each call, or to the folder that
-// `--out` names, which is under Hive's home or refused: `recount.json`, and for a comparison
-// `hive.json`, `comparison.json` and `differences.jsonl`, which name what they read and stay in
-// the home on the node, and `published.md`, which names nothing.
+// `--out` names, which is under Hive's home once both are resolved through every link and
+// junction, or refused: `recount.json`, and for a comparison `hive.json`, `comparison.json` and
+// `differences.jsonl`, which name what they read and stay in the home on the node, and
+// `published.md`, which names nothing.
 //
 // What it says on the terminal names no path, id or name either: the home is `<home>`, a route of
-// the API is its template, and a file that does not read is named by its kind and its ordinal.
+// the API is its template, a code of a refusal of the API is one that the API document names or
+// `unknown`, a file that does not read is named by its kind and its ordinal, and a table that does
+// not read by its kind and its line, never by its text. What it may still repeat is the caller's
+// own: the names of an `--out` folder under the home, which the caller typed.
 //
 // Exits 0 where the verdict is `within`, 1 where it is `outside`, `unexplained` or
 // `nothing_compared`, 2 on a wrong call, 3 where a side could not be read: no daemon of the user's
@@ -107,6 +111,9 @@ export function newFolder(home) {
   return folder;
 }
 
+/** What a table that does not read is said to be, without the reader's why, which may quote its text. */
+export const NO_TABLE = "it does not read as a price table";
+
 /** A file that does not read, said by its kind and its ordinal, with what went wrong and no path. */
 class Unread extends Error {
   /**
@@ -115,7 +122,7 @@ class Unread extends Error {
    */
   constructor(what, error) {
     const line = error instanceof NotTable && error.line !== null ? `, line ${error.line}` : "";
-    super(`${what}${line}: ${error instanceof NotTable ? error.why : kindOf(error)}`);
+    super(`${what}${line}: ${error instanceof NotTable ? NO_TABLE : kindOf(error)}`);
   }
 }
 
@@ -157,13 +164,47 @@ function tableOf(given, home) {
 const said = (home, folder) => ["<home>", ...path.relative(home, folder).split(path.sep)].join("/");
 
 /**
- * Whether a folder is under the home, and not the home itself.
+ * The real path of a folder, whether it is there or not: the nearest of its folders that is there,
+ * resolved through every link and junction, and after it the names that are not there, which hold
+ * no link. A link that leads nowhere is not followed but refused, with the error of the system.
+ * @param {string} folder
+ * @returns {string}
+ */
+export function realOf(folder) {
+  const whole = path.resolve(folder);
+  /** @type {string[]} */
+  const rest = [];
+  for (let at = whole; ; ) {
+    try {
+      return path.join(fs.realpathSync.native(at), ...rest);
+    } catch (error) {
+      const code = /** @type {{ code?: unknown }} */ (error)?.code;
+      if (code !== "ENOENT" || fs.lstatSync(at, { throwIfNoEntry: false }) !== undefined) throw error;
+      const up = path.dirname(at);
+      if (up === at) return whole;
+      rest.unshift(path.basename(at));
+      at = up;
+    }
+  }
+}
+
+/**
+ * The real paths of the home and of a folder, where the folder is under the home and not the home
+ * itself once both are resolved through every link and junction; null where it is not, or where
+ * either does not resolve.
  * @param {string} home
  * @param {string} folder
+ * @returns {{ home: string, folder: string } | null}
  */
 function underHome(home, folder) {
-  const rel = path.relative(path.resolve(home), path.resolve(folder));
-  return rel !== "" && !path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${path.sep}`);
+  let real;
+  try {
+    real = { home: realOf(home), folder: realOf(folder) };
+  } catch {
+    return null;
+  }
+  const rel = path.relative(real.home, real.folder);
+  return rel !== "" && !path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${path.sep}`) ? real : null;
 }
 
 /** A route of the API as the terminal may say it: the run by its template. */
@@ -182,10 +223,13 @@ export async function main(argv, io) {
     return EXIT.usage;
   }
   const home = homeOf(io.env, io.userHome);
-  if (call.flags.out !== undefined && !underHome(home, call.flags.out[0])) {
+  const given = call.flags.out === undefined ? null : underHome(home, call.flags.out[0]);
+  if (call.flags.out !== undefined && given === null) {
     io.err("--out names a folder under Hive's home: the results stay in the home on the node\n");
     return EXIT.usage;
   }
+  // Where the results go, and the home that the terminal says it under.
+  const shown = given?.home ?? home;
   const projects = call.flags.projects?.[0] ?? projectsOf(io.env, io.userHome);
   let prices;
   try {
@@ -254,7 +298,7 @@ export async function main(argv, io) {
   /** @type {import("./compare.mjs").Comparison | null} */
   let comparison = null;
   try {
-    out = call.flags.out === undefined ? newFolder(home) : path.resolve(call.flags.out[0]);
+    out = given === null ? newFolder(home) : given.folder;
     fs.mkdirSync(out, { recursive: true });
     fs.writeFileSync(path.join(out, "recount.json"), json({ ...counted, missing: found.missing, twice: found.twice }));
     if (side !== null) {
@@ -268,7 +312,7 @@ export async function main(argv, io) {
     return EXIT.unread;
   }
   if (side === null || comparison === null) {
-    io.out(`${counted.total.requests} requests, ${counted.total.unpriced} of unknown cost, ${counted.total.micros} micro-dollars; the results are in ${said(home, out)}\n`);
+    io.out(`${counted.total.requests} requests, ${counted.total.unpriced} of unknown cost, ${counted.total.micros} micro-dollars; the results are in ${said(shown, out)}\n`);
     return EXIT.within;
   }
 
@@ -296,7 +340,7 @@ export async function main(argv, io) {
   });
   const findings = hold(published, names, prices.models);
   if (findings.length > 0) {
-    io.err(`the gate refused the published table: ${findings.map((f) => `line ${f.line}, a ${f.what}`).join("; ")}. Nothing was published; the results are in ${said(home, out)}\n`);
+    io.err(`the gate refused the published table: ${findings.map((f) => `line ${f.line}, a ${f.what}`).join("; ")}. Nothing was published; the results are in ${said(shown, out)}\n`);
     return EXIT.refused;
   }
   try {
@@ -305,7 +349,7 @@ export async function main(argv, io) {
     io.err(`the results could not be written in the home: ${kindOf(error)}\n`);
     return EXIT.unread;
   }
-  io.out(`the verdict: ${comparison.verdict}; the results are in ${said(home, out)}, and the table to publish is published.md there\n`);
+  io.out(`the verdict: ${comparison.verdict}; the results are in ${said(shown, out)}, and the table to publish is published.md there\n`);
   return comparison.verdict === "within" ? EXIT.within : EXIT.outside;
 }
 
