@@ -627,3 +627,35 @@ fn the_tree_kept_up_is_the_tree_rebuilt_for_any_cut_of_the_log_with_parts_alone(
     let found = differing(Parts::Alone);
     assert!(found.is_empty(), "{}: {FOLD}", report(&found));
 }
+
+/// The groups that ended, read a group at a time (`Tree::ended_of`), are those that the whole
+/// tree gives (`Parted::ended`), in its order, on every log of the property, whose groups end
+/// with workers and sessions as parts: read at the end of each day of the log, with nothing
+/// folded. Each group whose run the tree holds is read by that run, and a session that folds as a
+/// part, whose own run the tree holds nothing of, is read through another run of its group: some
+/// do so on the plays.
+#[test]
+fn the_groups_that_ended_read_a_group_at_a_time_are_those_of_the_whole_tree_on_every_play() {
+    let mut by_another = 0;
+    for case in cases() {
+        let log = {
+            let mut log = store();
+            log.append(case.texts.clone())
+                .expect("the store in memory appends");
+            log
+        };
+        let mut followed = followers(true);
+        followed
+            .catch_up(&log.reader())
+            .expect("the store in memory reads");
+        let (tree, _, _) = of(&followed);
+        for day in 1..=20 {
+            let when = format!("{} at the end of day {day}", case.name);
+            by_another += ended_of_reads_as_ended(tree, time(day * DAY), &when);
+        }
+    }
+    assert!(
+        by_another > 0,
+        "the plays end a session as a part whose own run the tree holds nothing of"
+    );
+}
