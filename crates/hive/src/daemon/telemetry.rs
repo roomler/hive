@@ -18,6 +18,43 @@
 //! as well, a content type that it does not read `415`, and a body that it refuses `400` with its
 //! reason, in which case the job writes nothing. Receivers are named in `parts.rs`.
 //!
+//! # In parts
+//!
+//! The hooks come first (decision T156). A body is taken in parts of at most [`PART_RECORDS`]
+//! records, which its receiver makes ([`Receiver::parts`]), each part one job of the keeper as the
+//! paragraph above says. The socket splits the body on a thread that may block, and hands each part
+//! once the job of the part before it is kept and the projections of the hub have caught up with
+//! it. Before each part it gives way to the jobs of the hub, by the one pace of the parts that hand
+//! inputs (`served.rs`, The pace): once the writer holds none of them, and the hub has handed it
+//! none for the quiet. A body gives way for at most [`GIVES_WAY_MOST`] over all its parts, half the
+//! ten seconds for which an exporter of OpenTelemetry waits for an answer by default, after which
+//! its remaining parts go one after another, each still a job of its own behind the hooks that
+//! wait in the queue of the keeper. The parts of telemetry are not among the jobs of the hub, so
+//! two bodies, or a body and the importer of transcripts, do not wait for each other. A hook that
+//! comes while the writer holds a part waits for that part at most, and the hub is held for the
+//! catch-up of one part at most.
+//!
+//! Every part but the last asks only to be written, as the job of a hook asks (`keep.rs`), and the
+//! last asks for the sync of the disk, which holds every part before it, so a body is answered
+//! `200` once all of it is on the disk. A part that the keeper does not take, or that is not kept,
+//! ends the body with its answer, `503` with `Retry-After` for a busy keeper, and the exporter
+//! sends the whole body again. Every event of the telemetry of Claude Code is keyed by the ids of
+//! the harness, so the parts that were written before are found in the log, and a body sent again
+//! doubles nothing.
+//!
+//! The bound was chosen from measurements in a build for tests on a machine that other builds
+//! shared, with records of a request of about 1.1 KB each, two events a record. Taken whole, a
+//! batch of 512 records held the writer for 41 to 103 ms and the hub for 24 to 33 ms, and a body
+//! at the bound, 3,780 records, held the writer for 0.43 to 0.78 s and the hub for 0.19 to 0.26
+//! s. A part held the writer and the hub, at the median and the 99th percentile, for 8.7 and
+//! 11.9 ms and 3.0 and 7.5 ms at 64 records, 18.8 and 34.2 ms and 6.4 and 9.7 ms at 128, and 41.8
+//! and 87.3 ms and 11.7 and 15.9 ms at 256: at 128 a hook that waits for a part stays within its
+//! budget, and the hub is held for less than 10 ms. A body at the bound is answered in 1.0 to 1.5
+//! s, as it was whole. Beside the load of a thousand hooks a second (`tests/daemon/load.rs`),
+//! batches of 512 records posted back to back made 832 of 9,952 hooks late, at 320.8 ms at the
+//! 99th percentile, when each was one job, and 49 to 94, at 30.7 to 79.7 ms, in parts, where the
+//! load alone made 79, at 35.6 ms.
+//!
 //! The daemon says what the receiver says of a body ([`Received::said`]), and each reading that
 //! the adapter skipped as it says those of a hook: a record of an event that the adapter does not
 //! read once for each harness and name, for the life of the daemon, and any other skip each time.
@@ -25,26 +62,44 @@
 //! # Claude Code
 //!
 //! The receiver of the telemetry of Claude Code is that of block B13
-//! ([`crate::import::telemetry::Telemetry`]), and this module joins it ([`Receiver`] for it): it
+//! ([`crate::import::telemetry::Telemetry`]), and this module joins it ([`Joined`]): it
 //! takes logs alone, as JSON alone, and a body that is no request of OTLP logs as JSON is refused
-//! `400`. A request of a word of `query_source` that the adapter does not know is named once in
-//! what the receiver says (decision D19 of block B13), and its skip, which counts such a request in
-//! what the adapter observed, is not said again for each request.
+//! `400`. It splits a body that the reader of block B13 reads into requests of their own, each
+//! with the resource and the scope of its records as the body wrote them, in the order of the
+//! records, and leaves whole a body that the reader does not read, which it then refuses whole. A
+//! request of a word of `query_source` that the adapter does not know is named once in what the
+//! receiver says (decision D19 of block B13), where the word is a name and fewer than its bound
+//! were named before; its skip, which counts such a request in what the adapter observed, is not
+//! said for each request. That such requests come is said once for the life of the daemon instead,
+//! whatever their words, so that a word that is no name, or one past the bound, shows too. The hub
+//! says it once a job that holds such a request is kept ([`Received::said_once`]), so that a job
+//! that is not kept leaves it to the next.
 //!
 //! An exporter retries an answer of `429` and `503` and drops a batch on `400`. So a busy keeper is
 //! answered `503` with `Retry-After`, and a body that does not read `400`.
+
+use std::time::Duration;
 
 use hive_adapter::{Cx, Observed, Skipped};
 use hive_api::contract::door::headers;
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::server::{self, Answer};
-use hive_claude::telemetry::{NOT_OTLP, UNKNOWN_SOURCE};
+use hive_claude::telemetry::{NOT_OTLP, UNKNOWN_SOURCE, otlp};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
 use super::keep::Busy;
 use crate::import::telemetry::{Refused, Telemetry};
 
 /// The most bytes of one body of telemetry: a batch of an exporter is larger than a hook.
 pub const TELEMETRY_MOST: usize = 4 * 1024 * 1024;
+
+/// The most records of one part of a body (the module doc, In parts).
+pub const PART_RECORDS: usize = 128;
+
+/// The longest that a body gives way to the jobs of the hub over all its parts (the module doc, In
+/// parts).
+pub const GIVES_WAY_MOST: Duration = Duration::from_secs(5);
 
 /// How long an exporter waits before it sends again a batch that a busy daemon refused, in
 /// seconds, as `Retry-After` says it.
@@ -106,6 +161,14 @@ pub trait Receiver: Send + Sync {
     /// The signal, or the content type, that it does not take.
     fn takes(&self, signal: Signal, content_type: &str) -> Result<(), NotReceived>;
 
+    /// The parts of a body that it takes, each of at most `most` records, which it receives one by
+    /// one in their order (the module doc, In parts). A receiver that does not split a body gives
+    /// it whole, as this does.
+    fn parts(&self, body: &[u8], most: usize) -> Vec<Vec<u8>> {
+        let _ = most;
+        vec![body.to_vec()]
+    }
+
     /// What a body that it takes says, as the adapter of its harness observes it in the job of the
     /// keeper, in the context `cx` over the tree and what stands open as the writer sees them (the
     /// module doc).
@@ -124,39 +187,180 @@ pub struct Received {
     pub observed: Observed,
     /// What the daemon says of it, beside the readings that the adapter skipped.
     pub said: Vec<String>,
+    /// What the daemon says once for its life, by the text of each line, once a job that gave the
+    /// line is kept: a line of a job that is not kept is said by the next that gives it.
+    pub said_once: Vec<String>,
 }
 
 /// The receiver of the telemetry of Claude Code of block B13, joined (the module doc, Claude Code).
-impl Receiver for Telemetry {
+#[derive(Default)]
+pub struct Joined {
+    telemetry: Telemetry,
+}
+
+impl Joined {
+    /// The receiver of block B13, joined, which has said nothing.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl Receiver for Joined {
     fn harness(&self) -> &str {
-        Telemetry::harness(self)
+        self.telemetry.harness()
     }
 
     fn takes(&self, signal: Signal, content_type: &str) -> Result<(), NotReceived> {
-        Telemetry::takes(self, signal.word(), content_type).map_err(|refused| match refused {
-            Refused::Signal => NotReceived::Signal,
-            Refused::ContentType => NotReceived::ContentType,
-        })
+        self.telemetry
+            .takes(signal.word(), content_type)
+            .map_err(|refused| match refused {
+                Refused::Signal => NotReceived::Signal,
+                Refused::ContentType => NotReceived::ContentType,
+            })
+    }
+
+    fn parts(&self, body: &[u8], most: usize) -> Vec<Vec<u8>> {
+        otlp_parts(body, most).unwrap_or_else(|| vec![body.to_vec()])
     }
 
     fn receive(&self, body: &[u8], cx: &Cx<'_>) -> Result<Received, NotReceived> {
-        let received =
-            Telemetry::receive(self, body, cx).map_err(|why| NotReceived::Body(why.to_string()))?;
+        let received = self
+            .telemetry
+            .receive(body, cx)
+            .map_err(|why| NotReceived::Body(why.to_string()))?;
         let mut observed = received.observed;
         if observed.skipped.contains(&NOT_OTLP) {
             return Err(NotReceived::Body(
                 "it is no request of OTLP logs as JSON".to_owned(),
             ));
         }
-        // Named once in what the receiver says, and not again for each request.
+        // Not said for each request: its word is named once where it is a name, and that such
+        // requests come is said once for the life of the daemon, once a job that holds one is kept
+        // (the module doc, Claude Code).
+        let unknown = observed.skipped.contains(&UNKNOWN_SOURCE);
         observed
             .skipped
             .retain(|skipped| *skipped != UNKNOWN_SOURCE);
+        let said_once = if unknown {
+            vec![format!(
+                "hive daemon: telemetry of {} holds requests of a query_source that the adapter does not know: they are written from telemetry as side requests and counted, each such word that is a name is named once, and this is said once",
+                self.harness()
+            )]
+        } else {
+            Vec::new()
+        };
         Ok(Received {
             observed,
             said: received.said,
+            said_once,
         })
     }
+}
+
+/// The parts of a request of OTLP logs as JSON that the reader of block B13 reads, each a request
+/// of its own of at most `most` records, in the order of the records, with the resource and the
+/// scope of its records (the module doc, In parts). `None` where the body is no such request, or
+/// holds no more than `most` records: it then goes whole.
+fn otlp_parts(body: &[u8], most: usize) -> Option<Vec<Vec<u8>>> {
+    let records: usize = otlp::read(body)
+        .ok()?
+        .resources
+        .iter()
+        .map(|resource| resource.records.len())
+        .sum();
+    if records <= most || most == 0 {
+        return None;
+    }
+    let request: Logs<'_> = serde_json::from_slice(body).ok()?;
+    let mut parts = Vec::new();
+    let mut part: Vec<ResourceLogs<'_>> = Vec::new();
+    let mut held = 0;
+    for resource in &request.resource_logs {
+        for scope in resource.scope_logs.iter().flatten() {
+            let mut records = scope.log_records.as_deref().unwrap_or_default();
+            while !records.is_empty() {
+                let (taken, rest) = records.split_at(records.len().min(most - held));
+                part.push(ResourceLogs {
+                    resource: resource.resource,
+                    schema_url: resource.schema_url,
+                    scope_logs: Some(vec![ScopeLogs {
+                        scope: scope.scope,
+                        schema_url: scope.schema_url,
+                        log_records: Some(taken.to_vec()),
+                    }]),
+                });
+                held += taken.len();
+                records = rest;
+                if held == most {
+                    parts.push(Logs::of(core::mem::take(&mut part)).ok()?);
+                    held = 0;
+                }
+            }
+        }
+    }
+    if !part.is_empty() {
+        parts.push(Logs::of(part).ok()?);
+    }
+    Some(parts)
+}
+
+/// A request of OTLP logs as JSON as the receiver of Claude Code splits it: each record, and the
+/// resource and the scope of each, kept as the text that the body holds, so that a part says of
+/// each record exactly what the body said. A key that it does not name is left out of a part; the
+/// reader of block B13 reads none of them.
+#[derive(Deserialize, Serialize)]
+struct Logs<'a> {
+    #[serde(rename = "resourceLogs", borrow)]
+    resource_logs: Vec<ResourceLogs<'a>>,
+}
+
+impl Logs<'_> {
+    /// The text of a request of these resources.
+    fn of(resource_logs: Vec<ResourceLogs<'_>>) -> serde_json::Result<Vec<u8>> {
+        serde_json::to_vec(&Logs { resource_logs })
+    }
+}
+
+/// The records of one resource, as a request of OTLP logs as JSON holds them.
+#[derive(Deserialize, Serialize)]
+struct ResourceLogs<'a> {
+    #[serde(default, borrow, skip_serializing_if = "Option::is_none")]
+    resource: Option<&'a RawValue>,
+    #[serde(
+        rename = "schemaUrl",
+        default,
+        borrow,
+        skip_serializing_if = "Option::is_none"
+    )]
+    schema_url: Option<&'a RawValue>,
+    #[serde(
+        rename = "scopeLogs",
+        default,
+        borrow,
+        skip_serializing_if = "Option::is_none"
+    )]
+    scope_logs: Option<Vec<ScopeLogs<'a>>>,
+}
+
+/// The records of one scope of a resource.
+#[derive(Deserialize, Serialize)]
+struct ScopeLogs<'a> {
+    #[serde(default, borrow, skip_serializing_if = "Option::is_none")]
+    scope: Option<&'a RawValue>,
+    #[serde(
+        rename = "schemaUrl",
+        default,
+        borrow,
+        skip_serializing_if = "Option::is_none"
+    )]
+    schema_url: Option<&'a RawValue>,
+    #[serde(
+        rename = "logRecords",
+        default,
+        borrow,
+        skip_serializing_if = "Option::is_none"
+    )]
+    log_records: Option<Vec<&'a RawValue>>,
 }
 
 /// The line that the daemon says of a reading of a body of telemetry of `harness` that the
@@ -301,6 +505,7 @@ mod tests {
             Ok(Received {
                 observed,
                 said: Vec::new(),
+                said_once: Vec::new(),
             })
         }
     }
@@ -338,6 +543,7 @@ mod tests {
             Ok(Received {
                 observed: Observed::default(),
                 said: Vec::new(),
+                said_once: Vec::new(),
             })
         }
     }
@@ -536,6 +742,14 @@ mod tests {
             body,
         }) {
             Served::Waits(waiting) => waiting,
+            Served::Telemetry(telemetering) => {
+                let mut parts = telemetering.parts();
+                assert_eq!(parts.len(), 1, "{path}: a body of one part");
+                hubbed
+                    .hub
+                    .telemetry_part(&telemetering, parts.remove(0), true)
+                    .unwrap_or_else(|answer| panic!("{path}: the part is handed: {answer:?}"))
+            }
             _ => panic!("{path}: the hub hands the request to the writer"),
         }
     }
@@ -736,5 +950,173 @@ mod tests {
         );
         assert!(!hubbed.texts().is_empty(), "their events are in the log");
         running.stop().expect("the keeper stops");
+    }
+
+    /// A receiver of the tests whose parts are the lines of a body: it notes each part that
+    /// reaches it, in its order, and observes nothing.
+    struct Lines(Arc<Mutex<Vec<Vec<u8>>>>);
+
+    impl Receiver for Lines {
+        fn harness(&self) -> &str {
+            HARNESS
+        }
+
+        fn takes(&self, _: Signal, _: &str) -> Result<(), NotReceived> {
+            Ok(())
+        }
+
+        fn parts(&self, body: &[u8], _: usize) -> Vec<Vec<u8>> {
+            body.split(|byte| *byte == b'\n')
+                .map(<[u8]>::to_vec)
+                .collect()
+        }
+
+        fn receive(&self, body: &[u8], _: &Cx<'_>) -> Result<Received, NotReceived> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(body.to_vec());
+            Ok(Received {
+                observed: Observed::default(),
+                said: Vec::new(),
+                said_once: Vec::new(),
+            })
+        }
+    }
+
+    /// A body is taken in the parts that its receiver makes, in their order, each a job of the
+    /// keeper of its own: every part but the last asks only to be written, as a hook asks, and the
+    /// last asks for the sync, which holds the parts before it (the module doc, In parts).
+    #[test]
+    fn a_body_is_taken_in_parts_each_a_job_of_its_own_and_the_last_synced() {
+        let mut hubbed = hub();
+        let notes = Arc::new(Mutex::new(Vec::new()));
+        hubbed.hub.receiving(Arc::new(Lines(Arc::clone(&notes))));
+        let (holding, running) = hubbed
+            .hub
+            .hand_over(|store| {
+                let (holding, running) = Holding::start(store)?;
+                Ok((holding.clone(), (holding, running)))
+            })
+            .expect("the keeper of the test starts");
+        let token = hubbed.token.clone();
+        let path = format!("/telemetry/{HARNESS}/v1/logs");
+        let told = hubbed.ask("POST", &path, &token, &[JSON], b"one\ntwo\nthree");
+        assert_eq!(told.status, 200, "the body is answered once its parts are");
+        assert_eq!(
+            *notes.lock().unwrap_or_else(PoisonError::into_inner),
+            [b"one".to_vec(), b"two".to_vec(), b"three".to_vec()],
+            "each part reaches the receiver once, in its order"
+        );
+        assert_eq!(
+            holding.asked(),
+            [Durability::Written, Durability::Written, Durability::Synced],
+            "a job for each part, the last asking for the sync"
+        );
+        running.stop().expect("the keeper stops");
+    }
+
+    /// A record of a request of OTLP logs as JSON, numbered `n`, with a figure written as the
+    /// text `1.50`, which a part keeps as it stands.
+    fn record(n: u32) -> String {
+        format!(
+            r#"{{"timeUnixNano":"{n}","attributes":[{{"key":"n","value":{{"intValue":"{n}"}}}},{{"key":"cost","value":{{"doubleValue":1.50}}}}]}}"#
+        )
+    }
+
+    /// A request of two resources: the first with two scopes, of the records 1 to 3 and 4, the
+    /// second with the records 5 to 7, the last of them `last`.
+    fn request(last: &str) -> String {
+        let records = |numbers: &[u32]| {
+            numbers
+                .iter()
+                .map(|n| record(*n))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        format!(
+            r#"{{"resourceLogs":[{{"resource":{{"attributes":[{{"key":"r","value":{{"stringValue":"first"}}}}]}},"scopeLogs":[{{"scope":{{"name":"one"}},"logRecords":[{}]}},{{"scope":{{"name":"two"}},"logRecords":[{}]}}]}},{{"resource":{{"attributes":[{{"key":"r","value":{{"stringValue":"second"}}}}]}},"scopeLogs":[{{"logRecords":[{},{last}]}}]}}]}}"#,
+            records(&[1, 2, 3]),
+            records(&[4]),
+            records(&[5, 6]),
+        )
+    }
+
+    /// The receiver of Claude Code splits a request that the reader of block B13 reads into
+    /// requests of at most the bound of records, in the order of the records, each record as the
+    /// body wrote it and with the resource of its own, and leaves whole a body that the reader does
+    /// not read, or that holds no more than the bound.
+    #[test]
+    fn a_request_of_logs_is_split_into_requests_of_its_records_in_their_order() {
+        let body = request(&record(7));
+        let parts = Joined::new().parts(body.as_bytes(), 3);
+        let read: Vec<otlp::Logs> = parts
+            .iter()
+            .map(|part| otlp::read(part).expect("each part is a request of logs"))
+            .collect();
+        let counts: Vec<Vec<usize>> = read
+            .iter()
+            .map(|logs| {
+                logs.resources
+                    .iter()
+                    .map(|resource| resource.records.len())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            counts,
+            [vec![3], vec![1, 2], vec![1]],
+            "parts of at most three records, a resource split where a part ends"
+        );
+        let whole = otlp::read(body.as_bytes()).expect("the body reads");
+        let (first, second) = (&whole.resources[0], &whole.resources[1]);
+        let resources: Vec<&otlp::Attributes> = read
+            .iter()
+            .flat_map(|logs| logs.resources.iter().map(|resource| &resource.attributes))
+            .collect();
+        assert_eq!(
+            resources,
+            [
+                &first.attributes,
+                &first.attributes,
+                &second.attributes,
+                &second.attributes
+            ],
+            "each record keeps the attributes of its resource"
+        );
+        let records: Vec<&otlp::LogRecord> = read
+            .iter()
+            .flat_map(|logs| logs.resources.iter().flat_map(|resource| &resource.records))
+            .collect();
+        let held: Vec<&otlp::LogRecord> = whole
+            .resources
+            .iter()
+            .flat_map(|resource| &resource.records)
+            .collect();
+        assert_eq!(records, held, "each record once, in its order");
+        for part in &parts {
+            let text = String::from_utf8_lossy(part);
+            assert_eq!(
+                text.matches(r#""doubleValue":1.50}"#).count(),
+                text.matches("timeUnixNano").count(),
+                "a part keeps the text of each record as the body wrote it: {text}"
+            );
+        }
+        let joined = Joined::new();
+        for (case, body) in [
+            ("no more records than the bound", request(&record(7))),
+            ("no request of logs", r#"{"resourceLogs":7}"#.to_owned()),
+            (
+                "a record that the reader does not read",
+                request(r#"{"attributes":7}"#),
+            ),
+        ] {
+            let most = if case.starts_with("no more") { 7 } else { 3 };
+            assert_eq!(
+                joined.parts(body.as_bytes(), most),
+                [body.as_bytes().to_vec()],
+                "{case}: the body goes whole"
+            );
+        }
     }
 }

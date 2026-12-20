@@ -20,24 +20,25 @@
 //! A hook is answered after its events are in the log and in the projections, so a read that
 //! follows the answer sees them. The hub is held by one lock. It writes the store that it was made
 //! with itself, or, once the daemon handed that store to the writer thread of the store on SQLite
-//! ([`Hub::hand_over`], `keep.rs`), through jobs of that thread. The input of a hook, and a
-//! body of telemetry, go to that thread as one job, and the hub gives the wait for its
-//! answer ([`Served::Waits`]), which the socket waits for outside the lock of the hub: so the hooks
-//! in flight share one commit. The answer of a hook decides nothing, as the skeleton runs no rule,
-//! so its job asks only that what it wrote be written (`keep.rs`): its group commits without a sync
-//! of the journal, a crash of the daemon loses nothing of it, and the syncer of the store syncs the
-//! journal behind the answer, so that a loss of power may take the hooks answered since the last
-//! sync, a tail and never one in the middle (`docs/concepts/storage.md`). An answer that waits for
-//! a sync waits for the disk: on hosted runners of Linux whose disks took 0.3 ms for the median
-//! sync and up to 210 ms at the 99th percentile, the round trip of a hook of the type `http` went
-//! past 50 ms at the 99th percentile in 12 rounds of 18, at 92 to 266 ms, where each answer waited
-//! for a sync, and in none, at 1 to 42 ms, where none did. Every other job of the hub asks for a
-//! sync, but the opening of a reader, which writes nothing. The job observes the input and hands
-//! what the adapter made of it to the ingest, in the order in which the hooks came, both over the
-//! tree as the writer sees it: what the commits and the jobs before it in its group wrote. So a
-//! hook sees the start of its session that another hook of its group took, and the ingest opens
-//! the run of a new session once. Once the job is kept, the hub answers the request under its lock
-//! again ([`Hub::answer_kept`]). The projections follow the log with one cursor
+//! ([`Hub::hand_over`], `keep.rs`), through jobs of that thread. The input of a hook, and each
+//! part of a body of telemetry (`telemetry.rs`, In parts), go to that thread as one job, and the
+//! hub gives the wait for its answer ([`Served::Waits`]), which the socket waits for outside the
+//! lock of the hub: so the hooks in flight share one commit. The answer of a hook decides nothing,
+//! as the skeleton runs no rule, so its job asks only that what it wrote be written (`keep.rs`):
+//! its group commits without a sync of the journal, a crash of the daemon loses nothing of it, and
+//! the syncer of the store syncs the journal behind the answer, so that a loss of power may take
+//! the hooks answered since the last sync, a tail and never one in the middle
+//! (`docs/concepts/storage.md`). An answer that waits for a sync waits for the disk: on hosted
+//! runners of Linux whose disks took 0.3 ms for the median sync and up to 210 ms at the 99th
+//! percentile, the round trip of a hook of the type `http` went past 50 ms at the 99th percentile
+//! in 12 rounds of 18, at 92 to 266 ms, where each answer waited for a sync, and in none, at 1 to
+//! 42 ms, where none did. Every other job of the hub asks for a sync, but the opening of a reader,
+//! which writes nothing, and every part of a body of telemetry but its last. The job observes the
+//! input and hands what the adapter made of it to the ingest, in the order in which the hooks came,
+//! both over the tree as the writer sees it: what the commits and the jobs before it in its group
+//! wrote. So a hook sees the start of its session that another hook of its group took, and the
+//! ingest opens the run of a new session once. Once the job is kept, the hub answers the request
+//! under its lock again ([`Hub::answer_kept`]). The projections follow the log with one cursor
 //! (`hive_store::log::follow`): the tree and the activity of the run tree, cost, time and limits,
 //! the ledger of shadow mode, from which with cost the list of the router is made (`router.rs`),
 //! the findings that the analyser recorded, from which with the tree the list of the findings is
@@ -201,7 +202,9 @@ use super::served::{
 };
 use super::stamp::{SEED_BYTES, STAMP, Sources, Stamp, StampClock, StampEntropy};
 use super::taken::Taken;
-use super::telemetry::{self, NotReceived, Received, Receiver, Signal, TELEMETRY_MOST};
+use super::telemetry::{
+    self, NotReceived, PART_RECORDS, Received, Receiver, Signal, TELEMETRY_MOST,
+};
 use super::watch::{HARNESS_PROCESS, Watched, harness_process};
 use super::{parts, ui};
 use crate::cli::hook::Dropped;
@@ -298,6 +301,8 @@ pub struct Hub<S: Store> {
     /// The events of telemetry that an adapter does not read that the hub said, each with its
     /// harness.
     said_of_telemetry: Said,
+    /// The lines of telemetry that the hub says once for its life, which it said (`Told`).
+    said_once: BTreeSet<String>,
     /// The credential that the paths of the daemon's own take.
     own: OwnPaths,
     /// What the files of the person say.
@@ -718,6 +723,9 @@ enum Took {
 struct Told {
     skipped: Vec<Skipped>,
     said: Vec<String>,
+    /// Said only where the hub did not say it before, once the job is kept: a job that is not kept
+    /// leaves it to the next that gives it.
+    said_once: Vec<String>,
 }
 
 /// What an adapter made of the input of a hook beside its events: the readings that it skipped, and
@@ -1113,6 +1121,40 @@ pub enum Served {
     /// kept: the socket waits for it outside the lock of the hub, and hands it back to
     /// [`Hub::answer_kept`].
     Waits(Waiting),
+    /// A body of telemetry that its receiver takes, which the socket takes in parts, each handed
+    /// by [`Hub::telemetry_part`] and answered by [`Hub::answer_kept`] (the module doc of
+    /// `telemetry.rs`, In parts).
+    Telemetry(Box<Telemetering>),
+}
+
+/// A body of telemetry that its receiver takes, to be taken in parts ([`Served::Telemetry`]).
+pub struct Telemetering {
+    /// The receiver of its harness.
+    receiver: Arc<dyn Receiver>,
+    /// The body.
+    body: Vec<u8>,
+    /// Its content type.
+    content_type: String,
+    /// The name of its harness.
+    harness: String,
+}
+
+impl Telemetering {
+    /// The parts of the body, each of at most [`PART_RECORDS`] records, as its receiver makes
+    /// them: on a thread that may block, as a body of the bound is read whole to split it.
+    pub fn parts(&self) -> Vec<Vec<u8>> {
+        self.receiver.parts(&self.body, PART_RECORDS)
+    }
+}
+
+impl std::fmt::Debug for Telemetering {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Telemetering")
+            .field("harness", &self.harness)
+            .field("content_type", &self.content_type)
+            .field("bytes", &self.body.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// The points said once, at most [`SAID_MOST`], the oldest giving way.
@@ -1207,6 +1249,7 @@ where
             diagnostics: parts.diagnostics,
             said: Said::default(),
             said_of_telemetry: Said::default(),
+            said_once: BTreeSet::new(),
             own,
             world,
             declarations: given
@@ -1615,6 +1658,7 @@ where
                 let kept = waiting.kept_now();
                 self.answer_kept(kept)
             }
+            Served::Telemetry(telemetering) => self.telemetry_whole(&telemetering),
         }
     }
 
@@ -2792,12 +2836,8 @@ where
     /// without a receiver or a signal that OpenTelemetry does not name is `404`; the method, `POST`
     /// alone; the query, which telemetry does not take; the body, of at most [`TELEMETRY_MOST`]
     /// bytes; whether the receiver takes its signal and its content type; and then what the
-    /// receiver makes of it (the module doc of `telemetry.rs`). The body goes to the writer of the
-    /// store as one job, as [`Hub::hand`] hands the input of a part: the receiver reads it over the
-    /// tree and what stands open as the writer sees them, with the clock and the source of
-    /// randomness of the daemon, and the ingest takes what it observed in the same job, filed by
-    /// the folders that declare a project as they stand when the job is handed off. A keeper whose
-    /// queue is full, or that stopped, answers `503` with `Retry-After`.
+    /// receiver makes of it, in parts, each handed by [`Hub::telemetry_part`] (the module doc of
+    /// `telemetry.rs`, In parts).
     fn telemetry(
         &mut self,
         method: &str,
@@ -2843,8 +2883,35 @@ where
         if let Err(not) = receiver.takes(signal, &content_type) {
             return Served::Whole(telemetry::not_received(&not));
         }
-        let body = request.body.to_vec();
-        let harness = harness.to_owned();
+        Served::Telemetry(Box::new(Telemetering {
+            receiver,
+            body: request.body.to_vec(),
+            content_type,
+            harness: harness.to_owned(),
+        }))
+    }
+
+    /// Hands the part `body` of a body of telemetry that [`Hub::telemetry`] took to the writer of
+    /// the store as one job, as [`Hub::hand`] hands the input of a part: the receiver reads it over
+    /// the tree and what stands open as the writer sees them, with the clock and the source of
+    /// randomness of the daemon, and the ingest takes what it observed in the same job, filed by
+    /// the folders that declare a project as they stand when the job is handed off. The job is not
+    /// among the jobs of the hub in flight, and it asks only to be written, but for the `last`
+    /// part, which asks for the sync (the module doc of `telemetry.rs`, In parts). A keeper whose
+    /// queue is full, or that stopped, is answered `503` with `Retry-After`.
+    ///
+    /// # Errors
+    ///
+    /// The answer to the body where the keeper does not take the job.
+    pub fn telemetry_part(
+        &mut self,
+        telemetering: &Telemetering,
+        body: Vec<u8>,
+        last: bool,
+    ) -> Result<Waiting, Answer> {
+        let receiver = Arc::clone(&telemetering.receiver);
+        let content_type = telemetering.content_type.clone();
+        let harness = telemetering.harness.clone();
         let taking = Taking::of(None, &self.clock, &self.entropy);
         let declarations = Arc::clone(&self.declarations);
         let checkouts = self.checkouts.clone();
@@ -2862,7 +2929,11 @@ where
                 beside: None,
             };
             let cx = Cx::new(node, clock, entropy, &known).with_person(Some(person));
-            let Received { observed, said } = match receiver.receive(&body, &cx) {
+            let Received {
+                observed,
+                said,
+                said_once,
+            } = match receiver.receive(&body, &cx) {
                 Ok(received) => received,
                 // A body that does not read writes nothing.
                 Err(not) => {
@@ -2902,14 +2973,42 @@ where
             Ok(Took::Telemetry {
                 content_type,
                 harness,
-                received: Ok(Told { skipped, said }),
+                received: Ok(Told {
+                    skipped,
+                    said,
+                    said_once,
+                }),
             })
         };
-        match self.hand_off(job) {
-            Ok(waiting) => Served::Waits(waiting),
-            Err(NotWritten::Busy(busy)) => Served::Whole(telemetry::busy(busy)),
-            Err(not) => Served::Whole(not_written(&not)),
+        let durability = if last {
+            Durability::Synced
+        } else {
+            Durability::Written
+        };
+        match self.hand_off_counted(job, |_| {}, durability, false) {
+            Ok(waiting) => Ok(waiting),
+            Err(NotWritten::Busy(busy)) => Err(telemetry::busy(busy)),
+            Err(not) => Err(not_written(&not)),
         }
+    }
+
+    /// Takes a body of telemetry whole, its parts one after another on this thread under the lock
+    /// of the hub, giving way to nothing, as a test without a socket reads it ([`Hub::handle`]).
+    fn telemetry_whole(&mut self, telemetering: &Telemetering) -> Answer {
+        let parts = telemetering.parts();
+        let count = parts.len();
+        let mut answer = refused(ErrorCode::Internal, "A body of telemetry had no part.");
+        for (n, part) in parts.into_iter().enumerate() {
+            let waiting = match self.telemetry_part(telemetering, part, n + 1 == count) {
+                Ok(waiting) => waiting,
+                Err(answer) => return answer,
+            };
+            answer = self.answer_kept(waiting.kept_now());
+            if answer.status != 200 {
+                return answer;
+            }
+        }
+        answer
     }
 
     /// Closes each run that the ingest opened whose sessions all ended
@@ -3332,6 +3431,11 @@ where
             } => {
                 for line in told.said {
                     self.diagnostics.say(line);
+                }
+                for line in told.said_once {
+                    if self.said_once.insert(line.clone()) {
+                        self.diagnostics.say(line);
+                    }
                 }
                 for skipped in &told.skipped {
                     // An event that the adapter does not read is said once (the module doc of

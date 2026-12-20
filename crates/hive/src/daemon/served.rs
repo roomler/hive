@@ -48,6 +48,11 @@
 //! adapter and before the ingest, and appended in the same batch, so the two are one change of the
 //! log. The call waits as a write does, and gives what the adapter gave once the batch is kept.
 //!
+//! The batch of an input asks only to be written, as the job of a hook asks (`keep.rs`), so a hook
+//! in its group waits for no sync of the disk; a batch with no input, as the progress of an import
+//! alone, asks for the sync, as the importer writes it before it takes a mark away
+//! (`crate::import::importer`, What a refusal marks).
+//!
 //! What a part hands may start a session, which the writer of shadow mode decides in a pass
 //! (`router.rs`, The writer of shadow mode). The part asks for that pass ([`Write::ask_shadow`])
 //! once after a run of inputs that were kept, as the importer of transcripts asks once after a tick
@@ -55,31 +60,38 @@
 //! next input gives way, and then to the quiet after it, so a pass for each input would cost a
 //! dense import about one pass and one quiet for each part.
 //!
+//! # The pace
+//!
 //! The jobs of the hub come first. The hub counts each of its jobs that the writer of the store
-//! holds, those of the hooks, the telemetry, the commands, the timers, the closes and the writes of
-//! the parts, from its hand-off until its answer, with the time of the last hand-off on its clock
-//! ([`Flight`], [`Write::flight`]), and not the inputs that the parts hand. A part that hands
-//! inputs back to back, as the importer does, looks at it and gives way between two inputs while
-//! the jobs of the hub come (`import.rs`, The pace). The batch of an input asks only to be
-//! written, as the job of a hook asks (`keep.rs`), so a hook in its group waits for no sync of the
-//! disk; a batch with no input, as the progress of an import alone, asks for the sync, as the
-//! importer writes it before it takes a mark away (`crate::import::importer`, What a refusal
-//! marks).
+//! holds, those of the hooks, the commands, the timers, the closes and the writes of the parts,
+//! from its hand-off until its answer, with the time of the last hand-off on its clock ([`Flight`],
+//! [`Write::flight`]). It counts neither the inputs that the parts hand nor the parts of a body of
+//! telemetry (`telemetry.rs`, In parts). What hands such inputs back to back gives way to the jobs
+//! of the hub before each one, by one pace ([`Flight::give_way`]): it hands the input only once
+//! the writer holds none of those jobs and the hub has handed it none for [`QUIET`], the budget of
+//! the answer to a hook, on the clock of the daemon. It waits on the answers of those jobs and on
+//! the timer of the daemon's sources, never past a bound of its own, after which it hands the input
+//! whatever comes, so that hooks that never pause hold it back and never stop it. The importer of
+//! transcripts gives way so before each part of lines (`import.rs`, The pace), and the socket
+//! before each part of a body of telemetry. Neither gives way to the other, as neither is counted.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use hive_adapter::{Observed, Resume};
 use hive_api::contract::command::KEPT_HOURS;
 use hive_api::contract::cursor::AnyUuid;
 use hive_api::server::{Answer, State};
 use hive_core::actor::Actor;
+use hive_core::clock::Clock;
 use hive_core::event::{Data, EventId, Source};
 use hive_core::time::Timestamp;
 use hive_store::contract::{Position, Projection, Reader, Store, StoreError, Writer, catch_up};
 use tokio::sync::watch;
 
 use super::hub::{Hub, NotWritten};
+use super::sources::Deadline;
 
 /// What a served resource is given with a request: the state of the daemon as the server of phase 1
 /// is given it, and the actor of the credential that passed the door, which is `None` for the one
@@ -305,7 +317,7 @@ pub trait Write: Send + Sync {
     fn ask_shadow(&self);
 
     /// The jobs of the hub that the writer holds, to which a part that hands its inputs back to
-    /// back gives way (the module doc, A part that hands an input).
+    /// back gives way (the module doc, The pace).
     fn flight(&self) -> Arc<Flight>;
 }
 
@@ -330,7 +342,7 @@ pub struct Handing {
 pub type Adding = Box<dyn FnOnce(&Observed) -> Result<Vec<Data>, StoreError> + Send>;
 
 /// The jobs of the hub that the writer of the store holds, each from its hand-off until its answer,
-/// and the time of the last hand-off (the module doc, A part that hands an input). A part watches
+/// and the time of the last hand-off (the module doc, The pace). A part watches
 /// it ([`Flight::watch`]) to give way to those jobs.
 #[derive(Debug)]
 pub struct Flight(watch::Sender<Aloft>);
@@ -389,6 +401,83 @@ impl Drop for Flying {
             .0
             .send_modify(|aloft| aloft.jobs = aloft.jobs.saturating_sub(1));
     }
+}
+
+/// How long the hub must have handed no job to the writer before a part that gives way hands its
+/// next input (the module doc, The pace): the budget of the answer to a hook (block B12).
+pub const QUIET: Duration = Duration::from_millis(50);
+
+impl Flight {
+    /// Whether a part that gives way ([`Flight::give_way`]) waits at `now`.
+    pub fn holds(&self, now: Timestamp) -> bool {
+        waits(&self.0.borrow(), now) != Waits::Nothing
+    }
+
+    /// Gives way to the jobs of the hub (the module doc, The pace): returns once the writer holds
+    /// none of them and the hub has handed it none for [`QUIET`] on `clock`, once `most` has
+    /// passed, or once `stops` says so, which it asks at each look; [`Flight::wake`] makes it look
+    /// again. It waits on the answers of those jobs, on its watch, and on the rest of the quiet, on
+    /// the timer of the daemon's sources, so it runs on a runtime whose time is enabled.
+    pub async fn give_way(
+        &self,
+        clock: &dyn Clock,
+        most: &mut Deadline,
+        stops: &(dyn Fn() -> bool + Sync),
+    ) {
+        let mut watch = self.watch();
+        loop {
+            if stops() {
+                return;
+            }
+            let looked = match waits(&watch.borrow_and_update(), clock.now()) {
+                Waits::Nothing => return,
+                Waits::Answers => None,
+                Waits::Quiet(rest) => Some(rest),
+            };
+            // The rest of the quiet, on the timer; the answers of the jobs, on the watch.
+            let looked = async {
+                match looked {
+                    Some(rest) => Deadline::after(rest).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                changed = watch.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+                () = looked => {}
+                () = &mut *most => return,
+            }
+        }
+    }
+}
+
+/// What a part that gives way waits for (the module doc, The pace).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Waits {
+    /// Nothing: the writer holds no job of the hub, and the hub has handed it none for [`QUIET`],
+    /// or none ever, or its last one later than now, as a clock set back gives.
+    Nothing,
+    /// The answers of the jobs of the hub that the writer holds.
+    Answers,
+    /// The rest of the quiet after the last job that the hub handed.
+    Quiet(Duration),
+}
+
+/// What a part that gives way waits for at `now`, where the jobs of the hub stand as `aloft` says.
+fn waits(aloft: &Aloft, now: Timestamp) -> Waits {
+    if aloft.jobs > 0 {
+        return Waits::Answers;
+    }
+    let Some(since) = aloft.last.and_then(|last| now.since(last)) else {
+        return Waits::Nothing;
+    };
+    QUIET
+        .checked_sub(Duration::from_millis(u64::from(since)))
+        .filter(|rest| !rest.is_zero())
+        .map_or(Waits::Nothing, Waits::Quiet)
 }
 
 /// The writer of the store through the hub that holds it: the [`Write`] of the parts.

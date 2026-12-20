@@ -2,9 +2,11 @@
 //! person runs it: the bodies that the exporter of logs of a recorded sitting posted to
 //! `/telemetry/claude-code/v1/logs` reach the log as the events of one reading by the adapter, with
 //! the side requests, the effort and the harness's own cost of each request; a body that does not
-//! read is refused `400 bad_body` and writes nothing; the telemetry of a session that the log does
-//! not know opens the run of the session, which its hooks then join; and a request that telemetry
-//! wrote ahead of the import of the transcript that holds it is counted once.
+//! read is refused `400 bad_body` and writes nothing, as do a body of metrics (`404`) and one of
+//! protobuf (`415`); the telemetry of a session that the log does not know opens the run of the
+//! session, which its hooks then join; a request that telemetry wrote ahead of the import of the
+//! transcript that holds it is counted once; a body taken in parts holds each request once, and
+//! sent again doubles nothing; and requests of a word that the adapter does not know are said once.
 //!
 //! The bodies are those of the recorded sitting of release 2.1.347 of the fixtures of the adapter
 //! of Claude Code, out of the staged form of the scrub as the exporter posted them, as the tests of
@@ -15,11 +17,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{Read as _, Write as _};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
 use hive::daemon::home::HOME_VAR;
+use hive::daemon::telemetry::PART_RECORDS;
 use hive_adapter::{Adapter as _, Cx, Input, Skipped};
 use hive_claude::adapter::ClaudeCode;
 use hive_claude::telemetry::UNKNOWN_SOURCE;
@@ -40,6 +45,9 @@ const WAIT: Duration = Duration::from_secs(30);
 
 /// The path of the logs of Claude Code.
 const LOGS: &str = "/telemetry/claude-code/v1/logs";
+
+/// The path of the metrics of Claude Code, which the receiver does not take.
+const METRICS: &str = "/telemetry/claude-code/v1/metrics";
 
 /// The words of `query_source` of the side requests of the sitting, which telemetry alone writes.
 const SIDE: [&str; 4] = [
@@ -336,8 +344,37 @@ fn the_telemetry_of_a_recorded_sitting_is_in_the_log_as_one_reading() {
     );
 }
 
+/// Posts `body` to `path` of the daemon with the token of `api.json` as `content_type`, and gives
+/// the status of the answer.
+fn posted_as(daemon: &impl Server, path: &str, content_type: &str, body: &str) -> u16 {
+    let address = daemon.address();
+    let mut stream = TcpStream::connect(address)
+        .unwrap_or_else(|why| panic!("the daemon takes no connection: {why}"));
+    stream
+        .set_read_timeout(Some(WAIT))
+        .expect("a timeout of the read");
+    write!(
+        stream,
+        "POST {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        daemon.token(),
+        body.len()
+    )
+    .expect("the request is written");
+    let mut answer = String::new();
+    stream
+        .read_to_string(&mut answer)
+        .unwrap_or_else(|why| panic!("no whole answer: {why}"));
+    answer
+        .split(' ')
+        .nth(1)
+        .and_then(|status| status.parse().ok())
+        .unwrap_or_else(|| panic!("no status: {answer}"))
+}
+
 /// A body that does not read as a request of OTLP logs as JSON is answered `400 bad_body`, after
-/// which an exporter drops it, and writes nothing; a body that reads is taken after them.
+/// which an exporter drops it, and writes nothing, as does a body of metrics, which the receiver
+/// does not take (`404`), and one of protobuf, which it does not read (`415`); a body that reads
+/// is taken after them.
 #[test]
 fn a_body_of_telemetry_that_does_not_read_is_refused_and_writes_nothing() {
     let daemon = daemon_with(|_| {});
@@ -355,9 +392,22 @@ fn a_body_of_telemetry_that_does_not_read_is_refused_and_writes_nothing() {
             "{body}: {problem}"
         );
     }
+    let taken = told_of("refused-by-its-path", 1);
+    let (status, answer) = ask(&daemon, "POST", METRICS, &taken);
+    assert_eq!(
+        status,
+        404,
+        "the receiver takes no metrics: {}",
+        String::from_utf8_lossy(&answer)
+    );
+    assert_eq!(
+        posted_as(&daemon, LOGS, "application/x-protobuf", &taken),
+        415,
+        "the receiver reads no protobuf"
+    );
     assert!(
         logged(&daemon).is_empty(),
-        "a body that does not read writes nothing"
+        "a body that does not read writes nothing, nor one of a signal or a content type that the receiver does not take"
     );
     post_all(&daemon, &[told_of("after-the-refused", 1)]);
     assert!(
@@ -767,5 +817,110 @@ fn telemetry_held_ahead_of_the_import_of_the_transcript_counts_each_request_once
     assert!(
         !said.contains(counted),
         "the skip that counts the request of the new word is not said again:\n{said}"
+    );
+}
+
+/// What the daemon says once for its life where telemetry holds requests of a word of
+/// `query_source` that the adapter does not know, whatever the words.
+const UNKNOWN_SAID: &str = "holds requests of a query_source that the adapter does not know";
+
+/// A body of telemetry of the session `session` of the test: the prompt of a turn, and a request
+/// of the turn for each of `words`, each word its `query_source`, under ids of their own.
+fn requests_of(session: &str, words: &[&str]) -> String {
+    let nanos = 1_893_456_001_000_000_000_u64;
+    let text = |key: &str, value: &str| json!({ "key": key, "value": { "stringValue": value } });
+    let count =
+        |key: &str, value: u64| json!({ "key": key, "value": { "intValue": value.to_string() } });
+    let record = |attributes: Vec<Value>| json!({ "timeUnixNano": nanos.to_string(), "attributes": attributes });
+    let prompt = format!("{session}-prompt");
+    let mut records = vec![record(vec![
+        text("event.name", "user_prompt"),
+        text("session.id", session),
+        text("prompt.id", &prompt),
+    ])];
+    records.extend(words.iter().enumerate().map(|(n, word)| {
+        record(vec![
+            text("event.name", "api_request"),
+            text("session.id", session),
+            text("prompt.id", &prompt),
+            text("request_id", &format!("{session}-request-{n}")),
+            text("query_source", word),
+            text("model", "a-model"),
+            count("input_tokens", 1200),
+            count("output_tokens", 20),
+            count("cache_read_tokens", 0),
+            count("cache_creation_tokens", 0),
+            text("speed", "normal"),
+            text("effort", "medium"),
+            count("cost_usd_micros", 1300),
+        ])
+    }));
+    json!({ "resourceLogs": [{ "scopeLogs": [{ "logRecords": records }] }] }).to_string()
+}
+
+/// A body of more records than a part holds is taken in parts (`daemon/telemetry.rs`, In parts),
+/// and the log holds the events of one reading of the whole body by the adapter, each request
+/// once. The same body sent again, as an exporter sends a body that a busy daemon refused at a
+/// later part, doubles nothing: the events of telemetry are keyed.
+#[test]
+fn a_body_taken_in_parts_holds_each_request_once_and_sent_again_doubles_nothing() {
+    let words = vec!["generate_session_title"; 2 * PART_RECORDS + 1];
+    let body = requests_of("in-parts", &words);
+    let daemon = daemon_with(|_| {});
+    post_all(&daemon, std::slice::from_ref(&body));
+    let log = logged(&daemon);
+    let told = of_source(&log, "telemetry");
+    let reading = one_reading(&Source::Telemetry, &[body.as_bytes()], &log);
+    assert!(
+        compared(&told) == compared(&reading),
+        "the log holds the events of one reading of the body, each once"
+    );
+    let requests: Vec<&str> = of_kind(&told, "model_request.completed")
+        .iter()
+        .map(|event| event["data"]["harness_id"].as_str().expect("an id"))
+        .collect();
+    let each: BTreeSet<&str> = requests.iter().copied().collect();
+    assert_eq!(
+        (requests.len(), each.len()),
+        (words.len(), words.len()),
+        "each request of the body once"
+    );
+    post_all(&daemon, &[body]);
+    assert!(
+        logged(&daemon) == log,
+        "the body sent again writes nothing new"
+    );
+    stop(daemon);
+}
+
+/// That telemetry holds requests of a word of `query_source` that the adapter does not know is
+/// said once for the life of the daemon, whatever the word: a word that is no name, which the
+/// receiver of block B13 does not name, shows too, and the requests are written and counted.
+#[test]
+fn requests_of_a_word_that_is_no_name_are_said_once() {
+    let daemon = daemon_with(|_| {});
+    post_all(
+        &daemon,
+        &[
+            requests_of("no-name-one", &["   "]),
+            requests_of("no-name-two", &["   ", NEW_WORD]),
+        ],
+    );
+    let told = of_source(&logged(&daemon), "telemetry");
+    assert_eq!(
+        of_kind(&told, "model_request.completed").len(),
+        3,
+        "each request is written"
+    );
+    let said = stop(daemon);
+    assert_eq!(
+        said.matches(UNKNOWN_SAID).count(),
+        1,
+        "that such requests come is said once:\n{said}"
+    );
+    assert_eq!(
+        said.matches(NEW_WORD).count(),
+        1,
+        "the word that is a name is named once:\n{said}"
     );
 }

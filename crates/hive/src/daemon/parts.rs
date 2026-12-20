@@ -120,5 +120,5 @@ pub fn serves() -> Vec<Box<dyn Serve>> {
 /// The receivers of telemetry, one for each harness whose telemetry the daemon takes
 /// (`telemetry.rs`): that of Claude Code, of block B13.
 pub fn receivers() -> Vec<Arc<dyn Receiver>> {
-    vec![Arc::new(crate::import::telemetry::Telemetry::new())]
+    vec![Arc::new(super::telemetry::Joined::new())]
 }
