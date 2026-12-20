@@ -32,7 +32,9 @@
 //! observed with a warning on every line, and the token of another tested one is refused by every
 //! steer and stop, whose reach holds the version read. A session taken up again
 //! ([`Control::reattach`]) is read the same way, from the first line of its stream, with the
-//! version that its reach holds until its `init`.
+//! version that its reach holds until its `init`. A reattach is `Gone` only where the spawn says
+//! that the session's process no longer runs (`NotConnected`, [`attached`]); a process that runs
+//! and did not answer is `Harness`, so that the daemon keeps the session and asks again.
 //!
 //! A race is left. The version is read with `--version` before the process starts, and the brief
 //! is sent as soon as it started, before the session's `init` says which version runs. A program
@@ -413,6 +415,17 @@ fn harness_error(error: impl std::error::Error + Send + Sync + 'static) -> Contr
     ControlError::Harness(Box::new(error))
 }
 
+/// An error of the spawn's attach to a session: `Gone` where its process no longer runs, as the
+/// spawn says with `NotConnected` once it gave the lines that the session left (the doc of
+/// [`Spawn::attach`]), and `Harness` for any other, such as a process that runs and did not
+/// answer: the session is still there, and the daemon asks again.
+fn attached(error: io::Error) -> ControlError {
+    match error.kind() {
+        io::ErrorKind::NotConnected => ControlError::Gone,
+        _ => harness_error(error),
+    }
+}
+
 /// An error of a line sent to a session: `Gone` where its process no longer takes one.
 fn sent_error(error: io::Error) -> ControlError {
     match error.kind() {
@@ -580,6 +593,6 @@ impl Control for ClaudeControl {
         self.seams
             .spawn
             .attach(&held.process, 0, lines)
-            .map_err(|_| ControlError::Gone)
+            .map_err(attached)
     }
 }

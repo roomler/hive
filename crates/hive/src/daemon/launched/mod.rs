@@ -9,7 +9,13 @@
 //!   the harness in its tree, keeps the stream, and answers the daemon on the loopback address.
 //! - [`spawn`]: the daemon's spawn of the processes of launched sessions, each in a keeper of its
 //!   own, which the control of Claude Code starts, steers, ends and takes up again.
+//! - [`part`]: the part `launched`, which holds the sessions that the daemon launched across its
+//!   restarts, takes each up again at its start, and does what their commands ask.
+//! - [`commands`]: the commands of the sessions, launch, prompt, interrupt and stop, answered over
+//!   what the part holds, and the seams through which a launch goes.
 
+pub mod commands;
 pub mod keeper;
+pub mod part;
 pub mod spawn;
 pub mod tree;

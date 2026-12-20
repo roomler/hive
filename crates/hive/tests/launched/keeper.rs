@@ -336,10 +336,9 @@ fn a_daemon_that_comes_back_follows_the_stream_from_where_it_was() {
         "the record names no harness that runs: look at keep in crates/hive/src/daemon/launched/keeper.rs"
     );
     assert_eq!(record.start, keeper::start_of(record.harness));
-    assert_eq!(
+    assert!(
         record.start.is_some(),
-        cfg!(unix),
-        "the record holds no start of the harness"
+        "the record holds no start of the harness: look at start_of in crates/hive/src/daemon/launched/keeper.rs"
     );
     // Two more lines reach it, and it stops before it keeps them: from then on they are in the
     // file alone.

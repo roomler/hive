@@ -73,6 +73,8 @@ pub trait Spawn: Send + Sync {
     fn end(&self, process: &str) -> io::Result<()>;
 
     /// Takes the process up again, and gives its lines from this byte of its stream to `lines`.
-    /// It changes nothing of the session. An error where the process no longer runs.
+    /// It changes nothing of the session. The error is of the kind `NotConnected` where the process
+    /// no longer runs, and of another kind where the process was not reached and may still run, as
+    /// where it did not answer: the control takes only the first for a session that is gone.
     fn attach(&self, process: &str, from: u64, lines: Arc<dyn Lines>) -> io::Result<()>;
 }

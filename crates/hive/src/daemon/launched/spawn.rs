@@ -594,7 +594,8 @@ impl Spawn for KeeperSpawn {
             .arg("--version")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::null())
+            .envs(self.vars.iter().map(|(name, value)| (name, value)));
         env.apply(&mut command);
         #[cfg(windows)]
         {

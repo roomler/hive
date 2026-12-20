@@ -6,6 +6,9 @@
 //!   and an end leaves no process of the tree.
 //! - [`spawn`]: the daemon's spawn over keepers takes a session up again after the daemon went,
 //!   with no line lost, and an end leaves no process of the tree.
+//! - [`part`]: the part `launched` and its commands: the daemon is killed while three launched
+//!   sessions run, and after its restart all three are attached and none lost a turn; a launch
+//!   names the seam that the daemon is not given.
 
 #[path = "launched/tree.rs"]
 mod tree;
@@ -15,3 +18,6 @@ mod keeper;
 
 #[path = "launched/spawn.rs"]
 mod spawn;
+
+#[path = "launched/part.rs"]
+mod part;

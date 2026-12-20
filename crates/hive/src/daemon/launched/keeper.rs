@@ -198,8 +198,15 @@ impl core::fmt::Debug for Reach {
 }
 
 /// The tree of a session, as its keeper records it in [`TREE`] once the harness runs: so that the
-/// daemon that finds the keeper killed can end a tree that it left on Linux and macOS (T172),
-/// ending the harness's group only where the process of that id started when the record says.
+/// daemon that finds the keeper gone can tell the keeper and the harness from processes that the
+/// system gave their ids again, and end what the keeper left of the tree. The daemon compares each
+/// start only for equality with the start of the process that holds the id now, never orders it
+/// against another time, so that no change of the clock makes another process the keeper or the
+/// harness. On Linux and macOS it ends the harness's group where its leader is the harness by its
+/// start, or where a process of the group runs in the session of the keeper, whose id names the
+/// keeper by its start or no process; on Windows it ends the harness where the process of its id
+/// is the harness by its start. A record of an earlier build holds no start of the keeper, and on
+/// Windows none of the harness: a process that holds such an id is never ended by the id alone.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
@@ -207,12 +214,39 @@ pub struct Record {
     pub harness: u32,
     /// Its start, as [`start_of`] gives it.
     pub start: Option<u64>,
+    /// The start of the keeper's own process, as [`start_of`] gives it, by which the daemon tells
+    /// the keeper from a process that the system gave its id again.
+    #[serde(default)]
+    pub keeper_start: Option<u64>,
+    /// The boot of the system in which the keeper started, as [`boot`] gives it: on Linux a start
+    /// counts from the boot, so a process of a later boot may have the id and the start of one of
+    /// this record, and nothing of the tree runs in another boot.
+    #[serde(default)]
+    pub boot: Option<uuid::Uuid>,
+}
+
+/// The id of the boot of the system, on Linux (`/proc/sys/kernel/random/boot_id`), which a start
+/// of [`start_of`] counts from. `None` where it cannot be read, and on macOS and Windows, where a
+/// start is a time of day and needs no boot beside it.
+pub fn boot() -> Option<uuid::Uuid> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        uuid::Uuid::parse_str(text.trim()).ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 /// When the process `id` started, as the system counts it: on Linux in ticks of the clock since
-/// the system started, the twenty-second field of `/proc/<id>/stat`, and on macOS in microseconds
-/// since 1970. Two processes that had the same id have two starts. `None` where no such process
-/// runs, and on Windows, where the job of the keeper ends its tree.
+/// the system started, the twenty-second field of `/proc/<id>/stat`, on macOS in microseconds
+/// since 1970, and on Windows the time of its creation in hundreds of nanoseconds since 1601,
+/// which `GetProcessTimes` gives. The system sets it once as the process starts, and no change of
+/// the clock after moves it, so two processes that had the same id have two starts. A zombie, a
+/// process that ended and that its parent has not reaped, has the start it had. `None` where no
+/// process of that id is there, or the system does not tell.
 pub fn start_of(id: u32) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
@@ -226,8 +260,60 @@ pub fn start_of(id: u32) -> Option<u64> {
     }
     #[cfg(windows)]
     {
-        let _ = id;
-        None
+        windows::start_of(id)
+    }
+}
+
+/// The creation of a process on Windows.
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "OpenProcess and GetProcessTimes, by which Windows tells when the process of an id was created, which the standard library does not give"
+)]
+pub(super) mod windows {
+    use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    /// When the process `id` was created, as [`created`] gives it.
+    pub(super) fn start_of(id: u32) -> Option<u64> {
+        if id == 0 {
+            return None;
+        }
+        // SAFETY: the call takes numbers and gives a handle or null.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id) };
+        if handle.is_null() {
+            return None;
+        }
+        // SAFETY: the handle is open and nothing else owns it, so it is closed once.
+        let process = unsafe { OwnedHandle::from_raw_handle(handle) };
+        created(&process)
+    }
+
+    /// When the process of `process`, a handle open with the right to query it, was created, in
+    /// hundreds of nanoseconds since 1601: `None` where Windows does not tell.
+    pub(in crate::daemon::launched) fn created(process: &OwnedHandle) -> Option<u64> {
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut creation, mut exit, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: the handle is open with the right to query, and the call writes the four times
+        // that live through it.
+        let read = unsafe {
+            GetProcessTimes(
+                process.as_raw_handle(),
+                &raw mut creation,
+                &raw mut exit,
+                &raw mut kernel,
+                &raw mut user,
+            )
+        };
+        let ticks = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+        (read != 0 && ticks != 0).then_some(ticks)
     }
 }
 
@@ -238,7 +324,8 @@ pub fn start_of(id: u32) -> Option<u64> {
     reason = "proc_pidinfo, the call of macOS that gives the start of a process, which the standard library does not give"
 )]
 mod macos {
-    /// When the process `id` started, in microseconds since 1970.
+    /// When the process `id` started, in microseconds since 1970. The argument 1 asks for a
+    /// zombie too, which the call does not find without it.
     pub(super) fn start_of(id: u32) -> Option<u64> {
         let id = libc::c_int::try_from(id).ok()?;
         // SAFETY: the information is plain data, of which all zeros is a value.
@@ -246,7 +333,7 @@ mod macos {
         let size = libc::c_int::try_from(size_of::<libc::proc_bsdinfo>()).ok()?;
         // SAFETY: the call writes at most `size` bytes into `info`, which lives through it.
         let written = unsafe {
-            libc::proc_pidinfo(id, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size)
+            libc::proc_pidinfo(id, libc::PROC_PIDTBSDINFO, 1, (&raw mut info).cast(), size)
         };
         (written == size).then(|| {
             info.pbi_start_tvsec
@@ -489,6 +576,8 @@ fn keep(
     let record = Record {
         harness: tree.id(),
         start: start_of(tree.id()),
+        keeper_start: start_of(std::process::id()),
+        boot: boot(),
     };
     let recorded = serde_json::to_vec(&record)
         .map_err(io::Error::other)
