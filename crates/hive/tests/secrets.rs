@@ -1,20 +1,25 @@
 //! `hive secrets` as a person runs it: the binary of this build, against `hive daemon` of this
 //! build over a home of the test (`hive_testkit::runner::server::Daemon`).
 //!
-//! The daemon of this build names no part of the vault yet (`crate::vault::serve`), so it answers
-//! every route of `secrets` `501 not_built`. These tests hold what the command does then, and
-//! what it does without the daemon: wrong words end with 2 and the usage before anything is
-//! asked, a change ends with 1 before any value is read and leaves the vault as it was, the list
-//! reads the book of the home, and the helper outside a session that Hive started has no token.
-//! Nothing that any command prints, and no file of the home, holds a planted value.
+//! The daemon of this build names the part of the vault and the routes of `secrets`
+//! (`daemon/parts.rs`), so `GET /v1/installation` names `secrets`, and a handle is added,
+//! marked as rotated, given a scope and removed through them, each change recorded as its event.
+//! The home's `vault.toml` names no store of the system, so every value goes into the encrypted
+//! file of the vault and no test touches a store of the system. These tests also hold what the
+//! command does without the daemon: wrong words end with 2 and the usage before anything is
+//! asked, and the helper outside a session that Hive started has no token. Nothing that any
+//! command prints, and no file of the home, holds a planted value.
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
+use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
+use hive::daemon::home::HOME_VAR;
 use hive_testkit::canary::Canary;
-use hive_testkit::runner::server::{Daemon, Server as _};
+use hive_testkit::runner::server::{Daemon, Server};
+use serde_json::Value;
 
 /// The most that a test waits for the daemon to serve: a bound far past what a start of a debug
 /// build takes, which only a failure reaches.
@@ -51,40 +56,113 @@ fn errors(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+/// The status and the body of the answer of `daemon` to `GET target`, with the token of its
+/// `api.json`.
+fn get(daemon: &impl Server, target: &str) -> (u16, Vec<u8>) {
+    let address = daemon.address();
+    let mut stream = TcpStream::connect_timeout(&address, WAIT).expect("a connection");
+    stream
+        .set_read_timeout(Some(WAIT))
+        .expect("the timeout of a read");
+    let head = format!(
+        "GET {target} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+        daemon.token()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .expect("the request is sent");
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).expect("a whole answer");
+    let split = answer
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("a head");
+    let status = String::from_utf8_lossy(&answer[..split])
+        .split(' ')
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .expect("a status");
+    (status, answer[split + 4..].to_vec())
+}
+
+/// The kinds of the events of the log of `daemon`, in their order.
+fn kinds(daemon: &impl Server) -> Vec<String> {
+    let (status, body) = get(daemon, "/v1/events?limit=1000");
+    assert_eq!(status, 200);
+    let page: Value = serde_json::from_slice(&body).expect("a page of events");
+    page["items"]
+        .as_array()
+        .expect("the items of a page")
+        .iter()
+        .filter_map(|item| item["event"]["kind"].as_str().map(str::to_owned))
+        .collect()
+}
+
 #[test]
-fn a_change_ends_before_any_value_is_read_where_the_daemon_does_not_serve_secrets() {
+fn a_handle_is_added_rotated_scoped_and_removed_through_the_daemon_of_this_build() {
     let canary = Canary::new(29, 2);
-    let mut daemon = Daemon::start(Path::new(env!("CARGO_BIN_EXE_hive")), WAIT)
-        .expect("the daemon of the test serves");
+    let mut daemon = Daemon::start_with(WAIT, |home| {
+        std::fs::write(home.join("vault.toml"), "system = \"none\"\n")
+            .expect("vault.toml is written");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hive"));
+        command
+            .args(["daemon", "--until-stdin-ends"])
+            .env(HOME_VAR, home);
+        command
+    })
+    .expect("the daemon of the test serves");
     let home = daemon.home().to_path_buf();
     let home = home.as_path();
+    let (status, installation) = get(&daemon, "/v1/installation");
+    assert_eq!(status, 200);
+    let installation: Value = serde_json::from_slice(&installation).expect("the installation");
+    assert!(
+        installation["serves"]
+            .as_array()
+            .is_some_and(|serves| serves.iter().any(|resource| resource == "secrets")),
+        "GET /v1/installation names secrets"
+    );
     let mut said = Vec::new();
-    for words in [
-        &["add", "vault:acme/early", "--everywhere"][..],
-        &["rotated", "vault:acme/early"][..],
-        &["scope", "vault:acme/early", "--everywhere"][..],
-        &["remove", "vault:acme/early"][..],
+    for (words, input, kind) in [
+        (
+            &["add", "vault:acme/early", "--everywhere"][..],
+            canary.values()[0].as_slice(),
+            "secret.stored",
+        ),
+        (
+            &["rotated", "vault:acme/early"][..],
+            canary.values()[1].as_slice(),
+            "secret.rotated",
+        ),
+        (
+            &["scope", "vault:acme/early", "--role", "reviewer"][..],
+            b"".as_slice(),
+            "secret.scoped",
+        ),
+        (
+            &["remove", "vault:acme/early"][..],
+            b"".as_slice(),
+            "secret.removed",
+        ),
     ] {
-        let output = secrets(home, words, &canary.values()[0]);
+        let output = secrets(home, words, input);
         assert_eq!(
             output.status.code(),
-            Some(1),
+            Some(0),
             "{words:?}: {}",
             errors(&output)
         );
-        assert!(output.stdout.is_empty(), "{words:?}");
-        assert!(
-            errors(&output).contains("does not serve secrets"),
-            "{words:?}: {}",
-            errors(&output)
+        assert_eq!(
+            kinds(&daemon)
+                .iter()
+                .filter(|logged| *logged == kind)
+                .count(),
+            1,
+            "{words:?} is recorded as its event"
         );
         said.extend_from_slice(&output.stdout);
         said.extend_from_slice(&output.stderr);
     }
-    assert!(
-        !home.join("vault").join("handles.json").exists(),
-        "no record was written"
-    );
     let listed = secrets(home, &[], b"");
     assert_eq!(listed.status.code(), Some(0), "{}", errors(&listed));
     assert_eq!(

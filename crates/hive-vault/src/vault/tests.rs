@@ -558,6 +558,37 @@ fn a_grant_is_found_by_the_tag_of_its_token_and_keeps_no_token() {
 }
 
 #[test]
+fn a_live_grant_that_asks_for_a_handle_that_the_vault_does_not_hold_is_noted_as_unknown() {
+    let kit = kit("unknown");
+    let helped = kit.add("acme/helped", Delivery::Helper, everything(), 0);
+    let coder = session("coder");
+    let (_, grant) = written(
+        kit.vault
+            .grant(&coder, core::slice::from_ref(&helped))
+            .unwrap(),
+    );
+    let (id, token) = grant.unwrap();
+    let nowhere = handle("acme/nowhere");
+
+    let (events, admitted) = written(kit.vault.admit(&token, &nowhere).unwrap());
+    assert!(admitted.is_none());
+    assert_eq!(
+        events.iter().map(what).collect::<Vec<_>>(),
+        [(nowhere.clone(), Err(DenyReason::Unknown {}))],
+        "a handle that the vault does not hold is unknown before the grant is asked whether it names it: Vault::admit"
+    );
+    assert_eq!(events[0].session, coder.tree.session);
+
+    kit.vault.revoke(&id).unwrap();
+    let (events, admitted) = written(kit.vault.admit(&token, &nowhere).unwrap());
+    assert!(admitted.is_none());
+    assert!(
+        events.is_empty(),
+        "a revoked grant that asks for a handle that the vault does not hold gives no event: Vault::admit"
+    );
+}
+
+#[test]
 fn a_revoked_grant_or_one_without_the_handle_gives_nothing_and_is_noted_as_denied() {
     let kit = kit("revoked");
     let helped = kit.add("acme/helped", Delivery::Helper, everything(), 0);
@@ -899,6 +930,135 @@ fn opening_makes_the_folder_and_the_id_once() {
     .unwrap();
     assert_eq!(again.id(), kit.vault.id());
     assert!(Path::new(&folder.id_file()).is_file());
+}
+
+/// The vault in `folder` where it stands, opened as a reader of its book opens it.
+fn standing(folder: &Folder) -> Option<Vault> {
+    Vault::standing(Opening {
+        folder: folder.root().to_path_buf(),
+        node: node(1),
+        system: Err(BackendError::Unavailable("none in this test".to_owned())),
+        files: Arc::new(PlainFiles),
+        clock: Arc::new(SimulatedClock::new(Timestamp::from_unix_millis(0).unwrap())),
+        entropy: Arc::new(SeededEntropy::new(4)),
+        keys: Arc::new(SeededKeys::new(6)),
+    })
+    .unwrap()
+}
+
+/// A vault that does not stand opens as none, and nothing is made or written: where its folder is
+/// missing, and where the folder stands with no id, as while the first add of the person writes
+/// it. One that stands opens with its id.
+#[test]
+fn a_vault_that_does_not_stand_opens_as_none_and_nothing_is_made() {
+    let kit = kit("standing");
+    let elsewhere = Folder::at(kit.scratch.path().join("elsewhere"));
+    assert!(standing(&elsewhere).is_none());
+    assert!(!elsewhere.root().exists(), "no folder is made");
+    PlainFiles.folder(elsewhere.root()).unwrap();
+    assert!(standing(&elsewhere).is_none(), "a folder with no id");
+    assert!(
+        !elsewhere.id_file().exists() && !elsewhere.lock_file().exists(),
+        "no id and no lock is written"
+    );
+    let stood = standing(&kit.scratch.folder()).expect("the vault of the kit stands");
+    assert_eq!(stood.id(), kit.vault.id());
+}
+
+/// A vault whose book holds no record goes whole, with the key of its matcher, as after a first
+/// add that was refused and taken back; one that holds a record stays.
+#[test]
+fn a_vault_that_holds_no_record_is_unmade_whole_with_the_key_of_its_matcher() {
+    let kit = kit("unmake");
+    let held = kit.add("acme/held", Delivery::Environment, everything(), 0);
+    let again = || {
+        opened(
+            kit.scratch.folder().root(),
+            Box::new(Shared(Arc::clone(&kit.kept))),
+            Arc::new(PlainFiles),
+            5,
+        )
+    };
+    assert!(
+        !again().unmake().unwrap(),
+        "a vault that holds a record stays"
+    );
+    assert!(kit.scratch.folder().id_file().is_file());
+    let removed = kit.vault.remove(&held).unwrap();
+    kit.vault.finish(removed).unwrap();
+    assert_eq!(
+        kit.kept.entries.lock().unwrap().len(),
+        1,
+        "the key of the matcher alone"
+    );
+    assert!(
+        again().unmake().unwrap(),
+        "a vault that holds no record goes"
+    );
+    assert!(!kit.scratch.folder().root().exists());
+    assert!(
+        kit.kept.entries.lock().unwrap().is_empty(),
+        "the key of the matcher goes with it"
+    );
+}
+
+/// A vault that is open stands while `vault.json` holds its id, and no longer once it is unmade,
+/// nor once another vault is made in its folder: a reader that keeps it open looks again.
+#[test]
+fn a_vault_that_is_kept_open_stands_until_its_folder_holds_another_id() {
+    let kit = kit("stands");
+    let again = || {
+        opened(
+            kit.scratch.folder().root(),
+            Box::new(Shared(Arc::clone(&kit.kept))),
+            Arc::new(PlainFiles),
+            7,
+        )
+    };
+    let kept = again();
+    assert!(kept.stands().unwrap(), "the vault stands as it was opened");
+    assert!(again().unmake().unwrap());
+    assert!(
+        !kept.stands().unwrap(),
+        "a vault that was unmade no longer stands: Vault::stands"
+    );
+    let made = again();
+    assert_ne!(made.id(), kept.id(), "the vault made again has another id");
+    assert!(
+        !kept.stands().unwrap(),
+        "a vault whose folder holds another id no longer stands: Vault::stands"
+    );
+    assert!(made.stands().unwrap());
+}
+
+/// An opening that made the folder and whose id is not written takes the folder back, so that no
+/// folder of a vault with no id stays; a folder that stood before the opening stays.
+#[test]
+fn an_opening_whose_id_is_not_written_takes_back_the_folder_that_it_made() {
+    let scratch = Scratch::new("id-not-written");
+    let open = |root: &Path| {
+        Vault::open(Opening {
+            folder: root.to_path_buf(),
+            node: node(1),
+            system: Err(BackendError::Unavailable("none in this test".to_owned())),
+            files: Arc::new(Failing {
+                failing: std::sync::atomic::AtomicBool::new(true),
+            }),
+            clock: Arc::new(SimulatedClock::new(Timestamp::from_unix_millis(0).unwrap())),
+            entropy: Arc::new(SeededEntropy::new(4)),
+            keys: Arc::new(SeededKeys::new(6)),
+        })
+    };
+    let fresh = scratch.path().join("fresh");
+    assert!(matches!(open(&fresh), Err(VaultError::Io(_))));
+    assert!(
+        !fresh.exists(),
+        "the folder that the opening made is taken back: Vault::open"
+    );
+    let standing = scratch.path().join("standing");
+    PlainFiles.folder(&standing).unwrap();
+    assert!(matches!(open(&standing), Err(VaultError::Io(_))));
+    assert!(standing.is_dir(), "a folder that stood before stays");
 }
 
 /// The files of a test whose writes fail while `failing` is set, as a full disk would.

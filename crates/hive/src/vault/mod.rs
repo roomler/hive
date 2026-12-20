@@ -186,21 +186,50 @@ fn store_of(home: &Path, by: By) -> Result<Result<Box<dyn Backend>, BackendError
     })
 }
 
-/// Opens the vault of `home` for `by`.
+/// Opens the vault of `home` for `by`, and makes it where it does not stand: for the person's
+/// add alone.
 pub fn open(home: &Path, by: By) -> Result<Vault, NotOpened> {
     let node = node(home)?;
     let system = store_of(home, by)?;
     open_over(home, node, system).map_err(NotOpened::Vault)
 }
 
+/// Opens the vault of `home` for `by` where it stands, and `None` where it does not, as before
+/// the person's first add makes it: nothing is made or written, and where the home holds no folder
+/// of a vault, neither the ids of the home nor a store is read.
+pub fn standing(home: &Path, by: By) -> Result<Option<Vault>, NotOpened> {
+    if !folder(home).exists() {
+        return Ok(None);
+    }
+    let node = node(home)?;
+    let system = store_of(home, by)?;
+    standing_over(home, node, system).map_err(NotOpened::Vault)
+}
+
 /// Opens the vault of `home` on `node` over the store `system`, with the files of the home, the
-/// clock and the randomness of the system.
+/// clock and the randomness of the system, and makes it where it does not stand.
 pub fn open_over(
     home: &Path,
     node: NodeId,
     system: Result<Box<dyn Backend>, BackendError>,
 ) -> Result<Vault, VaultError> {
-    Vault::open(Opening {
+    Vault::open(opening(home, node, system))
+}
+
+/// [`open_over`] where the vault stands, and `None` where it does not: nothing is made or
+/// written.
+pub fn standing_over(
+    home: &Path,
+    node: NodeId,
+    system: Result<Box<dyn Backend>, BackendError>,
+) -> Result<Option<Vault>, VaultError> {
+    Vault::standing(opening(home, node, system))
+}
+
+/// The opening of the vault of `home` on `node` over the store `system`, with the files of the
+/// home, the clock and the randomness of the system.
+fn opening(home: &Path, node: NodeId, system: Result<Box<dyn Backend>, BackendError>) -> Opening {
+    Opening {
         folder: folder(home),
         node,
         system,
@@ -208,7 +237,7 @@ pub fn open_over(
         clock: Arc::new(SystemClock),
         entropy: Arc::new(SystemEntropy),
         keys: Arc::new(SystemKeys),
-    })
+    }
 }
 
 /// An error of the vault in words. Each is made of what the error holds, which is never a byte of

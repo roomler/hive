@@ -84,8 +84,12 @@ pub trait World {
     /// The daemon of the home, or the error of finding it.
     fn daemon(&self) -> io::Result<Box<dyn Daemon + '_>>;
 
-    /// The vault of the home, opened `by`.
-    fn vault(&self, by: By) -> Result<Vault, NotOpened>;
+    /// The vault of the home, opened `by`, where it stands, and `None` where it does not, as
+    /// before the person's first add: nothing is made or written.
+    fn vault(&self, by: By) -> Result<Option<Vault>, NotOpened>;
+
+    /// The vault of the home for the person's add, made where it does not stand.
+    fn made(&self) -> Result<Vault, NotOpened>;
 
     /// What the standard input is: a terminal at which a person types the value, a terminal at
     /// which the prompt cannot hide it, or no terminal.
@@ -109,8 +113,12 @@ impl World for System<'_> {
         Client::find(self.home).map(|client| Box::new(client) as Box<dyn Daemon>)
     }
 
-    fn vault(&self, by: By) -> Result<Vault, NotOpened> {
-        crate::vault::open(self.home, by)
+    fn vault(&self, by: By) -> Result<Option<Vault>, NotOpened> {
+        crate::vault::standing(self.home, by)
+    }
+
+    fn made(&self) -> Result<Vault, NotOpened> {
+        crate::vault::open(self.home, By::Person)
     }
 
     fn input(&self) -> Input {
@@ -161,11 +169,27 @@ impl Ended {
     }
 }
 
+/// The vault of the home, opened `by`, where it stands, or why it did not open. No command but an
+/// add makes the vault, and each answers as over a book that holds no record where none stands.
+fn standing(world: &dyn World, by: By) -> Result<Option<Vault>, Ended> {
+    world
+        .vault(by)
+        .map_err(|error| Ended::failed(error.to_string()))
+}
+
+/// The vault where it stands, or the words of a vault that holds no `handle`.
+fn holding(world: &dyn World, by: By, handle: &Handle) -> Result<Vault, Ended> {
+    standing(world, by)?.ok_or_else(|| Ended::failed(said(&VaultError::Unknown(handle.clone()))))
+}
+
+/// What `hive secrets check` says of a matcher that finds every guarded value.
+const MATCHER_WHOLE: &str = "The matcher finds every guarded value of this node.\n";
+
 /// `hive secrets list`: the handles of the book, which reads no value.
 fn listed(world: &dyn World, streams: &mut Streams<'_>) -> Result<Code, Ended> {
-    let vault = world
-        .vault(By::Book)
-        .map_err(|error| Ended::failed(error.to_string()))?;
+    let Some(vault) = standing(world, By::Book)? else {
+        return write_out(streams, &list::render(&[]));
+    };
     let records = vault
         .records()
         .map_err(|error| Ended::failed(said(&error)))?;
@@ -179,9 +203,9 @@ fn listed(world: &dyn World, streams: &mut Streams<'_>) -> Result<Code, Ended> {
 /// `hive secrets check`: reads each guarded value once, takes its prints again, and says what
 /// each read and whether the matcher opens.
 fn checked(world: &dyn World, streams: &mut Streams<'_>) -> Result<Code, Ended> {
-    let vault = world
-        .vault(By::Person)
-        .map_err(|error| Ended::failed(error.to_string()))?;
+    let Some(vault) = standing(world, By::Person)? else {
+        return write_out(streams, MATCHER_WHOLE);
+    };
     let checked = vault.check().map_err(|error| Ended::failed(said(&error)))?;
     let mut text = String::new();
     let mut all = true;
@@ -195,7 +219,7 @@ fn checked(world: &dyn World, streams: &mut Streams<'_>) -> Result<Code, Ended> 
         }
     }
     match vault.matcher() {
-        Ok(_) => text.push_str("The matcher finds every guarded value of this node.\n"),
+        Ok(_) => text.push_str(MATCHER_WHOLE),
         Err(error) => {
             all = false;
             text.push_str(&format!(
@@ -233,9 +257,7 @@ fn helped(world: &dyn World, handle: &Handle, streams: &mut Streams<'_>) -> Resu
         }
         Err(error) => return Err(unanswered(&error)),
     }
-    let vault = world
-        .vault(By::Helper)
-        .map_err(|error| Ended::failed(error.to_string()))?;
+    let vault = holding(world, By::Helper, handle)?;
     let value = vault
         .helper(handle)
         .map_err(|error| Ended::failed(said(&error)))?;
@@ -268,16 +290,34 @@ fn use_body(text: &str) -> Secret {
 fn changed(world: &dyn World, asked: Asked, streams: &mut Streams<'_>) -> Result<Code, Ended> {
     let daemon = found(world)?;
     serves(daemon.as_ref())?;
-    let vault = world
-        .vault(By::Person)
-        .map_err(|error| Ended::failed(error.to_string()))?;
-    let (change, target, body) = match asked {
+    // `made` says that the vault did not stand before this add made it, so that a refused add
+    // takes it away again.
+    let (vault, made, change, target, body) = match asked {
         Asked::Add(add) => {
             let handle = add.handle.clone();
             let value = valued(world, &handle, streams)?;
-            let added = vault
-                .add(add, value)
-                .map_err(|error| Ended::failed(said(&error)))?;
+            // What an add checks without a vault comes before one is made, so that an add that it
+            // refuses leaves no vault behind.
+            Vault::fits(&add, &value).map_err(|error| Ended::failed(said(&error)))?;
+            let (vault, made) = match standing(world, By::Person)? {
+                Some(vault) => (vault, false),
+                None => (
+                    world
+                        .made()
+                        .map_err(|error| Ended::failed(error.to_string()))?,
+                    true,
+                ),
+            };
+            let added = match vault.add(add, value) {
+                Ok(added) => added,
+                Err(error) => {
+                    let words = said(&error);
+                    return Err(Ended::failed(match unmade(vault, made) {
+                        Some(also) => format!("{words}; {also}"),
+                        None => words,
+                    }));
+                }
+            };
             let record = &added.record;
             let body = StoreBody {
                 handle: record.handle.clone(),
@@ -286,9 +326,16 @@ fn changed(world: &dyn World, asked: Asked, streams: &mut Streams<'_>) -> Result
                 scope: record.scope.clone(),
                 guard: record.guard,
             };
-            (Change::from(added), SECRETS.to_owned(), json(&body))
+            (
+                vault,
+                made,
+                Change::from(added),
+                SECRETS.to_owned(),
+                json(&body),
+            )
         }
         Asked::Rotated(handle) => {
+            let vault = holding(world, By::Person, &handle)?;
             let value = valued(world, &handle, streams)?;
             let change = vault
                 .rotate(&handle, value)
@@ -298,21 +345,23 @@ fn changed(world: &dyn World, asked: Asked, streams: &mut Streams<'_>) -> Result
                 _ => Guard::Guarded,
             };
             let target = format!("{SECRETS}/{}/rotated", segment(&handle));
-            (change, target, json(&RotatedBody { guard }))
+            (vault, false, change, target, json(&RotatedBody { guard }))
         }
         Asked::Scope(handle, scope) => {
+            let vault = holding(world, By::Person, &handle)?;
             let change = vault
                 .rescope(&handle, scope.clone())
                 .map_err(|error| Ended::failed(said(&error)))?;
             let target = format!("{SECRETS}/{}/scope", segment(&handle));
-            (change, target, json(&ScopeBody { scope }))
+            (vault, false, change, target, json(&ScopeBody { scope }))
         }
         Asked::Remove(handle) => {
+            let vault = holding(world, By::Person, &handle)?;
             let change = vault
                 .remove(&handle)
                 .map_err(|error| Ended::failed(said(&error)))?;
             let target = format!("{SECRETS}/{}/remove", segment(&handle));
-            (change, target, Vec::new())
+            (vault, false, change, target, Vec::new())
         }
         Asked::List | Asked::Check | Asked::Helper(_) => {
             return Err(Ended::failed("this is no change of the vault"));
@@ -325,6 +374,14 @@ fn changed(world: &dyn World, asked: Asked, streams: &mut Streams<'_>) -> Result
         // A `202` is the daemon's word that it recorded the change, whatever its body holds.
         Ok(Commanded::Other(Answered { status: 202, .. })) => {
             return finished(&vault, change, &done, Some(UNREAD), streams);
+        }
+        // A `404` to a removal is the daemon's word that its log holds the handle as never stored,
+        // as after a restore of an older copy of the database: the removal stands, since an undo
+        // would put back a record that no event names, and nothing records it.
+        Ok(Commanded::Other(Answered { status: 404, .. }))
+            if matches!(change, Change::Removed(_)) =>
+        {
+            return finished(&vault, change, &done, Some(NOT_STORED), streams);
         }
         Ok(answered) => (
             format!(
@@ -361,15 +418,37 @@ fn changed(world: &dyn World, asked: Asked, streams: &mut Streams<'_>) -> Result
     };
     let stored = matches!(change, Change::Added(_) | Change::Rotated { .. });
     match vault.undo(change) {
-        Ok(()) => Err(Ended::failed(format!(
-            "{refusal}. The change was taken back."
-        ))),
+        Ok(()) => Err(Ended::failed(match unmade(vault, made) {
+            Some(also) => format!("{refusal}. The change was taken back, and {also}."),
+            None => format!("{refusal}. The change was taken back."),
+        })),
         Err(error) => Err(Ended::failed(format!(
             "{refusal}. {}",
             not_taken_back(&error, left.as_ref(), stored, log)
         ))),
     }
 }
+
+/// Takes away the vault that a refused add `made`, where it holds no record, so that the add
+/// leaves no vault behind (`Vault::unmake`), and says what became of it. A vault that the add found
+/// standing stays, and so does one that another command added a handle to meanwhile.
+fn unmade(vault: Vault, made: bool) -> Option<String> {
+    if !made {
+        return None;
+    }
+    match vault.unmake() {
+        Ok(true) => Some("the vault that this command made for it was taken away again".to_owned()),
+        Ok(false) => None,
+        Err(error) => Some(format!(
+            "the vault that this command made for it stays, as it could not be taken away: {}",
+            said(&error)
+        )),
+    }
+}
+
+/// What a removal that the daemon answered `404` says.
+const NOT_STORED: &str = "the daemon answered 404: its log holds no record of the handle as \
+                          stored, so it records no removal; the vault keeps the removal";
 
 /// What a change whose command the daemon took with an answer that did not read says.
 const UNREAD: &str = "the daemon took the command, 202, but its answer did not read as the event \

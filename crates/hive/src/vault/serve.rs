@@ -5,11 +5,26 @@
 //!
 //! At its start the part opens the vault of the home for the daemon, which reads the book and the
 //! grants and no value ([`super::By::Book`]), and ends every grant of an earlier daemon, since no
-//! session of that daemon is launched by this one. A vault that does not open, or whose grants do
-//! not end, is said through the diagnostics of the daemon and kept as its error: the daemon starts,
-//! and every command of `secrets` is refused with it, so that nothing is admitted from a vault that
-//! the daemon could not read whole. The part holds the vault for the node of the home until its
-//! stop, and [`SecretsServe`] finds it by the node of the request.
+//! session of that daemon is launched by this one. The daemon makes no vault: the person's first
+//! `hive secrets add` makes it. In a home that holds none the part makes nothing, and each request
+//! of the routes looks for the vault again, with no watch, until it stands; it is then opened and
+//! kept while `vault.json` holds its id, which each request reads, and looked for again where the
+//! vault is gone or made again with another id, as after a first add that was refused and took its
+//! vault back ([`Opened::vault`]). No grant of an earlier daemon stands in a vault that did not
+//! stand at the start. A look and an opening of the daemon make and write nothing
+//! ([`super::standing`]): a folder whose id the first add has not yet written is no vault yet, and
+//! no request meets the lock of that add. Until a vault stands the routes answer as over a book
+//! that holds no record: the list is empty, a handle names nothing, and a use admits nothing. A
+//! vault that does not open at the start, or whose grants do not end, is said through the
+//! diagnostics of the daemon and kept as its error: the daemon starts, and every command of
+//! `secrets` is refused with it, so that nothing is admitted from a vault that the daemon could not
+//! read whole. One that stands and does not open at a request refuses that request alone with why,
+//! and the next request looks again. The part holds the vault for the node of the home until its
+//! stop, and [`SecretsServe`] finds it by the node of the request. A daemon that holds no vault for
+//! its node, as one whose part did not start for want of the ids of its home, answers as one whose
+//! vault did not open: `500 internal` to a look and `422 command_refused` to a command. The build
+//! serves the routes, so none of them answers `501 not_built`, and `GET /v1/installation` names
+//! `secrets` truly.
 //!
 //! # The routes
 //!
@@ -29,17 +44,31 @@
 //!   of no grant is refused with no event, as no use can be named. No answer, event or log holds the
 //!   token.
 //!
+//! Each route answers in the order of every route (the module doc of `routes.rs`): the handle of
+//! its path, its query by the reader of the route, which takes no parameter, and its body, each
+//! refused as the server of phase 1 refuses them, and only then the route itself. A route whose
+//! path names a handle that names nothing answers `404 not_found` before any rule of the route is
+//! asked: `GET`, `rotated`, `scope` and `use` where the book of the node holds no record of
+//! it, and `remove` where the log holds no `secret.stored` of it on the node after its last
+//! `secret.removed`, since `hive secrets remove` takes the record out of the book before it sends
+//! the command. A use of such a handle writes `secret.denied` with the reason `unknown` where its
+//! token names a live grant, since every use is an event and a session that asks for a handle
+//! that does not exist is a probe worth noting, and writes nothing where it names none.
+//!
 //! No answer holds a value, and no error does: the vault's errors hold none, and a body that does
 //! not read is refused without its text.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use hive_api::contract::door::Reached;
+use hive_api::contract::door::{BODY_MOST, Reached, no_body};
 use hive_api::contract::error::{ErrorCode, Problem};
+use hive_api::contract::query::split;
 use hive_api::contract::resource::Resource;
+use hive_api::contract::routes::Route;
 use hive_api::contract::secrets::{
     RotatedBody, ScopeBody, SecretCatch, SecretCaught, SecretOne, SecretPage, SecretUse,
     SecretView, StoreBody, UseBody, path_handle,
@@ -48,7 +77,7 @@ use hive_api::server::{Asking, State, json, problem};
 use hive_core::actor::Actor;
 use hive_core::clock::{Clock, draw};
 use hive_core::cost::Count;
-use hive_core::event::secret::{Removed, Rotated, Scoped, Stored as StoredSecret};
+use hive_core::event::secret::{DenyReason, Removed, Rotated, Scoped, Stored as StoredSecret};
 use hive_core::event::{Data, Event, EventFields, EventId, ReadEvent, Source};
 use hive_core::handle::{Handle, SecretRef};
 use hive_core::id::NodeId;
@@ -65,8 +94,10 @@ use crate::daemon::parts::{Part, Serve, With};
 use crate::daemon::served::{Command, Decided, Reply, Serving};
 use crate::daemon::sources::SystemEntropy;
 
-/// What a request of `secrets` is refused with where no vault part runs for the node of the
-/// daemon.
+/// Why a request of `secrets` is refused where its path names a handle that names nothing.
+const NO_HANDLE: &str = "The vault of this node holds no such handle.";
+
+/// Why a request of `secrets` is refused where no vault part runs for the node of the daemon.
 const NO_VAULT: &str = "This daemon opened no vault of its home, so it serves no route of secrets.";
 
 /// The answer to a command whose id came before with another path or body.
@@ -76,34 +107,103 @@ const CONFLICT: &str = "This id of a command came before with another path or bo
 /// test that runs several daemons.
 static OPEN: Mutex<Vec<(NodeId, Arc<Opened>)>> = Mutex::new(Vec::new());
 
-/// The vault of a daemon, as its part opened it, and what the daemon follows of the log for the
-/// views of its handles.
+/// The vault of a daemon, as its part opened it at the start or a request opened it once the
+/// person's first add made it, and what the daemon follows of the log for the views of its handles.
 pub struct Opened {
-    vault: Result<Vault, String>,
+    /// The home whose vault a request opens once it stands, where it did not stand at the start;
+    /// none where the vault was given.
+    home: Option<PathBuf>,
+    vault: Mutex<Kept>,
     seen: Mutex<Following>,
 }
 
+/// What a daemon keeps of its vault between its requests.
+enum Kept {
+    /// No vault stands, or the one that was kept no longer does.
+    Not,
+    /// The vault as it was opened, kept while `vault.json` holds its id.
+    Open(Arc<Vault>),
+    /// Why the vault of the start did not open.
+    Refused(String),
+}
+
 impl Opened {
-    /// The vault of `home` for its daemon, its grants of an earlier daemon ended, or the words of
-    /// why it is not.
-    pub fn of(home: &std::path::Path) -> Self {
-        let vault = super::open(home, By::Book)
-            .and_then(|vault| vault.revoke_all().map(|()| vault).map_err(NotOpened::Vault))
-            .map_err(|error| error.to_string());
-        Self::over(vault)
+    /// The vault of `home` for its daemon: opened now, its grants of an earlier daemon ended, where
+    /// the home holds a vault, and by the first request after the person made it where the home
+    /// holds none (the module doc, The part).
+    pub fn of(home: &Path) -> Self {
+        let standing = super::standing(home, By::Book).and_then(|vault| match vault {
+            Some(vault) => vault
+                .revoke_all()
+                .map(|()| Some(vault))
+                .map_err(NotOpened::Vault),
+            None => Ok(None),
+        });
+        let kept = match standing {
+            Ok(None) => Kept::Not,
+            Ok(Some(vault)) => Kept::Open(Arc::new(vault)),
+            Err(error) => Kept::Refused(error.to_string()),
+        };
+        Self {
+            home: Some(home.to_owned()),
+            vault: Mutex::new(kept),
+            seen: Mutex::new(Following::default()),
+        }
     }
 
     /// The vault `vault`, or the words of why there is none.
     pub fn over(vault: Result<Vault, String>) -> Self {
         Self {
-            vault,
+            home: None,
+            vault: Mutex::new(match vault {
+                Ok(vault) => Kept::Open(Arc::new(vault)),
+                Err(why) => Kept::Refused(why),
+            }),
             seen: Mutex::new(Following::default()),
         }
     }
 
-    /// The vault, or why there is none.
-    pub fn vault(&self) -> Result<&Vault, &str> {
-        self.vault.as_ref().map_err(String::as_str)
+    /// Why the vault of the start did not open, where it was opened and did not.
+    fn refused_at_start(&self) -> Option<String> {
+        match &*lock(&self.vault) {
+            Kept::Refused(why) => Some(why.clone()),
+            Kept::Not | Kept::Open(_) => None,
+        }
+    }
+
+    /// The vault, or none while the home holds none. A vault that is kept is kept only while it
+    /// still stands as it was opened: at each call `vault.json` is read, with no lock and no write,
+    /// and where it is gone or holds another id, as after a first add that was refused and took
+    /// its vault back, or one made again after it, the kept vault is dropped and the vault is
+    /// looked for again. A vault that is not kept is looked for at each call until it stands, then
+    /// opened and kept. Neither a look nor an opening makes or writes anything, so a folder whose
+    /// id the person's first add has not yet written is no vault yet. A vault that stands and
+    /// does not open at a call is not kept: the call has why, and the next looks again. Or why the
+    /// vault of the start did not open, which is kept.
+    pub fn vault(&self) -> Result<Option<Arc<Vault>>, String> {
+        let mut kept = lock(&self.vault);
+        match &*kept {
+            Kept::Refused(why) => return Err(why.clone()),
+            Kept::Open(vault) => {
+                if vault.stands().unwrap_or(false) {
+                    return Ok(Some(Arc::clone(vault)));
+                }
+                *kept = Kept::Not;
+            }
+            Kept::Not => {}
+        }
+        let Some(home) = &self.home else {
+            return Ok(None);
+        };
+        match super::standing(home, By::Book) {
+            Ok(None) => Ok(None),
+            Ok(Some(vault)) => {
+                let vault = Arc::new(vault);
+                *kept = Kept::Open(Arc::clone(&vault));
+                Ok(Some(vault))
+            }
+            Err(error) => Err(error.to_string()),
+        }
     }
 }
 
@@ -128,7 +228,7 @@ impl Part for VaultPart {
             }
         };
         let opened = Opened::of(with.home);
-        if let Err(why) = &opened.vault {
+        if let Some(why) = opened.refused_at_start() {
             with.diagnostics.say(format!(
                 "The vault of the home did not open, and every command of secrets is refused: {why}."
             ));
@@ -147,30 +247,40 @@ impl Part for VaultPart {
     }
 }
 
-/// The routes of `secrets`.
+/// The routes of `secrets`, over the vault that the part of the daemon holds for its node.
 #[derive(Default)]
-pub struct SecretsServe {
-    given: Option<Arc<Opened>>,
-}
+pub struct SecretsServe;
 
 impl SecretsServe {
-    /// The routes of `secrets` over `opened`, in place of the vault that the part of the daemon
-    /// holds: for a test.
-    pub fn over(opened: Arc<Opened>) -> Self {
-        Self {
-            given: Some(opened),
-        }
-    }
-
     /// The vault of the daemon of `node`.
-    fn opened(&self, node: NodeId) -> Option<Arc<Opened>> {
-        match &self.given {
-            Some(opened) => Some(Arc::clone(opened)),
-            None => lock(&OPEN)
-                .iter()
-                .find(|(held, _)| *held == node)
-                .map(|(_, opened)| Arc::clone(opened)),
-        }
+    fn opened(node: NodeId) -> Option<Arc<Opened>> {
+        lock(&OPEN)
+            .iter()
+            .find(|(held, _)| *held == node)
+            .map(|(_, opened)| Arc::clone(opened))
+    }
+}
+
+/// A vault held for a node as the part holds it from its start to its stop, for a test of a hub
+/// whose daemon starts no part: [`SecretsServe`] finds it by the node, until the hold drops.
+#[cfg(test)]
+pub(crate) struct Held(NodeId);
+
+#[cfg(test)]
+impl Held {
+    /// Holds `opened` as the vault of the daemon of `node`.
+    pub(crate) fn hold(node: NodeId, opened: Arc<Opened>) -> Self {
+        let mut open = lock(&OPEN);
+        open.retain(|(held, _)| *held != node);
+        open.push((node, opened));
+        Self(node)
+    }
+}
+
+#[cfg(test)]
+impl Drop for Held {
+    fn drop(&mut self) {
+        lock(&OPEN).retain(|(held, _)| *held != self.0);
     }
 }
 
@@ -192,33 +302,106 @@ impl Serve for SecretsServe {
                 return Reply::Whole(problem(&refused, &allow));
             }
         };
+        // Steps 2 to 4 of the order of a route (the module doc of `routes.rs`): the handle of the
+        // path, the query, the body and what it holds. The route itself comes after them, and the
+        // vault with it.
+        if let Err(refusal) = before_the_route(route, &params, asking.query, body) {
+            return Reply::Whole(problem(&refusal, &[]));
+        }
+        let asked = match Asked::of(route.id, &params, body) {
+            Ok(asked) => asked,
+            Err(answer) => return answer,
+        };
         let state = serving.state;
-        let Some(opened) = self.opened(state.installation.node) else {
-            return whole(ErrorCode::NotBuilt, NO_VAULT);
-        };
-        let vault = match opened.vault() {
-            Ok(vault) => vault,
-            Err(why) if route.method == hive_api::contract::routes::Method::Get => {
-                return whole(
-                    ErrorCode::Internal,
-                    format!("The vault of the home did not open: {why}."),
-                );
-            }
-            Err(why) => {
-                return refused(format!("The vault of the home did not open: {why}."));
+        // A vault that did not open, and no vault at all, refuse a look as an error of the daemon
+        // and a command as one that nothing can be admitted from.
+        let not_open = |why: String| {
+            if route.method == hive_api::contract::routes::Method::Get {
+                whole(ErrorCode::Internal, why)
+            } else {
+                refused(why)
             }
         };
-        let handle = || path_handle(&params, "handle");
-        match route.id {
-            "secrets.list" => list(&opened, vault, state),
-            "secrets.get" => match handle() {
-                Ok(handle) => one(&opened, vault, state, &handle),
-                Err(bad) => Reply::Whole(problem(&bad.problem(), &[])),
+        let Some(opened) = Self::opened(state.installation.node) else {
+            return not_open(NO_VAULT.to_owned());
+        };
+        match opened.vault() {
+            Ok(vault) => asked.answered(&opened, vault.as_deref(), state, serving.actor),
+            Err(why) => not_open(format!("The vault of the home did not open: {why}.")),
+        }
+    }
+}
+
+/// A request of `secrets` whose path, query and body read: steps 2 to 4 of the order of a route.
+enum Asked {
+    List,
+    One(Handle),
+    Store(StoreBody),
+    Rotated(Handle, RotatedBody),
+    Scope(Handle, ScopeBody),
+    Remove(Handle),
+    Use(Handle, UseBody),
+}
+
+impl Asked {
+    /// The request of the route `id` with the values `params` of its path and the body `body`, or
+    /// the answer that refuses it.
+    fn of(id: &str, params: &[(&'static str, &str)], body: &[u8]) -> Result<Self, Reply> {
+        let handle = || {
+            path_handle(params, "handle").map_err(|bad| Reply::Whole(problem(&bad.problem(), &[])))
+        };
+        fn of<T: serde::de::DeserializeOwned>(body: &[u8], takes: &str) -> Result<T, Reply> {
+            read::<T>(body).ok_or_else(|| bad_body(takes))
+        }
+        Ok(match id {
+            "secrets.list" => Self::List,
+            "secrets.get" => Self::One(handle()?),
+            "secrets.store" => Self::Store(of(
+                body,
+                "a handle, its backend, delivery, scope and guard",
+            )?),
+            "secrets.rotated" => Self::Rotated(handle()?, of(body, "the guard of the new value")?),
+            "secrets.scope" => Self::Scope(handle()?, of(body, "the scope")?),
+            "secrets.remove" => Self::Remove(handle()?),
+            "secrets.use" => Self::Use(handle()?, of(body, "the token of a grant")?),
+            _ => {
+                return Err(whole(
+                    ErrorCode::NotFound,
+                    "No route of secrets is at this path.",
+                ));
+            }
+        })
+    }
+
+    /// The answer of the route over `vault`, or over a book that holds no record where the home
+    /// holds no vault yet.
+    fn answered(
+        self,
+        opened: &Opened,
+        vault: Option<&Vault>,
+        state: &State<'_>,
+        actor: Option<&Actor>,
+    ) -> Reply {
+        let Some(vault) = vault else {
+            return match self {
+                Self::List => list(opened, &[], state),
+                Self::Store(_) => refused(
+                    "The home holds no vault, so no record fits the command: hive secrets add \
+                     makes the vault before it sends it.",
+                ),
+                Self::Remove(handle) => removed(opened, state, actor, handle),
+                Self::One(_) | Self::Rotated(..) | Self::Scope(..) | Self::Use(..) => {
+                    whole(ErrorCode::NotFound, NO_HANDLE)
+                }
+            };
+        };
+        match self {
+            Self::List => match vault.records() {
+                Ok(records) => list(opened, &records, state),
+                Err(error) => whole(ErrorCode::Internal, said(&error)),
             },
-            "secrets.store" => {
-                let Some(body) = read::<StoreBody>(body) else {
-                    return bad_body("a handle, its backend, delivery, scope and guard");
-                };
+            Self::One(handle) => one(opened, vault, state, &handle),
+            Self::Store(body) => {
                 let handle = body.handle.clone();
                 let fits = |record: &Record| {
                     record.backend == body.backend
@@ -231,7 +414,7 @@ impl Serve for SecretsServe {
                     |()| {
                         recorded(
                             state,
-                            serving.actor,
+                            actor,
                             Data::from(StoredSecret {
                                 handle: body.handle,
                                 backend: body.backend,
@@ -243,14 +426,10 @@ impl Serve for SecretsServe {
                     },
                 )
             }
-            "secrets.rotated" => {
-                let handle = match handle() {
-                    Ok(handle) => handle,
-                    Err(bad) => return Reply::Whole(problem(&bad.problem(), &[])),
-                };
-                let Some(body) = read::<RotatedBody>(body) else {
-                    return bad_body("the guard of the new value");
-                };
+            Self::Rotated(handle, body) => {
+                if let Err(answer) = named(vault, state, &handle) {
+                    return answer;
+                }
                 let fits = |record: &Record| record.rotated.is_some() && record.guard == body.guard;
                 checked(
                     vault,
@@ -264,7 +443,7 @@ impl Serve for SecretsServe {
                     |()| {
                         recorded(
                             state,
-                            serving.actor,
+                            actor,
                             Data::from(Rotated {
                                 handle: handle.clone(),
                                 guard: body.guard,
@@ -273,14 +452,10 @@ impl Serve for SecretsServe {
                     },
                 )
             }
-            "secrets.scope" => {
-                let handle = match handle() {
-                    Ok(handle) => handle,
-                    Err(bad) => return Reply::Whole(problem(&bad.problem(), &[])),
-                };
-                let Some(body) = read::<ScopeBody>(body) else {
-                    return bad_body("the scope");
-                };
+            Self::Scope(handle, body) => {
+                if let Err(answer) = named(vault, state, &handle) {
+                    return answer;
+                }
                 let fits = |record: &Record| record.scope == body.scope;
                 checked(
                     vault,
@@ -294,7 +469,7 @@ impl Serve for SecretsServe {
                     |()| {
                         recorded(
                             state,
-                            serving.actor,
+                            actor,
                             Data::from(Scoped {
                                 handle: handle.clone(),
                                 scope: body.scope,
@@ -303,36 +478,76 @@ impl Serve for SecretsServe {
                     },
                 )
             }
-            "secrets.remove" => {
-                let handle = match handle() {
-                    Ok(handle) => handle,
-                    Err(bad) => return Reply::Whole(problem(&bad.problem(), &[])),
-                };
-                if !body.is_empty() {
-                    return whole(ErrorCode::BadBody, "The route takes no body.");
-                }
-                match vault.record(&handle) {
-                    Err(error) => refused(said(&error)),
-                    Ok(Some(_)) => refused(format!(
-                        "The vault of this node still holds {}: hive secrets remove takes it out \
-                         of the book before it sends the command.",
-                        handle.as_str()
-                    )),
-                    Ok(None) => recorded(state, serving.actor, Data::from(Removed { handle })),
-                }
-            }
-            "secrets.use" => {
-                let handle = match handle() {
-                    Ok(handle) => handle,
-                    Err(bad) => return Reply::Whole(problem(&bad.problem(), &[])),
-                };
-                let Some(body) = read::<UseBody>(body) else {
-                    return bad_body("the token of a grant");
-                };
-                use_of(vault, &handle, GrantToken::from_text(body.grant))
-            }
-            _ => whole(ErrorCode::NotFound, "No route of secrets is at this path."),
+            Self::Remove(handle) => match vault.record(&handle) {
+                Err(error) => refused(said(&error)),
+                Ok(Some(_)) => refused(format!(
+                    "The vault of this node still holds {}: hive secrets remove takes it out of \
+                     the book before it sends the command.",
+                    handle.as_str()
+                )),
+                Ok(None) => removed(opened, state, actor, handle),
+            },
+            Self::Use(handle, body) => use_of(
+                vault,
+                state.installation.node,
+                &handle,
+                GrantToken::from_text(body.grant),
+            ),
         }
+    }
+}
+
+/// The removal of `handle`, which the book of the node no longer holds: recorded where the log
+/// holds it as stored, and `404` where it does not, as a handle that names nothing.
+fn removed(opened: &Opened, state: &State<'_>, actor: Option<&Actor>, handle: Handle) -> Reply {
+    match opened.follow(state.reader) {
+        Err(error) => whole(ErrorCode::Internal, error.to_string()),
+        Ok(seen) if !seen.held(state.installation.node, &handle) => {
+            whole(ErrorCode::NotFound, NO_HANDLE)
+        }
+        Ok(_) => recorded(state, actor, Data::from(Removed { handle })),
+    }
+}
+
+/// Steps 2 to 4 of the order of a route (the module doc of `routes.rs`), as the server of phase 1
+/// takes them: the handle of the path, `400 bad_parameter` where it does not read; the query by
+/// the reader of the route, `400 bad_parameter`; the body, `413 body_too_large` past
+/// [`BODY_MOST`] bytes, and `400 bad_body` on a route that takes none. A body that the route
+/// takes is read by the route, which refuses it without its text.
+fn before_the_route(
+    route: &Route,
+    params: &[(&'static str, &str)],
+    query: &str,
+    body: &[u8],
+) -> Result<(), Problem> {
+    if route.path.contains("{handle}") {
+        path_handle(params, "handle").map_err(|bad| bad.problem())?;
+    }
+    let pairs = split(query).map_err(|bad| bad.problem())?;
+    let pairs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    (route.query.read)(&pairs).map_err(|bad| bad.problem())?;
+    if route.request.is_none() {
+        no_body(body)
+    } else if body.len() > BODY_MOST {
+        Err(Problem::new(
+            ErrorCode::BodyTooLarge,
+            format!("A body is at most {BODY_MOST} bytes."),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// The record of `handle` on the node of the daemon, where the path of a command names it, or
+/// `404 not_found` where the book holds none: a handle that names nothing.
+fn named(vault: &Vault, state: &State<'_>, handle: &Handle) -> Result<Record, Reply> {
+    match vault.record(handle) {
+        Ok(Some(record)) if record.node == state.installation.node => Ok(record),
+        Ok(_) => Err(whole(ErrorCode::NotFound, NO_HANDLE)),
+        Err(error) => Err(refused(said(&error))),
     }
 }
 
@@ -413,26 +628,29 @@ fn recorded(state: &State<'_>, actor: Option<&Actor>, data: Data) -> Reply {
             .map_err(|error| format!("the event breaks a rule of its kind: {error:?}"))
         });
     match event {
-        Ok(event) => written(vec![event], true),
+        Ok(event) => written(vec![event], true, denied()),
         Err(why) => refused(format!("The command was not recorded: {why}.")),
     }
 }
 
+/// The refusal of a use that the vault denied, `422 command_refused`, once the log holds its
+/// `secret.denied`.
+fn denied() -> Problem {
+    Problem::new(
+        ErrorCode::CommandRefused,
+        "The vault refused the use, and the log holds its secret.denied.",
+    )
+}
+
 /// The command whose job writes `events` and records the command by the first of them where
-/// `taken`, or refuses it, `422 command_refused`, once they are written.
-fn written(events: Vec<Event>, taken: bool) -> Reply {
+/// `taken`, or refuses it with `refusal` once they are written.
+fn written(events: Vec<Event>, taken: bool, refusal: Problem) -> Reply {
     let first = events.first().map(|event| event.id);
     let texts: Vec<String> = events
         .iter()
         .map(|event| serde_json::to_string(event).expect("an event is written as JSON"))
         .collect();
-    let refusal = problem(
-        &Problem::new(
-            ErrorCode::CommandRefused,
-            "The vault refused the use, and the log holds its secret.denied.",
-        ),
-        &[],
-    );
+    let refusal = problem(&refusal, &[]);
     let conflict = problem(&Problem::new(ErrorCode::CommandConflict, CONFLICT), &[]);
     Reply::Command(Command::new(
         move |writing| {
@@ -456,28 +674,47 @@ fn written(events: Vec<Event>, taken: bool) -> Reply {
 }
 
 /// The daemon's side of a use of the helper: the use admitted with `secret.used`, or refused with
-/// `secret.denied`.
-fn use_of(vault: &Vault, handle: &Handle, token: GrantToken) -> Reply {
+/// `secret.denied`. A handle that the book of `node` does not hold names nothing, `404 not_found`:
+/// once the log holds the `secret.denied` (`unknown`) of a live grant, and at once where the token
+/// names a revoked grant or none. The book is read once, by the admit, for a token of a grant.
+fn use_of(vault: &Vault, node: NodeId, handle: &Handle, token: GrantToken) -> Reply {
     match vault.admit(&token, handle) {
         Ok(delivered) => {
             let events = delivered.events().to_vec();
+            // The one read of the book is the admit's: a use that it denies as `unknown`, and one
+            // that it gives no event, as a revoked grant that asks for a handle that the vault
+            // does not hold, name nothing.
+            let unknown = events.is_empty()
+                || events.iter().any(|event| {
+                    matches!(&event.data, Data::SecretDenied(denied)
+                        if matches!(denied.reason, DenyReason::Unknown {}))
+                });
+            let refusal = if unknown {
+                Problem::new(ErrorCode::NotFound, NO_HANDLE)
+            } else {
+                denied()
+            };
             let admitted = match delivered.after(|_| Ok::<(), Infallible>(())) {
                 Ok(admitted) => admitted.is_some(),
                 Err(never) => match never {},
             };
-            written(events, admitted)
+            written(events, admitted, refusal)
         }
-        Err(VaultError::Grant) => refused("The token names no grant of the vault of this daemon."),
+        // A token of no grant writes nothing, so the read of the book that tells a handle that
+        // names nothing from one that the token may not use records nothing either.
+        Err(VaultError::Grant) => match vault.record(handle) {
+            Ok(Some(record)) if record.node == node => {
+                refused("The token names no grant of the vault of this daemon.")
+            }
+            Ok(_) => whole(ErrorCode::NotFound, NO_HANDLE),
+            Err(error) => refused(said(&error)),
+        },
         Err(error) => refused(said(&error)),
     }
 }
 
 /// The list of the handles of the node.
-fn list(opened: &Opened, vault: &Vault, state: &State<'_>) -> Reply {
-    let records = match vault.records() {
-        Ok(records) => records,
-        Err(error) => return whole(ErrorCode::Internal, said(&error)),
-    };
+fn list(opened: &Opened, records: &[Record], state: &State<'_>) -> Reply {
     let seen = match opened.follow(state.reader) {
         Ok(seen) => seen,
         Err(error) => return whole(ErrorCode::Internal, error.to_string()),
@@ -501,12 +738,7 @@ fn list(opened: &Opened, vault: &Vault, state: &State<'_>) -> Reply {
 fn one(opened: &Opened, vault: &Vault, state: &State<'_>, handle: &Handle) -> Reply {
     let record = match vault.record(handle) {
         Ok(Some(record)) if record.node == state.installation.node => record,
-        Ok(_) => {
-            return whole(
-                ErrorCode::NotFound,
-                "The vault of this node holds no such handle.",
-            );
-        }
+        Ok(_) => return whole(ErrorCode::NotFound, NO_HANDLE),
         Err(error) => return whole(ErrorCode::Internal, said(&error)),
     };
     let seen = match opened.follow(state.reader) {
@@ -547,11 +779,19 @@ fn view(record: &Record, seen: &Seen) -> SecretView {
 }
 
 /// What the daemon follows of the log for the views: the last use and the catches of each
-/// handle.
+/// handle, and the handles that the log holds as stored on each node and not removed since.
 #[derive(Clone, Default)]
 pub struct Seen {
     uses: BTreeMap<Handle, SecretUse>,
     caught: BTreeMap<Handle, (u64, Option<SecretCatch>)>,
+    held: std::collections::BTreeSet<(NodeId, Handle)>,
+}
+
+impl Seen {
+    /// Whether the log holds `handle` as stored on `node` after its last removal there.
+    fn held(&self, node: NodeId, handle: &Handle) -> bool {
+        self.held.contains(&(node, handle.clone()))
+    }
 }
 
 impl Projection for Seen {
@@ -560,11 +800,16 @@ impl Projection for Seen {
     }
 
     fn version(&self) -> u32 {
-        1
+        2
     }
 
     fn reads(&self) -> Reads {
-        Reads::Kinds(&["secret.used", "secret.caught"])
+        Reads::Kinds(&[
+            "secret.stored",
+            "secret.removed",
+            "secret.used",
+            "secret.caught",
+        ])
     }
 
     fn apply(&mut self, stored: &Stored) {
@@ -572,6 +817,12 @@ impl Projection for Seen {
             return;
         };
         match &event.data {
+            Data::SecretStored(stored) => {
+                self.held.insert((event.node, stored.handle.clone()));
+            }
+            Data::SecretRemoved(removed) => {
+                self.held.remove(&(event.node, removed.handle.clone()));
+            }
             Data::SecretUsed(used) => {
                 self.uses.insert(
                     used.handle.clone(),
