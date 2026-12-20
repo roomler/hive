@@ -1257,6 +1257,8 @@ struct Recorder {
     refusing: AtomicBool,
     /// Where the lines of the latest process that it started or reached go.
     lines: Mutex<Option<Arc<dyn Lines>>>,
+    /// The kind of the error of each attach from now, where one fails.
+    attach_fails: Mutex<Option<std::io::ErrorKind>>,
 }
 
 impl Recorder {
@@ -1267,6 +1269,7 @@ impl Recorder {
             deaf: false,
             refusing: AtomicBool::new(false),
             lines: Mutex::default(),
+            attach_fails: Mutex::default(),
         })
     }
 
@@ -1278,6 +1281,7 @@ impl Recorder {
             deaf: true,
             refusing: AtomicBool::new(false),
             lines: Mutex::default(),
+            attach_fails: Mutex::default(),
         })
     }
 
@@ -1350,6 +1354,9 @@ impl Spawn for Recorder {
 
     fn attach(&self, process: &str, from: u64, lines: Arc<dyn Lines>) -> std::io::Result<()> {
         self.see(format!("attach {process} {from}"));
+        if let Some(kind) = *self.attach_fails.lock().unwrap() {
+            return Err(kind.into());
+        }
         *self.lines.lock().unwrap() = Some(lines);
         Ok(())
     }
@@ -1756,6 +1763,44 @@ fn a_stop_ends_the_process_and_a_reattach_takes_it_up() {
         seen[seen.len() - 2..],
         ["attach process-1 0", "end process-1"]
     );
+}
+
+/// A reattach is `Gone` only where the spawn says that the process no longer runs. A process that
+/// was not reached, as one that did not answer, may still run: that is the harness's error, so
+/// that the daemon keeps the session and asks again, and does not take it for gone.
+#[test]
+fn a_reattach_is_gone_only_where_the_process_no_longer_runs() {
+    let scratch = Scratch::new("control-reattach-gone");
+    let spawn = Recorder::reporting(Some(VERSION));
+    let control = control(&scratch, Arc::clone(&spawn));
+    let tested = token(VERSION);
+    let reach = control
+        .launch(launch_in(&scratch), &tested, Arc::new(Nowhere))
+        .unwrap()
+        .reach;
+    for kind in [
+        std::io::ErrorKind::NotConnected,
+        std::io::ErrorKind::TimedOut,
+        std::io::ErrorKind::ConnectionAborted,
+        std::io::ErrorKind::ConnectionReset,
+        std::io::ErrorKind::Other,
+    ] {
+        *spawn.attach_fails.lock().unwrap() = Some(kind);
+        let refused = control
+            .reattach(&reach, Arc::new(Nowhere))
+            .expect_err("an attach that fails is no reattach");
+        if kind == std::io::ErrorKind::NotConnected {
+            assert!(
+                matches!(refused, ControlError::Gone),
+                "a process that no longer runs is not gone: {refused:?}"
+            );
+        } else {
+            assert!(
+                matches!(refused, ControlError::Harness(_)),
+                "a process not reached ({kind:?}) is taken for gone: look at attached in crates/hive-claude/src/launch/control.rs"
+            );
+        }
+    }
 }
 
 /// A resume goes on under the id of the session resumed, a fork under the new id, and a fresh
