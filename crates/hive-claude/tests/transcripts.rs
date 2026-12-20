@@ -239,8 +239,11 @@ fn the_expected_events_of_the_first_recording_are_those_of_its_lines() {
             .count()
     };
     // The recording: one session, four prompts, of which the person typed one, seven requests,
-    // each with its report, five results whose permission was decided, and one mode.
+    // each with its report, five results whose permission was decided, one mode, and two workers
+    // that run on in the background, started and not ended.
     for (kind, many) in [
+        ("agent.started", 2),
+        ("agent.finished", 0),
         ("session.started", 1),
         ("turn.started", 4),
         ("turn.reported", 1),
@@ -251,7 +254,73 @@ fn the_expected_events_of_the_first_recording_are_those_of_its_lines() {
     ] {
         assert_eq!(count(kind), many, "{kind}");
     }
-    assert_eq!(observed.events.len(), 26);
+    assert_eq!(observed.events.len(), 28);
+}
+
+/// The inputs of the hooks of the first recording at a point, in their order.
+fn hook_inputs(point: &str) -> Vec<Value> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures")
+        .join("hooks")
+        .join("first-session")
+        .join("hooks.jsonl");
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|line| line["point"] == point)
+        .map(|line| line["input"].clone())
+        .collect()
+}
+
+/// The hooks and the transcript of the first recording are of one session: each worker that the
+/// hook `SubagentStart` starts, the import of the transcript starts under the id of the hook's
+/// event, as the same agent, with the same start, so that the store keeps one start of one agent
+/// whichever source comes first, and an import that fills the gap of a missed hook gives the agent
+/// that the hook gives. Only the time differs: the hook states none, and the import takes that of
+/// the call that started the worker.
+#[test]
+fn a_hook_start_and_an_imported_start_of_one_worker_are_one_event_of_one_agent() {
+    let transcript = std::fs::read(named("first-session").join("transcript.jsonl")).unwrap();
+    let (imported, _) = scene(&[&transcript]);
+    let imported: Vec<_> = imported
+        .events
+        .iter()
+        .filter(|event| event.data.name() == "agent.started")
+        .collect();
+    let clock = SimulatedClock::new(start());
+    let entropy = SeededEntropy::new(7);
+    let cx = Cx::new(node(), &clock, &entropy, &Nothing);
+    let hooked: Vec<_> = hook_inputs("SubagentStart")
+        .iter()
+        .flat_map(|input| {
+            let bytes = serde_json::to_vec(input).unwrap();
+            ClaudeCode::observing()
+                .observe(Input::new(&Source::Hook, &bytes), &cx)
+                .unwrap()
+                .events
+        })
+        .collect();
+    assert_eq!(hooked.len(), 2, "the recording starts two workers by hook");
+    assert_eq!(imported.len(), hooked.len(), "and the import starts both");
+    for (hook, import) in hooked.iter().zip(&imported) {
+        assert_eq!(hook.data.name(), "agent.started");
+        assert_eq!(
+            (hook.id, hook.run, hook.agent, hook.session, &hook.data),
+            (
+                import.id,
+                import.run,
+                import.agent,
+                import.session,
+                &import.data
+            ),
+            "the hook and the import start one worker as one event"
+        );
+        assert!(
+            import.at > start(),
+            "the import states the time of the call"
+        );
+    }
 }
 
 /// The events of a recording, read in one pass, by kind.
@@ -494,6 +563,18 @@ fn the_file_of_a_worker_of_2_1_347_names_the_worker_and_starts_nothing() {
     );
     let session = sitting.events[0].session;
     assert!(worker.events.iter().all(|event| event.session == session));
+    // The worker's own file names no type of the worker and starts it not: the file of its
+    // session starts it, as the agent of the lines of the worker's file, under the session's agent.
+    assert!(!kinds.contains_key("agent.started"), "{kinds:?}");
+    let started: Vec<_> = sitting
+        .events
+        .iter()
+        .filter_map(|event| match &event.data {
+            Data::AgentStarted(started) => Some((event.agent, started.parent)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started, [(worker.events[0].agent, main)]);
 }
 
 #[test]
@@ -516,6 +597,7 @@ fn the_rules_of_each_recording_name_every_key_that_the_importer_reads() {
             "sessions[].type",
             "sessions[].id",
             "sessions[].via",
+            "toolUseResult.agentType",
         ];
         for (key, class) in READ {
             if version_of(&folder) == "2.1.332" && later.contains(key) {

@@ -2,9 +2,10 @@
 //!
 //! A line is a JSON object. Its shape is its `type` and, where it has one, its `subtype`, as they
 //! are written. The reader takes the keys that it names and nothing else, and reads no text of a
-//! message: of the content of a `user` line it reads the `tool_use_id` of each `tool_result` and
-//! the `permissionDecision` that the line or the result holds, and of an `assistant` line its
-//! usage and the id and the tool of each `tool_use`, never what the model wrote. A key of a type
+//! message: of the content of a `user` line it reads the `tool_use_id` of each `tool_result`, the
+//! `permissionDecision` that the line or the result holds, and the worker that the result of a call
+//! of `Agent` names, and of an `assistant` line its usage and the id and the tool of each
+//! `tool_use`, with the type of worker that a call of `Agent` asks for, never what the model wrote. A key of a type
 //! other than the one that the reader takes reads as absent, and a usage with a count that is no
 //! count reads as no usage, so that the importer skips its request and says so. A reader never
 //! panics, whatever the bytes: [`read`] is what the nightly fuzzing lane of block B23 runs.
@@ -42,6 +43,10 @@ pub const READ: &[(&str, &str)] = &[
     ("message.content[].id", "id"),
     ("message.content[].name", "tool"),
     ("message.content[].tool_use_id", "id"),
+    ("message.content[].input.subagent_type", "person"),
+    ("toolUseResult.agentId", "id"),
+    ("toolUseResult.status", "keep"),
+    ("toolUseResult.agentType", "person"),
     ("message.usage.input_tokens", "keep"),
     ("message.usage.output_tokens", "keep"),
     ("message.usage.cache_read_input_tokens", "keep"),
@@ -206,6 +211,9 @@ pub struct Call {
     pub id: String,
     /// `name`: the tool.
     pub tool: String,
+    /// `input.subagent_type`: the type of worker that a call of `Agent` asks for, where the call
+    /// names one as a text.
+    pub kind: Option<String>,
 }
 
 /// The usage of a request, as the harness wrote it.
@@ -263,6 +271,22 @@ pub struct CallResult {
     /// `permissionDecision.decision`, of the result, or of the line where the line holds this
     /// result alone.
     pub decision: Option<String>,
+    /// The worker that `toolUseResult` of the line names, where the line holds this result alone
+    /// and `toolUseResult` names an `agentId` as a text: the result of a call of `Agent`.
+    pub launched: Option<Launched>,
+}
+
+/// The worker that the result of a call of `Agent` names.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Launched {
+    /// `toolUseResult.agentId`: the harness's id of the worker.
+    pub worker: String,
+    /// `toolUseResult.status`: `completed` where the worker ran to its end before the result,
+    /// `async_launched` where it runs on in the background, or another word.
+    pub status: Option<String>,
+    /// `toolUseResult.agentType`: the type of the worker, which a result of a worker that
+    /// completed names.
+    pub kind: Option<String>,
 }
 
 /// Why a line does not read.
@@ -378,6 +402,7 @@ fn assistant(fields: &Map<String, Value>, envelope: Envelope) -> Assistant {
             Some(Call {
                 id: text(block, "id")?,
                 tool: text(block, "name")?,
+                kind: object(block, "input").and_then(|input| text(input, "subagent_type")),
             })
         })
         .collect();
@@ -463,10 +488,18 @@ fn user(fields: &Map<String, Value>, envelope: Envelope) -> User {
         .map(|block| CallResult {
             call: text(block, "tool_use_id"),
             decision: decision(block),
+            launched: None,
         })
         .collect();
     if let [only] = results.as_mut_slice() {
         only.decision = only.decision.take().or_else(|| decision(fields));
+        only.launched = object(fields, "toolUseResult").and_then(|result| {
+            Some(Launched {
+                worker: text(result, "agentId")?,
+                status: text(result, "status"),
+                kind: text(result, "agentType"),
+            })
+        });
     }
     User {
         envelope,
@@ -503,7 +536,8 @@ mod tests {
             answer.calls,
             vec![Call {
                 id: "toolu_1".into(),
-                tool: "Read".into()
+                tool: "Read".into(),
+                kind: None,
             }]
         );
         assert_eq!(
@@ -629,7 +663,8 @@ mod tests {
             user.results,
             vec![CallResult {
                 call: Some("toolu_1".into()),
-                decision: Some("accept".into())
+                decision: Some("accept".into()),
+                launched: None,
             }]
         );
         assert_eq!(user.envelope.prompt.as_deref(), Some("prompt-1"));
@@ -648,11 +683,13 @@ mod tests {
             vec![
                 CallResult {
                     call: Some("toolu_1".into()),
-                    decision: None
+                    decision: None,
+                    launched: None,
                 },
                 CallResult {
                     call: Some("toolu_2".into()),
-                    decision: Some("reject".into())
+                    decision: Some("reject".into()),
+                    launched: None,
                 }
             ]
         );

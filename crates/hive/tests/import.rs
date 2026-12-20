@@ -16,10 +16,12 @@ use hive::import::{background, command, folders};
 use hive_adapter::{Adapter as _, Cx, Input, Known, Observed, Resume, Tree};
 use hive_claude::adapter::ClaudeCode;
 use hive_core::clock::{SeededEntropy, SimulatedClock};
-use hive_core::event::{Event, Source};
+use hive_core::event::{Data, Event, ReadEvent, Source};
 use hive_core::id::{ExternalId, NodeId, RANDOM_BYTES, SessionId};
 use hive_core::spine::EndCause;
 use hive_core::time::Timestamp;
+use hive_store::contract::{Entry, MemoryStore, Reader as _, Scope, Store as _, StoreId, catch_up};
+use hive_store::ingest::{Around, Given, Ingest};
 use hive_testkit::runner::home::Home;
 use hive_testkit::runner::process::{Deadline, Group};
 use proptest::prelude::*;
@@ -2103,4 +2105,204 @@ fn lister() {
         }
     }
     let _ = output.flush();
+}
+
+/// The inputs of the hooks of the first recording at a point, in their order: the hooks of the
+/// session of the first recorded transcript.
+fn hook_inputs(point: &str) -> Vec<serde_json::Value> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("hive-claude")
+        .join("fixtures")
+        .join("hooks")
+        .join("first-session")
+        .join("hooks.jsonl");
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|line| line["point"] == point)
+        .map(|line| line["input"].clone())
+        .collect()
+}
+
+/// A daemon in memory: the ingest of a home, its store, and the tree caught up after each batch.
+struct Daemon {
+    ingest: Ingest,
+    store: MemoryStore,
+    tree: hive_store::projections::tree::Tree,
+    reached: Option<hive_store::contract::Position>,
+    clock: SimulatedClock,
+    entropy: SeededEntropy,
+}
+
+impl Daemon {
+    fn new() -> Self {
+        let clock = SimulatedClock::new(Timestamp::from_unix_millis(1_893_456_000_000).unwrap());
+        let entropy = SeededEntropy::new(7);
+        let made = || hive_core::clock::draw(&clock, &entropy).unwrap();
+        let home = hive_store::ingest::Home {
+            node: made().id(NodeId::new),
+            person: made().id(hive_core::id::PersonId::new),
+            unfiled: made().id(hive_core::id::ProjectId::new),
+        };
+        let store = MemoryStore::new(StoreId::new(made()));
+        Self {
+            ingest: Ingest::new(home),
+            store,
+            tree: hive_store::projections::tree::Tree::default(),
+            reached: None,
+            clock,
+            entropy,
+        }
+    }
+
+    /// Takes what one observation gave as one batch, as the daemon does.
+    fn take(&mut self, observed: Observed) {
+        let given = Given {
+            events: observed.events,
+            seen: observed
+                .seen
+                .into_iter()
+                .map(|seen| hive_store::ingest::Seen {
+                    session: seen.session,
+                    harness_id: seen.harness_id,
+                    folder: seen.folder,
+                })
+                .collect(),
+        };
+        let around = Around::bare(&self.clock, &self.entropy);
+        self.ingest
+            .take_given(given, &self.tree, &mut self.store, &around)
+            .unwrap();
+        self.reached =
+            catch_up(&mut self.tree, &self.store.reader(), self.reached.as_ref()).unwrap();
+    }
+
+    /// The agents of the one run of the tree, as their starts and ends say them.
+    fn agents(&self) -> Vec<hive_core::spine::Agent> {
+        let runs = self.tree.runs();
+        assert_eq!(runs.len(), 1, "one session, one run");
+        self.tree
+            .agents(runs[0].id)
+            .iter()
+            .map(|node| node.agent.clone())
+            .collect()
+    }
+
+    /// How many starts of a worker the store holds.
+    fn worker_starts(&self) -> usize {
+        let page = self
+            .store
+            .reader()
+            .read(&Scope::All, None, core::num::NonZeroUsize::MAX)
+            .unwrap();
+        page.entries
+            .iter()
+            .filter(|entry| {
+                matches!(entry, Entry::Event(stored) if matches!(
+                    &stored.event,
+                    ReadEvent::Read(event) if matches!(&event.data, Data::AgentStarted(started) if started.worker.is_some())
+                ))
+            })
+            .count()
+    }
+}
+
+/// Gap recovery for the workers of Claude Code: the first recording, whose hooks and transcript
+/// are of one session, read through the ingest into the tree. The reference is the hook
+/// `SubagentStart` of each worker, each at a time just after the call that started it, and then
+/// the import of the transcript. With every start of a worker by hook dropped, the import alone
+/// gives the same agents, each a worker of the session's agent, hosted in its session and named by
+/// its type; and with the hooks after the import, the same again. The store holds one start of
+/// each worker whichever source came first.
+#[test]
+fn the_import_alone_gives_the_workers_that_the_hooks_and_the_import_give() {
+    let recorded = recording(&["first-session", "transcript.jsonl"]);
+    let at = Timestamp::from_unix_millis(1_893_456_000_000).unwrap();
+    let node = NodeId::new(at, [7; RANDOM_BYTES]);
+    let import = || {
+        let clock = SimulatedClock::new(at);
+        let entropy = SeededEntropy::new(7);
+        let cx = Cx::new(node, &clock, &entropy, &Nothing);
+        ClaudeCode::observing()
+            .observe(Input::new(&Source::TranscriptImport, &recorded), &cx)
+            .unwrap()
+    };
+    let imported = import();
+    let calls: Vec<Timestamp> = imported
+        .events
+        .iter()
+        .filter(|event| event.data.name() == "agent.started")
+        .map(|event| event.at)
+        .collect();
+    let inputs = hook_inputs("SubagentStart");
+    assert_eq!(calls.len(), 2, "the transcript starts two workers");
+    assert_eq!(inputs.len(), 2, "and the hooks start two");
+    let hooks = || {
+        inputs
+            .iter()
+            .zip(&calls)
+            .map(|(input, call)| {
+                let clock = SimulatedClock::new(*call);
+                clock.advance(hive_core::time::Duration::from_millis(60).unwrap());
+                let entropy = SeededEntropy::new(7);
+                let cx = Cx::new(node, &clock, &entropy, &Nothing);
+                let bytes = serde_json::to_vec(input).unwrap();
+                ClaudeCode::observing()
+                    .observe(Input::new(&Source::Hook, &bytes), &cx)
+                    .unwrap()
+            })
+            .collect::<Vec<Observed>>()
+    };
+
+    let mut reference = Daemon::new();
+    for observed in hooks() {
+        reference.take(observed);
+    }
+    reference.take(import());
+    let mut recovered = Daemon::new();
+    recovered.take(import());
+    let mut late = Daemon::new();
+    late.take(import());
+    for observed in hooks() {
+        late.take(observed);
+    }
+
+    let agents = reference.agents();
+    let root = agents
+        .iter()
+        .find(|agent| agent.parent.is_none())
+        .expect("the session's agent")
+        .id;
+    let workers: Vec<(
+        &str,
+        Option<hive_core::id::AgentId>,
+        hive_core::spine::Hosting,
+    )> = agents
+        .iter()
+        .filter(|agent| agent.parent.is_some())
+        .map(|agent| (agent.name.as_str(), agent.parent, agent.hosting))
+        .collect();
+    assert_eq!(
+        workers,
+        [
+            ("operator", Some(root), hive_core::spine::Hosting::InSession),
+            ("dev-2", Some(root), hive_core::spine::Hosting::InSession),
+        ],
+        "the reference holds both workers under the session's agent"
+    );
+    assert_eq!(
+        recovered.agents(),
+        agents,
+        "the import alone gives the agents of the hooks and the import"
+    );
+    assert_eq!(
+        late.agents(),
+        agents,
+        "and so do the hooks after the import"
+    );
+    for daemon in [&reference, &recovered, &late] {
+        assert_eq!(daemon.worker_starts(), 2, "one start of each worker");
+    }
 }

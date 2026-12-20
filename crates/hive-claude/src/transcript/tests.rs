@@ -6,23 +6,24 @@ use hive_core::actor::Actor;
 use hive_core::clock::{SeededEntropy, SimulatedClock};
 use hive_core::event::workspace::Folder;
 use hive_core::event::{
-    Data, Event, EventId, EventKey, Keying, Kind, KindName, ReportKey, Source, model_request,
-    permission, session, turn,
+    Data, Event, EventId, EventKey, Keying, Kind, KindName, ReportKey, Source, agent,
+    model_request, permission, session, turn,
 };
 use hive_core::id::{
-    AgentId, ExternalId, NodeId, PersonId, RANDOM_BYTES, SessionId, TurnId, WorkspaceId,
+    AgentId, ExternalId, NodeId, PersonId, RANDOM_BYTES, ReportedName, SessionId, TurnId,
+    WorkspaceId,
 };
-use hive_core::spine::EndCause;
+use hive_core::spine::{AgentOutcome, AgentRole, EndCause, Hosting};
 use hive_core::strategy::config;
 use hive_core::time::Timestamp;
 use proptest::prelude::*;
 use serde_json::{Value, json};
 
 use super::line::Shape;
-use super::resume::Position;
+use super::resume::{Position, REQUESTS};
 use super::{
-    NO_MODE, NO_TOOL, NOT_A_LINE, NOT_MY_RESUME, OTHER_USAGE, UNKNOWN_DECISION, UNKNOWN_SHAPE,
-    census, request,
+    NO_LAUNCH, NO_MODE, NO_TOOL, NOT_A_LINE, NOT_MY_RESUME, OTHER_USAGE, UNKNOWN_DECISION,
+    UNKNOWN_SHAPE, census, request,
 };
 use crate::adapter::{ClaudeCode, declaration, harness};
 
@@ -43,6 +44,9 @@ const LATER_PROMPT: &str = "7c1e2f30-4a5b-4c6d-8e9f-0a1b2c3d4e5f";
 
 /// The harness's id of a worker, invented in the recorded form.
 const WORKER: &str = "a3e81c0d29f4b6a71";
+
+/// The harness's id of another worker, invented in the recorded form.
+const LATER_WORKER: &str = "a7b20e4f81c3d5a96";
 
 /// The version of the recording.
 const VERSION: &str = "2.1.332";
@@ -208,6 +212,31 @@ fn result(call: &str, decision: Option<&str>, seconds: i64) -> Value {
     if let Some(decision) = decision {
         line["permissionDecision"] = json!({"decision": decision, "source": "config"});
     }
+    line
+}
+
+/// A block of an answer of the request `request` that calls `Agent` as `call`, asking for a
+/// worker of the type `kind` where it names one, in the recorded form.
+fn launch(request: &str, call: &str, kind: Option<&str>, seconds: i64) -> Value {
+    let mut line = answer(request, Some(call), seconds);
+    let mut input = json!({"description": "Find the callers", "prompt": "Find every caller."});
+    if let Some(kind) = kind {
+        input["subagent_type"] = json!(kind);
+    }
+    line["message"]["content"] =
+        json!([{"type": "tool_use", "id": call, "name": "Agent", "input": input}]);
+    line
+}
+
+/// The result of the call of `Agent` `call`, which names the worker `worker` with `status`, and
+/// with the type `kind` where it names one, in the recorded form.
+fn launched(call: &str, worker: &str, status: &str, kind: Option<&str>, seconds: i64) -> Value {
+    let mut line = result(call, Some("accept"), seconds);
+    let mut tool = json!({"status": status, "agentId": worker, "prompt": "Find every caller."});
+    if let Some(kind) = kind {
+        tool["agentType"] = json!(kind);
+    }
+    line["toolUseResult"] = tool;
     line
 }
 
@@ -521,6 +550,358 @@ fn a_line_of_a_worker_names_the_worker_and_starts_no_turn_and_no_session() {
         Some(TurnId::derived(tree().session, &external(PROMPT))),
         "the decision of a worker is in the turn of its session"
     );
+}
+
+/// The start of a worker as the hook `SubagentStart` writes it, of the type `kind`.
+fn started_as_the_hook(worker: &str, kind: Option<&str>) -> agent::Started {
+    agent::Started {
+        parent: Some(tree().agent),
+        step: None,
+        template: None,
+        name: kind
+            .map_or_else(|| "worker".to_owned(), str::to_ascii_lowercase)
+            .parse()
+            .unwrap(),
+        role: kind
+            .and_then(ReportedName::from_reported)
+            .map(|name| AgentRole::Reported { name }),
+        hosting: Hosting::InSession,
+        brief: None,
+        worker: Some(agent::Worker {
+            session: tree().session,
+            harness_id: external(worker),
+        }),
+    }
+}
+
+#[test]
+fn the_result_of_a_call_of_agent_starts_its_worker_as_the_hook_does_and_ends_it_where_it_completed()
+{
+    let observed = observed(&[
+        prompt(PROMPT, 1),
+        launch("req_1", "toolu_1", Some("Explore"), 2),
+        launched("toolu_1", WORKER, "completed", Some("Explore"), 5),
+        launch("req_2", "toolu_2", Some("Plan"), 6),
+        launched("toolu_2", LATER_WORKER, "async_launched", None, 7),
+    ]);
+    assert!(observed.skipped.is_empty(), "{:?}", observed.skipped);
+    let of_workers: Vec<(&str, EventId, Option<AgentId>, Timestamp, &Data)> = observed
+        .events
+        .iter()
+        .filter(|event| event.data.name().starts_with("agent."))
+        .map(|event| {
+            assert_eq!(
+                (event.run, event.session, event.turn, event.actor.as_ref()),
+                (Some(tree().run), None, None, None),
+                "an event of a worker is at the depth of an agent, as the hook writes it"
+            );
+            assert_eq!(event.source, Source::TranscriptImport);
+            (
+                event.data.name(),
+                event.id,
+                event.agent,
+                event.at,
+                &event.data,
+            )
+        })
+        .collect();
+    let first = AgentId::worker(tree().session, &external(WORKER));
+    let later = AgentId::worker(tree().session, &external(LATER_WORKER));
+    let time = |seconds| at(seconds).parse::<Timestamp>().unwrap();
+    assert_eq!(
+        of_workers,
+        [
+            (
+                "agent.started",
+                keyed::<agent::Started>(WORKER),
+                Some(first),
+                time(2),
+                &Data::AgentStarted(started_as_the_hook(WORKER, Some("Explore"))),
+            ),
+            (
+                "agent.finished",
+                keyed::<agent::Finished>(WORKER),
+                Some(first),
+                time(5),
+                &Data::AgentFinished(agent::Finished {
+                    outcome: AgentOutcome::Done,
+                    worker: Some(agent::Worker {
+                        session: tree().session,
+                        harness_id: external(WORKER),
+                    }),
+                }),
+            ),
+            (
+                "agent.started",
+                keyed::<agent::Started>(LATER_WORKER),
+                Some(later),
+                time(6),
+                &Data::AgentStarted(started_as_the_hook(LATER_WORKER, Some("Plan"))),
+            ),
+        ],
+        "a worker starts at its call, named by the type of the result or else of the call, and one that runs on in the background is not ended"
+    );
+}
+
+#[test]
+fn a_call_of_agent_that_a_fork_copied_or_whose_result_names_no_worker_starts_none() {
+    let observed = observed(&[
+        prompt(PROMPT, 1),
+        copied(launch("req_1", "toolu_1", Some("Explore"), 2)),
+        launched("toolu_1", WORKER, "completed", Some("Explore"), 3),
+        launch("req_2", "toolu_2", Some("Explore"), 4),
+        result("toolu_2", Some("accept"), 5),
+    ]);
+    assert!(observed.skipped.is_empty(), "{:?}", observed.skipped);
+    assert!(
+        !kinds(&observed)
+            .iter()
+            .any(|kind| kind.starts_with("agent.")),
+        "{:?}",
+        kinds(&observed)
+    );
+}
+
+#[test]
+fn a_worker_whose_call_and_result_name_no_type_is_named_as_the_hook_names_it() {
+    let observed = observed(&[
+        prompt(PROMPT, 1),
+        launch("req_1", "toolu_1", None, 2),
+        launched("toolu_1", WORKER, "async_launched", None, 3),
+    ]);
+    let started: Vec<&Data> = observed
+        .events
+        .iter()
+        .filter(|event| event.data.name() == "agent.started")
+        .map(|event| &event.data)
+        .collect();
+    assert_eq!(
+        started,
+        [&Data::AgentStarted(started_as_the_hook(WORKER, None))]
+    );
+}
+
+#[test]
+fn a_result_that_names_a_worker_of_a_call_that_the_reading_holds_as_no_call_of_agent_is_skipped() {
+    let mut task = launch("req_1", "toolu_1", Some("Explore"), 2);
+    task["message"]["content"][0]["name"] = json!("Task");
+    let observed = observed(&[
+        prompt(PROMPT, 1),
+        // A call of another tool whose result names a worker, as a call of `Task` may.
+        task,
+        launched("toolu_1", WORKER, "completed", Some("Explore"), 3),
+        // A result of a call that no line read named.
+        launched("toolu_2", LATER_WORKER, "completed", Some("Explore"), 4),
+    ]);
+    assert_eq!(observed.skipped, [NO_LAUNCH, NO_TOOL, NO_LAUNCH]);
+    assert!(
+        !kinds(&observed)
+            .iter()
+            .any(|kind| kind.starts_with("agent.")),
+        "{:?}",
+        kinds(&observed)
+    );
+    let decided: Vec<&str> = observed
+        .events
+        .iter()
+        .filter_map(|event| match &event.data {
+            Data::PermissionDecided(decided) => Some(decided.tool.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(decided, ["Task"], "the decision is of the tool of the call");
+}
+
+#[test]
+fn a_worker_of_an_agent_of_a_plugin_has_the_name_and_the_role_that_the_hook_gives_it() {
+    let kind = "review-kit:code-reviewer";
+    let lines = [
+        prompt(PROMPT, 1),
+        launch("req_1", "toolu_1", Some(kind), 2),
+        launched("toolu_1", WORKER, "async_launched", None, 3),
+    ];
+    let expected = agent::Started {
+        role: Some(AgentRole::Reported {
+            name: ReportedName::from_reported(kind).unwrap(),
+        }),
+        ..started_as_the_hook(WORKER, None)
+    };
+    for cuts in [&[][..], &[2], &[1, 2]] {
+        let (events, skipped) = in_parts(&lines, cuts);
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let started: Vec<&Data> = events
+            .iter()
+            .filter(|event| event.data.name() == "agent.started")
+            .map(|event| &event.data)
+            .collect();
+        assert_eq!(
+            started,
+            [&Data::AgentStarted(expected.clone())],
+            "cut at {cuts:?}"
+        );
+    }
+}
+
+/// The lines given, read in parts cut before each line that `cuts` names, each part with the
+/// resume of the part before, by one context: the events and the skipped readings of all parts.
+fn in_parts(lines: &[Value], cuts: &[usize]) -> (Vec<Event>, Vec<Skipped>) {
+    let clock = SimulatedClock::new(start());
+    let known = Holds { started: false };
+    let entropy = SeededEntropy::new(7);
+    let cx = Cx::new(node(), &clock, &entropy, &known).with_person(Some(person()));
+    let mut bounds = vec![0];
+    bounds.extend_from_slice(cuts);
+    bounds.push(lines.len());
+    let mut resume: Option<Resume> = None;
+    let (mut events, mut skipped) = (Vec::new(), Vec::new());
+    for part in bounds.windows(2) {
+        let source = Source::TranscriptImport;
+        let bytes = text(&lines[part[0]..part[1]]);
+        let input = match &resume {
+            Some(resume) => Input::resumed(&source, &bytes, resume),
+            None => Input::new(&source, &bytes),
+        };
+        let observed = ClaudeCode::observing().observe(input, &cx).unwrap();
+        events.extend(observed.events);
+        skipped.extend(observed.skipped);
+        resume = observed.resume;
+    }
+    (events, skipped)
+}
+
+/// The id of a request of the length that the harness gives it, 28 characters.
+fn long_request(at: usize) -> String {
+    format!("req_011CW{at:0>19}")
+}
+
+/// The id of a call of the length that the harness gives it, 30 characters.
+fn long_call(at: usize) -> String {
+    format!("toolu_01{at:0>22}")
+}
+
+/// The harness's id of a worker, in the recorded form.
+fn long_worker(at: usize) -> String {
+    format!(
+        "a{:016x}",
+        0x3e81_c0d2_9f4b_6a00_u64 + u64::try_from(at).unwrap()
+    )
+}
+
+/// A longer session: a prompt and the answers of eight requests, and then one answer that calls
+/// `Read` and `Agent` `agents` times, in parallel, each asking for a worker of the type
+/// `general-purpose`, and the result of each call, accepted, the result of `Read` first. Every id
+/// has the length that the harness gives it. The call of `Read` is `long_call(agents)`.
+fn in_flight(agents: usize) -> Vec<Value> {
+    let mut lines = vec![prompt(PROMPT, 1)];
+    for at in 0..REQUESTS {
+        lines.push(answer(&long_request(at), None, 2));
+    }
+    let request = long_request(REQUESTS);
+    lines.push(answer(&request, Some(&long_call(agents)), 3));
+    for at in 0..agents {
+        lines.push(launch(&request, &long_call(at), Some("general-purpose"), 3));
+    }
+    lines.push(result(&long_call(agents), Some("accept"), 4));
+    for at in 0..agents {
+        lines.push(launched(
+            &long_call(at),
+            &long_worker(at),
+            "completed",
+            Some("general-purpose"),
+            5,
+        ));
+    }
+    lines
+}
+
+/// The workers that the events start and end, and the calls whose decision they write with its
+/// tool, each in the order of the events.
+fn workers_and_decisions(events: &[Event]) -> (Vec<EventId>, Vec<EventId>, Vec<(String, String)>) {
+    let (mut started, mut finished, mut decided) = (Vec::new(), Vec::new(), Vec::new());
+    for event in events {
+        match &event.data {
+            Data::AgentStarted(_) => started.push(event.id),
+            Data::AgentFinished(_) => finished.push(event.id),
+            Data::PermissionDecided(decision) => decided.push((
+                decision.harness_id.as_ref().unwrap().as_str().to_owned(),
+                decision.tool.as_str().to_owned(),
+            )),
+            _ => {}
+        }
+    }
+    (started, finished, decided)
+}
+
+#[test]
+fn twelve_calls_of_agent_in_flight_after_eight_requests_start_every_worker_and_write_every_decision_however_the_transcript_is_cut()
+ {
+    let agents = 12;
+    let lines = in_flight(agents);
+    let workers: Vec<String> = (0..agents).map(long_worker).collect();
+    let mut decisions = vec![(long_call(agents), String::from("Read"))];
+    decisions.extend((0..agents).map(|at| (long_call(at), String::from("Agent"))));
+    let expected = (
+        workers
+            .iter()
+            .map(|worker| keyed::<agent::Started>(worker))
+            .collect::<Vec<_>>(),
+        workers
+            .iter()
+            .map(|worker| keyed::<agent::Finished>(worker))
+            .collect::<Vec<_>>(),
+        decisions,
+    );
+    let (whole, skipped) = in_parts(&lines, &[]);
+    assert!(skipped.is_empty(), "{skipped:?}");
+    assert_eq!(workers_and_decisions(&whole), expected, "in one pass");
+    let every: Vec<usize> = (1..lines.len()).collect();
+    let mut cuts: Vec<Vec<usize>> = every.iter().map(|&at| vec![at]).collect();
+    cuts.push(every);
+    for cuts in cuts {
+        let (events, skipped) = in_parts(&lines, &cuts);
+        assert!(skipped.is_empty(), "cut at {cuts:?}: {skipped:?}");
+        assert_eq!(events, whole, "cut at {cuts:?}");
+    }
+    // Each call of `Agent` is held once in the resume, whatever else waits.
+    let calls = 1 + REQUESTS + 1 + agents;
+    let resume = observed(&lines[..calls]).resume.unwrap();
+    for at in 0..agents {
+        assert_eq!(
+            resume.as_str().matches(&long_call(at)).count(),
+            1,
+            "{}",
+            resume.as_str()
+        );
+    }
+}
+
+#[test]
+fn a_call_of_agent_that_the_resume_lets_go_of_is_skipped_and_starts_no_worker() {
+    // Sixteen calls of `Agent` in flight beside one of `Read`, more than a resume holds with ids
+    // of these lengths: the call of `Read` is let go of first, and then the oldest call of
+    // `Agent`, in one pass as in parts.
+    let agents = 16;
+    let lines = in_flight(agents);
+    let every: Vec<usize> = (1..lines.len()).collect();
+    for cuts in [&[][..], &every] {
+        let (events, skipped) = in_parts(&lines, cuts);
+        assert_eq!(skipped, [NO_TOOL, NO_TOOL, NO_LAUNCH], "cut at {cuts:?}");
+        let (started, finished, decided) = workers_and_decisions(&events);
+        assert_eq!(
+            started,
+            (1..agents)
+                .map(|at| keyed::<agent::Started>(&long_worker(at)))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(finished.len(), agents - 1);
+        assert_eq!(
+            decided,
+            (1..agents)
+                .map(|at| (long_call(at), String::from("Agent")))
+                .collect::<Vec<_>>(),
+            "cut at {cuts:?}"
+        );
+    }
 }
 
 #[test]
@@ -990,6 +1371,10 @@ fn invented() -> Vec<Value> {
         copied(answer("req_5", Some("toolu_5"), 12)),
         result("toolu_5", Some("accept"), 13),
         answer("req_6", None, 14),
+        launch("req_7", "toolu_6", Some("Explore"), 15),
+        launch("req_8", "toolu_7", Some("Plan"), 16),
+        launched("toolu_6", WORKER, "completed", None, 17),
+        launched("toolu_7", LATER_WORKER, "async_launched", None, 18),
     ]
 }
 
