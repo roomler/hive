@@ -118,6 +118,8 @@ paths = [
   "crates/hive-tui/src/lib.rs",
   # the adapter of a harness, which plugs in the module of each of its sources
   "crates/hive-claude/src/adapter/mod.rs",
+  # the parts and the resources of the daemon, which plug in the part and the Serve of each block
+  "crates/hive/src/daemon/parts.rs",
 ]
 within = "crates/*"
 
