@@ -1,6 +1,7 @@
-//! The tests of the folded rows on SQLite: migration 0002 on a new store and on a store that holds
-//! the seed log, the rules of the surface on the writer and its readers, and the framework's play
-//! on the store.
+//! The tests of the folded rows on SQLite: migrations 0002 and 0003 on a new store, on a store that
+//! holds the seed log and on a store that holds folded rows, the rules of the surface on the writer
+//! and its readers, the framework's play on the store, and the index that each filter of a list
+//! reads.
 
 use hive_core::clock::{Draw, SeededEntropy, SimulatedClock, draw};
 use hive_testkit::runner::home::Home;
@@ -43,23 +44,50 @@ fn number(store: &SqliteStore, sql: &str) -> i64 {
         .unwrap_or_else(|error| panic!("{sql}: {error}"))
 }
 
-/// The two tables of the folded rows, with no row, and the version of the last migration.
+/// The indexes of the folded rows, by name: the answers by key, the groups by run, the keys, the
+/// order of a list and the rows of a group (migration 0002), and the filters of the lists (0003).
+const INDEXES: [&str; 12] = [
+    "folded_answers",
+    "folded_groups_by_group",
+    "folded_keys",
+    "folded_rows_by_agent",
+    "folded_rows_by_end",
+    "folded_rows_by_name",
+    "folded_rows_by_node",
+    "folded_rows_by_project",
+    "folded_rows_by_run",
+    "folded_rows_by_session",
+    "folded_rows_in_order",
+    "folded_rows_of_group",
+];
+
+/// The names of the indexes of the folded tables that a store holds, in order.
+fn indexes(store: &SqliteStore) -> Vec<String> {
+    let mut read = store
+        .connection
+        .prepare(
+            "SELECT name FROM sqlite_schema WHERE type = 'index' \
+             AND tbl_name IN ('folded_groups', 'folded_rows') AND name NOT LIKE 'sqlite%' \
+             ORDER BY name",
+        )
+        .expect("the schema reads");
+    read.query_map([], |row| row.get(0))
+        .expect("the schema reads")
+        .collect::<Result<_, _>>()
+        .expect("the schema reads")
+}
+
+/// The two tables of the folded rows, with no row, every index of them, and the version of the
+/// last migration.
 fn empty_and_current(store: &SqliteStore) {
-    assert_eq!(number(store, "PRAGMA user_version"), 2);
+    assert_eq!(number(store, "PRAGMA user_version"), 3);
     assert_eq!(number(store, "SELECT count(*) FROM folded_groups"), 0);
     assert_eq!(number(store, "SELECT count(*) FROM folded_rows"), 0);
-    assert_eq!(
-        number(
-            store,
-            "SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND name LIKE 'folded_%'"
-        ),
-        5,
-        "the answers by key, the groups by run, the order of a list, the rows of a group and the keys are indexed"
-    );
+    assert_eq!(indexes(store), INDEXES);
 }
 
 #[test]
-fn migration_2_makes_the_folded_tables_on_a_new_store() {
+fn migrations_2_and_3_make_the_folded_tables_and_their_indexes_on_a_new_store() {
     let home = Home::new("folded-new").expect("a home of the kit");
     let opened = open_with(&home, schema::MIGRATIONS).expect("the store opens");
     assert!(opened.made);
@@ -88,7 +116,7 @@ fn migration_2_keeps_every_event_of_a_store_that_holds_the_seed_log() {
 
     let opened = open_with(&home, schema::MIGRATIONS).expect("the store migrates");
     let migrated = opened.migrated.as_ref().expect("the file is migrated");
-    assert_eq!((migrated.from, migrated.to), (1, 2));
+    assert_eq!((migrated.from, migrated.to), (1, 3));
     assert!(
         migrated.copy.is_file(),
         "the copy before the migration is there"
@@ -335,5 +363,582 @@ fn the_framework_folds_and_brings_back_over_the_store_on_sqlite() {
         0,
         "every row names a group of its mark"
     );
+    store.close().expect("the store closes");
+}
+
+/// A row of the family `runs` of the tests of the indexes: run `n` in a project, at an hour, which
+/// several rows share and one in seven lacks, on one of two nodes, under one of three names, and
+/// ended an hour later where `n` is even.
+fn listed(n: u64, project: u64) -> Row {
+    let hour = i64::try_from(n % 5).expect("small");
+    let place = Place {
+        at: (!n.is_multiple_of(7)).then(|| at(0, hour)),
+        id: Uuid::from_bytes(*run(n).as_bytes()),
+    };
+    let mut row = Row::new("runs", Key::Run(run(n)).text(), place);
+    row.project = Some(crate::log::fold::tests::id(4, project));
+    row.run = Some(run(n));
+    row.agent = Some(crate::log::fold::tests::id(2, n));
+    row.session = Some(session(n));
+    row.node = Some(crate::log::fold::tests::id(5, n % 2));
+    row.name = Some(format!("name-{}", n % 3));
+    row.ended = n.is_multiple_of(2).then(|| at(0, hour + 1));
+    row.data = Some(format!(r#"{{"run":{n}}}"#));
+    row
+}
+
+/// The groups of runs 1 to `runs`, each with its row in project `n % projects`, under a mark.
+fn listed_groups(store: &SqliteStore, mark: Mark, runs: u64, projects: u64) -> Vec<Folded> {
+    let id = store.reader().store();
+    (1..=runs)
+        .map(|n| Folded {
+            group: group(n),
+            mark,
+            at: crate::contract::Position::new(id, NonZeroU64::new(n).expect("not zero"), 1),
+            rows: vec![listed(n, n % projects)],
+        })
+        .collect()
+}
+
+/// Every row of `runs` under a mark that `narrow` holds, in an order, read in pages of `size`.
+fn narrowed(
+    store: &dyn FoldedRead,
+    mark: &Mark,
+    narrow: &Narrow,
+    order: Order,
+    size: usize,
+) -> Vec<Row> {
+    let limit = NonZeroUsize::new(size).expect("not zero");
+    let mut read = Vec::new();
+    loop {
+        let after = read.last().map(|row: &Row| row.place);
+        let page = store
+            .page(mark, "runs", order, after, narrow, limit)
+            .expect("the rows read");
+        assert!(page.len() <= size, "a page holds at most its limit");
+        if page.is_empty() {
+            return read;
+        }
+        read.extend(page);
+    }
+}
+
+/// Each filter of the lists, alone and with a set of projects, as the tests of the indexes read
+/// them.
+fn filters() -> Vec<Narrow> {
+    use crate::log::fold::tests::id;
+    let projects = |numbers: &[u64]| Some(numbers.iter().map(|n| id(4, *n)).collect());
+    let alone = [
+        Narrow::default(),
+        Narrow {
+            projects: projects(&[1]),
+            ..Narrow::default()
+        },
+        Narrow {
+            run: Some(run(6)),
+            ..Narrow::default()
+        },
+        Narrow {
+            agent: Some(id(2, 9)),
+            ..Narrow::default()
+        },
+        Narrow {
+            session: Some(session(10)),
+            ..Narrow::default()
+        },
+        Narrow {
+            node: Some(id(5, 1)),
+            ..Narrow::default()
+        },
+        Narrow {
+            name: Some("name-2".to_owned()),
+            ..Narrow::default()
+        },
+        Narrow {
+            ended: Some(true),
+            ..Narrow::default()
+        },
+        Narrow {
+            ended: Some(false),
+            ..Narrow::default()
+        },
+        Narrow {
+            ended_since: Some(at(0, 3)),
+            ..Narrow::default()
+        },
+    ];
+    let mut filters = alone.to_vec();
+    for set in [&[0, 2][..], &[0, 1, 3], &[1, 2, 3, 9], &[]] {
+        filters.extend(alone.iter().map(|narrow| Narrow {
+            projects: projects(set),
+            ..narrow.clone()
+        }));
+    }
+    filters
+}
+
+/// Migration 3 indexes a store of version 2 that holds folded rows, once: the store migrates with
+/// a copy beside it, reads every row as before through each filter, and a second opening runs no
+/// migration.
+#[test]
+fn migration_3_indexes_the_rows_of_a_store_of_version_2_once() {
+    let home = Home::new("folded-indexes").expect("a home of the kit");
+    let rows_of = mark("build-1");
+    let mut before = open_with(&home, &schema::MIGRATIONS[..2])
+        .expect("the store of version 2 opens")
+        .store;
+    let groups = listed_groups(&before, rows_of, 30, 4);
+    before.fold(&groups).expect("the groups fold");
+    assert_eq!(number(&before, "PRAGMA user_version"), 2);
+    assert_eq!(indexes(&before).len(), 5, "version 2 has the five indexes");
+    let read = |store: &SqliteStore| -> Vec<Vec<Row>> {
+        filters()
+            .iter()
+            .map(|narrow| narrowed(store, &rows_of, narrow, Order::NewestFirst, 4))
+            .collect()
+    };
+    let held = read(&before);
+    assert!(held.iter().filter(|rows| !rows.is_empty()).count() > 30);
+    before.close().expect("the store closes");
+
+    let opened = open_with(&home, schema::MIGRATIONS).expect("the store migrates");
+    let migrated = opened.migrated.as_ref().expect("the file is migrated");
+    assert_eq!((migrated.from, migrated.to), (2, 3));
+    assert!(
+        migrated.copy.is_file(),
+        "the copy before the migration is there"
+    );
+    let store = opened.store;
+    assert_eq!(number(&store, "PRAGMA user_version"), 3);
+    assert_eq!(indexes(&store), INDEXES);
+    assert_eq!(read(&store), held, "the migration keeps every row");
+    store.close().expect("the store closes");
+
+    let again = open_with(&home, schema::MIGRATIONS).expect("the store opens again");
+    assert!(
+        again.migrated.is_none() && !again.made,
+        "the migration runs once"
+    );
+    assert_eq!(indexes(&again.store), INDEXES);
+    assert_eq!(read(&again.store), held);
+    again.store.close().expect("the store closes");
+}
+
+/// A set of several projects is read as the page of each project, merged: every filter, with each
+/// set, in each order and in pages of each size, reads on SQLite what the store in memory reads.
+#[test]
+fn a_page_over_a_set_of_projects_reads_what_the_store_in_memory_reads() {
+    let home = Home::new("folded-projects").expect("a home of the kit");
+    let mut store = open_with(&home, schema::MIGRATIONS)
+        .expect("the store opens")
+        .store;
+    let rows_of = mark("build-1");
+    let groups = listed_groups(&store, rows_of, 40, 4);
+    store.fold(&groups).expect("the groups fold");
+    let mut memory = MemoryFolds::default();
+    memory.fold(&groups).expect("the groups fold");
+    let mut read = 0;
+    for narrow in filters() {
+        for order in [Order::NewestFirst, Order::OldestFirst] {
+            let expected = narrowed(&memory, &rows_of, &narrow, order, 100);
+            read += expected.len();
+            for size in [1, 2, 3, 7, 100] {
+                assert_eq!(
+                    narrowed(&store, &rows_of, &narrow, order, size),
+                    expected,
+                    "{narrow:?} {order:?} in pages of {size}"
+                );
+            }
+        }
+    }
+    assert!(read > 400, "the filters read rows: {read}");
+    store.close().expect("the store closes");
+}
+
+/// What `EXPLAIN QUERY PLAN` says of a statement, one line for each step of its plan. The plan does
+/// not depend on the values bound, since no `ANALYZE` wrote statistics, so each parameter is bound
+/// to NULL.
+fn plan(connection: &rusqlite::Connection, sql: &str) -> Vec<String> {
+    let mut statement = connection
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    let nulls = vec![rusqlite::types::Null; statement.parameter_count()];
+    statement
+        .query_map(rusqlite::params_from_iter(nulls), |row| {
+            row.get::<_, String>(3)
+        })
+        .and_then(|rows| rows.collect())
+        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+}
+
+/// Each filter of a list over the rows reads the index of its column, from the place of the page
+/// in the order of the list and up to its limit, and never scans the table: a run, an agent, a
+/// session, a node, a name and one project each read their own index in order, a set of projects
+/// reads the index of each project (see the test above), the rows that ended at a time or after it
+/// are read as that range of the index of the end and then sorted, and a list with no filter, or
+/// with one that the rows of a family meet in turn, reads in the order of its list. The rows that
+/// have not ended hold NULL there, which no index of a filter holds, and are found in the order of
+/// the list. Two filters or more, as the lists of the API make them, read the index of the most
+/// selective of them: a session, an agent or a run reads its own index, whatever the order in which
+/// the indexes were made, and never the index of a node, a project or a name, which may hold every
+/// row of the family.
+#[test]
+fn each_filter_of_a_list_reads_the_index_of_its_column() {
+    use crate::log::fold::tests::id;
+    let home = Home::new("folded-plans").expect("a home of the kit");
+    let store = open_with(&home, schema::MIGRATIONS)
+        .expect("the store opens")
+        .store;
+    let rows_of = mark("build-1");
+    let one = |narrow: Narrow, index: &'static str, column: &'static str| (narrow, index, column);
+    let cases = [
+        one(Narrow::default(), "folded_rows_in_order", ""),
+        one(
+            Narrow {
+                projects: Some(BTreeSet::from([id(4, 1)])),
+                ..Narrow::default()
+            },
+            "folded_rows_by_project",
+            "project=?",
+        ),
+        one(
+            Narrow {
+                run: Some(run(1)),
+                ..Narrow::default()
+            },
+            "folded_rows_by_run",
+            "run=?",
+        ),
+        one(
+            Narrow {
+                agent: Some(id(2, 1)),
+                ..Narrow::default()
+            },
+            "folded_rows_by_agent",
+            "agent=?",
+        ),
+        one(
+            Narrow {
+                session: Some(session(1)),
+                ..Narrow::default()
+            },
+            "folded_rows_by_session",
+            "session=?",
+        ),
+        one(
+            Narrow {
+                node: Some(id(5, 1)),
+                ..Narrow::default()
+            },
+            "folded_rows_by_node",
+            "node=?",
+        ),
+        one(
+            Narrow {
+                name: Some("name-1".to_owned()),
+                ..Narrow::default()
+            },
+            "folded_rows_by_name",
+            "name=?",
+        ),
+        one(
+            Narrow {
+                ended_since: Some(at(0, 1)),
+                ..Narrow::default()
+            },
+            "folded_rows_by_end",
+            "ended>?",
+        ),
+        one(
+            Narrow {
+                ended: Some(true),
+                ..Narrow::default()
+            },
+            "folded_rows_in_order",
+            "",
+        ),
+        one(
+            Narrow {
+                ended: Some(false),
+                ..Narrow::default()
+            },
+            "folded_rows_in_order",
+            "",
+        ),
+        // Two filters or more, as the lists of the API make them: the runs by a set of projects, a
+        // name, an end and a time of the end; the agents by projects, a run and a name; the
+        // sessions by projects, a run, an agent and a node; the placements by projects, a run and
+        // a session. A session, an agent or a run reads its own index, and of the rest the index of
+        // the most selective column.
+        one(
+            Narrow {
+                projects: Some(BTreeSet::from([id(4, 1)])),
+                name: Some("name-1".to_owned()),
+                ..Narrow::default()
+            },
+            "folded_rows_by_name",
+            "name=?",
+        ),
+        one(
+            Narrow {
+                projects: Some(BTreeSet::from([id(4, 1)])),
+                ended: Some(true),
+                ..Narrow::default()
+            },
+            "folded_rows_by_project",
+            "project=?",
+        ),
+        one(
+            Narrow {
+                projects: Some(BTreeSet::from([id(4, 1)])),
+                ended: Some(false),
+                ..Narrow::default()
+            },
+            "folded_rows_by_project",
+            "project=?",
+        ),
+        one(
+            Narrow {
+                projects: Some(BTreeSet::from([id(4, 1)])),
+                ended_since: Some(at(0, 1)),
+                ..Narrow::default()
+            },
+            "folded_rows_by_end",
+            "ended>?",
+        ),
+        one(
+            Narrow {
+                name: Some("name-1".to_owned()),
+                ended: Some(true),
+                ..Narrow::default()
+            },
+            "folded_rows_by_name",
+            "name=?",
+        ),
+        one(
+            Narrow {
+                name: Some("name-1".to_owned()),
+                ended: Some(false),
+                ..Narrow::default()
+            },
+            "folded_rows_by_name",
+            "name=?",
+        ),
+        one(
+            Narrow {
+                name: Some("name-1".to_owned()),
+                ended_since: Some(at(0, 1)),
+                ..Narrow::default()
+            },
+            "folded_rows_by_end",
+            "ended>?",
+        ),
+        one(
+            Narrow {
+                ended: Some(true),
+                ended_since: Some(at(0, 1)),
+                ..Narrow::default()
+            },
+            "folded_rows_by_end",
+            "ended>?",
+        ),
+        one(
+            Narrow {
+                projects: Some(BTreeSet::from([id(4, 1)])),
+                name: Some("name-1".to_owned()),
+                ended: Some(true),
+                ended_since: Some(at(0, 1)),
+                ..Narrow::default()
+            },
+            "folded_rows_by_end",
+            "ended>?",
+        ),
+        one(
+            Narrow {
+                projects: Some(BTreeSet::from([id(4, 1)])),
+                run: Some(run(1)),
+                ..Narrow::default()
+            },
+            "folded_rows_by_run",
+            "run=?",
+        ),
+        one(
+            Narrow {
+                run: Some(run(1)),
+                name: Some("name-1".to_owned()),
+                ..Narrow::default()
+            },
+            "folded_rows_by_run",
+            "run=?",
+        ),
+        one(
+            Narrow {
+                projects: Some(BTreeSet::from([id(4, 1)])),
+                run: Some(run(1)),
+                name: Some("name-1".to_owned()),
+                ..Narrow::default()
+            },
+            "folded_rows_by_run",
+            "run=?",
+        ),
+        one(
+            Narrow {
+                projects: Some(BTreeSet::from([id(4, 1)])),
+                agent: Some(id(2, 1)),
+                ..Narrow::default()
+            },
+            "folded_rows_by_agent",
+            "agent=?",
+        ),
+        one(
+            Narrow {
+                projects: Some(BTreeSet::from([id(4, 1)])),
+                node: Some(id(5, 1)),
+                ..Narrow::default()
+            },
+            "folded_rows_by_project",
+            "project=?",
+        ),
+        one(
+            Narrow {
+                run: Some(run(1)),
+                agent: Some(id(2, 1)),
+                ..Narrow::default()
+            },
+            "folded_rows_by_agent",
+            "agent=?",
+        ),
+        one(
+            Narrow {
+                run: Some(run(1)),
+                node: Some(id(5, 1)),
+                ..Narrow::default()
+            },
+            "folded_rows_by_run",
+            "run=?",
+        ),
+        one(
+            Narrow {
+                agent: Some(id(2, 1)),
+                node: Some(id(5, 1)),
+                ..Narrow::default()
+            },
+            "folded_rows_by_agent",
+            "agent=?",
+        ),
+        one(
+            Narrow {
+                projects: Some(BTreeSet::from([id(4, 1)])),
+                run: Some(run(1)),
+                agent: Some(id(2, 1)),
+                node: Some(id(5, 1)),
+                ..Narrow::default()
+            },
+            "folded_rows_by_agent",
+            "agent=?",
+        ),
+        one(
+            Narrow {
+                projects: Some(BTreeSet::from([id(4, 1)])),
+                session: Some(session(1)),
+                ..Narrow::default()
+            },
+            "folded_rows_by_session",
+            "session=?",
+        ),
+        one(
+            Narrow {
+                run: Some(run(1)),
+                session: Some(session(1)),
+                ..Narrow::default()
+            },
+            "folded_rows_by_session",
+            "session=?",
+        ),
+        one(
+            Narrow {
+                projects: Some(BTreeSet::from([id(4, 1)])),
+                run: Some(run(1)),
+                session: Some(session(1)),
+                ..Narrow::default()
+            },
+            "folded_rows_by_session",
+            "session=?",
+        ),
+    ];
+    let limit = NonZeroUsize::new(100).expect("not zero");
+    let place = Place {
+        at: Some(at(0, 1)),
+        id: Uuid::from_bytes(*run(1).as_bytes()),
+    };
+    for again in [false, true] {
+        if again {
+            // The indexes of 0003 made again from the most selective column to the least, so that
+            // SQLite, which takes the index made last of two that it holds alike, would take the
+            // index of a node, a project, a name or an end: where a session, an agent or a run is
+            // given, the statement leaves it the one index that it can take.
+            let columns = ["session", "agent", "run", "end", "name", "project", "node"];
+            let made: Vec<String> = columns
+                .iter()
+                .map(|column| {
+                    store
+                        .connection
+                        .query_row(
+                            "SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = ?1",
+                            [format!("folded_rows_by_{column}")],
+                            |row| row.get(0),
+                        )
+                        .expect("the schema reads")
+                })
+                .collect();
+            for column in columns {
+                store
+                    .connection
+                    .execute_batch(&format!("DROP INDEX folded_rows_by_{column}"))
+                    .expect("the index drops");
+            }
+            for sql in &made {
+                store
+                    .connection
+                    .execute_batch(sql)
+                    .expect("the index is made");
+            }
+        }
+        for (narrow, index, column) in cases.iter().cloned() {
+            if again && narrow.run.is_none() && narrow.agent.is_none() && narrow.session.is_none() {
+                continue;
+            }
+            for order in [Order::NewestFirst, Order::OldestFirst] {
+                for after in [None, Some(place)] {
+                    let (sql, _) = statement(&rows_of, "runs", order, after, &narrow, limit);
+                    let steps = plan(&store.connection, &sql);
+                    let read = &steps[0];
+                    assert!(
+                        read.starts_with("SEARCH folded_rows USING ")
+                            && read.contains(&format!("INDEX {index} (mark=? AND family=?"))
+                            && read.contains(column),
+                        "{narrow:?} reads {index} by {column}: {steps:?}"
+                    );
+                    let sorted = index == "folded_rows_by_end";
+                    let then: Vec<String> = if sorted {
+                        vec!["USE TEMP B-TREE FOR ORDER BY".to_owned()]
+                    } else {
+                        Vec::new()
+                    };
+                    assert_eq!(
+                        steps[1..],
+                        then[..],
+                        "{narrow:?} {order:?} after {after:?}: {steps:?}"
+                    );
+                    if after.is_some() && !sorted {
+                        assert!(
+                            read.contains("(at,id)"),
+                            "{narrow:?} starts at the place of its page in the index: {steps:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
     store.close().expect("the store closes");
 }

@@ -1,11 +1,13 @@
-//! The folded rows on SQLite: the tables `folded_groups` and `folded_rows` of migration 0002, which
-//! the writer writes and every reader reads ([`FoldedWrite`], [`FoldedRead`], `crate::log::fold`).
+//! The folded rows on SQLite: the tables `folded_groups` and `folded_rows` of migration 0002, and
+//! the indexes of the filters of the lists of migration 0003, which the writer writes and every
+//! reader reads ([`FoldedWrite`], [`FoldedRead`], `crate::log::fold`).
 //!
 //! A write is one unit of the writer, in the job of the group that is open or in a group of its
 //! own, as a roll-up is: all of it is kept, or none. A read is one transaction of reading, on the
 //! writer's own view, a reader's connection or a pinned one.
 
 use core::num::{NonZeroU64, NonZeroUsize};
+use std::collections::BTreeSet;
 
 use hive_core::id::RunId;
 use hive_core::time::Timestamp;
@@ -117,7 +119,11 @@ fn blob(bytes: &[u8; 16]) -> Value {
     Value::Blob(bytes.to_vec())
 }
 
-/// [`FoldedRead::page`] on a connection.
+/// [`FoldedRead::page`] on a connection. A set of several projects is read as a page of each
+/// project, each through the index of the project in the order of the list (migration 0003), and
+/// the pages are merged in that order: one statement over the set would read every row of the
+/// family in order to find the rows of the set, or every row of the set to sort them. A row names
+/// one project, so the merge holds no row twice.
 fn page(
     connection: &Connection,
     mark: &Mark,
@@ -127,6 +133,45 @@ fn page(
     narrow: &Narrow,
     limit: NonZeroUsize,
 ) -> Result<Vec<Row>, StoreError> {
+    let Some(projects) = narrow.projects.as_ref().filter(|set| set.len() > 1) else {
+        let (sql, values) = statement(mark, family, order, after, narrow, limit);
+        return all(connection, &sql, params_from_iter(values), row_of);
+    };
+    let mut rows = Vec::new();
+    for project in projects {
+        let one = Narrow {
+            projects: Some(BTreeSet::from([*project])),
+            ..narrow.clone()
+        };
+        let (sql, values) = statement(mark, family, order, after, &one, limit);
+        rows.extend(all(connection, &sql, params_from_iter(values), row_of)?);
+    }
+    rows.sort_by_key(|row| row.place.key());
+    if order == Order::NewestFirst {
+        rows.reverse();
+    }
+    rows.truncate(limit.get());
+    Ok(rows)
+}
+
+/// The statement of a page and its values: the rows of a family under a mark that `narrow` holds,
+/// after a place in an order, at most `limit`. Each filter of a column is read through the index of
+/// that column where SQLite takes it (migration 0003). Where the rows must have ended at a time or
+/// after it, the place of the page is no term of an index (`+at`): the rows of that range of the
+/// index of the end are read and sorted, the rows that the filter keeps and no other, on every page
+/// alike, where a walk in the order of the list from the place would read every later row that
+/// ended before the time. Where a session, an agent or a run is given, the first of them in that
+/// order is the one column of the filter that an index may take, and every other is written as a
+/// term that no index takes (`+node`): SQLite, with no statistics of the rows, would otherwise
+/// hold the indexes of two columns alike and might walk every row of one node or one project.
+fn statement(
+    mark: &Mark,
+    family: &str,
+    order: Order,
+    after: Option<Place>,
+    narrow: &Narrow,
+    limit: NonZeroUsize,
+) -> (String, Vec<Value>) {
     let mut sql = format!("SELECT {COLUMNS} FROM folded_rows WHERE mark = ? AND family = ?");
     let mut values = vec![
         Value::Blob(mark.as_bytes().to_vec()),
@@ -138,13 +183,34 @@ fn page(
     };
     if let Some(after) = after {
         let (at, id) = after.key();
-        sql.push_str(&format!(" AND (at, id) {before} (?, ?)"));
+        let place = if narrow.ended_since.is_some() {
+            "(+at, +id)"
+        } else {
+            "(at, id)"
+        };
+        sql.push_str(&format!(" AND {place} {before} (?, ?)"));
         values.push(Value::Integer(at));
         values.push(blob(id.as_bytes()));
     }
+    let lead = if narrow.session.is_some() {
+        "session"
+    } else if narrow.agent.is_some() {
+        "agent"
+    } else if narrow.run.is_some() {
+        "run"
+    } else {
+        ""
+    };
+    let term = |column: &str| {
+        if lead.is_empty() || column == lead {
+            column.to_owned()
+        } else {
+            format!("+{column}")
+        }
+    };
     if let Some(projects) = &narrow.projects {
         let marks = vec!["?"; projects.len()].join(", ");
-        sql.push_str(&format!(" AND project IN ({marks})"));
+        sql.push_str(&format!(" AND {} IN ({marks})", term("project")));
         values.extend(projects.iter().map(|project| blob(project.as_bytes())));
     }
     let ids = [
@@ -155,27 +221,28 @@ fn page(
     ];
     for (column, id) in ids {
         if let Some(id) = id {
-            sql.push_str(&format!(" AND {column} = ?"));
+            sql.push_str(&format!(" AND {} = ?", term(column)));
             values.push(blob(id));
         }
     }
     if let Some(name) = &narrow.name {
-        sql.push_str(" AND name = ?");
+        sql.push_str(&format!(" AND {} = ?", term("name")));
         values.push(Value::Text(name.clone()));
     }
+    let ended = term("ended");
     match narrow.ended {
-        Some(true) => sql.push_str(" AND ended IS NOT NULL"),
-        Some(false) => sql.push_str(" AND ended IS NULL"),
+        Some(true) => sql.push_str(&format!(" AND {ended} IS NOT NULL")),
+        Some(false) => sql.push_str(&format!(" AND {ended} IS NULL")),
         None => {}
     }
     if let Some(since) = narrow.ended_since {
-        sql.push_str(" AND ended >= ?");
+        sql.push_str(&format!(" AND {ended} >= ?"));
         values.push(Value::Integer(since.unix_millis()));
     }
     let limit = i64::try_from(limit.get()).unwrap_or(i64::MAX);
     sql.push_str(&format!(" ORDER BY at {way}, id {way} LIMIT ?"));
     values.push(Value::Integer(limit));
-    all(connection, &sql, params_from_iter(values), row_of)
+    (sql, values)
 }
 
 /// [`FoldedRead::row`] on a connection.

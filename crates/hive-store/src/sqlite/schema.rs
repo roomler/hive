@@ -46,6 +46,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "folded",
         sql: include_str!("../../migrations/0002-folded.sql"),
     },
+    Migration {
+        version: 3,
+        name: "rows-indexes",
+        sql: include_str!("../../migrations/0003-rows-indexes.sql"),
+    },
 ];
 
 /// The version of the last migration of this build.
