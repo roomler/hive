@@ -475,6 +475,21 @@ impl<'connection> Writing<'connection> {
     }
 }
 
+/// The statements that remove a group under each mark under which it is folded, in order: its rows,
+/// then its row of each mark. The delete of its row has SQLite check that no row still names it,
+/// and both read the index of the rows of a group by the group and the mark (migration 0004), so
+/// neither walks the rows of other groups.
+const UNFOLD: [&str; 2] = [
+    ROWS_GONE_UNDER_EVERY_MARK,
+    "DELETE FROM folded_groups WHERE \"group\" = ?1",
+];
+
+/// The statements that remove a group under one mark, in order, as [`UNFOLD`].
+const UNFOLD_UNDER: [&str; 2] = [
+    ROWS_GONE,
+    "DELETE FROM folded_groups WHERE mark = ?1 AND \"group\" = ?2",
+];
+
 impl FoldedWrite for SqliteStore {
     fn fold(&mut self, folded: &[crate::log::fold::Folded]) -> Result<(), StoreError> {
         self.unit(core::convert::identity, |connection, _| {
@@ -490,10 +505,7 @@ impl FoldedWrite for SqliteStore {
             savepoint(connection, "unfold", |connection| {
                 for run in groups {
                     let run = run.as_bytes().as_slice();
-                    for sql in [
-                        ROWS_GONE_UNDER_EVERY_MARK,
-                        "DELETE FROM folded_groups WHERE \"group\" = ?1",
-                    ] {
+                    for sql in UNFOLD {
                         connection.execute(sql, [run]).map_err(StoreError::new)?;
                     }
                 }
@@ -508,10 +520,7 @@ impl FoldedWrite for SqliteStore {
                 let mark = mark.as_bytes().as_slice();
                 for run in groups {
                     let run = run.as_bytes().as_slice();
-                    for sql in [
-                        ROWS_GONE,
-                        "DELETE FROM folded_groups WHERE mark = ?1 AND \"group\" = ?2",
-                    ] {
+                    for sql in UNFOLD_UNDER {
                         connection
                             .execute(sql, params![mark, run])
                             .map_err(StoreError::new)?;

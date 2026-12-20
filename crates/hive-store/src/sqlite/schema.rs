@@ -51,6 +51,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "rows-indexes",
         sql: include_str!("../../migrations/0003-rows-indexes.sql"),
     },
+    Migration {
+        version: 4,
+        name: "rows-of-group",
+        sql: include_str!("../../migrations/0004-rows-of-group.sql"),
+    },
 ];
 
 /// The version of the last migration of this build.
