@@ -1,0 +1,632 @@
+//! The tests of the gate of a value: the use of a grant through the route, the start of the
+//! daemon's vault, each field of a change held to the book, and a file of the vault that another
+//! may read, on each system (decision T179). Every token and value is invented, and no assertion
+//! prints a token, a value or the words of a refusal.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError};
+
+use hive_core::event::secret::Delivery;
+use hive_core::id::{AgentId, NodeId, PersonId, ProjectId, RunId, SessionId};
+use hive_core::time::Timestamp;
+use hive_vault::folder::Files;
+use hive_vault::scope::{Line, Step, Tree, UseOf};
+use hive_vault::vault::VaultError;
+
+use super::{Folder, Joined, added, everywhere, handle};
+use crate::daemon::hub::Hub;
+use crate::daemon::hub::testing::hub_with;
+use crate::vault::files::HomeFiles;
+use crate::vault::serve::{Opened, SecretsServe};
+use crate::vault::{By, NotOpened, SETTINGS, open};
+
+/// The use of a session of a test on `node`, whose ids are made of `n`.
+fn session(node: NodeId, n: u8) -> UseOf {
+    let at = Timestamp::from_unix_millis(7).unwrap();
+    UseOf {
+        node,
+        tree: Tree {
+            run: Some(RunId::new(at, [n; 10])),
+            agent: Some(AgentId::new(at, [n.wrapping_add(1); 10])),
+            session: Some(SessionId::new(at, [n.wrapping_add(2); 10])),
+        },
+        line: Line(vec![Step {
+            project: ProjectId::new(at, [1; 10]),
+            sealed: false,
+            limit: None,
+        }]),
+        role: Some("builder".parse().unwrap()),
+        actor: None,
+    }
+}
+
+/// Whether `hay` holds `needle`, which is not empty.
+fn holds(hay: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && hay.windows(needle.len()).any(|window| window == needle)
+}
+
+/// Every file under `folder`, with what it holds.
+fn tree(folder: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            tree(&path, out);
+        } else if let Ok(bytes) = std::fs::read(&path) {
+            out.push((path, bytes));
+        }
+    }
+}
+
+/// Fails where `needle` is in the log, an answer, `more` or a file of the home, and names the
+/// place and never the needle.
+fn nowhere(joined: &Joined, what: &str, needle: &[u8], more: &[(&str, &[u8])]) {
+    let log = joined.texts().join("\n");
+    assert!(!holds(log.as_bytes(), needle), "the log holds {what}");
+    let answers = joined
+        .answers
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert!(!holds(&answers, needle), "an answer holds {what}");
+    for (place, bytes) in more {
+        assert!(!holds(bytes, needle), "{place} holds {what}");
+    }
+    let mut files = Vec::new();
+    tree(joined.home.folder(), &mut files);
+    assert!(!files.is_empty());
+    for (_, bytes) in files {
+        assert!(!holds(&bytes, needle), "a file of the home holds {what}");
+    }
+}
+
+/// The body of `secrets.use` with the token `token`.
+fn body(token: &str) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({ "grant": token })).unwrap()
+}
+
+/// The use route admits a live grant for a handle that it names and nothing else, writes nothing
+/// for a token of no grant, and says the token nowhere.
+#[test]
+fn the_use_route_admits_a_live_grant_alone_and_never_says_its_token() {
+    let joined = Joined::new("gate-use");
+    let key = added(&joined, "acme/key", Delivery::Helper, 0);
+    added(&joined, "acme/other", Delivery::Helper, 1);
+    added(&joined, "acme/env", Delivery::Environment, 2);
+    let vault = joined.vault();
+    let (grant, token) = vault
+        .grant(&session(joined.node, 7), std::slice::from_ref(&key))
+        .unwrap()
+        .after(|_| Ok::<(), ()>(()))
+        .unwrap()
+        .expect("a grant");
+    let text = token.expose(str::to_owned);
+    let to = |name: &str| format!("/v1/secrets/vault%3Aacme%2F{name}/use");
+    let mut words: Vec<u8> = Vec::new();
+
+    let admitted = joined.ask("POST", &to("key"), &body(&text), true);
+    assert_eq!(admitted.status, 202, "a live grant that names the handle");
+    let used = joined.events("secret.used");
+    assert_eq!(used.len(), 1);
+    assert!(used[0].get("actor").is_none_or(serde_json::Value::is_null));
+    assert_eq!(used[0]["data"]["handle"], "vault:acme/key");
+
+    let unnamed = joined.ask("POST", &to("other"), &body(&text), true);
+    assert_eq!(unnamed.status, 422, "a handle that the grant does not name");
+    let denied = joined.events("secret.denied");
+    assert_eq!(denied.len(), 1);
+    assert_eq!(denied[0]["data"]["reason"]["kind"], "grant_unnamed");
+
+    let none = joined.ask("POST", &to("none"), &body(&text), true);
+    assert_eq!(none.status, 422, "a handle that the book does not hold");
+    assert_eq!(joined.events("secret.denied").len(), 2);
+
+    let env = joined.ask("POST", &to("env"), &body(&text), true);
+    assert_eq!(env.status, 422, "a handle of the environment");
+
+    let (_, other) = vault
+        .grant(&session(joined.node, 40), &[handle("acme/other")])
+        .unwrap()
+        .after(|_| Ok::<(), ()>(()))
+        .unwrap()
+        .expect("a second grant");
+    let other = other.expose(str::to_owned);
+    let crossed = joined.ask("POST", &to("key"), &body(&other), true);
+    assert_eq!(crossed.status, 422, "the grant of another session");
+
+    vault.revoke(&grant).unwrap();
+    let revoked = joined.ask("POST", &to("key"), &body(&text), true);
+    assert_eq!(revoked.status, 422, "a revoked grant");
+    let denied = joined.events("secret.denied");
+    assert_eq!(
+        denied.last().unwrap()["data"]["reason"]["kind"],
+        "grant_revoked"
+    );
+    assert_eq!(
+        joined.events("secret.used").len(),
+        1,
+        "one use was admitted"
+    );
+    let written = joined.texts().len();
+
+    let planted = String::from_utf8(joined.canary.values()[3].clone()).unwrap();
+    let off = {
+        let mut off = text.clone();
+        let last = off.pop().unwrap();
+        off.push(if last == '0' { '1' } else { '0' });
+        off
+    };
+    for (case, sent) in [
+        ("a planted value as the token", planted.clone()),
+        ("the token one character off", off),
+        ("an empty token", String::new()),
+    ] {
+        let answer = joined.ask("POST", &to("key"), &body(&sent), true);
+        assert_eq!(answer.status, 422, "{case}");
+        words.extend_from_slice(&answer.body);
+    }
+    assert_eq!(
+        joined.texts().len(),
+        written,
+        "a token of no grant writes nothing"
+    );
+
+    for (case, sent) in [
+        ("the token alone", text.as_bytes().to_vec()),
+        (
+            "the token under another name",
+            serde_json::to_vec(&serde_json::json!({ "token": text })).unwrap(),
+        ),
+        ("a planted value alone", planted.as_bytes().to_vec()),
+    ] {
+        let answer = joined.ask("POST", &to("key"), &sent, true);
+        assert_eq!(answer.status, 400, "{case}");
+    }
+    let segment = joined.ask(
+        "POST",
+        &format!("/v1/secrets/{text}/use"),
+        &body(&text),
+        true,
+    );
+    assert_eq!(segment.status, 400, "the token as the segment");
+    let query = joined.ask("GET", &format!("/v1/secrets?grant={text}"), b"", false);
+    words.extend_from_slice(&query.body);
+    let header = {
+        let mut hubbed = joined.hubbed.lock().unwrap_or_else(PoisonError::into_inner);
+        let bearer = hubbed.token.clone();
+        hubbed.ask(
+            "POST",
+            &to("key"),
+            &bearer,
+            &[(hive_api::contract::command::COMMAND, text.as_str())],
+            &body(&text),
+        )
+    };
+    assert_eq!(header.status, 400, "the token as the id of the command");
+    words.extend_from_slice(&header.body);
+    let bearer = {
+        let mut hubbed = joined.hubbed.lock().unwrap_or_else(PoisonError::into_inner);
+        hubbed.ask(
+            "POST",
+            &to("key"),
+            &format!("Bearer {text}"),
+            &[(
+                hive_api::contract::command::COMMAND,
+                "019af463-8f9b-7001-8203-0405ffffffff",
+            )],
+            &body(&text),
+        )
+    };
+    assert_eq!(bearer.status, 401, "the token as the bearer");
+    words.extend_from_slice(&bearer.body);
+
+    nowhere(
+        &joined,
+        "the token",
+        text.as_bytes(),
+        &[("the words", &words)],
+    );
+    nowhere(&joined, "the second token", other.as_bytes(), &[]);
+    joined.no_value_anywhere(&[("the words", &words)]);
+}
+
+/// The daemon's vault opens as the book, without reading `vault.toml`, and ends every grant of a
+/// daemon before, so that its token admits nothing.
+#[test]
+fn the_daemon_opens_the_book_and_ends_every_grant_of_a_daemon_before() {
+    let joined = Joined::new("gate-start");
+    let key = added(&joined, "acme/key", Delivery::Helper, 0);
+    let (_, token) = joined
+        .vault()
+        .grant(&session(joined.node, 7), std::slice::from_ref(&key))
+        .unwrap()
+        .after(|_| Ok::<(), ()>(()))
+        .unwrap()
+        .expect("a grant");
+    let at = Timestamp::from_unix_millis(7).unwrap();
+    crate::daemon::ids::write_ids(
+        joined.home.folder(),
+        &hive_store::ingest::Home {
+            node: joined.node,
+            person: PersonId::new(at, [3; 10]),
+            unfiled: ProjectId::new(at, [4; 10]),
+        },
+    )
+    .unwrap();
+    // A vault.toml that names no store this build knows: the person's vault reads it and does
+    // not open, and the daemon's opens without reading it, so it asks for no store of the system.
+    HomeFiles
+        .write(
+            &joined.home.folder().join(SETTINGS),
+            b"system = \"keychain\"\n",
+        )
+        .unwrap();
+    assert!(matches!(
+        open(joined.home.folder(), By::Person),
+        Err(NotOpened::Settings(1))
+    ));
+    let grants = joined.home.folder().join("vault").join("grants");
+    assert_eq!(HomeFiles.list(&grants).unwrap().len(), 1);
+    assert!(
+        joined.book().admit(&token, &key).is_ok(),
+        "the grant admits before the start"
+    );
+    let opened = Opened::of(joined.home.folder());
+    let book = opened.vault().expect("the daemon's vault opens");
+    assert!(
+        HomeFiles.list(&grants).unwrap().is_empty(),
+        "every grant of a daemon before is gone"
+    );
+    assert!(matches!(book.admit(&token, &key), Err(VaultError::Grant)));
+    assert!(
+        book.helper(&key).is_err(),
+        "the daemon's vault reads no value"
+    );
+    joined.no_value_anywhere(&[]);
+}
+
+/// A daemon without a vault for its node answers 501, and one whose vault did not open refuses
+/// each route and writes nothing.
+#[test]
+fn a_daemon_without_its_vault_answers_no_route_and_writes_nothing() {
+    let mut hubbed = hub_with(31, |parts, _| Hub::new(parts));
+    hubbed
+        .hub
+        .serving_resource(Box::new(SecretsServe::default()));
+    let bearer = hubbed.token.clone();
+    let none = hubbed.ask("GET", "/v1/secrets", &bearer, &[], b"");
+    assert_eq!(none.status, 501, "no part for the node of the daemon");
+
+    let mut hubbed = hub_with(33, |parts, _| Hub::new(parts));
+    hubbed
+        .hub
+        .serving_resource(Box::new(SecretsServe::over(Arc::new(Opened::over(Err(
+            "an invented reason".to_owned(),
+        ))))));
+    let bearer = hubbed.token.clone();
+    let look = hubbed.ask("GET", "/v1/secrets", &bearer, &[], b"");
+    assert_eq!(look.status, 500);
+    let command = [(
+        hive_api::contract::command::COMMAND,
+        "019af463-8f9b-7001-8203-040500000001",
+    )];
+    let store = serde_json::to_vec(&serde_json::json!({
+        "handle": "vault:acme/key",
+        "backend": "system",
+        "delivery": "helper",
+        "scope": everywhere(),
+        "guard": "guarded",
+    }))
+    .unwrap();
+    let stored = hubbed.ask("POST", "/v1/secrets", &bearer, &command, &store);
+    assert_eq!(stored.status, 422);
+    let command = [(
+        hive_api::contract::command::COMMAND,
+        "019af463-8f9b-7001-8203-040500000002",
+    )];
+    let used = hubbed.ask(
+        "POST",
+        "/v1/secrets/vault%3Aacme%2Fkey/use",
+        &bearer,
+        &command,
+        &body("an-invented-token-0000"),
+    );
+    assert_eq!(used.status, 422);
+    assert!(!holds(&used.body, b"an-invented-token-0000"));
+    assert!(hubbed.texts().is_empty(), "nothing is written");
+}
+
+/// A `store` is refused where any one field is not the book's, and a `scope` where its scope is
+/// not the book's, each writing nothing.
+#[test]
+fn each_field_of_a_change_is_held_to_the_book() {
+    let joined = Joined::new("gate-fields");
+    let key = added(&joined, "acme/held", Delivery::Environment, 0);
+    let record = joined.book().record(&key).unwrap().unwrap();
+    let base = serde_json::json!({
+        "handle": record.handle,
+        "backend": record.backend,
+        "delivery": record.delivery,
+        "scope": record.scope,
+        "guard": record.guard,
+    });
+    assert_eq!(base["backend"], "system");
+    assert_eq!(base["delivery"], "environment");
+    assert_eq!(base["guard"], "guarded");
+    let narrow = serde_json::json!({
+        "projects": {"kind": "every"},
+        "roles": {"kind": "every"},
+        "nodes": {"kind": "only", "only": []},
+    });
+    for (field, value) in [
+        ("backend", serde_json::json!("file")),
+        ("delivery", serde_json::json!("helper")),
+        ("scope", narrow.clone()),
+        ("guard", serde_json::json!("too_short")),
+    ] {
+        let mut sent = base.clone();
+        sent[field] = value;
+        let answer = joined.ask(
+            "POST",
+            "/v1/secrets",
+            &serde_json::to_vec(&sent).unwrap(),
+            true,
+        );
+        assert_eq!(
+            answer.status, 422,
+            "a store whose {field} is not the book's"
+        );
+    }
+    let target = "/v1/secrets/vault%3Aacme%2Fheld/scope";
+    let scoped = joined.ask(
+        "POST",
+        target,
+        &serde_json::to_vec(&serde_json::json!({ "scope": narrow })).unwrap(),
+        true,
+    );
+    assert_eq!(scoped.status, 422, "a scope that is not the book's");
+    assert!(joined.texts().is_empty(), "each refusal wrote nothing");
+    let fits = joined.ask(
+        "POST",
+        "/v1/secrets",
+        &serde_json::to_vec(&base).unwrap(),
+        true,
+    );
+    assert_eq!(
+        fits.status, 202,
+        "the store of the record as the book holds it"
+    );
+    joined.no_value_anywhere(&[]);
+}
+
+/// What the files of a test of a read hold, which no words of a refusal may hold.
+const PLANTED: &[u8] = b"gate-planted-key-material-0000";
+
+/// Runs the command of `icacls` that the words of a refusal of `path` give, as given.
+#[cfg(windows)]
+fn run_the_fix(words: &str, path: &Path) {
+    let shown = path.display().to_string();
+    let lead = format!("icacls \"{shown}\" ");
+    let at = words
+        .find(&lead)
+        .expect("the words give the command of icacls");
+    let mut args = vec![shown];
+    args.extend(
+        words[at + lead.len()..]
+            .split_whitespace()
+            .map(str::to_owned),
+    );
+    let ran = std::process::Command::new("icacls")
+        .args(&args)
+        .output()
+        .expect("icacls runs");
+    assert!(ran.status.success(), "the command of the words ran");
+}
+
+/// On Windows each reader besides the owner and SYSTEM is refused, an ACE flagged inherited and
+/// one that a folder hands down among them, with words whose command makes the file readable by
+/// its owner again; an ACE that reads no data passes.
+#[cfg(windows)]
+#[test]
+fn on_windows_every_reader_besides_the_owner_and_system_is_refused() {
+    use crate::daemon::home::testing::acl;
+    let folder = Folder::new("gate-acl");
+    let files = HomeFiles;
+    files.folder(&folder.0).unwrap();
+    let user = acl::user_text();
+    let own = |more: &str| format!("D:P(A;;FA;;;{user})(A;;FA;;;SY){more}");
+    let refused: [(&str, String, &[&str]); 7] = [
+        (
+            "users-and-everyone",
+            own("(A;;FR;;;BU)(A;;FR;;;WD)"),
+            &["S-1-5-32-545", "S-1-1-0"],
+        ),
+        ("authenticated", own("(A;;GR;;;AU)"), &["S-1-5-11"]),
+        (
+            "administrators",
+            own("(A;;FR;;;S-1-5-32-544)"),
+            &["S-1-5-32-544"],
+        ),
+        ("data-alone", own("(A;;0x1;;;RD)"), &["S-1-5-32-555"]),
+        ("deny-first", own("(D;;FR;;;AN)(A;;FR;;;WD)"), &["S-1-1-0"]),
+        (
+            "inherited",
+            format!("D:AI(A;;FA;;;{user})(A;;FA;;;SY)(A;ID;FR;;;BU)"),
+            &["S-1-5-32-545"],
+        ),
+        ("null", "D:NO_ACCESS_CONTROL".to_owned(), &["everyone"]),
+    ];
+    for (case, sddl, named) in refused {
+        let path = folder.0.join(format!("{case}.txt"));
+        files.write(&path, PLANTED).unwrap();
+        acl::set_dacl(&path, &sddl);
+        let refusal = files.read(&path).expect_err(case);
+        assert_eq!(
+            refusal.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{case}"
+        );
+        let words = refusal.to_string();
+        let named_all = named.iter().all(|sid| words.contains(sid));
+        assert!(
+            named_all && words.contains(&path.display().to_string()),
+            "{case}: who and where"
+        );
+        assert!(
+            !holds(words.as_bytes(), PLANTED),
+            "{case}: the words hold the file"
+        );
+        run_the_fix(&words, &path);
+        assert_eq!(
+            files.read(&path).expect(case),
+            PLANTED,
+            "{case}: read after the fix"
+        );
+    }
+    // A folder that hands an ACE of Users down, and a file made in it as the system makes it.
+    let below = folder.0.join("handed");
+    std::fs::create_dir(&below).unwrap();
+    acl::set_dacl(
+        &below,
+        &format!("D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FR;;;BU)"),
+    );
+    let path = below.join("key.txt");
+    std::fs::write(&path, PLANTED).unwrap();
+    let inherited =
+        |(flags, _, sid): &(u8, u32, String)| flags & 0x10 != 0 && sid == "S-1-5-32-545";
+    assert!(
+        acl::dacl_of(&path).aces.iter().any(inherited),
+        "an inherited ACE of Users"
+    );
+    let refusal = files.read(&path).expect_err("an inherited ACE of Users");
+    assert_eq!(refusal.kind(), std::io::ErrorKind::PermissionDenied);
+    let words = refusal.to_string();
+    assert!(words.contains("S-1-5-32-545"), "the words name the Users");
+    run_the_fix(&words, &path);
+    assert_eq!(files.read(&path).expect("read after the fix"), PLANTED);
+    // An ACE that reads no data, or that applies only to what is made in a folder, passes.
+    for (case, more) in [
+        ("inherit-only", "(A;OIIO;FR;;;WD)"),
+        ("attributes", "(A;;0x80;;;WD)"),
+        ("read-control", "(A;;RC;;;WD)"),
+        ("execute", "(A;;0x20;;;WD)"),
+    ] {
+        let path = folder.0.join(format!("{case}.txt"));
+        files.write(&path, PLANTED).unwrap();
+        acl::set_dacl(&path, &own(more));
+        assert_eq!(files.read(&path).expect(case), PLANTED, "{case}");
+    }
+}
+
+/// On Linux and macOS each mode that gives the group or others a bit is refused, with words whose
+/// `chmod` makes the file readable again; a link to a private file, a FIFO and a folder are
+/// refused.
+#[cfg(unix)]
+#[test]
+fn on_unix_modes_links_and_other_files_are_refused() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let folder = Folder::new("gate-modes");
+    let files = HomeFiles;
+    files.folder(&folder.0).unwrap();
+    for mode in [
+        0o644, 0o640, 0o604, 0o620, 0o602, 0o610, 0o601, 0o660, 0o606,
+    ] {
+        let path = folder.0.join(format!("m{mode:o}.txt"));
+        files.write(&path, PLANTED).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        let refusal = files.read(&path).expect_err("a mode of others");
+        assert_eq!(
+            refusal.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{mode:o}"
+        );
+        let words = refusal.to_string();
+        let fix = format!("chmod 600 \"{}\"", path.display());
+        assert!(words.contains(&fix), "{mode:o}: the words give the chmod");
+        assert!(
+            !holds(words.as_bytes(), PLANTED),
+            "{mode:o}: the words hold the file"
+        );
+        let fixed = std::process::Command::new("chmod")
+            .arg("600")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(fixed.success());
+        assert_eq!(
+            files.read(&path).unwrap(),
+            PLANTED,
+            "{mode:o}: read after the fix"
+        );
+    }
+    for mode in [0o600, 0o400, 0o700] {
+        let path = folder.0.join(format!("own{mode:o}.txt"));
+        files.write(&path, PLANTED).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(files.read(&path).unwrap(), PLANTED, "{mode:o}");
+    }
+    let fifo = folder.0.join("fifo.txt");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        files.read(&fifo).expect_err("a FIFO").kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    let inner = folder.0.join("inner.txt");
+    std::fs::create_dir(&inner).unwrap();
+    std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        files.read(&inner).expect_err("a folder").kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+}
+
+/// On macOS an entry of the access list that lets another read a file of mode 0600 refuses it,
+/// one that the folder hands down as well, with words whose `chmod -N` makes it readable again;
+/// an entry that denies passes.
+#[cfg(target_os = "macos")]
+#[test]
+fn on_macos_an_access_list_that_lets_another_read_is_refused() {
+    let folder = Folder::new("gate-access-list");
+    let files = HomeFiles;
+    files.folder(&folder.0).unwrap();
+    let chmod = |args: &[&str], path: &Path| {
+        let ran = std::process::Command::new("chmod")
+            .args(args)
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(ran.success(), "chmod {}", args.join(" "));
+    };
+    let path = folder.0.join("key.txt");
+    files.write(&path, PLANTED).unwrap();
+    chmod(&["+a", "everyone deny delete"], &path);
+    assert_eq!(files.read(&path).unwrap(), PLANTED, "an entry that denies");
+    chmod(&["+a", "everyone allow read"], &path);
+    let refusal = files
+        .read(&path)
+        .expect_err("an entry that lets everyone read");
+    assert_eq!(refusal.kind(), std::io::ErrorKind::PermissionDenied);
+    let words = refusal.to_string();
+    let fix = format!("chmod -N \"{}\"", path.display());
+    assert!(words.contains(&fix), "the words give the chmod");
+    assert!(!holds(words.as_bytes(), PLANTED), "the words hold the file");
+    chmod(&["-N"], &path);
+    assert_eq!(files.read(&path).unwrap(), PLANTED, "read after the fix");
+
+    let below = folder.0.join("handed");
+    files.folder(&below).unwrap();
+    chmod(&["+a", "everyone allow read,file_inherit"], &below);
+    let path = below.join("key.txt");
+    files.write(&path, PLANTED).unwrap();
+    let refusal = files
+        .read(&path)
+        .expect_err("an entry that the folder hands down");
+    assert_eq!(refusal.kind(), std::io::ErrorKind::PermissionDenied);
+}

@@ -46,8 +46,9 @@
 //! prints were taken under another key, or where a guarded value of the node has no prints, and
 //! the sanitizer then holds back every text, as it does whenever the matcher cannot run, until
 //! [`Vault::check`] has made the prints again. The daemon is to make its matcher again from the
-//! files after each command of `secrets` that it takes, before it delivers; that part is later
-//! work of this block, in `b29-join`.
+//! files after each command of `secrets` that it takes, before it delivers, and to treat any error
+//! of [`Vault::matcher`] as closed; in this build the daemon delivers no value and makes no
+//! matcher, and that part comes with the delivery at the start of a session that it launches.
 
 use std::io;
 use std::path::PathBuf;
@@ -688,9 +689,10 @@ impl Vault {
     /// with its tree. A grant that is gone already is no error. Where the revoked grant cannot be
     /// written, its file is removed before the error is given, so that the grant admits no use.
     /// Where the remove fails as well, the error is the remove's and the grant still admits, until
-    /// the daemon starts again and removes every grant ([`Vault::revoke_all`]). Nothing outside
-    /// the vault calls this yet: the daemon's part, which says the error and has the launcher end
-    /// the session whose grant it could not revoke, is later work of this block, in `b29-join`.
+    /// the daemon starts again and removes every grant ([`Vault::revoke_all`]), which the part of
+    /// the vault in the daemon does at its start. Nothing outside the vault calls this yet: the
+    /// caller is the end of a session that the daemon launched, which says the error and ends the
+    /// session whose grant it could not revoke, and comes with that launch.
     pub fn revoke(&self, grant: &GrantId) -> Result<(), VaultError> {
         let path = self.grant_file(grant);
         let bytes = match self.files.read(&path) {

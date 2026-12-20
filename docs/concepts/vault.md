@@ -45,6 +45,10 @@ sequenceDiagram
 
 Brokered connections are the goal for databases and remote shells. Environment delivery is the pragmatic start, for tools that only read a variable.
 
+## How a value is stored
+
+The vault uses the store of the system that is the person's own. A file `vault.toml` in the home with the one line `system = "none"` says that the node has none, and every value then goes into the encrypted file of the vault, under the key in `key.txt` of the vault's folder. The vault reads no file of its own that anyone but its owner may read, and SYSTEM on Windows: a `key.txt`, or a file of a value, that another may read is refused unread, with words that name the file and how to make it its owner's alone.
+
 ## Scope and audit
 
 A handle has a scope: which [projects](project.md), [roles](agent.md) and [nodes](node-and-landscape.md) may use it. A scope that names a project covers the projects below it. A [sealed project](project.md#sealed-projects) inherits no handles and is granted its own by name. Every use is an [event](event.md). Reading a production credential can also require a person's yes, as a [needs-you item](needs-you.md) of the kind `handle`, which only the person answers. The item's answer is the decision: the use or the denial that follows names the item.
