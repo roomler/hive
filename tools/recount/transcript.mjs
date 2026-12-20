@@ -20,10 +20,14 @@
 //   `cache_creation` by lifetime, `ephemeral_5m_input_tokens` and `ephemeral_1h_input_tokens`. Where
 //   `cache_creation` is missing, `cache_creation_input_tokens` are writes of five minutes. Where both
 //   are there and do not agree, the split by lifetime is taken and `splitDiffers` is set.
-// - Uses: each count of `server_tool_use`, by its name, such as `web_search_requests`. A count that
-//   the harness gave as null is a use that nobody counted: the request is `usesUnreported`, and its
-//   cost is unknown, as the page says. So is a `server_tool_use` that is null as a whole. One that is
-//   neither an object nor null, such as an array, is counted as `badUses` and not read.
+// - Uses: each count of `server_tool_use`, by its name, such as `web_search_requests`. The Messages
+//   API documents `server_tool_use` as an object or null: given as `null` as a whole, it reads as
+//   absent, a request that used no server tool, priced without a fee of a search or a fetch and not
+//   set aside. A count inside it that the harness gave as null is not left out: the object names a
+//   unit of use and gives no number for it, a use that nobody counted. The request is
+//   `usesUnreported`, and its cost is unknown, as the page says: no known cost rests on uses that
+//   nobody counted. A `server_tool_use` that is neither an object nor null, such as an array, is
+//   counted as `badUses` and not read.
 // - Conditions: each field of the usage whose name the price table knows, with its text. The
 //   Messages API documents three of them as a text or null: `inference_geo`, `service_tier` and
 //   `speed`. Given as `null`, such a field reads as absent, the default setting, and its request is
@@ -32,8 +36,8 @@
 //   taken for a condition that is absent.
 // - Of the other fields that the API documents as nullable, `cache_creation_input_tokens` and
 //   `cache_read_input_tokens` given as `null` read as 0, and `cache_creation` given as `null` reads
-//   as absent, as the writes say. A `server_tool_use` given as `null` is the one that does not read
-//   as absent, as the uses say.
+//   as absent, as the writes say, and `server_tool_use` given as `null` reads as absent, as the uses
+//   say.
 // - `iterations`, where a line has them, are summed by class and held against the usage. A request
 //   where the two differ is counted as `iterationsDiffer`, and the usage is taken.
 // - Every other `type`, and an assistant line without usage, is counted by its type and not read.
@@ -169,7 +173,8 @@ function usageOf(usage, conditionNames) {
 
   /** @type {Record<string, number>} */
   const uses = {};
-  let usesUnreported = usage.server_tool_use === null;
+  // A `server_tool_use` given as null is one left out: no uses, all of them counted.
+  let usesUnreported = false;
   if (isObject(usage.server_tool_use)) {
     for (const [unit, value] of Object.entries(usage.server_tool_use)) {
       if (value === null) {
