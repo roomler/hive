@@ -796,6 +796,116 @@ fn a_fold_writes_group_by_group_and_a_refused_write_blocks_no_other() {
     }
 }
 
+/// A fold of the groups that the caller gives (`Followers::fold_given`) folds those alone, in
+/// their order, each in a write of its own, and leaves every other group that ended standing for a
+/// later call; a call that gives no group folds nothing and is still the end of a fold, as a fold
+/// where nothing ended is; a group given again once it folded is refused, and its rows stay those
+/// first written; and the groups that `Followers::fold` folds are those that it finds
+/// ended, as given.
+#[test]
+fn a_fold_of_given_groups_folds_those_alone() {
+    let clock = SimulatedClock::new(Timestamp::MIN);
+    let mut store = MemoryStore::new(StoreId::new(
+        draw(&clock, &SeededEntropy::new(2)).expect("a seeded draw"),
+    ));
+    store
+        .append(play_of_three())
+        .expect("the store in memory appends");
+    let mut followers = followers(true);
+    followers
+        .catch_up(&store.reader())
+        .expect("the projections catch up");
+    let mut folding = folding();
+    let ended = followers.ended(folding.before_at(at(2, 12)));
+    let runs: Vec<RunId> = ended.iter().map(|group| group.run).collect();
+    assert_eq!(runs, [run(1), run(2), run(4)], "three groups ended");
+    let mut writes = Writes {
+        rows: MemoryFolds::default(),
+        fails: Some(usize::MAX),
+        groups: Vec::new(),
+    };
+    let mut given = |followers: &mut Followers, folding: &mut Folding, hour, groups| {
+        followers
+            .fold_given(
+                &SimulatedClock::new(at(2, hour)),
+                folding,
+                (&mark("build-1"), &store.reader()),
+                &mut writes,
+                groups,
+                answers,
+            )
+            .expect("the fold of given groups")
+    };
+    let folds = given(
+        &mut followers,
+        &mut folding,
+        12,
+        vec![ended[2].clone(), ended[0].clone()],
+    );
+    assert_eq!(
+        folds.folded,
+        [run(4), run(1)],
+        "the groups given fold, in their order"
+    );
+    assert!(folds.failed.is_empty(), "none fails");
+    for (n, stands) in [(1, false), (2, true), (4, false)] {
+        assert_eq!(holds(&followers, n), stands, "run {n}");
+    }
+    assert_eq!(folding.last(), Some(at(2, 12)), "the call is a fold");
+    let none = given(&mut followers, &mut folding, 13, Vec::new());
+    assert!(
+        none.folded.is_empty() && none.failed.is_empty(),
+        "no group given, none folds"
+    );
+    assert!(holds(&followers, 2), "the group not given stands");
+    assert_eq!(
+        folding.last(),
+        Some(at(2, 13)),
+        "a call with no group is a fold too"
+    );
+    // A group given again once it folded stands in no projection: it is refused, and its rows
+    // stay those first written.
+    let again = given(&mut followers, &mut folding, 13, vec![ended[0].clone()]);
+    assert!(
+        again.folded.is_empty(),
+        "a group that folded does not fold again"
+    );
+    assert_eq!(
+        (again.failed.iter())
+            .map(|(run, _)| *run)
+            .collect::<Vec<_>>(),
+        [run(1)],
+        "it is refused"
+    );
+    drop(given);
+    let row = (writes.rows)
+        .row(&mark("build-1"), "runs", &Key::Run(run(1)).text())
+        .expect("the row reads")
+        .expect("the folded group has its row");
+    assert!(
+        row.data
+            .as_deref()
+            .is_some_and(|data| data.starts_with("Some(")),
+        "the row of the group is the one first written: {row:?}"
+    );
+    let rest = followers
+        .fold(
+            &SimulatedClock::new(at(2, 14)),
+            &mut folding,
+            &mark("build-1"),
+            &store.reader(),
+            &mut writes,
+            answers,
+        )
+        .expect("the fold of the rest");
+    assert_eq!(
+        rest.folded,
+        [run(2)],
+        "the fold finds the group left, as given"
+    );
+    assert_eq!(writes.groups, [1, 1, 1], "one group to a write");
+}
+
 #[test]
 fn projections_that_part_nothing_fold_nothing() {
     let clock = SimulatedClock::new(Timestamp::MIN);
