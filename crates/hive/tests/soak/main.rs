@@ -22,6 +22,18 @@
 //! hooks kept are bounded by [`KEPT_ONE_IN`] and not by the trend: a week keeps none, so the median
 //! of their nights is 0, and the trend would fail a night that kept a single hook.
 //!
+//! The week ends [`LEAD_MS`], a day and an hour, before the daemon's present
+//! (`hive_testkit::nightly::week`, The clock of the week): the test asks the daemon for the time of
+//! its clock ([`present`]), since a real daemon closes a run and folds a group by its own clock, and
+//! a week stamped past it would close and fold nothing. Every group of the week is then past the
+//! hold of a fold when it is posted, the close of its run an hour after its end among it, so each
+//! day of the week holds alike, and the rule of a leak compares like with like. After the play, and
+//! before any route is asked, the test holds that the daemon closed the runs of the first sessions
+//! of the week that ended, at the time that the rule of the run tree names, and that each close, the
+//! latest end of its group, lies more than the hold of a fold before the daemon's present
+//! (`docs/concepts/storage.md`, A group folds), so that what the fold keeps level is what the week
+//! measures. The fold's hold itself is held by the tests of the fold, on the clock of the kit.
+//!
 //! The day of the week at scale 1 runs on every change, so that the soak cannot rot between two
 //! nights: the same play, one day long, asserts the answers, the sessions and the queries. Beside
 //! it, the play and the judgement of a week run against stand-ins for the daemon ([`Mode`]): one
@@ -41,6 +53,7 @@ use hive::daemon::sources::pause;
 use hive::daemon::spool;
 use hive::daemon::stamp::{STAMP, Stamp};
 use hive_core::time::Timestamp;
+use hive_store::projections::tree::CLOSE_AFTER_MS;
 use hive_testkit::nightly::budget::{Measure, Spread, Unit};
 use hive_testkit::nightly::usage::{self, Usage};
 use hive_testkit::nightly::week::{self, DAY, STEPS, Week};
@@ -109,6 +122,29 @@ const WEEK_MOST: Duration = Duration::from_secs(7 * 24 * 3600);
 /// The name of the harness in the route of a hook and in the spool.
 const HARNESS: &str = "claude-code";
 
+/// The route whose answer tells the daemon's present: every page of the API names the time of the
+/// daemon's clock at which it was made (`at`), and a page of one event is made apart from the
+/// views, so it answers at once at any scale.
+const PRESENT: &str = "/v1/events?limit=1";
+
+/// The hold of a fold: a group folds once a day has passed by the daemon's clock since its end
+/// (`docs/concepts/storage.md`, What stands).
+const HOLD_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// How far before the daemon's present the week ends: the hold of a fold and the hour after which
+/// a quiet run closes (`CLOSE_AFTER_MS`), so that the group of every session of the week, its close
+/// among its ends, is past the hold when it is posted.
+const LEAD_MS: i64 = HOLD_MS + 60 * 60 * 1000;
+
+/// How many sessions of the first day of the week the test follows to the close of their runs.
+const PROBES: usize = 3;
+
+/// The most that the test waits for the runs of its probes to close: the daemon closes runs on a
+/// tick of its own, once a minute of the real clock (`hive::daemon::listen::CLOSE_EVERY`), so
+/// that a week played in less than a minute waits for the first tick. It bounds a failure alone:
+/// at the scale of the night the runs of the first day closed days of the week before its end.
+const CLOSE_WAIT: Duration = Duration::from_secs(300);
+
 /// What the soak plays into: the daemon, or the stand-in of a test of the soak itself.
 trait Under: Server {
     /// The process whose resident memory and handles are measured.
@@ -119,11 +155,21 @@ trait Under: Server {
     fn drain(&self) {
         drained(self.home());
     }
+
+    /// What fails of the closes of the runs of `week` by the clock of what the week was played
+    /// into ([`closed`]): nothing for a stand-in, which holds no clock and closes no run.
+    fn closes(&self, _week: Week) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 impl Under for Daemon {
     fn process(&self) -> u32 {
         self.pid()
+    }
+
+    fn closes(&self, week: Week) -> Vec<String> {
+        closed(self, week)
     }
 }
 
@@ -252,6 +298,257 @@ fn stamp_of(hook: &week::Hook) -> Stamp {
         at: Timestamp::from_unix_millis(hook.at_ms).expect("a time of the week"),
         seed: hook.seed,
     }
+}
+
+/// The daemon's present, in unix milliseconds: the time of its clock at its answer to [`PRESENT`].
+/// The test reads no clock of the system: the daemon reads its own, and names the time.
+fn present(daemon: &impl Server) -> i64 {
+    let mut kept = Kept::open(daemon.address(), &daemon.token());
+    let (status, body) = kept
+        .get(PRESENT)
+        .unwrap_or_else(|why| panic!("GET {PRESENT}: {why}"));
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let page: Value = serde_json::from_slice(&body).expect("a page of events");
+    page["at"]
+        .as_str()
+        .and_then(|at| at.parse::<Timestamp>().ok())
+        .unwrap_or_else(|| panic!("a page names the time at which it was made: {page}"))
+        .unix_millis()
+}
+
+/// The week at `scale` that ends [`LEAD_MS`], a day and an hour, before the daemon's present, so
+/// that the daemon closes its runs and folds its groups at its ticks (`week.rs`, The clock of the
+/// week), and every group of every day is past the hold of a fold when it is posted.
+fn week_of(daemon: &impl Server, scale: u32) -> Week {
+    let present = present(daemon);
+    let week = Week::at(scale).ending_at(present - LEAD_MS);
+    println!(
+        "the week at scale {scale} ends a day and an hour before the daemon's present, {}",
+        Timestamp::from_unix_millis(present).expect("a present")
+    );
+    week
+}
+
+/// A session of the week whose run the test follows to its close: one that names no session but
+/// its own and ends.
+struct Probe {
+    /// The harness's id of the session.
+    id: String,
+    /// The step that played it.
+    step: u32,
+    /// The time of its `SessionEnd`, in unix milliseconds.
+    ended_ms: i64,
+}
+
+impl Probe {
+    /// The first sessions of the first day of `week` that name no session but their own and that
+    /// fire a `SessionEnd`, at most [`PROBES`], in the order in which they were played.
+    fn of(week: Week) -> Vec<Self> {
+        let mut probes = Vec::new();
+        for step in 0..DAY {
+            let hooks = week.step(step);
+            for session in 0..week.scale {
+                let id = Week::session_of(step, session);
+                let own: Vec<(Value, i64)> = hooks
+                    .iter()
+                    .filter(|hook| hook.session == session)
+                    .map(|hook| {
+                        let input: Value =
+                            serde_json::from_str(&hook.input).expect("a hook is JSON");
+                        (input, hook.at_ms)
+                    })
+                    .collect();
+                let alone = own
+                    .iter()
+                    .all(|(input, _)| input["session_id"] == id.as_str());
+                let ended = own
+                    .iter()
+                    .filter(|(input, _)| input["hook_event_name"] == "SessionEnd")
+                    .map(|(_, at)| *at)
+                    .max();
+                if let (true, Some(ended_ms)) = (alone, ended) {
+                    probes.push(Self { id, step, ended_ms });
+                    if probes.len() == PROBES {
+                        return probes;
+                    }
+                }
+            }
+        }
+        probes
+    }
+
+    /// The name that the ingest gives the run that it opens around the session, where no run of
+    /// its project holds it yet: `session-` and the first eight letters and digits of the harness's
+    /// id, in lower case (`hive_store::ingest`). A session of another project may hold the same
+    /// name, so the test finds the run of the probe among them by the time at which it started.
+    fn run_name(&self) -> String {
+        let short: String = self
+            .id
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .take(8)
+            .collect();
+        format!("session-{short}")
+    }
+}
+
+/// What the log of the daemon holds of the runs of the probes of `week` once it has closed them:
+/// what fails of the close by its clock and of the end of each group before the hold of a fold.
+///
+/// The closes are read from the log (`GET /v1/events`), which the daemon pages apart from its
+/// views, from its start and by run, and never by kind, which reads the whole log for a page. They
+/// are not read from the list of runs, whose time the soak judges as a route of its own: a slow
+/// list of runs fails the week once, as a slow route. The runs close on a tick of the daemon, so
+/// the test asks again, over a new connection where an ask gives no answer, until each run has
+/// closed or [`CLOSE_WAIT`] has passed.
+fn closed(daemon: &impl Server, week: Week) -> Vec<String> {
+    let probes = Probe::of(week);
+    if probes.is_empty() {
+        return vec!["the first day of the week holds a session that ends alone".to_owned()];
+    }
+    let waited = Deadline::after(CLOSE_WAIT);
+    let mut kept = Kept::open(daemon.address(), &daemon.token());
+    let mut ask = |target: &str| -> Option<Value> {
+        match kept.get(target) {
+            Ok((200, body)) => Some(serde_json::from_slice(&body).expect("a page of events")),
+            Ok((status, body)) => {
+                panic!("GET {target}: {status} {}", String::from_utf8_lossy(&body))
+            }
+            Err(why) => {
+                println!("GET {target} gave no answer, asked again: {why}");
+                kept = Kept::open(daemon.address(), &daemon.token());
+                None
+            }
+        }
+    };
+    let mut present = None;
+    // The run that the ingest opened around each probe: the one of its name that started in the
+    // step of the probe, among the first events of the log. A narrowing by kind reads the whole log
+    // for a page, so the test reads the log from its start, and stops once it has passed the steps
+    // of the probes and those that the connections may post ahead of them.
+    let past = probes
+        .iter()
+        .map(|probe| week.step_from_ms(probe.step + 1))
+        .max()
+        .unwrap_or_default()
+        + i64::try_from(AHEAD + 1).expect("a few steps") * week::STEP_MS;
+    let mut runs: Vec<Option<String>> = probes.iter().map(|_| None).collect();
+    let mut target = "/v1/events?limit=1000".to_owned();
+    while runs.iter().any(Option::is_none) && !waited.passed() {
+        let Some(page) = ask(&target) else {
+            pause(Duration::from_millis(500));
+            continue;
+        };
+        let items = page["items"].as_array().expect("the items of a page");
+        for item in items {
+            let event = &item["event"];
+            for (probe, run) in probes.iter().zip(runs.iter_mut()) {
+                let from = week.step_from_ms(probe.step);
+                if run.is_none()
+                    && event["kind"] == "run.started"
+                    && event["data"]["name"] == probe.run_name().as_str()
+                    && millis(&event["at"])
+                        .is_some_and(|at| (from..from + week::STEP_MS).contains(&at))
+                {
+                    *run = event["run"].as_str().map(str::to_owned);
+                }
+            }
+        }
+        let passed = items
+            .last()
+            .and_then(|item| millis(&item["event"]["at"]))
+            .is_some_and(|at| at >= past);
+        match page["next"].as_str() {
+            Some(next) if !passed => target = format!("/v1/events?limit=1000&after={next}"),
+            _ => break,
+        }
+    }
+    // The end of each of those runs, once the daemon has written it.
+    let mut ends: Vec<Option<Value>> = probes.iter().map(|_| None).collect();
+    while !waited.passed() {
+        for (run, end) in runs.iter().zip(ends.iter_mut()) {
+            if let Some(run) = run
+                && end.is_none()
+                && let Some(page) = ask(&format!("/v1/events?run={run}&limit=1000"))
+            {
+                // The events of one run are read through the index of the store.
+                present = millis(&page["at"]).or(present);
+                *end = page["items"]
+                    .as_array()
+                    .and_then(|items| {
+                        items
+                            .iter()
+                            .rev()
+                            .find(|item| item["event"]["kind"] == "run.ended")
+                    })
+                    .map(|item| item["event"].clone());
+            }
+        }
+        if runs
+            .iter()
+            .zip(&ends)
+            .all(|(run, end)| run.is_none() || end.is_some())
+        {
+            break;
+        }
+        pause(Duration::from_millis(500));
+    }
+    let present = present.unwrap_or(i64::MIN);
+    let close_after = i64::try_from(CLOSE_AFTER_MS).expect("an hour");
+    let mut failures = Vec::new();
+    for ((probe, run), end) in probes.iter().zip(&runs).zip(&ends) {
+        let Some(run) = run else {
+            failures.push(format!(
+                "the log names the start of the run {} of the session {} within {CLOSE_WAIT:?}",
+                probe.run_name(),
+                probe.id
+            ));
+            continue;
+        };
+        let Some(end) = end else {
+            failures.push(format!(
+                "the daemon closes the run {run} of the session {} within {CLOSE_WAIT:?}, by its clock",
+                probe.id
+            ));
+            continue;
+        };
+        // The rule of the run tree closes the run an hour after the last end of its sessions. The
+        // close is then the latest end of its group, from which the hold of a fold runs
+        // (`docs/concepts/storage.md`, A group).
+        let at = millis(&end["at"]);
+        let quiet = at.map(|at| at - close_after);
+        let as_the_rule = end["data"]["outcome"] == "closed"
+            && end["actor"].is_null()
+            && quiet.is_some_and(|quiet| quiet >= probe.ended_ms)
+            && at.is_some_and(|at| at <= present);
+        if !as_the_rule {
+            failures.push(format!(
+                "the run {run} of the session {} is closed an hour after the last end of its sessions, before the daemon's present {present}: {end}",
+                probe.id
+            ));
+        }
+        if !at.is_some_and(|at| at < present - HOLD_MS) {
+            failures.push(format!(
+                "the group of the session {}, closed with its run, ended more than the hold of a fold before the daemon's present {present}: {end}",
+                probe.id
+            ));
+        }
+    }
+    println!(
+        "the runs of {} sessions of the first day closed by the daemon's clock, their groups past the hold of a fold: {}",
+        probes.len(),
+        failures.is_empty()
+    );
+    failures
+}
+
+/// The unix milliseconds of a time of an answer, or `None` where the answer names none.
+fn millis(value: &Value) -> Option<i64> {
+    value
+        .as_str()
+        .and_then(|at| at.parse::<Timestamp>().ok())
+        .map(Timestamp::unix_millis)
 }
 
 /// What one connection did with the hooks of one step.
@@ -628,8 +925,9 @@ fn answered(hooks: usize, kept: usize) -> Option<String> {
 
 /// Plays the steps `0..steps` of `week` into the daemon, asks each route `asks` times, and gives
 /// what fails of what holds on every machine, each found in turn, with `print` for each measure.
-/// The measures of the play, and the rule of a leak, come before any route is asked, so that a
-/// route that does not answer takes neither from the trend.
+/// The measures of the play, the rule of a leak and the closes of the runs come before any route
+/// is asked, so that a route that does not answer takes none of them: at the scale of the night the
+/// list of runs held the daemon for minutes after the ask that it did not answer.
 fn judged(
     daemon: &impl Under,
     week: Week,
@@ -685,6 +983,7 @@ fn judged(
             held.events
         ));
     }
+    failures.extend(daemon.closes(week));
     let queries = asked(daemon, asks);
     for query in &queries {
         for measure in query.spread.measures(BUDGET, query.name) {
@@ -710,9 +1009,9 @@ fn judged(
 #[test]
 #[ignore = "every night: a busy simulated week through a real daemon, at the scale of HIVE_SOAK_SCALE"]
 fn a_busy_week_through_a_real_daemon_stays_level() {
-    let week = Week::at(week::scale());
     let daemon = Daemon::start(Path::new(HIVE), START)
         .unwrap_or_else(|why| panic!("the daemon does not start: {why}"));
+    let week = week_of(&daemon, week::scale());
     let mut failures = judged(&daemon, week, STEPS, ASKS, &mut Measure::print);
     failures.extend(stopped(daemon));
     assert!(
@@ -727,8 +1026,16 @@ fn a_busy_week_through_a_real_daemon_stays_level() {
 fn a_day_of_the_week_at_scale_one_is_answered() {
     let daemon = Daemon::start(Path::new(HIVE), START)
         .unwrap_or_else(|why| panic!("the daemon does not start: {why}"));
-    let played = play(&daemon, Week::at(1), DAY, &mut Measure::print);
+    let week = week_of(&daemon, 1);
+    let played = play(&daemon, week, DAY, &mut Measure::print);
     assert_eq!(played.days.len(), 1, "a day is measured once");
+    // The week ends a day and an hour before the daemon's present: the close of its last run,
+    // an hour after the end of its sessions, lies a hold of a fold before that present.
+    assert!(
+        week.ends_ms() + i64::try_from(CLOSE_AFTER_MS).expect("an hour")
+            <= present(&daemon) - HOLD_MS,
+        "the week ends a day and an hour before the daemon's present, so every close of it is past the hold of a fold"
+    );
     assert_eq!(answered(played.hooks, played.kept), None);
     let held = checked(&daemon, &played);
     assert!(
