@@ -135,6 +135,7 @@ fn a_file_changed_below_what_was_read_is_read_again() {
 fn a_line_longer_than_a_part_is_a_part_of_its_own_and_a_line_too_long_is_passed() {
     let bounds = Bounds {
         part: 8,
+        lines: usize::MAX,
         line: 24,
         head: 4,
     };
@@ -203,6 +204,7 @@ impl Files for Counted {
 fn an_unended_line_is_scanned_on_from_where_the_last_look_stopped() {
     let bounds = Bounds {
         part: 1024,
+        lines: usize::MAX,
         line: 4096,
         head: 16,
     };
@@ -327,6 +329,7 @@ fn a_file_replaced_at_the_same_length_is_read_again() {
 /// part and than a line.
 const SMALL: Bounds = Bounds {
     part: 16,
+    lines: 2,
     line: 40,
     head: 8,
 };
@@ -424,10 +427,10 @@ fn look_once(
                 prop_assert!(from == 0 || before[from - 1] == b'\n');
                 if passed == 0 {
                     prop_assert_eq!(&bytes[..], span, "a part is the bytes after what was read");
+                    let lines = bytes.iter().filter(|&&byte| byte == b'\n').count();
                     prop_assert!(
-                        bytes.len() <= SMALL.part
-                            || (bytes.len() <= SMALL.line
-                                && bytes.iter().filter(|&&byte| byte == b'\n').count() == 1),
+                        (bytes.len() <= SMALL.part && lines <= SMALL.lines)
+                            || (bytes.len() <= SMALL.line && lines == 1),
                         "a part is at most a part of lines, or one line"
                     );
                 } else {
@@ -1227,6 +1230,7 @@ fn command_look(
 fn the_command_scans_an_unended_line_on_from_where_its_last_look_stopped() {
     let bounds = Bounds {
         part: 1024,
+        lines: usize::MAX,
         line: 4096,
         head: 16,
     };
@@ -1368,6 +1372,22 @@ fn a_file_cut_is_read_again_with_the_resume_of_the_adapter() {
 struct Adapted<'a> {
     cx: Cx<'a>,
     batches: Vec<(Vec<Event>, Option<serde_json::Value>)>,
+    /// The bytes and the lines of each part of lines that it kept.
+    parts: Vec<(usize, usize)>,
+    /// Whether it refuses a part of lines and takes a progress alone, as the keeper of a daemon
+    /// that stops does.
+    stopping: bool,
+}
+
+impl<'a> Adapted<'a> {
+    fn new(cx: Cx<'a>) -> Self {
+        Self {
+            cx,
+            batches: Vec::new(),
+            parts: Vec::new(),
+            stopping: false,
+        }
+    }
 }
 
 impl Keep for Adapted<'_> {
@@ -1381,6 +1401,9 @@ impl Keep for Adapted<'_> {
     }
 
     fn take(&mut self, part: Part<'_>, progress: Progressing) -> io::Result<Observed> {
+        if self.stopping && !part.bytes.is_empty() {
+            return Err(io::Error::other("the daemon stops"));
+        }
         let source = Source::TranscriptImport;
         let input = match part.resume {
             Some(resume) => Input::resumed(&source, part.bytes, resume),
@@ -1393,6 +1416,10 @@ impl Keep for Adapted<'_> {
         let body = std::thread::scope(|scope| scope.spawn(move || progress(given)).join())
             .map_err(|_| io::Error::other("the progress of the part was not made"))?;
         self.batches.push((observed.events.clone(), body));
+        if !part.bytes.is_empty() {
+            let lines = part.bytes.iter().filter(|&&byte| byte == b'\n').count();
+            self.parts.push((part.bytes.len(), lines));
+        }
         Ok(observed)
     }
 }
@@ -1451,10 +1478,7 @@ fn the_recorded_transcript_imports_in_parts_and_across_a_stop_as_in_one_pass() {
     assert!(folders::add(home.folder(), "claude-code", &projects).unwrap());
     let clock = SimulatedClock::new(at);
     let entropy = SeededEntropy::new(7);
-    let mut kept = Adapted {
-        cx: Cx::new(node, &clock, &entropy, &Nothing),
-        batches: Vec::new(),
-    };
+    let mut kept = Adapted::new(Cx::new(node, &clock, &entropy, &Nothing));
     let mut importer = Importer::claude_code(home.folder(), &mut kept).unwrap();
     let thirds = [recorded.len() / 3, recorded.len() * 2 / 3, recorded.len()];
     let mut written = 0;
@@ -1523,6 +1547,204 @@ fn one_reading(recorded: &[u8], at: Timestamp, node: NodeId) -> Vec<Event> {
         .events
 }
 
+/// A dense history, a request on each line, of the session of the first recorded transcript: its
+/// first six lines, which start the session and its first turn, then a line of a request of its
+/// own for each of `requests`, and the line of the request at `long` made longer than a part of
+/// lines may be. The bytes of the transcript and its session.
+fn dense(requests: usize, long: Option<usize>) -> (Vec<u8>, String) {
+    let recorded = recording(&["first-session", "transcript.jsonl"]);
+    let session = session_of(&recorded);
+    let lines: Vec<&[u8]> = recorded.split_inclusive(|&byte| byte == b'\n').collect();
+    let request = std::str::from_utf8(lines[39]).unwrap();
+    let named: serde_json::Value = serde_json::from_str(request).unwrap();
+    let id = named["requestId"].as_str().unwrap();
+    let mut bytes: Vec<u8> = lines[..6].concat();
+    for n in 0..requests {
+        let mut line = request.replace(id, &format!("req_dense_{n:06}"));
+        if long == Some(n) {
+            let thinking = format!(r#""thinking":"{}""#, "x".repeat(follow::PART_MOST));
+            line = line.replacen(r#""thinking":"""#, &thinking, 1);
+        }
+        bytes.extend_from_slice(line.as_bytes());
+    }
+    (bytes, session)
+}
+
+/// Imports `bytes` as the transcript of `session` through `kept`, a tick at a time until a tick
+/// takes no part, and gives the importer.
+fn imported_through(
+    home: &Home,
+    session: &str,
+    bytes: &[u8],
+    kept: &mut Adapted<'_>,
+    importer: Option<Importer>,
+) -> Importer {
+    let projects = home.folder().join("projects");
+    let path = projects.join("p-one").join(format!("{session}.jsonl"));
+    if importer.is_none() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        assert!(folders::add(home.folder(), "claude-code", &projects).unwrap());
+    }
+    let mut importer =
+        importer.unwrap_or_else(|| Importer::claude_code(home.folder(), kept).unwrap());
+    for _ in 0..64 {
+        if importer.tick(kept).parts == 0 {
+            return importer;
+        }
+    }
+    panic!(
+        "the import of {} bytes did not end within 64 ticks",
+        bytes.len()
+    );
+}
+
+/// The events of every batch that `kept` took, in their order.
+fn events_of(kept: &Adapted<'_>) -> Vec<Event> {
+    kept.batches
+        .iter()
+        .flat_map(|(events, _)| events.iter().cloned())
+        .collect()
+}
+
+/// A dense history is taken in parts none of which is over the cap of a part, of lines and of
+/// bytes, and the log holds the events of one reading of the whole file: the same events, in the
+/// same order, under the same ids.
+#[test]
+fn a_dense_history_is_taken_in_parts_none_over_the_cap_as_in_one_reading() {
+    let requests = 3 * follow::PART_LINES_MOST + 5;
+    let (bytes, session) = dense(requests, None);
+    let at = Timestamp::from_unix_millis(1_893_456_000_000).unwrap();
+    let node = NodeId::new(at, [7; RANDOM_BYTES]);
+    let one_pass = one_reading(&bytes, at, node);
+    let home = Home::new("import-dense").unwrap();
+    let clock = SimulatedClock::new(at);
+    let entropy = SeededEntropy::new(7);
+    let mut kept = Adapted::new(Cx::new(node, &clock, &entropy, &Nothing));
+    let importer = imported_through(&home, &session, &bytes, &mut kept, None);
+    let lines = requests + 6;
+    assert!(
+        kept.parts.len() >= lines.div_ceil(follow::PART_LINES_MOST),
+        "{lines} lines come in parts of at most {} lines: {:?}",
+        follow::PART_LINES_MOST,
+        kept.parts
+    );
+    assert!(
+        kept.parts
+            .iter()
+            .all(|&(length, lines)| length <= follow::PART_MOST
+                && (1..=follow::PART_LINES_MOST).contains(&lines)),
+        "no part is over the cap: {:?}",
+        kept.parts
+    );
+    let imported = events_of(&kept);
+    assert_eq!(imported.len(), one_pass.len());
+    assert!(
+        imported == one_pass,
+        "the parts give the events of one reading"
+    );
+    let progress = &importer.progressed().0[&session];
+    assert_eq!(
+        (progress.followed.read, progress.lines),
+        (bytes.len() as u64, lines as u64)
+    );
+}
+
+/// A line longer than the cap of bytes of a part is a part of its own, never split, and the lines
+/// around it come in parts within the cap.
+#[test]
+fn a_line_over_the_cap_is_a_part_of_its_own() {
+    let requests = 2 * follow::PART_LINES_MOST;
+    let (bytes, session) = dense(requests, Some(follow::PART_LINES_MOST / 2));
+    let at = Timestamp::from_unix_millis(1_893_456_000_000).unwrap();
+    let node = NodeId::new(at, [7; RANDOM_BYTES]);
+    let one_pass = one_reading(&bytes, at, node);
+    let home = Home::new("import-dense-long").unwrap();
+    let clock = SimulatedClock::new(at);
+    let entropy = SeededEntropy::new(7);
+    let mut kept = Adapted::new(Cx::new(node, &clock, &entropy, &Nothing));
+    imported_through(&home, &session, &bytes, &mut kept, None);
+    let over: Vec<_> = kept
+        .parts
+        .iter()
+        .filter(|&&(length, _)| length > follow::PART_MOST)
+        .collect();
+    assert_eq!(over.len(), 1, "one part is over the cap: {:?}", kept.parts);
+    assert_eq!(over[0].1, 1, "the part over the cap is the one long line");
+    assert!(
+        kept.parts
+            .iter()
+            .all(|&(length, lines)| length > follow::PART_MOST || lines <= follow::PART_LINES_MOST),
+        "every other part is within the cap: {:?}",
+        kept.parts
+    );
+    assert!(
+        events_of(&kept) == one_pass,
+        "the parts give the events of one reading"
+    );
+}
+
+/// A stop between two parts of a dense history keeps the progress of the last part kept, and the
+/// next start reads on from the line after its last: nothing is lost and nothing comes twice.
+#[test]
+fn a_stop_between_parts_resumes_with_nothing_lost_or_doubled() {
+    let requests = 4 * follow::PART_LINES_MOST;
+    let (bytes, session) = dense(requests, None);
+    let at = Timestamp::from_unix_millis(1_893_456_000_000).unwrap();
+    let node = NodeId::new(at, [7; RANDOM_BYTES]);
+    let one_pass = one_reading(&bytes, at, node);
+    let home = Home::new("import-dense-stop").unwrap();
+    let projects = home.folder().join("projects");
+    let path = projects.join("p-one").join(format!("{session}.jsonl"));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    assert!(folders::add(home.folder(), "claude-code", &projects).unwrap());
+    let clock = SimulatedClock::new(at);
+    let entropy = SeededEntropy::new(7);
+    let mut kept = Adapted::new(Cx::new(node, &clock, &entropy, &Nothing));
+    let mut importer = Importer::claude_code(home.folder(), &mut kept).unwrap();
+    // The first two parts are kept, then the daemon stops: its keeper refuses the next part and
+    // takes the progress that waits alone.
+    let first: Vec<u8> = {
+        let ends: Vec<usize> = bytes
+            .iter()
+            .enumerate()
+            .filter(|(_, byte)| **byte == b'\n')
+            .map(|(at, _)| at + 1)
+            .collect();
+        bytes[..ends[2 * follow::PART_LINES_MOST - 1]].to_vec()
+    };
+    std::fs::write(&path, &first).unwrap();
+    importer.tick(&mut kept);
+    assert_eq!(kept.parts.len(), 2, "two parts: {:?}", kept.parts);
+    std::fs::write(&path, &bytes).unwrap();
+    kept.stopping = true;
+    assert_eq!(
+        importer.tick(&mut kept).parts,
+        0,
+        "a stopping keeper keeps no part"
+    );
+    assert!(importer.stop(&mut kept).said.is_empty());
+    kept.stopping = false;
+    let kept_before: usize = kept.parts.iter().map(|&(length, _)| length).sum();
+    let started = Importer::claude_code(home.folder(), &mut kept).unwrap();
+    assert_eq!(
+        started.progressed().0[&session].followed.read,
+        kept_before as u64,
+        "the progress names the line after the last of the last part kept"
+    );
+    let importer = imported_through(&home, &session, &bytes, &mut kept, Some(started));
+    let imported = events_of(&kept);
+    assert_eq!(imported.len(), one_pass.len(), "nothing lost or doubled");
+    assert!(
+        imported == one_pass,
+        "the parts across the stop give the events of one reading"
+    );
+    assert_eq!(
+        importer.progressed().0[&session].followed.read,
+        bytes.len() as u64
+    );
+}
+
 /// D23. A daemon that ends with no stop, as in a crash, reads again at its start the parts of
 /// which the log holds no progress: every part that wrote an event of a made id carried its
 /// progress, so the parts read again write only events of keyed ids, which the store holds once.
@@ -1540,10 +1762,7 @@ fn a_crash_reads_again_only_events_of_keyed_ids() {
     assert!(folders::add(home.folder(), "claude-code", &projects).unwrap());
     let clock = SimulatedClock::new(at);
     let entropy = SeededEntropy::new(7);
-    let mut kept = Adapted {
-        cx: Cx::new(node, &clock, &entropy, &Nothing),
-        batches: Vec::new(),
-    };
+    let mut kept = Adapted::new(Cx::new(node, &clock, &entropy, &Nothing));
     let mut importer = Importer::claude_code(home.folder(), &mut kept).unwrap();
     // The transcript grows by a line at each tick, and the daemon ends with no stop every forty
     // lines, and after each tick that wrote a mode, whose event has a made id.
@@ -1619,10 +1838,7 @@ fn a_file_whose_lines_name_another_session_is_passed_over() {
     assert!(folders::add(home.folder(), "claude-code", &projects).unwrap());
     let clock = SimulatedClock::new(at);
     let entropy = SeededEntropy::new(7);
-    let mut kept = Adapted {
-        cx: Cx::new(node, &clock, &entropy, &Nothing),
-        batches: Vec::new(),
-    };
+    let mut kept = Adapted::new(Cx::new(node, &clock, &entropy, &Nothing));
     let mut importer = Importer::claude_code(home.folder(), &mut kept).unwrap();
     let mut said = Vec::new();
     loop {

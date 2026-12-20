@@ -480,6 +480,7 @@ mod check_tests {
     fn the_check_reads_a_file_in_parts_with_a_bound_on_a_line() {
         let bounds = Bounds {
             part: 16,
+            lines: usize::MAX,
             line: 300,
             head: 16,
         };
@@ -505,6 +506,7 @@ mod check_tests {
             };
             let wide = Bounds {
                 part,
+                lines: usize::MAX,
                 line: 4096,
                 head: 1,
             };

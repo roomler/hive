@@ -7,8 +7,9 @@
 //! by its path, and each folder under it on the handle that lists it. Every listed folder is walked
 //! before any transcript is read. Then it reads each transcript that it found, once in the tick:
 //!
-//! - what was appended in whole lines goes to the adapter as one part, with the resume of the part
-//!   before, and the events that the adapter gives are appended in one batch ([`Keep::take`]);
+//! - what was appended in whole lines goes to the adapter in parts, each within the caps of a part
+//!   ([`follow`], The size of a part), with the resume of the part before, and the events that the
+//!   adapter gives for a part are appended in one batch ([`Keep::take`]);
 //! - a file that was cut or replaced is read again from its start, with the resume that the
 //!   adapter gives for that ([`Importer::start`]), so that its keyed events come again under their
 //!   ids and no event with a made id comes twice;
@@ -157,8 +158,11 @@ use super::progress::{KIND, Progress, Progressed};
 use super::walk::{self, Found, Judge, Looked, Refused, Walked, What};
 use crate::daemon::sources::Deadline;
 
-/// The most parts of one file that one tick reads.
-pub const PARTS_MOST: usize = 16;
+/// The most parts of one file that one tick reads. A part is small, at most
+/// [`follow::PART_LINES_MOST`] lines (the module doc of [`follow`], The size of a part), so a tick
+/// reads many, each a batch of its own: about as many lines of the densest history, a request on
+/// each line, as 16 parts of [`follow::PART_MOST`] bytes held.
+pub const PARTS_MOST: usize = 170;
 
 /// How often the importer looks at the transcripts of its folders. Telemetry carries the figures
 /// of a session as they come, and the import fills in what they do not hold, so a look every five
