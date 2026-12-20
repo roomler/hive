@@ -13,9 +13,18 @@
 //! - [`install`]: the list of the user's folder and of what the system holds for the user, setup
 //!   from the archive, `hive doctor --json` green, the web UI served, setup again changing
 //!   nothing, undo with `--remove-home`, and the lists again, equal.
+//! - [`sample`]: the twelve hours of `ep-7` written into a home by the store of this checkout,
+//!   where `HIVE_SAMPLE_OUT` names the folder: the database that the check of the upgrade of the
+//!   release after this one starts from.
+//! - [`upgrade`]: the release before set up over the sample and this release over it, under a
+//!   prefix and a home of the check, where `HIVE_UPGRADE_SAMPLE` names the sample: setup, the
+//!   doctor, the events and the views of `ep-7` after the upgrade, and the release before refusing
+//!   a database of a newer schema.
 
 mod files;
 mod install;
+mod sample;
+mod upgrade;
 
 /// The variable that names the archive under test, and lets these tests change the user's own
 /// settings.

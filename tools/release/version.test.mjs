@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { DEV, before, checked, of, parse, stamp, tagOfRun } from "./version.mjs";
+import { DEV, before, checked, of, parse, releasedOf, stamp, tagOfRun } from "./version.mjs";
 
 test("parses a release and a candidate tag", () => {
   assert.deepEqual(parse("v0.1.0"), { version: "0.1.0", candidate: false });
@@ -33,8 +33,8 @@ test("the tag before skips higher tags and counts candidates", () => {
   assert.equal(before([], "v0.1.0-rc.1"), "");
   assert.equal(before(tags, null), "v0.10.0");
   assert.throws(() => before(tags, "v0.1"), /is no tag of a release/);
-  assert.deepEqual(of("v0.1.0-rc.2", tags), { version: "0.1.0-rc.2", candidate: true, before: "v0.1.0-rc.1" });
-  assert.deepEqual(of(null, tags), { version: DEV, candidate: false, before: "v0.10.0" });
+  assert.deepEqual(of("v0.1.0-rc.2", tags), { version: "0.1.0-rc.2", candidate: true, before: "v0.1.0-rc.1", from: "" });
+  assert.deepEqual(of(null, tags), { version: DEV, candidate: false, before: "v0.10.0", from: "" });
   // The run names its tag only where its ref is a tag.
   assert.equal(tagOfRun({ GITHUB_REF_TYPE: "tag", GITHUB_REF_NAME: "v0.1.0" }), "v0.1.0");
   assert.equal(tagOfRun({ GITHUB_REF_TYPE: "branch", GITHUB_REF_NAME: "main" }), null);
@@ -139,18 +139,31 @@ const checkout = (t) => {
   return { root, run };
 };
 
+test("the upgrade starts from the highest tag below that has a published release", () => {
+  // rc.1 has a release; rc.2 failed in its run and has none; rc.3 upgrades from rc.1.
+  const tags = ["v0.1.0-rc.1", "v0.1.0-rc.2", "v0.1.0-rc.3"];
+  assert.deepEqual(of("v0.1.0-rc.2", tags, []), { version: "0.1.0-rc.2", candidate: true, before: "v0.1.0-rc.1", from: "" });
+  assert.deepEqual(of("v0.1.0-rc.3", tags, ["v0.1.0-rc.1"]), { version: "0.1.0-rc.3", candidate: true, before: "v0.1.0-rc.2", from: "v0.1.0-rc.1" });
+  // A release of a higher tag, or of this one, is no release to start from.
+  assert.equal(of("v0.1.0-rc.3", tags, ["v0.1.0-rc.1", "v0.1.0-rc.3", "v0.2.0"]).from, "v0.1.0-rc.1");
+  assert.equal(of(null, tags, ["v0.1.0-rc.1"]).from, "v0.1.0-rc.1");
+  assert.deepEqual(releasedOf({ RELEASED_TAGS: "v0.1.0-rc.1\r\n\n v0.1.0 \n" }), ["v0.1.0-rc.1", "v0.1.0"]);
+  assert.deepEqual(releasedOf({}), []);
+});
+
 test("the command writes the version, the candidate and the tag before into the output of the step", (t) => {
   const { root, run } = checkout(t);
   const output = path.join(root, "output.txt");
-  const want = "version=0.2.0-rc.1\ncandidate=true\nbefore=v0.1.0\n";
-  // The tag of the run, as the release workflow calls it with no word.
-  const ran = run([], { GITHUB_REF_TYPE: "tag", GITHUB_REF_NAME: "v0.2.0-rc.1", GITHUB_OUTPUT: output });
+  const want = "version=0.2.0-rc.1\ncandidate=true\nbefore=v0.1.0\nfrom=v0.1.0-rc.1\n";
+  // The tag of the run, as the release workflow calls it with no word, where only rc.1 has a
+  // published release.
+  const ran = run([], { GITHUB_REF_TYPE: "tag", GITHUB_REF_NAME: "v0.2.0-rc.1", GITHUB_OUTPUT: output, RELEASED_TAGS: "v0.1.0-rc.1\n" });
   assert.equal(ran.status, 0, ran.stderr);
   assert.equal(ran.stdout, want);
   assert.equal(fs.readFileSync(output, "utf8"), want);
   // A tag given as a word, and a run without a tag, which is a build of the checkout.
-  assert.equal(run(["v0.1.0"]).stdout, "version=0.1.0\ncandidate=false\nbefore=v0.1.0-rc.1\n");
-  assert.equal(run([], { GITHUB_REF_TYPE: "branch", GITHUB_REF_NAME: "main" }).stdout, `version=${DEV}\ncandidate=false\nbefore=v0.1.0\n`);
+  assert.equal(run(["v0.1.0"]).stdout, "version=0.1.0\ncandidate=false\nbefore=v0.1.0-rc.1\nfrom=\n");
+  assert.equal(run([], { GITHUB_REF_TYPE: "branch", GITHUB_REF_NAME: "main" }).stdout, `version=${DEV}\ncandidate=false\nbefore=v0.1.0\nfrom=\n`);
 });
 
 test("the command refuses words that it does not take, and a tag that is no tag of a release", (t) => {

@@ -648,7 +648,7 @@ fn shown(bytes: Option<&[u8]>) -> String {
 }
 
 /// The outcome of a run of setup, where it ended with 0 and every step was done.
-fn outcome(output: &Output) -> Result<Outcome, String> {
+pub(super) fn outcome(output: &Output) -> Result<Outcome, String> {
     let outcome: Outcome = serde_json::from_slice(&output.stdout)
         .map_err(|error| format!("the outcome does not read ({error}): {}", said(output)))?;
     if !output.status.success() || !outcome.done() {
@@ -668,7 +668,7 @@ fn steps_of(outcome: &Outcome) -> String {
 }
 
 /// What a program said, for a failure.
-fn said(output: &Output) -> String {
+pub(super) fn said(output: &Output) -> String {
     format!(
         "{}; stdout: {}; stderr: {}",
         output.status,

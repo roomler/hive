@@ -204,3 +204,14 @@ release-sums folder="dist":
 release-check $HIVE_RELEASE_CHECK:
     cargo build --locked -p hive-testkit --bin hive-fake-harness
     cargo test --locked -p hive --test release -- --test-threads=1
+
+# Write the sample of the upgrade check, the twelve hours of ep-7, into a folder as a home, through the store of this
+# checkout. The job sample of the release runs it from the checkout of the tag before.
+release-sample $HIVE_SAMPLE_OUT:
+    cargo test --locked -p hive --test release -- sample:: --test-threads=1
+
+# Check the upgrade from the release before, each a full path: the archive of this release, the archive of the release
+# before and the sample that its store wrote. Each install lies under a prefix and a home of the check.
+release-upgrade $HIVE_RELEASE_CHECK $HIVE_UPGRADE_BEFORE $HIVE_UPGRADE_SAMPLE:
+    cargo build --locked -p hive-testkit --bin hive-fake-harness
+    cargo test --locked -p hive --test release -- upgrade:: --test-threads=1
