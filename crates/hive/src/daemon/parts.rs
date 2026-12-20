@@ -5,20 +5,21 @@
 //! block whose crate serves a resource gives one function that answers the routes of that resource
 //! ([`Serve`]). The daemon names each in [`parts`] and [`serves`], one line for each. It starts the
 //! parts at its start, in the order of the list, and stops them at its stop in the reverse order.
-//! No crate serves a resource in phase 1, so [`serves`] is empty. The hub answers a route of a
-//! resource that the server of phase 1 does not serve (`hive_api::server::SERVES`) through the
-//! `Serve` that names it, and a route that no `Serve` names `501 not_built`, as before. A
+//! [`serves`] is empty until a block adds its line. The hub answers a route of a resource that the
+//! server of phase 1 does not serve (`hive_api::server::SERVES`) through the `Serve` that names it,
+//! and a route that no `Serve` names `501 not_built`, as before. A
 //! `Serve` is given the state of the daemon and the actor of the request, and answers whole or
 //! with a command that runs on the writer of the store and is answered `202` once it is kept
 //! (`served.rs`). A part is given at its start the writer of the store, the clock of the daemon,
-//! the port of the daemon and its log ([`With`]). The block that adds the first line of [`serves`]
-//! names its resource in `GET /v1/installation`.
+//! the port of the daemon and its log ([`With`]). `GET /v1/installation` names the resource of
+//! every `Serve` of [`serves`] beside those of the server of phase 1 (`hub.rs`), so a block that
+//! adds its line there is named with no other change.
 //!
-//! This file becomes a shared path of the ownership map, by a contract change in the name of B01
-//! once this block merges: a block adds the lines that name its own part or its own resource, and
-//! changes no other line. In phase 1 it names the parts of phase 1 that run in the daemon: the
-//! receiver of telemetry ([`receivers`]), the export of telemetry of block B21 (`export.rs`) and
-//! the importer of transcripts of block B13, which add their lines. The drain of the spool is no
+//! This file is a shared path of the ownership map, by a contract change in the name of B01: a
+//! block adds the lines that name its own part or its own resource, and changes no other line. In
+//! phase 1 it names the parts of phase 1 that run in the daemon: the receiver of telemetry
+//! ([`receivers`]), the export of telemetry of block B21 (`export.rs`) and the importer of
+//! transcripts of block B13, which add their lines. The drain of the spool is no
 //! part: the server runs it on a thread of its own once it serves (`listen.rs`, The start).
 
 use std::io;

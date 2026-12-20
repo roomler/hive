@@ -13,7 +13,8 @@
 //! answer.
 //!
 //! Every resource of phase 1 is served ([`SERVES`]). `GET /v1/installation` names the resources
-//! served from that list and from nothing else. The views come from [`read::Views`]: each list a
+//! of that list, and beside them those that the daemon serves through the crates of a later phase
+//! ([`installation_beside`]). The views come from [`read::Views`]: each list a
 //! page at a time, after the place of its cursor and kept to the filters and the projects of the
 //! request, and each run, agent and session by its id, so that a request builds the views that it
 //! answers and no other (`lists.rs`). The list of the router and the list of the findings, which
@@ -111,7 +112,8 @@ pub enum Answered {
 /// What the daemon says of its installation, which no event and no constant of this build says:
 /// its node, its person and the zone of its days. The rest of what `GET /v1/installation` gives is
 /// the server's own: the version of the API and of the build that answers, and the resources that
-/// it names, those of [`SERVES`] and those that are reserved.
+/// it names, those of [`SERVES`], those that the daemon serves beside them
+/// ([`installation_beside`]), and those that are reserved.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct InstallationFacts {
     /// The node of the home: the node the daemon runs on.
@@ -265,7 +267,7 @@ fn served(
         "installation.get" => {
             read::<NoQuery>(route, query)?;
             no_body(body)?;
-            Ok(ok(&installation(state.installation)))
+            Ok(ok(&installation(state.installation, &[])))
         }
         "actor.get" => {
             read::<NoQuery>(route, query)?;
@@ -528,9 +530,23 @@ fn served(
     }
 }
 
+/// `GET /v1/installation` as the daemon answers it, where it serves the resources `beside` through
+/// the crates beside the server (`hive::daemon::parts`): the answer of the server, whose `serves`
+/// names after the resources of [`SERVES`] each resource of `beside` that it does not name yet,
+/// once and in the order of [`Resource::ALL`]. With nothing beside, it is the answer of the server.
+pub fn installation_beside(facts: &InstallationFacts, beside: &[Resource]) -> Answer {
+    ok(&installation(facts, beside))
+}
+
 /// What `GET /v1/installation` gives: what the daemon says of its installation, and what is the
-/// server's own ([`InstallationFacts`]).
-fn installation(facts: &InstallationFacts) -> Installation {
+/// server's own ([`InstallationFacts`]), with the resources `beside` ([`installation_beside`]).
+fn installation(facts: &InstallationFacts, beside: &[Resource]) -> Installation {
+    let mut serves = SERVES.to_vec();
+    serves.extend(
+        Resource::ALL
+            .into_iter()
+            .filter(|resource| beside.contains(resource) && !SERVES.contains(resource)),
+    );
     Installation {
         api: ApiVersion {
             major: MAJOR,
@@ -540,7 +556,7 @@ fn installation(facts: &InstallationFacts) -> Installation {
         node: facts.node,
         person: facts.person,
         zone: facts.zone.clone(),
-        serves: SERVES.to_vec(),
+        serves,
         reserved: Resource::ALL
             .into_iter()
             .filter(|resource| resource.reserved())

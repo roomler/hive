@@ -1939,10 +1939,27 @@ where
             };
         }
         match server::answer(asking, &state, &mut self.door, &mut draw) {
-            Answered::Whole(answer) => Served::Whole(answer),
+            Answered::Whole(answer) => Served::Whole(self.naming_the_served(&reached, answer)),
             Answered::Stream(stream) => Served::Stream(stream),
             Answered::List(listing) => Served::List(listing),
         }
+    }
+
+    /// `GET /v1/installation`, once the server answered it `200`, names beside the resources of
+    /// the server of phase 1 the resource of every `Serve` (`parts::serves`), so that a block that
+    /// adds its line there is named with no other change. Any other answer is the server's.
+    fn naming_the_served(&self, reached: &Reached<'_>, answer: Answer) -> Answer {
+        let installation =
+            matches!(reached, Reached::Credential { route, .. } if route.id == "installation.get");
+        if !installation || answer.status != 200 {
+            return answer;
+        }
+        let beside: Vec<Resource> = self
+            .serves
+            .iter()
+            .flat_map(|serve| serve.resources().iter().copied())
+            .collect();
+        server::installation_beside(&self.installation, &beside)
     }
 
     /// Hands the job of `command` to the writer of the store, judged first by the ledger of the
@@ -5732,6 +5749,62 @@ mod tests {
                 env!("CARGO_PKG_VERSION")
             ),
             "the versions of the API and of the build are those of this build"
+        );
+    }
+
+    /// A `Serve` plugged in beside the server of phase 1, as a block plugs its own into
+    /// `parts::serves`, is named by `GET /v1/installation` with no other change: once, after the
+    /// resources of the server, and its routes answer.
+    #[test]
+    fn the_installation_names_the_resource_of_a_serve_plugged_in() {
+        use crate::daemon::parts::Serve;
+        use crate::daemon::served::{Reply, Serving};
+        use hive_api::server::Asking;
+
+        /// A crate that serves `inbox`, and names `runs` of the server of phase 1 as well.
+        struct Inbox;
+        impl Serve for Inbox {
+            fn resources(&self) -> &'static [Resource] {
+                &[Resource::Inbox, Resource::Runs, Resource::Inbox]
+            }
+
+            fn answer(&self, _asking: Asking<'_>, _serving: &Serving<'_>) -> Reply {
+                Reply::Whole(hive_api::server::json(200, &serde_json::json!({})))
+            }
+        }
+
+        let clock = Arc::new(SimulatedClock::new(start()));
+        let (mut hub, bearer) = hub(&clock);
+        hub.serving_resource(Box::new(Inbox));
+        let host = host();
+        let installation: Installation = get!(&mut hub, &bearer, "/v1/installation");
+        let mut answered = BTreeSet::new();
+        for route in ROUTES {
+            let answer = ask_with(
+                &mut hub,
+                &[("Host", &host), ("Authorization", &bearer)],
+                route.method.name(),
+                &route.example_path(),
+                b"",
+            );
+            if answer.status != 501 {
+                answered.insert(route.resource);
+            }
+        }
+        assert!(
+            answered.contains(&Resource::Inbox),
+            "the routes of the resource of the Serve answer"
+        );
+        assert_eq!(
+            installation.serves.iter().copied().collect::<BTreeSet<_>>(),
+            answered,
+            "GET /v1/installation names the resources whose routes the daemon answers"
+        );
+        let mut named = SERVES.to_vec();
+        named.push(Resource::Inbox);
+        assert_eq!(
+            installation.serves, named,
+            "the resource of the Serve is named once, after those of the server"
         );
     }
 
