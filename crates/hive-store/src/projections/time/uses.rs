@@ -4,9 +4,11 @@
 //! A call counts under the agent of its envelope where that agent's run started, and under the
 //! agent of its session otherwise, as a request does. A failure is a call that ended `failed`; a
 //! call that was refused or interrupted is no failure. A call that was refused takes no time,
-//! since it never ran. A call that has not ended adds its time up to the end of its session or the
-//! reading, whichever is earlier. The tools are given by their class, a tool of no class last, and
-//! then by the tool.
+//! since it never ran. A call that has not ended adds its time up to the end of its session, or
+//! where its session has none, to the end of the agent's run or the reading, whichever is earlier,
+//! as the tool time of the agent counts it (`split`), so what an agent of a run that ended used
+//! stops moving. The tools are given by their class, a tool of no class last, and then by the
+//! tool.
 
 use std::collections::BTreeMap;
 
@@ -15,6 +17,7 @@ use hive_core::id::AgentId;
 use hive_core::id::ExternalId;
 use hive_core::time::{Duration, Timestamp};
 
+use super::split::until;
 use super::{Time, Used, between, duration, visited};
 use crate::projections::cost::spine::Spine;
 
@@ -35,8 +38,12 @@ pub struct ToolUsed {
 
 impl Time {
     /// What an agent used, at `at`: nothing for an agent that called no tool. It reads the sessions
-    /// in which an event may count under the agent (`Time::counting`) and no other.
+    /// in which an event may count under the agent (`Time::counting`) and no other, and where its
+    /// run stops, as `Time::agent` does.
     pub fn uses(&self, spine: &Spine<'_>, agent: AgentId, at: Timestamp) -> Vec<ToolUsed> {
+        let ran = spine
+            .agent(agent)
+            .map_or(at, |(_, run)| until(spine, run, at).min(at));
         let mut tools: BTreeMap<(ExternalId, Option<ToolClass>), Used> = BTreeMap::new();
         for (session, track) in self.counting(spine, agent) {
             visited();
@@ -55,7 +62,7 @@ impl Time {
                 .session
                 .end
                 .as_ref()
-                .map_or(at, |end| end.at.min(at));
+                .map_or(ran, |end| end.at.min(at));
             for (point, call) in track.open_calls() {
                 if spine.counts_under(call.agent, *session) == Some(agent) {
                     let sum = tools
