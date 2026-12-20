@@ -17,7 +17,9 @@
 //! - the permission mode `default`, and every call that asks answered through Hive
 //!   (`--permission-prompt-tool stdio`);
 //! - the role, rendered into the JSON text of an agent definition (`--agents`, `--agent`), where
-//!   the launch has one;
+//!   the launch has one, which names the session's own model and no effort ([`render::agents`]);
+//! - the connectors of the role and the project, where the person defined any, in a file of the
+//!   session's own folder that `--mcp-config` names ([`render::write_connectors`]);
 //! - no flag that widens what the session may do, unless the person's definition asks for it
 //!   ([`args::render`]).
 //!
@@ -106,6 +108,14 @@ pub enum Refused {
     Id,
     /// The role that the definition renders is not the launch's.
     Role,
+    /// The connectors of the definition do not read as an MCP configuration, a JSON object whose
+    /// `mcpServers` is an object.
+    Connectors,
+    /// A fork names the session that it forks as its own new id, so it would go on as the session
+    /// it keeps.
+    ForkOfItself,
+    /// A fresh session carries its handoff or its pack as its brief, and the brief is empty.
+    NoBrief,
     /// The profile has not been set up for Hive (B12's setup), so its hooks would not report.
     NotSetUp,
     /// This settings file is there and does not read as JSON.
@@ -139,6 +149,15 @@ impl fmt::Display for Refused {
             }
             Self::Id => f.write_str("an id of a session is not a UUID"),
             Self::Role => f.write_str("the definition renders another role than the launch's"),
+            Self::Connectors => f.write_str(
+                "the connectors of the definition do not read as an MCP configuration with an object of servers",
+            ),
+            Self::ForkOfItself => {
+                f.write_str("a fork gives the new session the id of the session that it forks")
+            }
+            Self::NoBrief => f.write_str(
+                "a fresh session carries its handoff or its pack as its brief, and the brief is empty",
+            ),
             Self::NotSetUp => {
                 f.write_str("the profile is not set up for Hive: run `hive setup claude` on it first")
             }
@@ -243,11 +262,13 @@ pub fn folder(sessions: &Path, session: &ExternalId) -> PathBuf {
 /// where every flag that widens was asked for by the person's definition.
 ///
 /// It checks, in this order, and refuses at the first that fails: that the program is a native
-/// binary named by an absolute path; that every id is a UUID; that the definition renders the
-/// launch's role; that the profile's settings are there, that every settings file that is there
-/// reads, that Hive's setup stands in the profile's, that none sets an override, and that no
-/// settings file of the workspace sets `apiKeyHelper` ([`profile::check`]); that every flag renders ([`args::render`]);
-/// and that the command line stays within what Windows starts ([`COMMAND_LINE_MOST`]).
+/// binary named by an absolute path; that every id is a UUID; that a fork gives a new id; that the
+/// definition renders the launch's role; that its connectors read as an MCP configuration; that
+/// the profile's settings are there, that every settings file that is there reads, that Hive's
+/// setup stands in the profile's, that none sets an override, and that no settings file of the
+/// workspace sets `apiKeyHelper` ([`profile::check`]); that every flag renders
+/// ([`args::render`]); and that the command line stays within what Windows starts
+/// ([`COMMAND_LINE_MOST`]).
 pub fn plan(
     launch: &Launch,
     start: &Start,
@@ -280,8 +301,20 @@ pub fn plan(
     if !start.ids().iter().all(|id| is_uuid(id.as_str())) {
         return Err(Refused::Id);
     }
+    if let Start::Fork { from, id } = start
+        && from == id
+    {
+        return Err(Refused::ForkOfItself);
+    }
     if definition.role.as_ref().map(|role| &role.name) != launch.role.as_ref() {
         return Err(Refused::Role);
+    }
+    if definition
+        .connectors
+        .as_deref()
+        .is_some_and(|config| !render::is_mcp_config(config))
+    {
+        return Err(Refused::Connectors);
     }
     profile::check(settings)?;
     let folder = folder(sessions, start.session());
@@ -299,6 +332,9 @@ pub fn plan(
     if let Some(role) = &definition.role {
         args.push(Arg::Agents(render::agents(role)));
         args.push(Arg::Agent(role.name.clone()));
+    }
+    if definition.connectors.is_some() {
+        args.push(Arg::McpConfig(render::connectors_file(&folder)));
     }
     let words = args::render(&args, &Asked::by(definition))?;
     let length = command_line_length(program, &words);

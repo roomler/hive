@@ -335,6 +335,22 @@ pub fn anthropic_folder(session: &Path) -> PathBuf {
 /// principal, in the place of the rights that its folder hands down. A folder that is there is
 /// given the same rights again before it is read.
 pub fn make_anthropic_folder(folder: &Path) -> io::Result<()> {
+    make_own_folder(folder)?;
+    if let Some(entry) = fs::read_dir(folder)?.next() {
+        return Err(io::Error::other(format!(
+            "the folder of Anthropic profiles {} holds {}",
+            folder.display(),
+            entry?.file_name().to_string_lossy()
+        )));
+    }
+    Ok(())
+}
+
+/// Makes a folder of a session, with the folders above it that are missing, for its user alone:
+/// on the systems that have file modes with the mode `0700`, and on Windows with a protected DACL
+/// that gives its user and SYSTEM every right, hands them down to what it holds, and names no
+/// other principal. A folder that is there is given the same rights again.
+pub fn make_own_folder(folder: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -348,13 +364,6 @@ pub fn make_anthropic_folder(folder: &Path) -> io::Result<()> {
     builder.create(folder)?;
     #[cfg(windows)]
     rights::own(folder)?;
-    if let Some(entry) = fs::read_dir(folder)?.next() {
-        return Err(io::Error::other(format!(
-            "the folder of Anthropic profiles {} holds {}",
-            folder.display(),
-            entry?.file_name().to_string_lossy()
-        )));
-    }
     Ok(())
 }
 

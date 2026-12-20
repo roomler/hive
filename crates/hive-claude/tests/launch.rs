@@ -32,8 +32,10 @@ use hive_claude::launch::env::{
 };
 use hive_claude::launch::profile::{HELPER, LOCAL, PROJECT, Settings, Where};
 use hive_claude::launch::spawn::{Held, Lines, Plan as SpawnPlan, Spawn};
-use hive_claude::launch::{COMMAND_LINE_MOST, Refused, Start, command_line_length, is_uuid, plan};
-use hive_claude::render::{RoleDefinition, agents};
+use hive_claude::launch::{
+    COMMAND_LINE_MOST, Refused, Start, command_line_length, folder, is_uuid, plan,
+};
+use hive_claude::render::{RoleDefinition, agents, connectors_file, connectors_folder};
 use hive_claude::setup::{Entries, Form, STATUS_WORDS};
 use hive_claude::steer::{DENIED, QUESTION_TOOL};
 use hive_core::clock::{SeededEntropy, SimulatedClock};
@@ -177,6 +179,7 @@ fn no_variant_renders_a_flag_that_is_never_given() {
     let everything = Definition {
         role: None,
         widens: widenings(),
+        connectors: None,
     };
     let words = render(&palette(), &Asked::by(&everything)).unwrap();
     for never in NEVER {
@@ -505,13 +508,12 @@ fn a_role_is_rendered_as_its_json_in_one_word() {
         name: role("reviewer"),
         description: "Reviews a change".into(),
         body: "Review the diff.".into(),
-        model: None,
-        effort: None,
         tools: None,
     };
     let definition = Definition {
         role: Some(reviewer),
         widens: Vec::new(),
+        connectors: None,
     };
     let mut with_role = launch(None);
     with_role.role = Some(role("reviewer"));
@@ -577,6 +579,7 @@ proptest! {
         let definition = Definition {
             role: None,
             widens: asked.iter().map(|pick| widenings[*pick]).collect(),
+            connectors: None,
         };
         let asked: Vec<Widening> = definition.widens.clone();
         let unasked = args
@@ -627,7 +630,7 @@ proptest! {
     #[test]
     fn a_value_that_reads_as_a_flag_is_refused(tail in "[a-z-]{0,20}") {
         let flagged = format!("-{tail}");
-        let everything = Asked::by(&Definition { role: None, widens: widenings() });
+        let everything = Asked::by(&Definition { role: None, widens: widenings(), connectors: None });
         for arg in [
             Arg::Model(dial(&flagged)),
             Arg::Effort(dial(&flagged)),
@@ -945,6 +948,8 @@ fn a_launch_is_refused_for_the_first_check_that_fails_in_their_order() {
         body: String,
         role_defined: bool,
         id: &'static str,
+        fork_of_itself: bool,
+        connectors: &'static str,
         program: PathBuf,
         settings: Settings,
     }
@@ -956,15 +961,22 @@ fn a_launch_is_refused_for_the_first_check_that_fails_in_their_order() {
                 name: role("reviewer"),
                 description: "Reviews a change".into(),
                 body: case.body.clone(),
-                model: None,
-                effort: None,
                 tools: None,
             }),
             widens: Vec::new(),
+            connectors: Some(case.connectors.to_owned()),
+        };
+        let start = if case.fork_of_itself {
+            Start::Fork {
+                from: id(case.id),
+                id: id(case.id),
+            }
+        } else {
+            Start::New(id(case.id))
         };
         plan(
             &with_role,
-            &Start::New(id(case.id)),
+            &start,
             &definition,
             &Login::Profile,
             &case.settings,
@@ -978,6 +990,8 @@ fn a_launch_is_refused_for_the_first_check_that_fails_in_their_order() {
         body: "x".repeat(COMMAND_LINE_MOST),
         role_defined: false,
         id: "not-a-uuid",
+        fork_of_itself: true,
+        connectors: "[]",
         program: PathBuf::from("claude.cmd"),
         settings: Settings {
             profile: None,
@@ -996,7 +1010,11 @@ fn a_launch_is_refused_for_the_first_check_that_fails_in_their_order() {
     });
     mend(&mut case, &|case: &mut Case| case.program = program());
     mend(&mut case, &|case: &mut Case| case.id = NEW);
+    mend(&mut case, &|case: &mut Case| case.fork_of_itself = false);
     mend(&mut case, &|case: &mut Case| case.role_defined = true);
+    mend(&mut case, &|case: &mut Case| {
+        case.connectors = r#"{"mcpServers":{}}"#
+    });
     mend(&mut case, &|case: &mut Case| {
         case.settings.profile = Some(b"{}".to_vec())
     });
@@ -1033,7 +1051,9 @@ fn a_launch_is_refused_for_the_first_check_that_fails_in_their_order() {
             Some(Refused::Shim),
             Some(Refused::NotAbsolute),
             Some(Refused::Id),
+            Some(Refused::ForkOfItself),
             Some(Refused::Role),
+            Some(Refused::Connectors),
             Some(Refused::NotSetUp),
             Some(Refused::Unread(Where::Project)),
             Some(Refused::NotSetUp),
@@ -1057,11 +1077,10 @@ fn a_role_too_long_for_a_command_line_of_windows_is_refused() {
                 name: role("reviewer"),
                 description: "Reviews a change".into(),
                 body,
-                model: None,
-                effort: None,
                 tools: None,
             }),
             widens: Vec::new(),
+            connectors: None,
         };
         plan(
             &with_role,
@@ -1127,13 +1146,12 @@ fn a_role_reaches_the_process_as_one_argument_with_its_quotes_spaces_and_letters
         description: "Prüft «eine» Änderung, 検査".into(),
         body: "Say \"done\" in C:\\dir\\ and \\\"twice\\\\\"\tthen a tab, and end on a backslash\\"
             .into(),
-        model: Some(dial("claude-opus-4-5")),
-        effort: Some(dial("high")),
         tools: Some(vec!["Read".into(), "Grep".into()]),
     };
     let definition = Definition {
         role: Some(reviewer.clone()),
         widens: Vec::new(),
+        connectors: None,
     };
     let json = agents(&reviewer);
     let words = render(
@@ -1203,11 +1221,10 @@ fn the_agent_and_its_definition_come_together_or_not_at_all() {
             name: role("reviewer"),
             description: "Reviews a change".into(),
             body: "Review the diff.".into(),
-            model: None,
-            effort: None,
             tools: None,
         }),
         widens: Vec::new(),
+        connectors: None,
     });
     let agent = Arg::Agent(role("reviewer"));
     let agents = Arg::Agents(r#"{"reviewer":{"description":"d","prompt":"p"}}"#.into());
@@ -1539,6 +1556,27 @@ fn a_launch_makes_its_folder_first_and_sends_the_brief_under_its_id() {
             version: VERSION.into(),
             process: "process-1".into(),
         }
+    );
+}
+
+/// A launch whose brief is empty sends no first prompt: the session waits for its first prompt,
+/// and no empty user message reaches it.
+#[test]
+fn a_launch_with_an_empty_brief_sends_no_first_prompt() {
+    let scratch = Scratch::new("control-no-brief");
+    let spawn = Recorder::reporting(Some(VERSION));
+    let control = control(&scratch, Arc::clone(&spawn));
+    let mut launch = launch_in(&scratch);
+    launch.brief = String::new();
+    control
+        .launch(launch, &token(VERSION), Arc::new(Nowhere))
+        .unwrap();
+    let seen = spawn.seen();
+    assert_eq!(seen.len(), 2, "{seen:#?}");
+    assert!(seen[1].starts_with("start -p "), "{}", seen[1]);
+    assert!(
+        !seen.iter().any(|line| line.starts_with("send ")),
+        "a launch with an empty brief sent a first prompt: look at first_prompt in crates/hive-claude/src/render/mod.rs: {seen:#?}"
     );
 }
 
@@ -2831,4 +2869,256 @@ fn a_stop_a_cancel_and_a_request_without_its_input_leave_nothing_to_answer() {
         stopped,
         "nothing is sent after the stop"
     );
+}
+
+// The carry-over and the rendering of a launch.
+
+/// The MCP configuration of connectors that names one server.
+const CONNECTORS: &str = r#"{"mcpServers":{"tickets":{"command":"tickets-server"}}}"#;
+
+/// The connectors of the person's definitions reach a launch as `--mcp-config`, naming the file
+/// of the session's own folder, and only where the definition gives them, which is what asks for
+/// the widening; connectors that are no MCP configuration refuse the launch.
+#[test]
+fn connectors_are_named_by_a_file_of_the_session_s_own_folder() {
+    let start = Start::New(id(NEW));
+    let connected = Definition {
+        connectors: Some(CONNECTORS.to_owned()),
+        ..Definition::default()
+    };
+    assert!(Asked::by(&connected).asks(Widening::McpConfig));
+    assert!(!Asked::by(&Definition::default()).asks(Widening::McpConfig));
+    let words = planned(&launch(None), &start, &connected).unwrap();
+    let file = connectors_file(&folder(&sessions(), &id(NEW)));
+    assert_eq!(
+        values(&words, "--mcp-config"),
+        [file.to_str().unwrap()],
+        "look at plan in crates/hive-claude/src/launch/mod.rs"
+    );
+    let words = planned(&launch(None), &start, &Definition::default()).unwrap();
+    assert!(
+        !words.iter().any(|word| word == "--mcp-config"),
+        "{words:?}"
+    );
+    for not in ["", "{}", r#"{"mcpServers":[]}"#] {
+        let wrong = Definition {
+            connectors: Some(not.to_owned()),
+            ..Definition::default()
+        };
+        assert_eq!(
+            planned(&launch(None), &start, &wrong),
+            Err(Refused::Connectors),
+            "{not:?}"
+        );
+    }
+}
+
+/// The person's definitions give connectors, from a configuration that the test changes.
+struct Connected(Mutex<String>);
+
+impl Definitions for Connected {
+    fn definition(&self, _launch: &Launch) -> std::io::Result<Definition> {
+        Ok(Definition {
+            connectors: Some(self.0.lock().unwrap().clone()),
+            ..Definition::default()
+        })
+    }
+}
+
+/// A launch writes the connectors of its definition into the file that its flag names, in a folder
+/// for its user alone, before it asks the program anything; a resume of the session writes the
+/// configuration that its definitions give then.
+#[test]
+fn a_launch_writes_its_connectors_for_its_user_alone_before_it_starts() {
+    let scratch = Scratch::new("control-connectors");
+    let spawn = Recorder::reporting(Some(VERSION));
+    // The folders and the profile of the scratch, as every control of these tests has them.
+    let _ = control(&scratch, Arc::clone(&spawn));
+    let mut declared = declaration();
+    declared
+        .capabilities
+        .insert(Capability::Resume, BTreeSet::from([AdapterLevel::Exec]));
+    let definitions = Arc::new(Connected(Mutex::new(CONNECTORS.to_owned())));
+    let control = ClaudeControl::new(
+        declared,
+        Seams {
+            spawn: Arc::clone(&spawn) as Arc<dyn Spawn>,
+            logins: Arc::new(OwnLogin),
+            definitions: Arc::clone(&definitions) as Arc<dyn Definitions>,
+            program: program(),
+            sessions: scratch.0.join("sessions"),
+            observing: Arc::new(Standing),
+        },
+    );
+    let tested = token(VERSION);
+    control
+        .launch(launch_in(&scratch), &tested, Arc::new(Nowhere))
+        .unwrap();
+    let own = folder(&scratch.0.join("sessions"), &id(NEW));
+    let file = connectors_file(&own);
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        CONNECTORS,
+        "the connectors were not written where --mcp-config names them: look at start in crates/hive-claude/src/launch/control.rs"
+    );
+    assert!(
+        only_its_user(&connectors_folder(&own)).unwrap(),
+        "the folder of the connectors is not for its user alone: look at write_connectors in crates/hive-claude/src/render/mod.rs"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o077, 0);
+    }
+    let seen = spawn.seen();
+    assert!(
+        seen[0].starts_with("version")
+            && seen[1].contains(&format!("--mcp-config {}", file.display())),
+        "{seen:#?}"
+    );
+    let other = r#"{"mcpServers":{}}"#;
+    *definitions.0.lock().unwrap() = other.to_owned();
+    let mut resumed = launch_in(&scratch);
+    resumed.harness_id = Some(id(NEW));
+    control
+        .carry(
+            CarryOver::Resume {
+                launch: resumed,
+                from: id(NEW),
+                fork: false,
+            },
+            &tested,
+            Arc::new(Nowhere),
+        )
+        .unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), other);
+}
+
+/// A fresh session whose brief is empty carries nothing over, and a fork that gives the new
+/// session the id of the one it forks would go on as that one: each is refused before the program
+/// is asked anything or a folder is made.
+#[test]
+fn a_carry_over_that_carries_nothing_or_forks_itself_starts_nothing() {
+    let scratch = Scratch::new("control-carry-refused");
+    let spawn = Recorder::reporting(Some(VERSION));
+    let control = control_with(&scratch, Arc::clone(&spawn), &[Capability::Fork]);
+    let tested = token(VERSION);
+    let mut empty = launch_in(&scratch);
+    empty.brief = String::new();
+    let mut itself = launch_in(&scratch);
+    itself.harness_id = Some(id(OLD));
+    for (carry, refused) in [
+        (
+            CarryOver::Fresh {
+                launch: empty,
+                how: CarryHow::Pack,
+            },
+            Refused::NoBrief,
+        ),
+        (
+            CarryOver::Resume {
+                launch: itself,
+                from: id(OLD),
+                fork: true,
+            },
+            Refused::ForkOfItself,
+        ),
+    ] {
+        let error = control
+            .carry(carry, &tested, Arc::new(Nowhere))
+            .unwrap_err();
+        assert!(
+            matches!(&error, ControlError::Harness(_))
+                && error.to_string().contains(&refused.to_string()),
+            "{error}: look at crates/hive-claude/src/carry/mod.rs"
+        );
+    }
+    assert_eq!(spawn.seen(), Vec::<String>::new());
+    assert!(!scratch.0.join("sessions").exists());
+}
+
+/// A resume and a fork over the fake harness of the test kit: the resumed process plays the
+/// session under the id that it resumes and takes the brief as a prompt that goes on from it, and
+/// the fork plays the new session under the id that Hive gave it.
+#[test]
+fn a_resume_and_a_fork_over_the_fake_harness_run_the_sessions_their_ids_name() {
+    let scratch = Scratch::new("control-kit-carry");
+    let kit = hive_testkit::fake::args::program().unwrap_or_else(|why| panic!("{why:?}"));
+    let folder = Folder::with_dialect(scratch.0.join("kit"), kit.clone(), HARNESS)
+        .unwrap_or_else(|error| panic!("the installed harness of the test: {error}"));
+    let installed = folder.installed();
+    installed.install(Some(VERSION)).unwrap();
+    for session in [OLD, NEW] {
+        let steps = [
+            Step::Start {
+                resumed_from: Some(OLD.into()),
+            },
+            Step::Await(Awaited::FollowUp),
+            Step::End { exit: 0 },
+        ];
+        installed
+            .put(&Script {
+                script: SCRIPT,
+                harness: HARNESS.into(),
+                version: Some(VERSION.into()),
+                session: session.into(),
+                parent: None,
+                model: "claude-orchard-1".into(),
+                workspace: "orchard".into(),
+                start_ms: 1_790_000_000_000,
+                steps: steps
+                    .into_iter()
+                    .zip(0..)
+                    .map(|(step, turn_of)| Timed {
+                        at_ms: turn_of * 1000,
+                        turn_of,
+                        step,
+                    })
+                    .collect(),
+            })
+            .unwrap();
+    }
+    let (spawn, heard) = KitSpawn::new(installed.folder().to_path_buf());
+    let control = control_over(
+        &scratch,
+        Arc::clone(&spawn) as Arc<dyn Spawn>,
+        kit,
+        &[Capability::Resume, Capability::Fork],
+    );
+    let tested = token(VERSION);
+    let next = |what: &str| {
+        heard.recv_timeout(KIT_WAIT).unwrap_or_else(|why| {
+            panic!("the session wrote no {what} within {KIT_WAIT:?} ({why}): look at the fake harness of the test kit and at crates/hive-claude/src/carry/mod.rs")
+        })
+    };
+    for (fork, runs) in [(false, OLD), (true, NEW)] {
+        let mut launch = launch_in(&scratch);
+        launch.brief = "Go on with the review.".into();
+        let reach = control
+            .carry(
+                CarryOver::Resume {
+                    launch,
+                    from: id(OLD),
+                    fork,
+                },
+                &tested,
+                Arc::new(Nowhere),
+            )
+            .unwrap_or_else(|error| panic!("the carry-over over the fake harness: {error}"))
+            .reach;
+        let init = next("`init` line");
+        assert_eq!(
+            (init["subtype"].as_str(), init["session_id"].as_str()),
+            (Some("init"), Some(runs)),
+            "a {} runs another session than its id names",
+            if fork { "fork" } else { "resume" }
+        );
+        let prompt = next("replay of the brief");
+        assert_eq!(
+            prompt["message"]["content"].as_str(),
+            Some("Go on with the review.")
+        );
+        control.stop(&reach, &tested).unwrap();
+    }
+    assert_eq!(*spawn.ended.lock().unwrap(), [Some(0), Some(0)]);
 }
