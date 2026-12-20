@@ -2,6 +2,8 @@
 //! values of the kit's canary, the store is one in memory of the test's own, and the folder of the
 //! vault is one of the test's own.
 
+mod flow;
+
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::PathBuf;

@@ -74,7 +74,8 @@ usage: hive secrets [list]
 <scope> is --everywhere, for every project, role and node, or one or more of
 --project <id>, --role <name> and --node <id>, each as often as needed; a kind
 that no word names reaches every one of its kind.
-A value is typed at the prompt, which does not echo it, or given on the standard input.
+A value is typed at the prompt, which does not echo it, or given on the
+standard input.
 ";
 
 /// Why the words are wrong. It never holds a word that the person typed.

@@ -101,6 +101,7 @@ pub const COMMANDS: &[Command] = &[
     accounts::COMMAND,
     cache::COMMAND,
     jobs::COMMAND,
+    secrets::COMMAND,
     DAEMON,
     TUI,
     OPEN,

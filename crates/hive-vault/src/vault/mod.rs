@@ -135,12 +135,22 @@ pub enum VaultError {
     /// Another command added the handle while this add stored its value, outside the lock. This
     /// add removed its own entry again and left the record of the other.
     Raced(Handle),
-    /// An add, a rotation or a check did not finish, and the store did not remove the entry that
-    /// it had made: the value of the add or the rotation, or a key of the matcher that no
-    /// `known.json` records (decision T171). No record names that entry, so no delivery reads it,
-    /// but what it keeps stays there until the person removes the entry with the store's own tool.
+    /// Another command changed the handle after a change and before the change was taken back
+    /// ([`Vault::undo`]). The book keeps what that command left, so the change stays as far as
+    /// that command kept it. The entry that the change had switched away from, the value before a
+    /// rotation or the value of a removed handle, which no record names or can name again, left
+    /// its store; where the store did not remove it, the answer is [`VaultError::Left`] around
+    /// this one, which names the entry.
+    Overtaken(Handle),
+    /// The store did not remove an entry that no record names: the entry that an add, a rotation
+    /// or a check had made, where it did not finish, which holds the value of the add or the
+    /// rotation, or a key of the matcher that no `known.json` records (decision T171); or the
+    /// entry that a change had switched away from, where another command overtook its undo
+    /// ([`VaultError::Overtaken`]). No record names that entry, so no delivery reads it, but what
+    /// it keeps stays there until the person removes the entry with the store's own tool.
     Left {
-        /// Why the add did not finish.
+        /// Why the add, the rotation or the check did not finish, or why the change was not taken
+        /// back.
         error: Box<VaultError>,
         /// The name of the entry left, which holds nothing of the value.
         entry: String,

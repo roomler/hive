@@ -17,8 +17,9 @@
 //!
 //! The entry that the record named before stays in its store until [`Vault::done`] removes it,
 //! outside the lock, so that [`Vault::undo`] can switch the record back to it. A removal keeps its
-//! entry until then as well. An entry that a store does not remove is said, never kept silently
-//! ([`VaultError::Stays`]).
+//! entry until then as well. An undo that another command overtook removes that entry, which no
+//! record can name again ([`VaultError::Overtaken`]). An entry that a store does not remove is
+//! said, never kept silently ([`VaultError::Stays`], [`VaultError::Left`]).
 //!
 //! The prints of the matcher follow the values (decision T134), and are never narrower than the
 //! values that a record names or a session may hold:
@@ -36,6 +37,11 @@
 //! not finish leaves prints that hide more than they need, never less. The next check narrows
 //! those of a handle that the book still names; those of a removed handle whose removal was never
 //! done stay until a check takes every print anew, under a new key.
+//!
+//! A caller that cannot tell that no session which started before a rotation or a removal still
+//! stands finishes the change with [`Vault::finish`] in place of [`Vault::done`]: the entry that
+//! the book no longer names goes, and every print stays, since such a session may hold the old
+//! value (decision T148). `hive secrets` finishes so.
 
 use std::fmt;
 
@@ -265,16 +271,39 @@ impl Vault {
         }
     }
 
+    /// Finishes a change once the daemon took its command as [`Vault::done`] does, removing the
+    /// entry that the book no longer names, but leaves every print: the matcher still finds the
+    /// value before a rotation and the value of a removed handle. It is the finish of a caller
+    /// that cannot tell that no session that started before the change still stands, as such a
+    /// session may hold the old value in its environment and the matcher must still find it in
+    /// what the session prints (decision T148): `hive secrets`, which finishes a change as soon as
+    /// the daemon took it. The prints that stay hide more than they need, never less, until a
+    /// check takes the prints anew. Where the store does not remove the entry, the change stands,
+    /// and the answer is [`VaultError::Stays`].
+    pub fn finish(&self, change: Change) -> Result<(), VaultError> {
+        match change {
+            Change::Added(_) | Change::Scoped { .. } => Ok(()),
+            Change::Rotated { before, .. } | Change::Removed(before) => self.unstore(&before),
+        }
+    }
+
     /// Takes a change back where the daemon refused its command: the book holds the record as it
     /// was before the change, under the lock, and the entry that only the change named is removed
     /// after the lock is let go. The prints that only the change took go with it, as the module
-    /// doc says. A record that another command changed since is left as it is, and the answer is
-    /// [`VaultError::Raced`]; the entry of the change then stays as well, as the record of the
-    /// other command may name it.
+    /// doc says.
+    ///
+    /// A record that another command changed since is left as that command left it, and the
+    /// answer is [`VaultError::Overtaken`]. The entry that the change stored, the value of an add
+    /// or the new value of a rotation, then stays, as the record of the other command may name
+    /// it, or the undo of that command name it again. The entry that a rotation or a removal
+    /// switched away from leaves its store: the change took the one record that named it out of
+    /// the book under the lock, so no record names it, and none can again, as only the undo of
+    /// this change would put that record back. Where the store does not remove it, the answer is
+    /// [`VaultError::Left`], which names it, so that no value stays in a store unnamed.
     pub fn undo(&self, change: Change) -> Result<(), VaultError> {
         match change {
             Change::Added(record) => {
-                self.switch(&record.handle, Some(&record), None, Printing::Take)?;
+                overtaken(self.switch(&record.handle, Some(&record), None, Printing::Take))?;
                 self.unstore(&record)
             }
             Change::Rotated {
@@ -283,16 +312,42 @@ impl Vault {
                 printed,
             } => {
                 let unjoin = Printing::Unjoin(printed.as_ref());
-                self.switch(&after.handle, Some(&after), Some(before), unjoin)?;
-                self.unstore(&after)
+                match self.switch(&after.handle, Some(&after), Some(before.clone()), unjoin) {
+                    Ok(()) => self.unstore(&after),
+                    Err(VaultError::Raced(handle)) => Err(self.left_behind(handle, &before)),
+                    Err(error) => Err(error),
+                }
             }
             Change::Scoped { before, after } => {
-                self.switch(&after.handle, Some(&after), Some(before), Printing::Keep)
+                overtaken(self.switch(&after.handle, Some(&after), Some(before), Printing::Keep))
             }
             Change::Removed(record) => {
                 let handle = record.handle.clone();
-                self.switch(&handle, None, Some(record), Printing::Keep)
+                match self.switch(&handle, None, Some(record.clone()), Printing::Keep) {
+                    Err(VaultError::Raced(handle)) => Err(self.left_behind(handle, &record)),
+                    switched => switched,
+                }
             }
+        }
+    }
+
+    /// The answer of an undo of `handle` that another command overtook, once the entry of `left`,
+    /// the record that the change switched away from, is removed from its store: no record names
+    /// it, and none can again ([`Vault::undo`]). Where the store does not remove it, the answer
+    /// names it.
+    fn left_behind(&self, handle: Handle, left: &Record) -> VaultError {
+        let entry = EntryName::new(&self.id, &left.handle, &left.mark);
+        match self
+            .backends
+            .of(left.backend)
+            .and_then(|store: &dyn Backend| store.remove(&entry))
+        {
+            Ok(()) => VaultError::Overtaken(handle),
+            Err(removal) => VaultError::Left {
+                error: Box::new(VaultError::Overtaken(handle)),
+                entry: entry.text(),
+                removal,
+            },
         }
     }
 
@@ -401,6 +456,15 @@ impl Vault {
                 removal,
             })
     }
+}
+
+/// The answer of a switch of an undo, where another command changed the record since:
+/// [`VaultError::Raced`] given as [`VaultError::Overtaken`].
+fn overtaken(switched: Result<(), VaultError>) -> Result<(), VaultError> {
+    switched.map_err(|error| match error {
+        VaultError::Raced(handle) => VaultError::Overtaken(handle),
+        error => error,
+    })
 }
 
 /// The guard of `value` for a handle delivered by `delivery`, as [`Vault::add`] holds a value:

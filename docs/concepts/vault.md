@@ -25,7 +25,7 @@ From weakest to strongest:
 | Mode | How | The agent can see the value? |
 |---|---|---|
 | **environment** | the value is put in the session's environment at start | yes, if it prints its environment |
-| **helper** | the harness or tool calls a helper command when it needs the key. This is how an API key for an [account](account.md) is supplied | no, but the process holds it |
+| **helper** | the harness or tool calls a helper command when it needs the key. This is how an API key for an [account](account.md) is supplied | yes, through the helper, as any process of its session can |
 | **brokered connection** | Hive opens an authenticated endpoint (a local port, a tunnel, a signed request) and gives the agent only `host:port` or a ready tool | no |
 
 ```mermaid
@@ -45,9 +45,13 @@ sequenceDiagram
 
 Brokered connections are the goal for databases and remote shells. Environment delivery is the pragmatic start, for tools that only read a variable.
 
+The helper proves its caller by the token of a grant in the session's environment alone. So a session that holds a grant can read each value that the grant names through the helper, as any process of that session can, the agent's own shell tool among them: a process of the same user cannot be told from another. The boundary is the grant, not the caller. A grant belongs to one session, names its handles, ends with the session, and each use is a `secret.used` event that the person sees. What keeps such a value out of what Hive keeps is the [sanitizer](sanitizer.md#the-doors): no value that the vault holds reaches what Hive stores, an imported transcript or the words of an event among them, and the canary suite of the vault proves it with a value that a shell of a session prints.
+
 ## How a value is stored
 
-The vault uses the store of the system that is the person's own. A file `vault.toml` in the home with the one line `system = "none"` says that the node has none, and every value then goes into the encrypted file of the vault, under the key in `key.txt` of the vault's folder. The vault reads no file of its own that anyone but its owner may read, and SYSTEM on Windows: a `key.txt`, or a file of a value, that another may read is refused unread, with words that name the file and how to make it its owner's alone.
+`hive secrets add`, `rotated`, `scope` and `remove` change the vault of the node they run on. A value is typed at a prompt that does not echo it, or given on the standard input, and never as a word of the command. Each first asks the daemon of the home for its handles: a daemon that does not answer, or that does not serve them, ends the command before a value is asked for. The command then writes the value into its store and the record into the book of the vault, and sends the command that records the change as an event. The daemon holds the command to the book, and refuses one that does not fit it. Where the daemon took the command, the entry that no record names any more leaves its store; where it did not, the change is taken back, so that the book keeps no change that the log does not hold. There are two exceptions, and the command says each: another command changed the same handle meanwhile, and the book keeps what that command left; or the undo could not run, as another command held the vault or the book did not read or write, and the change stands. Neither leaves a value in a store that nothing names: the entry that no record names any more leaves its store, or the command names it. The fingerprints of the value before a rotation and of a removed value stay, since a session that started before the change may still hold that value and print it.
+
+The vault uses the store of the system that is the person's own. A file `vault.toml` in the home with the one line `system = "none"` says that the node has none, and every value then goes into the encrypted file of the vault, under the key in `key.txt` of the vault's folder. The vault reads a file of its own only where no one but its owner may read it, and on Windows SYSTEM and the user of the process that reads it besides, where the owner is another account, as Administrators for a file put in place from an elevated process: a `key.txt`, or a file of a value, that any other user or group may read is refused unread, with words that name the file and how to make it its owner's alone.
 
 ## Scope and audit
 

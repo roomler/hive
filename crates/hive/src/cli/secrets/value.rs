@@ -25,6 +25,13 @@ pub enum NoValue {
     TooLong,
     /// The input did not read, by the kind of the error alone.
     Failed(io::ErrorKind),
+    /// The line typed at the prompt is empty.
+    Blank,
+    /// The prompt did not read, by the kind of the error alone.
+    Unprompted(io::ErrorKind),
+    /// The standard input is a terminal whose echo the prompt cannot turn off: on Windows the
+    /// pseudo-terminal of msys or cygwin, which is no console, as the mintty of Git Bash gives.
+    NoConsole,
 }
 
 impl fmt::Display for NoValue {
@@ -36,6 +43,17 @@ impl fmt::Display for NoValue {
                 "the value is longer than any store keeps, which is {MOST} bytes"
             ),
             Self::Failed(kind) => write!(f, "the standard input did not read: {kind}"),
+            Self::Blank => write!(
+                f,
+                "the line typed at the prompt is empty, which is no value"
+            ),
+            Self::Unprompted(kind) => write!(f, "the prompt did not read: {kind}"),
+            Self::NoConsole => write!(
+                f,
+                "the standard input is a terminal that is no console, as the mintty of Git Bash, \
+                 so the prompt could not hide what is typed: run the command in a console window \
+                 or through winpty, or give the value on the standard input"
+            ),
         }
     }
 }

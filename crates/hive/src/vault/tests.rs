@@ -38,6 +38,16 @@ pub(crate) const SEED: u64 = 2929;
 #[derive(Default)]
 pub(crate) struct Memory(pub(crate) Mutex<BTreeMap<String, Vec<u8>>>);
 
+impl Memory {
+    /// The entries, by name.
+    pub(crate) fn entries(&self) -> BTreeMap<String, Vec<u8>> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
 /// The store of the system of a test, over its entries in memory.
 pub(crate) struct Store(pub(crate) Arc<Memory>);
 
