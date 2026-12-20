@@ -367,72 +367,120 @@ macro_rules! folded_read {
 
 folded_read!(SqliteStore, SqliteReader, Pinned);
 
-/// Writes one group under its mark, in place of what it held under that mark.
-fn write(connection: &Connection, folded: &crate::log::fold::Folded) -> Result<(), StoreError> {
-    let (mark, run) = (
-        folded.mark.as_bytes().as_slice(),
-        folded.group.run.as_bytes().as_slice(),
-    );
-    connection
-        .execute(
-            "DELETE FROM folded_rows WHERE mark = ?1 AND \"group\" = ?2",
-            params![mark, run],
-        )
-        .map_err(StoreError::new)?;
-    connection
-        .execute(
-            "INSERT OR REPLACE INTO folded_groups (mark, \"group\", change, \"check\") VALUES (?1, ?2, ?3, ?4)",
-            params![
+/// The removal of the rows of a group under a mark, before the group is written again or once it
+/// stands in memory again. SQLite plans a statement over a table `WITHOUT ROWID` that is not a
+/// `SELECT` as though no index of it held what the statement reads, and with no statistics it
+/// takes the primary key from `mark` alone to find about ten rows. The folded rows of a store
+/// stand under one mark, but while a new one is written, so that plan walks the rows of every
+/// group folded: a cost that grows with the store, on the writer that hooks wait behind. The
+/// statement names the index of the rows of a group, and reads those rows and no other; should
+/// that index ever go, it fails to prepare.
+const ROWS_GONE: &str =
+    "DELETE FROM folded_rows INDEXED BY folded_rows_of_group WHERE mark = ?1 AND \"group\" = ?2";
+
+/// The removal of the rows of a group under each mark under which it is folded, through the index
+/// of the rows of a group, as [`ROWS_GONE`].
+const ROWS_GONE_UNDER_EVERY_MARK: &str = "DELETE FROM folded_rows INDEXED BY folded_rows_of_group \
+     WHERE \"group\" = ?1 AND mark IN (SELECT mark FROM folded_groups WHERE \"group\" = ?1)";
+
+/// The row of a group under a mark, which takes the change and the check of the fold in place of
+/// those that it held. It changes no column that the foreign key of the rows names, so SQLite
+/// looks for no row of the group. A replace would remove the row and write it anew, and SQLite
+/// would look for the rows that name it through the primary key from `mark` alone, twice.
+const GROUP: &str = "INSERT INTO folded_groups (mark, \"group\", change, \"check\") \
+     VALUES (?1, ?2, ?3, ?4) ON CONFLICT (mark, \"group\") \
+     DO UPDATE SET change = excluded.change, \"check\" = excluded.\"check\"";
+
+/// One row of a group.
+const ROW: &str = "INSERT INTO folded_rows (mark, family, key, \"group\", at, id, project, run, \
+     agent, session, node, name, ended, data) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)";
+
+/// The statements that write groups, prepared once for every group of a fold.
+struct Writing<'connection> {
+    /// [`ROWS_GONE`].
+    gone: rusqlite::Statement<'connection>,
+    /// [`GROUP`].
+    group: rusqlite::Statement<'connection>,
+    /// [`ROW`].
+    row: rusqlite::Statement<'connection>,
+}
+
+impl<'connection> Writing<'connection> {
+    /// The statements, on a connection.
+    fn new(connection: &'connection Connection) -> Result<Self, StoreError> {
+        let prepare = |sql| connection.prepare(sql).map_err(StoreError::new);
+        Ok(Self {
+            gone: prepare(ROWS_GONE)?,
+            group: prepare(GROUP)?,
+            row: prepare(ROW)?,
+        })
+    }
+
+    /// Writes one group under its mark, in place of what it held under that mark.
+    fn write(&mut self, folded: &crate::log::fold::Folded) -> Result<(), StoreError> {
+        let (mark, run) = (
+            folded.mark.as_bytes().as_slice(),
+            folded.group.run.as_bytes().as_slice(),
+        );
+        self.gone
+            .execute(params![mark, run])
+            .map_err(StoreError::new)?;
+        self.group
+            .execute(params![
                 mark,
                 run,
                 super::signed(folded.at.change().get())?,
                 i64::from(folded.at.check())
-            ],
-        )
-        .map_err(StoreError::new)?;
-    let mut insert = connection
-        .prepare(
-            "INSERT INTO folded_rows (mark, family, key, \"group\", at, id, project, run, agent, session, node, name, ended, data) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-        )
-        .map_err(StoreError::new)?;
-    for held in folded.all_rows() {
-        let id = |bytes: Option<&[u8; 16]>| bytes.map(|bytes| bytes.to_vec());
-        let (at, place) = held.place.key();
-        insert
-            .execute(params![
-                mark,
-                held.family,
-                held.key,
-                run,
-                at,
-                place.as_bytes().as_slice(),
-                id(held.project.as_ref().map(|id| id.as_bytes())),
-                id(held.run.as_ref().map(RunId::as_bytes)),
-                id(held.agent.as_ref().map(|id| id.as_bytes())),
-                id(held.session.as_ref().map(|id| id.as_bytes())),
-                id(held.node.as_ref().map(|id| id.as_bytes())),
-                held.name,
-                held.ended.map(Timestamp::unix_millis),
-                held.data,
             ])
-            .map_err(|error| {
-                StoreError::new(format!(
-                    "the folded row {} of the family {} was not written: {error}",
-                    held.key, held.family
-                ))
-            })?;
+            .map_err(StoreError::new)?;
+        for held in folded.all_rows() {
+            let id = |bytes: Option<&[u8; 16]>| bytes.map(|bytes| bytes.to_vec());
+            let (at, place) = held.place.key();
+            self.row
+                .execute(params![
+                    mark,
+                    held.family,
+                    held.key,
+                    run,
+                    at,
+                    place.as_bytes().as_slice(),
+                    id(held.project.as_ref().map(|id| id.as_bytes())),
+                    id(held.run.as_ref().map(RunId::as_bytes)),
+                    id(held.agent.as_ref().map(|id| id.as_bytes())),
+                    id(held.session.as_ref().map(|id| id.as_bytes())),
+                    id(held.node.as_ref().map(|id| id.as_bytes())),
+                    held.name,
+                    held.ended.map(Timestamp::unix_millis),
+                    held.data,
+                ])
+                .map_err(|error| {
+                    StoreError::new(format!(
+                        "the folded row {} of the family {} was not written: {error}",
+                        held.key, held.family
+                    ))
+                })?;
+        }
+        Ok(())
     }
-    Ok(())
+
+    /// The steps of the machine of SQLite that its statements took, the checks of the foreign key
+    /// within them included: a measure of the rows that they read, which no clock gives.
+    #[cfg(test)]
+    fn steps(&self) -> i64 {
+        [&self.gone, &self.group, &self.row]
+            .into_iter()
+            .map(|statement| i64::from(statement.get_status(rusqlite::StatementStatus::VmStep)))
+            .sum()
+    }
 }
 
 impl FoldedWrite for SqliteStore {
     fn fold(&mut self, folded: &[crate::log::fold::Folded]) -> Result<(), StoreError> {
         self.unit(core::convert::identity, |connection, _| {
             savepoint(connection, "fold", |connection| {
-                folded
-                    .iter()
-                    .try_for_each(|folded| write(connection, folded))
+                let mut writing = Writing::new(connection)?;
+                folded.iter().try_for_each(|folded| writing.write(folded))
             })
         })
     }
@@ -443,8 +491,7 @@ impl FoldedWrite for SqliteStore {
                 for run in groups {
                     let run = run.as_bytes().as_slice();
                     for sql in [
-                        "DELETE FROM folded_rows WHERE \"group\" = ?1 \
-                         AND mark IN (SELECT mark FROM folded_groups WHERE \"group\" = ?1)",
+                        ROWS_GONE_UNDER_EVERY_MARK,
                         "DELETE FROM folded_groups WHERE \"group\" = ?1",
                     ] {
                         connection.execute(sql, [run]).map_err(StoreError::new)?;
@@ -462,7 +509,7 @@ impl FoldedWrite for SqliteStore {
                 for run in groups {
                     let run = run.as_bytes().as_slice();
                     for sql in [
-                        "DELETE FROM folded_rows WHERE mark = ?1 AND \"group\" = ?2",
+                        ROWS_GONE,
                         "DELETE FROM folded_groups WHERE mark = ?1 AND \"group\" = ?2",
                     ] {
                         connection
