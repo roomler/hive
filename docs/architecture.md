@@ -282,11 +282,11 @@ A look asks the daemon through the API and never opens the database. It takes `-
 | `hive rules` | 1 | B28 | yes | The interceptor's rules, in the order in which they are asked. |
 | `hive doctor` | 1 | B22 | yes | Checks an installation and says what to fix. |
 | `hive jobs` | 2 | B34 | yes | Hive's own jobs: what is due and what ran. |
+| `hive secrets` | 2 | B29 | yes | The vault's handles, never a value; changes wait for the daemon. |
 | `hive answer` | 2 | B33 | no | Answers an item of the inbox. |
 | `hive proposals` | 2 | B37 | no | The proposals of the optimizer, by the saving they expect. |
 | `hive rotate` | 2 | B35 | no | Continues an agent in a new session. |
 | `hive sanitize` | 2 | B30 | no | The sanitizer, on a text. |
-| `hive secrets` | 2 | B29 | no | The secret handles, and where each is used. |
 | `hive plan` | 3 | B45 | no | A plan for a goal, before it runs. |
 | `hive preflight` | 3 | B45 | no | The checks of a plan before it runs. |
 | `hive run` | 3 | B43 | no | Starts a run for a goal. |

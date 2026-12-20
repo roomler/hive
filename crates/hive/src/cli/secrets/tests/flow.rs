@@ -1,0 +1,850 @@
+//! `hive secrets` against the daemon's routes of `secrets` through the hub of a test
+//! ([`Joined`]), and against daemons of a test's own that refuse, conflict, do not serve
+//! `secrets`, or do not answer: each change is recorded once the daemon took it and taken back
+//! where it did not, no value is asked for before the daemon is known to serve, and no output,
+//! answer, event or file holds a value. A daemon of a test may also let another command change
+//! the handle before it answers, which is how a race of two commands is played here, in order and
+//! with no wait.
+
+use std::cell::{Cell, RefCell};
+use std::io::{self, Read};
+
+use hive_api::contract::command::Accepted;
+use hive_api::contract::error::{ErrorCode, Problem};
+use hive_core::handle::{Handle, Reach, Scope};
+use hive_core::id::{AgentId, ProjectId, RunId, SessionId};
+use hive_core::time::Timestamp;
+use hive_vault::backends::{Backend, BackendError, BackendKind, MOST, Secret};
+use hive_vault::deliver::GrantToken;
+use hive_vault::handles::EntryName;
+use hive_vault::scope::{Line, Step, Tree, UseOf};
+use hive_vault::vault::{Add, Vault};
+
+use crate::cli::client::{Answered, Commanded};
+use crate::cli::code::Code;
+use crate::cli::secrets::command::{Daemon, World, run, segment};
+use crate::cli::secrets::prompt::Input;
+use crate::cli::secrets::value::NoValue;
+use crate::cli::words::Streams;
+use crate::vault::tests::{Joined, Store, everywhere, handle};
+use crate::vault::{By, NotOpened, open_over};
+
+/// What a daemon of a test does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Does {
+    /// It answers through the hub of the kit.
+    Hub,
+    /// It answers the list `501 not_built`, as a daemon that does not serve `secrets`.
+    NotBuilt,
+    /// It answers the list, and refuses each command, `422`.
+    Refuses,
+    /// It answers the list, and each command with a conflict, `409`.
+    Conflicts,
+    /// It answers the list, and each command `500`.
+    Fails,
+    /// It answers the list, and no command.
+    Silent,
+    /// It answers the list, and each command `202` with a body that does not read.
+    Unread,
+    /// It answers the list, and lets another command change the handle of each command before
+    /// it refuses it, `422`: the other gives a rotated handle a new scope, and adds a removed
+    /// handle again.
+    Overtaken,
+    /// It answers the list, and takes the lock of the vault before it refuses each command,
+    /// `422`, as another command of the vault holds it: the undo finds the vault busy. The test
+    /// lets the lock go after the command.
+    Busy,
+}
+
+/// The world of a test: the kit, what its daemon does, the value typed at its prompt where its
+/// input is a terminal, and the token of its grant.
+struct Test {
+    joined: Joined,
+    does: Does,
+    typed: Option<Vec<u8>>,
+    no_console: bool,
+    store: Cell<Stores>,
+    grant: RefCell<Option<GrantToken>>,
+    held: RefCell<Option<std::fs::File>>,
+    asked: Cell<usize>,
+    opened: Cell<usize>,
+    daemons: Cell<usize>,
+}
+
+impl Test {
+    fn new(word: &str, does: Does) -> Self {
+        Self {
+            joined: Joined::new(word),
+            does,
+            typed: None,
+            no_console: false,
+            store: Cell::new(Stores::All),
+            grant: RefCell::new(None),
+            held: RefCell::new(None),
+            asked: Cell::new(0),
+            opened: Cell::new(0),
+            daemons: Cell::new(0),
+        }
+    }
+
+    /// `hive secrets` with `words`, and `input` on its standard input: its code, its output and
+    /// its errors.
+    fn run(&self, words: &[&str], input: &[u8]) -> (Code, Vec<u8>, String) {
+        let mut input = Counted(input, &self.asked);
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        let code = run(
+            words,
+            self,
+            &mut Streams {
+                input: &mut input,
+                output: &mut output,
+                errors: &mut errors,
+            },
+        );
+        (
+            code,
+            output,
+            String::from_utf8(errors).expect("the errors are text"),
+        )
+    }
+
+    /// The value `n` of the canary.
+    fn value(&self, n: usize) -> Vec<u8> {
+        self.joined.canary.values()[n].clone()
+    }
+}
+
+/// What the store of the system of a test does beside keeping its entries.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stores {
+    /// Everything that it is asked.
+    All,
+    /// It says that it kept the key of the matcher, and keeps none.
+    LosesTheKey,
+    /// It removes no entry.
+    RemovesNothing,
+}
+
+/// The store of the system of a test, over its entries in memory, as [`Stores`] says.
+struct TestStore(Store, Stores);
+
+impl Backend for TestStore {
+    fn kind(&self) -> BackendKind {
+        BackendKind::System
+    }
+
+    fn most(&self) -> usize {
+        MOST
+    }
+
+    fn put(&self, entry: &EntryName, value: &Secret) -> Result<(), BackendError> {
+        if self.1 == Stores::LosesTheKey && entry.handle().is_none() {
+            return Ok(());
+        }
+        self.0.put(entry, value)
+    }
+
+    fn get(&self, entry: &EntryName) -> Result<Secret, BackendError> {
+        self.0.get(entry)
+    }
+
+    fn remove(&self, entry: &EntryName) -> Result<(), BackendError> {
+        if self.1 == Stores::RemovesNothing {
+            return Err(BackendError::Failed(
+                "the store of the test removes nothing".to_owned(),
+            ));
+        }
+        self.0.remove(entry)
+    }
+}
+
+/// An input that counts its reads.
+struct Counted<'a>(&'a [u8], &'a Cell<usize>);
+
+impl Read for Counted<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.1.set(self.1.get() + 1);
+        self.0.read(buffer)
+    }
+}
+
+impl World for Test {
+    fn daemon(&self) -> io::Result<Box<dyn Daemon + '_>> {
+        self.daemons.set(self.daemons.get() + 1);
+        Ok(Box::new(TestDaemon(self)))
+    }
+
+    fn vault(&self, by: By) -> Result<Vault, NotOpened> {
+        self.opened.set(self.opened.get() + 1);
+        let system = match by {
+            By::Book => Err(BackendError::Unavailable("reads no value".to_owned())),
+            By::Person | By::Helper => Ok(Box::new(TestStore(
+                Store(std::sync::Arc::clone(&self.joined.memory)),
+                self.store.get(),
+            )) as Box<dyn Backend>),
+        };
+        open_over(self.joined.home.folder(), self.joined.node, system).map_err(NotOpened::Vault)
+    }
+
+    fn input(&self) -> Input {
+        if self.no_console {
+            Input::NoConsole
+        } else if self.typed.is_some() {
+            Input::Terminal
+        } else {
+            Input::Stream
+        }
+    }
+
+    fn typed(&self, words: &str) -> Result<Secret, NoValue> {
+        assert!(words.contains("it is not shown"), "{words}");
+        self.asked.set(self.asked.get() + 1);
+        Ok(Secret::new(self.typed.clone().expect("a typed value")))
+    }
+
+    fn grant(&self) -> Option<GrantToken> {
+        self.grant.borrow_mut().take()
+    }
+}
+
+/// The daemon of a test.
+struct TestDaemon<'t>(&'t Test);
+
+/// The problem `code` as an answer.
+fn problem(code: ErrorCode) -> Problem {
+    Problem::new(code, format!("the daemon of the test answers {code:?}"))
+}
+
+impl Daemon for TestDaemon<'_> {
+    fn get(&self, target: &str) -> io::Result<Answered> {
+        if self.0.does == Does::NotBuilt {
+            let body = serde_json::to_vec(&problem(ErrorCode::NotBuilt)).unwrap();
+            return Ok(Answered { status: 501, body });
+        }
+        let answer = self.0.joined.ask("GET", target, b"", false);
+        Ok(Answered {
+            status: answer.status,
+            body: answer.body,
+        })
+    }
+
+    fn command(&self, target: &str, body: &[u8]) -> io::Result<Commanded> {
+        match self.0.does {
+            Does::Hub | Does::NotBuilt => {}
+            Does::Refuses => return Ok(Commanded::Refused(problem(ErrorCode::CommandRefused))),
+            Does::Conflicts => {
+                return Ok(Commanded::Conflict(problem(ErrorCode::CommandConflict)));
+            }
+            Does::Fails => {
+                let body = serde_json::to_vec(&problem(ErrorCode::Internal)).unwrap();
+                return Ok(Commanded::Other(Answered { status: 500, body }));
+            }
+            Does::Silent => return Err(io::Error::from(io::ErrorKind::ConnectionReset)),
+            Does::Unread => {
+                return Ok(Commanded::Other(Answered {
+                    status: 202,
+                    body: b"{\"accepted\":".to_vec(),
+                }));
+            }
+            Does::Overtaken => {
+                self.overtake(target);
+                return Ok(Commanded::Refused(problem(ErrorCode::CommandRefused)));
+            }
+            Does::Busy => {
+                let lock = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(crate::vault::folder(self.0.joined.home.folder()).join("vault.lock"))?;
+                lock.try_lock()
+                    .expect("the lock of the vault is free when the daemon answers");
+                *self.0.held.borrow_mut() = Some(lock);
+                return Ok(Commanded::Refused(problem(ErrorCode::CommandRefused)));
+            }
+        }
+        let answer = self.0.joined.ask("POST", target, body, true);
+        let problem = || serde_json::from_slice::<Problem>(&answer.body).expect("a problem");
+        Ok(match answer.status {
+            202 => Commanded::Accepted(
+                serde_json::from_slice::<Accepted>(&answer.body).expect("an accepted command"),
+            ),
+            409 => Commanded::Conflict(problem()),
+            422 => Commanded::Refused(problem()),
+            status => Commanded::Other(Answered {
+                status,
+                body: answer.body.clone(),
+            }),
+        })
+    }
+}
+
+impl TestDaemon<'_> {
+    /// Another command changes the handle of the command to `target` before the daemon answers:
+    /// it gives a rotated handle a new scope, and adds a removed handle again with the value 3 of
+    /// the canary.
+    fn overtake(&self, target: &str) {
+        let joined = &self.0.joined;
+        let vault = joined.vault();
+        let handle = handle("acme/raced");
+        if target.ends_with("/rotated") {
+            let scope = Scope {
+                roles: Reach::Only {
+                    only: vec!["reviewer".parse().unwrap()],
+                },
+                ..everywhere()
+            };
+            let scoped = vault.rescope(&handle, scope).unwrap();
+            vault.done(scoped).unwrap();
+        } else if target.ends_with("/remove") {
+            let add = Add {
+                handle,
+                backend: None,
+                delivery: None,
+                scope: everywhere(),
+            };
+            vault
+                .add(add, Secret::new(joined.canary.values()[3].clone()))
+                .unwrap();
+        }
+    }
+}
+
+/// The entries of the store of the system, by name.
+fn entries(test: &Test) -> Vec<String> {
+    test.joined.memory.entries().into_keys().collect()
+}
+
+/// Whether `entry` is an entry of a key of the matcher, `hive/<vault id>/matcher.<key id>`, which
+/// no handle names.
+fn is_matcher(entry: &str) -> bool {
+    entry
+        .split('/')
+        .nth(2)
+        .and_then(|name| name.strip_prefix(EntryName::MATCHER))
+        .is_some_and(|key| key.starts_with('.'))
+}
+
+/// The handles whose values the matcher of the vault finds in `value`.
+fn found(test: &Test, value: &[u8]) -> Vec<Handle> {
+    let text = [b"in a text: ".as_slice(), value, b" and more"].concat();
+    let vault = test.vault(By::Person).unwrap();
+    vault
+        .matcher()
+        .expect("the matcher opens")
+        .find(&text)
+        .into_iter()
+        .map(|span| span.handle)
+        .collect()
+}
+
+#[test]
+fn each_change_is_recorded_once_the_daemon_took_it_and_nothing_shows_a_value() {
+    let mut test = Test::new("secrets-flow", Does::Hub);
+    let handle = handle("acme/flow");
+    let mut outputs = Vec::new();
+    let mut add = test.value(0);
+    add.extend_from_slice(b"\r\n");
+    let (code, output, errors) = test.run(&["add", "vault:acme/flow", "--everywhere"], &add);
+    assert_eq!(code, Code::Done, "{errors}");
+    let said = String::from_utf8(output.clone()).unwrap();
+    assert!(
+        said.starts_with("Stored vault:acme/flow in the store of the system"),
+        "{said}"
+    );
+    outputs.push(output);
+    assert_eq!(test.joined.events("secret.stored").len(), 1);
+    assert_eq!(found(&test, &test.value(0)), std::slice::from_ref(&handle));
+    let entry = entries(&test);
+    assert_eq!(entry.len(), 2, "the value and the key of the matcher");
+    // The value of a rotation is typed at the prompt.
+    test.typed = Some(test.value(1));
+    let (code, output, errors) = test.run(&["rotated", "vault:acme/flow"], b"");
+    assert_eq!(code, Code::Done, "{errors}");
+    outputs.push(output);
+    assert_eq!(test.joined.events("secret.rotated").len(), 1);
+    assert_eq!(
+        entries(&test).len(),
+        2,
+        "the entry of the value before left its store"
+    );
+    assert_eq!(
+        found(&test, &test.value(0)),
+        std::slice::from_ref(&handle),
+        "a session that started before the rotation may print the value before (T148)"
+    );
+    assert_eq!(found(&test, &test.value(1)), std::slice::from_ref(&handle));
+    test.typed = None;
+    let (code, output, errors) = test.run(&["scope", "vault:acme/flow", "--role", "reviewer"], b"");
+    assert_eq!(code, Code::Done, "{errors}");
+    outputs.push(output);
+    assert_eq!(test.joined.events("secret.scoped").len(), 1);
+    let (code, output, errors) = test.run(&["list"], b"");
+    assert_eq!(code, Code::Done, "{errors}");
+    let list = String::from_utf8(output.clone()).unwrap();
+    assert!(
+        list.contains("vault:acme/flow") && list.contains("reviewer"),
+        "{list}"
+    );
+    outputs.push(output);
+    let (code, output, errors) = test.run(&["remove", "vault:acme/flow"], b"");
+    assert_eq!(code, Code::Done, "{errors}");
+    outputs.push(output);
+    assert_eq!(test.joined.events("secret.removed").len(), 1);
+    assert_eq!(test.vault(By::Book).unwrap().records().unwrap(), []);
+    assert_eq!(
+        entries(&test).len(),
+        1,
+        "the key of the matcher alone stays"
+    );
+    assert_eq!(
+        found(&test, &test.value(1)),
+        [handle],
+        "the prints of a removed value stay"
+    );
+    for event in test.joined.texts() {
+        let event: serde_json::Value = serde_json::from_str(&event).unwrap();
+        assert_eq!(event["actor"]["kind"], "person", "{event}");
+    }
+    let outputs = outputs.concat();
+    test.joined.no_value_anywhere(&[("the output", &outputs)]);
+}
+
+#[test]
+fn a_change_that_the_daemon_did_not_take_is_taken_back() {
+    for does in [Does::Refuses, Does::Conflicts, Does::Fails, Does::Silent] {
+        let word = format!("secrets-undo-{does:?}").to_lowercase();
+        let test = Test::new(&word, does);
+        let (code, output, errors) = test.run(
+            &["add", "vault:acme/undone", "--everywhere"],
+            &test.value(0),
+        );
+        assert_eq!(code, Code::Failed, "{does:?}: {errors}");
+        assert!(output.is_empty());
+        assert!(
+            errors.contains("The change was taken back"),
+            "{does:?}: {errors}"
+        );
+        assert_eq!(
+            test.vault(By::Book).unwrap().records().unwrap(),
+            [],
+            "{does:?}"
+        );
+        assert!(
+            entries(&test).iter().all(|entry| is_matcher(entry)),
+            "{does:?}: the entry of the value left its store: {:?}",
+            entries(&test)
+        );
+        test.joined
+            .no_value_anywhere(&[("the errors", errors.as_bytes())]);
+    }
+    // Each change of a handle that the daemon recorded, then did not take.
+    let mut hub = Test::new("secrets-undo-changes", Does::Hub);
+    let (code, _, errors) = hub.run(
+        &[
+            "add",
+            "vault:acme/kept",
+            "--delivery",
+            "helper",
+            "--everywhere",
+        ],
+        &hub.value(0),
+    );
+    assert_eq!(code, Code::Done, "{errors}");
+    let before = hub.vault(By::Book).unwrap().records().unwrap();
+    let kept = entries(&hub);
+    let mut said = Vec::new();
+    for does in [Does::Refuses, Does::Conflicts, Does::Fails, Does::Silent] {
+        hub.does = does;
+        for (words, input) in [
+            (&["rotated", "vault:acme/kept"][..], hub.value(1)),
+            (
+                &[
+                    "scope",
+                    "vault:acme/kept",
+                    "--node",
+                    "019af463-8f9b-7001-8203-040506070809",
+                ][..],
+                Vec::new(),
+            ),
+            (&["remove", "vault:acme/kept"][..], Vec::new()),
+        ] {
+            let (code, output, errors) = hub.run(words, &input);
+            assert_eq!(code, Code::Failed, "{does:?} {words:?}: {errors}");
+            assert!(output.is_empty(), "{does:?} {words:?}");
+            assert!(
+                errors.contains("The change was taken back"),
+                "{does:?}: {errors}"
+            );
+            assert_eq!(
+                hub.vault(By::Book).unwrap().records().unwrap(),
+                before,
+                "{does:?} {words:?}: the record is as it was"
+            );
+            assert_eq!(
+                entries(&hub),
+                kept,
+                "{does:?} {words:?}: the store holds what it held"
+            );
+            said.extend_from_slice(errors.as_bytes());
+        }
+    }
+    assert_eq!(hub.joined.texts().len(), 1, "only the add was recorded");
+    hub.joined.no_value_anywhere(&[("the errors", &said)]);
+}
+
+/// The names of the entries that the records of the book of `test` name, and of the key of the
+/// matcher, in their order.
+fn named(test: &Test) -> Vec<String> {
+    let vault = test.vault(By::Book).unwrap();
+    let mut named: Vec<String> = vault
+        .records()
+        .unwrap()
+        .iter()
+        .map(|record| EntryName::new(vault.id(), &record.handle, &record.mark).text())
+        .chain(entries(test).into_iter().filter(|entry| is_matcher(entry)))
+        .collect();
+    named.sort();
+    named
+}
+
+#[test]
+fn an_undo_that_another_command_overtook_says_so_and_leaves_no_value_unnamed() {
+    let mut test = Test::new("secrets-overtaken", Does::Hub);
+    let (code, _, errors) = test.run(&["add", "vault:acme/raced", "--everywhere"], &test.value(0));
+    assert_eq!(code, Code::Done, "{errors}");
+    let mut said = Vec::new();
+    // A rotation that the daemon refused once another command gave the handle a new scope.
+    test.does = Does::Overtaken;
+    let (code, output, errors) = test.run(&["rotated", "vault:acme/raced"], &test.value(1));
+    assert_eq!(code, Code::Failed, "{errors}");
+    assert!(output.is_empty());
+    assert!(
+        errors.contains("another command changed vault:acme/raced meanwhile")
+            && errors.contains("the log holds no event of this change")
+            && errors.contains("The entry of the value before this change left its store")
+            && errors.contains(
+                "The value that this change stored stays where the record of that command names it"
+            ),
+        "{errors}"
+    );
+    assert!(!errors.contains("took its own entry out"), "{errors}");
+    assert_eq!(
+        entries(&test),
+        named(&test),
+        "the store keeps no value that no record names"
+    );
+    let record = test
+        .vault(By::Book)
+        .unwrap()
+        .record(&handle("acme/raced"))
+        .unwrap()
+        .unwrap();
+    assert!(
+        record.rotated.is_some(),
+        "the vault keeps what the other command left"
+    );
+    said.extend_from_slice(errors.as_bytes());
+    // A removal that the daemon refused once another command added the handle again.
+    let (code, _, errors) = test.run(&["remove", "vault:acme/raced"], b"");
+    assert_eq!(code, Code::Failed, "{errors}");
+    assert!(
+        errors.contains("The entry of the removed value left its store"),
+        "{errors}"
+    );
+    assert_eq!(entries(&test), named(&test));
+    said.extend_from_slice(errors.as_bytes());
+    // A store that removes nothing: the entry that stays is named.
+    test.store.set(Stores::RemovesNothing);
+    let (code, _, errors) = test.run(&["rotated", "vault:acme/raced"], &test.value(2));
+    assert_eq!(code, Code::Failed, "{errors}");
+    assert!(
+        errors.contains("The store did not remove the entry hive/")
+            && errors.contains("vault:acme/raced")
+            && errors.contains("of the value before this change")
+            && errors.contains("store's own tool"),
+        "{errors}"
+    );
+    said.extend_from_slice(errors.as_bytes());
+    test.joined.no_value_anywhere(&[("the errors", &said)]);
+}
+
+#[test]
+fn an_undo_that_finds_the_vault_busy_says_the_change_stands_and_names_the_entry_before() {
+    let mut test = Test::new("secrets-busy", Does::Hub);
+    let (code, _, errors) = test.run(&["add", "vault:acme/busy", "--everywhere"], &test.value(0));
+    assert_eq!(code, Code::Done, "{errors}");
+    let mut said = String::new();
+    test.does = Does::Busy;
+    for (words, input) in [
+        (["rotated", "vault:acme/busy"], test.value(1)),
+        (["remove", "vault:acme/busy"], Vec::new()),
+    ] {
+        let (code, output, errors) = test.run(&words, &input);
+        let held = test.held.borrow_mut().take();
+        assert!(held.is_some(), "the daemon held the vault");
+        drop(held);
+        assert_eq!(code, Code::Failed, "{errors}");
+        assert!(output.is_empty());
+        assert!(
+            errors.contains("not taken back (another command held the vault)")
+                && errors.contains("it stands in the vault, and the log holds no event of it")
+                && errors.contains("store's own tool"),
+            "{errors}"
+        );
+        assert!(!errors.contains("run this one again"), "{errors}");
+        said.push_str(&errors);
+        let named = named(&test);
+        let unnamed: Vec<String> = entries(&test)
+            .into_iter()
+            .filter(|entry| !named.contains(entry))
+            .collect();
+        assert!(
+            !unnamed.is_empty(),
+            "the change stands, and its entry before"
+        );
+        for entry in unnamed {
+            assert!(said.contains(&entry), "no words name {entry}");
+        }
+    }
+    let record = test
+        .vault(By::Book)
+        .unwrap()
+        .record(&handle("acme/busy"))
+        .unwrap();
+    assert!(record.is_none(), "the removal stands");
+    test.joined
+        .no_value_anywhere(&[("the errors", said.as_bytes())]);
+}
+
+#[test]
+fn a_202_whose_body_does_not_read_finishes_the_change_and_says_so() {
+    let test = Test::new("secrets-unread", Does::Unread);
+    let (code, output, errors) = test.run(
+        &["add", "vault:acme/unread", "--everywhere"],
+        &test.value(0),
+    );
+    assert_eq!(code, Code::Failed, "{errors}");
+    assert!(
+        errors.contains("202") && errors.contains("did not read as the event"),
+        "{errors}"
+    );
+    let said = String::from_utf8(output.clone()).unwrap();
+    assert!(said.starts_with("Stored vault:acme/unread"), "{said}");
+    assert_eq!(
+        test.vault(By::Book).unwrap().records().unwrap().len(),
+        1,
+        "the change stands, as the daemon took it"
+    );
+    test.joined
+        .no_value_anywhere(&[("the output", &output), ("the errors", errors.as_bytes())]);
+}
+
+#[test]
+fn a_terminal_that_is_no_console_gives_no_value_and_says_how_to_give_one() {
+    let mut test = Test::new("secrets-no-console", Does::Hub);
+    test.no_console = true;
+    for words in [
+        &["add", "vault:acme/mintty", "--everywhere"][..],
+        &["rotated", "vault:acme/mintty"][..],
+    ] {
+        let (code, output, errors) = test.run(words, b"never read");
+        assert_eq!(code, Code::Failed, "{words:?}: {errors}");
+        assert!(output.is_empty());
+        assert!(
+            errors.contains("no console")
+                && errors.contains("console window")
+                && errors.contains("winpty")
+                && errors.contains("standard input"),
+            "{errors}"
+        );
+    }
+    assert_eq!(test.asked.get(), 0, "nothing was typed or read");
+    assert_eq!(test.vault(By::Book).unwrap().records().unwrap(), []);
+    assert!(
+        entries(&test).iter().all(|entry| is_matcher(entry)),
+        "no value was stored"
+    );
+}
+
+#[test]
+fn no_value_is_asked_for_before_the_daemon_is_known_to_serve_secrets() {
+    let test = Test::new("secrets-not-built", Does::NotBuilt);
+    let (code, output, errors) = test.run(&["add", "vault:acme/early", "--everywhere"], b"x");
+    assert_eq!(code, Code::Failed);
+    assert!(output.is_empty());
+    assert!(errors.contains("does not serve secrets"), "{errors}");
+    assert_eq!(test.asked.get(), 0, "no value was read");
+    assert_eq!(test.opened.get(), 0, "the vault was not opened");
+    // Wrong words end before the daemon is asked.
+    let (code, _, errors) = test.run(&["add", "vault:acme/early"], b"x");
+    assert_eq!(code, Code::Words);
+    assert!(
+        errors.contains("needs a scope") && errors.contains("usage: hive secrets"),
+        "{errors}"
+    );
+    assert_eq!((test.daemons.get(), test.asked.get()), (1, 0));
+    test.joined
+        .no_value_anywhere(&[("the errors", errors.as_bytes())]);
+}
+
+/// A use of a session of a builder on the node of `test`.
+fn session(test: &Test) -> UseOf {
+    let at = Timestamp::from_unix_millis(7).unwrap();
+    UseOf {
+        node: test.joined.node,
+        tree: Tree {
+            run: Some(RunId::new(at, [7; 10])),
+            agent: Some(AgentId::new(at, [8; 10])),
+            session: Some(SessionId::new(at, [9; 10])),
+        },
+        line: Line(vec![Step {
+            project: ProjectId::new(at, [1; 10]),
+            sealed: false,
+            limit: None,
+        }]),
+        role: Some("builder".parse().unwrap()),
+        actor: None,
+    }
+}
+
+#[test]
+fn the_helper_writes_the_value_only_after_the_daemon_admitted_its_use() {
+    let test = Test::new("secrets-helper", Does::Hub);
+    let (code, _, errors) = test.run(
+        &[
+            "add",
+            "vault:acme/key",
+            "--delivery",
+            "helper",
+            "--everywhere",
+        ],
+        &test.value(2),
+    );
+    assert_eq!(code, Code::Done, "{errors}");
+    let mut said = errors.into_bytes();
+    let vault = test.vault(By::Person).unwrap();
+    let handle = handle("acme/key");
+    let granted = vault
+        .grant(&session(&test), std::slice::from_ref(&handle))
+        .unwrap();
+    let (grant, token) = granted
+        .after(|_| Ok::<(), ()>(()))
+        .unwrap()
+        .expect("a grant is made");
+    let text = token.expose(str::to_owned);
+    *test.grant.borrow_mut() = Some(GrantToken::from_text(text.clone()));
+    let (code, output, errors) = test.run(&["helper", "vault:acme/key"], b"");
+    assert_eq!(code, Code::Done, "{errors}");
+    assert_eq!(
+        output,
+        test.value(2),
+        "the value alone, on the standard output"
+    );
+    said.extend_from_slice(errors.as_bytes());
+    let used = test.joined.events("secret.used");
+    assert_eq!(used.len(), 1);
+    assert_eq!(
+        used[0]["actor"],
+        serde_json::Value::Null,
+        "a use names no actor"
+    );
+    vault.revoke(&grant).unwrap();
+    *test.grant.borrow_mut() = Some(GrantToken::from_text(text));
+    let (code, output, errors) = test.run(&["helper", "vault:acme/key"], b"");
+    assert_eq!(code, Code::Failed);
+    assert!(output.is_empty(), "a refused use gives no value");
+    assert!(errors.contains("did not admit"), "{errors}");
+    said.extend_from_slice(errors.as_bytes());
+    let denied = test.joined.events("secret.denied");
+    assert_eq!(denied.len(), 1);
+    assert_eq!(denied[0]["data"]["reason"]["kind"], "grant_revoked");
+    // A token of no grant is refused and writes nothing.
+    *test.grant.borrow_mut() = Some(GrantToken::from_text("0".repeat(64)));
+    let (code, _, errors) = test.run(&["helper", "vault:acme/key"], b"");
+    assert_eq!(code, Code::Failed);
+    assert!(errors.contains("no grant"), "{errors}");
+    said.extend_from_slice(errors.as_bytes());
+    assert_eq!(test.joined.texts().len(), 3);
+    // A helper outside a session that Hive started has no token.
+    let (code, _, errors) = test.run(&["helper", "vault:acme/key"], b"");
+    assert_eq!(code, Code::Failed);
+    assert!(errors.contains("HIVE_VAULT_GRANT"), "{errors}");
+    said.extend_from_slice(errors.as_bytes());
+    test.joined.no_value_anywhere(&[("the errors", &said)]);
+}
+
+#[test]
+fn the_check_says_what_each_value_read_and_whether_the_matcher_opens() {
+    let test = Test::new("secrets-check", Does::Hub);
+    for (n, path) in ["acme/one", "acme/two"].into_iter().enumerate() {
+        let (code, _, errors) = test.run(
+            &["add", &format!("vault:{path}"), "--everywhere"],
+            &test.value(n),
+        );
+        assert_eq!(code, Code::Done, "{errors}");
+    }
+    let (code, output, errors) = test.run(&["check"], b"");
+    assert_eq!(code, Code::Done, "{errors}");
+    let said = String::from_utf8(output.clone()).unwrap();
+    assert!(
+        said.contains("vault:acme/one  read") && said.contains("vault:acme/two  read"),
+        "{said}"
+    );
+    assert!(
+        said.contains("The matcher finds every guarded value"),
+        "{said}"
+    );
+    // A value that left its store behind the vault is said, and closes nothing that was open.
+    let gone: Vec<String> = entries(&test)
+        .into_iter()
+        .filter(|entry| entry.contains("acme/one"))
+        .collect();
+    for entry in &gone {
+        test.joined.memory.0.lock().unwrap().remove(entry);
+    }
+    let (code, again, _) = test.run(&["check"], b"");
+    assert_eq!(code, Code::Failed);
+    let again = String::from_utf8(again).unwrap();
+    assert!(
+        again.contains("vault:acme/one  the store holds no such entry"),
+        "{again}"
+    );
+    test.joined
+        .no_value_anywhere(&[("the output", &[output, again.into_bytes()].concat())]);
+    assert_eq!(segment(&handle("acme/one")), "vault%3Aacme%2Fone");
+}
+
+#[test]
+fn the_check_says_that_the_matcher_is_closed_and_ends_with_1() {
+    let test = Test::new("secrets-check-closed", Does::Hub);
+    let (code, _, errors) = test.run(
+        &["add", "vault:acme/closed", "--everywhere"],
+        &test.value(0),
+    );
+    assert_eq!(code, Code::Done, "{errors}");
+    // The key of the matcher is gone, and the store loses the one that the check makes anew, so
+    // every value reads and the matcher stays closed.
+    for entry in entries(&test) {
+        if is_matcher(&entry) {
+            test.joined.memory.0.lock().unwrap().remove(&entry);
+        }
+    }
+    test.store.set(Stores::LosesTheKey);
+    let (code, output, errors) = test.run(&["check"], b"");
+    let said = String::from_utf8(output.clone()).unwrap();
+    assert_eq!(code, Code::Failed, "{said}{errors}");
+    assert!(said.contains("vault:acme/closed  read"), "{said}");
+    assert!(
+        said.contains("The matcher is closed, and the sanitizer holds texts back"),
+        "{said}"
+    );
+    assert!(!said.contains("finds every guarded value"), "{said}");
+    test.joined.no_value_anywhere(&[("the output", &output)]);
+}
+
+#[test]
+fn the_usage_fits_80_columns() {
+    for line in crate::cli::secrets::words::USAGE.lines() {
+        assert!(line.chars().count() <= 80, "{line}");
+    }
+}

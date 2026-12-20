@@ -413,27 +413,113 @@ fn an_undo_of_a_rotation_whose_prints_were_taken_anew_closes_the_matcher_until_c
     assert!(found(&kit.vault, &text_of(&values[1])).is_empty());
 }
 
-/// A change that another command changed again before it was taken back is left to the other:
-/// the undo says that it raced and removes no entry that the other's record may name.
+/// A change that another command changed again before it was taken back is left to the other,
+/// and says so as an undo that was overtaken. The entry that a rotation or a removal switched
+/// away from, which no record names any more, leaves its store; the entry that an add or a
+/// rotation stored stays for the record of the other command. No entry stays that no record and
+/// no answer names.
 #[test]
 fn an_undo_after_another_change_leaves_the_other_change() {
     let kit = kit("undo-raced");
     let handle = kit.add("acme/twice", Delivery::Environment, everything(), 0);
+    let before = entry_of(&kit.vault, &handle);
     let value = Secret::new(kit.canary.values()[1].clone());
     let rotated = kit.vault.rotate(&handle, value).unwrap();
     let scoped = kit.vault.rescope(&handle, only_role("reviewer")).unwrap();
-    let after = (kit.vault.records().unwrap(), entries(&kit.kept));
+    let records = kit.vault.records().unwrap();
+    let mut left = entries(&kit.kept);
+    assert!(
+        left.remove(&before).is_some(),
+        "the entry before is kept until the undo"
+    );
     assert_eq!(
         kit.vault.undo(rotated).err(),
-        Some(VaultError::Raced(handle.clone()))
+        Some(VaultError::Overtaken(handle.clone()))
     );
-    assert_eq!((kit.vault.records().unwrap(), entries(&kit.kept)), after);
+    assert_eq!(
+        (kit.vault.records().unwrap(), entries(&kit.kept)),
+        (records, left),
+        "the record of the other command stays, and the entry before left its store"
+    );
+    assert_eq!(
+        entries(&kit.kept)[&entry_of(&kit.vault, &handle)],
+        kit.canary.values()[1],
+        "the record names the new value"
+    );
     kit.vault.done(scoped).unwrap();
+    // A removal that another command overtook by adding the handle again.
+    let gone = entry_of(&kit.vault, &handle);
     let removed = kit.vault.remove(&handle).unwrap();
     kit.add("acme/twice", Delivery::Environment, everything(), 2);
     assert_eq!(
         kit.vault.undo(removed).err(),
-        Some(VaultError::Raced(handle))
+        Some(VaultError::Overtaken(handle.clone()))
+    );
+    assert!(
+        !entries(&kit.kept).contains_key(&gone),
+        "the entry of the removed value left its store"
+    );
+    assert_eq!(delivered(&kit.vault, &handle), kit.canary.values()[2]);
+    // A new scope and an add that another command overtook leave every entry.
+    let scoped = kit.vault.rescope(&handle, only_role("reviewer")).unwrap();
+    let removed = kit.vault.remove(&handle).unwrap();
+    let kept = entries(&kit.kept);
+    assert_eq!(
+        kit.vault.undo(scoped).err(),
+        Some(VaultError::Overtaken(handle.clone()))
+    );
+    kit.vault.undo(removed).unwrap();
+    assert_eq!(entries(&kit.kept), kept);
+    let new = Handle::try_from("vault:acme/new".to_owned()).unwrap();
+    let value = Secret::new(kit.canary.values()[0].clone());
+    let added = Change::from(kit.vault.add(adding(&new), value).unwrap());
+    let stored = entry_of(&kit.vault, &new);
+    let value = Secret::new(kit.canary.values()[1].clone());
+    let rotated = kit.vault.rotate(&new, value).unwrap();
+    assert_eq!(
+        kit.vault.undo(added).err(),
+        Some(VaultError::Overtaken(new.clone()))
+    );
+    assert!(
+        entries(&kit.kept).contains_key(&stored),
+        "the entry of the add stays, as the undo of the rotation names it again"
+    );
+    kit.vault.undo(rotated).unwrap();
+    assert_eq!(delivered(&kit.vault, &new), kit.canary.values()[0]);
+    assert_eq!(entries(&kit.kept).len(), kept.len() + 1);
+}
+
+/// An undo that another command overtook, whose store does not remove the entry that the change
+/// switched away from, names that entry: no value stays in a store that nothing names.
+#[test]
+fn an_overtaken_undo_whose_store_keeps_the_entry_before_names_it() {
+    let scratch = Scratch::new("overtaken-stays");
+    let kept = Arc::new(Kept::default());
+    let root = scratch.folder().root().to_path_buf();
+    let canary = Canary::new(SEED, 2);
+    let stays = handle("acme/overtaken");
+    let vault = asking(&root, &kept, Box::new(|| ()), false, 6);
+    vault
+        .add(adding(&stays), Secret::new(canary.values()[0].clone()))
+        .unwrap();
+    let old = entry_of(&vault, &stays);
+    let rotated = vault
+        .rotate(&stays, Secret::new(canary.values()[1].clone()))
+        .unwrap();
+    let _scoped = vault.rescope(&stays, only_role("reviewer")).unwrap();
+    let Some(VaultError::Left {
+        error,
+        entry,
+        removal,
+    }) = vault.undo(rotated).err()
+    else {
+        panic!("an entry before that stays is not named");
+    };
+    assert_eq!(*error, VaultError::Overtaken(stays));
+    assert_eq!(entry, old);
+    assert_eq!(
+        removal,
+        BackendError::Failed("the store refused".to_owned())
     );
 }
 
@@ -873,4 +959,63 @@ fn the_debug_of_a_rotation_shows_no_print() {
     assert!(debug.contains("Printed(13 prints)"), "{debug}");
     assert!(!debug.contains("Print {"), "{debug}");
     kit.vault.done(rotated).unwrap();
+}
+
+/// A session that started before a rotation, or before a removal, holds the old value in its
+/// environment, and outlives the change: [`Vault::finish`] removes the entry that the book no
+/// longer names and leaves every print, so the matcher still finds the old value in what that
+/// session prints (decision T148), and finds the new one too.
+#[test]
+fn a_session_that_outlives_a_change_finished_by_the_command_line_is_still_matched() {
+    let kit = kit("finish");
+    let rotated = kit.add(
+        "acme/finish-rotated",
+        Delivery::Environment,
+        everything(),
+        0,
+    );
+    let removed = kit.add(
+        "acme/finish-removed",
+        Delivery::Environment,
+        everything(),
+        1,
+    );
+    let held = delivered(&kit.vault, &rotated);
+    assert_eq!(
+        held,
+        kit.canary.values()[0],
+        "the session holds the old value"
+    );
+    let value = Secret::new(kit.canary.values()[2].clone());
+    let change = kit.vault.rotate(&rotated, value).unwrap();
+    let new = entry_of(&kit.vault, &rotated);
+    kit.vault.finish(change).unwrap();
+    let removal = kit.vault.remove(&removed).unwrap();
+    kit.vault.finish(removal).unwrap();
+    assert_eq!(
+        entries(&kit.kept),
+        BTreeMap::from([(new, kit.canary.values()[2].clone())]),
+        "the entries that no record names go once the changes are finished"
+    );
+    assert_eq!(
+        found(&kit.vault, &text_of(&held)),
+        core::slice::from_ref(&rotated),
+        "what the session prints of its old value is still found"
+    );
+    assert_eq!(
+        found(&kit.vault, &text_of(&kit.canary.values()[2])),
+        core::slice::from_ref(&rotated)
+    );
+    assert_eq!(
+        found(&kit.vault, &text_of(&kit.canary.values()[1])),
+        [removed],
+        "a removed value is still found"
+    );
+    let added = Change::Added(kit.vault.record(&rotated).unwrap().unwrap());
+    kit.vault.finish(added).unwrap();
+    assert_eq!(
+        entries(&kit.kept).len(),
+        1,
+        "an add that is finished keeps its entry"
+    );
 }

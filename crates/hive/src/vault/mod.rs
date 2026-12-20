@@ -228,6 +228,11 @@ pub fn said(error: &VaultError) -> String {
             "another command added or changed {} meanwhile; this one took its own entry out again",
             handle.as_str()
         ),
+        VaultError::Overtaken(handle) => format!(
+            "another command changed {} after this change and before it was taken back, and the \
+             vault keeps what that command left",
+            handle.as_str()
+        ),
         VaultError::Left {
             error,
             entry,
