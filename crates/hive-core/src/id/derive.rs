@@ -161,6 +161,14 @@ impl WorkspaceId {
             .concat();
         Self(derive_uuid("workspace", node.as_bytes(), &[&digest]))
     }
+
+    /// The workspace of no folder on a node: where a session shows until a source says its folder,
+    /// as for a session that Hive met first in an event of telemetry (`session.met`), the twin of
+    /// the project that the home keeps for a folder that no project declares. Type
+    /// `workspace-unplaced`, belonging to the node, with no text, so that no folder derives it.
+    pub fn unplaced(node: NodeId) -> Self {
+        Self(derive_uuid("workspace-unplaced", node.as_bytes(), &[]))
+    }
 }
 
 #[cfg(test)]
@@ -241,6 +249,25 @@ mod tests {
         "4ddd8101-b0af-86f4-8511-a37eefe97463",
         "e716feb3-fb1a-8999-9722-8f293b57ba57",
     ];
+
+    /// The workspace of no folder is held against an answer computed apart from this crate, as
+    /// above, and no folder derives it: not the empty folder, and not a folder that spells its type.
+    #[test]
+    fn the_workspace_of_no_folder_is_known_and_no_folder_derives_it() {
+        let node: NodeId = NODE.parse().unwrap();
+        let unplaced = WorkspaceId::unplaced(node);
+        assert_eq!(unplaced.to_string(), "249117e1-07a4-8903-95a6-d9cb737ccdda");
+        assert!(unplaced.is_derived());
+        for folder in ["", "unplaced", "workspace-unplaced", "/"] {
+            assert_ne!(unplaced, WorkspaceId::derived(node, folder), "{folder}");
+        }
+        let other: NodeId = SESSION.parse().unwrap();
+        assert_ne!(
+            unplaced,
+            WorkspaceId::unplaced(other),
+            "each node has its own"
+        );
+    }
 
     /// A folder that no external id could hold has a workspace all the same: a deep folder of
     /// Cyrillic names, 65 characters and 312 once percent-encoded, and a long path of Windows.

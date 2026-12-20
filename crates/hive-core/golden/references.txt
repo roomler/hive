@@ -348,3 +348,5 @@ run.defined /definitions/#(role)/role RoleName definition of a role
 run.defined /definitions/#(role)/version ExternalId label
 run.defined /definitions/#(router)/origin(project)/project ProjectId
 run.defined /definitions/#(router)/version ExternalId label
+session.met /harness HarnessName definition of a harness, as the installation's adapters name it
+session.met /harness_id ExternalId join session.started /harness_id

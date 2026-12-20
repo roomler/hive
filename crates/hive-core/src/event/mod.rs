@@ -426,6 +426,8 @@ kinds! {
     SessionGiven(session::Given),
     /// `run.defined`
     RunDefined(run::Defined),
+    /// `session.met`
+    SessionMet(session::Met),
     ; tests:
     /// `probe.made`, in its second version, which the tests read from its first by its upcast.
     Probe(tests::Probe),

@@ -125,6 +125,14 @@ pub(in crate::event) const NAMED: &[(&str, &str, What)] = &[
         "/harness_id",
         Join(&[("session.reported", "/on(started)/derived_from/#/session")]),
     ),
+    // A session that Hive met names its harness, and the harness's id of it, which its start names
+    // as well.
+    ("session.met", "/harness", HARNESS),
+    (
+        "session.met",
+        "/harness_id",
+        Join(&[("session.started", "/harness_id")]),
+    ),
     ("session.launched", "/carry/body", Label),
     (
         "session.reported",

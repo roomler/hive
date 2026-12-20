@@ -2401,6 +2401,42 @@
         "data",
         "run"
       ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "type": "null"
+        },
+        "agent": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "data": {
+          "$ref": "#/$defs/session.met"
+        },
+        "kind": {
+          "const": "session.met"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "run",
+        "agent",
+        "session"
+      ]
     }
   ],
   "required": [
@@ -9767,6 +9803,25 @@
         }
       },
       "additionalProperties": false
+    },
+    "session.met": {
+      "description": "`session.met`: Hive met a session first in an event that is not its start, a kind that only\nHive writes.\n\nThe ingest opens the run and the root agent of a session that a person started by hand at the\nfirst event of it that Hive takes, whatever its source. Where that event comes from a source\nthat names no folder, as telemetry, and neither the log nor the batch holds a start of the\nsession, the ingest writes this kind right after the start of the run and of its root agent, at\nthe time of the event that opens them: the session is then a session of the log, under its root\nagent, and its requests count in it. It says what such a source knows of every session: the\nharness and the harness's own id of the session. The folder and the start are a start's to say\n(`session.started`), and the first start of the session that Hive takes says them for it, so a\nhook that comes later fills them in without a second session: the session's id is derived from\nthe harness and the harness's id in both ([`SessionId::derived`]). Until a start comes, a\nreader shows the session in the workspace of no folder of its node ([`WorkspaceId::unplaced`])\nand as started when Hive met it.\n\nThe kind has no key and a made id, comes from the source `hive` alone, and names no actor. A\nwriter refuses a session other than the one derived from the harness and the harness's id, with\nthe node of the event or without it, as for a start. Serialised as\n`{\"harness\":\"claude-code\",\"harness_id\":\"...\"}`.",
+      "type": "object",
+      "properties": {
+        "harness": {
+          "description": "The harness the session runs in.",
+          "$ref": "#/$defs/HarnessName"
+        },
+        "harness_id": {
+          "description": "The harness's own id of the session.",
+          "$ref": "#/$defs/ExternalId"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "harness",
+        "harness_id"
+      ]
     },
     "session.prompted": {
       "description": "`session.prompted`: Hive gave a live session a prompt, a kind that only Hive writes.\n\nHive writes it for every prompt that it sends into a session, the brief of a launch and each\nfollow-up, before it sends it. The actor is none, a person, an agent, a schedule or a rule:\nwho prompted, and none where a step of a workflow or the run itself gave the brief of a first\ngeneration. The prompt names the id that Hive gave the harness for it, where the harness takes\none, and the harness reports the turn that the prompt starts under that id, so that a reader\njoins the turn to its prompt by id and never by its place. The text is a body, which passed the\ndoor of the sanitizer for what Hive sends into a harness, or the person typed it. The kind has\nno key and a made id. Serialised as `{\"prompt\":\"prompt-01\",\"body\":\"sha256:...\"}`.",
