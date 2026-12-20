@@ -31,18 +31,20 @@ use hive::daemon::sources::{created, process};
 use hive::daemon::spool;
 use hive::daemon::stamp::STAMP;
 use hive::daemon::watch::HARNESS_PROCESS;
-use hive_adapter::{Adapter as _, Cx, Input, Known, Tree};
+use hive::import::folders;
+use hive::import::importer::{Importer, Keep, Part, Progressing};
+use hive_adapter::{Adapter as _, Cx, Input, Known, Observed, Resume, Tree};
 use hive_api::contract::MAJOR;
 use hive_api::contract::door::{ApiFile, Token};
 use hive_api::contract::proof::ProofKey;
-use hive_claude::adapter::ClaudeCode;
+use hive_claude::adapter::{ClaudeCode, HARNESS};
 use hive_claude::hooks::point::HookPoint;
 use hive_core::clock::{SeededEntropy, SimulatedClock};
 use hive_core::event::{Data, Source};
 use hive_core::id::{ExternalId, NodeId, PersonId, RANDOM_BYTES, SessionId};
 use hive_core::spine::EndCause;
 use hive_core::time::Timestamp;
-use hive_testkit::fake::args::{CASE, DIALECT, NotBuilt, ORDER, VARIABLES, program};
+use hive_testkit::fake::args::{CASE, DIALECT, NotBuilt, ORDER, TRANSCRIPT, VARIABLES, program};
 use hive_testkit::fake::claude::case::{Beat, Case, Fired, Order, RELEASE, Run, Start};
 use hive_testkit::fake::claude::hooks::{
     CLAUDECODE, PID, PROJECT_DIR, SESSION_ID as SESSION_VAR, SYSTEM,
@@ -511,7 +513,19 @@ fn profile_key(profile: &Path) -> String {
 /// session says. The play ends with the code 0, and each hook and each run of the status line
 /// ends with the code 0 and says nothing on its standard error, or the test fails with that file.
 fn play(profile: &Path, work: &Path, case: Case, order: &str, flags: &[&str]) -> String {
-    let debug = play_to_its_end(profile, work, case, order, flags);
+    each_fine(play_to_its_end(profile, work, case, order, flags))
+}
+
+/// Plays `case` as [`play`] does, the fake harness writing the transcripts of the session in the
+/// folder of the transcripts of `profile`, `projects/`, as Claude Code lays them out.
+fn play_transcribed(profile: &Path, work: &Path, case: Case, flags: &[&str]) -> String {
+    each_fine(played(profile, work, case, "harness", flags, true))
+}
+
+/// The debug file of a session, `debug`, once each hook and each run of the status line in it
+/// ended with the code 0 and said nothing on its standard error; the test fails with the file
+/// otherwise.
+fn each_fine(debug: String) -> String {
     for line in debug.lines() {
         let fine = if line.starts_with("Hooks: ") {
             line.ends_with(" moved to the background")
@@ -531,12 +545,28 @@ fn play(profile: &Path, work: &Path, case: Case, order: &str, flags: &[&str]) ->
 /// Plays `case` as [`play`] does, and gives what the debug file of the session says, whatever
 /// each hook did: the play alone ends with the code 0.
 fn play_to_its_end(profile: &Path, work: &Path, case: Case, order: &str, flags: &[&str]) -> String {
+    played(profile, work, case, order, flags, false)
+}
+
+/// Plays `case` as [`play_to_its_end`] does, the fake harness writing the transcripts of the
+/// session in the folder of the transcripts of `profile` where `transcribed`, and none otherwise.
+fn played(
+    profile: &Path,
+    work: &Path,
+    case: Case,
+    order: &str,
+    flags: &[&str],
+    transcribed: bool,
+) -> String {
     let program =
         program().unwrap_or_else(|NotBuilt(why)| panic!("the fake harness is not there: {why}"));
     let mut command = Command::new(program);
     command.args(flags).current_dir(work);
     for name in VARIABLES {
         command.env_remove(name);
+    }
+    if transcribed {
+        command.env(TRANSCRIPT, profile.join("projects"));
     }
     let played = command
         .env(DIALECT, "claude-code")
@@ -1038,13 +1068,10 @@ impl Served {
     }
 }
 
-/// The events of the log of the daemon of `home` that the hooks of the sessions wrote, once its
-/// spool is empty and the log holds `ends` ends of a session: those of the sessions, their turns,
-/// their steps, their agents and their runs, without the readings of the status line, each
-/// without its id and its time, which the stamp of its hook gives, in a sorted order. A reading of
-/// the status line that the daemon did not take is not kept for it.
-fn written(home: &Path, ends: usize) -> Vec<String> {
-    let log = until(|| {
+/// The events of the log of the daemon of `home`, through the API, once its spool is empty and the
+/// log holds `ends` ends of a session.
+fn settled(home: &Path, ends: usize) -> Vec<Value> {
+    until(|| {
         let drained = spool::waiting(home).is_ok_and(|hooks| hooks.is_empty());
         let log = logged(home);
         let ended = log
@@ -1058,15 +1085,40 @@ fn written(home: &Path, ends: usize) -> Vec<String> {
             "within {WAIT:?} the spool of {} is empty and the log holds {ends} ends",
             home.display()
         )
-    });
-    let mut written: Vec<String> = log
-        .into_iter()
+    })
+}
+
+/// The tree that the log `log` and the events of an import `imported` make together: the events of
+/// the sessions, their turns, their steps, their agents, their runs, their requests to a model and
+/// their permissions, without the readings of the status line. An event of the import whose id the
+/// log or the import holds already is passed over, as the store holds an event of a keyed id once.
+/// Each is without its id and its time, which the stamp of its hook or the line of its transcript
+/// gives, in a sorted order. A reading of the status line that the daemon did not take is not kept
+/// for it.
+fn tree(log: &[Value], imported: Vec<Value>) -> Vec<String> {
+    let mut ids: BTreeSet<String> = log.iter().map(|event| event["id"].to_string()).collect();
+    let mut tree: Vec<String> = log
+        .iter()
+        .cloned()
+        .chain(
+            imported
+                .into_iter()
+                .filter(|event| ids.insert(event["id"].to_string())),
+        )
         .filter(|event| {
             let kind = event["kind"].as_str().unwrap_or("");
             kind != "session.status_read"
-                && ["session.", "turn.", "step.", "agent.", "run."]
-                    .iter()
-                    .any(|of| kind.starts_with(of))
+                && [
+                    "session.",
+                    "turn.",
+                    "step.",
+                    "agent.",
+                    "run.",
+                    "model_request.",
+                    "permission.",
+                ]
+                .iter()
+                .any(|of| kind.starts_with(of))
         })
         .map(|mut event| {
             if let Some(fields) = event.as_object_mut() {
@@ -1076,16 +1128,151 @@ fn written(home: &Path, ends: usize) -> Vec<String> {
             event.to_string()
         })
         .collect();
-    written.sort();
-    written
+    tree.sort();
+    tree
 }
 
-/// A session whose daemon stops halfway: the fake harness plays the session while the daemon
-/// serves, and then its resume while no daemon runs. The shim keeps each hook of the resume in the
-/// spool, and the next start of the daemon takes them, so that its log holds what a daemon that
-/// ran throughout wrote. The status line posts no reading while the daemon is down, and no reading
-/// is kept for it, so the readings are left out of what the two logs hold. The import of the
-/// transcripts (block B13) is not in it yet.
+/// The node of the daemon that wrote the log `log`, which its first event names.
+fn node_of(log: &[Value]) -> NodeId {
+    serde_json::from_value(log.first().expect("the log holds an event")["node"].clone())
+        .expect("the node of an event")
+}
+
+/// Takes into `taken` the starts of the sessions that the log `log` holds, as the tree of the
+/// daemon knows them.
+fn knows(taken: &Taken, log: &[Value]) {
+    let mut started = taken.0.lock().unwrap_or_else(PoisonError::into_inner);
+    for event in log
+        .iter()
+        .filter(|event| event["kind"] == "session.started")
+    {
+        started.insert(serde_json::from_value(event["session"].clone()).expect("a session"));
+    }
+}
+
+/// The keeper of an import in the process of a test: the importer of transcripts of block B13
+/// hands it each part, and it hands the part to the adapter of Claude Code as an input of the
+/// source `transcript_import` in its context, as the keeper of the daemon hands a hook, and keeps
+/// the events of each batch with the progress of the batch, as the log keeps them across a stop of
+/// the daemon.
+struct Imported<'a> {
+    cx: Cx<'a>,
+    batches: Vec<(Vec<Value>, Option<Value>)>,
+}
+
+impl Imported<'_> {
+    /// The events of every batch, in their order.
+    fn events(&self) -> Vec<Value> {
+        self.batches
+            .iter()
+            .flat_map(|(events, _)| events.iter().cloned())
+            .collect()
+    }
+}
+
+impl Keep for Imported<'_> {
+    fn stored(&mut self, kind: &str) -> io::Result<Vec<Value>> {
+        assert_eq!(kind, "import.progressed");
+        Ok(self
+            .batches
+            .iter()
+            .filter_map(|(_, body)| body.clone())
+            .collect())
+    }
+
+    fn take(&mut self, part: Part<'_>, progress: Progressing) -> io::Result<Observed> {
+        let observed = ClaudeCode::observing()
+            .observe(read_as_imported(part.bytes, part.resume), &self.cx)
+            .map_err(|why| io::Error::other(format!("{why:?}")))?;
+        let body = progress(&observed);
+        let events = observed
+            .events
+            .iter()
+            .map(|event| serde_json::to_value(event).expect("an event is JSON"))
+            .collect();
+        self.batches.push((events, body));
+        Ok(observed)
+    }
+}
+
+/// The transcript of the session `session` that the fake harness wrote in the folder of the
+/// transcripts `projects`: the one file named after the session in a folder of it. The harness
+/// names that folder after the folder of the session as its process finds it, which is the
+/// physical path, as Claude Code does. On macOS the temporary folder `/var/folders` is a link to
+/// `/private/var/folders`, so a name made from the path that the test gave the harness names
+/// another folder there. The test fails where no such file stands, or more than one.
+fn transcript_of(projects: &Path, session: &str) -> PathBuf {
+    let name = format!("{session}.jsonl");
+    let found: Vec<PathBuf> = std::fs::read_dir(projects)
+        .unwrap_or_else(|why| {
+            panic!(
+                "the fake harness made no folder of the transcripts {}: {why}",
+                projects.display()
+            )
+        })
+        .map(|entry| {
+            entry
+                .expect("an entry of the folder of the transcripts reads")
+                .path()
+                .join(&name)
+        })
+        .filter(|path| path.is_file())
+        .collect();
+    match found.as_slice() {
+        [one] => one.clone(),
+        _ => panic!(
+            "the fake harness wrote one transcript {name} under {}: {found:?}",
+            projects.display()
+        ),
+    }
+}
+
+/// The input of the source `transcript_import` that holds `bytes`, after the part of `resume`.
+fn read_as_imported<'a>(bytes: &'a [u8], resume: Option<&'a Resume>) -> Input<'a> {
+    match resume {
+        Some(resume) => Input::resumed(&Source::TranscriptImport, bytes, resume),
+        None => Input::new(&Source::TranscriptImport, bytes),
+    }
+}
+
+/// A context of the adapter of Claude Code in the process of a test, as the daemon of the log
+/// `log` gives one: its node and the person of its home, which the actor of its events names, the
+/// clock and the randomness of a test, and the starts of the sessions that `taken` knows.
+fn context<'a>(
+    log: &[Value],
+    clock: &'a SimulatedClock,
+    entropy: &'a SeededEntropy,
+    taken: &'a Taken,
+) -> Cx<'a> {
+    let person: PersonId = log
+        .iter()
+        .find(|event| event["actor"]["kind"] == "person")
+        .map(|event| serde_json::from_value(event["actor"]["person"].clone()))
+        .expect("an event of the log names the person of the home")
+        .expect("a person");
+    Cx::new(node_of(log), clock, entropy, taken).with_person(Some(person))
+}
+
+/// A session whose daemon stops halfway, and the import of its transcript: the fake harness plays
+/// the session while the daemon serves, and then its resume while no daemon runs, writing the
+/// transcript of the session as Claude Code does. The shim keeps each hook of the resume in the
+/// spool, and the next start of the daemon takes them. The importer of transcripts of block B13
+/// runs as the part of the daemon would: it reads the start of the transcript while the daemon
+/// serves, stops with it, and at its next start reads on from the progress that it kept. The tree
+/// that the log and the import make together then holds what a daemon that ran throughout holds
+/// with one reading of the whole transcript: the sessions, the turns, the agents and the runs of
+/// both processes of the session, and the requests to a model and the mode of permissions that only
+/// the transcript names. The status line posts no reading while the daemon is down, and no reading
+/// is kept for it, so the readings are left out of what the two trees hold.
+///
+/// The daemon does not run the importer as its part yet: the keeper of the store that it gives a
+/// part and the line of the importer among its parts are joins in the name of block B14. So the
+/// test runs the importer in its own process beside the daemon of the test, over the folder of the
+/// transcripts of the profile on the list of the home, as `hive import transcripts` puts it there,
+/// with a keeper that hands each part to the adapter of Claude Code in the context that the daemon
+/// gives a hook: its node, the person of its home and the starts that its log holds. The tree is
+/// the log and the events that the adapter gave of the import, each of a keyed id once, as the
+/// store holds them.
 #[test]
 fn with_the_daemon_stopped_mid_scenario_the_tree_is_complete_after_the_import() {
     let _turn = turn();
@@ -1093,6 +1280,7 @@ fn with_the_daemon_stopped_mid_scenario_the_tree_is_complete_after_the_import() 
     let work = made(place.folder().join("shop"));
     let start_flags = ["--session-id", PLAYED];
     let resume_flags = ["--resume", PLAYED];
+    let at = Timestamp::from_unix_millis(AT_MS).expect("a time");
 
     let throughout = made(place.folder().join("throughout"));
     let served = Served::start(&throughout);
@@ -1101,24 +1289,89 @@ fn with_the_daemon_stopped_mid_scenario_the_tree_is_complete_after_the_import() 
         place.folder().join("profile-1"),
         &throughout,
     );
-    let _ = play(&profile, &work, Case::Prompt, "harness", &start_flags);
-    let _ = play(&profile, &work, Case::Prompt, "harness", &resume_flags);
-    let expected = written(&throughout, 2);
+    let _ = play_transcribed(&profile, &work, Case::Prompt, &start_flags);
+    let _ = play_transcribed(&profile, &work, Case::Prompt, &resume_flags);
+    let log = settled(&throughout, 2);
     served.stop();
+    let transcript = transcript_of(&profile.join("projects"), PLAYED);
+    let transcript = std::fs::read(&transcript).unwrap_or_else(|why| {
+        panic!(
+            "the fake harness wrote no transcript {}: {why}",
+            transcript.display()
+        )
+    });
+    let one_reading = {
+        let (clock, entropy, taken) = (
+            SimulatedClock::new(at),
+            SeededEntropy::new(7),
+            Taken::default(),
+        );
+        knows(&taken, &log);
+        ClaudeCode::observing()
+            .observe(
+                read_as_imported(&transcript, None),
+                &context(&log, &clock, &entropy, &taken),
+            )
+            .unwrap_or_else(|why| panic!("the adapter reads no transcript: {why:?}"))
+            .events
+            .iter()
+            .map(|event| serde_json::to_value(event).expect("an event is JSON"))
+            .collect()
+    };
+    let expected = tree(&log, one_reading);
     assert!(
         expected
             .iter()
             .any(|event| event.contains("\"session.resumed\"")),
         "the session is taken up again in the log: {expected:#?}"
     );
+    let requests = |tree: &[String]| {
+        tree.iter()
+            .filter(|event| event.contains("\"model_request.completed\""))
+            .count()
+    };
+    assert!(
+        requests(&expected) >= 2,
+        "the transcript names a request to a model in each process of the session: {expected:#?}"
+    );
+    assert!(
+        expected
+            .iter()
+            .any(|event| event.contains("\"permission.mode_set\"")),
+        "the transcript names the mode of permissions of the session: {expected:#?}"
+    );
 
     let stopped = made(place.folder().join("stopped"));
     let served = Served::start(&stopped);
     let profile = set_up(Path::new(HIVE), place.folder().join("profile-2"), &stopped);
-    let _ = play(&profile, &work, Case::Prompt, "harness", &start_flags);
-    let _ = written(&stopped, 1);
+    assert!(
+        folders::add(&stopped, HARNESS, &profile.join("projects"))
+            .expect("the folder of the transcripts is listed"),
+        "the folder of the transcripts is new to the list"
+    );
+    let _ = play_transcribed(&profile, &work, Case::Prompt, &start_flags);
+    let log = settled(&stopped, 1);
+    let (clock, entropy, taken) = (
+        SimulatedClock::new(at),
+        SeededEntropy::new(7),
+        Taken::default(),
+    );
+    knows(&taken, &log);
+    let mut kept = Imported {
+        cx: context(&log, &clock, &entropy, &taken),
+        batches: Vec::new(),
+    };
+    let mut importer = Importer::claude_code(&stopped, &mut kept)
+        .unwrap_or_else(|why| panic!("the importer does not start: {why}"));
+    let ticked = importer.tick(&mut kept);
+    assert!(
+        ticked.parts > 0 && ticked.said.is_empty(),
+        "the importer reads the start of the transcript while the daemon serves: {ticked:?}"
+    );
+    let ticked = importer.stop(&mut kept);
+    assert!(ticked.said.is_empty(), "{ticked:?}");
     served.stop();
-    let _ = play(&profile, &work, Case::Prompt, "harness", &resume_flags);
+    let _ = play_transcribed(&profile, &work, Case::Prompt, &resume_flags);
     let settings = Settings::of(&profile).expect("the settings of the profile read");
     let resumed = run_of(PLAYED, Start::Resumed, &work, &profile, Order::Harness);
     let hooks = Case::Prompt
@@ -1136,11 +1389,30 @@ fn with_the_daemon_stopped_mid_scenario_the_tree_is_complete_after_the_import() 
         "each hook of the resume waits in the spool"
     );
     let served = Served::start(&stopped);
-    let got = written(&stopped, 2);
+    let log = settled(&stopped, 2);
+    knows(&taken, &log);
+    let mut importer = Importer::claude_code(&stopped, &mut kept)
+        .unwrap_or_else(|why| panic!("the importer does not start again: {why}"));
+    let mut ticks = 0;
+    loop {
+        let ticked = importer.tick(&mut kept);
+        assert!(ticked.said.is_empty(), "{ticked:?}");
+        if ticked.parts == 0 {
+            break;
+        }
+        ticks += 1;
+        assert!(
+            ticks < 100,
+            "the importer ends at the end of the transcript"
+        );
+    }
+    let ticked = importer.stop(&mut kept);
+    assert!(ticked.said.is_empty(), "{ticked:?}");
     served.stop();
+    let got = tree(&log, kept.events());
     assert_eq!(
         got, expected,
-        "the log after the start holds the events of the session that a daemon that ran throughout wrote"
+        "the log after the start and the import hold the tree of the session that a daemon that ran throughout holds with one reading of the transcript"
     );
 }
 
