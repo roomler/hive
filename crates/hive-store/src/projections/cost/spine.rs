@@ -25,7 +25,7 @@
 //! (K9 of B09), so a request whose run has not started waits only where the store took its events
 //! out of order, and a request whose session has not started waits until its start comes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hive_core::id::{AgentId, RunId, SessionId};
 use hive_core::placement::Placement;
@@ -63,9 +63,29 @@ pub struct Spine<'t> {
 impl<'t> Spine<'t> {
     /// The spine of the tree as it stands.
     pub fn of(tree: &'t Tree) -> Self {
+        Self::over(tree, tree.runs())
+    }
+
+    /// The spine of the runs `runs` alone, as [`Spine::of`] holds them: what a reading of a few
+    /// runs needs, as a step of the fold reads the groups that it folds, at the cost of those runs
+    /// and not of the whole tree. A run that has not started, or that another absorbed, is none of
+    /// `Tree::runs`, and adds nothing. Where the runs given are whole groups of the tree
+    /// (`Tree::group`), whose events name no run, agent or session of another group, it says of
+    /// their sessions and their agents what the spine of the whole tree says of them.
+    pub fn of_runs(tree: &'t Tree, runs: &BTreeSet<RunId>) -> Self {
+        let mut given: Vec<&'t Run> = (runs.iter())
+            .filter_map(|id| tree.run(*id).filter(|run| run.id == *id))
+            .collect();
+        // In the order of `Tree::runs`, newest first, as the spine of the whole tree takes them.
+        given.sort_by_key(|run| core::cmp::Reverse((run.started_at, run.id)));
+        Self::over(tree, given)
+    }
+
+    /// The spine over `runs` of `tree`, in their order.
+    fn over(tree: &'t Tree, runs: Vec<&'t Run>) -> Self {
         let mut sessions = BTreeMap::new();
         let mut agents = BTreeMap::new();
-        for run in tree.runs() {
+        for run in runs {
             for node in tree.agents(run.id) {
                 agents.insert(node.agent.id, (&node.agent, run));
                 for session in tree.sessions(node.agent.id) {

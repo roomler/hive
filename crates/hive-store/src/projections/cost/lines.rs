@@ -34,7 +34,7 @@
 //! what waits add up to the requests that the projection holds, and so does their money, with the
 //! figure of each session that has no requests of its own beside them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hive_core::account::Account;
 use hive_core::id::{AgentId, NodeId, ProjectId, RunId, SessionId, TurnId};
@@ -46,7 +46,7 @@ use hive_core::time::Timestamp;
 use super::amounts::{Amounts, Beside};
 use super::day::Day;
 use super::spine::Spine;
-use super::{Cost, Point};
+use super::{Chain, Cost, Point};
 
 /// One line of cost.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -216,6 +216,26 @@ impl Cost {
         self.lines_with(spine, accounts, |session| spine.placements(session))
     }
 
+    /// The lines of the sessions `sessions` alone, as [`Cost::lines`] gives them and in its order,
+    /// with what of those sessions waits: what a reading of the sessions of a few runs needs, as a
+    /// step of the fold reads the groups that it folds, at the cost of those sessions and not of
+    /// every session that the projection holds. Over the spine of the runs of whole groups of the
+    /// tree (`Spine::of_runs`), the lines of the sessions of those groups are those that
+    /// [`Cost::lines`] gives of them over the spine of the whole tree.
+    pub fn lines_of(
+        &self,
+        spine: &Spine<'_>,
+        accounts: &[Account],
+        sessions: &BTreeSet<SessionId>,
+    ) -> Lines {
+        self.lines_among(
+            spine,
+            accounts,
+            |session| spine.placements(session),
+            Some(sessions),
+        )
+    }
+
     /// The lines, with the placements that each session ran with as `placements` gives them.
     fn lines_with(
         &self,
@@ -223,8 +243,26 @@ impl Cost {
         accounts: &[Account],
         placements: impl Fn(SessionId) -> Vec<(Option<Point>, Placement)>,
     ) -> Lines {
+        self.lines_among(spine, accounts, placements, None)
+    }
+
+    /// [`Cost::lines_with`] of the sessions that `only` names, or of every session where it names
+    /// none.
+    fn lines_among(
+        &self,
+        spine: &Spine<'_>,
+        accounts: &[Account],
+        placements: impl Fn(SessionId) -> Vec<(Option<Point>, Placement)>,
+        only: Option<&BTreeSet<SessionId>>,
+    ) -> Lines {
         let mut lines = Lines::default();
-        for (session, chain) in self.chains() {
+        let chains: Box<dyn Iterator<Item = (&SessionId, &Chain)>> = match only {
+            None => Box::new(self.chains()),
+            Some(sessions) => Box::new(
+                (sessions.iter()).filter_map(|session| Some((session, self.chain(*session)?))),
+            ),
+        };
+        for (session, chain) in chains {
             if spine.session(*session).is_none() {
                 for sums in chain.parts.values() {
                     lines.waiting.add(&sums.amounts);
@@ -260,7 +298,11 @@ impl Cost {
                 lines.push(spine, accounts, made, placement, (amounts, beside));
             }
         }
-        for session in self.sessions_by_status() {
+        let by_status: Box<dyn Iterator<Item = SessionId>> = match only {
+            None => Box::new(self.sessions_by_status()),
+            Some(sessions) => Box::new(self.sessions_by_status_of(sessions)),
+        };
+        for session in by_status {
             let Some(figure) = self.status_cost(session) else {
                 continue;
             };
@@ -874,5 +916,62 @@ mod tests {
             [(Some(listed_one), Some(dial("low")))]
         );
         assert_eq!(accounts_of(&[]), [(Some(by(&known)), Some(dial("low")))]);
+    }
+
+    proptest! {
+        #![proptest_config(config())]
+
+        /// Any requests and readings of the status over three runs, each with an agent in a
+        /// session of its own, the requests by that agent or by an agent hosted in its session
+        /// whose start has not come, some of whose runs have not started: the lines of the
+        /// sessions of one run read over the spine of that run alone (`Spine::of_runs`,
+        /// `Cost::lines_of`) are those that the lines of the whole tree give of those sessions,
+        /// in their order, and with what of them waits they add up to all that those sessions
+        /// hold, as a step of the fold reads the groups that it folds.
+        #[test]
+        fn the_lines_of_the_sessions_of_a_run_read_alone_are_those_of_the_whole_tree(
+            requests in proptest::collection::vec((0_u64..60, 1_u16..4, any::<bool>()), 0..16),
+            readings in proptest::collection::vec((0_u64..60, 1_u16..4, 1_u64..500), 0..6),
+            started in proptest::collection::vec(any::<bool>(), 3),
+        ) {
+            let mut log = Log::new();
+            let place = |run: u16| Place::of(run, run, run);
+            for (run, started) in (1_u16..).zip(&started) {
+                if *started {
+                    log.run(0, run);
+                }
+                log.agent(0, (run, run), None, None, Hosting::OwnSession);
+                log.session(1, place(run));
+            }
+            for (second, run, hosted) in &requests {
+                let by = if *hosted { place(*run).hosted(10 + run) } else { place(*run) };
+                log.request(*second, by, "model-a", tokens(10, 10, 0, &[]), None);
+            }
+            for (second, run, micros) in &readings {
+                let read = hive_core::event::session::StatusRead {
+                    harness_cost: Some(money(*micros)),
+                    ..super::super::status::tests::nothing()
+                };
+                super::super::status::tests::status(&mut log, *second, place(*run), read);
+            }
+            let (tree, cost) = both(&log.texts);
+            let whole = cost.lines(&Spine::of(&tree), &[]);
+            for run in 1_u16..4 {
+                let sessions: BTreeSet<SessionId> = [place(run).session].into();
+                let runs: BTreeSet<RunId> = [place(run).run].into();
+                let alone = cost.lines_of(&Spine::of_runs(&tree, &runs), &[], &sessions);
+                let of_whole: Vec<&Line> = (whole.lines.iter())
+                    .filter(|line| sessions.contains(&line.session))
+                    .collect();
+                prop_assert_eq!(alone.lines.iter().collect::<Vec<_>>(), of_whole, "run {}", run);
+                let mut held = cost.session_amounts(place(run).session);
+                if !cost.has_requests(place(run).session)
+                    && let Some(figure) = cost.status_cost(place(run).session)
+                {
+                    held.money = u128::from(figure.money.micros());
+                }
+                prop_assert_eq!(counted(&alone).money, held.money, "run {}", run);
+            }
+        }
     }
 }
