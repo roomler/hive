@@ -150,8 +150,9 @@ impl core::fmt::Display for NotAnId {
 /// The name of an entry in a store, made from the id of a vault, a handle and the mark of the
 /// entry, and from nothing else: `hive/<vault id>/vault:client/reports-db.<mark>`. No name of a
 /// handle holds a dot, so the mark is told from the handle, and two adds of one handle name two
-/// entries. One more entry of each vault is named by no handle: the key of the matcher,
-/// `hive/<vault id>/matcher` ([`EntryName::matcher`]).
+/// entries. Two more entries of each vault are named by no handle: the key of the matcher,
+/// `hive/<vault id>/matcher` ([`EntryName::matcher`]), and the identity of the encrypted files,
+/// `hive/<vault id>/file-key` ([`EntryName::file_key`]).
 ///
 /// Each store reads its parts as it names an entry: on Windows the target of a generic
 /// credential is [`EntryName::text`]; on macOS the service is [`EntryName::service`] and the
@@ -178,6 +179,8 @@ enum Of {
     },
     /// The key of the fingerprints of the matcher.
     Matcher,
+    /// The identity of the encrypted files, where a store of the system keeps it.
+    FileKey,
 }
 
 impl EntryName {
@@ -187,6 +190,10 @@ impl EntryName {
     /// The account of the entry of the key of the matcher. Every handle begins `vault:`, so no
     /// handle is this account.
     pub const MATCHER: &'static str = "matcher";
+
+    /// The account of the entry of the identity of the encrypted files. Every handle begins
+    /// `vault:`, so no handle is this account.
+    pub const FILE_KEY: &'static str = "file-key";
 
     /// The name of the entry of `handle` under `mark` in the vault `vault`.
     pub fn new(vault: &VaultId, handle: &Handle, mark: &Mark) -> Self {
@@ -211,11 +218,24 @@ impl EntryName {
         }
     }
 
-    /// The handle, or none for the entry of the key of the matcher.
+    /// The name of the entry in which a store of the system keeps the identity of the encrypted
+    /// files of the vault `vault`, which no handle names: `hive/<vault id>/file-key`. The
+    /// encrypted file never keeps it, since it would be encrypted to itself; its path
+    /// [`EntryName::file`] is `file.key.age`, which no value is in, since the file of a value ends
+    /// in a mark of 16 hexadecimal digits and `.age`, and the encrypted file refuses it.
+    pub fn file_key(vault: &VaultId) -> Self {
+        Self {
+            vault: vault.clone(),
+            of: Of::FileKey,
+        }
+    }
+
+    /// The handle, or none for the entry of the key of the matcher and of the identity of the
+    /// encrypted files.
     pub fn handle(&self) -> Option<&Handle> {
         match &self.of {
             Of::Handle { handle, .. } => Some(handle),
-            Of::Matcher => None,
+            Of::Matcher | Of::FileKey => None,
         }
     }
 
@@ -224,12 +244,13 @@ impl EntryName {
         &self.vault
     }
 
-    /// The account of the entry in its service: the handle and the mark, or
-    /// [`EntryName::MATCHER`].
+    /// The account of the entry in its service: the handle and the mark, [`EntryName::MATCHER`] or
+    /// [`EntryName::FILE_KEY`].
     pub fn account(&self) -> &str {
         match &self.of {
             Of::Handle { account, .. } => account,
             Of::Matcher => Self::MATCHER,
+            Of::FileKey => Self::FILE_KEY,
         }
     }
 
@@ -261,6 +282,7 @@ impl EntryName {
                 file.push(format!("{last}.{}.age", mark.as_str()));
             }
             Of::Matcher => file.push("matcher.key.age"),
+            Of::FileKey => file.push("file.key.age"),
         }
         file
     }
