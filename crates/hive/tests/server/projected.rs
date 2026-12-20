@@ -184,6 +184,7 @@ impl Rebuilt {
             made: &Unmade,
             here,
             at,
+            rows: None,
         }
     }
 

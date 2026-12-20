@@ -62,7 +62,7 @@ use crate::contract::views::{
 
 /// What one answer reads of cost once: the lines of the projection of cost against the tree of
 /// the moment, and their sums by run and by agent.
-struct Reading<'a> {
+pub(crate) struct Reading<'a> {
     spine: Spine<'a>,
     lines: Vec<Line>,
     runs: BTreeMap<RunId, Amounts>,
@@ -70,7 +70,7 @@ struct Reading<'a> {
 }
 
 impl<'a> Reading<'a> {
-    fn of(state: &Projected<'a>) -> Self {
+    pub(crate) fn of(state: &Projected<'a>) -> Self {
         let spine = Spine::of(state.tree);
         let lines = state.cost.lines(&spine, &state.world.accounts).lines;
         let mut runs: BTreeMap<RunId, Amounts> = BTreeMap::new();
@@ -151,7 +151,11 @@ pub fn run_tree(state: &Projected<'_>, run: RunId) -> Option<RunTree> {
 }
 
 /// [`run_tree`], with what the answer read of cost.
-fn run_tree_with(state: &Projected<'_>, reading: &Reading<'_>, run: RunId) -> Option<RunTree> {
+pub(crate) fn run_tree_with(
+    state: &Projected<'_>,
+    reading: &Reading<'_>,
+    run: RunId,
+) -> Option<RunTree> {
     let record = state.tree.run(run)?;
     let nodes = state.tree.agents(run);
     let sessions = nodes
@@ -427,8 +431,14 @@ pub fn tasks(state: &Projected<'_>, keep: impl Fn(&TaskView) -> bool) -> Vec<Tas
 /// The accounts of the person's list, in the person's order, then the accounts that a reading or
 /// a placement names by a fingerprint that no account of the list carries, by fingerprint. Each
 /// with the newest reading of each of its windows, its sessions that have not ended, and what it
-/// spent today: the lines of today under it.
-pub fn accounts(state: &Projected<'_>) -> Vec<AccountView> {
+/// spent today: the lines of today under it. Beside the records of the tree, `named` holds the
+/// accounts that the placements of the folded sessions name, and `folded` the lines of the folded
+/// sessions, of which those of today count.
+pub fn accounts(
+    state: &Projected<'_>,
+    named: &[AccountRef],
+    folded: &[CostLine],
+) -> Vec<AccountView> {
     let reading = Reading::of(state);
     let accounts = &state.world.accounts;
     let mapped = Known {
@@ -437,6 +447,7 @@ pub fn accounts(state: &Projected<'_>) -> Vec<AccountView> {
     };
     let records = records(state);
     let today = state.cost.zone().day(state.at);
+    let today_text = day(today);
     let mut known: BTreeSet<String> = BTreeSet::new();
     let named = state
         .limits
@@ -449,6 +460,7 @@ pub fn accounts(state: &Projected<'_>) -> Vec<AccountView> {
                 .into_iter()
                 .filter_map(|(_, placement)| account_of(&placement).cloned())
         }))
+        .chain(named.iter().cloned())
         .map(|reference| listed(accounts, &reference))
         .filter_map(|reference| match reference {
             AccountRef::Fingerprint { fingerprint } => known
@@ -490,6 +502,20 @@ pub fn accounts(state: &Projected<'_>) -> Vec<AccountView> {
             {
                 spent.add(&line.amounts);
             }
+            for line in folded.iter().filter(|line| {
+                line.day == today_text
+                    && line
+                        .account
+                        .as_ref()
+                        .is_some_and(|account| listed(accounts, account) == reference)
+            }) {
+                spent.money = spent
+                    .money
+                    .saturating_add(u128::from(line.amounts.cost.money.micros()));
+                spent.unpriced = spent
+                    .unpriced
+                    .saturating_add(line.amounts.cost.unpriced.get());
+            }
             AccountView {
                 limits: state
                     .limits
@@ -525,8 +551,13 @@ pub struct Seen {
 /// a node without a name last, then by id. A node is online for the time of the world after its
 /// last report, and the node of the daemon that answers for as long as it answers. Each with its
 /// sessions that have not ended and the harnesses of its sessions, by name, and, where `narrowed`
-/// chooses projects, with its sessions that have not ended in them.
-pub fn nodes(state: &Projected<'_>, narrowed: Option<&BTreeSet<ProjectId>>) -> Vec<NodeView> {
+/// chooses projects, with its sessions that have not ended in them. Beside the records of the
+/// tree, `folded` holds what the folded sessions say of their nodes.
+pub fn nodes(
+    state: &Projected<'_>,
+    folded: &[Seen],
+    narrowed: Option<&BTreeSet<ProjectId>>,
+) -> Vec<NodeView> {
     let seen: Vec<Seen> = records(state)
         .into_iter()
         .map(|(run, session)| Seen {
@@ -535,6 +566,7 @@ pub fn nodes(state: &Projected<'_>, narrowed: Option<&BTreeSet<ProjectId>>) -> V
             live: session.end.is_none(),
             project: run.project,
         })
+        .chain(folded.iter().cloned())
         .collect();
     let home = state.world.nodes.first().map(|(node, _)| *node);
     let mut nodes: BTreeMap<NodeId, Option<String>> = state
@@ -601,77 +633,6 @@ pub fn nodes(state: &Projected<'_>, narrowed: Option<&BTreeSet<ProjectId>>) -> V
     views
 }
 
-/// The first `most` records of a page, which the records read hold one more than where more
-/// follow, built into their views, and whether more follow.
-fn page_of<R, T>(mut records: Vec<R>, most: usize, build: impl FnMut(R) -> T) -> (Vec<T>, bool) {
-    let more = records.len() > most;
-    records.truncate(most);
-    (records.into_iter().map(build).collect(), more)
-}
-
-/// The runs of a page ([`super::read::Views::runs`]): the views of the first `most` runs that
-/// `keep` keeps after the place, and whether more follow.
-pub(crate) fn runs_page(
-    state: &Projected<'_>,
-    keep: &Keep,
-    after: Option<Place>,
-    most: usize,
-) -> (Vec<RunView>, bool) {
-    let records = run_records(state, keep, after, most.saturating_add(1));
-    let mut reading = None;
-    page_of(records, most, |run| {
-        run_view(
-            state,
-            reading.get_or_insert_with(|| Reading::of(state)),
-            run,
-        )
-    })
-}
-
-/// The agents of a page ([`super::read::Views::agents`]), as [`runs_page`] reads the runs.
-pub(crate) fn agents_page(
-    state: &Projected<'_>,
-    keep: &Keep,
-    after: Option<Place>,
-    most: usize,
-) -> (Vec<AgentView>, bool) {
-    let records = agent_records(state, keep, after, most.saturating_add(1));
-    let mut reading = None;
-    page_of(records, most, |(run, node)| {
-        agent_view(
-            state,
-            reading.get_or_insert_with(|| Reading::of(state)),
-            run,
-            node,
-        )
-    })
-}
-
-/// The sessions of a page ([`super::read::Views::sessions`]), as [`runs_page`] reads the runs.
-pub(crate) fn sessions_page(
-    state: &Projected<'_>,
-    keep: &Keep,
-    after: Option<Place>,
-    most: usize,
-) -> (Vec<SessionView>, bool) {
-    let records = session_records(state, keep, after, most.saturating_add(1));
-    page_of(records, most, |(run, session)| {
-        session_view(state, run, session)
-    })
-}
-
-/// The placements of a page ([`super::read::Views::placements`]), as [`runs_page`] reads the
-/// runs.
-pub(crate) fn placements_page(
-    state: &Projected<'_>,
-    keep: &Keep,
-    after: Option<Place>,
-    most: usize,
-) -> (Vec<PlacementView>, bool) {
-    let records = placement_records(state, keep, after, most.saturating_add(1));
-    page_of(records, most, |view| view)
-}
-
 /// The lines of cost, as the projection of cost reads them against the tree of the moment.
 pub fn cost_lines(state: &Projected<'_>) -> Vec<CostLine> {
     Reading::of(state).lines.iter().map(cost_line).collect()
@@ -693,6 +654,19 @@ pub(crate) fn cost_lines_within(
         .lines
         .iter()
         .filter(within)
+        .map(cost_line)
+        .collect()
+}
+
+/// The lines of cost of the sessions that `of` takes, as [`cost_lines`] gives them, in its order.
+pub(crate) fn cost_lines_of(
+    reading: &Reading<'_>,
+    of: impl Fn(SessionId) -> bool,
+) -> Vec<CostLine> {
+    reading
+        .lines
+        .iter()
+        .filter(|line| of(line.session))
         .map(cost_line)
         .collect()
 }
@@ -762,7 +736,7 @@ fn built() {
 }
 
 /// The view of a run.
-fn run_view(state: &Projected<'_>, reading: &Reading<'_>, run: &Run) -> RunView {
+pub(crate) fn run_view(state: &Projected<'_>, reading: &Reading<'_>, run: &Run) -> RunView {
     built();
     let nodes = state.tree.agents(run.id);
     let needs_you = nodes
@@ -799,7 +773,7 @@ fn run_view(state: &Projected<'_>, reading: &Reading<'_>, run: &Run) -> RunView 
 }
 
 /// The view of an agent of a run.
-fn agent_view(
+pub(crate) fn agent_view(
     state: &Projected<'_>,
     reading: &Reading<'_>,
     run: &Run,
@@ -876,7 +850,7 @@ fn session_state(
 }
 
 /// A session with its state, its cache, its context, its compactions and what its requests cost.
-fn session_view(state: &Projected<'_>, run: &Run, session: &Session) -> SessionView {
+pub(crate) fn session_view(state: &Projected<'_>, run: &Run, session: &Session) -> SessionView {
     built();
     let (shown, since, idle_for) = session_state(state, session);
     let windows = &state.world.windows;
@@ -908,7 +882,7 @@ fn session_view(state: &Projected<'_>, run: &Run, session: &Session) -> SessionV
 }
 
 /// The account that a placement names, of either kind.
-fn account_of(placement: &Placement) -> Option<&AccountRef> {
+pub(crate) fn account_of(placement: &Placement) -> Option<&AccountRef> {
     match &**placement {
         PlacementFields::Chosen { account, .. } | PlacementFields::Observed { account, .. } => {
             account.as_ref()
@@ -1094,6 +1068,7 @@ mod tests {
             made: &Unmade,
             here,
             at,
+            rows: None,
         }
     }
 
@@ -1152,7 +1127,7 @@ mod tests {
         };
         let at = time("2030-01-07T08:00:00.000Z");
         let states = |here: Option<NodeId>| {
-            nodes(&views(&tree, &unfollowed, &world, here, at), None)
+            nodes(&views(&tree, &unfollowed, &world, here, at), &[], None)
                 .into_iter()
                 .map(|view| (view.node, view.home, view.state, view.seen_at))
                 .collect::<Vec<_>>()
@@ -1191,7 +1166,7 @@ mod tests {
         };
         let at = time("2030-01-07T08:00:00.000Z");
         let order: Vec<(NodeId, Option<String>)> =
-            nodes(&views(&tree, &unfollowed, &world, None, at), None)
+            nodes(&views(&tree, &unfollowed, &world, None, at), &[], None)
                 .into_iter()
                 .map(|view| (view.node, view.name.map(|name| name.as_str().to_owned())))
                 .collect();
@@ -1233,7 +1208,7 @@ mod tests {
         };
         let at = time("2030-01-07T08:00:00.000Z");
         let order: Vec<(String, Option<u32>)> =
-            accounts(&views(&tree, &unfollowed, &world, None, at))
+            accounts(&views(&tree, &unfollowed, &world, None, at), &[], &[])
                 .into_iter()
                 .map(|view| {
                     let name = view.account.map(|account| account.name.as_str().to_owned());

@@ -554,6 +554,7 @@ mod tests {
                 limits: &unfollowed.limits,
                 tasks: &unfollowed.tasks,
                 here: None,
+                rows: None,
             };
             let next = stream.next(&reader, &views, newest);
             if matches!(next, Ok(Next::Wait)) {
