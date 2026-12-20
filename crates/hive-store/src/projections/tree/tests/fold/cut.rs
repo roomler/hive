@@ -1,12 +1,13 @@
 //! The tree kept up is the tree rebuilt from the log, for any cut of the log into batches, with
 //! folds: what the three keep is a function of the log alone, and never of how it came in. Every
-//! play of the fold tests, as it stands and with a late event of each of its sessions, comes in
-//! batches of 1, 3 and 64. A daemon kept up catches up each batch through the net of the fold and
-//! folds at the time of its latest event. A daemon that starts over the same log rebuilds it,
-//! folding as it goes, and folds at its first tick at that time. Every value that the three keep is
-//! held, by the whole state of each: which runs, agents and sessions stand, what parts leave to
-//! their agent (`Left`) and to the sessions that continue them (`Kept`), the floors of the runs,
-//! the places, and all else; and so are the groups folded, with the keys of each.
+//! play of the fold tests, and three of its own beside a play that goes on, as it stands and with
+//! a late event of each of its sessions, comes in batches of 1, 3 and 64. A daemon kept up
+//! catches up each batch through the net of the fold and folds at the time of its latest event. A
+//! daemon that starts over the same log rebuilds it, folding as it goes, and folds at its first
+//! tick at that time. Every value that the three keep is held, by the whole state of each: which
+//! runs, agents and sessions stand, what parts leave to their agent (`Left`) and to the sessions
+//! that continue them (`Kept`), the floors of the runs, the places, and all else; and so are the
+//! groups folded, with the keys of each.
 //!
 //! Parts fold as the daemon folds them: a part only in the fold in which the rest of its group
 //! folds, and a rest only where its agents hold no session outside it and the parts of that fold
@@ -22,10 +23,11 @@ use std::collections::btree_map::Entry;
 
 use super::*;
 use crate::contract::{Reader, StoreError};
+use crate::log::fold::{RECORDS, record_key};
 use crate::log::follow::{Differs, Unequal};
 
-/// The plays of the fold tests, by name.
-const PLAYS: [(&str, Play); 14] = [
+/// The plays of the fold tests, by name, and three of this test, each beside a play that goes on.
+const PLAYS: [(&str, Play); 17] = [
     ("daily", daily),
     ("lead", lead),
     ("chain", chain),
@@ -49,7 +51,48 @@ const PLAYS: [(&str, Play); 14] = [
         "daily_beside_an_agent_by_hand",
         daily_beside_an_agent_by_hand,
     ),
+    (
+        "a_chain_that_ends_beside_daily",
+        a_chain_that_ends_beside_daily,
+    ),
+    (
+        "a_worker_between_beside_a_chain",
+        a_worker_between_beside_a_chain,
+    ),
+    ("a_worker_back_beside_a_chain", a_worker_back_beside_a_chain),
 ];
+
+/// A conversation resumed by hand on each of the first five days that it is given, beside an agent
+/// that works each day, as [`chain`] and [`daily`]: the group of the conversation ends and folds
+/// with its parts while the log goes on, so a late event comes to a group that folded with them.
+fn a_chain_that_ends_beside_daily(log: &mut Log, day: u8, before: Option<u8>, second: u64) {
+    if day < 5 {
+        chain(log, day, before, second);
+    }
+    daily(log, day, before, second + 7200);
+}
+
+/// The worker of [`a_hosted_worker`], hosted in the second of three sessions of its lead, which
+/// finishes with its run on the third day, beside a conversation resumed by hand on the fourth and
+/// the fifth day: the worker folds a day after its end, while its lead stands, and the lead's
+/// group folds at the next event, so a fold comes between the two.
+fn a_worker_between_beside_a_chain(log: &mut Log, day: u8, before: Option<u8>, second: u64) {
+    a_hosted_worker(log, day, second, 3, 1, Some(2));
+    if (3..5).contains(&day) {
+        chain(log, day, before.filter(|before| *before >= 3), second + 7);
+    }
+}
+
+/// [`a_worker_between_of_a_lead_that_ended`] beside the conversation of
+/// [`a_worker_between_beside_a_chain`]: the worker and its lead's group fold in two folds, and the
+/// end of the worker's run on the eighth day brings back the worker, then its lead's group, then
+/// the session that hosts it.
+fn a_worker_back_beside_a_chain(log: &mut Log, day: u8, before: Option<u8>, second: u64) {
+    a_worker_between_of_a_lead_that_ended(log, day, before, second);
+    if (3..5).contains(&day) {
+        chain(log, day, before.filter(|before| *before >= 3), second + 7);
+    }
+}
 
 /// The cuts of the log: how many events each batch holds.
 const CUTS: [usize; 3] = [1, 3, 64];
@@ -71,10 +114,11 @@ struct Case {
 }
 
 /// Every log of the property: each play worked every day and every third day for twelve days, as
-/// it stands, and with a late event of each of its sessions in three ways: a turn on the fourteenth
+/// it stands, and with a late event of each of its sessions in four ways: a turn on the fourteenth
 /// day; a turn and an end on the fourteenth day and a turn of the last session on the seventeenth;
-/// and a turn on the sixth day, between the days that folded, and a turn of the last session on
-/// the seventeenth.
+/// a turn on the sixth day, between the days that folded, and a turn of the last session on the
+/// seventeenth; and a close of its run on the fourteenth day, as the ingest writes one late, which
+/// names the run alone.
 fn cases() -> Vec<Case> {
     let mut cases = Vec::new();
     for (play_name, play) in PLAYS {
@@ -104,7 +148,7 @@ fn cases() -> Vec<Case> {
                 continue;
             };
             for (n, ids) in sessions.iter().enumerate() {
-                for variant in 0..3 {
+                for variant in 0..4 {
                     let mut late = Log::new();
                     late.texts.clone_from(&base);
                     late.made = 200;
@@ -115,10 +159,11 @@ fn cases() -> Vec<Case> {
                             late.end(14 * DAY + 5, *ids, EndCause::Closed {}, Source::Hook);
                             late.turn(17 * DAY, last);
                         }
-                        _ => {
+                        2 => {
                             late.turn(5 * DAY + 50, *ids);
                             late.turn(17 * DAY, last);
                         }
+                        _ => late.run_ended(14 * DAY + 3600, ids.0, RunOutcome::Closed),
                     }
                     cases.push(Case {
                         play: play_name,
@@ -253,8 +298,6 @@ fn with_parts(
     all
 }
 
-/// The first difference between the three kept up in batches of `batch` and the three that a
-/// start over the whole log rebuilds, and the value that it is of, or `None`.
 /// The values that differ between the three kept up in batches of `batch` and the three that a
 /// start over the whole log rebuilds, each named by its projection and the field of its state
 /// ([`values`]), with what the first says; or `None` where none differs.
@@ -451,6 +494,117 @@ fn the_closes_of_a_run_stay_where_its_parts_come_back_with_it() {
             "{} in batches of {batch}: {FOLD}",
             case.name
         );
+    }
+}
+
+/// The values that differ for a case at each cut, with parts folding as `parts` says.
+fn at_every_cut(name: &str, parts: Parts) -> Vec<(usize, Vec<String>, String)> {
+    let case = case(name);
+    (CUTS.into_iter())
+        .filter_map(|batch| {
+            cut(&case.texts, batch, parts).map(|(fields, says)| (batch, fields, says))
+        })
+        .collect()
+}
+
+/// A conversation resumed by hand each day for five days folds with its parts while an agent
+/// beside it goes on, and the ingest's close of the run that Hive opened around a session between
+/// its first and its latest comes late. The close names that run alone, and brings back the part
+/// whose run it is; the net then brings back the group that the part is of, by the agent that the
+/// session of the run stands under (`Tree::names`), and the parts with it, so the run of the part
+/// is absorbed into the run of the conversation, as in a start that never folded the part, and
+/// does not stand as a run of its own.
+#[test]
+fn a_late_close_of_the_run_of_a_part_brings_back_the_group_that_it_is_of() {
+    let name = "a_chain_that_ends_beside_daily every 1 days, late at 4 in way 3";
+    assert_eq!(at_every_cut(name, Parts::Whole), [], "{name}: {FOLD}");
+}
+
+/// A worker in a run of its own, hosted in a session of its lead between the lead's first and its
+/// latest, ends a day before its lead. Kept up, the worker folds before the lead has ended, and the
+/// session that hosted it folds as a part with the lead's group a fold later. Rebuilt, the worker
+/// and the lead's group fold in one fold, the worker first, and the session folds as a part beside
+/// them (`Tree::parts`), so the groups folded are the same, and memory holds the same.
+#[test]
+fn a_session_that_hosts_a_worker_folds_as_a_part_whether_or_not_a_fold_came_between_their_ends() {
+    let name = "a_worker_between_beside_a_chain every 1 days";
+    assert_eq!(at_every_cut(name, Parts::Whole), [], "{name}: {FOLD}");
+}
+
+/// A worker that folds in one fold with the session of its lead that hosts it folds first, so its
+/// record names that session as its host, as where the worker folded in an earlier fold: a later
+/// event that brings the worker back alone brings that session back with it.
+#[test]
+fn a_worker_that_folds_with_the_session_that_hosts_it_names_that_session_in_its_record() {
+    let case = case("a_worker_between_beside_a_chain every 1 days");
+    let mut log = store();
+    let reader = log.reader();
+    let mut rows = MemoryFolds::default();
+    let mut followed = followers(true);
+    log.append(case.texts.clone())
+        .expect("the store in memory appends");
+    let now = (case.texts.iter().filter_map(|text| event_of(text)))
+        .map(|event| event.at)
+        .fold(Timestamp::MIN, Timestamp::max);
+    followed
+        .catch_up_folded(&reader, &rows)
+        .expect("the store in memory reads");
+    tick(&mut followed, now, &reader, &mut rows, Parts::Whole);
+    let (worker, host) = (run_id(50), session_id(101));
+    let folded: Vec<RunId> = (rows.folded().expect("the rows in memory read").iter())
+        .map(|at| at.group)
+        .collect();
+    assert!(
+        folded.contains(&worker) && folded.contains(&RunId::derived(host)),
+        "the worker and the session that hosts it fold in one fold: {folded:?}: {FOLD}"
+    );
+    let record = (rows.row(&mark(), RECORDS, &record_key("tree", worker)))
+        .expect("the rows in memory read")
+        .and_then(|row| row.data);
+    assert_eq!(
+        record,
+        Some(format!("host {} {host}", agent_id(50))),
+        "{FOLD}"
+    );
+}
+
+/// A worker and its lead's group fold in two folds, and the end of the worker's run on the eighth
+/// day brings back the worker, whose record names the session that hosts it, then the lead's
+/// group, then that session. Once the session is back, the tree keeps no host for the worker
+/// (`Parted::back_ended`), as a start that never folded them keeps none.
+#[test]
+fn a_host_that_comes_back_after_its_worker_is_kept_no_more() {
+    let name = "a_worker_back_beside_a_chain every 1 days";
+    assert_eq!(at_every_cut(name, Parts::Whole), [], "{name}: {FOLD}");
+}
+
+/// With parts folding on their own while the rest of their group stands, as after the lift of
+/// the daemon's predicate that holds a part back: a session of a conversation that continues a
+/// part which came back, and which folds again, keeps that part again (`Kept`), as a start in
+/// which it folded once keeps it. The fold of a session leaves the sessions that continue it
+/// among those that continue it (`joined_by`), which a join that did not change does not write
+/// again as it comes back.
+#[test]
+fn a_part_that_comes_back_and_folds_again_is_kept_again_by_the_session_that_continues_it() {
+    let name = "chain_with_a_late_life every 1 days, late at 1 in way 1";
+    assert_eq!(at_every_cut(name, Parts::Alone), [], "{name}: {FOLD}");
+}
+
+/// With parts folding on their own while the rest of their group stands, as after the lift of
+/// the daemon's predicate that holds a part back: once every part of an agent is back, the floor
+/// of its run goes (`Tree::all_back`), so the floors are those of a start where the parts did
+/// not fold. Under that predicate a floor never stands in memory then. The ends of the run that
+/// the folds of the parts dropped differ here still, and wait for the same lift.
+#[test]
+fn the_floor_of_a_run_goes_once_every_part_of_its_agent_is_back() {
+    for way in [0, 2, 3] {
+        let name = format!("chain_with_a_late_life every 1 days, late at 1 in way {way}");
+        for (batch, fields, says) in at_every_cut(&name, Parts::Alone) {
+            assert!(
+                !fields.iter().any(|field| field == "tree.floors"),
+                "{name} in batches of {batch}: {fields:?}: {says}: {FOLD}"
+            );
+        }
     }
 }
 
