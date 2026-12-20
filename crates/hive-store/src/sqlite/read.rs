@@ -40,7 +40,7 @@
 use core::num::{NonZeroU64, NonZeroUsize};
 
 use hive_core::event::ReadEvent;
-use hive_core::id::{ProjectId, RunId};
+use hive_core::id::{ProjectId, RunId, SessionId};
 use hive_core::name::RunName;
 use rusqlite::{Connection, OptionalExtension as _, Params, Row, Statement, params};
 use serde_json::value::RawValue;
@@ -90,6 +90,17 @@ pub const LEFT_RUN: &str = r#"SELECT e.id, e.change, (SELECT c."check" FROM chan
 
 /// The ids that left a session, as [`LEFT_RUN`] says for a run.
 pub const LEFT_SESSION: &str = r#"SELECT e.id, e.change, (SELECT c."check" FROM changes c WHERE c.change = e.change) FROM events e WHERE e.first < e.change AND e.change > ?1 AND e.first <= ?1 AND e.session IS NOT ?2 AND EXISTS (SELECT 1 FROM moved m WHERE m.id = e.id AND m.change <= ?1 AND m.session = ?2) ORDER BY e.change LIMIT ?3"#;
+
+/// The ids of the events of every scope up to a change, with the session that each states.
+pub const IDS_ALL: &str =
+    "SELECT e.id, e.session FROM events e WHERE e.change <= ?1 ORDER BY e.change";
+
+/// The ids of the events of a run up to a change, with the session that each states.
+pub const IDS_RUN: &str =
+    "SELECT e.id, e.session FROM events e WHERE e.run = ?1 AND e.change <= ?2 ORDER BY e.change";
+
+/// The ids of the events of a session up to a change, with the session that each states.
+pub const IDS_SESSION: &str = "SELECT e.id, e.session FROM events e WHERE e.session = ?1 AND e.change <= ?2 ORDER BY e.change";
 
 /// The event that an id holds, as a read gives it.
 pub const GET: &str = r#"SELECT e.change, e.first, e.text, (SELECT c."check" FROM changes c WHERE c.change = e.change) FROM events e WHERE e.id = ?1"#;
@@ -440,6 +451,56 @@ fn notices(
         .collect()
 }
 
+/// The ids of the events of a scope at changes up to `until`, each with the session that its
+/// text states, in the order of their changes, read from the columns of the events and not from
+/// their texts (`Reader::ids_of`).
+pub fn ids_of(
+    connection: &Connection,
+    scope: &Scope,
+    until: u64,
+) -> Result<Vec<(Uuid, Option<SessionId>)>, StoreError> {
+    // A bound past what SQLite keeps in a number lies past every change, as the default reads it.
+    let until = i64::try_from(until).unwrap_or(i64::MAX);
+    let row = |row: &Row<'_>| -> rusqlite::Result<([u8; 16], Option<[u8; 16]>)> {
+        Ok((row.get(0)?, row.get(1)?))
+    };
+    let rows: Vec<([u8; 16], Option<[u8; 16]>)> = match scope {
+        Scope::All => collect(connection, IDS_ALL, params![until], row),
+        Scope::Run(run) => collect(connection, IDS_RUN, params![run.as_bytes(), until], row),
+        Scope::Session(session) => collect(
+            connection,
+            IDS_SESSION,
+            params![session.as_bytes(), until],
+            row,
+        ),
+    }?;
+    rows.into_iter()
+        .map(|(id, session)| {
+            let session = match session {
+                None => None,
+                Some(bytes) => Some(id_of(bytes).ok_or_else(|| {
+                    StoreError::new("the table events holds a session that is no id of a session")
+                })?),
+            };
+            Ok((Uuid::from_bytes(id), session))
+        })
+        .collect()
+}
+
+/// The rows of a statement, each as `row` reads it.
+fn collect<T>(
+    connection: &Connection,
+    sql: &str,
+    params: impl Params,
+    row: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>, StoreError> {
+    let mut statement = connection.prepare(sql).map_err(StoreError::new)?;
+    statement
+        .query_map(params, row)
+        .and_then(Iterator::collect)
+        .map_err(StoreError::new)
+}
+
 /// The event that an id holds, at the position that a read gives.
 pub fn get(
     connection: &Connection,
@@ -576,6 +637,9 @@ mod tests {
             EVENTS_ALL,
             EVENTS_RUN,
             EVENTS_SESSION,
+            IDS_ALL,
+            IDS_RUN,
+            IDS_SESSION,
             LEFT_RUN,
             LEFT_SESSION,
             GET,
@@ -600,6 +664,8 @@ mod tests {
         for (sql, index) in [
             (EVENTS_RUN, "events_of_run"),
             (EVENTS_SESSION, "events_of_session"),
+            (IDS_RUN, "events_of_run"),
+            (IDS_SESSION, "events_of_session"),
             (LEFT_RUN, "events_again"),
             (LEFT_SESSION, "events_again"),
             (REREAD, "INTEGER PRIMARY KEY (rowid>?)"),
