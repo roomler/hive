@@ -267,6 +267,7 @@ impl Followers {
                 self.refold_net(reader, pass, event)?;
                 self.give(event, false, &mut alone);
             }
+            self.end_back();
             at = page.until.or(at);
             self.at = at;
             observe(self, &*pass.store);

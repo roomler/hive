@@ -383,6 +383,47 @@ impl Parted for Ends {
     }
 }
 
+/// A stand-in that notes, in order, each event that it takes and each end of a bring-back that it
+/// hears.
+#[derive(Default, PartialEq, Eq, Debug)]
+pub(crate) struct Heard {
+    pub(crate) said: Vec<&'static str>,
+}
+
+impl Projection for Heard {
+    fn name(&self) -> &'static str {
+        "heard"
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn reads(&self) -> Reads {
+        Reads::All
+    }
+
+    fn apply(&mut self, _: &Stored) {
+        self.said.push("event");
+    }
+
+    fn reset(&mut self) {
+        self.said.clear();
+    }
+}
+
+impl Parted for Heard {
+    fn forget(&mut self, _: &Group) {}
+
+    fn holds(&self, _: &Key) -> bool {
+        false
+    }
+
+    fn back_ended(&mut self) {
+        self.said.push("end");
+    }
+}
+
 /// The projections of the tests: three that part their state, one of which counts, and one that
 /// does not.
 pub(crate) fn followers(parted: bool) -> Followers {
@@ -779,6 +820,104 @@ fn projections_that_part_nothing_fold_nothing() {
         .expect("the fold writes");
     assert_eq!(folded.folded, []);
     assert_eq!(folds, MemoryFolds::default());
+}
+
+/// Every catch up through the net gives each parted projection the end of a bring-back once, at
+/// its end: after the events that it takes, after every group that its net brings back and after
+/// what its caller brings back with them, and never between. A catch up that brings nothing back
+/// ends as well, and so does each page of a rebuild that folds as it goes.
+#[test]
+fn every_catch_up_ends_its_bring_back_once_after_all_that_comes_back() {
+    let clock = SimulatedClock::new(Timestamp::MIN);
+    let mut store = MemoryStore::new(StoreId::new(
+        draw(&clock, &SeededEntropy::new(5)).expect("a seeded draw"),
+    ));
+    store.append(play()).expect("the store in memory appends");
+    let mut followers = followers(true);
+    followers.add_parted(Heard::default()).expect("one name");
+    let mut folds = MemoryFolds::default();
+    let heard = |followers: &Followers| followers.get::<Heard>().expect("followed").said.clone();
+    let ends = |said: &[&str]| said.iter().filter(|said| **said == "end").count();
+    followers
+        .catch_up_folded(&store.reader(), &folds)
+        .expect("the projections catch up");
+    let said = heard(&followers);
+    assert_eq!(said.last(), Some(&"end"), "the catch up ends: {said:?}");
+    assert_eq!(ends(&said), 1, "once: {said:?}");
+    let folded = followers
+        .fold(
+            &SimulatedClock::new(at(9, 0)),
+            &mut folding(),
+            &mark("build-1"),
+            &store.reader(),
+            &mut folds,
+            answers,
+        )
+        .expect("the fold writes")
+        .folded;
+    assert_eq!(folded, [run(1), run(2)]);
+    store
+        .append(vec![
+            event(900, at(9, 2), Some(run(1)), None, "test.late"),
+            event(901, at(9, 3), Some(run(2)), None, "test.late"),
+        ])
+        .expect("the store in memory appends");
+    let before = heard(&followers).len();
+    let mut then = None;
+    let caught = followers
+        .catch_up_folded_then(&store.reader(), &folds, |followers, back| {
+            then = Some((heard(followers), back.clone()));
+            Ok(back)
+        })
+        .expect("the projections catch up");
+    let (at_then, back) = then.expect("the caller brings back after the net");
+    assert_eq!(back, caught.back);
+    assert!(!back.is_empty(), "the late events bring their groups back");
+    let said = heard(&followers);
+    assert_eq!(
+        ends(&at_then[before..]),
+        0,
+        "no end before the caller: {said:?}"
+    );
+    assert!(
+        at_then.len() > before + 2,
+        "the groups came back before the caller: {said:?}"
+    );
+    assert_eq!(&said[..at_then.len()], &at_then[..], "{said:?}");
+    assert_eq!(&said[at_then.len()..], ["end"], "one end, last: {said:?}");
+    followers
+        .catch_up_folded(&store.reader(), &folds)
+        .expect("the projections catch up");
+    assert_eq!(
+        &heard(&followers)[said.len()..],
+        ["end"],
+        "a catch up that brings nothing back ends as well"
+    );
+    let mut rebuilt = followers_with_heard();
+    rebuilt
+        .rebuild_folded(
+            &store.reader(),
+            &SimulatedClock::new(at(9, 4)),
+            &mut folding(),
+            &mark("build-1"),
+            &mut MemoryFolds::default(),
+            answers,
+        )
+        .expect("the rebuild reads");
+    let said = heard(&rebuilt);
+    assert_eq!(
+        said.last(),
+        Some(&"end"),
+        "the page of the rebuild ends: {said:?}"
+    );
+    assert_eq!(ends(&said), 1, "one page, one end: {said:?}");
+}
+
+/// [`followers`] that fold, with [`Heard`].
+fn followers_with_heard() -> Followers {
+    let mut followers = followers(true);
+    followers.add_parted(Heard::default()).expect("one name");
+    followers
 }
 
 /// T137: every fold gives each parted projection its end once, after the groups that it forgot,

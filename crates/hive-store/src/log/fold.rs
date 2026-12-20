@@ -280,6 +280,15 @@ pub trait Parted {
     /// had the end after each fold, with projections rebuilt, which had it after each page.
     /// Nothing by default.
     fn folded(&mut self) {}
+    /// The end of a bring-back. Every catch up through the net of the fold gives it once, after
+    /// every group that the net brought back and after what its caller brings back with them, such
+    /// as their parts (`Followers::catch_up_folded_then`), and never between two groups; so does a
+    /// caller that brings groups back by their keys (`Followers::end_back`), and a rebuild that
+    /// folds as it goes, after the events of each page. A projection applies here what a record
+    /// that it took back holds only for as long as what came back with it has not come back yet,
+    /// such as a bound that the record of a group keeps for parts that may stay folded. Nothing by
+    /// default.
+    fn back_ended(&mut self) {}
 
     /// Whether it holds a run, an agent or a session, or the session of a harness id.
     fn holds(&self, key: &Key) -> bool;
