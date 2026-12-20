@@ -55,6 +55,13 @@ fn fitting(route: &str) -> String {
 /// An id of the form of every id of the API that the seed log holds nowhere.
 const UNKNOWN_ID: &str = "019af463-8f9b-7abc-8abc-0123456789ab";
 
+/// A handle of the vault that names nothing, percent-encoded as one segment as the path of a route
+/// of `secrets` takes it: an id of the form of an id would not read as a handle, which is
+/// `400 bad_parameter` (the module doc of `routes.rs`, step 2) and not a handle that names
+/// nothing. A segment of a path is a handle where the route writes it as the literal `{handle}`,
+/// as every route of `secrets` with one in its path does.
+const UNKNOWN_HANDLE: &str = "vault%3Aclient%2Fnothing";
+
 /// A value that no parameter reads: no number, no flag, no id, no name, no kind, no day, no time,
 /// no value of a closed list, and no cursor or page token, whose alphabet it lies outside.
 const UNREADABLE: &str = "~";
@@ -85,7 +92,8 @@ pub(super) enum Class {
     /// is asked and with a query that its reader would refuse, since the door refuses it before
     /// its path, its query and its body are read. No server of this build turns the setting on.
     Off,
-    /// Every route with an id in its path: an id that names nothing, `404 not_found`.
+    /// Every route with an id in its path: an id that names nothing, `404 not_found`. The id of a
+    /// route of `secrets` is a handle, and the case names a handle that names nothing.
     WithId,
     /// The path of every route under each method of the contract that the path does not take:
     /// `405`, with the methods of the path in `Allow`.
@@ -305,10 +313,10 @@ pub(super) fn cases(routes: &[Route], ahead: Option<&str>) -> Vec<Refusal> {
         let mut path = String::new();
         for segment in route.path.split('/').skip(1) {
             path.push('/');
-            path.push_str(if segment.starts_with('{') {
-                UNKNOWN_ID
-            } else {
-                segment
+            path.push_str(match segment {
+                "{handle}" => UNKNOWN_HANDLE,
+                _ if segment.starts_with('{') => UNKNOWN_ID,
+                _ => segment,
             });
         }
         let mut case = Refusal::on(
@@ -1039,6 +1047,43 @@ mod tests {
                 like.id
             );
         }
+    }
+
+    #[test]
+    fn an_id_that_names_nothing_is_a_handle_on_a_route_of_secrets() {
+        let table = cases(ROUTES, None);
+        let with_id: Vec<(&str, &str)> = table
+            .iter()
+            .filter(|case| case.class == Class::WithId && case.on.starts_with("secrets."))
+            .map(|case| (case.on, case.target.as_str()))
+            .collect();
+        assert_eq!(
+            with_id,
+            [
+                ("secrets.get", "/v1/secrets/vault%3Aclient%2Fnothing"),
+                (
+                    "secrets.rotated",
+                    "/v1/secrets/vault%3Aclient%2Fnothing/rotated"
+                ),
+                (
+                    "secrets.scope",
+                    "/v1/secrets/vault%3Aclient%2Fnothing/scope"
+                ),
+                (
+                    "secrets.remove",
+                    "/v1/secrets/vault%3Aclient%2Fnothing/remove"
+                ),
+                ("secrets.use", "/v1/secrets/vault%3Aclient%2Fnothing/use"),
+            ],
+            "a route of secrets is asked a handle that names nothing, which reads as a handle: UNKNOWN_HANDLE in check/refusals.rs"
+        );
+        assert!(
+            table
+                .iter()
+                .filter(|case| case.class == Class::WithId && !case.on.starts_with("secrets."))
+                .all(|case| case.target.contains(UNKNOWN_ID)),
+            "every other route with an id is asked an id that names nothing"
+        );
     }
 
     #[test]
