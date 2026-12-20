@@ -21,6 +21,7 @@
 //! | the first `assistant` line of a request, of the session's own request | `model_request.completed`: the model, the tokens by class with each lifetime of a cache write, and the billing as the harness wrote it ([`request`]); `model_request.reported` on it with `asked` from `requestedModel`, `effort` and `thinking` from `thinkingDurationMs`, where the line names one of them. A usage of no token gives neither | derived from `requestId`; the report on it |
 //! | a later `assistant` line of a request | nothing; [`OTHER_USAGE`] where its usage differs from that of the first | |
 //! | a line whose `requestSessionId` names another session than its `sessionId`: a copy that a fork made of the history of the session it came from | nothing, and the result of a call of a copied `assistant` line nothing either | |
+//! | `user` with the `tool_result` of a call of `Agent` whose `toolUseResult` names the worker that it started by `agentId`, of a call that an `assistant` line of the same file named | `agent.started` of that worker, as the hook `SubagentStart` writes it: a worker of the session's agent, hosted in its session, named by its type, the `agentType` of the result or else the `subagent_type` of the call, at the time of the line of the call; and `agent.finished` of the worker as `done`, at the time of the result, where its `status` is `completed`, as `SubagentStop` writes it. A worker that runs on in the background, `async_launched`, is started and not ended. A fork's copy of the call and of its result writes neither. A result that names a worker, of a call that the reading does not hold as a call of `Agent`, writes neither: [`NO_LAUNCH`] | each derived from `agentId`, as the hook derives it |
 //! | `user` with a `tool_result` that holds a `permissionDecision` of `accept` | `permission.decided` as `allow`, of the tool that the `tool_use` of the call named, in the turn of the line's `promptId`. A denial gives nothing: the hooks and telemetry write it, and the result of a denied call holds no decision | derived from `tool_use_id` |
 //! | `user` of a prompt of the session's own file that starts its turn, naming its `promptId` as `turnPromptId` and holding no `tool_result`, the first of its `promptId` | `turn.started`; and `turn.reported` with the person as its actor where its `origin.kind` is `human` and it is no `isMeta`, where the context names the person. A command of the harness, as `/plan` or `/clear`, names no `turnPromptId` and starts no turn, as neither the hooks nor telemetry start one; a fork's copy of a prompt names the prompt of the session it came from and starts none | derived from `promptId`; the report on the start |
 //! | `derived-from` of the session's own file that names an earlier session by `via` `fork` or `clear` | `session.reported` on the start of the session, by the first such session: for a fork, `derived_from` names it as `forked`; a clear starts the session afresh, so `derived_from` is empty, as the hooks report it. It is written where another source wrote the start as well, since the transcript alone names the session that a fork came from. `compact` names the session itself and gives nothing | the report on the start |
@@ -32,8 +33,13 @@
 //! session's own file that states one. A line of a worker's file names
 //! the worker as its agent, as the hooks do; a worker's turn is that of its session, which the
 //! session's own file starts, and the mode of permissions is the session's, which its own file
-//! names. A request sits in the session and in no turn: an `assistant` line
-//! names no `promptId`. No text is read into the log: no prompt, no answer, no result of a tool
+//! names. The worker's own file names no type of the worker, so the start and the end of a worker
+//! come from the file that started it, whose call and result name both; a worker's file is a read
+//! of its own, and its first line is not known to that reading, so the start takes the time of the
+//! call. The start and the end have the ids that the hooks give them, so that a hook and an import
+//! of one worker are one start and one end in the store, whichever comes first, and an import that
+//! fills the gap of a missed hook gives the tree that the hook gives. A request sits in the session
+//! and in no turn: an `assistant` line names no `promptId`. No text is read into the log: no prompt, no answer, no result of a tool
 //! and no title; facts alone, the tokens, the times, the tools and the ids. The folder of the
 //! session, `cwd`, reaches the ingest as what the input was seen in ([`Observed::seen`]), and never
 //! as the text of an event.
@@ -69,11 +75,13 @@ use hive_core::actor::Actor;
 use hive_core::clock::draw;
 use hive_core::event::workspace::Folder;
 use hive_core::event::{
-    Data, Event, EventFields, EventId, EventKey, Kind, KindName, ReportKey, Source, model_request,
-    permission, session, turn,
+    Data, Event, EventFields, EventId, EventKey, Kind, KindName, ReportKey, Source, agent,
+    model_request, permission, session, turn,
 };
-use hive_core::id::{AgentId, ExternalId, TurnId, WorkspaceId};
+use hive_core::id::{AgentId, ExternalId, ReportedName, TurnId, WorkspaceId};
+use hive_core::name::AgentName;
 use hive_core::placement::DialSetting;
+use hive_core::spine::{AgentOutcome, AgentRole, Hosting};
 use hive_core::time::{Duration, Timestamp};
 
 use self::line::{Assistant, Envelope, Line, Usage, User};
@@ -112,9 +120,23 @@ pub const NO_TOOL: Skipped = Skipped::Unreadable {
     what: "a decision on a call whose tool the transcript did not name",
 };
 
+/// A result that names the worker that its call started, by `agentId`, of a call that the
+/// reading holds as no call of `Agent`: a call of `Agent` that the resume let go of
+/// ([`resume::Position::bound`]), whose line came before the part read, or a call of another tool,
+/// as `Task`, of which the import starts no worker. The worker is not started by the import.
+pub const NO_LAUNCH: Skipped = Skipped::Unreadable {
+    what: "a worker named by the result of a call that the transcript did not name as a call of Agent",
+};
+
 /// The tool that a resume remembers for a call of a line that a fork copied: its result writes
 /// nothing. No tool of the harness has this name.
 const COPIED: &str = "-";
+
+/// The tool of the harness that starts a worker.
+const AGENT: &str = "Agent";
+
+/// The `status` of the result of a call of `Agent` whose worker ran to its end.
+const COMPLETED: &str = "completed";
 
 /// How a session came from the earlier one that a `derived-from` line names, in the resume: a
 /// fork of it.
@@ -376,7 +398,12 @@ impl Reading<'_> {
         at: Timestamp,
     ) {
         for call in &assistant.calls {
-            position.add_call(&call.id, &call.tool);
+            // A call of `Agent` is remembered once, as a launch, whose tool is `Agent`.
+            if call.tool == AGENT {
+                position.add_launch(&call.id, at, call.kind.as_deref());
+            } else {
+                position.add_call(&call.id, &call.tool);
+            }
         }
         let Some(request) = assistant.request.as_deref() else {
             return;
@@ -453,7 +480,21 @@ impl Reading<'_> {
         }
         if !user.results.is_empty() {
             for result in &user.results {
-                self.decided(position, place, user, result, at);
+                let Some(call) = result.call.as_deref() else {
+                    self.observed.skipped.push(Skipped::BadId {
+                        what: "the harness's id of a call",
+                    });
+                    continue;
+                };
+                let launch = position.end_launch(call);
+                let tool = match position.end_call(call) {
+                    // A fork's copy of a call: the session it came from writes its result.
+                    Some(tool) if tool == COPIED => continue,
+                    Some(tool) => Some(tool),
+                    None => launch.as_ref().map(|_| AGENT.to_owned()),
+                };
+                self.decided(place, user, call, result, tool, at);
+                self.launched(place, result, launch, at);
             }
             return;
         }
@@ -573,24 +614,17 @@ impl Reading<'_> {
         self.write(fields(self.cx, place, id, at, report.into()));
     }
 
+    /// The decision on the result of the call `call`, of the tool `tool` that the reading holds for
+    /// the call, where it holds one.
     fn decided(
         &mut self,
-        position: &mut Position,
         place: &Place,
         user: &User,
+        call: &str,
         result: &line::CallResult,
+        tool: Option<String>,
         at: Timestamp,
     ) {
-        let Some(call) = result.call.as_deref() else {
-            self.observed.skipped.push(Skipped::BadId {
-                what: "the harness's id of a call",
-            });
-            return;
-        };
-        let tool = position.end_call(call);
-        if tool.as_deref() == Some(COPIED) {
-            return;
-        }
         let Some(decision) = result.decision.as_deref() else {
             return;
         };
@@ -628,6 +662,78 @@ impl Reading<'_> {
         self.write(EventFields {
             turn: Some(TurnId::derived(place.tree.session, &prompt)),
             ..fields(self.cx, place, id, at, decided.into())
+        });
+    }
+
+    /// The start of the worker that the result of a call of `Agent` names, at the time of the
+    /// call, and its end at `at` where the result says that it completed: each as the hooks write
+    /// it, under the id that the hooks derive. A result that names a worker, of a call that the
+    /// reading holds as no call of `Agent`, writes nothing and is skipped as [`NO_LAUNCH`]; the
+    /// result of a fork's copy of a call never comes here.
+    fn launched(
+        &mut self,
+        place: &Place,
+        result: &line::CallResult,
+        launch: Option<resume::Launch>,
+        at: Timestamp,
+    ) {
+        let Some(launched) = &result.launched else {
+            return;
+        };
+        let Some(launch) = launch else {
+            self.observed.skipped.push(NO_LAUNCH);
+            return;
+        };
+        let Ok(harness_id) = ExternalId::from_reported(&launched.worker) else {
+            self.observed.skipped.push(Skipped::BadId {
+                what: "the harness's id of a sub-agent",
+            });
+            return;
+        };
+        let session = place.tree.session;
+        let agent = AgentId::worker(session, &harness_id);
+        let worker = agent::Worker {
+            session,
+            harness_id: harness_id.clone(),
+        };
+        let kind = launched.kind.as_deref().or(launch.kind.as_deref());
+        let Some(name) = kind
+            .map(str::to_ascii_lowercase)
+            .and_then(|text| text.parse::<AgentName>().ok())
+            .or_else(|| "worker".parse().ok())
+        else {
+            return;
+        };
+        let started = agent::Started {
+            parent: Some(place.tree.agent),
+            step: None,
+            template: None,
+            name,
+            role: kind
+                .and_then(ReportedName::from_reported)
+                .map(|name| AgentRole::Reported { name }),
+            hosting: Hosting::InSession,
+            brief: None,
+            worker: Some(worker.clone()),
+        };
+        let id = keyed::<agent::Started>(place, &harness_id);
+        self.write(EventFields {
+            agent: Some(agent),
+            session: None,
+            ..fields(self.cx, place, id, launch.at, started.into())
+        });
+        if launched.status.as_deref() != Some(COMPLETED) {
+            return;
+        }
+        let finished = agent::Finished {
+            outcome: AgentOutcome::Done,
+            worker: Some(worker),
+        };
+        let id = keyed::<agent::Finished>(place, &harness_id);
+        self.write(EventFields {
+            agent: Some(agent),
+            session: None,
+            ..fields(self.cx, place, id, at, finished.into())
         });
     }
 

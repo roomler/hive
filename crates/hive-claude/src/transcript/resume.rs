@@ -4,9 +4,12 @@
 //! the time of the first line of the session's own file that stated one, the mode of permissions
 //! whose event was written last and the mode that waits for a time to be written, the version that
 //! the transcript last named, the prompt of the turn that stands, the requests whose first line it
-//! read last, so that a later line of one of them writes nothing again, and the calls that wait for
-//! their result, with their tools, which the decision on a result names. It needs no byte of the
-//! file: the follower of the daemon keeps where it read to in the file, and hands whole lines.
+//! read last, so that a later line of one of them writes nothing again, the calls that wait for
+//! their result, with their tools, which the decision on a result names, and the calls of `Agent`
+//! that wait for theirs, with the time of the call and the type of worker that it asked for, which
+//! the start of the worker that the result names takes. A call of `Agent` is held once, among the
+//! calls of `Agent`, and the decision on its result names the tool `Agent`. It needs no byte of
+//! the file: the follower of the daemon keeps where it read to in the file, and hands whole lines.
 //!
 //! The reading of a transcript is one walk over its lines whose whole state is a [`Position`], and
 //! the position is held to its bounds after every line ([`Position::bound`]), in one pass as in
@@ -16,11 +19,14 @@
 //! The resume is written `v1:l=<lines>`, then `q=<lines>`, `s=1`, `t=<milliseconds>`, `m=<mode>`,
 //! `w=<mode>`,
 //! `d=<session>=<how>`, `v=<version>`, `p=<prompt>`, `h=1`, `r=<request>=<digest>:..` and
-//! `c=<call>=<tool>:..`, each after a `,` and only where it holds something. A mode, a session, a
-//! version, a prompt, a request, a call and a tool are written as the harness wrote them, and only
-//! where they are 1 to 64 letters, digits, `-`, `_` and `.`; a value of any other text is not
-//! remembered, in one pass as in parts, which costs at most a second event of a mode, a turn
-//! started twice under one id, a decision or a lineage that is not written. It holds no folder, no
+//! `c=<call>=<tool>:..` and `a=<call>=<milliseconds>[=<type>]:..`, each after a `,` and only
+//! where it holds something. A mode, a session, a version, a prompt, a request, a call, a tool and
+//! a type are written as the harness wrote them, and only where they are 1 to 64 letters, digits,
+//! `-`, `_` and `.`, but that a type may hold a `:` between two such runs, as the type of an
+//! agent of a plugin does, and is written with `=` for each `:`; a value of any other text is not
+//! remembered, in one pass as in parts, which
+//! costs at most a second event of a mode, a turn started twice under one id, a decision, a lineage
+//! or the start of a worker that is not written, or a worker started under the name of no type. It holds no folder, no
 //! host and no user, and no text of a line.
 
 use hive_adapter::Resume;
@@ -30,7 +36,8 @@ use hive_core::time::Timestamp;
 /// first.
 pub const REQUESTS: usize = 8;
 
-/// The most calls that wait for their result that a resume remembers, the latest.
+/// The most calls that wait for their result that a resume remembers, the latest, and as many
+/// calls of `Agent`.
 pub const CALLS: usize = 16;
 
 /// The longest value that a resume remembers, in characters.
@@ -73,6 +80,19 @@ pub struct Position {
     pub requests: Vec<(String, String)>,
     /// The calls that wait for their result, each with its tool, oldest first, at most [`CALLS`].
     pub calls: Vec<(String, String)>,
+    /// The calls of `Agent` that wait for their result, oldest first, at most [`CALLS`].
+    pub launches: Vec<Launch>,
+}
+
+/// A call of `Agent` that waits for its result, which names the worker that it started.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Launch {
+    /// The harness's id of the call.
+    pub call: String,
+    /// The time of the line of the call.
+    pub at: Timestamp,
+    /// The type of worker that the call asked for, where it named one that the resume keeps.
+    pub kind: Option<String>,
 }
 
 /// Whether a value keeps to the characters of a resume: 1 to [`VALUE_MOST`] letters, digits, `-`,
@@ -87,6 +107,12 @@ pub fn keeps(value: &str) -> bool {
 /// A value that the resume can keep, or nothing.
 fn kept(value: &str) -> Option<String> {
     keeps(value).then(|| value.to_owned())
+}
+
+/// A type of worker that the resume can keep, or nothing: 1 to [`VALUE_MOST`] characters, runs that
+/// keep to the characters of a resume with a `:` between two of them, as `plugin:agent`.
+fn kept_kind(kind: &str) -> Option<String> {
+    (kind.len() <= VALUE_MOST && kind.split(':').all(keeps)).then(|| kind.to_owned())
 }
 
 impl Position {
@@ -145,6 +171,21 @@ impl Position {
         if !self.calls.is_empty() {
             field("c", &pairs(&self.calls));
         }
+        if !self.launches.is_empty() {
+            let launches: Vec<String> = self
+                .launches
+                .iter()
+                .map(|launch| {
+                    let mut one = format!("{}={}", launch.call, launch.at.unix_millis());
+                    if let Some(kind) = &launch.kind {
+                        one.push('=');
+                        one.push_str(&kind.replace(':', "="));
+                    }
+                    one
+                })
+                .collect();
+            field("a", &launches.join(":"));
+        }
         text
     }
 
@@ -169,17 +210,18 @@ impl Position {
                     })
                     .collect()
             };
+            let millis = |value: &str| -> Option<Timestamp> {
+                let millis = Some(value)
+                    .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))?
+                    .parse()
+                    .ok()?;
+                Timestamp::from_unix_millis(millis).ok()
+            };
             match key {
                 "l" => position.lines = value.parse().ok()?,
                 "q" => position.quiet_until = value.parse().ok()?,
                 "s" => position.started = flag()?,
-                "t" => {
-                    let millis = Some(value)
-                        .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit()))?
-                        .parse()
-                        .ok()?;
-                    position.begun = Some(Timestamp::from_unix_millis(millis).ok()?);
-                }
+                "t" => position.begun = Some(millis(value)?),
                 "m" => position.mode = Some(kept(value)?),
                 "w" => position.waiting = Some(kept(value)?),
                 "d" => {
@@ -191,6 +233,22 @@ impl Position {
                 "h" => position.prompted = flag()?,
                 "r" => position.requests = pairs()?,
                 "c" => position.calls = pairs()?,
+                "a" => {
+                    position.launches = value
+                        .split(':')
+                        .map(|one| {
+                            let mut parts = one.split('=');
+                            let call = kept(parts.next()?)?;
+                            let at = millis(parts.next()?)?;
+                            let kind = parts.collect::<Vec<_>>().join(":");
+                            let kind = match kind.as_str() {
+                                "" if !one.ends_with('=') => None,
+                                kind => Some(kept_kind(kind)?),
+                            };
+                            Some(Launch { call, at, kind })
+                        })
+                        .collect::<Option<_>>()?;
+                }
                 _ => return None,
             }
         }
@@ -268,19 +326,58 @@ impl Position {
         Some(self.calls.remove(at).1)
     }
 
-    /// Holds the position to its bounds: at most [`REQUESTS`] requests and [`CALLS`] calls, the
-    /// latest, and a resume no longer than a resume may be, for which it lets go of the oldest
-    /// calls and then of the oldest requests. The reading does it after every line.
+    /// Remembers a call of `Agent` that waits for its result, with the time of its line and the
+    /// type of worker that it asked for, where the resume can keep the call; the type where the
+    /// resume can keep it, and else none.
+    pub fn add_launch(&mut self, call: &str, at: Timestamp, kind: Option<&str>) {
+        if let Some(call) = kept(call) {
+            self.launches.retain(|launch| launch.call != call);
+            self.launches.push(Launch {
+                call,
+                at,
+                kind: kind.and_then(kept_kind),
+            });
+        }
+    }
+
+    /// The call of `Agent` that waits for its result, which the result ends.
+    pub fn end_launch(&mut self, call: &str) -> Option<Launch> {
+        let at = self
+            .launches
+            .iter()
+            .position(|launch| launch.call == call)?;
+        Some(self.launches.remove(at))
+    }
+
+    /// Holds the position to its bounds: at most [`REQUESTS`] requests, [`CALLS`] calls and
+    /// [`CALLS`] calls of `Agent`, the latest, and a resume no longer than a resume may be, for
+    /// which it lets go of the oldest requests first, then of the oldest calls and then of the
+    /// oldest calls of `Agent`. The reading does it after every line.
+    ///
+    /// A request let go of costs no event: a later line of it is read as its first and writes its
+    /// events again under their derived ids, which the store holds once, and a usage of that line
+    /// that differs from the first is then not skipped as [`OTHER_USAGE`](super::OTHER_USAGE). A
+    /// call let go of costs the decision on its result, skipped as [`NO_TOOL`](super::NO_TOOL), and
+    /// a call of `Agent` let go of costs the start and the end of its worker as well, skipped as
+    /// [`NO_LAUNCH`](super::NO_LAUNCH). That is the limit that remains: with the ids of the lengths
+    /// that the harness gives, 30 characters for a call and 28 for a request, of a session whose
+    /// resume names its start, mode, version and prompt, a resume holds 15 calls of `Agent` in
+    /// flight that ask for a type of 15 characters, beside no other call and no request, and lets
+    /// go of the oldest beyond them; 12 such calls leave room for 4 requests.
     pub fn bound(&mut self) {
         let over = self.requests.len().saturating_sub(REQUESTS);
         self.requests.drain(..over);
         let over = self.calls.len().saturating_sub(CALLS);
         self.calls.drain(..over);
+        let over = self.launches.len().saturating_sub(CALLS);
+        self.launches.drain(..over);
         while self.text().len() > Resume::MAX_LEN {
-            if !self.calls.is_empty() {
-                self.calls.remove(0);
-            } else if !self.requests.is_empty() {
+            if !self.requests.is_empty() {
                 self.requests.remove(0);
+            } else if !self.calls.is_empty() {
+                self.calls.remove(0);
+            } else if !self.launches.is_empty() {
+                self.launches.remove(0);
             } else {
                 break;
             }
@@ -343,11 +440,28 @@ mod tests {
                 ("toolu_1".into(), "Read".into()),
                 ("toolu_2".into(), "mcp__notes__find".into()),
             ],
+            launches: vec![
+                Launch {
+                    call: "toolu_3".into(),
+                    at: Timestamp::from_unix_millis(1_894_003_201_000).unwrap(),
+                    kind: Some("general-purpose".into()),
+                },
+                Launch {
+                    call: "toolu_4".into(),
+                    at: Timestamp::from_unix_millis(1_894_003_202_000).unwrap(),
+                    kind: None,
+                },
+                Launch {
+                    call: "toolu_5".into(),
+                    at: Timestamp::from_unix_millis(1_894_003_203_000).unwrap(),
+                    kind: Some("review-kit:code-reviewer".into()),
+                },
+            ],
         };
         let resume = full.resume().unwrap();
         assert_eq!(
             resume.as_str(),
-            "v1:l=80,q=40,s=1,t=1894003200553,m=acceptEdits,w=plan,d=00aa0a00-0aa0-0a00-a0a0-a0a0a0aa0a01=forked,v=2.1.332,p=000aa0a0-aaa0-0a00-a0aa-0aa0a00a00a6,h=1,r=req_1=0a1b2c3d:req_2=ffffffff,c=toolu_1=Read:toolu_2=mcp__notes__find"
+            "v1:l=80,q=40,s=1,t=1894003200553,m=acceptEdits,w=plan,d=00aa0a00-0aa0-0a00-a0a0-a0a0a0aa0a01=forked,v=2.1.332,p=000aa0a0-aaa0-0a00-a0aa-0aa0a00a00a6,h=1,r=req_1=0a1b2c3d:req_2=ffffffff,c=toolu_1=Read:toolu_2=mcp__notes__find,a=toolu_3=1894003201000=general-purpose:toolu_4=1894003202000:toolu_5=1894003203000=review-kit=code-reviewer"
         );
         assert_eq!(Position::of(&resume), Some(full));
     }
@@ -373,6 +487,11 @@ mod tests {
             "v1:l=3,t=-1",
             "v1:l=3,t=1.5",
             "v1:l=3,t=99999999999999999",
+            "v1:l=3,a=toolu_1",
+            "v1:l=3,a=toolu_1=x",
+            "v1:l=3,a=toolu_1=1=",
+            "v1:l=3,a=toolu_1=1=a=",
+            "v1:l=3,a=toolu_1=1==b",
         ] {
             let resume = Resume::new(text.to_owned()).unwrap();
             assert_eq!(Position::of(&resume), None, "{text}");
@@ -388,7 +507,23 @@ mod tests {
         position.add_request("req=1", "00000000");
         position.add_call("toolu_1", "a tool");
         position.set_lineage("a session", "forked");
+        position.add_launch("toolu 2", Timestamp::MIN, Some("dev"));
         assert_eq!(position, Position::default());
+        for kind in ["plugin dev", "plugin::dev", ":dev", "plugin:", "plugin=dev"] {
+            position.add_launch("toolu_2", Timestamp::MIN, Some(kind));
+            assert_eq!(
+                position.end_launch("toolu_2").map(|launch| launch.kind),
+                Some(None),
+                "{kind}"
+            );
+        }
+        position.add_launch("toolu_2", Timestamp::MIN, Some("plugin:dev"));
+        assert_eq!(
+            position.end_launch("toolu_2").map(|launch| launch.kind),
+            Some(Some("plugin:dev".into())),
+            "the type of an agent of a plugin is kept"
+        );
+        assert_eq!(position.end_launch("toolu_2"), None);
         position.set_mode("plan");
         position.add_call("toolu_1", "Read");
         assert_eq!(position.mode.as_deref(), Some("plan"));
@@ -415,6 +550,56 @@ mod tests {
         position.bound();
         assert!(position.resume().is_some(), "{}", position.text().len());
         assert!(position.calls.len() < CALLS);
+        assert!(
+            position.requests.is_empty(),
+            "the oldest requests are let go of before any call"
+        );
+    }
+
+    /// A position of a session that names its start, its mode, its version and its prompt, with
+    /// `requests` requests and then `launches` calls of `Agent` in flight, each id of the length
+    /// that the harness gives it and each call asking for a type of 15 characters.
+    fn in_flight(requests: usize, launches: usize) -> Position {
+        let mut position = Position {
+            lines: 12_345,
+            started: true,
+            begun: Some(Timestamp::from_unix_millis(1_894_003_200_553).unwrap()),
+            mode: Some("bypassPermissions".into()),
+            version: Some("2.1.347".into()),
+            prompt: Some("000aa0a0-aaa0-0a00-a0aa-0aa0a00a00a6".into()),
+            prompted: true,
+            ..Position::default()
+        };
+        for at in 0..requests {
+            position.add_request(&format!("req_011CW{at:0>19}"), "0a1b2c3d");
+        }
+        for at in 0..launches {
+            let millis = 1_894_003_201_000 + i64::try_from(at).unwrap();
+            let call = format!("toolu_01{at:0>22}");
+            assert_eq!(call.len(), 30);
+            position.add_launch(
+                &call,
+                Timestamp::from_unix_millis(millis).unwrap(),
+                Some("general-purpose"),
+            );
+            position.bound();
+        }
+        position
+    }
+
+    #[test]
+    fn the_calls_of_agent_in_flight_are_kept_before_the_requests_to_the_bound_that_the_doc_names() {
+        let twelve = in_flight(REQUESTS, 12);
+        assert_eq!(twelve.launches.len(), 12, "{}", twelve.text());
+        assert_eq!(twelve.requests.len(), 4, "{}", twelve.text());
+        assert_eq!(twelve.requests[0].0, format!("req_011CW{:0>19}", 4));
+        let fifteen = in_flight(REQUESTS, 15);
+        assert_eq!(fifteen.launches.len(), 15, "{}", fifteen.text());
+        assert!(fifteen.requests.is_empty());
+        let sixteen = in_flight(REQUESTS, 16);
+        assert_eq!(sixteen.launches.len(), 15, "{}", sixteen.text());
+        assert_eq!(sixteen.launches[0].call, format!("toolu_01{:0>22}", 1));
+        assert!(sixteen.resume().is_some());
     }
 
     #[test]
@@ -440,6 +625,10 @@ mod tests {
             values in proptest::collection::vec(proptest::option::of("[A-Za-z0-9_.-]{1,64}"), 5),
             requests in proptest::collection::vec(("[A-Za-z0-9_-]{1,64}", "[0-9a-f]{8}"), 0..12),
             calls in proptest::collection::vec(("[A-Za-z0-9_-]{1,64}", "[A-Za-z0-9_-]{1,64}"), 0..20),
+            launches in proptest::collection::vec(
+                ("[A-Za-z0-9_-]{1,64}", 0..=4_102_444_800_000_i64, proptest::option::of("[A-Za-z0-9_.-]{1,31}(:[A-Za-z0-9_.-]{1,32})?")),
+                0..20,
+            ),
         ) {
             let mut position = Position {
                 lines,
@@ -454,6 +643,14 @@ mod tests {
                 prompted: flags.1,
                 requests,
                 calls,
+                launches: launches
+                    .into_iter()
+                    .map(|(call, millis, kind)| Launch {
+                        call,
+                        at: Timestamp::from_unix_millis(millis).unwrap_or(Timestamp::MIN),
+                        kind,
+                    })
+                    .collect(),
             };
             position.bound();
             let resume = position.resume();
