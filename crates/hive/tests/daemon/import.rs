@@ -2,8 +2,9 @@
 //! runs it: `hive import transcripts <dir>` finds the events of a transcript in the log with its
 //! progress, a transcript that grows while the daemon runs is followed, a stop and a start go on
 //! from the progress that the stop kept with no event lost or doubled, a session that came by the
-//! import alone is decided in shadow mode with no start again, and an importer that does not start
-//! is said while the daemon and its other parts go on.
+//! import alone is decided in shadow mode with no start again, a session that the log does not
+//! know and whose transcript holds lines of a worker before its own is met once by its import, and an importer that does
+//! not start is said while the daemon and its other parts go on.
 //!
 //! The transcript is the recorded one of the fixtures of the adapter of Claude Code, written into a
 //! folder of a temporary home of its own, in the parts that a test cuts at the ends of lines. What
@@ -27,7 +28,7 @@ use hive_adapter::{Adapter as _, Cx, Input, Known, Tree};
 use hive_claude::adapter::ClaudeCode;
 use hive_core::clock::{SeededEntropy, SimulatedClock};
 use hive_core::event::Source;
-use hive_core::id::{ExternalId, NodeId, PersonId, SessionId};
+use hive_core::id::{ExternalId, NodeId, PersonId, SessionId, WorkspaceId};
 use hive_core::spine::EndCause;
 use hive_core::time::Timestamp;
 use hive_testkit::runner::home::Home;
@@ -37,7 +38,7 @@ use serde_json::Value;
 
 use super::collector::Collector;
 use super::commands::{Started, run};
-use super::live::{every_event_in_order, hook};
+use super::live::{ask, every_event_in_order, hook};
 use super::restart::OfTheHome;
 
 /// The bound of a wait for what the importer writes: twelve of its ticks.
@@ -442,6 +443,115 @@ fn a_session_that_came_by_an_import_alone_is_decided_in_shadow_mode_with_no_star
         );
         pause(Duration::from_millis(250));
     }
+    stop(&home.folder);
+}
+
+/// The lines of `recorded` as lines of a worker of the session (`isSidechain`), which name the
+/// folder of the session and start nothing: the reading of a worker writes no start of the session.
+fn of_a_worker(recorded: &[u8]) -> Vec<u8> {
+    let mut lines = Vec::new();
+    for line in recorded.split(|&byte| byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let mut read: Value = serde_json::from_slice(line).expect("a line of JSON");
+        if let Some(fields) = read.as_object_mut() {
+            fields.insert("isSidechain".to_owned(), Value::Bool(true));
+        }
+        lines.extend(serde_json::to_vec(&read).expect("a line writes"));
+        lines.push(b'\n');
+    }
+    lines
+}
+
+/// The import of a transcript of a session that the log does not know, whose first part holds the
+/// lines of a worker of the session and no start of it, opens the run of the session and meets the
+/// session once (`session.met`), under the harness of the adapter that the daemon hands the
+/// ingest: `/v1/sessions` lists it in the workspace of no folder of the node. The import of the
+/// rest, whose first line of the session's own starts it, meets it no second time: the start
+/// replaces the meeting, so the views hold one session, the one that was met, in its run and in
+/// the workspace of its folder, with one run.
+#[test]
+fn an_import_of_a_session_that_the_log_does_not_know_meets_it_once() {
+    let recorded = recorded();
+    let session = session_of(&recorded);
+    let half = cut(&recorded, 68);
+    let home = Started::new("import-met");
+    start(&home.folder);
+    let transcripts = Transcripts::new("import-met-projects", &recorded);
+    let daemon = OfTheHome {
+        folder: home.folder.clone(),
+    };
+    let viewed = || {
+        let (status, page) = ask(&daemon, "GET", "/v1/sessions?limit=100", "");
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&page));
+        let page: Value = serde_json::from_slice(&page).expect("a page of sessions");
+        let listed: Vec<Value> = page["items"]
+            .as_array()
+            .expect("the items of a page")
+            .iter()
+            .filter(|item| item["session"]["harness_id"] == session.as_str())
+            .cloned()
+            .collect();
+        let [listed] = listed.as_slice() else {
+            panic!("one session {session} in the views: {page}");
+        };
+        listed.clone()
+    };
+    let of_kind = |log: &[Value], kind: &str| -> Vec<Value> {
+        log.iter()
+            .filter(|event| event["kind"] == kind)
+            .cloned()
+            .collect()
+    };
+    transcripts.append(&of_a_worker(&recorded[..half]));
+    imported(&home.folder, &transcripts);
+    let log = logged(&home.folder);
+    assert_eq!(
+        of_kind(&log, "session.started"),
+        Vec::<Value>::new(),
+        "the lines of a worker start no session"
+    );
+    let met = of_kind(&log, "session.met");
+    let [met] = met.as_slice() else {
+        panic!("the import meets the session of the transcript once: {met:?}");
+    };
+    assert_eq!(met["data"]["harness_id"], session.as_str(), "{met}");
+    assert_eq!(met["data"]["harness"], "claude-code", "{met}");
+    let item = viewed();
+    assert_eq!(item["session"]["id"], met["session"], "{item}");
+    assert_eq!(item["run"], met["run"], "{item}");
+    let node: NodeId = serde_json::from_value(met["node"].clone()).expect("the node of the home");
+    let unplaced = WorkspaceId::unplaced(node).to_string();
+    assert_eq!(
+        item["session"]["placement"]["workspace"], unplaced,
+        "until a start of it says its folder, the session is in the workspace of no folder: {item}"
+    );
+    transcripts.append(&recorded[half..]);
+    let output = imported(&home.folder, &transcripts);
+    assert!(
+        output.contains("1 of 1 transcripts read to their end"),
+        "{output}"
+    );
+    let log = logged(&home.folder);
+    assert_eq!(
+        of_kind(&log, "session.met"),
+        std::slice::from_ref(met),
+        "the second import meets the session no second time"
+    );
+    let started = of_kind(&log, "session.started");
+    assert!(
+        matches!(started.as_slice(), [start] if start["session"] == met["session"] && start["run"] == met["run"]),
+        "the session's own lines start the session that was met, in its run: {started:?}"
+    );
+    assert_eq!(of_kind(&log, "run.started").len(), 1, "one run: {log:?}");
+    let item = viewed();
+    assert_eq!(item["session"]["id"], met["session"], "{item}");
+    assert_eq!(item["run"], met["run"], "{item}");
+    assert_ne!(
+        item["session"]["placement"]["workspace"], unplaced,
+        "the start places the session in the workspace of its folder: {item}"
+    );
     stop(&home.folder);
 }
 
