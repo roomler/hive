@@ -264,9 +264,9 @@ pub struct Found {
     /// Whether the home holds the database of Hive (`hive_store::sqlite::FILE`). Undo with
     /// `--remove-home` removes only a home that holds it or a record: any other folder is kept.
     pub database: bool,
-    /// The folders of the binary and of the home that are not there, with those above them that
-    /// are not there either: setup makes them, the record names them, and undo removes each that
-    /// is empty ([`missing`]).
+    /// The folders of the binary, of the home and of the entry of the start at logon that are not
+    /// there, with those above them that are not there either: setup and the start at logon make
+    /// them, the record names them, and undo removes each that is empty ([`missing`]).
     pub missing: Vec<PathBuf>,
     /// The record of the home, where there is one.
     pub record: Option<Record>,
@@ -310,19 +310,25 @@ fn words(words: &[&str]) -> Vec<OsString> {
     words.iter().map(OsString::from).collect()
 }
 
-/// The folders of the binary and of the home in `layout` that are not there, with those above
-/// them that are not there either, the outermost first.
-pub fn missing(layout: &Layout) -> Vec<PathBuf> {
-    let mut missing: Vec<PathBuf> = [&layout.bin, &layout.home]
-        .into_iter()
-        .flat_map(|folder| {
-            folder
-                .ancestors()
-                .take_while(|above| !above.as_os_str().is_empty() && !above.exists())
-                .map(Path::to_path_buf)
-                .collect::<Vec<_>>()
-        })
-        .collect();
+/// The folders of the binary and of the home in `layout`, and the folder `logon` of the entry of
+/// the start at logon where setup installs one (`super::session::logon_folder`), that are not
+/// there, with those above them that are not there either, the outermost first.
+pub fn missing(layout: &Layout, logon: Option<&Path>) -> Vec<PathBuf> {
+    let mut missing: Vec<PathBuf> = [
+        Some(layout.bin.as_path()),
+        Some(layout.home.as_path()),
+        logon,
+    ]
+    .into_iter()
+    .flatten()
+    .flat_map(|folder| {
+        folder
+            .ancestors()
+            .take_while(|above| !above.as_os_str().is_empty() && !above.exists())
+            .map(Path::to_path_buf)
+            .collect::<Vec<_>>()
+    })
+    .collect();
     missing.sort_by(|one, other| {
         (one.components().count(), one).cmp(&(other.components().count(), other))
     });
@@ -1587,11 +1593,11 @@ mod tests {
         let prefix = home.folder().join("prefix");
         let layout = Layout::under(System::Linux, &prefix, None).expect("a full path");
         assert_eq!(
-            missing(&layout),
+            missing(&layout, None),
             [prefix.clone(), prefix.join("bin"), prefix.join("home")]
         );
         fs::create_dir_all(prefix.join("home")).expect("the home is made");
-        assert_eq!(missing(&layout), [prefix.join("bin")]);
+        assert_eq!(missing(&layout, None), [prefix.join("bin")]);
         let mut found = found(&home);
         found.layout = layout;
         found.missing = vec![prefix.clone(), prefix.join("bin")];
@@ -1668,5 +1674,127 @@ mod tests {
             "the user's folder, named in another case"
         );
         assert!(user.join(".hive").is_dir());
+    }
+
+    /// The doer of the program, but for the children: the start at logon writes its entry into
+    /// `folder`, making the folders, and takes it out again, as `hive daemon install` and
+    /// `hive daemon uninstall` do on Linux; no other child is started.
+    struct AtLogon {
+        real: Real,
+        folder: PathBuf,
+    }
+
+    impl Doer for AtLogon {
+        fn step(&mut self, step: &Step, output: &mut dyn Write) -> io::Result<Done> {
+            let entry = self.folder.join("hive-daemon.service");
+            match step {
+                Step::Child { words, .. } if words[..] == ["daemon", "install"] => {
+                    fs::create_dir_all(&self.folder)?;
+                    fs::write(&entry, "[Unit]\n")?;
+                    Ok(Done::Nothing)
+                }
+                Step::Child { words, .. } if words[..] == ["daemon", "uninstall"] => {
+                    fs::remove_file(&entry)?;
+                    Ok(Done::Nothing)
+                }
+                Step::Child { .. } => Ok(Done::Nothing),
+                _ => self.real.step(step, output),
+            }
+        }
+    }
+
+    /// Setup and undo in a user's folder of the test, with the folder of the configuration there
+    /// before setup or not, `there`: undo leaves the folders of the user as setup found them.
+    fn setup_and_undo_with_the_start_at_logon(there: bool) {
+        let home = Home::new("setup-steps-logon").expect("a folder of the test");
+        let user = home.folder().join("user");
+        let config = user.join(".config");
+        fs::create_dir_all(&user).expect("the user's folder");
+        if there {
+            fs::create_dir_all(&config).expect("a folder of the configuration");
+            fs::write(config.join("kept"), "of another program").expect("a file of it");
+        }
+        let source = home.folder().join("download").join("hive");
+        fs::create_dir_all(source.parent().expect("a folder")).expect("the download");
+        fs::write(&source, "a program").expect("the program");
+        let layout =
+            Layout::under(System::Linux, &home.folder().join("prefix"), None).expect("a full path");
+        let folder = super::super::session::logon_folder(System::Linux, &|_| None, Some(&user))
+            .expect("Linux has a folder of the start at logon");
+        assert_eq!(folder, config.join("systemd").join("user"));
+        let mut found = Found {
+            this: source.clone(),
+            installed: false,
+            this_is_installed: false,
+            logon: true,
+            elevated: false,
+            home_exists: false,
+            database: false,
+            missing: missing(&layout, Some(&folder)),
+            record: None,
+            profiles: Vec::new(),
+            path: PathDone::NotAsked,
+            layout: layout.clone(),
+        };
+        let mut doer = AtLogon {
+            real: Real {
+                home: layout.home.clone(),
+                user: Some(user.clone()),
+                this: source,
+            },
+            folder: folder.clone(),
+        };
+        let quiet = Options {
+            no_path: true,
+            no_harness: true,
+            ..Options::default()
+        };
+        let set = carry_out(&quiet, &found, &mut doer, &mut io::sink()).expect("setup runs");
+        assert!(set.done(), "{set:?}");
+        assert!(folder.join("hive-daemon.service").is_file(), "the entry");
+        let record = record::read(&layout.home)
+            .expect("the record reads")
+            .expect("a record");
+        assert!(record.made.contains(&folder), "{:?}", record.made);
+        assert_eq!(
+            record.made.contains(&config),
+            !there,
+            "a folder that was there before setup is not setup's: {:?}",
+            record.made
+        );
+        found.installed = true;
+        found.home_exists = true;
+        found.missing = Vec::new();
+        found.record = Some(record);
+        let undo = Options {
+            undo: true,
+            remove_home: true,
+            ..quiet
+        };
+        let undone = carry_out(&undo, &found, &mut doer, &mut io::sink()).expect("undo runs");
+        assert!(undone.done(), "{undone:?}");
+        assert!(
+            !config.join("systemd").exists(),
+            "the folders of the entry go"
+        );
+        assert_eq!(config.is_dir(), there, "the folder of the configuration");
+        if there {
+            assert!(config.join("kept").is_file(), "the file of another program");
+        }
+        assert!(user.is_dir(), "the user's folder stays");
+        assert!(
+            !home.folder().join("prefix").exists(),
+            "the folders of the binary go"
+        );
+    }
+
+    #[test]
+    fn undo_removes_the_folders_that_the_start_at_logon_made() {
+        setup_and_undo_with_the_start_at_logon(false);
+    }
+
+    #[test]
+    fn undo_keeps_a_folder_of_the_user_that_was_there_before_setup() {
+        setup_and_undo_with_the_start_at_logon(true);
     }
 }
