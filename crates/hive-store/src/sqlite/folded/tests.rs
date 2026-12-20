@@ -9,7 +9,7 @@ use hive_testkit::runner::home::Home;
 use super::*;
 use crate::contract::{Counts, Reader as _, Store as _, Writer as _};
 use crate::log::fold::play::{Bench, fold_and_bring_back};
-use crate::log::fold::tests::{at, every, group, mark, run, run_row, session, surface};
+use crate::log::fold::tests::{at, every, group, id, mark, run, run_row, session, surface};
 use crate::log::fold::{Folded, MemoryFolds};
 use crate::sqlite::local::Roots;
 use crate::sqlite::schema::{self, Migration};
@@ -940,5 +940,108 @@ fn each_filter_of_a_list_reads_the_index_of_its_column() {
             }
         }
     }
+    store.close().expect("the store closes");
+}
+
+/// A group of the measure of the work of a write, of 24 rows: the keys of its run, its session and
+/// its harness id, the answer of its run and the keys of twenty of its events, at the change of its
+/// number.
+fn measured(store: &SqliteStore, mark: Mark, n: u64) -> Folded {
+    let mut rows = vec![run_row(n, 1, 1, true, "a row")];
+    rows.extend((0..20).map(|event| Row::key(&Key::Event(id(6, n * 32 + event)))));
+    Folded {
+        group: group(n),
+        mark,
+        at: crate::contract::Position::new(
+            store.reader().store(),
+            NonZeroU64::new(n).expect("not zero"),
+            1,
+        ),
+        rows,
+    }
+}
+
+/// The steps of the machine of SQLite that the write of one group takes, the checks of the
+/// foreign key within its statements included, in a transaction of its own that keeps it.
+fn steps_of_write(store: &SqliteStore, folded: &Folded) -> i64 {
+    savepoint(&store.connection, "measured", |connection| {
+        let mut writing = Writing::new(connection)?;
+        writing.write(folded)?;
+        Ok::<_, StoreError>(writing.steps())
+    })
+    .expect("the group is written")
+}
+
+/// The work of SQLite in the write of a group does not grow with the groups folded before it:
+/// the write of the 2,000th group, and its write again over its own rows, take at most a quarter
+/// more steps than those of the first. A plan that walked every row of the mark, as the removal
+/// of the earlier rows did through the primary key, or the replace of the row of the group
+/// through the checks of its foreign key, takes about four steps for each of the 47,976 rows
+/// that stand by then. The steps are counted, so the bound holds on any machine and with no clock.
+#[test]
+fn the_write_of_a_group_takes_as_many_steps_over_two_thousand_groups_as_over_none() {
+    let home = Home::new("folded-level").expect("a home of the kit");
+    let mut store = open_with(&home, schema::MIGRATIONS)
+        .expect("the store opens")
+        .store;
+    let mark = mark("build");
+    let first = steps_of_write(&store, &measured(&store, mark, 1));
+    let first_again = steps_of_write(&store, &measured(&store, mark, 1));
+    for start in (2..2_000).step_by(100) {
+        let groups: Vec<Folded> = (start..(start + 100).min(2_000))
+            .map(|n| measured(&store, mark, n))
+            .collect();
+        store.fold(&groups).expect("the groups fold");
+    }
+    assert_eq!(
+        number(&store, "SELECT count(*) FROM folded_rows"),
+        1_999 * 24,
+        "1,999 groups of 24 rows stand"
+    );
+    let last = steps_of_write(&store, &measured(&store, mark, 2_000));
+    let last_again = steps_of_write(&store, &measured(&store, mark, 2_000));
+    for (what, first, last) in [
+        ("a new group", first, last),
+        (
+            "a group written again over its rows",
+            first_again,
+            last_again,
+        ),
+    ] {
+        assert!(
+            last * 4 <= first * 5,
+            "{what}: {first} steps over no other group, {last} over 1,999"
+        );
+    }
+    store.close().expect("the store closes");
+}
+
+/// Each removal of the rows of a group reads them through the index of the rows of a group, by
+/// the mark and the group, and the write of the row of a group has SQLite look for no row of it.
+#[test]
+fn each_removal_of_the_rows_of_a_group_reads_the_index_of_a_group() {
+    let home = Home::new("folded-plans").expect("a home of the kit");
+    let store = open_with(&home, schema::MIGRATIONS)
+        .expect("the store opens")
+        .store;
+    for sql in [ROWS_GONE, ROWS_GONE_UNDER_EVERY_MARK] {
+        let plan = plan(&store.connection, sql);
+        assert!(
+            plan.iter().any(|step| {
+                step == "SEARCH folded_rows USING INDEX folded_rows_of_group (mark=? AND group=?)"
+            }),
+            "{sql}: {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .all(|step| !step.contains("folded_rows USING PRIMARY KEY")),
+            "{sql}: {plan:?}"
+        );
+    }
+    let plan = plan(&store.connection, GROUP);
+    assert!(
+        plan.iter().all(|step| !step.contains("folded_rows")),
+        "the write of the row of a group reads no folded row: {plan:?}"
+    );
     store.close().expect("the store closes");
 }
