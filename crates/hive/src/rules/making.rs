@@ -314,7 +314,8 @@ pub struct InForce {
     /// The table of the list now in force.
     pub table: Table,
     /// Whether its table was published in the home ([`table::publish`]). An error is a problem
-    /// of the daemon to report: the file is then gone, and every point fails open for the shim.
+    /// of the daemon to report: the file is then gone, and every point fails open for the shim,
+    /// or it could not be removed either, and the shim goes by the table before this one.
     pub published: std::io::Result<()>,
 }
 
