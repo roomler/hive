@@ -198,7 +198,7 @@ use super::live::{Ending, Growth, OwnReader, Place, Places, Watch};
 use super::open::{Opens, Outstanding, opens};
 use super::parts::Serve;
 use super::paths::{Own, installation_only};
-use super::quiet::{Look, QUIET_ENDS_MOST, Quiet};
+use super::quiet::{Due, Look, Quiet, Spent};
 use super::router::{NoPolicies, Policies, Routed, Routing, Writing, decisions};
 use super::served::{
     Command, Decided, Flight, Found, Handing, Ledger, On, PartJob, Reply, Sent, Serving, Viewing,
@@ -3261,45 +3261,60 @@ where
         }
     }
 
-    /// Ends `lost` each session whose transcripts the looks of the importer found quiet for an
-    /// hour (`quiet.rs`), which the socket asks for on the tick of the ends (`listen.rs`): one that
-    /// the tree of the projections holds the start of and no end of, that the watch of the
-    /// harnesses does not hold, and that Hive did not launch, at most [`QUIET_ENDS_MOST`] of them,
-    /// and the next ticks the rest (`quiet.rs`, The end). It forgets each quiet session whose
-    /// end the tree holds, and keeps one whose start it does not hold yet. The job of the writer
+    /// Ends `lost` each session that the looks of the importer found quiet (`quiet.rs`): read whole,
+    /// and its last event and the last growth of its transcripts that a look saw an hour or more
+    /// before the clock of the daemon, or its transcripts found quiet by the whole looks of an
+    /// hour. The socket asks for it on the tick of the ends (`listen.rs`). It ends one that the
+    /// tree of the projections holds the start of and no end of, that the watch of the harnesses
+    /// does not hold, and that Hive did not launch, as many as the budget of the job lets it
+    /// ([`Spent`]), and the next ticks the rest (`quiet.rs`, The end).
+    /// It forgets each quiet session whose end the tree holds, and keeps one whose start it does
+    /// not hold yet. It gives the job, with each session to end, the last time that the session
+    /// showed life as the tree of the projections holds it (`Tree::lost_at`). The job of the writer
     /// reads the tree as the writer sees it and the watch again, after the jobs handed before it,
-    /// and ends through `Ingest::lost` each session that still has no end and that no hook moved
-    /// into the watch meanwhile, at the last time that the session showed life. It is `None` where
-    /// no session is to end or where the keeper takes no job now, and the next tick looks again;
-    /// otherwise it is the wait for the job, which the caller hands back to [`Hub::lost_quiet`].
+    /// and ends through `Ingest::lost` each session that still has no end, that no hook moved into
+    /// the watch meanwhile, and whose last sign of life the tree of the writer holds no later than
+    /// the hub saw it, whatever made the session quiet, at that time: a line that a part wrote
+    /// since the hub looked keeps its session. It is `None` where no session is to end or where
+    /// the keeper takes no job now, and the next tick looks again; otherwise it is the wait for the
+    /// job, which the caller hands back to [`Hub::lost_quiet`].
     pub fn lose_quiet(&mut self) -> Option<Waiting> {
-        let due = self.quiet.due();
-        if due.is_empty() {
+        if self.quiet.is_empty() {
             return None;
         }
+        let now = self.clock.now();
         let (lose, ended) = {
             let followers = self.projections();
             let tree = tree_of(&followers);
+            let session_of = |harness: &str, id: &str| {
+                let named = harness.parse::<HarnessName>().ok()?;
+                let reported = ExternalId::from_reported(id).ok()?;
+                tree.session_of(&named, &reported)
+                    .map(|(_, _, session)| session)
+            };
+            let due = self.quiet.due(now, |harness, id| {
+                session_of(harness, id).and_then(|session| tree.lost_at(session))
+            });
             let watch = lock(&self.watch);
             let mut lose = Vec::new();
             let mut ended = Vec::new();
-            for (harness, id) in due {
-                let named = harness.parse::<HarnessName>().ok();
-                let reported = ExternalId::from_reported(&id).ok();
-                let Some((_, _, session)) = named
-                    .zip(reported)
-                    .and_then(|(named, reported)| tree.session_of(&named, &reported))
-                else {
+            for Due {
+                harness,
+                session: id,
+                ..
+            } in due
+            {
+                let Some(session) = session_of(&harness, &id) else {
                     // No start of it yet: it waits for one.
                     continue;
                 };
                 if done(tree, session) {
                     ended.push((harness, id));
-                } else if lose.len() < QUIET_ENDS_MOST
-                    && !watch.holds(session)
-                    && !tree.launched(session)
-                {
-                    lose.push(session);
+                } else if !watch.holds(session) && !tree.launched(session) {
+                    // With the last sign of life that the hub saw, which the job holds it to.
+                    if let Some(at) = tree.lost_at(session) {
+                        lose.push((session, at));
+                    }
                 }
             }
             (lose, ended)
@@ -3316,12 +3331,22 @@ where
         let (inbox, node) = (self.inbox(), self.installation.node);
         let watch = Arc::clone(&self.watch);
         let job = move |writer: &mut S, view: Viewing<S>| {
+            let around = taking.around(declarations.as_ref());
+            let mut spent = Spent::began(around.clock.now());
             let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
             viewed.catch_up(writer, view)?;
-            let around = taking.around(declarations.as_ref());
-            for session in lose {
+            for (session, at) in lose {
+                let before = around.clock.now();
+                if !spent.more(before) {
+                    // The budget is spent: the next tick ends the rest.
+                    break;
+                }
                 // A hook that named its process since the look moved it into the watch.
                 if lock(&watch).holds(session) {
+                    continue;
+                }
+                // A line that a part wrote since the hub looked: the session went on.
+                if viewed.tree.lost_at(session).is_some_and(|last| last > at) {
                     continue;
                 }
                 ingest
@@ -3329,6 +3354,7 @@ where
                     .map_err(not_taken)?;
                 // The tree of the writer takes the end before the next one, so that each reads it.
                 viewed.catch_up(writer, view)?;
+                spent.ended(before, around.clock.now());
             }
             // An end takes the cause of an item of its session away (`inbox.rs`).
             inboxed(
@@ -4355,8 +4381,8 @@ pub(crate) mod testing {
     pub(crate) const PORT: u16 = 4317;
 
     /// A hub of a test, with the bearer of the token of `api.json` and of the credential of a page.
-    pub(crate) struct Hubbed {
-        pub(crate) hub: Hub<MemoryStore>,
+    pub(crate) struct Hubbed<S: Store = MemoryStore> {
+        pub(crate) hub: Hub<S>,
         pub(crate) token: String,
         pub(crate) page: String,
     }
@@ -4368,6 +4394,15 @@ pub(crate) mod testing {
         seed: u64,
         make: impl FnOnce(Parts<MemoryStore>, Token) -> Hub<MemoryStore>,
     ) -> Hubbed {
+        hub_over(seed, |store| store, make)
+    }
+
+    /// [`hub_with`], over the store that `over` makes of the store in memory of the test.
+    pub(crate) fn hub_over<S: Store>(
+        seed: u64,
+        over: impl FnOnce(MemoryStore) -> S,
+        make: impl FnOnce(Parts<S>, Token) -> Hub<S>,
+    ) -> Hubbed<S> {
         let at = Timestamp::from_unix_millis(1_893_484_800_000).expect("a time");
         let clock = Arc::new(SimulatedClock::new(at));
         let entropy = Arc::new(SeededEntropy::new(seed));
@@ -4386,7 +4421,7 @@ pub(crate) mod testing {
             .expect("the code opens a page")
             .token;
         let parts = Parts {
-            store: MemoryStore::new(StoreId::new(made())),
+            store: over(MemoryStore::new(StoreId::new(made()))),
             ingest: Ingest::new(Home {
                 node,
                 person,
@@ -4410,7 +4445,10 @@ pub(crate) mod testing {
         }
     }
 
-    impl Hubbed {
+    impl<S: Store> Hubbed<S>
+    where
+        S::Reader: Reader + Send + Sync,
+    {
         /// The answer to `method target`, a path with its query, with the host of the daemon,
         /// `bearer` and the headers `more`.
         pub(crate) fn ask(
@@ -4434,20 +4472,29 @@ pub(crate) mod testing {
             })
         }
 
-        /// The texts of the log, in its order.
+        /// The texts of the log, in its order, page by page.
         pub(crate) fn texts(&self) -> Vec<String> {
-            let read = self
-                .hub
-                .reader
-                .read(&Scope::All, None, NonZeroUsize::MIN.saturating_add(4095))
-                .expect("the store reads");
-            read.entries
-                .iter()
-                .filter_map(|entry| match entry {
+            let mut texts = Vec::new();
+            let mut after = None;
+            loop {
+                let read = self
+                    .hub
+                    .reader
+                    .read(
+                        &Scope::All,
+                        after.as_ref(),
+                        NonZeroUsize::MIN.saturating_add(4095),
+                    )
+                    .expect("the store reads");
+                texts.extend(read.entries.iter().filter_map(|entry| match entry {
                     Entry::Event(stored) => Some(stored.text.get().to_owned()),
                     Entry::Left { .. } => None,
-                })
-                .collect()
+                }));
+                if !read.more {
+                    return texts;
+                }
+                after = read.until;
+            }
         }
 
         /// What the store counted of the texts that came to it.
@@ -4587,6 +4634,55 @@ pub(crate) mod testing {
             name: &RunName,
         ) -> Result<Option<RunId>, StoreError> {
             self.reader.run_named(project, name)
+        }
+    }
+
+    /// A store in memory each of whose appends moves a simulated clock on by `cost`: the time that
+    /// the writer takes for a batch, as the clock of the daemon of a test sees it, where that clock
+    /// is `clock`. The rest it does as the store in memory.
+    pub(crate) struct Costly {
+        pub(crate) store: MemoryStore,
+        /// The clock that each append moves on.
+        pub(crate) clock: Arc<SimulatedClock>,
+        /// What each append costs.
+        pub(crate) cost: hive_core::time::Duration,
+    }
+
+    impl Writer for Costly {
+        fn store(&self) -> StoreId {
+            Writer::store(&self.store)
+        }
+
+        fn append(&mut self, batch: Vec<String>) -> Result<Vec<Appended>, StoreError> {
+            self.clock.advance(self.cost);
+            self.store.append(batch)
+        }
+
+        fn claim(
+            &mut self,
+            project: ProjectId,
+            name: &RunName,
+            run: RunId,
+        ) -> Result<Claim, StoreError> {
+            self.store.claim(project, name, run)
+        }
+    }
+
+    impl Blobs for Costly {
+        fn put(&mut self, body: Passed) -> Result<BodyRef, BlobError> {
+            self.store.put(body)
+        }
+
+        fn get(&self, body: &BodyRef) -> Result<Vec<u8>, BlobError> {
+            self.store.get(body)
+        }
+    }
+
+    impl Store for Costly {
+        type Reader = MemoryReader;
+
+        fn reader(&self) -> MemoryReader {
+            self.store.reader()
         }
     }
 
