@@ -13,10 +13,13 @@
 //! node has a store of the system, in its entry `hive/<vault id>/file-key.<key id>`, and where it
 //! has none, in the file `key.txt` of the folder of the vault ([`file`](mod@file)); `key.json`
 //! records the id. The first line of a file names the id of its key, and the file of age follows
-//! it, so the person reads a file with `tail -n +2 <file> | age -d -i <identity file>`, the tool
+//! it, whose text is a line that names the entry that the file is made for, and the value. So the
+//! person reads a file with `tail -n +2 <file> | age -d -i <identity file> | tail -n +2`, the tool
 //! of the backend, and keeps a copy of the identity file as the backup of every value of the
-//! encrypted file, since a lost key loses them. A file made before the ids has no such line, and
-//! `age -d -i <identity file> <file>` reads it. The text of the entry is read with the tool of the
+//! encrypted file, since a lost key loses them. The first line of a file made before its text named
+//! an entry does not end in `bound`, and `tail -n +2 <file> | age -d -i <identity file>` reads it;
+//! a file made before the ids has no such line, and `age -d -i <identity file> <file>` reads it.
+//! The text of the entry of the store that keeps the identity is read with the tool of the
 //! store and saved as that file: on macOS
 //! `security find-generic-password -s hive/<vault id> -a file-key.<key id> -w`, on Linux
 //! `secret-tool lookup hive-vault <vault id> handle file-key.<key id>`, and on Windows a program

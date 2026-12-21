@@ -8,7 +8,7 @@ use age::x25519;
 use hive_core::handle::Handle;
 
 use super::contract::{self, Broken};
-use super::file::{FileStore, KEY_LINE, key_id};
+use super::file::{BOUND, ENTRY_LINE, FileStore, KEY_LINE, key_id};
 use super::memory::MemoryStore;
 use super::*;
 use crate::folder::scratch::Scratch;
@@ -48,15 +48,36 @@ fn recorded_entry(scratch: &Scratch) -> EntryName {
     EntryName::file_key(&vault(), recorded(scratch))
 }
 
-/// The file of age in a file of a value, after the line that names its key, as
-/// `tail -n +2 <file>` gives it, and the id that the line names.
+/// The file of age in a file of a value, after the line that names its key and says that the text
+/// names its entry, as `tail -n +2 <file>` gives it, and the id that the line names.
 fn age_part(file: &[u8]) -> (KeyId, &[u8]) {
     let rest = file
         .strip_prefix(KEY_LINE.as_bytes())
         .expect("the file names its key");
     let end = rest.iter().position(|b| *b == b'\n').unwrap();
-    let id = KeyId::from_text(std::str::from_utf8(&rest[..end]).unwrap()).unwrap();
-    (id, &rest[end + 1..])
+    let id = std::str::from_utf8(&rest[..end])
+        .unwrap()
+        .strip_suffix(BOUND)
+        .expect("the file says that its text names its entry");
+    (KeyId::from_text(id).unwrap(), &rest[end + 1..])
+}
+
+/// The value in the text of a file of `entry`, after the line that names the entry, as
+/// `tail -n +2` gives it.
+fn value_part<'t>(text: &'t [u8], entry: &EntryName) -> &'t [u8] {
+    text.strip_prefix(format!("{ENTRY_LINE}{}\n", entry.account()).as_bytes())
+        .expect("the text names the entry of its file")
+}
+
+/// Writes `text` as the file of `entry`, encrypted to the key in the key file of `scratch`,
+/// after the first line `line`.
+fn written_as(scratch: &Scratch, entry: &EntryName, line: &str, text: &[u8]) {
+    let key = identity_in_text(&std::fs::read(scratch.folder().file_key()).unwrap());
+    let mut file = line.as_bytes().to_vec();
+    file.extend(age::encrypt(&key.to_public(), text).unwrap());
+    PlainFiles
+        .write(&entry.file(&scratch.folder().files()), &file)
+        .unwrap();
 }
 
 /// The identity in the text of an identity file of age.
@@ -200,8 +221,8 @@ fn the_encrypted_file_reads_with_the_age_library_and_its_key_file() {
         "the file does not hold the value in the clear"
     );
 
-    // As `tail -n +2 <file> | age -d -i key.txt` reads it: the identity file of age, and its
-    // decryptor.
+    // As `tail -n +2 <file> | age -d -i key.txt | tail -n +2` reads it: the identity file of age,
+    // its decryptor, and the value after the line that names the entry.
     let key = std::fs::read(folder.file_key()).unwrap();
     assert_eq!(
         key_id(&identity_in_text(&key)),
@@ -223,7 +244,103 @@ fn the_encrypted_file_reads_with_the_age_library_and_its_key_file() {
         .unwrap()
         .read_to_end(&mut read)
         .unwrap();
-    assert_eq!(read, plain);
+    assert_eq!(value_part(&read, &entry), plain);
+}
+
+/// Every file that is moved, copied or swapped onto the name of another entry is refused, in words
+/// that name the entry asked for and hold nothing of the other: the file of another handle, the one
+/// of the same handle under another mark, as before a rotation, and the key of the matcher. The
+/// file of an entry reads again once it is back in its place.
+#[test]
+fn a_file_in_the_place_of_another_entry_is_refused_and_never_read_as_its_value() {
+    let scratch = Scratch::new("file-moved");
+    let files = scratch.folder().files();
+    let store = file_store(&scratch, Arc::new(PlainFiles));
+    let handle = Handle::try_from("vault:client/one".to_owned()).unwrap();
+    let entries = [
+        entry("vault:client/one"),
+        EntryName::new(&vault(), &handle, &Mark::of_bytes([8; Mark::BYTES])),
+        entry("vault:client/two"),
+        EntryName::matcher(&vault(), KeyId::of_bytes([6; KeyId::BYTES])),
+    ];
+    for (at, entry) in entries.iter().enumerate() {
+        store.put(entry, &invented(40 + at)).unwrap();
+    }
+    let kept: Vec<Vec<u8>> = entries
+        .iter()
+        .map(|entry| std::fs::read(entry.file(&files)).unwrap())
+        .collect();
+    for (to, asked) in entries.iter().enumerate() {
+        for (from, other) in entries.iter().enumerate().filter(|(from, _)| *from != to) {
+            // As it was written, and with the word taken off its first line.
+            let line = format!("{KEY_LINE}{}\n", recorded(&scratch));
+            let mut bare = line.into_bytes();
+            bare.extend_from_slice(age_part(&kept[from]).1);
+            for file in [&kept[from], &bare] {
+                std::fs::write(asked.file(&files), file).unwrap();
+                match store.get(asked) {
+                    Err(BackendError::Failed(why)) => assert!(
+                        why.contains(&asked.text())
+                            && why.contains("was not made for it")
+                            && !why.contains(other.account()),
+                        "the refusal of the file of entry {from} names the entry {to} alone"
+                    ),
+                    Err(error) => panic!("a moved file is refused in other words: {error}"),
+                    Ok(_) => panic!("the file of entry {from} is read as the value of entry {to}"),
+                }
+            }
+        }
+        std::fs::write(asked.file(&files), &kept[to]).unwrap();
+        assert_eq!(bytes(&store.get(asked).unwrap()), bytes(&invented(40 + to)));
+    }
+}
+
+/// A file made before the binding, whose first line names its key alone and whose text is the value
+/// as it is, reads as before, also where the value holds a line of its own; the next value kept
+/// under its entry is bound. A first line that says that the text names its entry, over a text that
+/// names none, is refused, and so is one that ends in another word.
+#[test]
+fn a_file_made_before_the_binding_reads_as_it_is_and_the_next_write_binds_it() {
+    let scratch = Scratch::new("file-unbound");
+    let store = file_store(&scratch, Arc::new(PlainFiles));
+    let entry = entry("vault:client/old");
+    store.put(&entry, &invented(20)).unwrap();
+    let id = recorded(&scratch);
+    let old = b"an invented first line\nand a second";
+    written_as(&scratch, &entry, &format!("{KEY_LINE}{id}\n"), old);
+    assert_eq!(bytes(&store.get(&entry).unwrap()), old);
+
+    for (line, words) in [
+        (format!("{KEY_LINE}{id}{BOUND}\n"), "was not made for it"),
+        (format!("{KEY_LINE}{id} other\n"), "names no key that reads"),
+    ] {
+        written_as(&scratch, &entry, &line, old);
+        assert!(
+            matches!(
+                store.get(&entry),
+                Err(BackendError::Failed(why)) if why.contains(words) && !why.contains("invented")
+            ),
+            "a file whose first line is {line:?} is refused"
+        );
+    }
+
+    store.put(&entry, &invented(21)).unwrap();
+    let file = std::fs::read(entry.file(&scratch.folder().files())).unwrap();
+    assert_eq!(age_part(&file).0, id);
+    assert_eq!(bytes(&store.get(&entry).unwrap()), bytes(&invented(21)));
+}
+
+/// A value that begins as the line of an entry does is kept and read whole.
+#[test]
+fn a_value_that_begins_as_the_line_of_an_entry_is_read_whole() {
+    let scratch = Scratch::new("file-line-value");
+    let store = file_store(&scratch, Arc::new(PlainFiles));
+    let (one, two) = (entry("vault:client/one"), entry("vault:client/two"));
+    for named in [&one, &two] {
+        let value = format!("{ENTRY_LINE}{}\ninvented", named.account()).into_bytes();
+        store.put(&one, &Secret::new(value.clone())).unwrap();
+        assert_eq!(bytes(&store.get(&one).unwrap()), value);
+    }
 }
 
 #[test]
@@ -338,7 +455,7 @@ fn a_file_that_names_another_key_than_the_vault_records_is_refused_with_its_caus
 
     // A file that names the key recorded and was encrypted under another does not decrypt.
     let (_, age) = age_part(&theirs);
-    let mut forged = format!("{KEY_LINE}{}\n", recorded(&two)).into_bytes();
+    let mut forged = format!("{KEY_LINE}{}{BOUND}\n", recorded(&two)).into_bytes();
     forged.extend_from_slice(age);
     std::fs::write(&to, &forged).unwrap();
     assert!(matches!(
@@ -946,7 +1063,8 @@ fn the_encrypted_file_keeps_its_key_in_the_store_of_the_system_and_writes_no_key
     assert!(!recorded_entry(&scratch).file(&folder.files()).exists());
 
     // The store keeps an identity file of age in the entry named by the id that the vault
-    // records, which reads the file as `age -d` reads it after its first line.
+    // records, which reads the file as `age -d` reads it after its first line: the line that
+    // names the entry, and the value.
     let key = bytes(&keeper.get(&recorded_entry(&scratch)).unwrap());
     assert_eq!(key_id(&identity_in_text(&key)), recorded(&scratch));
     assert_eq!(keeper.names(), [recorded_entry(&scratch).text()]);
@@ -960,7 +1078,7 @@ fn the_encrypted_file_keeps_its_key_in_the_store_of_the_system_and_writes_no_key
         .unwrap()
         .read_to_end(&mut read)
         .unwrap();
-    assert_eq!(read, bytes(&value));
+    assert_eq!(value_part(&read, &kept), bytes(&value));
 
     // A second value is encrypted to the same key: no key replaces it.
     store
@@ -1116,7 +1234,7 @@ fn a_key_of_the_store_made_before_the_ids_reads_and_is_recorded_at_the_first_val
         .unwrap()
         .read_to_end(&mut read)
         .unwrap();
-    assert_eq!(read, bytes(&invented(13)));
+    assert_eq!(value_part(&read, &new), bytes(&invented(13)));
     for (entry, value) in [
         (&under_the_file, b"an invented value of the file".as_slice()),
         (

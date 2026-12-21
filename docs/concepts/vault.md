@@ -69,7 +69,7 @@ That is a net. It does not make it acceptable to hand a value to a model.
 
 *Asked for in the second review: a way to view and search secrets, next to the knowledge base.*
 
-The view lists **handles**. No surface of Hive prints a value: not the browser, not the terminal UI, not the command line. A person who needs to read one uses the backend's own tool. A file of the encrypted backend begins with a line that names the id of its key, which the vault records once, as it records the key of the matcher, and age reads the file once that line is taken off.
+The view lists **handles**. No surface of Hive prints a value: not the browser, not the terminal UI, not the command line. A person who needs to read one uses the backend's own tool. A file of the encrypted backend begins with a line that names the id of its key, which the vault records once, as it records the key of the matcher, and age reads the file once that line is taken off. The text that age gives is a line that names the handle and the mark of the entry that the file is made for, and the value after it: `tail -n +2 <file> | age -d -i <identity file> | tail -n +2` prints the value. The vault holds that line against the entry that it asks for, so a file moved or copied onto the name of another is refused, and never read as the value of a handle whose scope is wider, nor the value before a rotation as the new one. A file made before the vault wrote that line, whose first line does not end in `bound`, is read as before, until its handle is rotated.
 
 For each handle it shows:
 

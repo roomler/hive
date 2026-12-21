@@ -291,7 +291,8 @@ impl Vault {
     /// grants, or its folder of encrypted files or any folder under it, that another user owns or
     /// that another may change is refused ([`VaultError::Folder`]): such a user could remove a
     /// file, put back an older one, as a grant from before its revoke, or move the encrypted file
-    /// of one handle onto the name of another, whose scope would then give the first value. So is a
+    /// of one handle onto the name of another, whose scope would then give the first value where
+    /// that file was made before the files named their entry ([`crate::backends::file`]). So is a
     /// link under the folder of encrypted files, which the reads would follow into a folder that is
     /// not checked. Checking the folders of the files once at the opening is enough: only their
     /// owner adds a folder or a link under a folder that holds, and the vault makes each folder for
