@@ -6,7 +6,9 @@
 //! the week.
 
 use core::num::{NonZeroU64, NonZeroUsize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use hive_api::contract::door::{Door, Token};
@@ -42,8 +44,8 @@ use hive_store::projections::time::Time;
 use hive_store::projections::tree::Tree;
 use hive_store::projections::tree::activity::Activity;
 use hive_store::projections::tree::decisions::Decisions;
-use hive_store::sqlite::SqliteStore;
 use hive_store::sqlite::local::Roots;
+use hive_store::sqlite::{Durability, SqliteStore};
 use hive_testkit::mock_api::golden::GoldenLog;
 use hive_testkit::nightly::week::{DAY, Week};
 use hive_testkit::runner::home::Home as TestHome;
@@ -51,14 +53,19 @@ use hive_testkit::runner::process::Deadline;
 use serde_json::Value;
 
 use super::super::{Given, Hub, Kept, Outstanding, Parts, Request, Waiting, Writes, tree_of};
-use super::{ADDED_AT_MOST, AGAIN_MS, Hashes, Held, Joined, STEP, rows_of};
+use super::{
+    ADDED_AT_MOST, AGAIN_MS, ANSWERS_FAIL, Hashes, Held, Joined, STEP, STEP_MS, WRITE_MS, rows_of,
+};
 use crate::daemon::diagnostics::{Diagnostics, Queue};
 use crate::daemon::keep::QUEUE_OF_JOBS;
-use crate::daemon::listen::CLOSE_EVERY;
+use crate::daemon::keep::testing::Holding;
+use crate::daemon::listen::{CLOSE_EVERY, tick_of_the_ends};
 use crate::daemon::served::Handing;
+use crate::daemon::sources::{Process, Seen};
 use crate::daemon::stamp::{STAMP, Stamp};
 use crate::daemon::telemetry::{NotReceived, Received, Receiver, Signal};
 use crate::daemon::unseen::Unended;
+use crate::daemon::watch::{HARNESS_PROCESS, Processes};
 use crate::scheduler::NotJoined;
 use hive_adapter::{Cx, Observed};
 
@@ -81,6 +88,8 @@ struct Bench {
     ids: (NodeId, PersonId, ProjectId),
     store: Option<SqliteStore>,
     said: Option<Queue>,
+    /// The keeper of a hub that handed its store to the writer, which notes what each job asked.
+    asked: Option<Holding<Log>>,
 }
 
 impl Bench {
@@ -108,6 +117,7 @@ impl Bench {
             ids,
             store: Some(store),
             said: None,
+            asked: None,
         }
     }
 
@@ -198,6 +208,12 @@ impl Bench {
     /// Takes the store back from a hub that writes it itself.
     fn back(&mut self, hub: Hub<SqliteStore>) {
         self.store = Some(hub.into_store().expect("the hub writes its store itself"));
+    }
+
+    /// A reader of the rows of the store of the bench, for a test to read what it holds.
+    fn store_reader(&self) -> Box<dyn FoldedRead + Send + Sync> {
+        let store = self.store.as_ref().expect("the bench holds its store");
+        Box::new(store.reader())
     }
 
     /// What the hubs of the bench said since the last call.
@@ -856,7 +872,7 @@ fn rows_kept_while_they_wait_are_read_once() {
             store: Box::new(kept.clone()),
             held: Mutex::new(Held {
                 rows: kept.clone(),
-                again: Vec::new(),
+                ..Held::default()
             }),
             known: Mutex::default(),
         };
@@ -2025,8 +2041,8 @@ struct Ticked {
     steps: Vec<usize>,
     /// The wait before the next tick (`Hub::ticked`).
     wait: std::time::Duration,
-    /// When it began and when it ended, on the clock of the hub.
-    at: (Timestamp, Timestamp),
+    /// What the job of its close asked of the store, where it closed runs and the bench notes it.
+    closed: Option<Durability>,
 }
 
 impl Ticked {
@@ -2089,9 +2105,11 @@ fn folded_in_the_tick(hub: &Hub<SqliteStore>) -> usize {
 /// that the bench holds nothing for, the watch of the harnesses, the quiet sessions, the inbox
 /// and the takes, are left out. Each call of the hub and each job of the writer is timed.
 fn tick_as_the_daemon(bench: &Bench, hub: &mut Hub<SqliteStore>, timed: &mut Timed) -> Ticked {
-    let began = bench.clock.now();
     let counts = timed.hub("the begin of the tick", || hub.tick());
+    let asked_before = bench.asked.as_ref().map_or(0, |asked| asked.asked().len());
+    let mut closed = None;
     if let Some(waiting) = timed.hub("the close", || hub.close_runs()) {
+        closed = (bench.asked.as_ref()).and_then(|asked| asked.asked().get(asked_before).copied());
         let kept = timed.writer("the close", waiting);
         timed.hub("the catch up after the close", || hub.closed(kept));
     }
@@ -2117,7 +2135,9 @@ fn tick_as_the_daemon(bench: &Bench, hub: &mut Hub<SqliteStore>, timed: &mut Tim
         }
     }
     let wait = timed.hub("the end of the tick", || hub.ticked());
-    let ended = bench.clock.now();
+    if let Some(asked) = &bench.asked {
+        asked.sync();
+    }
     let millis = u64::try_from(wait.as_millis()).expect("a wait in milliseconds");
     bench
         .clock
@@ -2126,7 +2146,7 @@ fn tick_as_the_daemon(bench: &Bench, hub: &mut Hub<SqliteStore>, timed: &mut Tim
         counts,
         steps,
         wait,
-        at: (began, ended),
+        closed,
     }
 }
 
@@ -2151,9 +2171,16 @@ fn a_day_posted_between_ticks(scale: u32, between: u32, shift: impl Fn(usize) ->
     let start = Timestamp::from_unix_millis(hive_testkit::nightly::week::FROM_MS).expect("a time");
     let mut bench = Bench::new("fold-ticks", start);
     let mut hub = bench.hub(true);
+    let mut holding = None;
     let running = hub
-        .hand_over(|store| Log::start(store, QUEUE_OF_JOBS))
+        .hand_over(|store| {
+            let (log, running) = Log::start(store, QUEUE_OF_JOBS)?;
+            let held = Holding::over(log);
+            holding = Some(held.clone());
+            Ok((held, running))
+        })
         .expect("the writer of the store starts");
+    bench.asked = holding;
     bench.clock.set(after(start, 2 * DAY_MS + 2 * 3_600_000));
     let mut played = Played {
         ticks: Vec::new(),
@@ -2298,19 +2325,22 @@ fn a_tick_that_folds_nothing_waits_a_minute() {
 
 /// The ticks that come back to back keep to their bounds: none comes at once, each of their holds
 /// of the hub folds a step of at most [`STEP`] groups, and the two parts that count the ticks run
-/// about once a minute. The first tick counts; two ticks that count are a minute of waits apart,
-/// or a minute of the clock of the hub from the end of the first to the begin of the second; and a
-/// tick that comes after a minute of waits since the last that counted counts. Played over the
-/// first day of the week at scale 1 with a tick after each step of the week, the clock of the hub
-/// moved back an hour before one tick, after which the ticks count by the waits alone, and a
-/// minute on before another, as a long tick moves it, which then counts.
+/// about once a minute. The first tick counts, and then a tick counts where the waits since the
+/// last that counted add to a minute, and only there, whatever the clock of the hub does. The
+/// close of a tick that counts asks for a sync of the store, and that of a tick back to back that
+/// does not count only that it be written. Played over the first day of the week at scale 1 with
+/// a tick after each step of the week, the clock of the hub moved back an hour before one tick,
+/// and a minute on before every seventh, as a long tick or a step of the clock moves it, which
+/// brings no tick that counts sooner: the two looks of the watch of the harnesses stay a minute
+/// of waits apart.
 #[test]
 fn back_to_back_ticks_keep_to_their_bounds() {
     const BACK: usize = 20;
-    const ON: usize = 50;
+    // Every seventh tick, from the third, comes after a step of the clock of a minute forward.
+    let stepped = |n: usize| n % 7 == 3;
     let played = a_day_posted_between_ticks(1, 1, |n| match n {
         BACK => -3_600_000,
-        ON => 61_000,
+        n if stepped(n) => 61_000,
         _ => 0,
     });
     let ticks = &played.ticks;
@@ -2338,30 +2368,43 @@ fn back_to_back_ticks_keep_to_their_bounds() {
         );
     }
     assert!(ticks[0].counts, "the first tick counts: {shown:?}");
-    let mut last = 0;
     let mut waited = std::time::Duration::ZERO;
+    let mut stepped_early = 0;
     for (n, ticked) in ticks.iter().enumerate().skip(1) {
         waited += ticks[n - 1].wait;
-        let moved = (ticked.at.0)
-            .since(ticks[last].at.1)
-            .is_some_and(|since| u128::from(since.as_millis()) >= minute.as_millis());
-        if waited >= minute {
-            assert!(
-                ticked.counts,
-                "tick {n} comes after a minute of waits and counts: {shown:?}"
-            );
+        assert_eq!(
+            ticked.counts,
+            waited >= minute,
+            "tick {n} counts where the waits since the last that counted add to a minute, and only there, after {waited:?}: {shown:?}"
+        );
+        if stepped(n) && waited < minute {
+            stepped_early += 1;
         }
         if ticked.counts {
-            assert!(
-                waited >= minute || moved,
-                "tick {n} counts a minute of waits or of the clock after tick {last}: {shown:?}"
-            );
-            (last, waited) = (n, std::time::Duration::ZERO);
+            waited = std::time::Duration::ZERO;
         }
     }
     assert!(
-        ticks[ON].counts,
-        "the tick after a minute of the clock counts: {shown:?}"
+        stepped_early > 0,
+        "a step of the clock forward came within a minute of waits of a tick that counted: {shown:?}"
+    );
+    let closes: Vec<(bool, Durability)> = (ticks.iter())
+        .filter_map(|ticked| ticked.closed.map(|asked| (ticked.counts, asked)))
+        .collect();
+    for (counts, asked) in &closes {
+        let want = if *counts {
+            Durability::Synced
+        } else {
+            Durability::Written
+        };
+        assert_eq!(
+            *asked, want,
+            "the close of a tick that counts asks for a sync, and of one back to back only to be written: {closes:?}"
+        );
+    }
+    assert!(
+        closes.iter().any(|(counts, _)| !counts),
+        "a tick back to back closed runs: {closes:?}"
     );
     let counted = ticks[..played.after]
         .iter()
@@ -2371,6 +2414,612 @@ fn back_to_back_ticks_keep_to_their_bounds() {
         counted >= 3,
         "a run of ticks back to back counts about once a minute: {counted} of {shown:?}"
     );
+}
+
+/// How many groups wait in memory for the writer of a hub, and how many units of them the budget
+/// of a job left to the next step.
+fn waiting_for_the_writer(hub: &Hub<SqliteStore>) -> (usize, usize) {
+    let fold = hub.fold.as_ref().expect("the hub folds");
+    let held = fold.joined.held();
+    let rows = held.rows.folded().expect("the rows that wait read").len();
+    (rows, held.left.len())
+}
+
+/// A hook waits behind a step of the fold no longer than its budget: the writer's job of each step
+/// keeps to [`WRITE_MS`] on the clock of the hub and one unit of rows past it, a rest with the
+/// parts of its group. The first day of the week at scale 1 is posted as the soak posts it, the
+/// hooks of four hours of the week before each tick of the ends, and a hook between every two
+/// steps of the fold, over rows whose write takes 4 ms of the clock of the hub for each group, so
+/// that a step of [`STEP`] groups would hold the writer 128 ms. Each job of a step holds the
+/// writer within the budget of a hook, 50 ms, and some leave units to the next steps; every
+/// session that leaves memory is read from the rows, those that wait for the writer or those of
+/// the store, after every step; no group leaves memory while units wait; and in the end every
+/// group that ended past the hold folded, its rows written once, and nothing waits for the writer.
+#[test]
+fn a_hook_waits_behind_a_step_of_the_fold_no_longer_than_its_budget() {
+    hooks_between_the_steps_of_a_fold(24);
+}
+
+/// The units of rows that the budget of a job leaves go before the groups that the round has
+/// still to take: the day of [`a_hook_waits_behind_a_step_of_the_fold_no_longer_than_its_budget`]
+/// with the hooks of sixteen hours of the week before each tick, so that a tick folds several
+/// steps, and units wait while the round has groups left. No group leaves memory while they wait.
+#[test]
+fn the_units_that_a_job_leaves_go_before_the_groups_left_to_the_round() {
+    let contested = hooks_between_the_steps_of_a_fold(96);
+    assert!(
+        contested > 0,
+        "units waited for the writer while the round had groups left to take"
+    );
+}
+
+/// The day of [`a_hook_waits_behind_a_step_of_the_fold_no_longer_than_its_budget`], with the hooks
+/// of `steps_a_tick` steps of the week before each tick. Gives how many steps found units of rows
+/// waiting while the round had groups left to take.
+fn hooks_between_the_steps_of_a_fold(steps_a_tick: u32) -> usize {
+    const COST_MS: u64 = 4;
+    let week = Week::at(1);
+    let start = Timestamp::from_unix_millis(hive_testkit::nightly::week::FROM_MS).expect("a time");
+    let mut bench = Bench::new("fold-paced", start);
+    let read = Box::new(
+        bench
+            .store
+            .as_ref()
+            .expect("the bench holds its store")
+            .reader(),
+    );
+    let mut hub = bench.hub_by(unfolds_not, read);
+    bench.clock.set(after(start, 2 * DAY_MS + 2 * 3_600_000));
+    PACE.set(Some(Pace::of(&bench.clock, COST_MS)));
+    let mut steps: VecDeque<VecDeque<(Stamp, String)>> = (0..DAY.div_ceil(steps_a_tick))
+        .map(|tick| {
+            (tick * steps_a_tick..DAY.min((tick + 1) * steps_a_tick))
+                .flat_map(|step| week.step(step))
+                .map(|hook| {
+                    let stamp = Stamp {
+                        at: Timestamp::from_unix_millis(hook.at_ms).expect("a time of the week"),
+                        seed: hook.seed,
+                    };
+                    (stamp, hook.input)
+                })
+                .collect()
+        })
+        .collect();
+    let budget = u64::try_from(STEP_MS).expect("a budget");
+    let (mut jobs, mut leaving, mut between, mut contested) = (Vec::new(), 0, 0, 0);
+    let mut ticks = 0;
+    loop {
+        ticks += 1;
+        assert!(ticks <= 4 * DAY, "the day folds within its ticks");
+        let mut hooks = steps.pop_front().unwrap_or_default();
+        while let Some((stamp, input)) = hooks.pop_front() {
+            post_at_present(&mut hub, &stamp, &input);
+        }
+        hub.tick();
+        if let Some(waiting) = hub.close_runs() {
+            let kept = waiting.kept_now();
+            hub.closed(kept);
+        }
+        let mut folded = 0;
+        loop {
+            let (_, units_before) = waiting_for_the_writer(&hub);
+            if units_before > 0 && hub.fold.as_ref().expect("the hub folds").more {
+                contested += 1;
+            }
+            let before_sessions = sessions_of(tree_of(&hub.projections()));
+            let (before, was) = (bench.clock.now(), folded_in_the_tick(&hub));
+            if let Some(waiting) = hub.fold_ended() {
+                assert!(waiting.kept_now().0.is_ok(), "the job of the fold is kept");
+            }
+            let spent = u64::from(bench.clock.now().since(before).expect("the clock moves on"));
+            let gone = folded_in_the_tick(&hub) - was;
+            folded += gone;
+            jobs.push(spent);
+            assert!(
+                units_before == 0 || gone == 0,
+                "no group leaves memory while units of rows wait for the writer"
+            );
+            let (_, units_after) = waiting_for_the_writer(&hub);
+            if units_after > 0 {
+                leaving += 1;
+            }
+            let fold = hub.fold.as_ref().expect("the hub folds");
+            let stands = sessions_of(tree_of(&hub.projections()));
+            for session in before_sessions.iter().filter(|s| !stands.contains(s)) {
+                let found = fold
+                    .joined
+                    .found(&Key::Session(*session))
+                    .expect("the rows read");
+                assert!(
+                    !found.is_empty(),
+                    "a session that left memory is read from the rows, after step {} of tick {ticks}",
+                    jobs.len()
+                );
+            }
+            // A hook between two steps, as the hooks of the harnesses come while a fold runs.
+            if let Some(next) = steps.front_mut()
+                && let Some((stamp, input)) = next.pop_front()
+            {
+                post_at_present(&mut hub, &stamp, &input);
+                between += 1;
+            }
+            if !hub.folds_more() {
+                break;
+            }
+        }
+        let wait = hub.ticked();
+        let millis = i64::try_from(wait.as_millis()).expect("a wait in milliseconds");
+        bench.clock.set(after(bench.clock.now(), millis));
+        if steps.is_empty() && folded == 0 {
+            break;
+        }
+    }
+    let pace = PACE.take().expect("the pace of the test");
+    let longest = jobs.iter().max().copied().unwrap_or_default();
+    assert!(
+        longest <= budget,
+        "a job of a step held the writer {longest} ms, past the budget of a hook of {budget} ms, which a hook behind it waits for: WRITE_MS in crates/hive/src/daemon/hub/fold.rs, {jobs:?}"
+    );
+    assert!(
+        leaving > 0 && jobs.iter().any(|spent| *spent >= WRITE_MS),
+        "the budget left units to the next steps: {leaving} jobs, {jobs:?}"
+    );
+    assert!(between > 0, "hooks came between the steps");
+    let before = after(bench.clock.now(), -DAY_MS);
+    assert_eq!(
+        ended(&hub, before),
+        0,
+        "every group that ended past the hold folded"
+    );
+    assert_eq!(
+        waiting_for_the_writer(&hub),
+        (0, 0),
+        "nothing waits for the writer"
+    );
+    assert_eq!(
+        folded(&hub),
+        pace.written.len(),
+        "the rows of each group that folded are in the store"
+    );
+    assert!(
+        pace.written.values().all(|times| *times == 1),
+        "the rows of each group are written once: {:?}",
+        pace.written.values().filter(|times| **times > 1).count()
+    );
+    contested
+}
+
+/// ep-7, a rest with its parts that ended past the hold, folded out of memory by a hub whose store
+/// refuses its rows once, so that they wait to be handed again: gives the bench, the hub, the
+/// sessions of the group and a reader of the rows of the store.
+fn ep_7_refused_once(
+    name: &str,
+) -> (
+    Bench,
+    Hub<SqliteStore>,
+    Vec<SessionId>,
+    Box<dyn FoldedRead + Send + Sync>,
+) {
+    let (_, mut log) = (logs().into_iter())
+        .find(|(name, _)| name.ends_with("ep-7"))
+        .expect("the log ep-7");
+    let (ends, more) = ends_of(&log.texts, 0);
+    log.texts.extend(more);
+    let mut bench = Bench::new(name, after(ends, 2 * DAY_MS));
+    bench.append(&log.texts);
+    let (read, store) = (bench.store_reader(), bench.store_reader());
+    let mut hub = bench.hub_by(unfolds_not, read);
+    let sessions = sessions_of(tree_of(&hub.projections()));
+    assert!(sessions.len() > 1, "ep-7 has parts");
+    FOLDS_NOT.set(true);
+    if let Some(waiting) = hub.close_runs() {
+        let kept = waiting.kept_now();
+        hub.closed(kept);
+    }
+    fold_all(&mut hub);
+    FOLDS_NOT.set(false);
+    assert!(
+        sessions_of(tree_of(&hub.projections())).is_empty(),
+        "the group left memory"
+    );
+    (bench, hub, sessions, store)
+}
+
+/// The runs of the groups whose rows wait to be handed again, unit by unit.
+fn runs_handed_again(hub: &Hub<SqliteStore>) -> Vec<Vec<RunId>> {
+    let fold = hub.fold.as_ref().expect("the hub folds");
+    let held = fold.joined.held();
+    (held.again.iter())
+        .map(|unit| unit.iter().map(|folded| folded.group.run).collect())
+        .collect()
+}
+
+/// Folds until no rows wait to be handed again and the round is done, and gives the runs whose rows
+/// each job wrote, in their order, as [`PACE`] records them.
+fn written_by_job(hub: &mut Hub<SqliteStore>) -> Vec<Vec<RunId>> {
+    let mut jobs = Vec::new();
+    for _ in 0..20 {
+        let before = PACE.with_borrow(|pace| pace.as_ref().expect("the pace").order.len());
+        if let Some(waiting) = hub.fold_ended() {
+            assert!(waiting.kept_now().0.is_ok(), "the job of the fold is kept");
+        }
+        let wrote =
+            PACE.with_borrow(|pace| pace.as_ref().expect("the pace").order[before..].to_vec());
+        if !wrote.is_empty() {
+            jobs.push(wrote);
+        }
+        if runs_handed_again(hub).is_empty() && !hub.folds_more() {
+            return jobs;
+        }
+    }
+    panic!("the rows handed again are written within 20 jobs: {jobs:?}");
+}
+
+/// That the writer's tree holds none of `sessions`: its view forgot each group whose rows it wrote.
+fn the_writer_forgot(hub: &Hub<SqliteStore>, sessions: &[SessionId]) {
+    let writer = hub.viewed.lock().expect("the writer's tree");
+    let held: Vec<&SessionId> = (sessions.iter())
+        .filter(|session| writer.tree.holds(&Key::Session(**session)))
+        .collect();
+    assert!(
+        held.is_empty(),
+        "the writer's tree holds {} of the {} sessions of the group after its rows were written: the ended of write_rows in crates/hive/src/daemon/hub/fold.rs",
+        held.len(),
+        sessions.len()
+    );
+}
+
+/// A rest and its parts whose write the store did not take are handed again as one unit, and
+/// written in one job however long their rows take: ep-7, a rest with its parts, folds while the
+/// store refuses its rows, which are then written at 30 ms of the clock of the hub a group, past
+/// the budget of a job ([`WRITE_MS`]) at the first. One job writes them all, once, in their order,
+/// and the writer's tree holds none of the sessions of the group after it.
+#[test]
+fn a_rest_and_its_parts_handed_again_are_written_in_one_job() {
+    let (bench, mut hub, sessions, _) = ep_7_refused_once("fold-again-whole");
+    let again = runs_handed_again(&hub);
+    assert_eq!(
+        again.len(),
+        1,
+        "the rest and its parts wait as one unit: Joined::settled in crates/hive/src/daemon/hub/fold.rs, {again:?}"
+    );
+    assert!(again[0].len() > 1, "a rest with its parts");
+    PACE.set(Some(Pace::of(&bench.clock, 30)));
+    let jobs = written_by_job(&mut hub);
+    let pace = PACE.take().expect("the pace");
+    assert_eq!(
+        jobs, again,
+        "one job writes the rest and its parts, in their order"
+    );
+    assert!(
+        pace.written.values().all(|times| *times == 1),
+        "each group is written once"
+    );
+    the_writer_forgot(&hub, &sessions);
+}
+
+/// A unit is in the store whole or not at all: ep-7 waits to be handed again after one refusal,
+/// and the store then refuses the rows of a part in the middle of its unit. The job takes back the
+/// rows of the parts that it wrote before it, so that the store holds no group of the unit, says
+/// the refusal once, and the whole unit waits as one; once the store takes the rows, one job
+/// writes the unit, each group once, and the writer's tree holds none of the sessions of the
+/// group.
+#[test]
+fn a_unit_whose_rows_are_refused_leaves_none_of_it_in_the_store() {
+    let (bench, mut hub, sessions, store) = ep_7_refused_once("fold-refused-part");
+    let unit = runs_handed_again(&hub).remove(0);
+    let middle = unit.len() / 2;
+    assert!(middle > 0, "parts come before the refused one");
+    let _ = bench.said();
+    REFUSED.set(Some(unit[middle]));
+    if let Some(waiting) = hub.fold_ended() {
+        assert!(waiting.kept_now().0.is_ok(), "the job of the fold is kept");
+    }
+    REFUSED.set(None);
+    let stored: Vec<RunId> = (unit.iter().copied())
+        .filter(|run| matches!(store.group(*run), Ok(Some(_))))
+        .collect();
+    assert!(
+        stored.is_empty(),
+        "the store holds no group of a unit whose rows it refused, {} of {}: write_rows in crates/hive/src/daemon/hub/fold.rs",
+        stored.len(),
+        unit.len()
+    );
+    assert_eq!(
+        runs_handed_again(&hub),
+        vec![unit.clone()],
+        "the whole unit waits as one"
+    );
+    let said = bench.said();
+    assert_eq!(
+        said.matches("the store refused the rows of the group")
+            .count(),
+        1,
+        "the refusal is said once for the unit: {said}"
+    );
+    PACE.set(Some(Pace::of(&bench.clock, 1)));
+    let jobs = written_by_job(&mut hub);
+    let pace = PACE.take().expect("the pace");
+    assert_eq!(jobs, vec![unit.clone()], "one job writes the unit");
+    assert!(
+        pace.written.values().all(|times| *times == 1),
+        "each group is written once"
+    );
+    assert!(
+        unit.iter()
+            .all(|run| matches!(store.group(*run), Ok(Some(_)))),
+        "the store holds every group of the unit"
+    );
+    the_writer_forgot(&hub, &sessions);
+}
+
+/// A start after a refused rest answers as the whole log: ep-7 waits to be handed again after one
+/// refusal, the store then refuses the rows of its rest, which comes last in its unit, and the hub
+/// stops before the rows land, so that what waited in memory is gone. The start takes the log, and
+/// its answers, and those after its fold, are those of a hub that folded nothing, as they are
+/// while the first hub ran: no part of the group stood in the store without its rest.
+#[test]
+fn a_start_after_a_refused_rest_answers_as_the_whole_log() {
+    let (_, mut log) = (logs().into_iter())
+        .find(|(name, _)| name.ends_with("ep-7"))
+        .expect("the log ep-7");
+    let (ends, more) = ends_of(&log.texts, 0);
+    log.texts.extend(more);
+    let mut bench = Bench::new("fold-refused-rest", after(ends, 2 * DAY_MS));
+    bench.append(&log.texts);
+    let mut whole = bench.hub(false);
+    let targets = targets(&mut whole);
+    let want = answered(&mut whole, &targets);
+    bench.back(whole);
+    let read = Box::new(
+        (bench.store.as_ref())
+            .expect("the bench holds its store")
+            .reader(),
+    );
+    let mut hub = bench.hub_by(unfolds_not, read);
+    let rest = {
+        let followers = hub.projections();
+        let tree = tree_of(&followers);
+        (tree.runs().into_iter())
+            .max_by_key(|run| tree.agents(run.id).len())
+            .expect("a run")
+            .id
+    };
+    FOLDS_NOT.set(true);
+    if let Some(waiting) = hub.close_runs() {
+        let kept = waiting.kept_now();
+        hub.closed(kept);
+    }
+    fold_all(&mut hub);
+    FOLDS_NOT.set(false);
+    REFUSED.set(Some(rest));
+    if let Some(waiting) = hub.fold_ended() {
+        assert!(waiting.kept_now().0.is_ok(), "the job of the fold is kept");
+    }
+    REFUSED.set(None);
+    same(&answered(&mut hub, &targets), &want, "the hub that runs");
+    bench.back(hub);
+    let mut started = bench.hub(true);
+    same(
+        &answered(&mut started, &targets),
+        &want,
+        "the start after the stop: write_rows in crates/hive/src/daemon/hub/fold.rs",
+    );
+    fold_all(&mut started);
+    same(
+        &answered(&mut started, &targets),
+        &want,
+        "the start after its fold",
+    );
+}
+
+/// The writes to hand again go before the groups of a new step: the first step of a day at scale 1
+/// folds while the store refuses its rows, which wait to be handed again, and the round has groups
+/// left. Once the store takes rows, at 4 ms of the clock of the hub a group, the next job writes
+/// what waits before any group of the next step, within its budget ([`WRITE_MS`]).
+#[test]
+fn the_writes_handed_again_go_before_a_new_step() {
+    let week = Week::at(1);
+    let start = Timestamp::from_unix_millis(hive_testkit::nightly::week::FROM_MS).expect("a time");
+    let mut bench = Bench::new("fold-again-first", start);
+    let read = Box::new(
+        (bench.store.as_ref())
+            .expect("the bench holds its store")
+            .reader(),
+    );
+    let mut hub = bench.hub_by(unfolds_not, read);
+    bench.clock.set(after(start, 2 * DAY_MS + 2 * 3_600_000));
+    for hook in (0..DAY).flat_map(|step| week.step(step)) {
+        let stamp = Stamp {
+            at: Timestamp::from_unix_millis(hook.at_ms).expect("a time of the week"),
+            seed: hook.seed,
+        };
+        post_at_present(&mut hub, &stamp, &hook.input);
+    }
+    hub.tick();
+    if let Some(waiting) = hub.close_runs() {
+        let kept = waiting.kept_now();
+        hub.closed(kept);
+    }
+    FOLDS_NOT.set(true);
+    if let Some(waiting) = hub.fold_ended() {
+        assert!(waiting.kept_now().0.is_ok(), "the job of the fold is kept");
+    }
+    FOLDS_NOT.set(false);
+    let again: BTreeSet<RunId> = runs_handed_again(&hub).into_iter().flatten().collect();
+    assert!(
+        again.len() > 1 && hub.fold.as_ref().expect("the hub folds").more,
+        "a step's rows wait to be handed again, and the round has groups left"
+    );
+    PACE.set(Some(Pace::of(&bench.clock, 4)));
+    if let Some(waiting) = hub.fold_ended() {
+        assert!(waiting.kept_now().0.is_ok(), "the job of the fold is kept");
+    }
+    let pace = PACE.take().expect("the pace");
+    assert!(!pace.order.is_empty(), "the job writes");
+    assert!(
+        pace.order.iter().all(|run| again.contains(run)),
+        "the job writes what waits to be handed again before any group of a new step: fold_ended in crates/hive/src/daemon/hub/fold.rs"
+    );
+}
+
+/// A fold that fails keeps no cadence of two seconds: a tick counts the groups that left memory
+/// alone, and not those that it tried or handed again. A session of the week, past the hold: while
+/// the answers of its group fail, it stands, and every tick folds none and waits a minute; while
+/// the store refuses its rows, the tick that folds it out of memory comes again after
+/// [`AGAIN_MS`], and the ticks that hand its rows again fold none and wait a minute, the rows
+/// waiting in memory; once the store takes them, they are written, and the tick still waits a
+/// minute.
+#[test]
+fn a_fold_that_fails_keeps_the_tick_to_a_minute() {
+    let hooks = session_of_the_week();
+    let (first, _) = hooks[0];
+    let mut bench = Bench::new("fold-fails", first.at);
+    let read = Box::new(
+        bench
+            .store
+            .as_ref()
+            .expect("the bench holds its store")
+            .reader(),
+    );
+    let mut hub = bench.hub_by(unfolds_not, read);
+    for (stamp, input) in &hooks {
+        post(&bench, &mut hub, stamp, input);
+    }
+    bench.clock.set(after(bench.clock.now(), 2 * DAY_MS));
+    // The close of its run, so that its group ended, after which the hub folds as a batch, while
+    // the answers of its group fail.
+    ANSWERS_FAIL.set(true);
+    if let Some(waiting) = hub.close_runs() {
+        let kept = waiting.kept_now();
+        hub.closed(kept);
+    }
+    let mut timed = Timed::default();
+    let mut ticks = |hub: &mut Hub<SqliteStore>, n: usize| -> Vec<(bool, std::time::Duration)> {
+        (0..n)
+            .map(|_| {
+                let ticked = tick_as_the_daemon(&bench, hub, &mut timed);
+                (ticked.folded() > 0, ticked.wait)
+            })
+            .collect()
+    };
+    let (again, minute) = (std::time::Duration::from_millis(AGAIN_MS), CLOSE_EVERY);
+    let standing = |hub: &Hub<SqliteStore>| {
+        let fold = hub.fold.as_ref().expect("the hub folds");
+        ended(hub, fold.folding.before(bench.clock.as_ref()))
+    };
+    let stood = standing(&hub);
+    assert!(stood > 0, "a group ended past the hold");
+    let failing = ticks(&mut hub, 3);
+    ANSWERS_FAIL.set(false);
+    assert_eq!(
+        failing,
+        vec![(false, minute); 3],
+        "a group whose answers fail folds at no tick, and each waits a minute: Hub::fold_ended counts the groups folded alone"
+    );
+    assert_eq!(standing(&hub), stood, "and it stands");
+    FOLDS_NOT.set(true);
+    let refused = ticks(&mut hub, 3);
+    let (rows, _) = waiting_for_the_writer(&hub);
+    FOLDS_NOT.set(false);
+    assert_eq!(
+        refused,
+        vec![(true, again), (false, minute), (false, minute)],
+        "the tick that folds a group out of memory comes again soon, and the ticks that hand its refused rows again wait a minute: Hub::fold_ended counts the groups folded alone"
+    );
+    assert_eq!(standing(&hub), 0, "the group left memory");
+    assert!(rows > 0, "and its rows wait for the writer");
+    let taken = ticks(&mut hub, 1);
+    assert_eq!(
+        taken,
+        vec![(false, minute)],
+        "the tick whose job writes them folds no group out of memory and waits a minute"
+    );
+    assert_eq!(
+        waiting_for_the_writer(&hub),
+        (0, 0),
+        "the store took the rows"
+    );
+    assert!(folded(&hub) > 0, "which it holds");
+}
+
+/// The processes of the harnesses of a test: each runs until `gone` is set, and then none does.
+struct Harnesses(Arc<AtomicBool>);
+
+impl Processes for Harnesses {
+    fn process(&self, id: u32) -> Seen {
+        if self.0.load(Ordering::SeqCst) {
+            Seen::Gone
+        } else {
+            Seen::Runs(Process { id, made: 1 })
+        }
+    }
+}
+
+/// The tick of the daemon (`listen.rs`, [`tick_of_the_ends`]) runs the watch of the harnesses and
+/// the forget of the takes only on a tick that counts (`Hub::tick`). A hub that folds holds a
+/// session whose harness the watch holds, and a session of the week past the hold. The first tick
+/// counts: its watch finds the harness gone and ends nothing yet, its takes count a tick, and it
+/// folds the session of the week and comes again after [`AGAIN_MS`]. The second comes back to back
+/// and does not count: no look of the watch ends the session, and the takes count no tick. The
+/// third, after a minute of waits, counts: the second look of the watch ends the session `lost`,
+/// and the takes count their second tick.
+#[test]
+fn the_tick_of_the_daemon_watches_and_forgets_only_where_it_counts() {
+    let hooks = session_of_the_week();
+    let (first, _) = hooks[0];
+    let mut bench = Bench::new("fold-tick-wiring", first.at);
+    let mut hub = bench.hub(true);
+    let gone = Arc::new(AtomicBool::new(false));
+    hub.watch_with(Arc::new(Harnesses(Arc::clone(&gone))));
+    for (stamp, input) in &hooks {
+        post(&bench, &mut hub, stamp, input);
+    }
+    bench.clock.set(after(bench.clock.now(), 2 * DAY_MS));
+    let watched = r#"{"hook_event_name":"SessionStart","session_id":"watched","cwd":"/work/shop","source":"startup"}"#;
+    let (status, body) = asked(
+        &mut hub,
+        "POST",
+        "/hooks/claude-code",
+        &[(HARNESS_PROCESS, "41")],
+        watched.as_bytes(),
+    );
+    assert_eq!(status, 200, "the hook is taken: {body}");
+    assert_eq!(hub.watched().len(), 1, "the watch holds its session");
+    gone.store(true, Ordering::SeqCst);
+    let hub = Arc::new(Mutex::new(hub));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime of the test");
+    let lost = |hub: &Arc<Mutex<Hub<SqliteStore>>>| -> usize {
+        let hub = hub.lock().expect("the hub");
+        (texts(&hub).iter())
+            .filter_map(|text| serde_json::from_str::<Value>(text).ok())
+            .filter(|event| {
+                event["kind"] == "session.ended" && event["data"]["cause"]["kind"] == "lost"
+            })
+            .count()
+    };
+    let takes = |hub: &Arc<Mutex<Hub<SqliteStore>>>| {
+        let taken = hub.lock().expect("the hub").takes();
+        taken.lock().expect("the takes").ticks()
+    };
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        let wait = runtime.block_on(tick_of_the_ends(&hub));
+        seen.push((wait, lost(&hub), takes(&hub)));
+        let millis = i64::try_from(wait.as_millis()).expect("a wait in milliseconds");
+        bench.clock.set(after(bench.clock.now(), millis));
+    }
+    let again = std::time::Duration::from_millis(AGAIN_MS);
+    assert_eq!(
+        seen,
+        vec![(again, 0, 1), (CLOSE_EVERY, 0, 1), (CLOSE_EVERY, 1, 2)],
+        "the watch and the forget of the takes run on the first and the third tick alone: tick_of_the_ends in crates/hive/src/daemon/listen.rs (wait, ends lost, ticks of the takes)"
+    );
+    let hub = Arc::into_inner(hub).expect("the test holds the hub alone");
+    bench.back(hub.into_inner().expect("the hub"));
 }
 
 /// A receiver of telemetry of a test, which reads a body as the texts of events, one a line, as a
@@ -2840,12 +3489,45 @@ fn let_go((release, filled): (mpsc::Sender<()>, mpsc::Receiver<()>)) {
 thread_local! {
     /// Whether the rows of a test fail each removal ([`Rows`]), on the thread of the test.
     static UNFOLDS_NOT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    /// Whether the rows of a test refuse each write of a group ([`Rows`]), on the thread of the
+    /// test.
+    static FOLDS_NOT: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    /// The run of a group whose rows the rows of a test refuse ([`Rows`]), on the thread of the
+    /// test.
+    static REFUSED: core::cell::Cell<Option<RunId>> = const { core::cell::Cell::new(None) };
+    /// What each write of a group of the rows of a test costs ([`Rows`]), on the thread of the
+    /// test.
+    static PACE: RefCell<Option<Pace>> = const { RefCell::new(None) };
+}
+
+/// What each write of the rows of a group costs on the clock of the hub of a test, as a writer of
+/// the store that takes that long for it, how many times the rows of each group were written, and
+/// the runs of the groups written in their order.
+struct Pace {
+    clock: Arc<SimulatedClock>,
+    cost: hive_core::time::Duration,
+    written: BTreeMap<RunId, usize>,
+    order: Vec<RunId>,
+}
+
+impl Pace {
+    /// A pace of `cost` milliseconds of `clock` a group.
+    fn of(clock: &Arc<SimulatedClock>, cost: u64) -> Self {
+        Self {
+            clock: Arc::clone(clock),
+            cost: hive_core::time::Duration::from_millis(cost).expect("a cost"),
+            written: BTreeMap::new(),
+            order: Vec::new(),
+        }
+    }
 }
 
 /// The rows of the store of a test: they fail each removal while [`UNFOLDS_NOT`] holds on the
-/// thread of the test, as a store that cannot remove them fails, and where `older` holds they
-/// write each row as a build of an earlier format of the rows would have, with a name and data
-/// that this build reads otherwise.
+/// thread of the test, as a store that cannot remove them fails, refuse each write of a group while
+/// [`FOLDS_NOT`] holds, and the write of the group of [`REFUSED`], and move the clock of [`PACE`]
+/// on by its cost for each group that they write, where a test sets it; where `older` holds they
+/// write each row as a build of an earlier format of the rows would have, with a name and data that
+/// this build reads otherwise.
 struct Rows<'s> {
     store: &'s mut SqliteStore,
     older: bool,
@@ -2896,6 +3578,23 @@ impl FoldedRead for Rows<'_> {
 
 impl FoldedWrite for Rows<'_> {
     fn fold(&mut self, folded: &[Folded]) -> Result<(), StoreError> {
+        let refused = REFUSED.get();
+        if FOLDS_NOT.get()
+            || folded
+                .iter()
+                .any(|folded| Some(folded.group.run) == refused)
+        {
+            return Err(StoreError::new("the store of the test refuses the rows"));
+        }
+        PACE.with_borrow_mut(|pace| {
+            if let Some(pace) = pace {
+                for folded in folded {
+                    pace.clock.advance(pace.cost);
+                    *pace.written.entry(folded.group.run).or_default() += 1;
+                    pace.order.push(folded.group.run);
+                }
+            }
+        });
         if !self.older {
             return FoldedWrite::fold(self.store, folded);
         }
@@ -2930,8 +3629,9 @@ impl FoldedWrite for Rows<'_> {
     }
 }
 
-/// The rows of the writer of a test that fail each removal while [`UNFOLDS_NOT`] holds
-/// ([`Rows`]): each call leaks the little that it borrows, as a test makes few.
+/// The rows of the writer of a test that fail each removal while [`UNFOLDS_NOT`] holds, refuse
+/// each write while [`FOLDS_NOT`] holds, and take the pace of [`PACE`] ([`Rows`]): each call
+/// leaks the little that it borrows, as a test makes few.
 fn unfolds_not(store: &mut SqliteStore) -> &mut dyn FoldedWrite {
     Box::leak(Box::new(Rows {
         store,
@@ -3878,10 +4578,7 @@ fn the_start_reads_the_keys_in_one_pass() {
             rows: kept.clone(),
             reads: Arc::clone(&reads),
         }),
-        held: Mutex::new(Held {
-            rows: MemoryFolds::default(),
-            again: Vec::new(),
-        }),
+        held: Mutex::new(Held { ..Held::default() }),
         known: Mutex::default(),
     };
     joined.know().expect("the keys read");

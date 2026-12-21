@@ -24,11 +24,19 @@
 //!   asks only that its rows be written, as the job of a hook does, and no sync of the journal: the
 //!   rows are a projection of the log, which a start makes again where a loss of power took them
 //!   (`Followers::rebuild_folded`), and a job that asked for a sync made the writer sync the disk
-//!   for the whole group of hooks that it committed with. Until the
+//!   for the whole group of hooks that it committed with. The job keeps to a budget of time on the
+//!   clock of the hub ([`WRITE_MS`]): it writes the rows of one rest with the parts of its group
+//!   always, and of another while it stays within the budget, so that a hook queued behind it waits
+//!   no longer than that and its commit; the rows that it leaves are handed first by the next step,
+//!   which takes no group from memory while they wait. No job parts a unit: the rows of a rest
+//!   and of its parts are in the store whole or not at all, written in one job, and a job takes
+//!   back the rows of a unit that it wrote before rows of it that the store refuses, so that a
+//!   start never finds the parts of a group in the store without their rest. Until the
 //!   writer keeps them they wait in memory, and every read and the net of the catch up read them
 //!   with the rows of the store as one ([`Joined`]), so that no answer misses a group between the
-//!   fold and the commit. A write that is not kept, or that the store refuses, waits and is handed
-//!   again at the next fold, and a group that a job before it brought back is not written.
+//!   fold and the commit. A write that is not kept, or that the store refuses, waits in its unit
+//!   and is handed again at the next fold, before the groups of a new step, and a group that a
+//!   job before it brought back is not written.
 //! - **The tick** of the ends folds every group that its search found, and comes again a minute
 //!   ([`CLOSE_EVERY`]) after it ends where it folded none, and [`AGAIN_MS`] after it ends where it
 //!   folded one or more ([`Hub::ticked`]). So what stands unfolded past the hold between two ticks
@@ -43,9 +51,14 @@
 //!   the second tick in a row that finds its harness gone, and the record of the takes lets a
 //!   generation go after a hold and a settle of ticks (`taken.rs`), each of them ticks of a
 //!   minute at the soonest. A tick runs those two only where it counts ([`Hub::tick`]): the first,
-//!   and then the first tick that the waits since the last that counted add to a minute for, or
-//!   that comes a minute or more after its end on the clock of the hub, so that a run of ticks
-//!   back to back counts about once a minute, as the ticks did before.
+//!   and then the first tick that the waits since the last that counted add to a minute for, so
+//!   that a run of ticks back to back counts about once a minute, as the ticks did before. The
+//!   waits are those of the timer of the daemon, which no step of the clock of the hub moves, so
+//!   two ticks that count are a minute of waits apart whatever the clock does: a step of the clock
+//!   forward would otherwise make two looks of the watch a few seconds apart, and a hook of a
+//!   harness that resumed would take back the end `lost` that the second wrote. The time of the
+//!   ticks themselves is not counted, so a run of long ticks counts later than once a minute, never
+//!   sooner.
 //! - **Parts** fold only in the fold in which the rest of their group folds ([`Wholes`]), whose
 //!   rows are made before its parts leave memory, since cost and time keep nothing of what a folded
 //!   part leaves to a run and an agent that stand. The start, which does not know the groups of
@@ -104,6 +117,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::{Beside, Given, Hub, Parts, Seed, Took, Viewed, Viewing, Waiting, lock, projected};
 use crate::daemon::listen::CLOSE_EVERY;
+use crate::daemon::quiet::Spent;
 use crate::daemon::router::Routing;
 use crate::daemon::taken::HOLD_MS;
 
@@ -120,6 +134,17 @@ pub(super) const STEP: usize = 32;
 /// further rest once the rows that it made took this long, the budget of a hook.
 pub(super) const STEP_MS: i64 = 50;
 
+/// The budget of time of the writer's job of a step of the fold, in milliseconds on the clock of
+/// the hub ([`Spent`]): the job writes the rows of one unit always, a rest with the parts of its
+/// group, and of another while the time since the job began, with the longest unit so far, stays
+/// within it. The units that it leaves wait in memory, read with the rows of the store
+/// ([`Joined`]), and the next step hands them before it takes another group from memory, so that
+/// a hook queued behind the job waits for it no longer than the budget and one unit, beside the
+/// commit of the job. Measured at scale 81 in a build for release, the rows of a step of 32 groups
+/// took 12 ms at the median and 21.5 ms at the 99th percentile on the first day of the week, and
+/// more as the folded rows grow.
+pub(super) const WRITE_MS: u64 = 20;
+
 /// The wait of the tick of the ends after a tick that folded a group that ended past the hold, in
 /// milliseconds: the tick comes again after it, and not after a minute, so that the groups that
 /// stand unfolded past the hold between two ticks are those that the hooks ended in a tick and
@@ -135,10 +160,10 @@ pub(super) struct Ticks {
     pub(super) folded: usize,
     /// The waits that the ticks asked for since the last tick that counted, in milliseconds.
     waited: u64,
-    /// When the last tick that counted ended, on the clock of the hub, or `None` before the first.
-    counted: Option<Timestamp>,
-    /// Whether the tick that stands counts.
-    counts: bool,
+    /// Whether a tick counted yet: the first counts.
+    counted: bool,
+    /// Whether the tick that stands counts, and `None` between two ticks.
+    counts: Option<bool>,
 }
 
 /// A minute, the wait of the tick of the ends after a tick that folded no group, in milliseconds.
@@ -471,6 +496,11 @@ impl<'w> Counted<'w> {
         self.removing(runs, |rows| rows.unfold(runs))
     }
 
+    /// Removes the rows of groups under `mark` alone ([`FoldedWrite::unfold_under`]).
+    fn unfold_under(&mut self, mark: &Mark, runs: &[RunId]) -> Result<(), StoreError> {
+        self.removing(runs, |rows| rows.unfold_under(mark, runs))
+    }
+
     /// The keys of `runs` before `remove`, and those of them that no group holds after it.
     fn removing(
         &mut self,
@@ -518,11 +548,22 @@ impl Counts {
     }
 }
 
-/// The rows that wait for the writer, and those of them to hand again at the next fold.
+/// The rows of the groups that one job of the writer of a step writes as one: a rest with the parts
+/// of its group that its step took with it, the parts first, which the budget of the job never
+/// parts ([`WRITE_MS`]), so that the writer's view forgets a rest and its parts in one job. It
+/// waits whole where its write was not kept or the store refused rows of it.
+type Unit = Vec<Folded>;
+
+/// The rows that wait for the writer, those of them to hand again at the next fold, and those that
+/// the budget of a job left to the next step.
 #[derive(Default)]
 struct Held {
     rows: MemoryFolds,
-    again: Vec<Folded>,
+    /// The writes that the store refused or did not keep, in their units: what is left of a unit
+    /// waits whole.
+    again: Vec<Unit>,
+    /// The units that the budget of a job left, in their order ([`WRITE_MS`]).
+    left: Vec<Unit>,
 }
 
 impl Joined {
@@ -531,21 +572,50 @@ impl Joined {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The writes that were not kept, to hand again.
-    fn again(&self) -> Vec<Folded> {
+    /// The writes that were not kept, in their units, to hand again.
+    fn again(&self) -> Vec<Unit> {
         core::mem::take(&mut self.held().again)
     }
 
-    /// Takes what the writer did with `handed`: the groups `written` are in the store, and the
-    /// others wait, to be handed again, but for those brought back meanwhile.
-    fn settled(&self, mark: &Mark, written: &[RunId], handed: &[Folded]) {
+    /// The units that the budget of a job left, to hand first at the next step.
+    fn left(&self) -> Vec<Unit> {
+        core::mem::take(&mut self.held().left)
+    }
+
+    /// Whether the budget of a job left units that wait for the next step.
+    fn leaves(&self) -> bool {
+        !self.held().left.is_empty()
+    }
+
+    /// Takes what the writer did with `handed`: the groups `written` are in the store, those
+    /// `left` by the budget of the job wait for the next step in their units, and the others wait
+    /// to be handed again at the next fold, the groups of a unit that wait together, but for those
+    /// brought back meanwhile.
+    fn settled(
+        &self,
+        mark: &Mark,
+        (written, left): (&BTreeSet<RunId>, &BTreeSet<RunId>),
+        handed: &[(Unit, bool)],
+    ) {
         let mut held = self.held();
-        let _ = held.rows.unfold_under(mark, written);
-        for folded in handed {
-            let run = folded.group.run;
-            let waits = matches!(held.rows.group_under(mark, run), Ok(Some(_)));
-            if !written.contains(&run) && waits {
-                held.again.push(folded.clone());
+        let written_runs: Vec<RunId> = written.iter().copied().collect();
+        let _ = held.rows.unfold_under(mark, &written_runs);
+        for (unit, _) in handed {
+            let waiting: Unit = (unit.iter())
+                .filter(|folded| {
+                    let run = folded.group.run;
+                    let waits = matches!(held.rows.group_under(mark, run), Ok(Some(_)));
+                    !written.contains(&run) && waits
+                })
+                .cloned()
+                .collect();
+            if waiting.is_empty() {
+                continue;
+            }
+            if (waiting.iter()).any(|folded| left.contains(&folded.group.run)) {
+                held.left.push(waiting);
+            } else {
+                held.again.push(waiting);
             }
         }
     }
@@ -562,8 +632,14 @@ impl Joined {
     fn let_go(&self, runs: &[RunId]) {
         let mut held = self.held();
         let _ = held.rows.unfold(runs);
-        held.again
-            .retain(|folded| !runs.contains(&folded.group.run));
+        held.again.retain_mut(|unit| {
+            unit.retain(|folded| !runs.contains(&folded.group.run));
+            !unit.is_empty()
+        });
+        held.left.retain_mut(|unit| {
+            unit.retain(|folded| !runs.contains(&folded.group.run));
+            !unit.is_empty()
+        });
     }
 
     /// The hashes of the keys of the rows of the store, under their lock, under which no other lock
@@ -864,6 +940,13 @@ impl Wholes {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Whether the answers of every group of a step fail on this thread, as a test asks: such a
+    /// group stands, and the step folds none of them.
+    pub(super) static ANSWERS_FAIL: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
 /// The rows of one step of a fold ([`Hub::fold_ended`]), made from one reading of memory.
 #[derive(Default)]
 struct Step {
@@ -874,6 +957,9 @@ struct Step {
     /// The runs that name the groups taken off the search and left to the next step, as the work
     /// of the step passed its bound, in their order.
     left: Vec<RunId>,
+    /// The unit of each group of the step, a rest with the parts of its group, by its place among
+    /// them ([`Unit`]).
+    unit_of: BTreeMap<RunId, usize>,
 }
 
 impl Step {
@@ -924,7 +1010,7 @@ impl Step {
         let state = projected(followers, projects, world, here, at, &beside);
         let making = Making::of(&state, &all);
         let mut step = Self::default();
-        for (run, unit) in units {
+        for (n, (run, unit)) in units.into_iter().enumerate() {
             if !step.groups.is_empty()
                 && clock.now().unix_millis() - started.unix_millis() >= STEP_MS
             {
@@ -932,7 +1018,19 @@ impl Step {
                 continue;
             }
             for group in unit {
-                step.made.insert(group.run, making.rows(&group));
+                let rows = making.rows(&group);
+                #[cfg(test)]
+                let rows = rows.and_then(|rows| {
+                    if ANSWERS_FAIL.get() {
+                        Err(StoreError::new(
+                            "the answers of the group fail, as a test asks",
+                        ))
+                    } else {
+                        Ok(rows)
+                    }
+                });
+                step.made.insert(group.run, rows);
+                step.unit_of.insert(group.run, n);
                 step.groups.push(group);
             }
         }
@@ -983,8 +1081,19 @@ where
     /// keeps whether groups are left to the next step ([`Hub::folds_more`]), and gives the wait for
     /// the job of the writer that writes the rows, or `None` where no rows wait or the hub does not
     /// fold. Where no round stands, it starts one with the search, and gives the wait for its job
-    /// with more to fold where the writer has not made it yet.
+    /// with more to fold where the writer has not made it yet. Where the budget of the writer's
+    /// last job left units of rows ([`WRITE_MS`]), it hands them alone, with the writes to hand
+    /// again, and no group leaves memory, so that the rows that wait for the writer stay about
+    /// those of a step however slow the writer is.
     pub fn fold_ended(&mut self) -> Option<Waiting> {
+        let joined = Arc::clone(&self.fold.as_ref()?.joined);
+        if joined.leaves() {
+            let mut units: Vec<(Unit, bool)> = (joined.left().into_iter())
+                .map(|unit| (unit, true))
+                .collect();
+            units.extend(joined.again().into_iter().map(|unit| (unit, false)));
+            return self.write_rows(units);
+        }
         let search = Arc::clone(&self.fold.as_ref()?.search);
         let idle = matches!(*lock(&search), Search::Idle);
         if idle && let Some(waiting) = self.find_ended() {
@@ -1029,11 +1138,10 @@ where
             return waiting;
         };
         let fold = self.fold.as_mut()?;
-        let joined = Arc::clone(&fold.joined);
         let mark = fold.mark;
         let mut handed = Handed {
             joined: &joined,
-            folded: joined.again(),
+            folded: Vec::new(),
         };
         let clock = Arc::clone(&self.clock);
         let started = clock.now();
@@ -1114,39 +1222,114 @@ where
                 ));
             }
         }
-        let handed = Arc::new(handed.folded);
-        if handed.is_empty() {
+        // The writes to hand again first, in their units, so that no step keeps them waiting, and
+        // then the groups of the step in their units, in their order.
+        let mut units: Vec<(Unit, bool)> = (joined.again().into_iter())
+            .map(|unit| (unit, false))
+            .collect();
+        let mut current = None;
+        for folded in handed.folded {
+            let unit = step.unit_of.get(&folded.group.run).copied();
+            match units.last_mut() {
+                Some((last, _)) if unit.is_some() && unit == current => last.push(folded),
+                _ => units.push((vec![folded], true)),
+            }
+            current = unit;
+        }
+        self.write_rows(units)
+    }
+
+    /// Hands the writer the rows of a step as one job (the module doc of `fold.rs`): `units` in
+    /// their order, each with whether it is of the step or left by the budget of a job before, and
+    /// not a write to hand again. The job writes one unit always, and another while the time since
+    /// it began, with its longest unit so far, stays within [`WRITE_MS`] on the clock of the hub
+    /// ([`Spent`]). A unit of the step that it leaves waits for the next step, which hands it
+    /// first ([`Hub::folds_more`]), and a write to hand again that it leaves waits for the next
+    /// fold, as a write that the store refused does. A unit is in the store whole or not at all:
+    /// where the store refuses rows of a group, the job takes back the rows that it wrote of the
+    /// unit before them, under the mark alone, says it in the diagnostics once for the unit, and
+    /// the unit waits whole; where that take back fails, the job fails, and the writer rolls all of
+    /// it back. It writes no group that a job before it brought back. The writer's view reads
+    /// whether each group of the units that it took still ended, as the writer sees it, a part
+    /// through its rest, and forgets those that it wrote. Gives the wait for the job, or `None`
+    /// where no rows wait, the hub does not fold, or the writer refused the job, whose rows then
+    /// wait for the next fold.
+    fn write_rows(&mut self, units: Vec<(Unit, bool)>) -> Option<Waiting> {
+        if units.is_empty() {
             return None;
         }
+        let fold = self.fold.as_ref()?;
+        let (mark, joined) = (fold.mark, Arc::clone(&fold.joined));
         let before = fold.folding.before(self.clock.as_ref());
-        let (rows_of, viewed) = (fold.rows_of, Arc::clone(&self.viewed));
-        let written: Arc<Mutex<Vec<RunId>>> = Arc::default();
+        let (rows_of, viewed, clock, said) = (
+            fold.rows_of,
+            Arc::clone(&self.viewed),
+            Arc::clone(&self.clock),
+            self.diagnostics.clone(),
+        );
+        let units = Arc::new(units);
+        // The groups that the job wrote, and those of the step that its budget left.
+        let done: Arc<Mutex<(BTreeSet<RunId>, BTreeSet<RunId>)>> = Arc::default();
         let counts = Counts::of(&joined);
         let job = {
-            let (handed, written, joined, counts) = (
-                Arc::clone(&handed),
-                Arc::clone(&written),
+            let (units, done, joined, counts) = (
+                Arc::clone(&units),
+                Arc::clone(&done),
                 Arc::clone(&joined),
                 counts.clone(),
             );
             move |writer: &mut S, view: Viewing<S>| {
-                let mut kept = Vec::new();
+                let mut spent = Spent::within(clock.now(), WRITE_MS, usize::MAX);
+                let (mut kept, mut tried) = (Vec::new(), Vec::new());
+                let mut left = BTreeSet::new();
                 {
                     let mut keys = counts.keys();
                     let mut rows = Counted::of(rows_of(writer), &mut keys);
-                    for folded in handed.iter() {
-                        // A group that a job before this one brought back waits no more, and its
-                        // rows are not written.
-                        if joined.waits(&mark, folded.group.run) && rows.fold(folded).is_ok() {
-                            kept.push(&folded.group);
+                    for (unit, of_a_step) in units.iter() {
+                        let began = clock.now();
+                        if !spent.more(began) {
+                            // The budget is spent: the next step writes the rest.
+                            if *of_a_step {
+                                left.extend(unit.iter().map(|folded| folded.group.run));
+                            }
+                            continue;
                         }
+                        tried.extend(unit.iter().map(|folded| folded.group.run));
+                        let (mut wrote, mut refused) = (Vec::new(), None);
+                        for folded in unit {
+                            // A group that a job before this one brought back waits no more, and
+                            // its rows are not written.
+                            if !joined.waits(&mark, folded.group.run) {
+                                continue;
+                            }
+                            if let Err(error) = rows.fold(folded) {
+                                refused = Some((folded.group.run, error));
+                                break;
+                            }
+                            wrote.push(&folded.group);
+                        }
+                        if let Some((run, error)) = refused {
+                            // The unit is in the store whole or not at all: what it wrote goes,
+                            // and it waits whole. A take back that fails fails the job, which
+                            // the writer rolls back.
+                            let runs: Vec<RunId> = wrote.iter().map(|group| group.run).collect();
+                            rows.unfold_under(&mark, &runs)?;
+                            said.say(format!(
+                                "hive daemon: the store refused the rows of the group of the run {run}, and the {} groups of its unit wait whole for the next fold: {error}",
+                                unit.len()
+                            ));
+                        } else {
+                            kept.extend(wrote);
+                        }
+                        spent.ended(began, clock.now());
                     }
                 }
                 let mut viewed = lock(&viewed);
                 viewed.catch_up(writer, view)?;
-                // Whether each group still ended as the writer sees it, read from its group alone.
-                let ended: Vec<Group> = (handed.iter())
-                    .flat_map(|folded| viewed.tree.ended_of(folded.group.run, before))
+                // Whether each group of the units taken still ended as the writer sees it, read
+                // from its group alone: a part through its rest, written or not.
+                let ended: Vec<Group> = (tried.iter())
+                    .flat_map(|run| viewed.tree.ended_of(*run, before))
                     .collect();
                 for group in &kept {
                     if ended.contains(group) {
@@ -1160,20 +1343,20 @@ where
                 viewed.open.folded();
                 viewed.inbox.folded();
                 viewed.ledger.folded();
-                *lock(&written) = kept.iter().map(|group| group.run).collect();
+                *lock(&done) = (kept.iter().map(|group| group.run).collect(), left);
                 Ok(Took::Folded)
             }
         };
         let settle = move |kept: bool| {
-            let written = if kept {
-                core::mem::take(&mut *lock(&written))
+            let (written, left) = if kept {
+                core::mem::take(&mut *lock(&done))
             } else {
-                Vec::new()
+                (BTreeSet::new(), BTreeSet::new())
             };
             // The screen takes the keys of the rows written before the rows that wait for them go,
             // so that a key that the store holds always finds them.
             counts.settle(kept);
-            joined.settled(&mark, &written, &handed);
+            joined.settled(&mark, (&written, &left), &units);
         };
         self.hand_off_settled(job, settle, hive_store::sqlite::Durability::Written)
             .ok()
@@ -1238,36 +1421,44 @@ where
         })
     }
 
-    /// Whether the last step of the fold left groups that ended past the hold to the next step,
-    /// which the tick of the ends takes once the job of this one is kept (`listen.rs`).
+    /// Whether the last step of the fold left groups that ended past the hold to the next step, or
+    /// the budget of the writer's job of a step left units of rows to it ([`WRITE_MS`]), which
+    /// the tick of the ends takes once the job of this one is kept (`listen.rs`).
     pub fn folds_more(&self) -> bool {
-        self.fold.as_ref().is_some_and(|fold| fold.more)
+        self.fold
+            .as_ref()
+            .is_some_and(|fold| fold.more || fold.joined.leaves())
     }
 
     /// Begins a tick of the ends (`listen.rs`), and gives whether it counts: whether it runs the
     /// two parts whose rules count the ticks, the watch of the harnesses and the forget of the
     /// takes (the module doc of `fold.rs`, The tick). The first tick counts, and then the first
-    /// that the waits asked since the last that counted ([`Hub::ticked`]) add to a minute for,
-    /// or that comes a minute or more after the end of the last that counted on the clock of the
-    /// hub. A clock that went back counts by the waits alone. A tick that follows a tick that
-    /// folded no group so counts, as its wait was a minute, and every tick of a hub that does not
-    /// fold counts.
+    /// that the waits asked since the last that counted ([`Hub::ticked`]) add to a minute for, by
+    /// the waits alone, so that no step of the clock of the hub brings a tick that counts sooner. A
+    /// tick that follows a tick that folded no group so counts, as its wait was a minute, and every
+    /// tick of a hub that does not fold counts.
     pub fn tick(&mut self) -> bool {
-        let now = self.clock.now();
         let Some(fold) = self.fold.as_mut() else {
             return true;
         };
-        let (ticks, minute) = (&mut fold.ticks, minute_ms());
-        let by_the_clock = ticks.counted.is_none_or(|at| {
-            now.since(at)
-                .is_some_and(|since| since.as_millis() >= minute)
-        });
-        ticks.counts = by_the_clock || ticks.waited >= minute;
-        if ticks.counts {
+        let ticks = &mut fold.ticks;
+        let counts = !ticks.counted || ticks.waited >= minute_ms();
+        if counts {
+            ticks.counted = true;
             ticks.waited = 0;
         }
+        ticks.counts = Some(counts);
         ticks.folded = 0;
-        ticks.counts
+        counts
+    }
+
+    /// Whether a tick of the ends stands that does not count ([`Hub::tick`]): one that came back to
+    /// back after a tick that folded, within a minute of waits of the last that counted. Its close
+    /// asks only to be written (`Hub::close_runs`).
+    pub(super) fn back_to_back(&self) -> bool {
+        self.fold
+            .as_ref()
+            .is_some_and(|fold| fold.ticks.counts == Some(false))
     }
 
     /// Ends a tick of the ends (`listen.rs`), and gives the wait before the next: [`AGAIN_MS`]
@@ -1275,14 +1466,11 @@ where
     /// it finds groups to fold, and a minute ([`CLOSE_EVERY`]) where it folded none, or the hub
     /// does not fold. It keeps the wait for the count of the next tick ([`Hub::tick`]).
     pub fn ticked(&mut self) -> core::time::Duration {
-        let now = self.clock.now();
         let Some(fold) = self.fold.as_mut() else {
             return CLOSE_EVERY;
         };
         let ticks = &mut fold.ticks;
-        if core::mem::take(&mut ticks.counts) {
-            ticks.counted = Some(now);
-        }
+        ticks.counts = None;
         let wait = if ticks.folded > 0 {
             core::time::Duration::from_millis(AGAIN_MS)
         } else {

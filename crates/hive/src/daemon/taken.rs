@@ -460,6 +460,12 @@ impl Taken {
         self.held.remove(stamp);
     }
 
+    /// The ticks counted since the record was opened or made, which a test reads.
+    #[cfg(test)]
+    pub(crate) fn ticks(&self) -> i64 {
+        self.ticks
+    }
+
     /// Counts a tick of the daemon, at `now` by its clock, and on it forgets the generations that
     /// are due, by a hold of ticks or by a hold of the hooks' own time, with their files, but the
     /// stamps whose files the spool of the home holds and those whose batches are not kept yet,

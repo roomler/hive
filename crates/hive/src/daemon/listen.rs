@@ -250,7 +250,8 @@
 //!
 //! On the same tick, after the ends, the groups that ended past the hold fold out of the
 //! projections into the answer rows of the store a step at a time, each step one hold of the hub of
-//! at most 32 groups or 50 ms of work, whose job of the writer is waited for outside the lock of the
+//! at most 32 groups or 50 ms of work, whose job of the writer, which writes their rows within a
+//! budget of 20 ms and leaves the rest to the next step, is waited for outside the lock of the
 //! hub before the next step, so that the hooks go between two steps (`Hub::fold_ended`, the module
 //! doc of `hub/fold.rs`). The start makes the hub
 //! that folds (`Hub::folding`), whose projections take the log by the rebuild that folds as it goes.
@@ -258,9 +259,11 @@
 //! folded none a minute after it ends (`Hub::ticked`), so that what stands unfolded past the hold
 //! is what the hooks ended in a tick and that wait, however fast they come, as in a replay of the
 //! spool or an import of old transcripts (`hub/fold.rs`, The tick). The watch of the harnesses
-//! and the forget of the takes count the ticks, and run only on a tick that counts, a minute after
-//! the last that counted at the soonest (`Hub::tick`), so that the ticks that this page and
-//! `watch.rs` and `taken.rs` count for them stay ticks of a minute.
+//! and the forget of the takes count the ticks, and run only on a tick that counts, a minute of the
+//! waits of the timer after the last that counted at the soonest, whatever the clock of the hub
+//! does (`Hub::tick`), so that the ticks that this page and `watch.rs` and `taken.rs` count for
+//! them stay ticks of a minute. The close of a tick that does not count asks only to be written,
+//! and not for a sync (`Hub::close_runs`).
 //!
 //! On the same tick, before the close, where the last fold of the log into the projections failed,
 //! or where they price by another table than the registry gave last, they are rebuilt by that table
@@ -2438,63 +2441,69 @@ async fn drain_on_the_tick(tick: mpsc::SyncSender<()>, every: Duration) {
 }
 
 /// The tick of the ends: a minute after the last tick, or `AGAIN_MS` after one that folded a group
-/// (`Hub::ticked`), the hub rebuilds its projections apart where they do not follow the log or
+/// (`Hub::ticked`), the hub takes a tick ([`tick_of_the_ends`]), on the timer of the daemon. It
+/// runs until the runtime of the serving ends.
+async fn close_on_the_tick(hub: Arc<Mutex<Hub<SqliteStore>>>) {
+    let mut wait = CLOSE_EVERY;
+    loop {
+        Deadline::after(wait).await;
+        wait = tick_of_the_ends(&hub).await;
+    }
+}
+
+/// One tick of the ends: the hub rebuilds its projections apart where they do not follow the log or
 /// price by another table than the registry gave last (`Hub::refold`), closes the runs that are
 /// due, ends the sessions whose harness is gone, where the tick counts (`Hub::tick`), and those
 /// whose transcripts stay quiet, and then writes what falls due in the inbox where its setting is
 /// on (`Hub::fall_due`), folds the groups that ended past the hold, and the job of each is waited
 /// for outside its lock, and then forgets the takes that are due, where the tick counts (the
-/// module doc, The serving). It runs until the runtime of the serving ends.
-async fn close_on_the_tick(hub: Arc<Mutex<Hub<SqliteStore>>>) {
-    let mut wait = CLOSE_EVERY;
-    loop {
-        Deadline::after(wait).await;
-        // The watch of the harnesses and the forget of the takes count the ticks, and run on a
-        // tick of a minute at the soonest, while the ticks that fold come back to back
-        // (`hub/fold.rs`, The tick).
-        let counts = on_the_hub(&hub, Hub::tick).await.unwrap_or(true);
-        // A fold that failed, or a rebuild by a new price table that failed, is asked for again,
-        // apart (the module doc, The serving).
-        if let Some(Some(rebuild)) = on_the_hub(&hub, |hub| hub.refold()).await {
-            rebuilt_apart(&hub, rebuild).await;
-        }
-        if let Some(Some(waiting)) = on_the_hub(&hub, Hub::close_runs).await {
-            let kept = waiting.kept().await;
-            let _ = on_the_hub(&hub, move |hub| hub.closed(kept)).await;
-        }
-        if counts && let Some(Some(waiting)) = on_the_hub(&hub, Hub::lose_gone).await {
-            let kept = waiting.kept().await;
-            let _ = on_the_hub(&hub, move |hub| hub.lost(kept)).await;
-        }
-        if let Some(Some(waiting)) = on_the_hub(&hub, Hub::lose_quiet).await {
-            let kept = waiting.kept().await;
-            let _ = on_the_hub(&hub, move |hub| hub.lost_quiet(kept)).await;
-        }
-        if let Some(Some(waiting)) = on_the_hub(&hub, Hub::fall_due).await {
-            let kept = waiting.kept().await;
-            let _ = on_the_hub(&hub, move |hub| hub.fell_due(kept)).await;
-        }
-        // The groups that ended past the hold fold a step at a time, each step one hold of the
-        // hub, and the job of each step's rows is waited for outside the lock of the hub, behind
-        // the jobs of the hooks handed before it, before the next step (`hub/fold.rs`).
-        while let Some((waiting, more)) =
-            on_the_hub(&hub, |hub| (hub.fold_ended(), hub.folds_more())).await
-        {
-            if let Some(waiting) = waiting {
-                let _ = waiting.kept().await;
-            }
-            if !more {
-                break;
-            }
-        }
-        if counts {
-            forget_apart(&hub).await;
-        }
-        // A tick that folded a group comes again after `AGAIN_MS`, and one that folded none after a
-        // minute, so that what stands unfolded past the hold is what the hooks ended in a tick and
-        // that wait (`hub/fold.rs`, The tick).
-        wait = on_the_hub(&hub, Hub::ticked).await.unwrap_or(CLOSE_EVERY);
+/// module doc, The serving). It gives the wait of the timer before the next tick
+/// (`Hub::ticked`).
+pub(super) async fn tick_of_the_ends(hub: &Arc<Mutex<Hub<SqliteStore>>>) -> Duration {
+    // The watch of the harnesses and the forget of the takes count the ticks, and run on a
+    // tick of a minute at the soonest, while the ticks that fold come back to back
+    // (`hub/fold.rs`, The tick).
+    let counts = on_the_hub(hub, Hub::tick).await.unwrap_or(true);
+    // A fold that failed, or a rebuild by a new price table that failed, is asked for again,
+    // apart (the module doc, The serving).
+    if let Some(Some(rebuild)) = on_the_hub(hub, |hub| hub.refold()).await {
+        rebuilt_apart(hub, rebuild).await;
     }
+    if let Some(Some(waiting)) = on_the_hub(hub, Hub::close_runs).await {
+        let kept = waiting.kept().await;
+        let _ = on_the_hub(hub, move |hub| hub.closed(kept)).await;
+    }
+    if counts && let Some(Some(waiting)) = on_the_hub(hub, Hub::lose_gone).await {
+        let kept = waiting.kept().await;
+        let _ = on_the_hub(hub, move |hub| hub.lost(kept)).await;
+    }
+    if let Some(Some(waiting)) = on_the_hub(hub, Hub::lose_quiet).await {
+        let kept = waiting.kept().await;
+        let _ = on_the_hub(hub, move |hub| hub.lost_quiet(kept)).await;
+    }
+    if let Some(Some(waiting)) = on_the_hub(hub, Hub::fall_due).await {
+        let kept = waiting.kept().await;
+        let _ = on_the_hub(hub, move |hub| hub.fell_due(kept)).await;
+    }
+    // The groups that ended past the hold fold a step at a time, each step one hold of the
+    // hub, and the job of each step's rows is waited for outside the lock of the hub, behind
+    // the jobs of the hooks handed before it, before the next step (`hub/fold.rs`). Whether
+    // another step follows is read once the job is kept, as the job may leave rows to it.
+    while let Some(waiting) = on_the_hub(hub, Hub::fold_ended).await {
+        if let Some(waiting) = waiting {
+            let _ = waiting.kept().await;
+        }
+        if on_the_hub(hub, |hub| hub.folds_more()).await != Some(true) {
+            break;
+        }
+    }
+    if counts {
+        forget_apart(hub).await;
+    }
+    // A tick that folded a group comes again after `AGAIN_MS`, and one that folded none after a
+    // minute, so that what stands unfolded past the hold is what the hooks ended in a tick and that
+    // wait (`hub/fold.rs`, The tick).
+    on_the_hub(hub, Hub::ticked).await.unwrap_or(CLOSE_EVERY)
 }
 
 /// The last step of the tick of the ends: the hub forgets the takes that are due under its lock

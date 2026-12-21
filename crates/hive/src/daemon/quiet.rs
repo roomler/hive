@@ -336,50 +336,65 @@ impl Quiet {
     }
 }
 
-/// The time that one job of the ends of quiet sessions has spent, on the clock of the daemon,
-/// against its budget, [`QUIET_ENDS_BUDGET_MS`] (the module doc, The end).
+/// The time that one job of the writer has spent, on the clock of the daemon, against its budget:
+/// the job of the ends of quiet sessions against [`QUIET_ENDS_BUDGET_MS`] (the module doc, The
+/// end), and the job of the rows of a step of the fold against its own (`hub/fold.rs`,
+/// `WRITE_MS`). Each counts its pieces of work, an end or the rows of a rest and its parts.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Spent {
     /// When the job began.
     began: Timestamp,
-    /// The ends that it made.
+    /// The pieces that it made.
     ends: usize,
-    /// The longest of its ends, in milliseconds.
+    /// The longest of its pieces, in milliseconds.
     longest: u64,
+    /// Its budget, in milliseconds.
+    budget: u64,
+    /// The most pieces that it makes, whatever the clock says.
+    most: usize,
 }
 
 impl Spent {
-    /// The time of a job that began at `began`.
+    /// The time of a job of the ends of quiet sessions that began at `began`.
     pub fn began(began: Timestamp) -> Self {
+        Self::within(began, QUIET_ENDS_BUDGET_MS, QUIET_ENDS_MOST)
+    }
+
+    /// The time of a job that began at `began`, with a budget of `budget` milliseconds and at most
+    /// `most` pieces.
+    pub fn within(began: Timestamp, budget: u64, most: usize) -> Self {
         Self {
             began,
             ends: 0,
             longest: 0,
+            budget,
+            most,
         }
     }
 
-    /// Whether the job makes one more end at `now`: its first always, so that a backlog moves on
-    /// whatever an end costs, and another where it has made fewer than [`QUIET_ENDS_MOST`] and the
-    /// time since it began, with its longest end so far, stays within [`QUIET_ENDS_BUDGET_MS`]. A
-    /// clock set back within the job ends it.
+    /// Whether the job makes one more piece at `now`: its first always, so that a backlog moves on
+    /// whatever a piece costs, and another where it has made fewer than its most,
+    /// [`QUIET_ENDS_MOST`] for the ends, and the time since it began, with its longest piece so
+    /// far, stays within its budget, [`QUIET_ENDS_BUDGET_MS`] for the ends. A clock set back within
+    /// the job ends it.
     pub fn more(&self, now: Timestamp) -> bool {
         if self.ends == 0 {
             return true;
         }
-        self.ends < QUIET_ENDS_MOST
-            && now.since(self.began).is_some_and(|spent| {
-                u64::from(spent).saturating_add(self.longest) <= QUIET_ENDS_BUDGET_MS
-            })
+        self.ends < self.most
+            && now
+                .since(self.began)
+                .is_some_and(|spent| u64::from(spent).saturating_add(self.longest) <= self.budget)
     }
 
-    /// Counts an end that began at `before` and was made at `after`.
+    /// Counts a piece, an end, that began at `before` and was made at `after`.
     pub fn ended(&mut self, before: Timestamp, after: Timestamp) {
         self.ends = self.ends.saturating_add(1);
         let took = after.since(before).map_or(0, u64::from);
         self.longest = self.longest.max(took);
     }
 
-    /// The ends that the job made.
+    /// The pieces, the ends, that the job made.
     pub fn ends(&self) -> usize {
         self.ends
     }
