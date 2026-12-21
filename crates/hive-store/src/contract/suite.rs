@@ -1760,10 +1760,13 @@ pub fn the_ids_of_a_scope_are_those_that_a_read_of_it_gives<S: Store>(make: impl
 /// A property: the earlier places of an id below a change (`Reader::earlier`) are, for each change
 /// of the id below it that is no longer its last, in the order of the changes, the run and the
 /// session that the text of that change stated, which a read of the store gave for the id while
-/// that change was its last. It runs for every id of the texts and for one that no text names,
-/// below every change of the store and one past it, over texts from the generators and up to two
-/// twins of each that differ in their data or their tree, so that an event moves from one run or
-/// session to another and on, appended in any order and batches.
+/// that change was its last. The texts go one at a time into a store of their own, read after
+/// each, so that the middle change of an id that one batch replaced twice is read as well, and in
+/// batches into the store that is asked, where each takes the change that it took alone. It runs
+/// for every id of the texts and for one that no text names, below every change of the store and
+/// one past it, over texts from the generators and up to two twins of each that differ in their
+/// data or their tree, so that an event moves from one run or session to another and on, appended
+/// in any order and batches.
 ///
 /// A store that does not give the earlier places of an id, as the default body of the method,
 /// passes where it says so at every call, with the error of that body, and gives no answer at all.
@@ -1791,39 +1794,56 @@ pub fn the_earlier_places_of_an_id_are_those_that_reads_gave<S: Store>(make: imp
             let mut keyed: Vec<(u32, String)> = keys.iter().copied().zip(all).collect();
             keyed.sort_by_key(|(key, _)| *key);
             let arrived: Vec<String> = keyed.into_iter().map(|(_, text)| text).collect();
+            let change = |made: &Appended| match made {
+                Appended::New(at) | Appended::Replaced { position: at, .. } => Some(at.change()),
+                Appended::Kept { .. } | Appended::Refused(_) => None,
+            };
+            // Each change of each id, with the run and the session that a read gave for it while
+            // it was the last: the texts one at a time into a store of their own, read after each.
+            let mut alone = make();
+            let alone_reader = alone.reader();
+            let mut places: BTreeMap<Uuid, Vec<Earlier>> = BTreeMap::new();
+            let mut changes = Vec::new();
+            for text in &arrived {
+                let made = append(&mut alone, vec![text.clone()])?;
+                let at = made.first().and_then(change);
+                changes.push(at);
+                let Some(at) = at else {
+                    continue;
+                };
+                let read = reading(text);
+                let id = read.event.id();
+                let stated = Earlier {
+                    change: at,
+                    run: read.stated.run,
+                    session: read.stated.session,
+                };
+                let held = alone_reader
+                    .get(id)
+                    .map_err(store_failed)?
+                    .map(|held| Earlier {
+                        change: held.position.change(),
+                        run: held.stated.run,
+                        session: held.stated.session,
+                    });
+                if held != Some(stated) {
+                    return fail(format!(
+                        "After the change {at} of the id {id}, a read gives {held:?}, and the text of the change states {stated:?}. Next: hold the event of the last change of an id"
+                    ));
+                }
+                places.entry(id).or_default().push(stated);
+            }
+            // The same texts in batches into the store that is asked.
             let mut store = make();
             let reader = store.reader();
-            // Each change of each id, with the run and the session that its text stated.
-            let mut places: BTreeMap<Uuid, Vec<Earlier>> = BTreeMap::new();
+            let mut batched = Vec::new();
             for batch in batches(&arrived, sizes) {
-                let made = append(&mut store, batch.clone())?;
-                let mut changed = BTreeSet::new();
-                for (text, made) in batch.iter().zip(&made) {
-                    let (Appended::New(at) | Appended::Replaced { position: at, .. }) = made else {
-                        continue;
-                    };
-                    let read = reading(text);
-                    let id = read.event.id();
-                    places.entry(id).or_default().push(Earlier {
-                        change: at.change(),
-                        run: read.stated.run,
-                        session: read.stated.session,
-                    });
-                    changed.insert(id);
-                }
-                for id in changed {
-                    let last = places.get(&id).and_then(|places| places.last().copied());
-                    let held = reader.get(id).map_err(store_failed)?.map(|stored| Earlier {
-                        change: stored.position.change(),
-                        run: stored.stated.run,
-                        session: stored.stated.session,
-                    });
-                    if held != last {
-                        return fail(format!(
-                            "After a batch, the id {id} holds {held:?}, and the answers of the store and the text of its last change say {last:?}. Next: hold the event of the last change of an id"
-                        ));
-                    }
-                }
+                batched.extend(append(&mut store, batch)?.iter().map(change));
+            }
+            if batched != changes {
+                return fail(format!(
+                    "The texts in batches took the changes {batched:?}, and one at a time {changes:?}. Next: give each text the change that it takes alone, whatever batch holds it"
+                ));
             }
             let end = places
                 .values()
