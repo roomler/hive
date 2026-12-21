@@ -1,9 +1,11 @@
 // The client of the API, against a sender whose answers the test writes: what every request
-// carries, how a target is written, and what an answer that is no success becomes.
+// carries, how a target is written, what an answer that is no success becomes, and how a command is
+// sent.
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { browserId, commandId } from "../../src/api/command.ts";
 import { Api, type Holder, Refused, type Send, target, Unreached } from "../../src/api/client.ts";
 
 interface Sent {
@@ -109,4 +111,82 @@ test("a request that does not reach the daemon, or whose answer does not read, i
   await assert.rejects(new Api(thrown, holder).get("installation.get"), Unreached);
   const { api } = client(() => new Response("{", { status: 200 }));
   await assert.rejects(api.get("installation.get"), Unreached);
+});
+
+/** The form of the id of a command, as the contract reads it (`COMMAND_PATTERN`). */
+const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+/** What the daemon answers to a command that it took. */
+const TAKEN = { command: "c", event: "e", cursor: "m1.ab.9" };
+
+/** The id of the command that a request carries. */
+function idOf(sent: Sent): string | null {
+  return new Headers(sent.init.headers).get("Hive-Command");
+}
+
+test("a command is a POST with the credential and an id of its own, and a 202 reads as what the daemon took", async () => {
+  const { api, sent } = client(() => answer(202, TAKEN));
+  assert.deepEqual(await api.command("sessions.stop", { session: "s1" }), TAKEN);
+  await api.command("inbox.defer", { item: "i1" }, { until: "2030-01-04T11:00:00.000Z" });
+  const [stop, defer] = sent;
+  assert.ok(stop !== undefined && defer !== undefined && sent.length === 2);
+  assert.equal(stop.target, "/v1/sessions/s1/stop");
+  assert.equal(stop.init.method, "POST");
+  assert.equal(stop.init.credentials, "omit");
+  assert.equal(new Headers(stop.init.headers).get("Authorization"), "Bearer t1");
+  assert.equal(stop.init.body, undefined, "a command with no body sends none");
+  assert.equal(defer.target, "/v1/inbox/i1/defer");
+  assert.equal(defer.init.body, JSON.stringify({ until: "2030-01-04T11:00:00.000Z" }));
+  assert.equal(new Headers(defer.init.headers).get("Content-Type"), "application/json");
+  assert.match(idOf(stop) ?? "", ID);
+  assert.match(idOf(defer) ?? "", ID);
+  assert.notEqual(idOf(stop), idOf(defer), "two commands share an id");
+});
+
+test("a conflict and a refusal of a command are Refused with their problem, and are not sent again", async () => {
+  for (const [status, error] of [
+    [409, "command_conflict"],
+    [422, "command_refused"],
+    [501, "not_built"],
+  ] as const) {
+    const { api, sent } = client(() => answer(status, { error, message: "no" }));
+    const caught = await api.command("sessions.interrupt", { session: "s1" }).catch((caught: unknown) => caught);
+    assert.ok(caught instanceof Refused, error);
+    assert.equal(caught.status, status);
+    assert.equal(caught.problem?.error, error);
+    assert.equal(sent.length, 1, error);
+  }
+});
+
+test("a command whose answer did not come is sent once more under its id, and twice at most", async () => {
+  /** What becomes of each send: no connection, an answer cut in its middle, or a 202. */
+  const sends = async (...ends: ("broke" | "cut" | "taken")[]): Promise<{ ids: (string | null)[]; came: unknown }> => {
+    const ids: (string | null)[] = [];
+    const send: Send = async (target, init) => {
+      ids.push(idOf({ target, init }));
+      const end = ends[ids.length - 1];
+      if (end === "broke") throw new TypeError("network");
+      return end === "cut" ? new Response("{", { status: 202 }) : answer(202, TAKEN);
+    };
+    const came = await new Api(send, { token: () => "t1" }).command("sessions.stop", { session: "s1" }).catch((caught: unknown) => caught);
+    return { ids, came };
+  };
+  for (const first of ["broke", "cut"] as const) {
+    const { ids, came } = await sends(first, "taken");
+    assert.deepEqual(came, TAKEN, first);
+    assert.equal(ids.length, 2, first);
+    assert.equal(ids[0], ids[1], "the second send is the same command");
+  }
+  const { ids, came } = await sends("broke", "broke", "taken");
+  assert.ok(came instanceof Unreached);
+  assert.equal(ids.length, 2);
+});
+
+test("the id of a command is a UUID of version 7 of its time and its random bytes", () => {
+  assert.equal(commandId(0x019af4638f9b, new Uint8Array(10).fill(0xff)), "019af463-8f9b-7fff-bfff-ffffffffffff");
+  assert.equal(commandId(1, new Uint8Array(10)), "00000000-0001-7000-8000-000000000000");
+  assert.throws(() => commandId(1, new Uint8Array(9)), /random bytes/);
+  const ids = new Set(Array.from({ length: 100 }, browserId));
+  assert.equal(ids.size, 100);
+  for (const id of ids) assert.match(id, ID);
 });

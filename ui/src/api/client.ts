@@ -5,7 +5,14 @@
 // list parameter is one parameter, its values separated by commas, each once, and the parameters
 // stand in the order that the caller gives. An answer that is no success is a `Refused` with the
 // `Problem` of its body. A request that does not reach the daemon, or whose answer does not read,
-// is `Unreached`. The client keeps nothing between requests, and reads no clock.
+// is `Unreached`. The client keeps nothing between requests, and reads the clock for the id of a
+// command alone.
+//
+// Every action of the page is a command of the API (`command`): a `POST` with the header
+// `Hive-Command`, an id that the client makes once for the command ([`./command.ts`]). Where the
+// connection broke before the whole of an answer came, the daemon may have taken the command, so
+// the client sends it once more under the same id: the daemon keeps the answer of each id, and the
+// command is done once.
 //
 // Every request names no cookie (`credentials: "omit"`), takes no answer from a cache
 // (`cache: "no-store"`), follows no redirect (`redirect: "error"`) and names no page that it came
@@ -13,8 +20,9 @@
 // `token_refused` or `token_missing`, the client tells the holder, which forgets it and closes the
 // door ([`../shell/door/credential.ts`]).
 
-import type { Credential, Operations, Problem } from "./generated.ts";
-import { type Asked, type Read, ROUTES } from "./routes.ts";
+import { browserId, COMMAND } from "./command.ts";
+import type { Accepted, Credential, Operations, Problem } from "./generated.ts";
+import { type Asked, type Command, type Read, ROUTES } from "./routes.ts";
 
 /** What sends a request: `window.fetch` in the page, a fake in a test. */
 export type Send = (target: string, init: RequestInit) => Promise<Response>;
@@ -32,6 +40,9 @@ export interface Ask<K extends Asked> {
   values?: Operations[K]["values"];
   query?: Operations[K]["query"];
 }
+
+/** The body of a command of route `K`: one argument, or none where the route takes no body. */
+export type BodyOf<K extends Command> = [Operations[K]["body"]] extends [never] ? [] : [body: Operations[K]["body"]];
 
 /** An answer that is no success: its status and, where its body reads, its problem. */
 export class Refused extends Error {
@@ -74,10 +85,13 @@ export function target(path: string, values: Record<string, string> = {}, query:
 export class Api {
   readonly #send: Send;
   readonly #holder: Holder;
+  readonly #newId: () => string;
 
-  constructor(send: Send, holder: Holder) {
+  /** `newId` makes the id of a command: a test gives ids of its own. */
+  constructor(send: Send, holder: Holder, newId: () => string = browserId) {
     this.#send = send;
     this.#holder = holder;
+    this.#newId = newId;
   }
 
   /** Asks a route with `GET` and gives its body, or throws `Refused` or `Unreached`. */
@@ -85,6 +99,28 @@ export class Api {
     const route = ROUTES[id];
     const answer = await this.#ask(route.path, ask, { method: "GET", signal }, true);
     return (await body(answer)) as Operations[K]["answer"];
+  }
+
+  /** Sends a command of the person and gives what the daemon took, or throws `Refused`, as for
+   * `409 command_conflict` and `422 command_refused`, or `Unreached`, where neither of two sends
+   * under one id brought an answer: the daemon may have taken the command all the same. */
+  async command<K extends Command>(id: K, values: Operations[K]["values"], ...[sent]: BodyOf<K>): Promise<Accepted> {
+    const headers: Record<string, string> = { [COMMAND]: this.#newId() };
+    const init: RequestInit = { method: "POST", headers };
+    if (sent !== undefined) {
+      headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(sent);
+    }
+    const once = async (): Promise<Accepted> => {
+      const answer = await this.#ask(ROUTES[id].path, { values }, init, true);
+      return (await body(answer)) as Accepted;
+    };
+    try {
+      return await once();
+    } catch (error) {
+      if (!(error instanceof Unreached)) throw error;
+      return once();
+    }
   }
 
   /** Hands in a one-time code at `POST /v1/open`, with no credential, and gives the credential. */
