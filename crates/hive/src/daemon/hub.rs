@@ -3329,6 +3329,17 @@ where
     /// projections hold no run to close, or where the keeper takes no job now, and the next tick
     /// looks again; otherwise it is the wait for the job of the close, which reads the tree as the
     /// writer sees it, and which the caller hands back to [`Hub::closed`].
+    ///
+    /// The job asks for a sync of the journal, but on a tick that comes back to back after a tick
+    /// that folded and does not count (`Hub::back_to_back`), where it asks only that the close be
+    /// written, as the job of a hook does, so that the hooks committed with it do not wait for a
+    /// sync up to thirty times a minute while the fold runs. The answer of the close decides
+    /// nothing: its job catches the projections up. Its time is the one that its rule names and
+    /// not the time of the tick, so a close that a loss of power takes is written again, the same,
+    /// by the first tick after the start that finds the run due; and a job that decides on it asks
+    /// for a sync of its own, which takes the journal to the disk through the close, as the
+    /// journal is synced in its order. A tick that counts, once a minute, asks for the sync as the
+    /// tick did before the fold.
     pub fn close_runs(&mut self) -> Option<Waiting> {
         let now = self.clock.now();
         if tree_of(&self.projections()).to_close(now).is_empty() {
@@ -3345,7 +3356,12 @@ where
                 .map_err(not_taken)?;
             Ok(Took::Closed)
         };
-        self.hand_off(job).ok()
+        let durability = if self.back_to_back() {
+            Durability::Written
+        } else {
+            Durability::Synced
+        };
+        self.hand_off_settled(job, |_| {}, durability).ok()
     }
 
     /// Ends `lost` each session that the watch of the harnesses holds whose harness this tick and
