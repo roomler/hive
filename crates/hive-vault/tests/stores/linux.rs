@@ -8,7 +8,7 @@ use std::io::{BufRead as _, BufReader};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use hive_vault::backends::file::FileStore;
 use hive_vault::backends::system::{self, SystemPlace};
@@ -24,6 +24,18 @@ use super::{Scratch, TestFiles, entry, fresh_vault};
 
 /// The password of the keyring of the test, which holds invented values alone.
 const PASSWORD: &[u8] = b"invented-password-of-a-test-keyring";
+
+/// Held while a test of this module starts a process, and by a test across the life of a listener
+/// of its own. A child holds a copy of every descriptor of the tests from its start until it runs
+/// its program, so a listener that a test has dropped may still take a connection in the child of
+/// a test beside it, and reset it when the child runs its program: the socket of that test would
+/// not be stale, and its connection would be refused in the handshake.
+static STARTS: Mutex<()> = Mutex::new(());
+
+/// The lock of the starts of processes ([`STARTS`]), also where a test that held it failed.
+fn starts_held() -> MutexGuard<'static, ()> {
+    STARTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// What the bus of a test starts at the first call to the name of the secret service.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -56,9 +68,12 @@ impl PrivateService {
         let program = home.join("service");
         match starts {
             Starts::Keyring => {
-                let found = Command::new("gnome-keyring-daemon")
-                    .arg("--version")
-                    .output();
+                let found = {
+                    let _starts = starts_held();
+                    Command::new("gnome-keyring-daemon")
+                        .arg("--version")
+                        .output()
+                };
                 assert!(
                     found.is_ok_and(|said| said.status.success()),
                     "gnome-keyring-daemon, which the store tests of Linux need: CI installs it (docs/testing.md)"
@@ -90,13 +105,18 @@ impl PrivateService {
             home.join("bus").display(),
             home.join("services").display()
         )).unwrap();
-        let mut bus = isolated(Command::new("dbus-daemon"), home)
-            .arg(format!("--config-file={}", config.display()))
-            .args(["--nofork", "--print-address=1"])
-            .stdout(Stdio::piped())
-            .stderr(std::fs::File::create(home.join("bus.log")).unwrap())
-            .spawn()
-            .expect("dbus-daemon, which the store tests of Linux need: CI installs it (docs/testing.md)");
+        let mut bus = {
+            let mut command = isolated(Command::new("dbus-daemon"), home);
+            command
+                .arg(format!("--config-file={}", config.display()))
+                .args(["--nofork", "--print-address=1"])
+                .stdout(Stdio::piped())
+                .stderr(std::fs::File::create(home.join("bus.log")).unwrap());
+            let _starts = starts_held();
+            command.spawn().expect(
+                "dbus-daemon, which the store tests of Linux need: CI installs it (docs/testing.md)",
+            )
+        };
         // The bus prints its address once it listens.
         let mut address = String::new();
         BufReader::new(bus.stdout.take().unwrap())
@@ -441,7 +461,11 @@ fn a_bus_reached_through_a_file_is_a_refusal() {
 fn a_bus_whose_socket_nobody_listens_on_is_no_store() {
     let scratch = Scratch::new("stale-bus");
     let path = scratch.path().join("bus");
-    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    {
+        // No test starts a process while the listener lives, so no child holds a copy of it.
+        let _starts = starts_held();
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    }
     assert!(path.exists(), "the socket stays after its listener");
     let answer = system::open(
         &SystemPlace::Bus(format!("unix:path={}", path.display())),
