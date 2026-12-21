@@ -13,12 +13,13 @@ use hive_testkit::runner::home::Home;
 
 use super::*;
 use crate::contract::{MemoryStore, StoreId, Writer};
+use crate::log::fold::Key;
 use crate::log::fold::play::{
     self, Bench, Ends, Sessions, again, answers, event, fold_at, folding, followers, golden_logs,
     latest, play, session_answers, short_hold,
 };
 use crate::log::fold::tests::{at, id, mark, run, session};
-use crate::log::fold::{Folded, KEYS, MemoryFolds, RECORDS, durable, record_key};
+use crate::log::fold::{Folded, MemoryFolds, RECORDS, durable, record_key};
 use crate::log::follow::Unequal;
 use crate::sqlite::SqliteStore;
 use crate::sqlite::local::Roots;
@@ -538,7 +539,7 @@ fn a_failure_of_the_store_in_mid_rebuild_loses_nothing_and_leaves_no_group_half_
             "call {fails}: {}",
             Unequal::Projections(differs)
         );
-        let differs = rows_differ(&reader, &clean, &breaking.rows, &refolding).expect("reads");
+        let differs = rows_differ(&clean, &breaking.rows, &refolding).expect("reads");
         assert_eq!(differs, None, "call {fails}: the rows of a rebuild again");
         fails += 1;
     }
@@ -634,14 +635,26 @@ fn restart(bench: &mut (MemoryStore, MemoryFolds), mark: &Mark) -> (Followers, R
     (rebuilt, done)
 }
 
-/// The groups that the key of an event finds under a mark.
-fn event_finds(rows: &dyn FoldedRead, mark: &Mark, n: u64) -> Vec<RunId> {
-    rows.found(&Key::Event(crate::log::fold::tests::id(3, n)))
+/// The change at which the rows of a group under a mark were written, or 0 where it has none.
+fn fold_change(rows: &dyn FoldedRead, mark: &Mark, group: RunId) -> u64 {
+    rows.folded()
         .expect("reads")
         .into_iter()
-        .filter(|found| found.mark == *mark)
-        .map(|found| found.group)
-        .collect()
+        .filter(|at| at.mark == *mark && at.group == group)
+        .map(|at| at.change.get())
+        .max()
+        .unwrap_or(0)
+}
+
+/// The change of the event that the log holds of event `n` of the play.
+fn change_of(reader: &dyn Reader, n: u64) -> u64 {
+    reader
+        .get(crate::log::fold::tests::id(3, n))
+        .expect("reads")
+        .expect("the log holds the event")
+        .position
+        .change()
+        .get()
 }
 
 /// A restart keeps the rows of the mark that hold their group and writes again those that do
@@ -674,7 +687,10 @@ fn a_restart_keeps_the_rows_that_hold_and_writes_again_those_that_do_not() {
         (2, 0),
         "the group that a later step left behind, and the group that had no rows, are written"
     );
-    assert_eq!(event_finds(&bench.1, &one, 7), [run(1)]);
+    assert!(
+        fold_change(&bench.1, &one, run(1)) >= change_of(reader.as_ref(), 7),
+        "the group is written again over the later step"
+    );
     let (_, done) = restart(&mut bench, &one);
     assert_eq!(
         (done.written, done.kept),
@@ -686,10 +702,9 @@ fn a_restart_keeps_the_rows_that_hold_and_writes_again_those_that_do_not() {
     bench.push(vec![again(1, at(0, 10), Some(run(9)), Some(session(9)))]);
     let (rebuilt, done) = restart(&mut bench, &one);
     assert_eq!((done.written, done.kept), (1, 1));
-    assert_eq!(
-        event_finds(&bench.1, &one, 1),
-        [],
-        "no row keeps what moved"
+    assert!(
+        fold_change(&bench.1, &one, run(1)) >= change_of(reader.as_ref(), 1),
+        "the group is written again after its event moved, so no row keeps what moved"
     );
     assert!(rebuilt.holds(&Key::Run(run(9))));
 
@@ -761,6 +776,61 @@ fn a_restart_keeps_the_rows_that_hold_and_writes_again_those_that_do_not() {
         under_one, old,
         "the rows of the old mark stand as they were"
     );
+}
+
+/// A restart before any catch-up, over rows written before an event of their group came again
+/// elsewhere: the pass, which reads a page of one event at a time, meets the event as one that came
+/// again, and the run or the session at which the log held it before (`Reader::earlier`) finds the
+/// rows, which go, so that no row keeps what moved: the group is written again where it still
+/// ended, and stands where the event that moved was its end. It holds whether the event named the
+/// run and the session, the session alone or the run alone. A pass
+/// that reads the whole log in one page meets no event as one that came again, and holds the same
+/// by the rows that it compares.
+#[test]
+fn a_restart_over_rows_that_an_event_left_finds_them_through_its_earlier_place() {
+    let one = mark("build-1");
+    for n in [1, 2, 3] {
+        let mut bench = (store(91), MemoryFolds::default());
+        bench.push(play());
+        let reader = bench.log();
+        let mut kept = followers(true);
+        kept.catch_up_folded(reader.as_ref(), bench.folds())
+            .expect("the projections catch up");
+        let folded = fold_at(&mut kept, &mut bench, &mut folding(), at(1, 12));
+        assert_eq!(folded, [run(1)]);
+        // The daemon stopped before it took the event that came again.
+        bench.push(vec![again(n, at(0, 10), Some(run(9)), Some(session(9)))]);
+        let page = NonZeroUsize::new(1).expect("a page holds an event");
+        let mut rebuilt = followers(true).in_pages(page);
+        let done = rebuilt
+            .rebuild_folded(
+                reader.as_ref(),
+                &SimulatedClock::new(at(3, 0)),
+                &mut folding(),
+                &one,
+                bench.folds(),
+                answers,
+            )
+            .expect("the rebuild folds");
+        assert_eq!(done.failed.len(), 0);
+        let written = fold_change(&bench.1, &one, run(1));
+        assert!(
+            written == 0 || written >= change_of(reader.as_ref(), n),
+            "event {n}: no row of the group was written before its event moved: {written}"
+        );
+        let mut plain = followers(true);
+        plain
+            .rebuild(reader.as_ref())
+            .expect("the store in memory reads");
+        same_as_never_folded(
+            &rebuilt,
+            bench.folds(),
+            &one,
+            plain,
+            &answers,
+            &format!("a restart after event {n} moved"),
+        );
+    }
 }
 
 /// A store on SQLite in a new home of the kit. The home goes once the store is closed.
@@ -994,7 +1064,11 @@ fn a_report_about_a_group_that_stands_over_its_old_rows_takes_them_and_gives_not
     ]);
     let (rebuilt, _) = restart(&mut bench, &one);
     assert!(rebuilt.holds(&Key::Run(run(1))), "run 1 stands");
-    assert_eq!(event_finds(&bench.1, &one, 1), [], "its old rows went");
+    assert_eq!(
+        bench.1.group_under(&one, run(1)).expect("reads"),
+        None,
+        "its old rows went"
+    );
 }
 
 /// The rows that an earlier run of the daemon wrote of a group that a later event left standing
@@ -1185,27 +1259,6 @@ fn a_restart_writes_again_a_group_whose_record_differs() {
     let first_line = held.lines().next().expect("a line").to_owned();
     let wrong = held.replacen(&first_line, &format!("{first_line}0"), 1);
     kept.push(Row::record("durable", run(1), wrong.clone()));
-    kept.extend(
-        (pair.rows.page(
-            &mark,
-            KEYS,
-            Order::OldestFirst,
-            None,
-            &Narrow::default(),
-            all,
-        ))
-        .expect("the rows read")
-        .into_iter()
-        .filter(|row| row.key.starts_with("event/"))
-        .filter(|row| {
-            let key = Key::parse(&row.key).expect("a key");
-            pair.rows
-                .found(&key)
-                .expect("the rows read")
-                .iter()
-                .any(|f| f.group == run(1))
-        }),
-    );
     let at_fold = Position::new(reader.store(), found.change, found.check);
     pair.rows
         .fold(&[Folded {

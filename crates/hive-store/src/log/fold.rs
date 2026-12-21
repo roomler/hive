@@ -14,8 +14,7 @@
 //! - **The hold and the tick** are the hub's: [`Folding`] takes the time from the clock that the
 //!   hub gives, and says before which time a group may fold and whether a batch folds.
 //! - **The fold** (`Followers::fold`) goes group by group: it asks the caller for the answers of
-//!   the group, writes them with the keys of the group and the key of each of its events under a
-//!   [`Mark`] in a unit of its own, and only then makes every parted projection forget the group.
+//!   the group, writes them with the keys of the group under a [`Mark`] in a unit of its own, and only then makes every parted projection forget the group.
 //!   A group whose answers fail, or whose write the store refuses, stands and blocks no other.
 //!   At its end, whether or not a group folded, every parted projection forgets what it holds of
 //!   no group and no longer needs ([`Parted::folded`]), so its memory stays bounded where nothing
@@ -32,11 +31,13 @@
 //!   the report of a session states, brings its group back too. No group comes back twice, so the
 //!   rounds are bounded by the groups, the parts and the records on disk. A taken-back record
 //!   counts as a group that came back, since it may change the keys that an event names. An
-//!   event that comes again names its own id, which the key of an event of a folded group finds. A key of an event that no row
-//!   holds finds its group through the event that the log holds of it (`Reader::get`): so a report
-//!   whose envelope names nothing of the group comes to the group of the event it is about. The
-//!   rows of a group brought back stay until the caller removes them once it stands in memory, and
-//!   a read takes a group from memory where memory holds it. A group that stands while its rows
+//!   event that comes again names the runs and the sessions at which the log held it before
+//!   (`Reader::earlier`), whose keys find the group that held it when it folded, so the rows hold
+//!   no key of an event. A key of an event that a parted projection names finds its group through
+//!   the event that the log holds of it (`Reader::get`): so a report whose envelope names nothing
+//!   of the group comes to the group of the event it is about. The rows of a group brought back
+//!   stay until the caller removes them once it stands in memory, and a read takes a group from
+//!   memory where memory holds it. A group that stands while its rows
 //!   stayed, as after a start, is never brought back again: its events would be given twice. A
 //!   parted projection is never rebuilt alone: where one must be rebuilt, every parted one is.
 //! - **A part and a record.** A group holds its parts apart from its agent and run record: a
@@ -45,9 +46,8 @@
 //!   stands ([`Parted::record`]). A part folds and comes back by its events, as any group, and
 //!   folds before the group that it is of. A group of which a parted projection keeps a record
 //!   folds with its record as a row of [`RECORDS`], and its own events are those of its sessions
-//!   and those of its runs whose envelope names no session or one of its own: the fold writes the
-//!   key of each, and a later event that names the group takes back the record and gives those
-//!   events again ([`Parted::take_back`]), never the events of its parts. A part
+//!   and those of its runs whose envelope names no session or one of its own, and a later event
+//!   that names the group takes back the record and gives those events again ([`Parted::take_back`]), never the events of its parts. A part
 //!   comes back after the groups with a record that its events name, such as the run that it is
 //!   of, so its events never make that run stand without its record. So a durable agent
 //!   costs no memory that grows with its parts. A read sees each session in one
@@ -599,6 +599,18 @@ impl Narrow {
     }
 }
 
+/// The error of a page or a row of the family of the keys ([`KEYS`]), which is no family of
+/// answers: [`FoldedRead::found`] and [`FoldedRead::group`] read the keys.
+pub fn no_family_of_keys(family: &str) -> Result<(), StoreError> {
+    if family == KEYS {
+        Err(StoreError::new(
+            "the keys that find a group are no family of answers: `found` and `group` read them",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 /// Whether a row holds what a filter wants, where it wants something.
 fn is<T: PartialEq>(want: Option<T>, has: Option<T>) -> bool {
     want.is_none_or(|want| has == Some(want))
@@ -608,7 +620,8 @@ fn is<T: PartialEq>(want: Option<T>, has: Option<T>) -> bool {
 pub trait FoldedRead {
     /// The rows of a family under a mark that `narrow` holds, in `order`, after the place `after`
     /// where one is given, at most `limit`. The place of each answer is unique within its family
-    /// ([`Place`]).
+    /// ([`Place`]). The family of the keys ([`KEYS`]) is no family of answers, and a page of it is
+    /// an error.
     fn page(
         &self,
         mark: &Mark,
@@ -619,9 +632,9 @@ pub trait FoldedRead {
         limit: NonZeroUsize,
     ) -> Result<Vec<Row>, StoreError>;
 
-    /// The row of a key in a family under a mark. A key that finds a group ([`KEYS`]) may stand
-    /// once for each group that it finds, and this gives the one of the last group in the order of
-    /// the run: [`FoldedRead::found`] gives each.
+    /// The row of a key in a family under a mark, which one group holds at most. The family of the
+    /// keys ([`KEYS`]), whose key may stand once for each group that it finds, is no family of
+    /// answers, and a row of it is an error: [`FoldedRead::found`] gives each group of a key.
     fn row(&self, mark: &Mark, family: &str, key: &str) -> Result<Option<Row>, StoreError>;
 
     /// Where each group that a key finds is folded, under each mark that holds it, in the order of
@@ -638,6 +651,23 @@ pub trait FoldedRead {
 
     /// Every folded group, under each mark, in the order of the mark and the run.
     fn folded(&self) -> Result<Vec<FoldedAt>, StoreError>;
+
+    /// Each key that finds a folded group under any mark, once, in the order of its text, given to
+    /// `each` as it is read: what a screen of the keys in memory is built from, in one read of the
+    /// keys rather than one read for each group. A key whose text names nothing is an error. The
+    /// default reads every folded group ([`FoldedRead::folded`]) and the keys of each under its
+    /// mark ([`FoldedRead::group_under`]), and keeps their texts until it has read them all; the
+    /// store on SQLite reads its table of the keys once, in the order of its key, and keeps none.
+    fn keys(&self, each: &mut dyn FnMut(Key)) -> Result<(), StoreError> {
+        let mut keys = BTreeMap::new();
+        for at in self.folded()? {
+            if let Some(group) = self.group_under(&at.mark, at.group)? {
+                keys.extend(group.keys().into_iter().map(|key| (key.text(), key)));
+            }
+        }
+        keys.into_values().for_each(each);
+        Ok(())
+    }
 }
 
 /// The writes of the folded rows. Each call is one unit: all of it is kept, or none.
@@ -741,6 +771,7 @@ impl FoldedRead for MemoryFolds {
         narrow: &Narrow,
         limit: NonZeroUsize,
     ) -> Result<Vec<Row>, StoreError> {
+        no_family_of_keys(family)?;
         let mut rows: Vec<Row> = self
             .rows
             .iter()
@@ -761,6 +792,7 @@ impl FoldedRead for MemoryFolds {
     }
 
     fn row(&self, mark: &Mark, family: &str, key: &str) -> Result<Option<Row>, StoreError> {
+        no_family_of_keys(family)?;
         Ok(self
             .rows
             .iter()

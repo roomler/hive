@@ -23,6 +23,7 @@ suite = ["dep:proptest", "hive-core/testing"]
 hive-core = { path = "../hive-core" }
 proptest = { workspace = true, optional = true }
 jiff.workspace = true
+miniz_oxide.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

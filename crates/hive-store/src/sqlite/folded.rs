@@ -2,27 +2,50 @@
 //! the indexes of the filters of the lists of migration 0003, which the writer writes and every
 //! reader reads ([`FoldedWrite`], [`FoldedRead`], `crate::log::fold`).
 //!
+//! A group and a row name their mark by its number in `folded_marks` (migration 0005), which a
+//! write gives a new mark, and a statement reads the number of the mark that it is given from that
+//! table. A read gives the mark itself.
+//!
+//! The keys that find a group stand in `folded_keys`, by the key, and the row of the group lists
+//! them, so that its keys are read, and removed, with it. They are no family of answers: a page or
+//! a row of the family [`KEYS`] is an error, and [`FoldedRead::found`] and [`FoldedRead::group`]
+//! read them. The data of the rows of a group stands in `folded_data` as one stream, deflated in
+//! the wrapper of zlib as the write gives it ([`Form`]), and a row names where its own data lies
+//! in it.
+//!
 //! A write is one unit of the writer, in the job of the group that is open or in a group of its
 //! own, as a roll-up is: all of it is kept, or none. A read is one transaction of reading, on the
 //! writer's own view, a reader's connection or a pinned one.
 
 use core::num::{NonZeroU64, NonZeroUsize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hive_core::id::RunId;
 use hive_core::time::Timestamp;
+use miniz_oxide::deflate::compress_to_vec_zlib;
+use miniz_oxide::inflate::decompress_to_vec_zlib_with_limit;
 use rusqlite::types::Value;
-use rusqlite::{Connection, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use uuid::Uuid;
 
 use super::{Pinned, Reads, SqliteReader, SqliteStore, Temporary, savepoint};
 use crate::contract::StoreError;
 use crate::log::fold::{
     FoldedAt, FoldedRead, FoldedWrite, Group, KEYS, Key, Mark, Narrow, Order, Place, Row,
+    no_family_of_keys,
 };
 
+/// The columns of a row, in the order that [`row_of`] reads them, as a literal that the
+/// statements below take in: the row, and the group, the start and the length of its data.
+macro_rules! columns {
+    () => {
+        "family, key, at, id, project, run, agent, session, node, name, ended, mark, \"group\", \
+         data_start, data_length"
+    };
+}
+
 /// The columns of a row, in the order that [`row_of`] reads them.
-const COLUMNS: &str = "family, key, at, id, project, run, agent, session, node, name, ended, data";
+const COLUMNS: &str = columns!();
 
 /// An id of 16 bytes from a column, or an error that names the column.
 fn bytes16(bytes: Vec<u8>, column: &str) -> Result<[u8; 16], StoreError> {
@@ -57,24 +80,208 @@ fn time_of(millis: Option<i64>) -> Result<Option<Timestamp>, StoreError> {
         .transpose()
 }
 
-/// The row that a statement over [`COLUMNS`] gives.
-fn row_of(row: &rusqlite::Row<'_>) -> Result<Row, StoreError> {
+/// A row that a statement over [`COLUMNS`] gives, with no data yet, and where its data lies.
+struct Read {
+    /// The row.
+    row: Row,
+    /// Where its data lies, where it holds data.
+    data: Option<Lies>,
+}
+
+/// Where the data of a row lies: in the stream of its group under its mark, from a byte, of a
+/// length.
+struct Lies {
+    /// The group under the number of its mark.
+    group: (i64, Vec<u8>),
+    /// The byte of the stream where its data starts.
+    start: usize,
+    /// The bytes of its data.
+    length: usize,
+}
+
+/// A count of bytes from a column.
+fn bytes_of(count: i64, column: &str) -> Result<usize, StoreError> {
+    usize::try_from(count).map_err(|_| {
+        StoreError::new(format!(
+            "the column {column} of a folded row holds no count"
+        ))
+    })
+}
+
+/// A count of bytes as a value of SQLite.
+fn count(bytes: usize) -> Result<i64, StoreError> {
+    i64::try_from(bytes).map_err(|_| StoreError::new("the data of a folded group is too long"))
+}
+
+/// The row that a statement over [`COLUMNS`] gives, and where its data lies.
+fn row_of(row: &rusqlite::Row<'_>) -> Result<Read, StoreError> {
     let get =
         |at: usize| -> Result<Option<Vec<u8>>, StoreError> { row.get(at).map_err(StoreError::new) };
     let id = bytes16(row.get(3).map_err(StoreError::new)?, "id")?;
-    Ok(Row {
-        family: row.get(0).map_err(StoreError::new)?,
-        key: row.get(1).map_err(StoreError::new)?,
-        place: Place::of_key(row.get(2).map_err(StoreError::new)?, Uuid::from_bytes(id)),
-        project: id_of(get(4)?, "project")?,
-        run: id_of(get(5)?, "run")?,
-        agent: id_of(get(6)?, "agent")?,
-        session: id_of(get(7)?, "session")?,
-        node: id_of(get(8)?, "node")?,
-        name: row.get(9).map_err(StoreError::new)?,
-        ended: time_of(row.get(10).map_err(StoreError::new)?)?,
-        data: row.get(11).map_err(StoreError::new)?,
+    let start: Option<i64> = row.get(13).map_err(StoreError::new)?;
+    let length: Option<i64> = row.get(14).map_err(StoreError::new)?;
+    let data = match (start, length) {
+        (Some(start), Some(length)) => Some(Lies {
+            group: (
+                row.get(11).map_err(StoreError::new)?,
+                row.get(12).map_err(StoreError::new)?,
+            ),
+            start: bytes_of(start, "data_start")?,
+            length: bytes_of(length, "data_length")?,
+        }),
+        _ => None,
+    };
+    Ok(Read {
+        row: Row {
+            family: row.get(0).map_err(StoreError::new)?,
+            key: row.get(1).map_err(StoreError::new)?,
+            place: Place::of_key(row.get(2).map_err(StoreError::new)?, Uuid::from_bytes(id)),
+            project: id_of(get(4)?, "project")?,
+            run: id_of(get(5)?, "run")?,
+            agent: id_of(get(6)?, "agent")?,
+            session: id_of(get(7)?, "session")?,
+            node: id_of(get(8)?, "node")?,
+            name: row.get(9).map_err(StoreError::new)?,
+            ended: time_of(row.get(10).map_err(StoreError::new)?)?,
+            data: None,
+        },
+        data,
     })
+}
+
+/// How the stream of the data of a group is written, as the column `form` of `folded_data` names
+/// it (migration 0005).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Form {
+    /// The data of the rows in turn, as they are: the SQL of migration 5 copies the rows of a store
+    /// in it, and the migration then deflates each stream ([`deflate_plain`]). A stream of more
+    /// bytes than [`BOUND`] stays in this form, from the migration and from a write alike.
+    Plain = 0,
+    /// The data of the rows in turn, deflated at [`LEVEL`] in the wrapper of zlib (RFC 1950): the
+    /// form of a write. The wrapper ends the stream with the Adler-32 checksum of the data, which
+    /// the read checks, so that a stream whose bytes changed on the disk is an error of the read
+    /// rather than other data. In raw deflate (RFC 1951), which holds no checksum, nearly half of
+    /// the single bits that a test changed in a stream gave another text of the same size.
+    Deflated = 1,
+}
+
+impl Form {
+    /// The form that the column `form` names.
+    fn of(column: i64) -> Option<Self> {
+        [Self::Plain, Self::Deflated]
+            .into_iter()
+            .find(|form| *form as i64 == column)
+    }
+}
+
+/// The level of deflate of a write: the level that zlib takes by default. The data of the rows of
+/// a folded group of the soak of the week, 5,307 bytes a group, deflated at it to 998 bytes, in 29
+/// to 43 microseconds, and inflated in 7 to 10; level 1 gave 1,217 bytes, and level 3 gave 1,017.
+/// The wrapper of zlib adds 6 bytes to a stream, 2 of its header and 4 of its checksum, around the
+/// same deflated bytes.
+const LEVEL: u8 = 6;
+
+/// The most bytes of data that a stream of the deflated form holds, and so the most that a read
+/// inflates: 8 MiB. A read refuses a stream whose row names a larger size before it inflates
+/// anything, and inflates no more than the size that its row names, so that neither a size nor a
+/// stream that a bit of the disk changed makes it inflate more. A write keeps the data of a larger
+/// group plain, so that no write gives a stream that a read refuses. The data of a folded group of
+/// the soak at scale 81 is about 5.2 KB, so the bound is about 1,600 times it. Measured in a build
+/// for release on one machine: a stream of 8 MiB of the data of such groups inflated in 8.2 ms,
+/// and the same stream under a size of 5,000 bytes was refused in 18 microseconds.
+const BOUND: usize = 8 << 20;
+
+/// The stream of a group as it is written in the deflated form, or `None` where its data holds
+/// more bytes than [`BOUND`] and stays plain.
+fn deflated(plain: &[u8]) -> Option<Vec<u8>> {
+    (plain.len() <= BOUND).then(|| compress_to_vec_zlib(plain, LEVEL))
+}
+
+/// The stream of a group as its rows read it: its data as it is, of the size that its row names.
+/// A stream of the deflated form inflates to no more than that size, which is never more than
+/// [`BOUND`].
+fn plain(form: i64, size: i64, data: Vec<u8>) -> Result<Vec<u8>, StoreError> {
+    let size = bytes_of(size, "size")?;
+    let plain = match Form::of(form) {
+        Some(Form::Plain) => data,
+        Some(Form::Deflated) if size > BOUND => {
+            return Err(StoreError::new(format!(
+                "the data of a folded group names {size} bytes, more than a deflated stream holds"
+            )));
+        }
+        Some(Form::Deflated) => {
+            decompress_to_vec_zlib_with_limit(&data, size).map_err(|error| {
+                StoreError::new(format!(
+                    "the data of a folded group does not inflate: {error}"
+                ))
+            })?
+        }
+        None => {
+            return Err(StoreError::new(format!(
+                "the data of a folded group is of no known form: {form}"
+            )));
+        }
+    };
+    if plain.len() == size {
+        Ok(plain)
+    } else {
+        Err(StoreError::new(format!(
+            "the data of a folded group holds {} bytes and not {size}",
+            plain.len()
+        )))
+    }
+}
+
+/// The statement of the stream of the data of a group, by the key of the table.
+const DATA: &str = "SELECT form, size, data FROM folded_data WHERE mark = ?1 AND \"group\" = ?2";
+
+/// The rows read, each with its data from the stream of its group, each stream read once.
+fn with_data(connection: &Connection, read: Vec<Read>) -> Result<Vec<Row>, StoreError> {
+    let mut streams: BTreeMap<(i64, Vec<u8>), Vec<u8>> = BTreeMap::new();
+    let mut statement = None;
+    let mut rows = Vec::with_capacity(read.len());
+    for Read { mut row, data } in read {
+        if let Some(lies) = data {
+            if !streams.contains_key(&lies.group) {
+                let statement = match &mut statement {
+                    Some(statement) => statement,
+                    None => statement.insert(connection.prepare(DATA).map_err(StoreError::new)?),
+                };
+                let (mark, group) = (lies.group.0, lies.group.1.as_slice());
+                let (form, size, data) = statement
+                    .query_row(params![mark, group], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })
+                    .map_err(|error| {
+                        StoreError::new(format!(
+                            "the data of the folded row {} of the family {} was not read: {error}",
+                            row.key, row.family
+                        ))
+                    })?;
+                streams.insert(lies.group.clone(), plain(form, size, data)?);
+            }
+            let stream = streams.get(&lies.group).map_or(&[][..], Vec::as_slice);
+            let bytes = lies
+                .start
+                .checked_add(lies.length)
+                .and_then(|end| stream.get(lies.start..end))
+                .ok_or_else(|| {
+                    StoreError::new(format!(
+                        "the data of the folded row {} of the family {} lies outside the data of \
+                         its group",
+                        row.key, row.family
+                    ))
+                })?;
+            row.data = Some(String::from_utf8(bytes.to_vec()).map_err(|_| {
+                StoreError::new(format!(
+                    "the data of the folded row {} of the family {} is no text",
+                    row.key, row.family
+                ))
+            })?);
+        }
+        rows.push(row);
+    }
+    Ok(rows)
 }
 
 /// Where a group is folded, from a statement over `group, mark, change, "check"`.
@@ -114,6 +321,25 @@ fn all<T>(
     Ok(read_all)
 }
 
+/// The number of a mark, as a term of a statement whose value is the mark.
+const NUMBER: &str = "(SELECT number FROM folded_marks WHERE mark = ?)";
+
+/// The statement of [`number_of`].
+const NUMBER_OF: &str = "SELECT number FROM folded_marks WHERE mark = ?1";
+
+/// The number of a mark, where a group was ever written under it and the mark was not dropped
+/// since.
+fn number_of(connection: &Connection, mark: &Mark) -> Result<Option<i64>, StoreError> {
+    let mut statement = connection.prepare(NUMBER_OF).map_err(StoreError::new)?;
+    let mut rows = statement
+        .query([mark.as_bytes().as_slice()])
+        .map_err(StoreError::new)?;
+    match rows.next().map_err(StoreError::new)? {
+        Some(row) => row.get(0).map(Some).map_err(StoreError::new),
+        None => Ok(None),
+    }
+}
+
 /// The bytes of an id, as a value of SQLite.
 fn blob(bytes: &[u8; 16]) -> Value {
     Value::Blob(bytes.to_vec())
@@ -133,9 +359,11 @@ fn page(
     narrow: &Narrow,
     limit: NonZeroUsize,
 ) -> Result<Vec<Row>, StoreError> {
+    no_family_of_keys(family)?;
     let Some(projects) = narrow.projects.as_ref().filter(|set| set.len() > 1) else {
         let (sql, values) = statement(mark, family, order, after, narrow, limit);
-        return all(connection, &sql, params_from_iter(values), row_of);
+        let read = all(connection, &sql, params_from_iter(values), row_of)?;
+        return with_data(connection, read);
     };
     let mut rows = Vec::new();
     for project in projects {
@@ -146,12 +374,12 @@ fn page(
         let (sql, values) = statement(mark, family, order, after, &one, limit);
         rows.extend(all(connection, &sql, params_from_iter(values), row_of)?);
     }
-    rows.sort_by_key(|row| row.place.key());
+    rows.sort_by_key(|read: &Read| read.row.place.key());
     if order == Order::NewestFirst {
         rows.reverse();
     }
     rows.truncate(limit.get());
-    Ok(rows)
+    with_data(connection, rows)
 }
 
 /// The statement of a page and its values: the rows of a family under a mark that `narrow` holds,
@@ -172,7 +400,7 @@ fn statement(
     narrow: &Narrow,
     limit: NonZeroUsize,
 ) -> (String, Vec<Value>) {
-    let mut sql = format!("SELECT {COLUMNS} FROM folded_rows WHERE mark = ? AND family = ?");
+    let mut sql = format!("SELECT {COLUMNS} FROM folded_rows WHERE mark = {NUMBER} AND family = ?");
     let mut values = vec![
         Value::Blob(mark.as_bytes().to_vec()),
         Value::Text(family.to_owned()),
@@ -252,29 +480,58 @@ fn row(
     family: &str,
     key: &str,
 ) -> Result<Option<Row>, StoreError> {
-    let sql = format!(
-        "SELECT {COLUMNS} FROM folded_rows WHERE mark = ?1 AND family = ?2 AND key = ?3 \
-         ORDER BY \"group\""
-    );
-    let mut found = all(
+    no_family_of_keys(family)?;
+    let read = all(
         connection,
-        &sql,
+        ONE_ROW,
         params![mark.as_bytes().as_slice(), family, key],
         row_of,
     )?;
-    Ok(found.pop())
+    Ok(with_data(connection, read)?.pop())
 }
+
+/// The statement of [`row`]: the row of a family under a mark by its key, which the key of the
+/// table finds.
+const ONE_ROW: &str = concat!(
+    "SELECT ",
+    columns!(),
+    " FROM folded_rows \
+     WHERE mark = (SELECT number FROM folded_marks WHERE mark = ?1) AND family = ?2 AND key = ?3"
+);
+
+/// The statement of [`found`]: where each group that a key finds is folded, by the key of the
+/// table of the keys.
+const FOUND: &str = "SELECT g.\"group\", m.mark, g.change, g.\"check\" FROM folded_keys k \
+     JOIN folded_groups g ON g.mark = k.mark AND g.\"group\" = k.\"group\" \
+     JOIN folded_marks m ON m.number = g.mark \
+     WHERE k.key = ?1 ORDER BY m.mark, g.\"group\"";
+
+/// The statement of [`group`] with no mark: the list of the keys of a group under each mark that
+/// it is folded under, by the index of the groups by the group.
+const KEYS_OF_GROUP: &str = "SELECT keys FROM folded_groups WHERE \"group\" = ?1";
+
+/// The statement of [`group`] under a mark: the list of the keys of a group under that mark, where
+/// it is folded under it, by the key of the groups. The rebuild reads it for each group that it
+/// keeps, and the daemon for each folded group as it starts.
+const KEYS_OF_GROUP_UNDER: &str = "SELECT keys FROM folded_groups \
+     WHERE mark = (SELECT number FROM folded_marks WHERE mark = ?2) AND \"group\" = ?1";
+
+/// The texts of the keys of a list of the row of a group.
+fn listed(list: &str) -> Result<Vec<String>, StoreError> {
+    serde_json::from_str(list).map_err(|error| {
+        StoreError::new(format!(
+            "the keys of a folded group are no list of texts: {error}"
+        ))
+    })
+}
+
+/// The statement of [`folded`]: every folded group, by its mark and its id.
+const FOLDED: &str = "SELECT g.\"group\", m.mark, g.change, g.\"check\" FROM folded_groups g \
+     JOIN folded_marks m ON m.number = g.mark ORDER BY m.mark, g.\"group\"";
 
 /// [`FoldedRead::found`] on a connection.
 fn found(connection: &Connection, key: &Key) -> Result<Vec<FoldedAt>, StoreError> {
-    all(
-        connection,
-        "SELECT g.\"group\", g.mark, g.change, g.\"check\" FROM folded_rows r \
-         JOIN folded_groups g ON g.mark = r.mark AND g.\"group\" = r.\"group\" \
-         WHERE r.family = 'key' AND r.key = ?1 ORDER BY g.mark, g.\"group\"",
-        params![key.text()],
-        folded_at,
-    )
+    all(connection, FOUND, params![key.text()], folded_at)
 }
 
 /// [`FoldedRead::group`] on a connection, or [`FoldedRead::group_under`] where a mark is given.
@@ -285,23 +542,19 @@ fn group(
 ) -> Result<Option<Group>, StoreError> {
     let text = |row: &rusqlite::Row<'_>| row.get::<_, String>(0).map_err(StoreError::new);
     let held = run.as_bytes().as_slice();
-    let keys = match mark {
-        None => all(
-            connection,
-            "SELECT DISTINCT key FROM folded_rows WHERE family = ?1 AND \"group\" = ?2 \
-             AND mark IN (SELECT mark FROM folded_groups WHERE \"group\" = ?2)",
-            params![KEYS, held],
-            text,
-        )?,
+    let lists = match mark {
+        None => all(connection, KEYS_OF_GROUP, params![held], text)?,
         Some(mark) => all(
             connection,
-            "SELECT DISTINCT key FROM folded_rows WHERE family = ?1 AND \"group\" = ?2 \
-             AND mark = ?3 AND EXISTS \
-             (SELECT 1 FROM folded_groups WHERE \"group\" = ?2 AND mark = ?3)",
-            params![KEYS, held, mark.as_bytes().as_slice()],
+            KEYS_OF_GROUP_UNDER,
+            params![held, mark.as_bytes().as_slice()],
             text,
         )?,
     };
+    let mut keys = BTreeSet::new();
+    for list in lists {
+        keys.extend(listed(&list)?);
+    }
     if keys.is_empty() {
         return Ok(None);
     }
@@ -316,12 +569,27 @@ fn group(
 
 /// [`FoldedRead::folded`] on a connection.
 fn folded(connection: &Connection) -> Result<Vec<FoldedAt>, StoreError> {
-    all(
-        connection,
-        "SELECT \"group\", mark, change, \"check\" FROM folded_groups ORDER BY mark, \"group\"",
-        [],
-        folded_at,
-    )
+    all(connection, FOLDED, [], folded_at)
+}
+
+/// The statement of [`keys`]: each key of the table of the keys once, in one pass over the key of
+/// the table, which holds them in their order, so that nothing is sorted.
+const KEYS_IN_ORDER: &str = "SELECT DISTINCT key FROM folded_keys ORDER BY key";
+
+/// [`FoldedRead::keys`] on a connection.
+fn keys(connection: &Connection, each: &mut dyn FnMut(Key)) -> Result<(), StoreError> {
+    let mut statement = connection.prepare(KEYS_IN_ORDER).map_err(StoreError::new)?;
+    let mut rows = statement.query([]).map_err(StoreError::new)?;
+    while let Some(row) = rows.next().map_err(StoreError::new)? {
+        let text = (row.get_ref(0))
+            .and_then(|text| text.as_str().map_err(rusqlite::Error::from))
+            .map_err(StoreError::new)?;
+        each(
+            Key::parse(text)
+                .ok_or_else(|| StoreError::new(format!("a folded key `{text}` names nothing")))?,
+        );
+    }
+    Ok(())
 }
 
 /// [`FoldedRead`] for each reader of the store, by [`Reads`].
@@ -361,6 +629,10 @@ macro_rules! folded_read {
             fn folded(&self) -> Result<Vec<FoldedAt>, StoreError> {
                 self.reading(folded)
             }
+
+            fn keys(&self, each: &mut dyn FnMut(Key)) -> Result<(), StoreError> {
+                self.reading(|connection| keys(connection, each))
+            }
         }
     )*};
 }
@@ -368,42 +640,90 @@ macro_rules! folded_read {
 folded_read!(SqliteStore, SqliteReader, Pinned);
 
 /// The removal of the rows of a group under a mark, before the group is written again or once it
-/// stands in memory again. SQLite plans a statement over a table `WITHOUT ROWID` that is not a
-/// `SELECT` as though no index of it held what the statement reads, and with no statistics it
-/// takes the primary key from `mark` alone to find about ten rows. The folded rows of a store
-/// stand under one mark, but while a new one is written, so that plan walks the rows of every
-/// group folded: a cost that grows with the store, on the writer that hooks wait behind. The
-/// statement names the index of the rows of a group, and reads those rows and no other; should
-/// that index ever go, it fails to prepare.
+/// stands in memory again. SQLite planned such a statement over the table `WITHOUT ROWID` that
+/// held the rows before migration 5 as though no index of it held what the statement reads, and
+/// with no statistics it took the primary key from `mark` alone to find about ten rows. The
+/// folded rows of a store stand under one mark, but while a new one is written, so that plan
+/// walks the rows of every group folded: a cost that grows with the store, on the writer that
+/// hooks wait behind. The statement names the index of the rows of a group, and reads those rows
+/// and no other; should that index ever go, it fails to prepare.
 const ROWS_GONE: &str =
     "DELETE FROM folded_rows INDEXED BY folded_rows_of_group WHERE mark = ?1 AND \"group\" = ?2";
 
-/// The removal of the rows of a group under each mark under which it is folded, through the index
-/// of the rows of a group, as [`ROWS_GONE`].
-const ROWS_GONE_UNDER_EVERY_MARK: &str = "DELETE FROM folded_rows INDEXED BY folded_rows_of_group \
-     WHERE \"group\" = ?1 AND mark IN (SELECT mark FROM folded_groups WHERE \"group\" = ?1)";
+/// The removal of the stream of the data of a group under a mark, by the key of the streams.
+const DATA_GONE: &str = "DELETE FROM folded_data WHERE mark = ?1 AND \"group\" = ?2";
 
-/// The row of a group under a mark, which takes the change and the check of the fold in place of
-/// those that it held. It changes no column that the foreign key of the rows names, so SQLite
-/// looks for no row of the group. A replace would remove the row and write it anew, and SQLite
-/// would look for the rows that name it through the primary key from `mark` alone, twice.
-const GROUP: &str = "INSERT INTO folded_groups (mark, \"group\", change, \"check\") \
-     VALUES (?1, ?2, ?3, ?4) ON CONFLICT (mark, \"group\") \
-     DO UPDATE SET change = excluded.change, \"check\" = excluded.\"check\"";
+/// The list of the keys of a group under a mark, by the key of the groups: the keys that its
+/// removal removes.
+const KEYS_HELD: &str = "SELECT keys FROM folded_groups WHERE mark = ?1 AND \"group\" = ?2";
+
+/// The removal of a key of a group under a mark, by the key of the keys.
+const KEY_GONE: &str = "DELETE FROM folded_keys WHERE key = ?1 AND mark = ?2 AND \"group\" = ?3";
+
+/// The removal of the row of a group under a mark, once its rows, its stream and its keys are
+/// gone. SQLite checks that no row and no stream names it, through the index of the rows of a
+/// group by the group and the mark (migration 0004) and the key of the streams, so neither walks
+/// the rows of other groups.
+const GROUP_GONE: &str = "DELETE FROM folded_groups WHERE mark = ?1 AND \"group\" = ?2";
+
+/// The marks under which a group is folded, by the index of the groups by the group.
+const MARKS_OF_GROUP: &str = "SELECT mark FROM folded_groups WHERE \"group\" = ?1";
+
+/// The groups folded under a mark, by the key of the groups.
+const GROUPS_OF_MARK: &str = "SELECT \"group\" FROM folded_groups WHERE mark = ?1";
+
+/// The number of a mark, which a mark that no group was written under takes.
+const MARK: &str = "INSERT INTO folded_marks (mark) VALUES (?1) ON CONFLICT (mark) DO NOTHING";
+
+/// The row of a group under a mark, which takes the change and the check of the fold and the list
+/// of its keys in place of those that it held. It changes no column that a foreign key names, so
+/// SQLite looks for no row of the group. A replace would remove the row and write it anew, and
+/// SQLite would look for the rows that name it.
+const GROUP: &str = "INSERT INTO folded_groups (mark, \"group\", change, \"check\", keys) \
+     VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (mark, \"group\") \
+     DO UPDATE SET change = excluded.change, \"check\" = excluded.\"check\", keys = excluded.keys";
+
+/// One key of a group.
+const KEY: &str = "INSERT INTO folded_keys (key, mark, \"group\") VALUES (?1, ?2, ?3)";
 
 /// One row of a group.
 const ROW: &str = "INSERT INTO folded_rows (mark, family, key, \"group\", at, id, project, run, \
-     agent, session, node, name, ended, data) \
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)";
+     agent, session, node, name, ended, data_start, data_length) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)";
 
-/// The statements that write groups, prepared once for every group of a fold.
+/// The stream of the data of the rows of a group.
+const STREAM: &str = "INSERT INTO folded_data (mark, \"group\", form, size, data) \
+     VALUES (?1, ?2, ?3, ?4, ?5)";
+
+/// The statements that write and remove groups, prepared once for every group of a fold or an
+/// unfold.
 struct Writing<'connection> {
+    /// The connection, for the number of a mark.
+    connection: &'connection Connection,
+    /// The number of each mark that a group of the fold was written under.
+    numbers: BTreeMap<Mark, i64>,
+    /// [`MARK`].
+    mark: rusqlite::Statement<'connection>,
     /// [`ROWS_GONE`].
-    gone: rusqlite::Statement<'connection>,
+    rows_gone: rusqlite::Statement<'connection>,
+    /// [`DATA_GONE`].
+    data_gone: rusqlite::Statement<'connection>,
+    /// [`KEYS_HELD`].
+    keys_held: rusqlite::Statement<'connection>,
+    /// [`KEY_GONE`].
+    key_gone: rusqlite::Statement<'connection>,
+    /// [`GROUP_GONE`].
+    group_gone: rusqlite::Statement<'connection>,
+    /// [`MARKS_OF_GROUP`].
+    marks_of_group: rusqlite::Statement<'connection>,
     /// [`GROUP`].
     group: rusqlite::Statement<'connection>,
+    /// [`KEY`].
+    key: rusqlite::Statement<'connection>,
     /// [`ROW`].
     row: rusqlite::Statement<'connection>,
+    /// [`STREAM`].
+    stream: rusqlite::Statement<'connection>,
 }
 
 impl<'connection> Writing<'connection> {
@@ -411,32 +731,126 @@ impl<'connection> Writing<'connection> {
     fn new(connection: &'connection Connection) -> Result<Self, StoreError> {
         let prepare = |sql| connection.prepare(sql).map_err(StoreError::new);
         Ok(Self {
-            gone: prepare(ROWS_GONE)?,
+            connection,
+            numbers: BTreeMap::new(),
+            mark: prepare(MARK)?,
+            rows_gone: prepare(ROWS_GONE)?,
+            data_gone: prepare(DATA_GONE)?,
+            keys_held: prepare(KEYS_HELD)?,
+            key_gone: prepare(KEY_GONE)?,
+            group_gone: prepare(GROUP_GONE)?,
+            marks_of_group: prepare(MARKS_OF_GROUP)?,
             group: prepare(GROUP)?,
+            key: prepare(KEY)?,
             row: prepare(ROW)?,
+            stream: prepare(STREAM)?,
         })
     }
 
-    /// Writes one group under its mark, in place of what it held under that mark.
-    fn write(&mut self, folded: &crate::log::fold::Folded) -> Result<(), StoreError> {
-        let (mark, run) = (
-            folded.mark.as_bytes().as_slice(),
-            folded.group.run.as_bytes().as_slice(),
-        );
-        self.gone
+    /// The number of a mark, which a mark that no group was written under takes first.
+    fn number(&mut self, mark: &Mark) -> Result<i64, StoreError> {
+        if let Some(number) = self.numbers.get(mark) {
+            return Ok(*number);
+        }
+        self.mark
+            .execute([mark.as_bytes().as_slice()])
+            .map_err(StoreError::new)?;
+        let number = number_of(self.connection, mark)?
+            .ok_or_else(|| StoreError::new("a mark written has no number"))?;
+        self.numbers.insert(*mark, number);
+        Ok(number)
+    }
+
+    /// Removes the keys of a group under the number of a mark, as the row of the group lists them.
+    fn keys_gone(&mut self, mark: i64, run: &[u8]) -> Result<(), StoreError> {
+        let list: Option<String> = self
+            .keys_held
+            .query_row(params![mark, run], |row| row.get(0))
+            .optional()
+            .map_err(StoreError::new)?;
+        for key in listed(list.as_deref().unwrap_or("[]"))? {
+            self.key_gone
+                .execute(params![key, mark, run])
+                .map_err(StoreError::new)?;
+        }
+        Ok(())
+    }
+
+    /// Removes the rows, the stream and the keys of a group under the number of a mark, and
+    /// leaves its row.
+    fn clear(&mut self, mark: i64, run: &[u8]) -> Result<(), StoreError> {
+        for statement in [&mut self.rows_gone, &mut self.data_gone] {
+            statement
+                .execute(params![mark, run])
+                .map_err(StoreError::new)?;
+        }
+        self.keys_gone(mark, run)
+    }
+
+    /// Removes a group under the number of a mark: its rows, its stream, its keys and its row.
+    fn remove(&mut self, mark: i64, run: &[u8]) -> Result<(), StoreError> {
+        self.clear(mark, run)?;
+        self.group_gone
             .execute(params![mark, run])
             .map_err(StoreError::new)?;
+        Ok(())
+    }
+
+    /// Removes a group under each mark under which it is folded.
+    fn unfold(&mut self, run: &[u8]) -> Result<(), StoreError> {
+        let marks = self
+            .marks_of_group
+            .query_map([run], |row| row.get::<_, i64>(0))
+            .and_then(Iterator::collect::<Result<Vec<i64>, _>>)
+            .map_err(StoreError::new)?;
+        for mark in marks {
+            self.remove(mark, run)?;
+        }
+        Ok(())
+    }
+
+    /// Writes one group under its mark, in place of what it held under that mark: its row with the
+    /// list of its keys, each key, each row of an answer, and the stream of the data of those rows,
+    /// deflated, where one holds data.
+    fn write(&mut self, folded: &crate::log::fold::Folded) -> Result<(), StoreError> {
+        let (mark, run) = (
+            self.number(&folded.mark)?,
+            folded.group.run.as_bytes().as_slice(),
+        );
+        self.clear(mark, run)?;
+        let rows = folded.all_rows();
+        let keys: BTreeSet<&str> = (rows.iter())
+            .filter(|row| row.family == KEYS)
+            .map(|row| row.key.as_str())
+            .collect();
         self.group
             .execute(params![
                 mark,
                 run,
                 super::signed(folded.at.change().get())?,
-                i64::from(folded.at.check())
+                i64::from(folded.at.check()),
+                serde_json::to_string(&keys).map_err(StoreError::new)?,
             ])
             .map_err(StoreError::new)?;
-        for held in folded.all_rows() {
+        for key in keys {
+            self.key
+                .execute(params![key, mark, run])
+                .map_err(StoreError::new)?;
+        }
+        let mut stream = Vec::new();
+        let mut holds_data = false;
+        for held in rows.iter().filter(|row| row.family != KEYS) {
             let id = |bytes: Option<&[u8; 16]>| bytes.map(|bytes| bytes.to_vec());
             let (at, place) = held.place.key();
+            let lies = match &held.data {
+                Some(data) => {
+                    let start = count(stream.len())?;
+                    stream.extend_from_slice(data.as_bytes());
+                    Some((start, count(data.len())?))
+                }
+                None => None,
+            };
+            holds_data |= lies.is_some();
             self.row
                 .execute(params![
                     mark,
@@ -452,7 +866,8 @@ impl<'connection> Writing<'connection> {
                     id(held.node.as_ref().map(|id| id.as_bytes())),
                     held.name,
                     held.ended.map(Timestamp::unix_millis),
-                    held.data,
+                    lies.map(|(start, _)| start),
+                    lies.map(|(_, length)| length),
                 ])
                 .map_err(|error| {
                     StoreError::new(format!(
@@ -461,6 +876,16 @@ impl<'connection> Writing<'connection> {
                     ))
                 })?;
         }
+        if holds_data {
+            let size = count(stream.len())?;
+            let (form, data) = match deflated(&stream) {
+                Some(data) => (Form::Deflated, data),
+                None => (Form::Plain, stream),
+            };
+            self.stream
+                .execute(params![mark, run, form as i64, size, data])
+                .map_err(StoreError::new)?;
+        }
         Ok(())
     }
 
@@ -468,27 +893,60 @@ impl<'connection> Writing<'connection> {
     /// within them included: a measure of the rows that they read, which no clock gives.
     #[cfg(test)]
     fn steps(&self) -> i64 {
-        [&self.gone, &self.group, &self.row]
-            .into_iter()
-            .map(|statement| i64::from(statement.get_status(rusqlite::StatementStatus::VmStep)))
-            .sum()
+        [
+            &self.mark,
+            &self.rows_gone,
+            &self.data_gone,
+            &self.keys_held,
+            &self.key_gone,
+            &self.group_gone,
+            &self.marks_of_group,
+            &self.group,
+            &self.key,
+            &self.row,
+            &self.stream,
+        ]
+        .into_iter()
+        .map(|statement| i64::from(statement.get_status(rusqlite::StatementStatus::VmStep)))
+        .sum()
     }
 }
 
-/// The statements that remove a group under each mark under which it is folded, in order: its rows,
-/// then its row of each mark. The delete of its row has SQLite check that no row still names it,
-/// and both read the index of the rows of a group by the group and the mark (migration 0004), so
-/// neither walks the rows of other groups.
-const UNFOLD: [&str; 2] = [
-    ROWS_GONE_UNDER_EVERY_MARK,
-    "DELETE FROM folded_groups WHERE \"group\" = ?1",
-];
-
-/// The statements that remove a group under one mark, in order, as [`UNFOLD`].
-const UNFOLD_UNDER: [&str; 2] = [
-    ROWS_GONE,
-    "DELETE FROM folded_groups WHERE mark = ?1 AND \"group\" = ?2",
-];
+/// Deflates the stream of each group that is plain, as the SQL of migration 5 copies them, in
+/// turn by the row id of the streams, a bounded number at a time, and leaves plain a stream of more
+/// bytes than [`BOUND`]. The migration runs it after its SQL, in the transaction of the
+/// migration, before it sets the version of the file.
+pub(super) fn deflate_plain(connection: &Connection) -> Result<(), StoreError> {
+    let mut plain = connection
+        .prepare(
+            "SELECT rowid, data FROM folded_data WHERE rowid > ?1 AND form = 0 \
+             ORDER BY rowid LIMIT 256",
+        )
+        .map_err(StoreError::new)?;
+    let mut write = connection
+        .prepare("UPDATE folded_data SET form = ?2, data = ?3 WHERE rowid = ?1")
+        .map_err(StoreError::new)?;
+    let mut after = 0_i64;
+    loop {
+        let streams = plain
+            .query_map([after], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })
+            .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+            .map_err(StoreError::new)?;
+        let Some((last, _)) = streams.last() else {
+            return Ok(());
+        };
+        after = *last;
+        for (rowid, data) in streams {
+            if let Some(data) = deflated(&data) {
+                write
+                    .execute(params![rowid, Form::Deflated as i64, data])
+                    .map_err(StoreError::new)?;
+            }
+        }
+    }
+}
 
 impl FoldedWrite for SqliteStore {
     fn fold(&mut self, folded: &[crate::log::fold::Folded]) -> Result<(), StoreError> {
@@ -503,13 +961,10 @@ impl FoldedWrite for SqliteStore {
     fn unfold(&mut self, groups: &[RunId]) -> Result<(), StoreError> {
         self.unit(core::convert::identity, |connection, _| {
             savepoint(connection, "unfold", |connection| {
-                for run in groups {
-                    let run = run.as_bytes().as_slice();
-                    for sql in UNFOLD {
-                        connection.execute(sql, [run]).map_err(StoreError::new)?;
-                    }
-                }
-                Ok(())
+                let mut writing = Writing::new(connection)?;
+                groups
+                    .iter()
+                    .try_for_each(|run| writing.unfold(run.as_bytes().as_slice()))
             })
         })
     }
@@ -517,21 +972,19 @@ impl FoldedWrite for SqliteStore {
     fn unfold_under(&mut self, mark: &Mark, groups: &[RunId]) -> Result<(), StoreError> {
         self.unit(core::convert::identity, |connection, _| {
             savepoint(connection, "unfold", |connection| {
-                let mark = mark.as_bytes().as_slice();
-                for run in groups {
-                    let run = run.as_bytes().as_slice();
-                    for sql in UNFOLD_UNDER {
-                        connection
-                            .execute(sql, params![mark, run])
-                            .map_err(StoreError::new)?;
-                    }
-                }
-                Ok(())
+                let Some(mark) = number_of(connection, mark)? else {
+                    return Ok(());
+                };
+                let mut writing = Writing::new(connection)?;
+                groups
+                    .iter()
+                    .try_for_each(|run| writing.remove(mark, run.as_bytes().as_slice()))
             })
         })
     }
 
-    /// The drop deletes every row of the mark in one statement, whose journal grows with the log.
+    /// The drop removes the keys of each group of the mark, as its row lists them, and then every
+    /// row, stream and group of the mark in one statement each, whose journal grows with the log.
     /// Outside a job it runs in a group of its own with the temporary storage of SQLite at its
     /// default, a file, and sets it back in memory after, whether the drop is kept or not
     /// (`Temporary`). A setting that does not come back is the error of the call, though the
@@ -551,12 +1004,23 @@ impl FoldedWrite for SqliteStore {
         }
         let dropped = self.unit(core::convert::identity, |connection, _| {
             savepoint(connection, "unmark", |connection| {
-                let mark = mark.as_bytes().as_slice();
+                let Some(number) = number_of(connection, mark)? else {
+                    return Ok(());
+                };
+                let groups = all(connection, GROUPS_OF_MARK, [number], |row| {
+                    row.get::<_, Vec<u8>>(0).map_err(StoreError::new)
+                })?;
+                let mut writing = Writing::new(connection)?;
+                for group in &groups {
+                    writing.keys_gone(number, group)?;
+                }
                 for sql in [
                     "DELETE FROM folded_rows WHERE mark = ?1",
+                    "DELETE FROM folded_data WHERE mark = ?1",
                     "DELETE FROM folded_groups WHERE mark = ?1",
+                    "DELETE FROM folded_marks WHERE number = ?1",
                 ] {
-                    connection.execute(sql, [mark]).map_err(StoreError::new)?;
+                    connection.execute(sql, [number]).map_err(StoreError::new)?;
                 }
                 Ok(())
             })

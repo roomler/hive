@@ -41,10 +41,10 @@ use hive_core::clock::Clock;
 use hive_core::id::RunId;
 use hive_core::time::Timestamp;
 
-use super::{Followers, PAGE, Unequal};
+use super::{Followers, PAGE, Unequal, found_by};
 use crate::contract::{Entry, Position, ReadError, Reader, Scope, Store, StoreError, Stored};
 use crate::log::fold::{
-    FoldedAt, FoldedRead, FoldedWrite, Folding, Group, Key, Mark, Narrow, Order, Place, Row,
+    FoldedAt, FoldedRead, FoldedWrite, Folding, Group, Mark, Narrow, Order, Place, Row,
 };
 
 /// What a rebuild that folds as it goes did ([`Followers::rebuild_folded`]).
@@ -170,8 +170,9 @@ fn known(reader: &dyn Reader, rows: &FoldedAt) -> Result<bool, StoreError> {
 
 /// Whether the log holds an event of a run or of a session of a group after the change of its
 /// rows, which the rows do not hold. A position that the store no longer knows counts as one. The
-/// notice that an event left the group counts as none: where the rows held that event, they hold
-/// the key of its id, which the event finds where it came again, and the net takes the rows away.
+/// notice that an event left the group counts as none: where the rows held that event, the event
+/// that came again finds them by the run or the session at which the log held it before
+/// (`found_by`), and the net takes the rows away.
 fn follows(reader: &dyn Reader, group: &Group, rows: &FoldedAt) -> Result<bool, StoreError> {
     let from = Position::new(reader.store(), rows.change, rows.check);
     let runs = group.runs.iter().map(|run| Scope::Run(*run));
@@ -304,7 +305,7 @@ impl Followers {
                 if followers.holds(key) {
                     continue;
                 }
-                for found in pass.store.found(key)? {
+                for found in found_by(reader, &*pass.store, key, change)? {
                     if found.mark != *pass.mark {
                         continue;
                     }
@@ -403,7 +404,7 @@ impl Followers {
             };
             pass.unfold(&stale)?;
             let run = group.run;
-            let folded = self.folded_of(reader, group, *pass.mark, at, rows)?;
+            let folded = self.folded_of(group, *pass.mark, at, rows)?;
             if let Err(error) = pass.store.fold(core::slice::from_ref(&folded)) {
                 pass.failed.insert(run, error);
                 continue;
@@ -468,8 +469,7 @@ fn time_of(text: &str) -> Option<Timestamp> {
 /// the hub's clock, which is the latest time that a text appended states. Then it rebuilds a
 /// second set from the whole log, folding as it goes into the second store of `rows` at the time
 /// of the last fold, and compares the two: the projections, the groups folded under the mark with
-/// the keys of each, the groups that the key of each event of the log finds, and the rows of each
-/// family in the order of its list. The positions of the folds may differ, and are not compared.
+/// the keys of each, and the rows of each family in the order of its list. The positions of the folds may differ, and are not compared.
 pub fn refolded_as_followed<S: Store>(
     store: &mut S,
     rows: [&mut dyn FoldedWrite; 2],
@@ -524,7 +524,7 @@ pub fn refolded_as_followed<S: Store>(
     if !differs.is_empty() {
         return Err(Unequal::Projections(differs));
     }
-    match rows_differ(&reader, &*kept, &*rebuilt_rows, refolding).map_err(Unequal::Store)? {
+    match rows_differ(&*kept, &*rebuilt_rows, refolding).map_err(Unequal::Store)? {
         Some(differs) => Err(Unequal::Rows(differs)),
         None => Ok(()),
     }
@@ -545,7 +545,6 @@ fn every_row(rows: &dyn FoldedRead, mark: &Mark, family: &str) -> Result<Vec<Row
 
 /// The first difference between the rows kept up and those rebuilt, under the mark, or `None`.
 fn rows_differ(
-    reader: &dyn Reader,
     kept: &dyn FoldedRead,
     rebuilt: &dyn FoldedRead,
     refolding: &Refolding<'_>,
@@ -574,34 +573,6 @@ fn rows_differ(
             return Ok(Some(format!(
                 "the group of {run} is {one:?} kept up and {other:?} rebuilt"
             )));
-        }
-    }
-    let mut at: Option<Position> = None;
-    loop {
-        let page = reader
-            .read(&Scope::All, at.as_ref(), PAGE)
-            .map_err(|error| StoreError::new(format!("the log reads: {error}")))?;
-        for event in page.entries.iter().filter_map(Entry::event) {
-            let key = Key::Event(event.event.id());
-            let finds = |rows: &dyn FoldedRead| -> Result<Vec<RunId>, StoreError> {
-                Ok(rows
-                    .found(&key)?
-                    .into_iter()
-                    .filter(|found| found.mark == *mark)
-                    .map(|found| found.group)
-                    .collect())
-            };
-            let (one, other) = (finds(kept)?, finds(rebuilt)?);
-            if one != other {
-                return Ok(Some(format!(
-                    "the key of the event {} finds {one:?} kept up and {other:?} rebuilt",
-                    event.event.id()
-                )));
-            }
-        }
-        at = page.until.or(at);
-        if !page.more {
-            break;
         }
     }
     for family in refolding.families {

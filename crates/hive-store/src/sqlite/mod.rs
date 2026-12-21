@@ -121,8 +121,8 @@ use uuid::Uuid;
 
 use crate::blobs::Files;
 use crate::contract::{
-    Appended, BlobError, Blobs, Claim, Counts, Difference, Page, Passed, Position, ReadError,
-    Reader, Scope, Store, StoreError, StoreId, Stored, Writer,
+    Appended, BlobError, Blobs, Claim, Counts, Difference, Earlier, Page, Passed, Position,
+    ReadError, Reader, Scope, Store, StoreError, StoreId, Stored, Writer,
 };
 use local::{NotLocal, Roots};
 use rollup::{NotRolled, RollUp, RolledUp};
@@ -303,6 +303,9 @@ pub struct Migrated {
     pub to: u32,
     /// The copy of the file before the migrations.
     pub copy: PathBuf,
+    /// Whether the opening vacuumed the file after them, where they left a quarter of its pages
+    /// free or more (`vacuum_freed`).
+    pub vacuumed: bool,
 }
 
 /// What an opening read again, where the build that read the held events last read other kinds:
@@ -500,10 +503,12 @@ impl SqliteStore {
                     immediate(&connection, &file, |connection| {
                         migrate(connection, missing)
                     })?;
+                    let vacuumed = vacuum_freed(&connection);
                     Some(Migrated {
                         from,
                         to: last.version,
                         copy,
+                        vacuumed,
                     })
                 }
             }
@@ -1069,7 +1074,14 @@ fn immediate<T>(
 /// transaction of the opening, so a migration that fails leaves nothing of any.
 fn migrate(connection: &Connection, migrations: &[Migration]) -> Result<(), OpenError> {
     for migration in migrations {
-        connection.execute_batch(migration.sql).map_err(|error| {
+        let ran = connection
+            .execute_batch(migration.sql)
+            .map_err(|error| error.to_string())
+            .and_then(|()| match migration.then {
+                Some(then) => then(connection).map_err(|error| error.to_string()),
+                None => Ok(()),
+            });
+        ran.map_err(|error| {
             OpenError::Store(StoreError::new(format!(
                 "the migration {} ({}) did not run: {error}",
                 migration.version, migration.name
@@ -1083,6 +1095,28 @@ fn migrate(connection: &Connection, migrations: &[Migration]) -> Result<(), Open
     }
     point!(Migrated);
     Ok(())
+}
+
+/// Vacuums the file where the migrations that just ran left a quarter of its pages free or more,
+/// and gives whether it did. A migration that makes a table again, as migration 5 does with the
+/// folded rows, writes the new table beside the old one and drops the old one, whose pages go to
+/// the free list. The vacuum runs in the default temporary storage of the opening
+/// ([`Temporary`]): SQLite writes a copy of the file, about the size of the vacuumed file, into
+/// the temporary folder of the system (`%TEMP%` on Windows, `TMPDIR`, `/var/tmp` or `/tmp`
+/// elsewhere), not the home, and the pages that it writes back go through the journal. On a store
+/// of 84,000 folded groups in the form before migration 5, 2,100,000 rows in a file of 3,693 MB,
+/// the opening took 55 s with its copy, the migration and the vacuum, and left a file of 434 MB;
+/// the memory of SQLite peaked at 66 MB, and the disk held up to 8,856 MB at once: the file, the
+/// copy of 3,559 MB that the opening makes before any migration, a journal of 1,269 MB at the end,
+/// and up to 718 MB of temporary files. A vacuum that fails, as on a drive or a temporary folder
+/// that fills, leaves the file as the migrations left it, and the opening goes on: the free pages
+/// wait for later writes.
+fn vacuum_freed(connection: &Connection) -> bool {
+    let count = |pragma: &str| connection.query_row(pragma, [], |row| row.get::<_, i64>(0));
+    let (Ok(pages), Ok(free)) = (count("PRAGMA page_count"), count("PRAGMA freelist_count")) else {
+        return false;
+    };
+    free > 0 && free * 4 >= pages && connection.execute_batch("VACUUM").is_ok()
 }
 
 /// Copies the database into a new file, as it stands at one change (`VACUUM INTO`).
@@ -1608,6 +1642,10 @@ macro_rules! reader {
                 self.reading(|connection| read::ids_of(connection, scope, until))
             }
 
+            fn earlier(&self, id: Uuid, before: u64) -> Result<Vec<Earlier>, StoreError> {
+                self.reading(|connection| read::earlier(connection, id, before))
+            }
+
             fn get(&self, id: Uuid) -> Result<Option<Stored>, StoreError> {
                 let store = Reads::id(self);
                 self.reading(|connection| read::get(connection, store, id))
@@ -1821,8 +1859,89 @@ mod tests {
             version: schema::known() + 1,
             name: "later",
             sql,
+            then: None,
         });
         Box::leak(migrations.into_boxed_slice())
+    }
+
+    /// A file of 200 rows of 3,000 bytes, a page each, and its pages and free pages once the first
+    /// `freed` rows are deleted, one at a time: each delete leaves the page of its row free.
+    fn freed_file(home: &Home, name: &str, freed: i64) -> (Connection, i64, i64) {
+        let connection = Connection::open(home.folder().join(name)).expect("the file opens");
+        connection
+            .execute_batch(
+                "CREATE TABLE t (n INTEGER PRIMARY KEY, data BLOB NOT NULL); \
+                 WITH RECURSIVE n (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM n WHERE n < 200) \
+                 INSERT INTO t SELECT n, zeroblob(3000) FROM n;",
+            )
+            .expect("the rows are written");
+        for n in 1..=freed {
+            connection
+                .execute("DELETE FROM t WHERE n = ?1", [n])
+                .expect("a row goes");
+        }
+        let (pages, free) = pages_and_free(&connection);
+        (connection, pages, free)
+    }
+
+    /// The pages of a file and its free pages.
+    fn pages_and_free(connection: &Connection) -> (i64, i64) {
+        let count = |pragma: &str| {
+            connection
+                .query_row(pragma, [], |row| row.get::<_, i64>(0))
+                .expect("the pragma reads")
+        };
+        (count("PRAGMA page_count"), count("PRAGMA freelist_count"))
+    }
+
+    /// The opening vacuums a file where a quarter of its pages or more stand free, and no other:
+    /// of two files alike, the one with the fewest rows deleted that leave a quarter of its pages
+    /// free is vacuumed and holds no free page after, and the one with a row fewer deleted, more
+    /// than a fifth of its pages free, keeps them. A bound of a half, or of a twentieth, fails one
+    /// of the two.
+    #[test]
+    fn the_opening_vacuums_a_file_from_a_quarter_of_its_pages_free() {
+        let home = home("vacuum-quarter");
+        let (probe, mut pages, mut free) = freed_file(&home, "probe.db", 0);
+        assert_eq!(free, 0, "a file of no delete holds no free page");
+        let mut freed = 0;
+        while free * 4 < pages {
+            freed += 1;
+            probe
+                .execute("DELETE FROM t WHERE n = ?1", [freed])
+                .expect("a row goes");
+            (pages, free) = pages_and_free(&probe);
+        }
+        drop(probe);
+        let (above, pages, free) = freed_file(&home, "above.db", freed);
+        assert!(
+            free * 4 >= pages && free * 3 < pages,
+            "a quarter of the pages and less than a third stand free: {free} of {pages}"
+        );
+        assert!(
+            vacuum_freed(&above),
+            "the file of a quarter free is vacuumed"
+        );
+        assert_eq!(
+            pages_and_free(&above).1,
+            0,
+            "the vacuum leaves no free page"
+        );
+
+        let (below, pages, free) = freed_file(&home, "below.db", freed - 1);
+        assert!(
+            free * 4 < pages && free * 5 >= pages,
+            "less than a quarter of the pages and a fifth or more stand free: {free} of {pages}"
+        );
+        assert!(
+            !vacuum_freed(&below),
+            "the file of less than a quarter free is not vacuumed"
+        );
+        assert_eq!(
+            pages_and_free(&below),
+            (pages, free),
+            "the free pages stand"
+        );
     }
 
     #[test]
@@ -1860,7 +1979,10 @@ mod tests {
                 "changes",
                 "differences",
                 "events",
+                "folded_data",
                 "folded_groups",
+                "folded_keys",
+                "folded_marks",
                 "folded_rows",
                 "latest",
                 "moved",
@@ -2000,6 +2122,7 @@ mod tests {
                 from: known,
                 to: known + 1,
                 copy: copy.clone(),
+                vacuumed: false,
             })
         );
         opened.store.close().expect("the store closes");
@@ -2075,6 +2198,7 @@ mod tests {
                 from: known,
                 to: known + 1,
                 copy: copy.clone(),
+                vacuumed: false,
             })
         );
         opened.store.close().expect("the store closes");

@@ -558,28 +558,14 @@ impl Pair {
     }
 }
 
-/// How many rows of the keys of events the rows hold of a group.
+/// How many keys of events the rows hold of a group.
 fn event_keys(rows: &MemoryFolds, group: RunId) -> usize {
-    let all = NonZeroUsize::new(usize::MAX).expect("not zero");
-    let keys = rows
-        .page(
-            &mark("build-1"),
-            KEYS,
-            Order::OldestFirst,
-            None,
-            &Narrow::default(),
-            all,
-        )
-        .expect("the rows read");
+    let keys = (rows.group(group))
+        .expect("the rows read")
+        .map(|group| group.keys())
+        .unwrap_or_default();
     keys.iter()
-        .filter(|row| row.key.starts_with("event/"))
-        .filter(|row| {
-            let key = Key::parse(&row.key).expect("a key");
-            rows.found(&key)
-                .expect("the rows read")
-                .iter()
-                .any(|found| found.group == group)
-        })
+        .filter(|key| matches!(key, Key::Event(_)))
         .count()
 }
 
@@ -613,9 +599,9 @@ fn a_durable_agent_holds_no_more_on_the_fifty_sixth_day_than_on_the_second() {
             "every {gap} days: the run of the agent folds and comes back"
         );
         assert!(
-            event_keys(&pair.rows, run(1)) <= 1,
-            "every {gap} days: the rows of the run hold the key of its own event alone, never of \
-             the events of its parts: {FOLLOW}"
+            event_keys(&pair.rows, run(1)) == 0,
+            "every {gap} days: the rows of the run hold no key of an event, of its own or of its \
+             parts: {FOLLOW}"
         );
     }
 }
