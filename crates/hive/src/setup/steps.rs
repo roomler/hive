@@ -29,7 +29,7 @@ use super::guard::{self, Guarded};
 use super::harness::{self, Profile};
 use super::joins::pause;
 use super::layout::Layout;
-use super::path;
+use super::path::{self, Added};
 use super::record::{self, FileDone, HarnessDone, LogonDone, PathDone, Record};
 
 /// One step of setup or undo.
@@ -647,7 +647,7 @@ pub enum Done {
     /// The binary's step.
     Placed(Placed),
     /// The path's step.
-    Path(PathDone),
+    Path(Added),
     /// Windows: the binary is removed by a copy of this program once it ends (`super::remove`):
     /// the path of the copy.
     HandedOver(PathBuf),
@@ -778,8 +778,8 @@ fn note(record: &mut Record, step: &Step, done: &Done, undo: bool) {
                 }
             }
         }
-        (Step::AddPath { .. }, Done::Path(found)) => {
-            record.path = merged(&record.path, found);
+        (Step::AddPath { .. }, Done::Path(added)) => {
+            record.path = merged(&record.path, &added.done);
         }
         (Step::Child { words, .. }, _) => {
             let words: Vec<&str> = words.iter().filter_map(|word| word.to_str()).collect();
@@ -855,7 +855,7 @@ fn told(step: &Step, done: &Done, layout: &Layout, undo: bool) -> (State, String
                 format!("{} is this program: nothing is written", target.display()),
             ),
         },
-        (Step::AddPath { folder }, Done::Path(found)) => match found {
+        (Step::AddPath { folder }, Done::Path(added)) => match &added.done {
             PathDone::WasThere | PathDone::NotAsked => (
                 State::Skipped,
                 format!("{} is on the path already", folder.display()),
@@ -864,16 +864,33 @@ fn told(step: &Step, done: &Done, layout: &Layout, undo: bool) -> (State, String
                 "{} is added to the user's Path: a terminal started from now on finds hive",
                 folder.display()
             )),
+            PathDone::Files { files } if files.is_empty() => (
+                State::Skipped,
+                format!(
+                    "no start file of a shell can be written, and {} is not put on PATH: put it there by hand",
+                    folder.display()
+                ),
+            ),
             PathDone::Files { files } => {
                 let files: Vec<String> = files
                     .iter()
                     .map(|file| file.file.display().to_string())
                     .collect();
-                done_with(format!(
-                    "{} is put on PATH in {}: a shell started from now on finds hive",
-                    folder.display(),
-                    files.join(", ")
-                ))
+                let files = files.join(", ");
+                if added.wrote {
+                    done_with(format!(
+                        "{} is put on PATH in {files}: a shell started from now on finds hive",
+                        folder.display()
+                    ))
+                } else {
+                    (
+                        State::Skipped,
+                        format!(
+                            "{} is put on PATH in {files} already, and nothing is written: a shell started from now on finds hive",
+                            folder.display()
+                        ),
+                    )
+                }
             }
         },
         (Step::Child { words, .. }, _) => {
@@ -1310,11 +1327,14 @@ mod tests {
                 Step::PlaceBinary { target, .. } => Done::Placed(Placed::Written {
                     made: vec![target.parent().expect("a folder").to_path_buf()],
                 }),
-                Step::AddPath { .. } => Done::Path(PathDone::Files {
-                    files: vec![FileDone {
-                        file: self.home.join(".profile"),
-                        made: true,
-                    }],
+                Step::AddPath { .. } => Done::Path(Added {
+                    done: PathDone::Files {
+                        files: vec![FileDone {
+                            file: self.home.join(".profile"),
+                            made: true,
+                        }],
+                    },
+                    wrote: true,
                 }),
                 _ => Done::Nothing,
             })
@@ -1348,6 +1368,32 @@ mod tests {
             steps: Vec::new(),
             records: Vec::new(),
             fail,
+        }
+    }
+
+    #[test]
+    fn the_step_of_the_path_says_done_only_where_a_start_file_was_written() {
+        let home = Home::new("setup-steps-path").expect("a folder of the test");
+        let layout = found(&home).layout;
+        let step = Step::AddPath {
+            folder: layout.bin.clone(),
+        };
+        let file = FileDone {
+            file: home.folder().join(".profile"),
+            made: false,
+        };
+        for (files, wrote, state, part) in [
+            (vec![file.clone()], true, State::Done, ".profile: a shell"),
+            (vec![file], false, State::Skipped, "nothing is written"),
+            (Vec::new(), false, State::Skipped, "is not put on PATH"),
+        ] {
+            let done = Done::Path(Added {
+                done: PathDone::Files { files },
+                wrote,
+            });
+            let (is, says) = told(&step, &done, &layout, false);
+            assert_eq!(is, state, "{says}");
+            assert!(says.contains(part), "{part}: {says}");
         }
     }
 
