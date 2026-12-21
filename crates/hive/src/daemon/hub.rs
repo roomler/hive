@@ -152,6 +152,7 @@ use hive_api::server::read::{Made, Projected, Rows, Views, World};
 use hive_api::server::rows::Named;
 use hive_api::server::stream::{Next, Stream};
 use hive_api::server::{self, Answer, Answered, Asking, InstallationFacts, State};
+use hive_claude::sessions::Record;
 use hive_core::clock::{Clock, Entropy, draw};
 use hive_core::cost::{PriceTable, PriceTableFields};
 use hive_core::event::{Data, Event, EventFields, EventId, Source};
@@ -197,6 +198,7 @@ use super::live::{Ending, Growth, OwnReader, Place, Places, Watch};
 use super::open::{Opens, Outstanding, opens};
 use super::parts::Serve;
 use super::paths::{Own, installation_only};
+use super::quiet::{Look, QUIET_ENDS_MOST, Quiet};
 use super::router::{NoPolicies, Policies, Routed, Routing, Writing, decisions};
 use super::served::{
     Command, Decided, Flight, Found, Handing, Ledger, On, PartJob, Reply, Sent, Serving, Viewing,
@@ -206,7 +208,7 @@ use super::taken::Taken;
 use super::telemetry::{
     self, NotReceived, PART_RECORDS, Received, Receiver, Signal, TELEMETRY_MOST,
 };
-use super::watch::{HARNESS_PROCESS, Watched, harness_process};
+use super::watch::{HARNESS_PROCESS, Lost, Watched, harness_process};
 use super::{parts, ui};
 use crate::cli::hook::Dropped;
 use crate::scheduler::{self, Scheduler, Seams};
@@ -334,6 +336,16 @@ pub struct Hub<S: Store> {
     /// The process of the harness of each session that a hook named (`watch.rs`), which the jobs
     /// of the hooks and of the tick change on the thread of the keeper, in their order.
     watch: Arc<Mutex<Watched>>,
+    /// What the looks of the importer of transcripts found (`quiet.rs`), which the tick of the ends
+    /// reads for the sessions whose transcripts stay quiet.
+    quiet: Quiet,
+    /// The records of the live processes of each harness that the last look of its importer read
+    /// (`watch.rs`, The records), which the tick of the ends watches.
+    records: BTreeMap<String, Vec<Record>>,
+    /// The versions of the records of a shape that no tested release wrote, as the hub last said
+    /// them: it says them again where another version comes or one goes, and not where only the
+    /// count of the live processes of a version changes.
+    records_skipped: BTreeSet<String>,
     /// The inputs of hooks that the hub took, by their stamps (`taken.rs`), which the jobs of the
     /// hooks read and record on the thread of the keeper.
     taken: Arc<Mutex<Taken>>,
@@ -1269,6 +1281,9 @@ where
             places: Places::new(),
             growth: Growth::new(None),
             watch: Arc::new(Mutex::new(Watched::default())),
+            quiet: Quiet::default(),
+            records: BTreeMap::new(),
+            records_skipped: BTreeSet::new(),
             taken,
             ends: Arc::new(Mutex::new(Ends::in_memory())),
             hook_keys: given.hook_keys.unwrap_or_else(|| Arc::new(Keys::none())),
@@ -3066,9 +3081,14 @@ where
     /// watch still holds as gone, or under the process that the look found gone (`Watched::still`).
     /// It is `None` where the look found nothing to let go of or to end, or where the keeper takes
     /// no job now, and the next tick looks again; otherwise it is the wait for the job, which the
-    /// caller hands back to [`Hub::lost`]. A session that ended so is let go of at a later tick, as
-    /// one that ended.
+    /// caller hands back to [`Hub::lost`]. Once the keeper keeps the job, the watch lets go of each
+    /// session that it ended so (`Watched::ended`), and a later tick of one that ended otherwise;
+    /// a job that is not kept, as one that failed after an end, whose end the store then took
+    /// back, leaves each session in the watch as it found it, for the next tick. Before it looks,
+    /// it watches the process of each record of a live process that the last look of the importer
+    /// handed (`watch.rs`, The records).
     pub fn lose_gone(&mut self) -> Option<Waiting> {
+        self.watch_records();
         let looked = {
             let followers = self.projections();
             let tree = tree_of(&followers);
@@ -3081,7 +3101,11 @@ where
         let declarations = Arc::clone(&self.declarations);
         let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
         let (inbox, node) = (self.inbox(), self.installation.node);
-        let watch = Arc::clone(&self.watch);
+        let (watch, settled) = (Arc::clone(&self.watch), Arc::clone(&self.watch));
+        // The sessions that the job ended, as the watch held each, which the watch lets go of once
+        // the keeper keeps the job.
+        let ending: Arc<Mutex<Vec<Lost>>> = Arc::default();
+        let ended = Arc::clone(&ending);
         let job = move |writer: &mut S, view: Viewing<S>| {
             let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
             viewed.catch_up(writer, view)?;
@@ -3111,6 +3135,173 @@ where
                 ingest
                     .lost(session, &viewed.tree, writer, &around)
                     .map_err(not_taken)?;
+                // Once the job is kept, the watch lets go of it, and a record of the process that
+                // it ended under holds it no more: a later step that fails, or a group that does
+                // not commit, takes the end back from the store, and the watch keeps it for the
+                // next tick.
+                lock(&ending).extend(lock(&watch).ending(session));
+                // The tree of the writer takes the end before the next one, so that each reads it.
+                viewed.catch_up(writer, view)?;
+            }
+            // An end takes the cause of an item of its session away (`inbox.rs`).
+            inboxed(
+                inbox.as_ref(),
+                &mut viewed,
+                writer,
+                view,
+                (ingest, node),
+                &around,
+            )?;
+            Ok(Took::Lost)
+        };
+        let settle = move |kept: bool| {
+            if kept {
+                let mut watch = lock(&settled);
+                for lost in lock(&ended).drain(..) {
+                    watch.ended(lost);
+                }
+            }
+        };
+        self.hand_off_settled(job, settle, Durability::Synced).ok()
+    }
+
+    /// Brings the projections up to the ends of the sessions whose harness is gone that the tick
+    /// asked for, once their job is kept, and says why where it was not: the next tick asks again.
+    pub fn lost(&mut self, kept: Kept) {
+        match kept.0 {
+            Ok(_) => self.catch_up(),
+            Err(not) => self.diagnostics.say(format!(
+                "hive daemon: the sessions whose harness is gone were not ended, and the next tick tries again: {not}"
+            )),
+        }
+    }
+
+    /// Takes in what a look of the importer of transcripts found (`quiet.rs`).
+    pub fn looked(&mut self, mut look: Look) {
+        let read = std::mem::take(&mut look.records);
+        if !read.skipped.keys().eq(self.records_skipped.iter()) {
+            if !read.skipped.is_empty() {
+                let counts: Vec<String> = read
+                    .skipped
+                    .iter()
+                    .map(|(version, count)| format!("{count} of version {version}"))
+                    .collect();
+                self.diagnostics.say(format!(
+                    "hive daemon: records of live processes of {} that this node cannot judge, of a shape that no tested release wrote or whose time of the start of the process is of no form known on this system, are skipped, and their sessions end as quiet ones: {}",
+                    look.harness,
+                    counts.join(", ")
+                ));
+            }
+            self.records_skipped = read.skipped.into_keys().collect();
+        }
+        self.records.insert(look.harness.clone(), read.records);
+        self.quiet.take(look);
+    }
+
+    /// Watches the process of each record of a live process of a harness that the last look
+    /// handed, whose session the tree of the projections holds the start of and no end of, and
+    /// that Hive did not launch, unless the watch ended that session under that process before; and
+    /// lets go of each other session that the watch holds under that process (`watch.rs`, The
+    /// records). The tick of the ends does so before it looks at the watch.
+    fn watch_records(&self) {
+        if self.records.values().all(Vec::is_empty) {
+            return;
+        }
+        let followers = self.projections();
+        let tree = tree_of(&followers);
+        let now = self.clock.now();
+        let mut watch = lock(&self.watch);
+        for (harness, records) in &self.records {
+            let Ok(named) = harness.parse::<HarnessName>() else {
+                continue;
+            };
+            for record in records {
+                let session = tree
+                    .session_of(&named, &record.session)
+                    .map(|(_, _, session)| session);
+                // Its process runs the session that it names now, and no other.
+                watch.moved_on(record, session);
+                let Some(session) = session else {
+                    continue;
+                };
+                if done(tree, session) || tree.launched(session) {
+                    continue;
+                }
+                let written = record
+                    .updated_ms
+                    .and_then(|millis| Timestamp::from_unix_millis(millis).ok())
+                    .unwrap_or(now);
+                watch.watch_record(session, record, written);
+            }
+        }
+    }
+
+    /// Ends `lost` each session whose transcripts the looks of the importer found quiet for an
+    /// hour (`quiet.rs`), which the socket asks for on the tick of the ends (`listen.rs`): one that
+    /// the tree of the projections holds the start of and no end of, that the watch of the
+    /// harnesses does not hold, and that Hive did not launch, at most [`QUIET_ENDS_MOST`] of them,
+    /// and the next ticks the rest (`quiet.rs`, The end). It forgets each quiet session whose
+    /// end the tree holds, and keeps one whose start it does not hold yet. The job of the writer
+    /// reads the tree as the writer sees it and the watch again, after the jobs handed before it,
+    /// and ends through `Ingest::lost` each session that still has no end and that no hook moved
+    /// into the watch meanwhile, at the last time that the session showed life. It is `None` where
+    /// no session is to end or where the keeper takes no job now, and the next tick looks again;
+    /// otherwise it is the wait for the job, which the caller hands back to [`Hub::lost_quiet`].
+    pub fn lose_quiet(&mut self) -> Option<Waiting> {
+        let due = self.quiet.due();
+        if due.is_empty() {
+            return None;
+        }
+        let (lose, ended) = {
+            let followers = self.projections();
+            let tree = tree_of(&followers);
+            let watch = lock(&self.watch);
+            let mut lose = Vec::new();
+            let mut ended = Vec::new();
+            for (harness, id) in due {
+                let named = harness.parse::<HarnessName>().ok();
+                let reported = ExternalId::from_reported(&id).ok();
+                let Some((_, _, session)) = named
+                    .zip(reported)
+                    .and_then(|(named, reported)| tree.session_of(&named, &reported))
+                else {
+                    // No start of it yet: it waits for one.
+                    continue;
+                };
+                if done(tree, session) {
+                    ended.push((harness, id));
+                } else if lose.len() < QUIET_ENDS_MOST
+                    && !watch.holds(session)
+                    && !tree.launched(session)
+                {
+                    lose.push(session);
+                }
+            }
+            (lose, ended)
+        };
+        for (harness, id) in ended {
+            self.quiet.forget(&harness, &id);
+        }
+        if lose.is_empty() {
+            return None;
+        }
+        let taking = Taking::of(None, &self.clock, &self.entropy);
+        let declarations = Arc::clone(&self.declarations);
+        let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
+        let (inbox, node) = (self.inbox(), self.installation.node);
+        let watch = Arc::clone(&self.watch);
+        let job = move |writer: &mut S, view: Viewing<S>| {
+            let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
+            viewed.catch_up(writer, view)?;
+            let around = taking.around(declarations.as_ref());
+            for session in lose {
+                // A hook that named its process since the look moved it into the watch.
+                if lock(&watch).holds(session) {
+                    continue;
+                }
+                ingest
+                    .lost(session, &viewed.tree, writer, &around)
+                    .map_err(not_taken)?;
                 // The tree of the writer takes the end before the next one, so that each reads it.
                 viewed.catch_up(writer, view)?;
             }
@@ -3128,15 +3319,21 @@ where
         self.hand_off(job).ok()
     }
 
-    /// Brings the projections up to the ends of the sessions whose harness is gone that the tick
-    /// asked for, once their job is kept, and says why where it was not: the next tick asks again.
-    pub fn lost(&mut self, kept: Kept) {
+    /// Brings the projections up to the ends of the quiet sessions that the tick asked for, once
+    /// their job is kept, and says why where it was not: the next tick asks again.
+    pub fn lost_quiet(&mut self, kept: Kept) {
         match kept.0 {
             Ok(_) => self.catch_up(),
             Err(not) => self.diagnostics.say(format!(
-                "hive daemon: the sessions whose harness is gone were not ended, and the next tick tries again: {not}"
+                "hive daemon: the sessions whose transcripts stay quiet were not ended, and the next tick tries again: {not}"
             )),
         }
+    }
+
+    /// What the looks of the importer found, as the hub keeps it.
+    #[cfg(test)]
+    pub(crate) fn quiet(&mut self) -> &mut Quiet {
+        &mut self.quiet
     }
 
     /// Opens the scheduler of a daemon that opened at `opened`, with the jobs that `jobs.toml` in
@@ -6795,8 +6992,16 @@ mod tests {
 
         impl OnSqlite {
             fn new(word: &str, clock: &Arc<SimulatedClock>) -> Self {
+                Self::drawing(word, clock, Arc::new(SeededEntropy::new(7)))
+            }
+
+            /// [`OnSqlite::new`], whose ids `entropy` draws.
+            fn drawing(
+                word: &str,
+                clock: &Arc<SimulatedClock>,
+                entropy: Arc<dyn hive_core::clock::Entropy>,
+            ) -> Self {
                 let home = TestHome::new(word).expect("a home of the test");
-                let entropy = Arc::new(SeededEntropy::new(7));
                 let made = || draw(clock.as_ref(), entropy.as_ref()).expect("seeded entropy draws");
                 let (node, person, unfiled) = (
                     made().id(NodeId::new),
@@ -6848,12 +7053,22 @@ mod tests {
 
             /// What the hub serves for a hook of Claude Code posted now.
             fn post(&mut self, hook: &str) -> Served {
+                self.post_with(hook, &[])
+            }
+
+            /// What the hub serves for a hook of Claude Code posted now with the headers `more`.
+            fn post_with(&mut self, hook: &str, more: &[(&str, &str)]) -> Served {
                 let host = host();
+                let mut headers = vec![
+                    ("Host", host.as_str()),
+                    ("Authorization", self.bearer.as_str()),
+                ];
+                headers.extend_from_slice(more);
                 self.hub.serve(&Request {
                     method: "POST",
                     path: "/hooks/claude-code",
                     query: "",
-                    headers: &[("Host", &host), ("Authorization", &self.bearer)],
+                    headers: &headers,
                     body: hook.as_bytes(),
                 })
             }
@@ -8678,6 +8893,107 @@ mod tests {
             clock.advance(Duration::from_millis(CLOSE_AFTER_MS).expect("a duration"));
             clock.advance(seconds(30));
             assert!(hub.close_runs().is_none(), "and the tick closes nothing");
+        }
+
+        /// A source of randomness of a test that gives as many draws as `left` says, and nothing
+        /// after them, as the system's may fail at any draw.
+        struct Rationed {
+            seeded: SeededEntropy,
+            left: Arc<AtomicUsize>,
+        }
+
+        impl hive_core::clock::Entropy for Rationed {
+            fn draw(&self) -> Result<[u8; RANDOM_BYTES], hive_core::clock::NoEntropy> {
+                self.left
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        left.checked_sub(1)
+                    })
+                    .map_err(|_| hive_core::clock::NoEntropy)?;
+                hive_core::clock::Entropy::draw(&self.seeded)
+            }
+        }
+
+        /// The processes of the harnesses of a test: each runs until `gone` is set, and then none
+        /// does.
+        struct Harnesses(Arc<std::sync::atomic::AtomicBool>);
+
+        impl crate::daemon::watch::Processes for Harnesses {
+            fn process(&self, id: u32) -> crate::daemon::sources::Seen {
+                use crate::daemon::sources::{Process, Seen as Said};
+                if self.0.load(Ordering::SeqCst) {
+                    Said::Gone
+                } else {
+                    Said::Runs(Process { id, made: 1 })
+                }
+            }
+        }
+
+        /// A tick of the ends that finds two sessions whose harness is gone, and whose job ends the
+        /// first and then fails at the draw of the id of the end of the second, writes nothing: the
+        /// store on SQLite rolls the job back. The watch holds both sessions as the job found them,
+        /// and the next tick ends each `lost`, once (`watch.rs`, The tick).
+        #[test]
+        fn a_tick_whose_job_failed_after_an_end_leaves_both_sessions_to_the_next_tick() {
+            let clock = Arc::new(SimulatedClock::new(start()));
+            let left = Arc::new(AtomicUsize::new(usize::MAX));
+            let entropy = Rationed {
+                seeded: SeededEntropy::new(7),
+                left: Arc::clone(&left),
+            };
+            let mut on = OnSqlite::drawing("lost-rolled-back", &clock, Arc::new(entropy));
+            let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            on.hub.watch_with(Arc::new(Harnesses(Arc::clone(&gone))));
+            for (session, process) in [("one", "41"), ("two", "42")] {
+                let named = [(crate::daemon::watch::HARNESS_PROCESS, process)];
+                let Served::Waits(waiting) = on.post_with(&session_start(session), &named) else {
+                    panic!("the hook goes to the writer");
+                };
+                assert_eq!(on.hub.answer_kept(waiting.kept_now()).status, 200);
+            }
+            assert_eq!(on.hub.watched().len(), 2, "each under its process");
+            let tick = |on: &mut OnSqlite| {
+                if let Some(waiting) = on.hub.lose_gone() {
+                    let kept = waiting.kept_now();
+                    on.hub.lost(kept);
+                }
+            };
+            let lost = |on: &OnSqlite| -> Vec<String> {
+                texts(&on.hub)
+                    .iter()
+                    .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+                    .filter(|event| event["kind"] == "session.ended")
+                    .map(|event| event["session"].to_string())
+                    .collect()
+            };
+            gone.store(true, Ordering::SeqCst);
+            tick(&mut on);
+            assert_eq!(
+                lost(&on),
+                Vec::<String>::new(),
+                "the first tick ends nothing"
+            );
+            // The job draws the id of the end of the first, and the draw for the second fails.
+            left.store(1, Ordering::SeqCst);
+            tick(&mut on);
+            assert_eq!(
+                lost(&on),
+                Vec::<String>::new(),
+                "the store rolled the end of the first back"
+            );
+            assert_eq!(
+                on.hub.watched().len(),
+                2,
+                "and the watch holds both as the job found them"
+            );
+            left.store(usize::MAX, Ordering::SeqCst);
+            tick(&mut on);
+            let ended = lost(&on);
+            assert_eq!(ended.len(), 2, "the next tick ends both: {ended:?}");
+            assert_ne!(ended[0], ended[1], "each once");
+            tick(&mut on);
+            assert_eq!(lost(&on), ended, "and no more");
+            assert!(on.hub.watched().is_empty(), "nor watches them");
+            on.close();
         }
     }
 

@@ -58,6 +58,27 @@
 //! took 16 to 53 s from its first part to its last, with 107 to 193 passes among its parts, where
 //! each part asked, and 8 to 11 s, with one pass between its two ticks, where each tick asks.
 //!
+//! # The looks
+//!
+//! After each tick, the part tells the hub what the tick found ([`Write::looked`]): the sessions in
+//! whose transcripts the tick read on, the transcripts of their workers among them, by the progress
+//! that the importer holds of each transcript before the tick and after it, and whether the tick
+//! looked at every transcript: a whole look. A look is whole where the keeper refused none of its
+//! parts, the importer said nothing that went wrong at the tick, the list of folders read, and each
+//! listed folder that is there opens, passes the judgement of a listed folder and lists its names,
+//! as the walk of the importer asks of it. The importer says a trouble once until it goes right, so
+//! the part asks the list and each listed folder itself after each tick, and a list or a folder
+//! that stays unreadable or refused keeps every look from being whole for as long as it does. A
+//! folder that is not there holds no transcript, and a look is whole without it. The part keeps the
+//! answers of the looks over the accounts that its judgements make for the ticks of a minute, as
+//! the importer keeps its own (`crate::import::folders::Looks`). The first tick
+//! after a start finds every transcript whose progress the log holds for the first time. So the hub
+//! sees which sessions the import alone keeps alive, and ends `lost` one whose transcripts stay
+//! quiet for an hour (`quiet.rs`). With the look go the records of the live processes of Claude
+//! Code of this node in each profile whose folder of projects is on the list of the importer, where
+//! setup puts it, which the part reads after the tick, on its own thread: the hub watches the
+//! process of each (`watch.rs`, The records).
+//!
 //! # The stop
 //!
 //! The daemon stops the importer before the store stops. The stop wakes its thread, and the keeper
@@ -69,14 +90,17 @@
 //! twice. The stop waits for the thread no longer than the grace of the stop of the daemon
 //! ([`With::grace`]): a thread that has not ended by then is said, and the stop goes on without it.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use hive_adapter::Observed;
+use hive_claude::sessions;
 use hive_core::clock::Clock;
 use hive_core::event::import::Progressed;
 use hive_core::event::{Data, ReadEvent, Source};
@@ -86,11 +110,14 @@ use tokio::sync::oneshot;
 
 use super::diagnostics::Diagnostics;
 use super::parts::{Part, With};
+use super::quiet::Look;
 #[cfg(doc)]
 use super::served::QUIET;
 use super::served::{Flight, Handing, Write};
 use super::sources::Deadline;
+use crate::import::handle::Handle;
 use crate::import::importer::{self, Importer, Keep, Progressing};
+use crate::import::{folders, progress};
 
 /// The entries of one page of the read of the log at the start.
 const PAGE: NonZeroUsize = NonZeroUsize::MIN.saturating_add(4095);
@@ -154,6 +181,12 @@ impl Part for Import {
             stopping: Arc::clone(&stopping),
             clock: Arc::clone(with.clock),
             handed: false,
+            refused: false,
+            known: BTreeMap::new(),
+            home: with.home.to_owned(),
+            names: node_names(),
+            looks: folders::Looks::default(),
+            ticks: 0,
         };
         let home = with.home.to_owned();
         let diagnostics = with.diagnostics.clone();
@@ -243,16 +276,128 @@ fn run(
     }
 }
 
-/// One tick of `importer` through `keeper`, and then one ask for a pass of the writer of shadow
-/// mode where the tick handed a part of lines that was kept (the module doc, The pass of shadow
-/// mode).
+/// One tick of `importer` through `keeper`, then what it found told to the hub (the module doc,
+/// The looks), and then one ask for a pass of the writer of shadow mode where the tick handed a
+/// part of lines that was kept (the module doc, The pass of shadow mode).
 fn tick(importer: &mut Importer, keeper: &mut Keeper) -> importer::Ticked {
     keeper.handed = false;
+    keeper.refused = false;
+    let began = keeper.clock.now();
     let ticked = importer.tick(keeper);
+    let ended = keeper.clock.now();
+    let listed = folders::listed(&keeper.home, hive_claude::adapter::HARNESS);
+    // The answers of the looks over the accounts hold for the ticks of a minute.
+    if keeper.ticks.is_multiple_of(importer::PROGRESS_TICKS) {
+        keeper.looks.forget();
+    }
+    keeper.ticks = keeper.ticks.saturating_add(1);
+    let whole = !keeper.refused
+        && ticked.said.is_empty()
+        && listed
+            .as_ref()
+            .is_ok_and(|listed| listed.iter().all(|folder| opens(folder, &keeper.looks)));
+    let look = Look {
+        harness: hive_claude::adapter::HARNESS.to_owned(),
+        grown: grown(&mut keeper.known, importer.progressed()),
+        began,
+        ended,
+        whole,
+        records: listed
+            .map(|listed| records(&listed, &keeper.names))
+            .unwrap_or_default(),
+    };
+    keeper.writer.looked(look);
     if std::mem::take(&mut keeper.handed) {
         keeper.writer.ask_shadow();
     }
     ticked
+}
+
+/// Whether the walk of the importer looks into the listed folder `folder` (the module doc, The
+/// looks): where it is there, it opens as a listed folder, passes the judgement of a listed
+/// folder by its handle and by its way, and its names read, as `walk::listed` asks of it before it
+/// walks under it, with the looks over the accounts of `looks`. A folder that is not there holds
+/// no transcript to look at.
+fn opens(folder: &Path, looks: &folders::Looks) -> bool {
+    use crate::import::walk::Judge as _;
+
+    let handle = match Handle::listed(folder) {
+        Ok(handle) => handle,
+        Err(error) => return error.kind() == io::ErrorKind::NotFound,
+    };
+    handle.judge_listed(looks).is_ok() && looks.way(folder).is_ok() && handle.names().is_ok()
+}
+
+/// The records of the live processes of this node of Claude Code in the profiles whose folder of
+/// projects is among the folders `listed` on the list of the importer (`crate::import::folders`),
+/// where setup puts it (the module doc, The looks): the reader gives only the records whose domain
+/// names this system and one of `names`, and passes over and counts a record of a process of
+/// another machine (`watch.rs`, The records).
+fn records(listed: &[PathBuf], names: &[String]) -> sessions::Read {
+    let mut read = sessions::Read::default();
+    let mut profiles: Vec<&Path> = listed
+        .iter()
+        .filter_map(|folder| sessions::profile_of(folder))
+        .collect();
+    profiles.sort();
+    profiles.dedup();
+    for profile in profiles {
+        let found = sessions::read(profile, names);
+        read.records.extend(found.records);
+        read.elsewhere = read.elsewhere.saturating_add(found.elsewhere);
+        for (version, count) in found.skipped {
+            let all = read.skipped.entry(version).or_default();
+            *all = all.saturating_add(count);
+        }
+        read.unread = read.unread.saturating_add(found.unread);
+    }
+    read
+}
+
+/// The names that the system gives this node, as the selftest finds them
+/// (`crate::selftest::names`): the domain of a record of a process of this node names one of them.
+fn node_names() -> Vec<String> {
+    let vars: BTreeMap<String, std::ffi::OsString> = std::env::vars_os()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value)))
+        .collect();
+    crate::selftest::names::nodes(&vars, crate::selftest::names::hosts())
+}
+
+/// Where the import of one transcript stands, as a look compares it: the bytes read, and how far
+/// a line longer than a part was scanned.
+type Mark = (u64, Option<u64>);
+
+/// The harness's ids of the sessions whose transcripts moved since `known`, each one that
+/// `known` does not hold among them, the transcripts of workers, `<session>.<worker>`, counted for
+/// their sessions; `known` takes where each stands now, and the key of a transcript that it does
+/// not hold yet.
+fn grown(
+    known: &mut BTreeMap<String, Mark>,
+    progressed: &progress::Progressed,
+) -> BTreeSet<String> {
+    let mut grown = BTreeSet::new();
+    for (key, progress) in &progressed.0 {
+        let followed = &progress.followed;
+        let mark = (followed.read, followed.scanned.as_ref().map(|scan| scan.to));
+        let moved = match known.get_mut(key) {
+            Some(was) if *was == mark => false,
+            Some(was) => {
+                *was = mark;
+                true
+            }
+            None => {
+                known.insert(key.clone(), mark);
+                true
+            }
+        };
+        if moved {
+            let session = key
+                .split_once('.')
+                .map_or(key.as_str(), |(session, _)| session);
+            grown.insert(session.to_owned());
+        }
+    }
+    grown
 }
 
 /// Whether the thread of the importer ended within `grace`, on the timer of the daemon's sources:
@@ -296,6 +441,22 @@ struct Keeper {
     /// Whether it handed a part of lines that was kept since the last ask for a pass of the writer
     /// of shadow mode (the module doc, The pass of shadow mode).
     handed: bool,
+    /// Whether it refused a part, or the writer did, since the tick began: the look of the tick is
+    /// not whole (the module doc, The looks).
+    refused: bool,
+    /// Where the import of each transcript stood at the end of the last tick, by its key.
+    known: BTreeMap<String, Mark>,
+    /// The home of the daemon, whose list of folders names the profiles whose records of live
+    /// processes the looks read.
+    home: PathBuf,
+    /// The names of this node, which the domain of a record of a process of this node names.
+    names: Vec<String>,
+    /// The answers of the looks over the accounts that the judgements of the listed folders made,
+    /// which it forgets every [`PROGRESS_TICKS`](importer::PROGRESS_TICKS) ticks, as the importer
+    /// forgets its own (the module doc, The looks).
+    looks: folders::Looks,
+    /// The ticks so far.
+    ticks: u64,
 }
 
 impl Keep for Keeper {
@@ -312,6 +473,7 @@ impl Keep for Keeper {
             // The jobs of the hub come first (the module doc, The pace).
             self.give_way();
             if self.stopping.load(Ordering::SeqCst) {
+                self.refused = true;
                 return Err(io::Error::other("the daemon stops"));
             }
         }
@@ -323,10 +485,10 @@ impl Keep for Keeper {
             adding: Box::new(move |observed| progressed(progress(observed))),
         };
         let lines = !part.bytes.is_empty();
-        let observed = self
-            .writer
-            .hand(handing)
-            .map_err(|not| io::Error::other(not.to_string()))?;
+        let observed = self.writer.hand(handing).map_err(|not| {
+            self.refused = true;
+            io::Error::other(not.to_string())
+        })?;
         self.handed |= lines;
         Ok(observed)
     }

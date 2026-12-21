@@ -233,7 +233,10 @@
 //! session, after a tick found it gone, to another process that is gone as well, as the late first
 //! hook of another process of the harness that ended too, so that the two ticks after that hook end
 //! it: the third tick that finds it gone, where the hook comes after the first. A session that the
-//! hub does not watch stays as it is until an end of it comes. The hub also forgets the takes of
+//! hub does not watch, that Hive did not launch and whose transcripts the importer follows ends
+//! `lost` on the same tick once the looks of the importer found them quiet for an hour
+//! (`Hub::lose_quiet`, `quiet.rs`); any other stays as it is until an end of it comes. Each end
+//! `lost` is at the last sign of life of its session. The hub also forgets the takes of
 //! hooks that cannot come again and the inputs of the ends of turns of the sessions that ended
 //! (`Hub::forget_takes`, `taken.rs` and `ends.rs`, How long).
 //!
@@ -2414,7 +2417,8 @@ async fn drain_on_the_tick(tick: mpsc::SyncSender<()>, every: Duration) {
 
 /// The tick of the ends: every [`CLOSE_EVERY`], the hub rebuilds its projections apart where they
 /// do not follow the log or price by another table than the registry gave last (`Hub::refold`),
-/// closes the runs that are due, ends the sessions whose harness is gone, and then writes what
+/// closes the runs that are due, ends the sessions whose harness is gone and those whose
+/// transcripts stay quiet, and then writes what
 /// falls due in the inbox where its setting is on (`Hub::fall_due`), and the job of each is waited
 /// for outside its lock, and then forgets the takes that are due (the module doc, The serving). It
 /// runs until the runtime of the serving ends.
@@ -2433,6 +2437,10 @@ async fn close_on_the_tick(hub: Arc<Mutex<Hub<SqliteStore>>>) {
         if let Some(Some(waiting)) = on_the_hub(&hub, Hub::lose_gone).await {
             let kept = waiting.kept().await;
             let _ = on_the_hub(&hub, move |hub| hub.lost(kept)).await;
+        }
+        if let Some(Some(waiting)) = on_the_hub(&hub, Hub::lose_quiet).await {
+            let kept = waiting.kept().await;
+            let _ = on_the_hub(&hub, move |hub| hub.lost_quiet(kept)).await;
         }
         if let Some(Some(waiting)) = on_the_hub(&hub, Hub::fall_due).await {
             let kept = waiting.kept().await;
