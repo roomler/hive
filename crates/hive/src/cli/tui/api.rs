@@ -7,6 +7,11 @@
 //!
 //! Only a connection that is not made says that no daemon runs. A read or a write that runs out
 //! of its wait says that the daemon does not answer (`not_answered`).
+//!
+//! Every action of the cockpit is a command of the API, so a call of an extension whose method is
+//! `POST` goes as one ([`Client::command`]): under an id of its own in the header
+//! `Hive-Command`, and sent once more under the same id where the connection broke before an
+//! answer.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -17,7 +22,7 @@ use hive_api::contract::error::Problem;
 use hive_tui::extend::Ask;
 use hive_tui::load::{Api, Asked};
 
-use crate::cli::client::{Answered, CONNECT_MOST, Client, NotTheDaemon};
+use crate::cli::client::{Answered, CONNECT_MOST, Client, Commanded, NotTheDaemon};
 use crate::daemon::home::{NotOwn, read_api_file};
 
 /// How long a request waits for its answer.
@@ -41,31 +46,64 @@ impl Asker {
         }
     }
 
-    /// Makes a call that an extension asked for.
+    /// Makes a call that an extension asked for: a `POST` as a command, and a call of another
+    /// method as a plain request.
     pub fn call(&mut self, ask: &Ask) -> Result<(), Asked> {
-        self.ask(ask.method, &ask.target, &ask.body).map(|_| ())
+        if ask.method == "POST" {
+            self.command(&ask.target, &ask.body)
+        } else {
+            self.ask(ask.method, &ask.target, &ask.body).map(|_| ())
+        }
     }
 
-    /// Asks one request of the daemon, and gives the body of an answer of `2xx`. The client is
-    /// found where there is none, and dropped after every failure but a refusal of another status
-    /// than `401`, so the next request reads `api.json` again.
+    /// Sends the command `body` to `target`, which is done where the daemon took it (`202`). A
+    /// conflict, a refusal and every other answer read as those of a request.
+    fn command(&mut self, target: &str, body: &[u8]) -> Result<(), Asked> {
+        self.with_client(|client, wait| match client.command(target, body, wait)? {
+            Commanded::Accepted(_) => Ok(Ok(())),
+            Commanded::Conflict(problem) => Ok(Err(refusal(409, problem))),
+            Commanded::Refused(problem) => Ok(Err(refusal(422, problem))),
+            Commanded::Other(Answered { status, .. }) if (200..300).contains(&status) => Ok(Err(
+                Asked::Broken(format!("its answer of {status} to a command does not read")),
+            )),
+            Commanded::Other(Answered { status, body }) => Ok(Err(refused(status, &body))),
+        })
+    }
+
+    /// Asks one request of the daemon, and gives the body of an answer of `2xx`.
     fn ask(&mut self, method: &str, target: &str, body: &[u8]) -> Result<Vec<u8>, Asked> {
+        self.with_client(|client, wait| {
+            let Answered { status, body } = client.ask(method, target, body, wait)?;
+            Ok(if (200..300).contains(&status) {
+                Ok(body)
+            } else {
+                Err(refused(status, &body))
+            })
+        })
+    }
+
+    /// Asks through the client of the home. The client is found where there is none, and dropped
+    /// after every failure but a refusal of another status than `401`, so the next request reads
+    /// `api.json` again.
+    fn with_client<T>(
+        &mut self,
+        asks: impl FnOnce(&Client, Duration) -> io::Result<Result<T, Asked>>,
+    ) -> Result<T, Asked> {
         let client = match self.client.take() {
             Some(client) => client,
             None => Client::find(&self.home).map_err(|error| not_found(&error))?,
         };
-        let asked = match client.ask(method, target, body, self.wait) {
-            Ok(Answered { status, body }) if (200..300).contains(&status) => {
-                self.client = Some(client);
-                return Ok(body);
-            }
-            Ok(Answered { status, body }) => refused(status, &body),
-            Err(error) => not_answered(&error, &self.home, self.wait),
+        let answered = asks(&client, self.wait)
+            .unwrap_or_else(|error| Err(not_answered(&error, &self.home, self.wait)));
+        let keeps = match &answered {
+            Ok(_) => true,
+            Err(Asked::Refused { status, .. }) => *status != 401,
+            Err(_) => false,
         };
-        if matches!(asked, Asked::Refused { status, .. } if status != 401) {
+        if keeps {
             self.client = Some(client);
         }
-        Err(asked)
+        answered
     }
 }
 
@@ -132,10 +170,21 @@ fn does_not_answer(wait: Duration) -> Asked {
 
 /// The refusal of an answer of this status, with the message of its problem where it has one.
 fn refused(status: u16, body: &[u8]) -> Asked {
-    let title = serde_json::from_slice::<Problem>(body)
-        .map(|problem| problem.message)
-        .unwrap_or_else(|_| format!("an answer of {status}"));
-    Asked::Refused { status, title }
+    match serde_json::from_slice::<Problem>(body) {
+        Ok(problem) => refusal(status, problem),
+        Err(_) => Asked::Refused {
+            status,
+            title: format!("an answer of {status}"),
+        },
+    }
+}
+
+/// The refusal of this status with the message of its problem.
+fn refusal(status: u16, problem: Problem) -> Asked {
+    Asked::Refused {
+        status,
+        title: problem.message,
+    }
 }
 
 /// The sentence for a failure, as `hive tree` writes it.
@@ -156,11 +205,13 @@ pub fn sentence(asked: &Asked, home: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read as _, Write as _};
     use std::net::TcpListener;
     use std::sync::mpsc;
 
+    use hive_api::contract::command::{COMMAND, command_id};
     use hive_api::contract::door::{ApiFile, Token};
-    use hive_api::contract::proof::ProofKey;
+    use hive_api::contract::proof::{NONCE, Nonce, PROOF, ProofKey};
     use hive_testkit::runner::home::Home;
 
     use super::*;
@@ -175,6 +226,145 @@ mod tests {
             proof: ProofKey::from_bytes([8; 32]),
         };
         write_api_file(home, &file).expect("api.json is written");
+    }
+
+    /// A daemon of a test on a port of its own, which the `api.json` of `home` names: it reads one
+    /// request whole for each of `answers`, sends its first line, its header [`COMMAND`] and its
+    /// body, and answers it with that status and body and the proof of its nonce. `{command}` in a
+    /// body stands for the id of the command that it read.
+    fn answers(
+        home: &Path,
+        answers: Vec<(u16, &'static str)>,
+    ) -> mpsc::Receiver<(String, Option<String>, String)> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+        names(home, listener.local_addr().expect("an address").port());
+        let (heard, hears) = mpsc::channel();
+        std::thread::spawn(move || {
+            for (status, body) in answers {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(WAIT));
+                let mut head = Vec::new();
+                let mut byte = [0; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let field = |name: &str| {
+                    head.split("\r\n")
+                        .filter_map(|line| line.split_once(": "))
+                        .find(|(field, _)| field.eq_ignore_ascii_case(name))
+                        .map(|(_, value)| value.to_owned())
+                };
+                let length = field("Content-Length")
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(0);
+                let mut sent = vec![0; length];
+                let _ = stream.read_exact(&mut sent);
+                let command = field(COMMAND);
+                let body = body.replace("{command}", command.as_deref().unwrap_or_default());
+                let proof = field(NONCE)
+                    .and_then(|nonce| Nonce::read(&nonce))
+                    .map(|nonce| ProofKey::from_bytes([8; 32]).prove(&nonce))
+                    .unwrap_or_default();
+                let _ = heard.send((
+                    head.lines().next().unwrap_or_default().to_owned(),
+                    command,
+                    String::from_utf8_lossy(&sent).into_owned(),
+                ));
+                let answer = format!(
+                    "HTTP/1.1 {status} X\r\n{PROOF}: {proof}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes());
+            }
+        });
+        hears
+    }
+
+    /// The body of a `202` of [`answers`].
+    const TAKEN: &str = r#"{"command":"{command}","event":"019af463-8f9b-7007-8203-040506070809","cursor":"m1.ab.9"}"#;
+
+    /// The body of a refusal of [`answers`].
+    const NO: &str = r#"{"error":"command_refused","message":"No","parameter":null,"cursor":null}"#;
+
+    /// A call of an extension.
+    fn an_ask(method: &'static str) -> Ask {
+        Ask {
+            method,
+            target: "/v1/invented/one/stop".to_owned(),
+            body: b"{}".to_vec(),
+        }
+    }
+
+    #[test]
+    fn a_post_of_an_extension_goes_as_a_command_under_an_id_of_its_own() {
+        let home = Home::new("tui-api-command").expect("a home");
+        let hears = answers(home.folder(), vec![(202, TAKEN), (202, TAKEN)]);
+        let mut asker = Asker::new(home.folder());
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            assert_eq!(asker.call(&an_ask("POST")), Ok(()));
+            let (line, command, body) = hears.recv_timeout(WAIT).expect("the daemon heard it");
+            assert_eq!(line, "POST /v1/invented/one/stop HTTP/1.1");
+            assert_eq!(body, "{}");
+            let id = command.expect("a command carries its id");
+            assert!(command_id(&id).is_some(), "{id:?} is no id of a command");
+            ids.push(id);
+        }
+        assert_ne!(ids[0], ids[1], "two commands share an id");
+    }
+
+    #[test]
+    fn a_command_that_the_daemon_did_not_take_reads_as_its_refusal() {
+        let home = Home::new("tui-api-refused").expect("a home");
+        let _hears = answers(
+            home.folder(),
+            vec![
+                (409, NO),
+                (422, NO),
+                (501, NO),
+                (404, "none"),
+                (202, "none"),
+            ],
+        );
+        let mut asker = Asker::new(home.folder());
+        for (status, title) in [
+            (409, "No"),
+            (422, "No"),
+            (501, "No"),
+            (404, "an answer of 404"),
+        ] {
+            assert_eq!(
+                asker.call(&an_ask("POST")),
+                Err(Asked::Refused {
+                    status,
+                    title: title.to_owned()
+                })
+            );
+            assert!(asker.client.is_some(), "{status} keeps the client");
+        }
+        let unread = asker
+            .call(&an_ask("POST"))
+            .expect_err("a 202 of no command");
+        assert_eq!(
+            sentence(&unread, home.folder()),
+            "The daemon did not answer: its answer of 202 to a command does not read."
+        );
+    }
+
+    #[test]
+    fn a_call_of_another_method_goes_as_a_plain_request() {
+        let home = Home::new("tui-api-plain").expect("a home");
+        let hears = answers(home.folder(), vec![(204, ""), (200, "{}")]);
+        let mut asker = Asker::new(home.folder());
+        for method in ["PUT", "DELETE"] {
+            assert_eq!(asker.call(&an_ask(method)), Ok(()));
+            let (line, command, _) = hears.recv_timeout(WAIT).expect("the daemon heard it");
+            assert_eq!(line, format!("{method} /v1/invented/one/stop HTTP/1.1"));
+            assert_eq!(command, None, "{method} carries no id of a command");
+        }
     }
 
     #[test]
