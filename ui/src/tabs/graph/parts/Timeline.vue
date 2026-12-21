@@ -1,7 +1,8 @@
 <!-- The timeline of the sessions of one agent (`../model/inside.ts`): a drawing for the eye alone,
 one bar for each session with the cause of the rotation that started it and a mark at each
 compaction, and beside it a table of the generations and a list of the compactions, which say the
-same to a reader and hold the figures. -->
+same to a reader and hold the figures. The class of a live bar is `bar-live`, since the theme's
+`.live` is the status line of the shell. -->
 <script setup lang="ts">
 import type { Timeline } from "../model/inside.ts";
 import { generationTitle } from "../model/strip.ts";
@@ -21,7 +22,7 @@ defineProps<{ timeline: Timeline; name: string; hosted: boolean }>();
           v-for="bar in timeline.bars"
           :key="bar.session"
           class="bar"
-          :class="{ live: bar.live, rotated: bar.rotation !== null }"
+          :class="{ 'bar-live': bar.live, rotated: bar.rotation !== null }"
           :style="{ left: `${bar.left}%`, width: `${bar.width}%` }"
           :title="generationTitle(bar.generation, bar.rotation)"
           >{{ bar.generation }}</span

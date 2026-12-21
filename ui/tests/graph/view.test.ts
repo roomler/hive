@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { anchorOf, fit, keep, layoutWidth, offered, step, type View, wheelZoom, type Zoom, ZOOMS } from "../../src/tabs/graph/canvas/view.ts";
+import { anchorOf, fit, keep, layoutWidth, offered, scrolled, step, type View, wheelZoom, type Zoom, ZOOMS } from "../../src/tabs/graph/canvas/view.ts";
 import { type Drawing, layout } from "../../src/tabs/graph/layout/layout.ts";
 import { CARD_WIDTH_LEAST, MARGIN } from "../../src/tabs/graph/layout/sizes.ts";
 import { type CardTree, shown, treeOf } from "../../src/tabs/graph/model/tree.ts";
@@ -139,4 +139,22 @@ test("a drawing that lacks the anchor keeps the scroll, and a scroll is never le
   const view: View = { zoom: 1, top: last.y };
   assert.equal(keep(view, was, layout(forty, all(forty), 400), last.id, 1).top >= 0, true);
   assert.equal(keep({ zoom: 1, top: 0 }, was, layout(forty, all(forty), 1440), "r1", 0.5).top, 0);
+});
+
+test("a canvas that rounds its scroll moves the anchor by less than a pixel over any number of zooms", () => {
+  let was = layout(forty, all(forty), 1440);
+  let view: View = { zoom: 1, top: 1501 };
+  const anchor = anchorOf(was, view, 600, null)!;
+  const where = onScreen(was, view, anchor);
+  for (let turn = 0; turn < 12; turn += 1)
+    for (const zoom of [1.25, 1.5, 1.25, 1] as const) {
+      const is = layout(forty, all(forty), layoutWidth(1440, zoom));
+      const next = keep(view, was, is, anchor, zoom);
+      const shows = Math.floor(next.top);
+      assert.ok(Math.abs(onScreen(is, { zoom, top: shows }, anchor) - where) < 1, `turn ${turn} at ${zoom}`);
+      // The event of the scroll says the rounded scroll once more.
+      view = { zoom, top: scrolled(scrolled(next.top, shows), shows) };
+      was = is;
+    }
+  assert.equal(scrolled(700.5, 640), 640, "a scroll of the person, or the end of the canvas, is what the canvas says");
 });

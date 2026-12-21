@@ -1,7 +1,8 @@
 <!-- The strip of the generations of an agent (`../model/strip.ts`): a bar for the eye, hidden from a
 reader, of one segment per generation as wide as its share, the live one marked by its weight, and
 beside it the same in words, which a reader hears. A segment says its generation and the cause of
-its rotation in its title. -->
+its rotation in its title. The class of the live one is `segment-live`, since the theme's `.live` is
+the status line of the shell, whose padding and least height would widen and raise the segment. -->
 <script setup lang="ts">
 import { generationTitle, type Strip } from "../model/strip.ts";
 
@@ -15,7 +16,7 @@ defineProps<{ strip: Strip }>();
         v-for="segment in strip.segments"
         :key="segment.generation"
         class="segment"
-        :class="{ live: segment.live }"
+        :class="{ 'segment-live': segment.live }"
         :style="{ flexGrow: segment.share }"
         :title="generationTitle(`g${segment.generation}`, segment.rotation)"
       ></span>
@@ -44,7 +45,7 @@ defineProps<{ strip: Strip }>();
   min-inline-size: 1px;
   background: var(--muted);
 }
-.segment.live {
+.segment-live {
   background: var(--text);
 }
 .said {

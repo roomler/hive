@@ -27,9 +27,10 @@ ep-7 after 10789
         - article:
           - paragraph:
             - button "#1 coordinator"
-          - paragraph: own session hive-fake opus-5.5 laptop
+          - paragraph: hive-fake opus-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 11%
-          - paragraph: running tasks 0/1
+          - paragraph: running tasks 0/1 own session
           - paragraph: 12h25m model 5h12m
           - paragraph: tools 5h12m waiting 2h00m
           - paragraph: 664 req $70.42
@@ -39,9 +40,10 @@ ep-7 after 10789
         - article:
           - paragraph:
             - button "#2 render-1"
-          - paragraph: own session hive-fake opus-5.5 laptop
+          - paragraph: hive-fake opus-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 8%
-          - paragraph: done
+          - paragraph: done own session
           - paragraph: 41m model 16m
           - paragraph: tools 24m waiting <1m
           - paragraph: 118 req $9.84
@@ -49,9 +51,10 @@ ep-7 after 10789
         - article:
           - paragraph:
             - button "#3 pilot-review"
-          - paragraph: own session hive-fake opus-5.5 laptop
+          - paragraph: hive-fake opus-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 7%
-          - paragraph: done
+          - paragraph: done own session
           - paragraph: 16m model 7m
           - paragraph: tools 8m waiting <1m
           - paragraph: 119 req $8.41
@@ -59,9 +62,10 @@ ep-7 after 10789
         - article:
           - paragraph:
             - button "#4 render-2"
-          - paragraph: own session hive-fake opus-5.5 laptop
+          - paragraph: hive-fake opus-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 8%
-          - paragraph: done
+          - paragraph: done own session
           - paragraph: 41m model 16m
           - paragraph: tools 24m waiting <1m
           - paragraph: 118 req $9.84
@@ -69,9 +73,10 @@ ep-7 after 10789
         - article:
           - paragraph:
             - button "#5 render-3"
-          - paragraph: own session hive-fake opus-5.5 laptop
+          - paragraph: hive-fake opus-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 8%
-          - paragraph: done
+          - paragraph: done own session
           - paragraph: 41m model 16m
           - paragraph: tools 24m waiting <1m
           - paragraph: 118 req $9.84
@@ -79,9 +84,10 @@ ep-7 after 10789
         - article:
           - paragraph:
             - button "#6 render-4"
-          - paragraph: own session hive-fake opus-5.5 laptop
+          - paragraph: hive-fake opus-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 8%
-          - paragraph: done tasks 1/1
+          - paragraph: done tasks 1/1 own session
           - paragraph: 41m model 16m
           - paragraph: tools 24m waiting <1m
           - paragraph: 119 req $9.92
@@ -89,9 +95,10 @@ ep-7 after 10789
         - article:
           - paragraph:
             - button "#7 reader-4"
-          - paragraph: own session hive-fake opus-5.5 laptop
+          - paragraph: hive-fake opus-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 9%
-          - paragraph: done tasks 1/1
+          - paragraph: done tasks 1/1 own session
           - paragraph: 21m model 7m
           - paragraph: tools 13m waiting <1m
           - paragraph: 53 req $4.82
@@ -99,9 +106,10 @@ ep-7 after 10789
         - article:
           - paragraph:
             - button "#8 reader-3"
-          - paragraph: own session hive-fake opus-5.5 laptop
+          - paragraph: hive-fake opus-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 9%
-          - paragraph: done
+          - paragraph: done own session
           - paragraph: 21m model 7m
           - paragraph: tools 13m waiting <1m
           - paragraph: 54 req $4.91
@@ -109,9 +117,10 @@ ep-7 after 10789
         - article:
           - paragraph:
             - button "#9 reader-1"
-          - paragraph: own session hive-fake opus-5.5 laptop
+          - paragraph: hive-fake opus-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 9%
-          - paragraph: done
+          - paragraph: done own session
           - paragraph: 21m model 7m
           - paragraph: tools 13m waiting <1m
           - paragraph: 54 req $4.91
@@ -119,9 +128,10 @@ ep-7 after 10789
         - article:
           - paragraph:
             - button "#10 reader-2"
-          - paragraph: own session hive-fake opus-5.5 laptop
+          - paragraph: hive-fake opus-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 9%
-          - paragraph: done
+          - paragraph: done own session
           - paragraph: 21m model 7m
           - paragraph: tools 13m waiting <1m
           - paragraph: 54 req $4.91
@@ -129,10 +139,11 @@ ep-7 after 10789
         - article:
           - paragraph:
             - button "#11 finish"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g10 ctx 7%
           - paragraph: g10 of 10, 9 rotations
-          - paragraph: done tasks 1/1
+          - paragraph: done tasks 1/1 own session
           - paragraph: 2h41m model 1h14m
           - paragraph: tools 1h26m waiting <1m
           - paragraph: 626 req $28.13
@@ -140,9 +151,10 @@ ep-7 after 10789
         - article:
           - paragraph:
             - button "#12 texts"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 11%
-          - paragraph: done
+          - paragraph: done own session
           - paragraph: 14m model 5m
           - paragraph: tools 8m waiting <1m
           - paragraph: 47 req $2.98
@@ -150,10 +162,11 @@ ep-7 after 10789
         - article:
           - paragraph:
             - button "#13 thumbnail"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g2 ctx 6%
           - paragraph: g2 of 2, 1 rotation
-          - paragraph: done tasks 1/1
+          - paragraph: done tasks 1/1 own session
           - paragraph: 26m model 11m
           - paragraph: tools 14m waiting <1m
           - paragraph: 122 req $4.78
@@ -161,10 +174,11 @@ ep-7 after 10789
         - article:
           - paragraph:
             - button "#14 second-pass"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g3 ctx 8%
           - paragraph: g3 of 3, 2 rotations
-          - paragraph: done tasks 1/1
+          - paragraph: done tasks 1/1 own session
           - paragraph: 44m model 19m
           - paragraph: tools 24m waiting <1m
           - paragraph: 170 req $7.89
@@ -172,10 +186,11 @@ ep-7 after 10789
         - article:
           - paragraph:
             - button "#15 voice"
-          - paragraph: own session hive-fake opus-5.5 laptop
+          - paragraph: hive-fake opus-5.5
+          - paragraph: laptop
           - paragraph: g6 ctx 8%
           - paragraph: g6 of 6, 5 rotations
-          - paragraph: done tasks 1/1
+          - paragraph: done tasks 1/1 own session
           - paragraph: 2h22m model 1h05m
           - paragraph: tools 1h16m waiting <1m
           - paragraph: 393 req $32.53
@@ -183,10 +198,11 @@ ep-7 after 10789
         - article:
           - paragraph:
             - button "#16 reshoot"
-          - paragraph: own session hive-fake opus-5.5 laptop
+          - paragraph: hive-fake opus-5.5
+          - paragraph: laptop
           - paragraph: g3 ctx 7%
           - paragraph: g3 of 3, 2 rotations
-          - paragraph: done tasks 1/1
+          - paragraph: done tasks 1/1 own session
           - paragraph: 52m model 24m
           - paragraph: tools 27m waiting <1m
           - paragraph: 220 req $14.74
@@ -221,9 +237,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#1 coordinator"
-          - paragraph: own session hive-fake opus-5.5 laptop
+          - paragraph: hive-fake opus-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 8%
-          - paragraph: running
+          - paragraph: running own session
           - paragraph: 4h03m model 1h52m
           - paragraph: tools 1h37m waiting 33m
           - paragraph: 120 req $12.70
@@ -233,9 +250,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#2 survey"
-          - paragraph: own session hive-fake haiku-5.5 laptop
+          - paragraph: hive-fake haiku-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 24%
-          - paragraph: done
+          - paragraph: done own session
           - paragraph: 25m model 12m
           - paragraph: tools 12m waiting <1m
           - paragraph: 20 req $0.22
@@ -243,9 +261,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#3 lead-legend"
-          - paragraph: own session hive-fake opus-5.5 laptop
+          - paragraph: hive-fake opus-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 7%
-          - paragraph: done
+          - paragraph: done own session
           - paragraph: 1h10m model 18m
           - paragraph: tools 11m waiting 40m
           - paragraph: 25 req $2.32
@@ -255,9 +274,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#9 lead-tiles"
-          - paragraph: own session hive-fake opus-5.5 laptop
+          - paragraph: hive-fake opus-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 8%
-          - paragraph: running
+          - paragraph: running own session
           - paragraph: 3h33m model 1h42m
           - paragraph: tools 1h17m waiting 33m
           - paragraph: 40 req $3.90
@@ -267,9 +287,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#10 tile-1"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 6%
-          - paragraph: done
+          - paragraph: done own session
           - paragraph: 50m model 27m
           - paragraph: tools 22m waiting <1m
           - paragraph: 12 req $0.54
@@ -277,9 +298,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#11 tile-2"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 6%
-          - paragraph: done
+          - paragraph: done own session
           - paragraph: 50m model 27m
           - paragraph: tools 22m waiting <1m
           - paragraph: 12 req $0.54
@@ -287,9 +309,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#12 tile-3"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 6%
-          - paragraph: done
+          - paragraph: done own session
           - paragraph: 50m model 27m
           - paragraph: tools 22m waiting <1m
           - paragraph: 12 req $0.54
@@ -297,9 +320,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#13 tile-4"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 6%
-          - paragraph: done
+          - paragraph: done own session
           - paragraph: 50m model 27m
           - paragraph: tools 22m waiting <1m
           - paragraph: 12 req $0.54
@@ -307,9 +331,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#14 tile-5"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 6%
-          - paragraph: done
+          - paragraph: done own session
           - paragraph: 50m model 27m
           - paragraph: tools 22m waiting <1m
           - paragraph: 12 req $0.54
@@ -317,9 +342,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#15 tile-6"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 6%
-          - paragraph: done
+          - paragraph: done own session
           - paragraph: 50m model 27m
           - paragraph: tools 22m waiting <1m
           - paragraph: 12 req $0.54
@@ -327,9 +353,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#16 tile-7"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 6%
-          - paragraph: done
+          - paragraph: done own session
           - paragraph: 50m model 27m
           - paragraph: tools 22m waiting <1m
           - paragraph: 12 req $0.54
@@ -337,9 +364,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#17 tile-8"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 6%
-          - paragraph: done
+          - paragraph: done own session
           - paragraph: 50m model 27m
           - paragraph: tools 22m waiting <1m
           - paragraph: 12 req $0.54
@@ -347,9 +375,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#18 lead-fonts"
-          - paragraph: own session hive-fake opus-5.5 laptop
+          - paragraph: hive-fake opus-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 8%
-          - paragraph: running
+          - paragraph: running own session
           - paragraph: 3h28m model 1h48m
           - paragraph: tools 1h21m waiting 18m
           - paragraph: 40 req $3.90
@@ -359,10 +388,11 @@ forty after 2481
         - article:
           - paragraph:
             - button "#19 glyphs"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g10 ctx 6%
           - paragraph: g10 of 10, 9 rotations
-          - paragraph: running
+          - paragraph: running own session
           - paragraph: 3h13m model 1h21m
           - paragraph: tools 1h04m waiting 47m
           - paragraph: 100 req $5.49
@@ -370,9 +400,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#20 font-1"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 6%
-          - paragraph: running
+          - paragraph: running own session
           - paragraph: 3h13m model 1h16m
           - paragraph: tools 1h03m waiting 53m
           - paragraph: 12 req $0.54
@@ -380,9 +411,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#21 font-2"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 6%
-          - paragraph: running
+          - paragraph: running own session
           - paragraph: 2h58m model 1h16m
           - paragraph: tools 1h03m waiting 38m
           - paragraph: 12 req $0.54
@@ -390,9 +422,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#22 font-3"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 6%
-          - paragraph: running
+          - paragraph: running own session
           - paragraph: 2h43m model 1h16m
           - paragraph: tools 1h03m waiting 23m
           - paragraph: 12 req $0.54
@@ -400,9 +433,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#23 font-4"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 6%
-          - paragraph: running
+          - paragraph: running own session
           - paragraph: 2h28m model 1h16m
           - paragraph: tools 1h03m waiting 8m
           - paragraph: 12 req $0.54
@@ -410,9 +444,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#24 font-5"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 6%
-          - paragraph: running
+          - paragraph: running own session
           - paragraph: 2h13m model 1h16m
           - paragraph: tools 1h03m waiting <1m
           - paragraph: 12 req $0.54
@@ -420,9 +455,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#25 lead-roads"
-          - paragraph: own session hive-fake opus-5.5 laptop
+          - paragraph: hive-fake opus-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 8%
-          - paragraph: running
+          - paragraph: running own session
           - paragraph: 3h23m model 1h42m
           - paragraph: tools 1h17m waiting 23m
           - paragraph: 40 req $3.90
@@ -432,9 +468,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#26 road-1"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 6%
-          - paragraph: running
+          - paragraph: running own session
           - paragraph: 3h08m model 1h05m
           - paragraph: tools 54m waiting 1h08m
           - paragraph: 12 req $0.54
@@ -442,9 +479,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#27 road-2"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 6%
-          - paragraph: running
+          - paragraph: running own session
           - paragraph: 2h58m model 1h05m
           - paragraph: tools 54m waiting 58m
           - paragraph: 12 req $0.54
@@ -452,9 +490,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#28 road-3"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 6%
-          - paragraph: running
+          - paragraph: running own session
           - paragraph: 2h48m model 1h05m
           - paragraph: tools 54m waiting 48m
           - paragraph: 12 req $0.54
@@ -462,9 +501,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#29 road-4"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 6%
-          - paragraph: running
+          - paragraph: running own session
           - paragraph: 2h38m model 1h05m
           - paragraph: tools 54m waiting 38m
           - paragraph: 12 req $0.54
@@ -472,9 +512,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#30 road-5"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 6%
-          - paragraph: running
+          - paragraph: running own session
           - paragraph: 2h28m model 1h05m
           - paragraph: tools 54m waiting 28m
           - paragraph: 12 req $0.54
@@ -482,9 +523,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#31 road-6"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 6%
-          - paragraph: running
+          - paragraph: running own session
           - paragraph: 2h18m model 1h05m
           - paragraph: tools 54m waiting 18m
           - paragraph: 12 req $0.54
@@ -492,9 +534,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#32 road-7"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 6%
-          - paragraph: running
+          - paragraph: running own session
           - paragraph: 2h08m model 1h05m
           - paragraph: tools 54m waiting 8m
           - paragraph: 12 req $0.54
@@ -502,9 +545,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#33 lead-labels"
-          - paragraph: own session hive-fake opus-5.5 laptop
+          - paragraph: hive-fake opus-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 8%
-          - paragraph: running
+          - paragraph: running own session
           - paragraph: 3h18m model 1h45m
           - paragraph: tools 1h19m waiting 13m
           - paragraph: 40 req $3.90
@@ -514,9 +558,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#34 label-1"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 6%
-          - paragraph: running
+          - paragraph: running own session
           - paragraph: 3h03m model 1h05m
           - paragraph: tools 54m waiting 1h03m
           - paragraph: 12 req $0.54
@@ -524,9 +569,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#35 label-2"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 6%
-          - paragraph: running
+          - paragraph: running own session
           - paragraph: 2h53m model 1h05m
           - paragraph: tools 54m waiting 53m
           - paragraph: 12 req $0.54
@@ -534,9 +580,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#36 label-3"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 6%
-          - paragraph: running
+          - paragraph: running own session
           - paragraph: 2h43m model 1h05m
           - paragraph: tools 54m waiting 43m
           - paragraph: 12 req $0.54
@@ -544,9 +591,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#37 label-4"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 6%
-          - paragraph: running
+          - paragraph: running own session
           - paragraph: 2h33m model 1h05m
           - paragraph: tools 54m waiting 33m
           - paragraph: 12 req $0.54
@@ -554,9 +602,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#38 label-5"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 6%
-          - paragraph: running
+          - paragraph: running own session
           - paragraph: 2h23m model 1h05m
           - paragraph: tools 54m waiting 23m
           - paragraph: 12 req $0.54
@@ -564,9 +613,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#39 label-6"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 6%
-          - paragraph: running
+          - paragraph: running own session
           - paragraph: 2h13m model 1h05m
           - paragraph: tools 54m waiting 13m
           - paragraph: 12 req $0.54
@@ -574,9 +624,10 @@ forty after 2481
         - article:
           - paragraph:
             - button "#40 review"
-          - paragraph: own session hive-fake sonnet-5.5 laptop
+          - paragraph: hive-fake sonnet-5.5
+          - paragraph: laptop
           - paragraph: g1 ctx 6%
-          - paragraph: running
+          - paragraph: running own session
           - paragraph: 1h03m model 30m
           - paragraph: tools 30m waiting 3m
           - paragraph: 30 req $1.41

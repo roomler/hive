@@ -165,8 +165,41 @@ function at(screen: Screen, id: string): number {
   return card.at;
 }
 
-test("every card of the sample runs at every checkpoint says what the API gives", async () => {
+/** The segments of every strip of the page: how many there are and how many are live, and each that
+ * is not as wide as its share of the bar, less the gaps between the segments, or not as high as the
+ * bar, or that is drawn outside it. A rule of another part of the page that matches a segment
+ * changes its size, and the words of the card stay as they are. */
+interface Strips {
+  segments: number;
+  live: number;
+  off: string[];
+}
+
+const STRIPS = `(() => {
+  const found = { segments: 0, live: 0, off: [] };
+  for (const bar of document.querySelectorAll(".canvas .card .strip .bar")) {
+    const box = bar.getBoundingClientRect();
+    const segments = [...bar.querySelectorAll(".segment")];
+    const share = (one) => Number(getComputedStyle(one).flexGrow);
+    const whole = segments.reduce((sum, one) => sum + share(one), 0);
+    const room = box.width - (segments.length - 1) * parseFloat(getComputedStyle(bar).columnGap);
+    for (const one of segments) {
+      const rect = one.getBoundingClientRect();
+      const live = one.classList.contains("segment-live");
+      found.segments += 1;
+      if (live) found.live += 1;
+      const width = (room * share(one)) / whole;
+      if (Math.abs(rect.width - width) > 0.5 || Math.abs(rect.height - box.height) > 0.1 || Math.abs(rect.top - box.top) > 0.1) {
+        found.off.push(bar.closest(".card").dataset.card + (live ? " live '" : " '") + one.title + "' is " + rect.width.toFixed(1) + " by " + rect.height.toFixed(1) + ", not " + width.toFixed(1) + " by " + box.height.toFixed(1));
+      }
+    }
+  }
+  return found;
+})()`;
+
+test("every card of the sample runs at every checkpoint says what the API gives, and each segment of a strip is as wide as its share and as high as its bar", async () => {
   for (const sample of SAMPLES) {
+    let live = 0;
     await within(sample.log, async (running, browser, tabs) => {
       const tab = await tabOf(running, browser, tabs);
       let opened = false;
@@ -176,6 +209,9 @@ test("every card of the sample runs at every checkpoint says what the API gives"
         else await open(running, tab, sample.run);
         opened = true;
         const expected = await shows(tab, running, sample.run);
+        const strips = await tab.run<Strips>(STRIPS);
+        assert.deepEqual(strips.off, [], `the strips of ${sample.log} after ${after}`);
+        live += strips.live;
         if (PICTURES !== null && expected.most !== null) {
           await tab.click(`.canvas [data-card="${expected.most}"] .top .name`);
           await tab.waitAddress(address(sample.run, expected.most));
@@ -184,6 +220,7 @@ test("every card of the sample runs at every checkpoint says what the API gives"
         }
       }
     });
+    assert.ok(live > 0, `a strip of ${sample.log} holds a live segment at a checkpoint`);
   }
 });
 

@@ -1,313 +1,420 @@
-<svg xmlns="http&#58;//www&#46;w3&#46;org/2000/svg" width="1440" height="3664" viewBox="0 0 1440 3664" font-family="sans-serif" font-size="12">
-<rect width="1440" height="3664" fill="#fff"/>
-<polyline fill="none" stroke="#888" points="76,864 76,988 88,988 76,988 76,1220 88,1220"/>
-<polyline fill="none" stroke="#888" points="76,1560 76,1684 88,1684 76,1684 76,1916 88,1916"/>
-<polyline fill="none" stroke="#888" points="76,2256 76,2380 88,2380 76,2380 76,2612 88,2612"/>
-<polyline fill="none" stroke="#888" points="76,2952 76,3076 88,3076 76,3076 76,3308 88,3308"/>
-<polyline fill="none" stroke="#888" points="52,400 52,524 64,524 52,524 52,756 64,756 52,756 52,1452 64,1452 52,1452 52,2148 64,2148 52,2148 52,2844 64,2844 52,2844 52,3540 64,3540"/>
-<polyline fill="none" stroke="#888" points="28,168 28,292 40,292"/>
+<svg xmlns="http&#58;//www&#46;w3&#46;org/2000/svg" width="1440" height="3934" viewBox="0 0 1440 3934" font-family="sans-serif" font-size="12">
+<rect width="1440" height="3934" fill="#fff"/>
+<polyline fill="none" stroke="#888" points="76,918 76,1051 88,1051 76,1051 76,1301 88,1301"/>
+<polyline fill="none" stroke="#888" points="76,1668 76,1801 88,1801 76,1801 76,2051 88,2051"/>
+<polyline fill="none" stroke="#888" points="76,2418 76,2551 88,2551 76,2551 76,2801 88,2801"/>
+<polyline fill="none" stroke="#888" points="76,3168 76,3301 88,3301 76,3301 76,3551 88,3551"/>
+<polyline fill="none" stroke="#888" points="52,418 52,551 64,551 52,551 52,801 64,801 52,801 52,1551 64,1551 52,1551 52,2301 64,2301 52,2301 52,3051 64,3051 52,3051 52,3801 64,3801"/>
+<polyline fill="none" stroke="#888" points="28,168 28,301 40,301"/>
 <g transform="translate(16,16)">
 <rect width="1408" height="152" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">forty</text>
-<text x="8" y="34">city-map person running</text>
-<text x="8" y="50">4h03m 80h50m of agent time</text>
-<text x="8" y="66">827 req 40 agents $54.49</text>
+<text x="8" y="34">running</text>
+<text x="8" y="50">city-map person</text>
+<text x="8" y="66">4h03m 80h50m of agent time</text>
+<text x="8" y="82">827 req 40 agents</text>
+<text x="8" y="98">$54.49</text>
 </g>
 <g transform="translate(40,184)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#1 coordinator</text>
-<text x="8" y="34">own session hive-fake opus-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 8% running</text>
-<text x="8" y="66">4h03m model 1h52m tools 1h37m waiting 33m</text>
-<text x="8" y="82">120 req $12.70</text>
-<text x="8" y="98">39 agents below $54.49 running</text>
+<text x="8" y="34">hive-fake opus-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 8%</text>
+<text x="8" y="82">running own session</text>
+<text x="8" y="98">4h03m model 1h52m</text>
+<text x="8" y="114">tools 1h37m waiting 33m</text>
+<text x="8" y="130">120 req $12.70</text>
+<text x="8" y="146">39 agents below $54.49 running</text>
 </g>
-<g transform="translate(64,416)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(64,434)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#2 survey</text>
-<text x="8" y="34">own session hive-fake haiku-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 24% done</text>
-<text x="8" y="66">25m model 12m tools 12m waiting &lt;1m</text>
-<text x="8" y="82">20 req $0.22</text>
+<text x="8" y="34">hive-fake haiku-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 24%</text>
+<text x="8" y="82">done own session</text>
+<text x="8" y="98">25m model 12m</text>
+<text x="8" y="114">tools 12m waiting &lt;1m</text>
+<text x="8" y="130">20 req $0.22</text>
 </g>
-<g transform="translate(344,416)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(344,434)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#3 lead-legend</text>
-<text x="8" y="34">own session hive-fake opus-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 7% done</text>
-<text x="8" y="66">1h10m model 18m tools 11m waiting 40m</text>
-<text x="8" y="82">25 req $2.32</text>
-<text x="8" y="98">5 agents below $5.02 all ended (folded)</text>
+<text x="8" y="34">hive-fake opus-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 7%</text>
+<text x="8" y="82">done own session</text>
+<text x="8" y="98">1h10m model 18m</text>
+<text x="8" y="114">tools 11m waiting 40m</text>
+<text x="8" y="130">25 req $2.32</text>
+<text x="8" y="146">5 agents below $5.02 all ended (folded)</text>
 </g>
-<g transform="translate(64,648)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(64,684)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#9 lead-tiles</text>
-<text x="8" y="34">own session hive-fake opus-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 8% running</text>
-<text x="8" y="66">3h33m model 1h42m tools 1h17m waiting 33m</text>
-<text x="8" y="82">40 req $3.90</text>
-<text x="8" y="98">8 agents below $8.22 running</text>
+<text x="8" y="34">hive-fake opus-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 8%</text>
+<text x="8" y="82">running own session</text>
+<text x="8" y="98">3h33m model 1h42m</text>
+<text x="8" y="114">tools 1h17m waiting 33m</text>
+<text x="8" y="130">40 req $3.90</text>
+<text x="8" y="146">8 agents below $8.22 running</text>
 </g>
-<g transform="translate(88,880)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(88,934)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#10 tile-1</text>
-<text x="8" y="34">own session hive-fake sonnet-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 6% done</text>
-<text x="8" y="66">50m model 27m tools 22m waiting &lt;1m</text>
-<text x="8" y="82">12 req $0.54</text>
+<text x="8" y="34">hive-fake sonnet-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 6%</text>
+<text x="8" y="82">done own session</text>
+<text x="8" y="98">50m model 27m</text>
+<text x="8" y="114">tools 22m waiting &lt;1m</text>
+<text x="8" y="130">12 req $0.54</text>
 </g>
-<g transform="translate(368,880)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(368,934)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#11 tile-2</text>
-<text x="8" y="34">own session hive-fake sonnet-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 6% done</text>
-<text x="8" y="66">50m model 27m tools 22m waiting &lt;1m</text>
-<text x="8" y="82">12 req $0.54</text>
+<text x="8" y="34">hive-fake sonnet-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 6%</text>
+<text x="8" y="82">done own session</text>
+<text x="8" y="98">50m model 27m</text>
+<text x="8" y="114">tools 22m waiting &lt;1m</text>
+<text x="8" y="130">12 req $0.54</text>
 </g>
-<g transform="translate(648,880)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(648,934)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#12 tile-3</text>
-<text x="8" y="34">own session hive-fake sonnet-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 6% done</text>
-<text x="8" y="66">50m model 27m tools 22m waiting &lt;1m</text>
-<text x="8" y="82">12 req $0.54</text>
+<text x="8" y="34">hive-fake sonnet-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 6%</text>
+<text x="8" y="82">done own session</text>
+<text x="8" y="98">50m model 27m</text>
+<text x="8" y="114">tools 22m waiting &lt;1m</text>
+<text x="8" y="130">12 req $0.54</text>
 </g>
-<g transform="translate(928,880)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(928,934)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#13 tile-4</text>
-<text x="8" y="34">own session hive-fake sonnet-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 6% done</text>
-<text x="8" y="66">50m model 27m tools 22m waiting &lt;1m</text>
-<text x="8" y="82">12 req $0.54</text>
+<text x="8" y="34">hive-fake sonnet-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 6%</text>
+<text x="8" y="82">done own session</text>
+<text x="8" y="98">50m model 27m</text>
+<text x="8" y="114">tools 22m waiting &lt;1m</text>
+<text x="8" y="130">12 req $0.54</text>
 </g>
-<g transform="translate(88,1112)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(88,1184)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#14 tile-5</text>
-<text x="8" y="34">own session hive-fake sonnet-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 6% done</text>
-<text x="8" y="66">50m model 27m tools 22m waiting &lt;1m</text>
-<text x="8" y="82">12 req $0.54</text>
+<text x="8" y="34">hive-fake sonnet-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 6%</text>
+<text x="8" y="82">done own session</text>
+<text x="8" y="98">50m model 27m</text>
+<text x="8" y="114">tools 22m waiting &lt;1m</text>
+<text x="8" y="130">12 req $0.54</text>
 </g>
-<g transform="translate(368,1112)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(368,1184)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#15 tile-6</text>
-<text x="8" y="34">own session hive-fake sonnet-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 6% done</text>
-<text x="8" y="66">50m model 27m tools 22m waiting &lt;1m</text>
-<text x="8" y="82">12 req $0.54</text>
+<text x="8" y="34">hive-fake sonnet-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 6%</text>
+<text x="8" y="82">done own session</text>
+<text x="8" y="98">50m model 27m</text>
+<text x="8" y="114">tools 22m waiting &lt;1m</text>
+<text x="8" y="130">12 req $0.54</text>
 </g>
-<g transform="translate(648,1112)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(648,1184)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#16 tile-7</text>
-<text x="8" y="34">own session hive-fake sonnet-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 6% done</text>
-<text x="8" y="66">50m model 27m tools 22m waiting &lt;1m</text>
-<text x="8" y="82">12 req $0.54</text>
+<text x="8" y="34">hive-fake sonnet-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 6%</text>
+<text x="8" y="82">done own session</text>
+<text x="8" y="98">50m model 27m</text>
+<text x="8" y="114">tools 22m waiting &lt;1m</text>
+<text x="8" y="130">12 req $0.54</text>
 </g>
-<g transform="translate(928,1112)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(928,1184)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#17 tile-8</text>
-<text x="8" y="34">own session hive-fake sonnet-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 6% done</text>
-<text x="8" y="66">50m model 27m tools 22m waiting &lt;1m</text>
-<text x="8" y="82">12 req $0.54</text>
+<text x="8" y="34">hive-fake sonnet-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 6%</text>
+<text x="8" y="82">done own session</text>
+<text x="8" y="98">50m model 27m</text>
+<text x="8" y="114">tools 22m waiting &lt;1m</text>
+<text x="8" y="130">12 req $0.54</text>
 </g>
-<g transform="translate(64,1344)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(64,1434)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#18 lead-fonts</text>
-<text x="8" y="34">own session hive-fake opus-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 8% running</text>
-<text x="8" y="66">3h28m model 1h48m tools 1h21m waiting 18m</text>
-<text x="8" y="82">40 req $3.90</text>
-<text x="8" y="98">6 agents below $12.09 running</text>
+<text x="8" y="34">hive-fake opus-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 8%</text>
+<text x="8" y="82">running own session</text>
+<text x="8" y="98">3h28m model 1h48m</text>
+<text x="8" y="114">tools 1h21m waiting 18m</text>
+<text x="8" y="130">40 req $3.90</text>
+<text x="8" y="146">6 agents below $12.09 running</text>
 </g>
-<g transform="translate(88,1576)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(88,1684)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#19 glyphs</text>
-<text x="8" y="34">own session hive-fake sonnet-5.5 laptop</text>
-<text x="8" y="50">g10 ctx 6% running</text>
-<text x="8" y="66">g10 of 10, 9 rotations</text>
-<text x="8" y="82">3h13m model 1h21m tools 1h04m waiting 47m</text>
-<text x="8" y="98">100 req $5.49</text>
-<rect x="8.0" y="202" width="17.9" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="25.9" y="202" width="17.9" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="43.9" y="202" width="33.3" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="77.2" y="202" width="17.9" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="95.1" y="202" width="17.9" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="113.0" y="202" width="17.9" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="131.0" y="202" width="33.3" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="164.3" y="202" width="17.9" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="182.2" y="202" width="17.9" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="200.1" y="202" width="55.9" height="6" fill="#468" stroke="#fff"/>
+<text x="8" y="34">hive-fake sonnet-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g10 ctx 6%</text>
+<text x="8" y="82">g10 of 10, 9 rotations</text>
+<text x="8" y="98">running own session</text>
+<text x="8" y="114">3h13m model 1h21m</text>
+<text x="8" y="130">tools 1h04m waiting 47m</text>
+<text x="8" y="146">100 req $5.49</text>
+<rect x="8.0" y="220" width="17.9" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="25.9" y="220" width="17.9" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="43.9" y="220" width="33.3" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="77.2" y="220" width="17.9" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="95.1" y="220" width="17.9" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="113.0" y="220" width="17.9" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="131.0" y="220" width="33.3" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="164.3" y="220" width="17.9" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="182.2" y="220" width="17.9" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="200.1" y="220" width="55.9" height="6" fill="#468" stroke="#fff"/>
 </g>
-<g transform="translate(368,1576)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(368,1684)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#20 font-1</text>
-<text x="8" y="34">own session hive-fake sonnet-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 6% running</text>
-<text x="8" y="66">3h13m model 1h16m tools 1h03m waiting 53m</text>
-<text x="8" y="82">12 req $0.54</text>
+<text x="8" y="34">hive-fake sonnet-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 6%</text>
+<text x="8" y="82">running own session</text>
+<text x="8" y="98">3h13m model 1h16m</text>
+<text x="8" y="114">tools 1h03m waiting 53m</text>
+<text x="8" y="130">12 req $0.54</text>
 </g>
-<g transform="translate(648,1576)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(648,1684)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#21 font-2</text>
-<text x="8" y="34">own session hive-fake sonnet-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 6% running</text>
-<text x="8" y="66">2h58m model 1h16m tools 1h03m waiting 38m</text>
-<text x="8" y="82">12 req $0.54</text>
+<text x="8" y="34">hive-fake sonnet-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 6%</text>
+<text x="8" y="82">running own session</text>
+<text x="8" y="98">2h58m model 1h16m</text>
+<text x="8" y="114">tools 1h03m waiting 38m</text>
+<text x="8" y="130">12 req $0.54</text>
 </g>
-<g transform="translate(928,1576)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(928,1684)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#22 font-3</text>
-<text x="8" y="34">own session hive-fake sonnet-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 6% running</text>
-<text x="8" y="66">2h43m model 1h16m tools 1h03m waiting 23m</text>
-<text x="8" y="82">12 req $0.54</text>
+<text x="8" y="34">hive-fake sonnet-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 6%</text>
+<text x="8" y="82">running own session</text>
+<text x="8" y="98">2h43m model 1h16m</text>
+<text x="8" y="114">tools 1h03m waiting 23m</text>
+<text x="8" y="130">12 req $0.54</text>
 </g>
-<g transform="translate(88,1808)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(88,1934)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#23 font-4</text>
-<text x="8" y="34">own session hive-fake sonnet-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 6% running</text>
-<text x="8" y="66">2h28m model 1h16m tools 1h03m waiting 8m</text>
-<text x="8" y="82">12 req $0.54</text>
+<text x="8" y="34">hive-fake sonnet-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 6%</text>
+<text x="8" y="82">running own session</text>
+<text x="8" y="98">2h28m model 1h16m</text>
+<text x="8" y="114">tools 1h03m waiting 8m</text>
+<text x="8" y="130">12 req $0.54</text>
 </g>
-<g transform="translate(368,1808)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(368,1934)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#24 font-5</text>
-<text x="8" y="34">own session hive-fake sonnet-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 6% running</text>
-<text x="8" y="66">2h13m model 1h16m tools 1h03m waiting &lt;1m</text>
-<text x="8" y="82">12 req $0.54</text>
+<text x="8" y="34">hive-fake sonnet-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 6%</text>
+<text x="8" y="82">running own session</text>
+<text x="8" y="98">2h13m model 1h16m</text>
+<text x="8" y="114">tools 1h03m waiting &lt;1m</text>
+<text x="8" y="130">12 req $0.54</text>
 </g>
-<g transform="translate(64,2040)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(64,2184)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#25 lead-roads</text>
-<text x="8" y="34">own session hive-fake opus-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 8% running</text>
-<text x="8" y="66">3h23m model 1h42m tools 1h17m waiting 23m</text>
-<text x="8" y="82">40 req $3.90</text>
-<text x="8" y="98">7 agents below $7.68 running</text>
+<text x="8" y="34">hive-fake opus-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 8%</text>
+<text x="8" y="82">running own session</text>
+<text x="8" y="98">3h23m model 1h42m</text>
+<text x="8" y="114">tools 1h17m waiting 23m</text>
+<text x="8" y="130">40 req $3.90</text>
+<text x="8" y="146">7 agents below $7.68 running</text>
 </g>
-<g transform="translate(88,2272)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(88,2434)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#26 road-1</text>
-<text x="8" y="34">own session hive-fake sonnet-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 6% running</text>
-<text x="8" y="66">3h08m model 1h05m tools 54m waiting 1h08m</text>
-<text x="8" y="82">12 req $0.54</text>
+<text x="8" y="34">hive-fake sonnet-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 6%</text>
+<text x="8" y="82">running own session</text>
+<text x="8" y="98">3h08m model 1h05m</text>
+<text x="8" y="114">tools 54m waiting 1h08m</text>
+<text x="8" y="130">12 req $0.54</text>
 </g>
-<g transform="translate(368,2272)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(368,2434)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#27 road-2</text>
-<text x="8" y="34">own session hive-fake sonnet-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 6% running</text>
-<text x="8" y="66">2h58m model 1h05m tools 54m waiting 58m</text>
-<text x="8" y="82">12 req $0.54</text>
+<text x="8" y="34">hive-fake sonnet-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 6%</text>
+<text x="8" y="82">running own session</text>
+<text x="8" y="98">2h58m model 1h05m</text>
+<text x="8" y="114">tools 54m waiting 58m</text>
+<text x="8" y="130">12 req $0.54</text>
 </g>
-<g transform="translate(648,2272)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(648,2434)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#28 road-3</text>
-<text x="8" y="34">own session hive-fake sonnet-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 6% running</text>
-<text x="8" y="66">2h48m model 1h05m tools 54m waiting 48m</text>
-<text x="8" y="82">12 req $0.54</text>
+<text x="8" y="34">hive-fake sonnet-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 6%</text>
+<text x="8" y="82">running own session</text>
+<text x="8" y="98">2h48m model 1h05m</text>
+<text x="8" y="114">tools 54m waiting 48m</text>
+<text x="8" y="130">12 req $0.54</text>
 </g>
-<g transform="translate(928,2272)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(928,2434)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#29 road-4</text>
-<text x="8" y="34">own session hive-fake sonnet-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 6% running</text>
-<text x="8" y="66">2h38m model 1h05m tools 54m waiting 38m</text>
-<text x="8" y="82">12 req $0.54</text>
+<text x="8" y="34">hive-fake sonnet-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 6%</text>
+<text x="8" y="82">running own session</text>
+<text x="8" y="98">2h38m model 1h05m</text>
+<text x="8" y="114">tools 54m waiting 38m</text>
+<text x="8" y="130">12 req $0.54</text>
 </g>
-<g transform="translate(88,2504)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(88,2684)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#30 road-5</text>
-<text x="8" y="34">own session hive-fake sonnet-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 6% running</text>
-<text x="8" y="66">2h28m model 1h05m tools 54m waiting 28m</text>
-<text x="8" y="82">12 req $0.54</text>
+<text x="8" y="34">hive-fake sonnet-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 6%</text>
+<text x="8" y="82">running own session</text>
+<text x="8" y="98">2h28m model 1h05m</text>
+<text x="8" y="114">tools 54m waiting 28m</text>
+<text x="8" y="130">12 req $0.54</text>
 </g>
-<g transform="translate(368,2504)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(368,2684)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#31 road-6</text>
-<text x="8" y="34">own session hive-fake sonnet-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 6% running</text>
-<text x="8" y="66">2h18m model 1h05m tools 54m waiting 18m</text>
-<text x="8" y="82">12 req $0.54</text>
+<text x="8" y="34">hive-fake sonnet-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 6%</text>
+<text x="8" y="82">running own session</text>
+<text x="8" y="98">2h18m model 1h05m</text>
+<text x="8" y="114">tools 54m waiting 18m</text>
+<text x="8" y="130">12 req $0.54</text>
 </g>
-<g transform="translate(648,2504)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(648,2684)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#32 road-7</text>
-<text x="8" y="34">own session hive-fake sonnet-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 6% running</text>
-<text x="8" y="66">2h08m model 1h05m tools 54m waiting 8m</text>
-<text x="8" y="82">12 req $0.54</text>
+<text x="8" y="34">hive-fake sonnet-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 6%</text>
+<text x="8" y="82">running own session</text>
+<text x="8" y="98">2h08m model 1h05m</text>
+<text x="8" y="114">tools 54m waiting 8m</text>
+<text x="8" y="130">12 req $0.54</text>
 </g>
-<g transform="translate(64,2736)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(64,2934)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#33 lead-labels</text>
-<text x="8" y="34">own session hive-fake opus-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 8% running</text>
-<text x="8" y="66">3h18m model 1h45m tools 1h19m waiting 13m</text>
-<text x="8" y="82">40 req $3.90</text>
-<text x="8" y="98">6 agents below $7.14 running</text>
+<text x="8" y="34">hive-fake opus-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 8%</text>
+<text x="8" y="82">running own session</text>
+<text x="8" y="98">3h18m model 1h45m</text>
+<text x="8" y="114">tools 1h19m waiting 13m</text>
+<text x="8" y="130">40 req $3.90</text>
+<text x="8" y="146">6 agents below $7.14 running</text>
 </g>
-<g transform="translate(88,2968)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(88,3184)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#34 label-1</text>
-<text x="8" y="34">own session hive-fake sonnet-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 6% running</text>
-<text x="8" y="66">3h03m model 1h05m tools 54m waiting 1h03m</text>
-<text x="8" y="82">12 req $0.54</text>
+<text x="8" y="34">hive-fake sonnet-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 6%</text>
+<text x="8" y="82">running own session</text>
+<text x="8" y="98">3h03m model 1h05m</text>
+<text x="8" y="114">tools 54m waiting 1h03m</text>
+<text x="8" y="130">12 req $0.54</text>
 </g>
-<g transform="translate(368,2968)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(368,3184)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#35 label-2</text>
-<text x="8" y="34">own session hive-fake sonnet-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 6% running</text>
-<text x="8" y="66">2h53m model 1h05m tools 54m waiting 53m</text>
-<text x="8" y="82">12 req $0.54</text>
+<text x="8" y="34">hive-fake sonnet-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 6%</text>
+<text x="8" y="82">running own session</text>
+<text x="8" y="98">2h53m model 1h05m</text>
+<text x="8" y="114">tools 54m waiting 53m</text>
+<text x="8" y="130">12 req $0.54</text>
 </g>
-<g transform="translate(648,2968)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(648,3184)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#36 label-3</text>
-<text x="8" y="34">own session hive-fake sonnet-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 6% running</text>
-<text x="8" y="66">2h43m model 1h05m tools 54m waiting 43m</text>
-<text x="8" y="82">12 req $0.54</text>
+<text x="8" y="34">hive-fake sonnet-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 6%</text>
+<text x="8" y="82">running own session</text>
+<text x="8" y="98">2h43m model 1h05m</text>
+<text x="8" y="114">tools 54m waiting 43m</text>
+<text x="8" y="130">12 req $0.54</text>
 </g>
-<g transform="translate(928,2968)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(928,3184)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#37 label-4</text>
-<text x="8" y="34">own session hive-fake sonnet-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 6% running</text>
-<text x="8" y="66">2h33m model 1h05m tools 54m waiting 33m</text>
-<text x="8" y="82">12 req $0.54</text>
+<text x="8" y="34">hive-fake sonnet-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 6%</text>
+<text x="8" y="82">running own session</text>
+<text x="8" y="98">2h33m model 1h05m</text>
+<text x="8" y="114">tools 54m waiting 33m</text>
+<text x="8" y="130">12 req $0.54</text>
 </g>
-<g transform="translate(88,3200)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(88,3434)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#38 label-5</text>
-<text x="8" y="34">own session hive-fake sonnet-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 6% running</text>
-<text x="8" y="66">2h23m model 1h05m tools 54m waiting 23m</text>
-<text x="8" y="82">12 req $0.54</text>
+<text x="8" y="34">hive-fake sonnet-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 6%</text>
+<text x="8" y="82">running own session</text>
+<text x="8" y="98">2h23m model 1h05m</text>
+<text x="8" y="114">tools 54m waiting 23m</text>
+<text x="8" y="130">12 req $0.54</text>
 </g>
-<g transform="translate(368,3200)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(368,3434)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#39 label-6</text>
-<text x="8" y="34">own session hive-fake sonnet-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 6% running</text>
-<text x="8" y="66">2h13m model 1h05m tools 54m waiting 13m</text>
-<text x="8" y="82">12 req $0.54</text>
+<text x="8" y="34">hive-fake sonnet-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 6%</text>
+<text x="8" y="82">running own session</text>
+<text x="8" y="98">2h13m model 1h05m</text>
+<text x="8" y="114">tools 54m waiting 13m</text>
+<text x="8" y="130">12 req $0.54</text>
 </g>
-<g transform="translate(64,3432)">
-<rect width="264" height="216" rx="4" fill="#f6f6f6" stroke="#444"/>
+<g transform="translate(64,3684)">
+<rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
 <text x="8" y="18">#40 review</text>
-<text x="8" y="34">own session hive-fake sonnet-5.5 laptop</text>
-<text x="8" y="50">g1 ctx 6% running</text>
-<text x="8" y="66">1h03m model 30m tools 30m waiting 3m</text>
-<text x="8" y="82">30 req $1.41</text>
+<text x="8" y="34">hive-fake sonnet-5.5</text>
+<text x="8" y="50">laptop</text>
+<text x="8" y="66">g1 ctx 6%</text>
+<text x="8" y="82">running own session</text>
+<text x="8" y="98">1h03m model 30m</text>
+<text x="8" y="114">tools 30m waiting 3m</text>
+<text x="8" y="130">30 req $1.41</text>
 </g>
 </svg>

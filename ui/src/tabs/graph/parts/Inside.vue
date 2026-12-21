@@ -73,7 +73,7 @@ const tokens = computed(() => tokensOf(props.view));
 .inside-card .track { position: relative; height: 1.6em; margin: 0.5em 0; background: var(--surface); border: 1px solid var(--line); }
 .inside-card .track .bar { position: absolute; top: 0.2em; bottom: 0.2em; box-sizing: border-box; overflow: hidden; white-space: nowrap; font-size: 0.75em; line-height: 1.6; padding: 0 0.2em; background: var(--surface); border: 1px solid var(--text); }
 .inside-card .track .bar.rotated { border-left: 3px solid var(--focus); }
-.inside-card .track .bar.live { border-style: dashed; }
+.inside-card .track .bar.bar-live { border-style: dashed; }
 .inside-card .track .mark { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: var(--warn-text); }
 .inside-card .table { overflow-x: auto; max-width: 100%; }
 .inside-card table { border-collapse: collapse; font-variant-numeric: tabular-nums; }

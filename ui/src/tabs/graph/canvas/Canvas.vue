@@ -16,7 +16,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 
 import type { Drawing } from "../layout/layout.ts";
 import { type Act, act, type CardEntry, type TreeKey } from "./keys.ts";
-import { anchorOf, keep, step, wheelZoom, type Zoom } from "./view.ts";
+import { anchorOf, keep, scrolled, step, wheelZoom, type Zoom } from "./view.ts";
 
 const props = defineProps<{
   drawing: Drawing;
@@ -46,7 +46,8 @@ const emit = defineEmits<{
 }>();
 
 const element = ref<HTMLElement | null>(null);
-/** The scroll and the height of the canvas as last seen, for the anchor. */
+/** The scroll, as asked where the canvas rounded it (`scrolled`), and the height of the canvas as
+ * last seen, for the anchor. */
 let top = 0;
 let height = 0;
 
@@ -86,7 +87,7 @@ function onWheel(event: WheelEvent): void {
 }
 
 function onScroll(): void {
-  top = element.value?.scrollTop ?? 0;
+  top = scrolled(top, element.value?.scrollTop ?? 0);
 }
 
 /** Moves the focus of the page to the card in focus, where the focus is within the tree; else, as
@@ -112,7 +113,7 @@ watch(
     const anchor = anchorOf(before, { zoom: was, top }, height, props.open);
     const view = keep({ zoom: was, top }, before, drawing, anchor, zoom);
     root.scrollTop = view.top;
-    top = root.scrollTop;
+    top = scrolled(view.top, root.scrollTop);
   },
   { flush: "post" },
 );
