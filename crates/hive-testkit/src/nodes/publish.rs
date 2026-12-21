@@ -10,13 +10,16 @@
 //! - the names of this computer and its user, and the file of the person's names
 //!   (`HIVE_OWN_NAMES`), as `scrub::check::own_names` finds them;
 //! - the names of this computer and its user once more, which `own_names` does not look for on a
-//!   runner of CI: the variables `COMPUTERNAME`, `HOSTNAME`, `USER`, `USERNAME` and `LOGNAME`,
-//!   the files of the name of the host of Linux, what the program `hostname` prints, and on macOS
-//!   each of the three names that the system keeps apart, as `scutil --get` prints them: the
-//!   `ComputerName` that the person reads in the settings, the `LocalHostName` that the network
-//!   knows with `.local` after it, and the `HostName` where one is set ([`host_programs`]). Each
-//!   host counts whole and by its first label. `gethostname`, which `hostname` prints, gives
-//!   only one of them on macOS, and the `ComputerName` never.
+//!   runner of CI: the variables `COMPUTERNAME`, `HOSTNAME`, `USER`, `USERNAME`, `LOGNAME`,
+//!   and the domains of the user that Windows keeps, each of which may name an organisation:
+//!   `USERDOMAIN`, `USERDOMAIN_ROAMINGPROFILE`, and `USERDNSDOMAIN` whole and by each of its labels
+//!   that is none of [`COMMON_LABELS`], the files of the name of the host of Linux, what the program `hostname` prints, and on macOS
+//!   each of the three names that the system keeps apart, as `/usr/sbin/scutil --get` prints
+//!   them: the `ComputerName` that the person reads in the settings, the `LocalHostName` that
+//!   the network knows with `.local` after it, and the `HostName` where one is set
+//!   ([`host_programs`]). Each host counts whole and by its first label. `gethostname`, which
+//!   `hostname` prints, gives only one of them on macOS, and the `ComputerName` never, so where
+//!   `scutil` gives no `ComputerName` or no `LocalHostName`, the step fails.
 //!
 //! So a hostname, a name that the person gave, an address of the overlay, a home folder or a name
 //! of the person in a report or a table fails the step, with the line and the rule, never the text.
@@ -86,36 +89,148 @@ impl Names {
 
 /// The names of this computer and its user that the module doc lists last.
 fn this_computer() -> io::Result<Vec<String>> {
-    let var = |name: &str| std::env::var(name).ok();
-    let users: Vec<String> = ["USER", "USERNAME", "LOGNAME"]
-        .into_iter()
-        .filter_map(var)
-        .collect();
+    this_computer_from(
+        &host_programs(),
+        |name| std::env::var(name).ok(),
+        |asked| printed_host_name(asked.program, &asked.words),
+    )
+}
+
+/// As [`this_computer`], with each variable read through `var` and each of `programs` asked through
+/// `print`, in turn: a test gives its own of both. A program that is needed and gives no name fails
+/// the step.
+pub(crate) fn this_computer_from(
+    programs: &[HostProgram],
+    var: impl Fn(&str) -> Option<String>,
+    mut print: impl FnMut(&HostProgram) -> io::Result<Option<String>>,
+) -> io::Result<Vec<String>> {
+    let mut users: Vec<String> = [
+        "USER",
+        "USERNAME",
+        "LOGNAME",
+        "USERDOMAIN",
+        "USERDOMAIN_ROAMINGPROFILE",
+    ]
+    .into_iter()
+    .filter_map(&var)
+    .collect();
+    if let Some(domain) = var("USERDNSDOMAIN") {
+        let domain = domain.trim().trim_end_matches('.');
+        users.push(domain.to_owned());
+        users.extend(
+            domain
+                .split('.')
+                .filter(|label| {
+                    !COMMON_LABELS
+                        .iter()
+                        .any(|common| common.eq_ignore_ascii_case(label))
+                })
+                .map(str::to_owned),
+        );
+    }
     let mut hosts: Vec<String> = ["COMPUTERNAME", "HOSTNAME"]
         .into_iter()
-        .filter_map(var)
+        .filter_map(&var)
         .collect();
     hosts.extend(
         ["/proc/sys/kernel/hostname", "/etc/hostname"]
             .into_iter()
             .filter_map(|file| fs::read_to_string(file).ok()),
     );
-    for (program, words) in host_programs() {
-        hosts.extend(printed_host_name(program, &words)?);
+    for asked in programs {
+        match print(asked)?.filter(|name| !name.trim().is_empty()) {
+            Some(name) => hosts.push(name),
+            None if asked.needed => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "{} {} gave no name of this computer, so the name that a text must not hold is not known",
+                        asked.program,
+                        asked.words.join(" ")
+                    ),
+                ));
+            }
+            None => {}
+        }
     }
     this_computer_of(users, &hosts)
 }
+
+/// The labels of a DNS domain that name no one, and that a text may hold alone. They are those of the
+/// report of the selftest, which a test of the selftest holds. Compared without case.
+pub const COMMON_LABELS: &[&str] = &[
+    "app",
+    "arpa",
+    "biz",
+    "cloud",
+    "com",
+    "corp",
+    "dev",
+    "domain",
+    "edu",
+    "example",
+    "gov",
+    "home",
+    "info",
+    "int",
+    "internal",
+    "intranet",
+    "invalid",
+    "lan",
+    "local",
+    "localdomain",
+    "localhost",
+    "mil",
+    "net",
+    "node",
+    "office",
+    "online",
+    "org",
+    "prefix",
+    "private",
+    "site",
+    "test",
+    "user",
+    "work",
+];
 
 /// The names that macOS keeps for a computer apart from one another, each as `scutil --get`
 /// takes it.
 pub const MACOS_NAMES: [&str; 3] = ["ComputerName", "LocalHostName", "HostName"];
 
-/// The programs that print a name of this computer, each with its words: `hostname` on every
-/// system, and on macOS `scutil --get` with each of [`MACOS_NAMES`].
-pub fn host_programs() -> Vec<(&'static str, Vec<&'static str>)> {
-    let mut programs = vec![("hostname", Vec::new())];
+/// The names of [`MACOS_NAMES`] that every Mac has: a `HostName` is set only by hand.
+pub const MACOS_NAMES_NEEDED: [&str; 2] = ["ComputerName", "LocalHostName"];
+
+/// The program of macOS that prints its names, by its full path, so that no program of the same
+/// name earlier on the `PATH` answers for it.
+pub const SCUTIL: &str = "/usr/sbin/scutil";
+
+/// A program that prints a name of this computer, with its words.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct HostProgram {
+    /// The program.
+    pub program: &'static str,
+    /// Its words.
+    pub words: Vec<&'static str>,
+    /// Whether the publishing step fails where the program is missing, fails or prints nothing.
+    pub needed: bool,
+}
+
+/// The programs that print a name of this computer: `hostname` on every system, which a system
+/// may lack, and on macOS [`SCUTIL`] `--get` with each of [`MACOS_NAMES`], of which those of
+/// [`MACOS_NAMES_NEEDED`] are needed.
+pub fn host_programs() -> Vec<HostProgram> {
+    let mut programs = vec![HostProgram {
+        program: "hostname",
+        words: Vec::new(),
+        needed: false,
+    }];
     if cfg!(target_os = "macos") {
-        programs.extend(MACOS_NAMES.map(|name| ("scutil", vec!["--get", name])));
+        programs.extend(MACOS_NAMES.map(|name| HostProgram {
+            program: SCUTIL,
+            words: vec!["--get", name],
+            needed: MACOS_NAMES_NEEDED.contains(&name),
+        }));
     }
     programs
 }

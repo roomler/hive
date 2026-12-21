@@ -550,7 +550,10 @@ pub fn cut(text: &str) -> String {
 
 /// What a report replaces in what it says of a child: the paths of the prefix and of the user's
 /// home, in each spelling that an output gives them, and the names of the user and of the node, the
-/// domain of a fully qualified name of the node on its own too.
+/// domain of a fully qualified name of the node on its own too, and each domain of the user that
+/// Windows keeps, which may name an organisation: `USERDOMAIN`, as `ZORBCORP\quux` does, that of a
+/// roaming profile in `USERDOMAIN_ROAMINGPROFILE`, and the DNS domain in `USERDNSDOMAIN`, as
+/// `corp.zorbcorp.example`.
 ///
 /// The domain is replaced whole as `<domain>`, and so is each of its labels where an output says it
 /// alone, such as the name of an organisation in `node.zorbcorp.example`. A label of
@@ -624,14 +627,28 @@ fn common(label: &str) -> bool {
         .any(|common| common.eq_ignore_ascii_case(label))
 }
 
-/// The variables whose values [`Plain`] replaces: the homes, the names of the user, and the names
-/// of the node that [`super::names::nodes`] reads.
+/// What a report replaces of `domain`: the domain whole, and each of its labels, but for a common
+/// one.
+fn of_domain(domain: &str) -> Vec<String> {
+    let domain = domain.trim().trim_end_matches('.');
+    std::iter::once(domain)
+        .chain(domain.split('.'))
+        .filter(|part| !common(part))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The variables whose values [`Plain`] replaces: the homes, the names of the user, the domains
+/// of the user on Windows, and the names of the node that [`super::names::nodes`] reads.
 const READ_VARS: &[&str] = &[
     "USERPROFILE",
     "HOME",
     "USER",
     "USERNAME",
     "LOGNAME",
+    "USERDOMAIN",
+    "USERDOMAIN_ROAMINGPROFILE",
+    "USERDNSDOMAIN",
     "COMPUTERNAME",
     "HOSTNAME",
 ];
@@ -709,15 +726,18 @@ impl Plain {
             let node = node.trim();
             if let Some((first, domain)) = node.split_once('.') {
                 name(first.to_owned(), "<node>");
-                let domain = domain.trim_end_matches('.');
-                if !common(domain) {
-                    name(domain.to_owned(), "<domain>");
-                }
-                for label in domain.split('.').filter(|label| !common(label)) {
-                    name(label.to_owned(), "<domain>");
+                for part in of_domain(domain) {
+                    name(part, "<domain>");
                 }
             }
             name(node.to_owned(), "<node>");
+        }
+        // On a node that is in no domain, Windows gives the name of the node here, which is
+        // already replaced as such above.
+        for domain in ["USERDOMAIN", "USERDOMAIN_ROAMINGPROFILE", "USERDNSDOMAIN"] {
+            for part in var(domain).iter().flat_map(|domain| of_domain(domain)) {
+                name(part, "<domain>");
+            }
         }
         names.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
         let unread = READ_VARS
@@ -1054,6 +1074,78 @@ mod tests {
             "held on <home>/x at home by <node>",
             "a domain that is a common word is not replaced"
         );
+    }
+
+    /// A common label is not replaced in any case of its letters, in the domain of the node and as
+    /// the domain of the user alike.
+    #[test]
+    fn a_common_label_in_mixed_case_is_not_replaced() {
+        let mut env = env(
+            &[
+                ("USERPROFILE", r"C:\Users\quux"),
+                ("USERNAME", "quux"),
+                ("USERDOMAIN", "Corp"),
+            ],
+            System::Windows,
+        );
+        env.nodes = vec!["quuxbox.ZorbCorp.Lan".to_owned()];
+        assert_eq!(
+            Plain::of(&env, None).said("Corp and LAN and Home; zorbcorp on Corp\\quux"),
+            "Corp and LAN and Home; <domain> on Corp\\<user>",
+            "a common label stays in any case, and the label that names no one is replaced"
+        );
+    }
+
+    /// The domain of the user that Windows keeps in `USERDOMAIN` is replaced where it names an
+    /// organisation, and is the name of the node where the node is in no domain.
+    #[test]
+    fn the_domain_of_the_user_on_windows_is_replaced() {
+        let mut env = env(
+            &[
+                ("USERPROFILE", r"C:\Users\quux"),
+                ("USERNAME", "quux"),
+                ("USERDOMAIN", "ZORBCORP"),
+            ],
+            System::Windows,
+        );
+        env.nodes = vec!["QUUXPC".to_owned()];
+        assert_eq!(
+            Plain::of(&env, None).said(r"refused to ZorbCorp\quux on quuxpc"),
+            r"refused to <domain>\<user> on <node>",
+            "the domain of the user is replaced in any case"
+        );
+        env.vars
+            .insert("USERDOMAIN".to_owned(), OsString::from("QUUXPC"));
+        assert_eq!(
+            Plain::of(&env, None).said(r"refused to QUUXPC\quux"),
+            r"refused to <node>\<user>",
+            "a domain that is the name of the node is replaced as the node"
+        );
+        env.vars.insert(
+            "USERDOMAIN_ROAMINGPROFILE".to_owned(),
+            OsString::from("VANTORCORP"),
+        );
+        env.vars.insert(
+            "USERDNSDOMAIN".to_owned(),
+            OsString::from("CORP.QUILLCORP.EXAMPLE"),
+        );
+        assert_eq!(
+            Plain::of(&env, None).said(r"refused to VantorCorp\quux on quuxpc"),
+            r"refused to <domain>\<user> on <node>",
+            "the domain of a roaming profile is replaced in any case"
+        );
+        assert_eq!(
+            Plain::of(&env, None).said("corp.quillcorp.example of quillcorp, a corp in an example"),
+            "<domain> of <domain>, a corp in an example",
+            "the DNS domain is replaced whole and by each label but a common one"
+        );
+    }
+
+    /// The publishing step of the node runner passes over the same labels of a domain as the
+    /// report, which neither can take from the other.
+    #[test]
+    fn the_common_labels_are_those_of_the_publishing_step() {
+        assert_eq!(COMMON_LABELS, hive_testkit::nodes::publish::COMMON_LABELS);
     }
 
     /// A variable whose value is not UTF-8 cannot be found in an output: `Plain` says it by its
