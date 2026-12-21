@@ -348,23 +348,24 @@ fn the_input_of_an_end_goes_with_the_end_of_its_session() {
     post(&mut hubbed, &start());
     let [_, _, interrupt] = case("Write", "permission_denied");
     post(&mut hubbed, &interrupt);
-    hubbed.hub.forget_takes();
+    hubbed.hub.forget_takes().run();
     assert_eq!(hubbed.hub.ends_kept(), 1, "the session stands");
     post(
         &mut hubbed,
         &hook(40, 5, "SessionEnd", r#","reason":"prompt_input_exit""#),
     );
-    hubbed.hub.forget_takes();
+    hubbed.hub.forget_takes().run();
     assert_eq!(hubbed.hub.ends_kept(), 0, "the session ended");
     let (ends, _) = Ends::open(home.folder());
     assert!(ends.is_empty(), "the file went with it");
 }
 
-/// The tick never waits for the record of the inputs of the ends, which the job of a hook holds
-/// across its writes: where another thread holds it, the hub forgets nothing and goes on, and the
-/// next tick forgets what is due.
+/// The part of the tick under the lock of the hub does not take the record of the inputs of the
+/// ends, which the job of a hook holds across its writes: it returns while another thread still
+/// holds that record, and the forget of the ends, run apart from the hub, forgets what is due once
+/// the record is free.
 #[test]
-fn a_tick_that_finds_the_record_of_the_ends_held_forgets_them_at_the_next() {
+fn the_hub_forgets_the_ends_apart_while_their_record_is_held() {
     let wait = std::time::Duration::from_secs(30);
     let home = Home::new("ends-held").expect("a home of the test");
     let mut hubbed = hubbed(Vec::new(), Some(&home), 0);
@@ -376,26 +377,93 @@ fn a_tick_that_finds_the_record_of_the_ends_held_forgets_them_at_the_next() {
         &hook(40, 5, "SessionEnd", r#","reason":"prompt_input_exit""#),
     );
     let ends = Arc::clone(&hubbed.hub.ends);
+    let let_go = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (held, holding) = std::sync::mpsc::channel::<()>();
     let (release, released) = std::sync::mpsc::channel::<()>();
-    let holder = std::thread::spawn(move || {
-        let _held = ends
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = held.send(());
-        let _ = released.recv_timeout(wait);
-    });
+    let holder = {
+        let let_go = Arc::clone(&let_go);
+        std::thread::spawn(move || {
+            let record = ends
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = held.send(());
+            let _ = released.recv_timeout(wait);
+            let_go.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(record);
+        })
+    };
     holding
         .recv_timeout(wait)
         .expect("the other thread holds the record");
-    hubbed.hub.forget_takes();
+    let forgetting = hubbed.hub.forget_takes();
+    assert!(
+        !let_go.load(std::sync::atomic::Ordering::SeqCst),
+        "the part under the lock of the hub returns while the other thread still holds the record"
+    );
+    let forgets = std::thread::spawn(move || forgetting.run());
     drop(release);
     holder.join().expect("the other thread lets go");
+    forgets.join().expect("the forget of the ends ends");
+    assert_eq!(hubbed.hub.ends_kept(), 0, "the forget apart forgot the end");
+}
+
+/// The files of the inputs of the ends of many sessions that ended go off every lock: the record
+/// forgets them in memory and gives their files, a hook that keeps an end of its own in that
+/// record is answered before they are removed, and the removal takes them and leaves the new one.
+/// A tick after a long load found the ends of 14,005 sessions due, whose removal under the lock of
+/// the hub held every hook for 19.5 s.
+#[test]
+fn a_hook_is_answered_while_the_files_of_many_ended_sessions_go() {
+    const SESSIONS: u64 = 200;
+    let home = Home::new("ends-many").expect("a home of the test");
+    let mut hubbed = hubbed(Vec::new(), Some(&home), 0);
+    let of = |n: u64, ms: u64, seed: u8, point: &str, more: &str| Hook {
+        ms: n * 100 + ms,
+        seed,
+        input: format!(
+            r#"{{"hook_event_name":"{point}","session_id":"s{n}","prompt_id":"p1","cwd":"/work/shop"{more}}}"#
+        ),
+    };
+    let started = |n: u64| of(n, 0, 1, "SessionStart", r#","source":"startup""#);
+    let interrupted = |n: u64| {
+        of(
+            n,
+            30,
+            4,
+            "Interrupt",
+            r#","source":"user","reason":"permission_denied""#,
+        )
+    };
+    for n in 1..=SESSIONS {
+        post(&mut hubbed, &started(n));
+        post(&mut hubbed, &interrupted(n));
+        post(
+            &mut hubbed,
+            &of(n, 40, 5, "SessionEnd", r#","reason":"prompt_input_exit""#),
+        );
+    }
+    let many = usize::try_from(SESSIONS).expect("a small count");
+    assert_eq!(hubbed.hub.ends_kept(), many, "an end of each session");
+    let gone = hubbed.hub.forget_takes().forgotten();
+    assert_eq!(gone.len(), many, "the file of each session that ended goes");
+    assert_eq!(hubbed.hub.ends_kept(), 0, "the record forgot them");
+    let late = SESSIONS + 1;
+    post(&mut hubbed, &started(late));
+    post(&mut hubbed, &interrupted(late));
     assert_eq!(
         hubbed.hub.ends_kept(),
         1,
-        "the tick that found the record held forgot nothing"
+        "the end of the hook answered meanwhile"
     );
-    hubbed.hub.forget_takes();
-    assert_eq!(hubbed.hub.ends_kept(), 0, "the next tick forgets it");
+    assert_eq!(
+        Ends::open(home.folder()).0.len(),
+        many + 1,
+        "the files wait for their removal"
+    );
+    assert!(gone.remove().is_none(), "every file is removed");
+    assert_eq!(
+        Ends::open(home.folder()).0.len(),
+        1,
+        "the removal leaves the end kept meanwhile"
+    );
 }

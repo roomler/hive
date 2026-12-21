@@ -132,7 +132,7 @@ use std::io;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use hive_adapter::{
     Adapter, Cx, EndedTurn, Input, Known, ObserveError, Observed, OpenCall, Skipped, Standing,
@@ -188,7 +188,7 @@ use hive_store::sqlite::SqliteReader;
 use tokio::sync::{Notify, oneshot};
 
 use super::diagnostics::Diagnostics;
-use super::ends::{Ends, KeptEnd};
+use super::ends::{Ends, Gone, KeptEnd};
 use super::findings::{Found as Findings, Recorded};
 use super::hook_key::{self, Ask as KeyAsk, Judged, Keys, NotGiven, gone_on};
 use super::inbox::{self as items, Unwritten};
@@ -485,19 +485,52 @@ fn changed_at(appended: &Appended) -> Option<Position> {
     }
 }
 
+/// The forget of the inputs of the ends of turns that a tick asks for ([`Hub::forget_takes`]),
+/// run off the lock of the hub. The job of a hook holds the record of the inputs of the ends across
+/// its writes, and a tick after a long load can find the files of thousands of sessions due, whose
+/// removal took 19.5 s for 14,005 sessions on one machine, so neither the wait for the record nor
+/// the removal of the files holds the hub. Of the inputs of the ends, the clock of the hub measures
+/// the day past which they go all the same.
+#[must_use = "the inputs of the ends of turns are forgotten only when it runs"]
+pub struct ForgetEnds {
+    ends: Arc<Mutex<Ends>>,
+    followers: Arc<Mutex<Followers>>,
+    now: Timestamp,
+    diagnostics: Diagnostics,
+}
+
+impl ForgetEnds {
+    /// Forgets in the record the inputs of the ends of the sessions that ended, as the projections
+    /// hold them, and gives their files to remove. It reads the sessions of the record, then which
+    /// of them ended, then forgets them, each under one lock alone and never one inside another,
+    /// and waits for the record where the job of a hook holds it.
+    pub fn forgotten(&self) -> Gone {
+        let sessions = lock(&self.ends).sessions();
+        let ended: BTreeMap<SessionId, Timestamp> = if sessions.is_empty() {
+            BTreeMap::new()
+        } else {
+            let followers = lock(&self.followers);
+            let open = one_of::<Outstanding>(&followers);
+            sessions
+                .into_iter()
+                .filter_map(|session| open.ended(session).map(|at| (session, at)))
+                .collect()
+        };
+        lock(&self.ends).forget(|session| ended.get(&session).copied(), self.now)
+    }
+
+    /// Forgets them and removes their files with no lock held, and says where the record was not
+    /// written or a file of it not removed.
+    pub fn run(self) {
+        if let Some(line) = self.forgotten().remove() {
+            self.diagnostics.say(line);
+        }
+    }
+}
+
 /// The guard of a lock that a panic under it left poisoned as of one that was let go.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// The guard of a lock where no one holds it, and `None` where someone does: a lock that a panic
-/// under it left poisoned is one that was let go.
-fn try_lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
-    match mutex.try_lock() {
-        Ok(guard) => Some(guard),
-        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-        Err(TryLockError::WouldBlock) => None,
-    }
 }
 
 /// The settling of a job that the hub handed to a keeper ([`Hub::hand_off_settled`]): called once
@@ -1330,38 +1363,23 @@ where
         *lock(&self.ends) = ends;
     }
 
-    /// Forgets the takes that no input can come again for, on a tick of the daemon, and the inputs
-    /// of the ends of turns of the sessions that ended, as the projections hold them, and says
-    /// where a record of the home was not written or a file of it not removed (`Taken::forget`,
-    /// `Ends::forget`): on the tick of the ends of the socket (`listen.rs`). The clock of the hub
-    /// names a generation of the takes that begins, and does not measure their hold; of the inputs
-    /// of the ends, it measures the day past which they go all the same. The job of a hook holds
-    /// the record of the inputs of the ends across its writes, so the hub, under its own lock,
-    /// never waits for that record: where a job holds it, the next tick forgets them.
-    pub fn forget_takes(&mut self) {
+    /// Forgets the takes that no input can come again for, on a tick of the daemon, and says where
+    /// a record of the home was not written or a file of it not removed (`Taken::forget`): on the
+    /// tick of the ends of the socket (`listen.rs`). The clock of the hub names a generation of the
+    /// takes that begins, and does not measure their hold. It gives the forget of the inputs of the
+    /// ends of turns of the sessions that ended, which the tick runs off the lock of the hub
+    /// ([`ForgetEnds`]).
+    pub fn forget_takes(&mut self) -> ForgetEnds {
         let now = self.clock.now();
         let said = lock(&self.taken).forget(now);
         for line in said {
             self.diagnostics.say(line);
         }
-        let Some(sessions) = try_lock(&self.ends).map(|ends| ends.sessions()) else {
-            return;
-        };
-        let ended: BTreeMap<SessionId, Timestamp> = {
-            let followers = self.projections();
-            let open = one_of::<Outstanding>(&followers);
-            sessions
-                .into_iter()
-                .filter_map(|session| open.ended(session).map(|at| (session, at)))
-                .collect()
-        };
-        let Some(mut ends) = try_lock(&self.ends) else {
-            return;
-        };
-        let said = ends.forget(|session| ended.get(&session).copied(), now);
-        drop(ends);
-        if let Some(line) = said {
-            self.diagnostics.say(line);
+        ForgetEnds {
+            ends: Arc::clone(&self.ends),
+            followers: Arc::clone(&self.followers),
+            now,
+            diagnostics: self.diagnostics.clone(),
         }
     }
 
@@ -1394,6 +1412,13 @@ where
     #[cfg(test)]
     pub(crate) fn ends_kept(&self) -> usize {
         lock(&self.ends).len()
+    }
+
+    /// The record of the inputs of ends of turns that the hub keeps, which the job of a hook holds
+    /// across its writes (`ends.rs`).
+    #[cfg(test)]
+    pub(crate) fn ends_record(&self) -> Arc<Mutex<Ends>> {
+        Arc::clone(&self.ends)
     }
 
     /// Hands the store of the hub to the thread of a keeper that `start` starts with it, and gives
