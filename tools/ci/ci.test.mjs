@@ -829,26 +829,47 @@ test("the workflow has macOS where the scope says so and nowhere else, and the m
   // The plan and the docs are checked on macOS in its test job, so a run with tests needs no second job there.
   assert.match(tests, /^ {8}if: \$\{\{ !cancelled\(\) && matrix\.system == 'macos-arm64' \}\}\n {8}run: just plan tools$/m);
 
-  // A runner is named in those four lists and nowhere else, whatever it is called. A list without
-  // macOS names runners of Linux and Windows alone. The job of the web UI names one list, of Linux
-  // and Windows: the web UI is checked on macOS in the one job of macOS, its test job. Those three
-  // jobs are the only ones that take their runner from a matrix. So a run has at most one job on
-  // macOS, and none where the scope says no.
+  // A runner is named in those four lists, and in the one list of each of two jobs, and nowhere
+  // else, whatever it is called. A list without macOS names runners of Linux and Windows alone.
+  // The job of the examples in the documentation names one list, the systems and runners of the
+  // test job without macOS: the examples run on macOS in the one job of macOS, its test job. The
+  // job of the web UI names one list, of Linux and Windows: the web UI is checked on macOS in that
+  // job as well. Those four jobs are the only ones that take their runner from a matrix. So a run
+  // has at most one job on macOS, and none where the scope says no.
+  const doctest = job("doctest");
+  const docFound = doctest.match(/^ {8}include: \$\{\{ fromJSON\('(\[.+\])'\) \}\}$/m);
+  assert.ok(docFound, "the job of the examples names its systems in one list");
+  const docOn = JSON.parse(docFound[1]);
+  assert.deepEqual(docOn, testWithout, "the examples run on each system of the test job but macOS, on the same runner");
   const ui = job("ui");
   const uiFound = ui.match(/^ {8}include: \$\{\{ fromJSON\('(\[.+\])'\) \}\}$/m);
   assert.ok(uiFound, "the job of the web UI names its systems in one list");
   const uiOn = JSON.parse(uiFound[1]);
   assert.deepEqual(uiOn.map((entry) => entry.system), ["linux", "windows"]);
   const runners = [...text.matchAll(/"runner":"([^"]*)"/g)].map((m) => m[1]);
-  assert.deepEqual(runners, [...planWith, ...planWithout, ...testWith, ...testWithout, ...uiOn].map((entry) => entry.runner));
-  for (const entry of [...planWithout, ...testWithout, ...uiOn]) assert.match(entry.runner, /^(ubuntu|windows)-[\w.-]+$/, `${entry.system} is no system of macOS`);
+  assert.deepEqual(runners, [...planWith, ...planWithout, ...testWith, ...testWithout, ...docOn, ...uiOn].map((entry) => entry.runner));
+  for (const entry of [...planWithout, ...testWithout, ...docOn, ...uiOn]) assert.match(entry.runner, /^(ubuntu|windows)-[\w.-]+$/, `${entry.system} is no system of macOS`);
   assert.deepEqual(code.filter((line) => /(^|[\s{,])runner:/.test(line)), [], "no matrix names a runner in another form");
   const placed = [...text.matchAll(/^ {4}runs-on: (.+)$/gm)].map((found) => found[1]);
   assert.equal(placed.length, code.filter((line) => /runs-on:/.test(line)).length, "every job names its runner in one form");
   for (const runner of placed) assert.match(runner, /^(\$\{\{ matrix\.runner \}\}|ubuntu-24\.04)$/);
   const jobs = [...text.slice(text.indexOf("\njobs:\n")).matchAll(/^ {2}([\w-]+):$/gm)].map((m) => m[1]);
-  assert.deepEqual(jobs, ["scope", "lint", "plan", "test", "coverage", "ui", "checks"]);
-  assert.deepEqual(jobs.filter((name) => /^ {4}runs-on: \$\{\{ matrix\.runner \}\}$/m.test(job(name))), ["plan", "test", "ui"]);
+  assert.deepEqual(jobs, ["scope", "lint", "plan", "test", "doctest", "coverage", "ui", "checks"]);
+  assert.deepEqual(jobs.filter((name) => /^ {4}runs-on: \$\{\{ matrix\.runner \}\}$/m.test(job(name))), ["plan", "test", "doctest", "ui"]);
+  // The examples in the documentation run for the crates whose tests run, as the tests choose
+  // them, where the change needs Rust: in the job `doctest` on Linux and Windows, and in the test
+  // job on macOS alone. A test shard of Linux or Windows runs its tests and not the examples, which
+  // took it past its limit, and no other step runs them.
+  const examples = '        env:\n          FLAGS: \\$\\{\\{ steps\\.crates\\.outputs\\.doc \\}\\}\n        run: \\|\n          read -r -a flags <<<"\\$FLAGS"\n          just doctest "\\$\\{flags\\[@\\]\\}"\n';
+  const chosen = '      - name: Choose the crates, those the change touches and those that depend on them\n        id: crates\n        env:\n          RUST: \\$\\{\\{ needs\\.scope\\.outputs\\.rust \\}\\}\n        run: node tools/ci/crates\\.mjs "\\$RUST"\n';
+  for (const [name, body] of [["doctest", doctest], ["test", tests]]) {
+    assert.match(body, /^ {4}needs: scope\n {4}if: needs\.scope\.outputs\.rust != 'none'$/m, `ci.yml, the job \`${name}\` runs where the change needs Rust, and is left out where it needs none`);
+    assert.match(body, new RegExp(`^${chosen}`, "m"), `ci.yml, the job \`${name}\` chooses the crates of the change`);
+  }
+  assert.match(doctest, new RegExp(`^ {8}if: steps\\.crates\\.outputs\\.doc != ''\\n${examples}`, "m"));
+  assert.match(tests, new RegExp(`^ {8}if: matrix\\.system == 'macos-arm64' && steps\\.crates\\.outputs\\.doc != ''\\n${examples}`, "m"));
+  assert.equal(code.filter((line) => /\bjust doctest\b/.test(line)).length, 2, "no other step runs the examples");
+  assert.match(doctest, /^ {4}timeout-minutes: \d+$/m, "the job of the examples has a limit of its own");
   // The flows run in Chromium wherever the web UI is checked: in its job, and on macOS in the test
   // job where the change needs the web UI. The engine goes into a folder of the runner outside the
   // checkout, and the recipe of the flows runs every check of `just ui` before them.
@@ -906,7 +927,7 @@ test("the workflow has macOS where the scope says so and nowhere else, and the m
   const gate = job("checks");
   assert.match(gate, /^ {4}name: checks$/m);
   assert.match(gate, /^ {4}if: always\(\)$/m);
-  assert.match(gate, /^ {4}needs: \[scope, lint, plan, test, coverage, ui\]$/m);
+  assert.match(gate, /^ {4}needs: \[scope, lint, plan, test, doctest, coverage, ui\]$/m);
   assert.match(gate, /^ {10}EVENT: \$\{\{ github\.event_name \}\}$/m);
   assert.match(gate, /\.plan\.result == "success"\n +and all\(\.\[\]; \.result == "success" or \.result == "skipped"\)/);
   assert.match(gate, /^ {10}macos=\$\(jq -r '\.scope\.outputs\.macos' <<<"\$RESULTS"\)$/m);
@@ -1063,7 +1084,18 @@ test("a kept build is named by cargo's build profiles in the root manifest, whic
     if (lines.length) assert.match(body, /^ {4}needs: (scope|\[(.*, )?scope(, .*)?\])$/m, `ci.yml: the job \`${name}\` keeps a build, so it waits for \`scope\`, which names the build`);
     steps += lines.length;
   }
-  assert.equal(steps, 2, "ci.yml: two steps keep a build, the one of the lint and the one of the tests. A step that keeps another is held in this test first");
+  assert.equal(steps, 3, "ci.yml: three steps keep a build, the one of the lint, the one of the tests and the one of the examples. A step that keeps another is held in this test first");
+  // The step of the examples is held to its lines as well. Its build is plain, without coverage,
+  // so it has a shared part of its own for each system, and it is kept on the main branch alone.
+  const examples = [
+    "      - name: Keep what was built between runs",
+    "        uses: Swatinem/rust-cache@[0-9a-f]{40} # \\S+",
+    "        with:",
+    "          prefix-key: \\$\\{\\{ needs\\.scope\\.outputs\\.kept \\}\\}",
+    "          shared-key: doctest-\\$\\{\\{ matrix\\.system \\}\\}",
+    "          save-if: \\$\\{\\{ github\\.ref == 'refs/heads/main' \\}\\}",
+  ];
+  assert.match(jobs.get("doctest"), new RegExp(`^${examples.join("\\n")}\\n(?=(?:[ \\t]*\\n)* {6}[-#])`, "m"), "ci.yml, the job `doctest`: the step that keeps a build has these lines and no more. Set it back to them, or change this test in the same change");
   // The step of the lint is held to its lines, as the one of the tests is above: it keeps a build
   // where the change builds, and on the main branch alone.
   const lint = [
