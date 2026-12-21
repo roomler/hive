@@ -12,10 +12,11 @@
 //!
 //! What holds on every machine it asserts: every hook answered with 200 or kept in the spool, and
 //! no more than one in [`KEPT_ONE_IN`] kept, every session of the week in the store, the memory and
-//! the handles level by the rule of a leak (`hive_testkit::nightly::usage::level`), the file of the
-//! store within [`MOST_BYTES_AN_EVENT`] bytes an event, and no answer of a query slower than
-//! [`MOST_QUERY`]. The measures of the play and the rule of a leak come before any route is asked,
-//! so that a route that does not answer takes nothing from them. What depends on the machine it
+//! the handles level by the rule of a leak (`hive_testkit::nightly::usage::level`), the record of
+//! the hooks taken within its own bound, the file of the store within [`MOST_BYTES_AN_EVENT`] bytes
+//! an event, and no answer of a query slower than [`MOST_QUERY`]. The measures of the play and the
+//! rule of a leak come before any route is asked, so that a route that does not answer takes
+//! nothing from them. What depends on the machine it
 //! prints as lines of the budget [`BUDGET`], and the lane judges them against the trend of the
 //! nights: the hooks a second, the resident memory and the handles of the last day, the bytes an
 //! event, the journal of the store at the end of the week, and the percentiles of each query. The
@@ -34,6 +35,21 @@
 //! (`docs/concepts/storage.md`, A group folds), so that what the fold keeps level is what the week
 //! measures. The fold's hold itself is held by the tests of the fold, on the clock of the kit.
 //!
+//! The daemon keeps a take of each hook that it took, so that a hook that comes again is taken
+//! once (`hive::daemon::taken`), and lets a take go a day of the hooks' own time after its stamp,
+//! but not within two ticks of its real clock after the end of the generation that holds it. The
+//! week posts its hooks faster than those ticks: at the scale of the night a day of stamps in a few
+//! minutes, and at 16 the whole week in under two ticks. So the record holds the takes of the last
+//! minutes of posting, however many days of the week they are, which is its bound and not a leak.
+//! At the end of each day the test reads the record from the home ([`takes`]), prints its takes,
+//! holds them within the hooks of that day and the day before and those posted in the last
+//! [`TAKE_TICKS`] ticks ([`takes_bounded`]), and judges the memory by the rule of a leak less the
+//! growth of the table of the record from the second day to each later day ([`without_takes`]).
+//! That growth is never more than the table truly grew: the table of the second day is sized from
+//! every hook that came by its end, which the table cannot have outgrown, and the table of a later
+//! day from the takes that the files of the record surely held at the end of a day up to it, which
+//! it cannot be smaller than, so only what the table surely grew is left out of the rule.
+//!
 //! The day of the week at scale 1 runs on every change, so that the soak cannot rot between two
 //! nights: the same play, one day long, asserts the answers, the sessions and the queries. Beside
 //! it, the play and the judgement of a week run against stand-ins for the daemon ([`Mode`]): one
@@ -49,10 +65,13 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
+use hive::daemon::listen::CLOSE_EVERY;
 use hive::daemon::sources::pause;
 use hive::daemon::spool;
-use hive::daemon::stamp::{STAMP, Stamp};
+use hive::daemon::stamp::{SEED_BYTES, STAMP, Stamp};
+use hive::daemon::taken::TAKEN;
 use hive_core::time::Timestamp;
+use hive_store::contract::Position;
 use hive_store::projections::tree::CLOSE_AFTER_MS;
 use hive_testkit::nightly::budget::{Measure, Spread, Unit};
 use hive_testkit::nightly::usage::{self, Usage};
@@ -112,6 +131,23 @@ const KEPT_ONE_IN: usize = 10;
 /// The slowest answer of a query that any machine gives, at the scale of the night. A slow query
 /// that stays under it is caught by the trend.
 const MOST_QUERY: Duration = Duration::from_secs(2);
+
+/// The ticks of the daemon's real clock within whose posting the record of the takes may hold
+/// every hook, whatever its stamp: the two after the end of the generation of a take, the
+/// generation itself, the tick that looks, and one to spare (the module doc). It follows
+/// `hive::daemon::taken::SETTLE_TICKS`, the two ticks after the end of a generation, which comes
+/// with the bound of the record by the hooks' own time (#789): it is that constant and three, and
+/// moves with it.
+const TAKE_TICKS: u32 = 5;
+
+/// The bytes of a line of the record of the takes where no file of the record reads now: the stamp
+/// of 46 characters, a space, the position of a change of six digits, and the end of the line.
+const LINE_BYTES: u64 = 96;
+
+/// The most bytes that a line of the record of the takes can hold: a stamp whose time has as many
+/// digits as an `i64` holds, a point and its seed, a space, the longest position, and the end of
+/// the line. A file that does not read holds at least its bytes over these of takes.
+const LONGEST_LINE: u64 = (19 + 1 + 2 * SEED_BYTES + 1 + Position::MAX_TEXT + 1) as u64;
 
 /// The budget that the soak prints its measures under.
 const BUDGET: &str = "soak.week";
@@ -574,6 +610,8 @@ struct Played {
     days: Vec<Usage>,
     /// The bytes of the file of the store and of its journal at the end of each day.
     bytes: Vec<(u64, u64)>,
+    /// What the record of the takes of the daemon held at the end of each day.
+    takes: Vec<Takes>,
     /// The hooks posted on each day, and the real time of their posting, without the time of the
     /// measures at the ends of the days.
     posted: Vec<(usize, Duration)>,
@@ -594,6 +632,148 @@ fn store_bytes(home: &Path) -> (u64, u64) {
     let bytes = size(&file);
     assert!(bytes > 0, "the store lies at {}", file.display());
     (bytes, size(&journal))
+}
+
+/// What the record of the hooks taken holds in a home at a moment.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+struct Takes {
+    /// Its takes: the lines of the files that read, and a file that does not read at the bytes of
+    /// a line of those that read.
+    takes: u64,
+    /// The takes that its files surely hold: the lines of the files that read, and a file that does
+    /// not read at [`LONGEST_LINE`] bytes a take. The record writes a take once its batch is kept,
+    /// and lets the takes of a generation go from its table with the file, so the table of the
+    /// record holds at least these.
+    least: u64,
+    /// The bytes of its files.
+    bytes: u64,
+}
+
+/// The record of the hooks taken of `home` (`hive::daemon::taken`): a file for each generation,
+/// named by digits alone, of one take to a line. A file that does not read now, as the file of the
+/// generation that stands, which the daemon holds open alone on Windows, counts its bytes at the
+/// bytes of a line of the files that read, or at [`LINE_BYTES`] where none reads, and at
+/// [`LONGEST_LINE`] for the takes that it surely holds. A home without the folder holds none.
+fn takes(home: &Path) -> Takes {
+    let Ok(entries) = std::fs::read_dir(home.join(TAKEN)) else {
+        return Takes::default();
+    };
+    let (mut lines, mut read, mut unread) = (0u64, 0u64, 0u64);
+    for entry in entries.flatten() {
+        let named = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit()));
+        if !named {
+            continue;
+        }
+        match std::fs::read(entry.path()) {
+            Ok(bytes) => {
+                lines += bytes.iter().filter(|byte| **byte == b'\n').count() as u64;
+                read += bytes.len() as u64;
+            }
+            Err(_) => unread += std::fs::metadata(entry.path()).map_or(0, |meta| meta.len()),
+        }
+    }
+    let line = read.checked_div(lines).unwrap_or(LINE_BYTES);
+    Takes {
+        takes: lines + unread / line.max(1),
+        least: lines + unread / LONGEST_LINE,
+        bytes: read + unread,
+    }
+}
+
+/// The buckets of the table of a `HashMap` of the std into which `takes` takes were put, by the
+/// rule of hashbrown 0.17 (`capacity_to_buckets` and `bucket_mask_to_capacity` of its `raw`),
+/// which the std of the toolchain of Hive (`rust-toolchain.toml`) builds on: 4, 8 or 16 for fewer
+/// than 15, which hold 3, 7 and 14, and above them the power of two at or above eight for each
+/// seven, which holds seven for each eight. A table that holds `takes` at once has at least these
+/// buckets, since it holds no more than it may. A table into which no more than `takes` were ever
+/// put has at most these: it grows only on a put that finds every bucket that it may fill full or
+/// let go, which takes one more put than it may hold, and then to the buckets of that one more.
+fn buckets(takes: u64) -> u64 {
+    match takes {
+        0 => 0,
+        1..=3 => 4,
+        4..=7 => 8,
+        8..=14 => 16,
+        _ => (takes.saturating_mul(8) / 7).next_power_of_two(),
+    }
+}
+
+/// The bytes of resident memory that the table of the record of the takes of the daemon holds,
+/// with the [`buckets`] of `takes`: each bucket holds a stamp, what the record keeps of it (the
+/// generation, and the position of its take), and a byte of control. The sum of these sizes is no
+/// more than the size of a bucket, which pads them. It mirrors the record of
+/// `hive::daemon::taken`, and stands for it in the rule of a leak alone ([`without_takes`]).
+fn record_memory(takes: u64) -> u64 {
+    let bucket = (size_of::<Stamp>() + size_of::<i64>() + size_of::<Option<Position>>() + 1) as u64;
+    buckets(takes).saturating_mul(bucket)
+}
+
+/// The usage of each day, which the rule of a leak judges, without the growth of the table of the
+/// record of the takes from the second day to that day ([`record_memory`]): the record is held to
+/// its own bound ([`takes_bounded`]). The growth left out is never more than the table truly grew.
+/// The table of the second day is sized from every hook that came by its end, the hooks posted on
+/// the first two days of `posted` and the `kept` of the week, which the drain takes again, since a
+/// take puts one hook into the table, so the table of that day held no more. The table of a later
+/// day is sized from the most takes that the files of the record surely held at the end of a day up
+/// to it ([`Takes::least`]), and a table never gives back its room, so the table of that day held
+/// no less. The first two days lose nothing.
+fn without_takes(
+    days: &[Usage],
+    takes: &[Takes],
+    posted: &[(usize, Duration)],
+    kept: usize,
+) -> Vec<Usage> {
+    let came: usize = posted.iter().take(2).map(|(hooks, _)| hooks).sum();
+    let second = record_memory(came.saturating_add(kept) as u64);
+    let mut most = 0;
+    days.iter()
+        .zip(takes.iter().map(Some).chain(std::iter::repeat(None)))
+        .map(|(usage, held)| {
+            most = most.max(held.map_or(0, |held| held.least));
+            let grew = record_memory(most).saturating_sub(second);
+            Usage {
+                resident: usage.resident.saturating_sub(grew),
+                handles: usage.handles,
+            }
+        })
+        .collect()
+}
+
+/// What fails of the record of the takes against its own bound: at the end of each day it holds
+/// no more takes than the hooks of that day and the day before, and those posted in the last
+/// [`TAKE_TICKS`] ticks of the daemon's real clock (the module doc). `posted` holds the hooks of
+/// each day with the real time of their posting, which leaves out the measures at the ends of the
+/// days, so it counts the hooks of a little more than those ticks.
+fn takes_bounded(takes: &[Takes], posted: &[(usize, Duration)]) -> Option<String> {
+    let window = CLOSE_EVERY * TAKE_TICKS;
+    for (day, held) in takes.iter().enumerate() {
+        let Some(until) = posted.get(..=day) else {
+            break;
+        };
+        let two_days: usize = until.iter().rev().take(2).map(|(hooks, _)| hooks).sum();
+        let (mut recent, mut left) = (0.0_f64, window);
+        for (hooks, took) in until.iter().rev() {
+            if *took <= left {
+                recent += *hooks as f64;
+                left -= *took;
+            } else {
+                recent += *hooks as f64 * left.as_secs_f64() / took.as_secs_f64();
+                break;
+            }
+        }
+        let bound = two_days as u64 + recent.ceil() as u64;
+        if held.takes > bound {
+            return Some(format!(
+                "the record of the hooks taken holds {} takes at the end of day {}, where the hooks of that day and the day before and those posted in the last {TAKE_TICKS} ticks, {bound}, may",
+                held.takes,
+                day + 1
+            ));
+        }
+    }
+    None
 }
 
 /// The hooks a second of a posting.
@@ -655,6 +835,7 @@ fn play(daemon: &impl Under, week: Week, steps: u32, print: &mut dyn FnMut(&Meas
         refused_count: 0,
         days: Vec::new(),
         bytes: Vec::new(),
+        takes: Vec::new(),
         posted: Vec::new(),
         posting: Duration::ZERO,
         started: BTreeSet::new(),
@@ -702,12 +883,15 @@ fn play(daemon: &impl Under, week: Week, steps: u32, print: &mut dyn FnMut(&Meas
             let usage = usage::of(daemon.process())
                 .unwrap_or_else(|why| panic!("the usage of the daemon: {why}"));
             let bytes = store_bytes(&home);
+            let held = takes(&home);
             played.days.push(usage);
             played.bytes.push(bytes);
+            played.takes.push(held);
             measuring += measure.took();
             // The measures of a day are printed as it ends, so that a week that the runner stops
             // still tells how far it came and how its rate went as the daemon grew.
-            for measure in day_measures(played.days.len(), rate(posted_today, took), usage, bytes) {
+            let day = played.days.len();
+            for measure in day_measures(day, rate(posted_today, took), usage, bytes, held) {
                 print(&measure);
             }
             (today, posted_today) = (Span::within(WEEK_MOST), 0);
@@ -722,8 +906,14 @@ fn play(daemon: &impl Under, week: Week, steps: u32, print: &mut dyn FnMut(&Meas
 }
 
 /// The measures of the day `day` of a play, counted from 1: the hooks a second of its posting, and
-/// the usage of the daemon and the bytes of its store at its end.
-fn day_measures(day: usize, rate: f64, usage: Usage, bytes: (u64, u64)) -> [Measure; 5] {
+/// the usage of the daemon, the bytes of its store and the takes of its record at its end.
+fn day_measures(
+    day: usize,
+    rate: f64,
+    usage: Usage,
+    bytes: (u64, u64),
+    held: Takes,
+) -> [Measure; 6] {
     [
         Measure::new(
             BUDGET,
@@ -754,6 +944,12 @@ fn day_measures(day: usize, rate: f64, usage: Usage, bytes: (u64, u64)) -> [Meas
             &format!("journal.day{day}"),
             Unit::Bytes,
             bytes.1 as f64,
+        ),
+        Measure::new(
+            BUDGET,
+            &format!("takes.day{day}"),
+            Unit::Count,
+            held.takes as f64,
         ),
     ]
     .map(Measure::context)
@@ -938,6 +1134,7 @@ fn judged(
     let played = play(daemon, week, steps, print);
     let last = played.days.last().copied().expect("a week has days");
     let (_, journal) = played.bytes.last().copied().expect("a week has days");
+    let last_takes = played.takes.last().copied().unwrap_or_default();
     // The journal at the end of the week is judged, so that a store that stops emptying it into
     // its file is a regression; the hooks kept are bounded by `answered` alone (the module doc).
     let measures = [
@@ -953,16 +1150,20 @@ fn judged(
         Measure::new(BUDGET, "journal.last", Unit::Bytes, journal as f64),
         Measure::new(BUDGET, "hooks", Unit::Count, played.hooks as f64).context(),
         Measure::new(BUDGET, "kept", Unit::Count, played.kept as f64).context(),
+        Measure::new(BUDGET, "takes.last", Unit::Count, last_takes.takes as f64).context(),
     ];
     for measure in &measures {
         print(measure);
     }
     let mut failures = Vec::new();
     failures.extend(answered(played.hooks, played.kept));
-    if let Err(grew) = usage::level(&played.days, HANDLE_SLACK) {
+    // The record of the takes is held to its own bound, and left out of the rule of a leak.
+    failures.extend(takes_bounded(&played.takes, &played.posted));
+    let without = without_takes(&played.days, &played.takes, &played.posted, played.kept);
+    if let Err(grew) = usage::level(&without, HANDLE_SLACK) {
         let leak = format!(
-            "the daemon leaks over a week at scale {}: {grew}; each day: {:?}",
-            week.scale, played.days
+            "the daemon leaks over a week at scale {}, without the growth of the table of its record of the takes: {grew}; each day: {:?}; the takes of each day: {:?}",
+            week.scale, played.days, played.takes
         );
         println!("{leak}");
         failures.push(leak);
@@ -1029,6 +1230,13 @@ fn a_day_of_the_week_at_scale_one_is_answered() {
     let week = week_of(&daemon, 1);
     let played = play(&daemon, week, DAY, &mut Measure::print);
     assert_eq!(played.days.len(), 1, "a day is measured once");
+    let held = played.takes.first().copied().unwrap_or_default();
+    assert!(
+        held.takes > 0 && held.takes <= played.hooks as u64 && held.bytes > 0,
+        "the record of the takes is read from the home: {held:?} for {} hooks",
+        played.hooks
+    );
+    assert_eq!(takes_bounded(&played.takes, &played.posted), None);
     // The week ends a day and an hour before the daemon's present: the close of its last run,
     // an hour after the end of its sessions, lies a hold of a fold before that present.
     assert!(
@@ -1242,6 +1450,7 @@ const MEASURED_FIRST: &[&str] = &[
     "journal.last",
     "hooks",
     "kept",
+    "takes.last",
     "bytes_per_event",
     "events",
 ];
@@ -1370,4 +1579,183 @@ fn a_daemon_that_answers_every_hook_503_fails_the_week_though_its_drain_takes_th
         "the rule of no more than one hook in {KEPT_ONE_IN} kept fails a daemon that answers every hook 503: {failures:?}"
     );
     assert_eq!(failures.len(), 1, "{failures:?}");
+}
+
+/// The record of the takes is read from the files of `<home>/taken/` that are named by digits, one
+/// take to a line, and a file of another name, as one that a rewrite left, is passed over; a home
+/// without the folder holds none.
+#[test]
+fn the_record_of_the_takes_is_read_from_the_home() {
+    let home = Home::new("soak-takes").expect("a home");
+    assert_eq!(takes(home.folder()), Takes::default());
+    let folder = home.folder().join(TAKEN);
+    std::fs::create_dir(&folder).expect("the folder of the record");
+    let line = "1893484800000.0123456789abcdef0123456789abcdef 0123456789abcdef0123456789abcdef.12.0000abcd\n";
+    for (name, lines) in [("100", 3), ("200", 2), ("200.new", 4)] {
+        std::fs::write(folder.join(name), line.repeat(lines)).expect("a file of the record");
+    }
+    assert_eq!(
+        takes(home.folder()),
+        Takes {
+            takes: 5,
+            least: 5,
+            bytes: 5 * line.len() as u64,
+        }
+    );
+}
+
+/// The buckets of the table of the record are those of hashbrown: 4, 8 and 16 for fewer than 15
+/// takes, and above them the power of two at or above eight for each seven, so that a count whose
+/// eight sevenths are a power of two fills that power and no more. Each bucket holds
+/// [`RECORD_BUCKET`] bytes.
+#[test]
+fn the_table_of_the_record_of_the_takes_is_sized_as_the_map_of_the_std_sizes_it() {
+    let sized: Vec<u64> = [0, 1, 3, 4, 7, 8, 14, 15, 28, 29, 114_688, 114_689, 187_021]
+        .into_iter()
+        .map(buckets)
+        .collect();
+    assert_eq!(
+        sized,
+        [0, 4, 4, 8, 8, 16, 16, 32, 32, 64, 131_072, 262_144, 262_144]
+    );
+    assert_eq!(record_memory(0), 0);
+    assert_eq!(record_memory(187_021), 262_144 * RECORD_BUCKET);
+}
+
+/// The bytes of a bucket of the table of the record in the weeks of the tests of the record of the
+/// takes, counted apart from [`record_memory`], so that a test holds it: a stamp of 24 bytes, a
+/// generation of 8, a position of 32, and a byte of control.
+const RECORD_BUCKET: u64 = 24 + 8 + 32 + 1;
+
+/// The resident memory of the table of the record in the weeks of the tests of the record of the
+/// takes, where it held `takes` at once.
+fn record_table(takes: u64) -> u64 {
+    buckets(takes) * RECORD_BUCKET
+}
+
+/// The hooks posted on each day of the weeks of the tests of the record of the takes.
+const RECORD_HOOKS: usize = 100_000;
+
+/// The resident memory of the weeks of the tests of the record of the takes, but their records.
+const RECORD_BASE: u64 = 200 * 1024 * 1024;
+
+/// A week of the tests of the record of the takes, of [`RECORD_HOOKS`] hooks posted a day in a
+/// minute: the files of the record hold `held` takes at the end of each day, and the resident
+/// memory of a day is [`RECORD_BASE`], the table of the record when it held `table` takes at once,
+/// and `leaked` beside.
+fn record_week(held: &[u64], table: &[u64], leaked: &[u64]) -> (Vec<Usage>, Vec<Takes>) {
+    let takes = held
+        .iter()
+        .map(|held| Takes {
+            takes: *held,
+            least: *held,
+            bytes: held * LINE_BYTES,
+        })
+        .collect();
+    let days = table
+        .iter()
+        .zip(leaked)
+        .map(|(table, leaked)| Usage {
+            resident: RECORD_BASE + record_table(*table) + leaked,
+            handles: 100,
+        })
+        .collect();
+    (days, takes)
+}
+
+/// The days of a week of the tests of the record of the takes, posted a day in `minutes`.
+fn record_posted(minutes: u64) -> Vec<(usize, Duration)> {
+    (0..7)
+        .map(|_| (RECORD_HOOKS, Duration::from_secs(60 * minutes)))
+        .collect()
+}
+
+/// The record of the takes is judged apart from the rule of a leak. A week whose resident memory
+/// grows by the table of a record that holds the whole week, as the record of a week played in a
+/// few minutes does, and by nothing else, is level without that table, and grows past a fifth
+/// with it. The record within the hooks of a day and the day before passes its own bound, and one
+/// that holds the week when those days took an hour each to post fails it.
+#[test]
+fn the_record_of_the_takes_is_left_out_of_the_rule_of_a_leak_and_held_to_its_own_bound() {
+    let whole: Vec<u64> = (1..=7).map(|day| day * RECORD_HOOKS as u64).collect();
+    let (days, week) = record_week(&whole, &whole, &[0; 7]);
+    assert!(
+        usage::level(&days, HANDLE_SLACK).is_err(),
+        "with the table of the record, the week grows past a fifth: {days:?}"
+    );
+    assert_eq!(
+        usage::level(
+            &without_takes(&days, &week, &record_posted(1), 0),
+            HANDLE_SLACK
+        ),
+        Ok(()),
+        "without it, the week is level"
+    );
+    assert_eq!(
+        takes_bounded(&week, &record_posted(1)),
+        None,
+        "a week posted within the ticks of the bound may be held whole"
+    );
+    let level: Vec<Takes> = week
+        .iter()
+        .map(|held| Takes {
+            takes: held.takes.min(2 * RECORD_HOOKS as u64),
+            ..*held
+        })
+        .collect();
+    assert_eq!(
+        takes_bounded(&level, &record_posted(60)),
+        None,
+        "a record of the last two days passes"
+    );
+    let failure = takes_bounded(&week, &record_posted(60)).expect("a record of the week fails");
+    assert!(
+        failure.contains("holds 300000 takes at the end of day 3"),
+        "{failure}"
+    );
+}
+
+/// The growth of the table of the record that the rule of a leak leaves out hides no leak beside
+/// it. A week whose memory grows by the table of a record of the whole week and by a fifth of the
+/// second day and a mebibyte beside fails the rule, and one that grows by a fifth less a mebibyte
+/// beside the table passes, so that the growth left out is the table's, neither more nor less. A
+/// record whose files held fewer takes at the end of the second day than its table held during it
+/// grows no table that the last day does not hold already, and a leak of a fifth and a mebibyte
+/// beside it fails too: the table of the second day is sized from every hook that came by then.
+#[test]
+fn a_leak_beside_the_record_of_the_takes_fails_the_week() {
+    const MEBIBYTE: u64 = 1024 * 1024;
+    let posted = record_posted(1);
+    let whole: Vec<u64> = (1..=7).map(|day| day * RECORD_HOOKS as u64).collect();
+    let second = RECORD_BASE + record_table(whole[1]);
+    let leaked = |leak: u64| -> Vec<u64> { [0, 0, 0, 0, 0, 0, leak].to_vec() };
+    let judged = |held: &[u64], table: &[u64], leak: u64| {
+        let (days, week) = record_week(held, table, &leaked(leak));
+        usage::level(&without_takes(&days, &week, &posted, 0), HANDLE_SLACK)
+    };
+    assert!(
+        judged(&whole, &whole, second / 5 + MEBIBYTE).is_err(),
+        "a leak of a fifth and a mebibyte beside the table of the record fails the week"
+    );
+    assert_eq!(
+        judged(&whole, &whole, second / 5 - MEBIBYTE),
+        Ok(()),
+        "a growth of a fifth less a mebibyte beside the table of the record is level"
+    );
+    let two = 2 * RECORD_HOOKS as u64;
+    let lower = [
+        RECORD_HOOKS as u64,
+        RECORD_HOOKS as u64,
+        two,
+        two,
+        two,
+        two,
+        two,
+    ];
+    let table = [RECORD_HOOKS as u64, two, two, two, two, two, two];
+    assert_eq!(judged(&lower, &table, 0), Ok(()), "without a leak, level");
+    assert!(
+        judged(&lower, &table, second / 5 + MEBIBYTE).is_err(),
+        "a record read low on the second day hides no leak"
+    );
 }
