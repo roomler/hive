@@ -156,7 +156,7 @@ Hive therefore starts only the vendor's own tool, under a profile the person sig
 The accounts file is personal: Hive reads it in the home, `~/.hive/accounts.toml`, and refuses it inside a repository. Phase 1 reads each account with its id, its name, its provider, its kind and its tags, and each profile in which it is signed in on the node of the home, by its harness and its configuration directory. The `id` stays when the account is renamed, and Hive never writes it into the file: `hive check` gives a fresh id to write for an account without one, as for a project. A configuration directory is a folder written whole, or a folder below the person's folder written as `~/<names>`. One harness and one folder stand once in the file, as the file reads them, so that a profile is of one account; where two spellings of the file resolve to one folder, the first profile stands.
 
 ```toml
-# ~/.hive/accounts.toml   (syntax not final)
+# ~/.hive/accounts.toml
 [[account]]
 id = "0193a5b2-7c00-7abc-8def-0123456789ad"
 name = "personal-max"
