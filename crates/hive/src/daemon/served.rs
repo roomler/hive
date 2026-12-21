@@ -348,6 +348,13 @@ pub trait Write: Send + Sync {
     fn looked(&self, look: Look) {
         let _ = look;
     }
+
+    /// Tells the hub whether the importer of transcripts of `harness` runs, so that no session that
+    /// nothing sees ends before its first whole look (`unseen.rs`, The first looks). It writes
+    /// nothing. A writer that serves no hub drops it.
+    fn importing(&self, harness: &str, runs: bool) {
+        let _ = (harness, runs);
+    }
 }
 
 /// An input that a part hands the adapter of a harness ([`Write::hand`]).
@@ -567,6 +574,13 @@ where
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .looked(look);
+    }
+
+    fn importing(&self, harness: &str, runs: bool) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .importing(harness, runs);
     }
 }
 

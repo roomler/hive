@@ -3,8 +3,10 @@
 //!
 //! A hook may name the process of the harness that ran it, by the header [`HARNESS_PROCESS`]: its
 //! id on the node, in decimal digits. No shim of this tree sends it, and a hook that names no
-//! process leaves the watch as it is. The job of a hook that names one, on the thread of the
-//! writer of the store (`hub.rs`), watches that process for each session that the events of the
+//! process leaves the watch as it is: a session that only such hooks name, with no record and no
+//! transcript that moves, ends `lost` once its last event, and the last take of it, lie a day
+//! before the clock of the daemon (`unseen.rs`). The job of a hook that names one, on the thread of
+//! the writer of the store (`hub.rs`), watches that process for each session that the events of the
 //! hook name ([`Watched::watch`]), as the system names it then: by its id and the time at which the
 //! system made it (`sources::Process`), so that a later process that the system gives the same id
 //! is not taken for the harness.
@@ -2766,5 +2768,734 @@ mod tests {
         }
         drop(child.stdin.take());
         child.wait().expect("the child ends");
+    }
+
+    /// The minutes of the day after which a session that nothing sees ends `lost`
+    /// ([`UNSEEN_FOR_MS`](crate::daemon::unseen::UNSEEN_FOR_MS)).
+    const DAY_MINUTES: i64 = 24 * 60;
+
+    /// The tick of the ends, the watch and then the quiet sessions, as the socket runs them.
+    fn tick_ends(hubbed: &mut Hubbed) {
+        ticks(hubbed, 1);
+        tick_quiet(hubbed);
+    }
+
+    /// A session that nothing sees ends `lost` at its last event once a day has passed since
+    /// it on the clock of the daemon, and not a millisecond before, once: the crash of a harness
+    /// after a start and a call of a tool, under a session whose hooks named no process, with no
+    /// record of its process and no transcript that the importer follows, as the crash of the week
+    /// of the soak.
+    #[test]
+    fn a_session_that_nothing_sees_ends_lost_at_its_last_event_once_a_day_has_passed() {
+        let told = Arc::new(Told::default());
+        let clock = Arc::new(SimulatedClock::new(minute(0)));
+        let mut hubbed = hub_clocked(&told, &clock);
+        assert_eq!(
+            post(&mut hubbed, &hook("SessionStart", "crashed"), None),
+            200
+        );
+        clock.set(minute(5));
+        assert_eq!(post(&mut hubbed, &hook("PreToolUse", "crashed"), None), 200);
+        assert!(hubbed.hub.watched().is_empty(), "no hook named a process");
+        assert_eq!(
+            u64::try_from(DAY_MINUTES * 60_000).ok(),
+            Some(crate::daemon::unseen::UNSEEN_FOR_MS),
+            "a day"
+        );
+        for at in [6, 60, DAY_MINUTES, 4 + DAY_MINUTES] {
+            clock.set(minute(at));
+            tick_ends(&mut hubbed);
+        }
+        let before = minute(5 + DAY_MINUTES).unix_millis() - 1;
+        clock.set(Timestamp::from_unix_millis(before).expect("a time"));
+        tick_ends(&mut hubbed);
+        assert_eq!(
+            ends(&hubbed),
+            Vec::<String>::new(),
+            "a millisecond before the day: Unseen::due in crates/hive/src/daemon/unseen.rs"
+        );
+        clock.set(minute(5 + DAY_MINUTES));
+        tick_ends(&mut hubbed);
+        assert_eq!(
+            ends(&hubbed),
+            ["lost"],
+            "at the day: Hub::lose_quiet in crates/hive/src/daemon/hub.rs"
+        );
+        assert_eq!(
+            ends_at(&hubbed),
+            [minute(5).to_string()],
+            "at the call of the tool, its last event"
+        );
+        clock.set(minute(6 + 2 * DAY_MINUTES));
+        tick_ends(&mut hubbed);
+        assert_eq!(ends(&hubbed), ["lost"], "once");
+    }
+
+    /// A session that a hook or a record of this node holds by a live process, of the id and the
+    /// time at which the system made it, is never ended after a day, however long it stays
+    /// silent: the watch alone ends it, once its process is gone, at its last event.
+    #[test]
+    fn a_session_that_a_hook_or_a_record_holds_by_a_live_process_never_ends_after_a_day() {
+        let told = Arc::new(Told::default());
+        let clock = Arc::new(SimulatedClock::new(minute(0)));
+        let mut hubbed = hub_clocked(&told, &clock);
+        told.runs(41, 1);
+        told.runs(52, 7);
+        assert_eq!(
+            post(&mut hubbed, &hook("SessionStart", "hooked"), Some("41")),
+            200
+        );
+        assert_eq!(
+            post(&mut hubbed, &hook("SessionStart", "recorded"), None),
+            200
+        );
+        let records = || vec![record(52, 7, "recorded", minute(0))];
+        for day in 1..=3 {
+            let at = day * DAY_MINUTES + 5;
+            clock.set(minute(at));
+            hubbed.hub.looked(look_at(at, &[], records()));
+            ticks(&mut hubbed, 1);
+            assert!(
+                hubbed.hub.lose_quiet().is_none(),
+                "day {day}: their processes run, so the tick hands no job: judged in crates/hive/src/daemon/hub.rs"
+            );
+            assert_eq!(ends(&hubbed), Vec::<String>::new(), "day {day}");
+        }
+        assert_eq!(hubbed.hub.watched().len(), 2, "both held");
+        told.ended(41);
+        told.ended(52);
+        ticks(&mut hubbed, 2);
+        tick_quiet(&mut hubbed);
+        assert_eq!(
+            ends_at(&hubbed),
+            [minute(0).to_string(), minute(0).to_string()],
+            "the watch ends each once its process is gone, at its last event"
+        );
+    }
+
+    /// A session whose transcript the importer reads on in is not ended after a day, though no
+    /// event of it came: a transcript still read, in the middle of its file, at every look. Once
+    /// no look read on in it for a day, in a folder whose looks are no longer whole, so that it
+    /// is never quiet, it ends at its last event.
+    #[test]
+    fn a_session_whose_transcript_moves_is_not_ended_after_a_day() {
+        let told = Arc::new(Told::default());
+        let clock = Arc::new(SimulatedClock::new(minute(0)));
+        let mut hubbed = hub_clocked(&told, &clock);
+        assert_eq!(
+            post(&mut hubbed, &hook("SessionStart", "followed"), None),
+            200
+        );
+        let mut at = 0;
+        while at <= 2 * DAY_MINUTES {
+            clock.set(minute(at));
+            hubbed.hub.looked(look_at(at, &["followed"], Vec::new()));
+            tick_ends(&mut hubbed);
+            assert_eq!(
+                ends(&hubbed),
+                Vec::<String>::new(),
+                "minute {at}: its transcript moves: Quiet::moved_since in crates/hive/src/daemon/quiet.rs"
+            );
+            at += 60;
+        }
+        let last = at - 60;
+        let not_whole = |at: i64| crate::daemon::quiet::Look {
+            whole: false,
+            ..look_at(at, &[], Vec::new())
+        };
+        while at < last + DAY_MINUTES {
+            clock.set(minute(at));
+            hubbed.hub.looked(not_whole(at));
+            tick_ends(&mut hubbed);
+            assert_eq!(
+                ends(&hubbed),
+                Vec::<String>::new(),
+                "minute {at}: within the day"
+            );
+            at += 60;
+        }
+        clock.set(minute(last + DAY_MINUTES));
+        hubbed.hub.looked(not_whole(last + DAY_MINUTES));
+        tick_ends(&mut hubbed);
+        assert_eq!(
+            ends_at(&hubbed),
+            [minute(0).to_string()],
+            "a day after the last look that read on in it, at its last event"
+        );
+    }
+
+    /// The sessions that nothing sees end within the budget of time of the job of a tick, which
+    /// they share with the quiet ones: a backlog of 200, as at the first tick of a daemon that
+    /// comes to a home where they stood for days, clears over the ticks, each ending as many as the
+    /// time of their appends fits in
+    /// [`QUIET_ENDS_BUDGET_MS`](crate::daemon::quiet::QUIET_ENDS_BUDGET_MS), and each once.
+    #[test]
+    fn a_backlog_of_sessions_that_nothing_sees_clears_over_ticks_each_within_the_budget() {
+        use std::collections::BTreeSet;
+
+        use crate::daemon::hub::testing::{Costly, hub_over};
+        use crate::daemon::quiet::QUIET_ENDS_BUDGET_MS;
+
+        const BACKLOG: usize = 200;
+        const COST: u64 = 1;
+
+        let clock = Arc::new(SimulatedClock::new(minute(0)));
+        let cost = hive_core::time::Duration::from_millis(COST).expect("a cost");
+        let mut hubbed = hub_over(
+            3,
+            |store| Costly {
+                store,
+                clock: Arc::clone(&clock),
+                cost,
+            },
+            |mut parts, token| {
+                parts.clock = Arc::clone(&clock) as Arc<dyn Clock>;
+                Hub::with(
+                    parts,
+                    Given {
+                        token: Some(token),
+                        ..Given::default()
+                    },
+                )
+            },
+        );
+        let token = hubbed.token.clone();
+        for n in 0..BACKLOG {
+            let input = hook("SessionStart", &format!("s-{n:04}"));
+            let answer = hubbed.ask("POST", "/hooks/claude-code", &token, &[], input.as_bytes());
+            assert_eq!(answer.status, 200);
+        }
+        let ended = |hubbed: &Hubbed<Costly>| -> Vec<String> {
+            hubbed
+                .texts()
+                .iter()
+                .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+                .filter(|event| event["kind"] == "session.ended")
+                .map(|event| event["session"].as_str().unwrap_or("").to_owned())
+                .collect()
+        };
+        let fits = usize::try_from(QUIET_ENDS_BUDGET_MS / COST).expect("a count");
+        let mut ticks = 0;
+        let mut at = 2 * DAY_MINUTES;
+        while ended(&hubbed).len() < BACKLOG {
+            ticks += 1;
+            assert!(ticks <= BACKLOG.div_ceil(fits), "the backlog clears");
+            clock.set(minute(at));
+            at += 1;
+            let before = ended(&hubbed).len();
+            let began = clock.now();
+            if let Some(waiting) = hubbed.hub.lose_quiet() {
+                hubbed.hub.lost_quiet(waiting.kept_now());
+            }
+            let spent = u64::from(clock.now().since(began).expect("the clock moves on"));
+            let now_ended = ended(&hubbed).len() - before;
+            assert!(
+                spent <= QUIET_ENDS_BUDGET_MS,
+                "tick {ticks}: {now_ended} ends took {spent} ms of the writer, past the budget: Spent::more in crates/hive/src/daemon/quiet.rs"
+            );
+            assert_eq!(
+                now_ended,
+                fits.min(BACKLOG - before),
+                "tick {ticks}: as many as the budget holds"
+            );
+        }
+        assert_eq!(ticks, BACKLOG.div_ceil(fits), "over the ticks");
+        assert_eq!(
+            ended(&hubbed).iter().collect::<BTreeSet<_>>().len(),
+            BACKLOG,
+            "each once"
+        );
+        clock.set(minute(at));
+        assert!(hubbed.hub.lose_quiet().is_none(), "nothing more to end");
+    }
+
+    /// Posts a hook that names no process and that the harness fired `before` milliseconds before
+    /// the time of the clock of the daemon of a test at its start, with the seed `seed` in its
+    /// stamp, and gives its status.
+    fn post_fired_unnamed(hubbed: &mut Hubbed, input: &str, before: i64, seed: u8) -> u16 {
+        let token = hubbed.token.clone();
+        let stamp = fired(before, seed);
+        let answer = hubbed.ask(
+            "POST",
+            "/hooks/claude-code",
+            &token,
+            &[(crate::daemon::stamp::STAMP, stamp.as_str())],
+            input.as_bytes(),
+        );
+        answer.status
+    }
+
+    /// The kinds of the events in the log, in their order.
+    fn kinds(hubbed: &Hubbed) -> Vec<String> {
+        hubbed
+            .texts()
+            .iter()
+            .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+            .map(|event| event["kind"].as_str().unwrap_or("").to_owned())
+            .collect()
+    }
+
+    /// The first event of the kind `kind` in the log.
+    fn first_of(hubbed: &Hubbed, kind: &str) -> serde_json::Value {
+        hubbed
+            .texts()
+            .iter()
+            .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+            .find(|event| event["kind"] == kind)
+            .unwrap_or_else(|| panic!("an event {kind}"))
+    }
+
+    /// The id that the field `name` of `event` holds.
+    fn field<T: core::str::FromStr>(event: &serde_json::Value, name: &str) -> T {
+        let text = event[name].as_str().expect("an id");
+        text.parse().unwrap_or_else(|_| panic!("an id: {text}"))
+    }
+
+    /// An event of the session that `started` starts, at `at`, of the source `source`, with the
+    /// data `data`.
+    fn of_the_session(
+        started: &serde_json::Value,
+        at: Timestamp,
+        source: hive_core::event::Source,
+        data: hive_core::event::Data,
+    ) -> String {
+        use hive_core::clock::Draw;
+        use hive_core::event::{Event, EventFields, EventId};
+
+        let event = Event::new(EventFields {
+            id: Draw::given(at, [9; RANDOM_BYTES]).id(EventId::new),
+            at,
+            node: field(started, "node"),
+            source,
+            run: Some(field(started, "run")),
+            agent: Some(field(started, "agent")),
+            session: Some(field(started, "session")),
+            turn: None,
+            actor: None,
+            data,
+        })
+        .expect("an event");
+        serde_json::to_string(&event).expect("a text")
+    }
+
+    /// Appends `texts` to the log through the keeper, and brings the hub up to them.
+    fn append(hubbed: &mut Hubbed, texts: Vec<String>) {
+        let waiting = hubbed
+            .hub
+            .write(Box::new(move |writing| {
+                writing.writer().append(texts).map(|_| ())
+            }))
+            .expect("the keeper takes the job");
+        hubbed
+            .hub
+            .written(waiting.kept_now())
+            .expect("the texts are kept");
+    }
+
+    /// A session whose events still come is never ended by the day, however old the times that
+    /// they state: a start stamped two days back, as from a spool that the shim kept while no
+    /// daemon ran, or as in the week of the soak, then a tick, then a call and an end of it, gives
+    /// the end `closed` alone, and no end of its run before it. The day runs from the last take
+    /// of an event of it on the clock of the daemon as well as from the time that it states.
+    #[test]
+    fn a_session_whose_events_still_come_never_ends_by_the_day_however_old_their_times() {
+        let told = Arc::new(Told::default());
+        let clock = Arc::new(SimulatedClock::new(minute(0)));
+        let mut hubbed = hub_clocked(&told, &clock);
+        let two_days = 2 * DAY_MINUTES * 60_000;
+        let start = hook("SessionStart", "spooled");
+        assert_eq!(post_fired_unnamed(&mut hubbed, &start, two_days, 1), 200);
+        clock.set(minute(1));
+        tick_ends(&mut hubbed);
+        assert_eq!(
+            ends(&hubbed),
+            Vec::<String>::new(),
+            "taken a minute ago: Unseen::due in crates/hive/src/daemon/unseen.rs"
+        );
+        let call = hook("PreToolUse", "spooled");
+        assert_eq!(
+            post_fired_unnamed(&mut hubbed, &call, two_days - 1_000, 2),
+            200
+        );
+        let end = hook("SessionEnd", "spooled");
+        assert_eq!(
+            post_fired_unnamed(&mut hubbed, &end, two_days - 2_000, 3),
+            200
+        );
+        assert_eq!(ends(&hubbed), ["closed"], "its own end alone");
+        let kinds = kinds(&hubbed);
+        let closed = (kinds.iter())
+            .position(|kind| kind == "session.ended")
+            .expect("the end");
+        assert!(
+            !kinds[..closed].iter().any(|kind| kind == "run.ended"),
+            "no end of its run before its end: {kinds:?}"
+        );
+    }
+
+    /// No session that nothing sees ends before the first whole look of each importer of
+    /// transcripts that runs, as before it the records of the live processes have not reached
+    /// the watch; a look that is not whole is not enough. An importer that stopped holds nothing
+    /// back.
+    #[test]
+    fn no_session_that_nothing_sees_ends_before_the_first_whole_look_of_each_importer() {
+        let told = Arc::new(Told::default());
+        let clock = Arc::new(SimulatedClock::new(minute(0)));
+        let mut hubbed = hub_clocked(&told, &clock);
+        hubbed.hub.importing("claude-code", true);
+        hubbed.hub.importing("stopped-harness", true);
+        hubbed.hub.importing("stopped-harness", false);
+        assert_eq!(
+            post(&mut hubbed, &hook("SessionStart", "unread"), None),
+            200
+        );
+        clock.set(minute(DAY_MINUTES + 5));
+        tick_ends(&mut hubbed);
+        assert_eq!(
+            ends(&hubbed),
+            Vec::<String>::new(),
+            "no look yet: Hub::lose_quiet in crates/hive/src/daemon/hub.rs"
+        );
+        let part = crate::daemon::quiet::Look {
+            whole: false,
+            ..look_at(DAY_MINUTES + 6, &[], Vec::new())
+        };
+        clock.set(minute(DAY_MINUTES + 6));
+        hubbed.hub.looked(part);
+        tick_ends(&mut hubbed);
+        assert_eq!(
+            ends(&hubbed),
+            Vec::<String>::new(),
+            "a look that is not whole"
+        );
+        clock.set(minute(DAY_MINUTES + 7));
+        hubbed.hub.looked(look_at(DAY_MINUTES + 7, &[], Vec::new()));
+        tick_ends(&mut hubbed);
+        assert_eq!(
+            ends_at(&hubbed),
+            [minute(0).to_string()],
+            "after the first whole look, the importer that stopped aside: Unseen::importing in crates/hive/src/daemon/unseen.rs"
+        );
+    }
+
+    /// A session that the daemon only met, with no start of it, comes under the rule as a started
+    /// one does: where nothing sees it, it ends `lost` at its meeting a day after it.
+    #[test]
+    fn a_session_only_met_ends_lost_once_nothing_saw_it_for_a_day() {
+        use hive_core::event::{Data, Source, session};
+
+        let told = Arc::new(Told::default());
+        let clock = Arc::new(SimulatedClock::new(minute(0)));
+        // A start of the session on another daemon names its run and its agent.
+        let mut elsewhere = hub_clocked(&told, &clock);
+        assert_eq!(
+            post(&mut elsewhere, &hook("SessionStart", "met"), None),
+            200
+        );
+        let started = first_of(&elsewhere, "session.started");
+        let met = Data::SessionMet(session::Met {
+            harness: "claude-code".parse().expect("a harness"),
+            harness_id: hive_core::id::ExternalId::from_reported("met").expect("an id"),
+        });
+        let texts = vec![
+            serde_json::to_string(&first_of(&elsewhere, "run.started")).expect("a text"),
+            serde_json::to_string(&first_of(&elsewhere, "agent.started")).expect("a text"),
+            of_the_session(&started, minute(0), Source::Hive, met),
+        ];
+        let mut hubbed = hub_clocked(&told, &clock);
+        append(&mut hubbed, texts);
+        assert_eq!(
+            kinds(&hubbed).last().map(String::as_str),
+            Some("session.met")
+        );
+        clock.set(minute(DAY_MINUTES - 1));
+        tick_ends(&mut hubbed);
+        assert_eq!(ends(&hubbed), Vec::<String>::new(), "within the day");
+        clock.set(minute(DAY_MINUTES));
+        tick_ends(&mut hubbed);
+        assert_eq!(
+            ends_at(&hubbed),
+            [minute(0).to_string()],
+            "a day after its meeting: judged in crates/hive/src/daemon/hub.rs"
+        );
+    }
+
+    /// An event of a session that the writer takes after the tick picked the session keeps it, as
+    /// the job holds each end to the last sign of life that the hub saw: an event that lands
+    /// between the pick and the job ends nothing, and the session ends a day after it instead.
+    #[test]
+    fn an_event_taken_after_the_pick_keeps_a_session_that_nothing_sees() {
+        use hive_core::event::{Data, Source, session};
+
+        let told = Arc::new(Told::default());
+        let clock = Arc::new(SimulatedClock::new(minute(0)));
+        let mut hubbed = hub_clocked(&told, &clock);
+        assert_eq!(
+            post(&mut hubbed, &hook("SessionStart", "landing"), None),
+            200
+        );
+        let compacted = Data::SessionCompacted(session::Compacted {
+            context_before: None,
+            context_after: None,
+        });
+        let text = of_the_session(
+            &first_of(&hubbed, "session.started"),
+            minute(1),
+            Source::Hook,
+            compacted,
+        );
+        clock.set(minute(DAY_MINUTES));
+        let landing = hubbed
+            .hub
+            .write(Box::new(move |writing| {
+                writing.writer().append(vec![text]).map(|_| ())
+            }))
+            .expect("the keeper takes the job");
+        let waiting = hubbed.hub.lose_quiet().expect("the tick picks the session");
+        hubbed
+            .hub
+            .written(landing.kept_now())
+            .expect("the event is kept");
+        hubbed.hub.lost_quiet(waiting.kept_now());
+        assert_eq!(
+            ends(&hubbed),
+            Vec::<String>::new(),
+            "the job ends nothing: Hub::lose_quiet in crates/hive/src/daemon/hub.rs"
+        );
+        clock.set(minute(2 * DAY_MINUTES - 1));
+        tick_ends(&mut hubbed);
+        assert_eq!(ends(&hubbed), Vec::<String>::new(), "a day from its take");
+        clock.set(minute(2 * DAY_MINUTES));
+        tick_ends(&mut hubbed);
+        assert_eq!(
+            ends_at(&hubbed),
+            [minute(1).to_string()],
+            "a day after the event that landed, at it"
+        );
+    }
+
+    /// A session that Hive launched never ends by the day, however long nothing sees it: its
+    /// launch ends it.
+    #[test]
+    fn a_session_that_hive_launched_never_ends_by_the_day() {
+        let told = Arc::new(Told::default());
+        let clock = Arc::new(SimulatedClock::new(minute(0)));
+        let mut hubbed = hub_clocked(&told, &clock);
+        assert_eq!(
+            post(&mut hubbed, &hook("SessionStart", "launched-one"), None),
+            200
+        );
+        launched(&mut hubbed, "launched-one");
+        for day in 1..=3 {
+            clock.set(minute(day * DAY_MINUTES + 5));
+            tick_ends(&mut hubbed);
+            assert_eq!(
+                ends(&hubbed),
+                Vec::<String>::new(),
+                "day {day}: Hive launched it: judged in crates/hive/src/daemon/hub.rs"
+            );
+        }
+    }
+
+    /// The day runs from the time that the last event of a session states as well: where the clock
+    /// of its harness runs an hour ahead of the daemon's, an event taken at the start of the day
+    /// that states a time an hour later keeps the session until a day after that time, and it
+    /// ends then, at that time.
+    #[test]
+    fn a_session_whose_harness_runs_ahead_waits_a_day_from_the_time_that_its_last_event_states() {
+        use hive_core::event::{Data, Source, session};
+
+        let told = Arc::new(Told::default());
+        let clock = Arc::new(SimulatedClock::new(minute(0)));
+        let mut hubbed = hub_clocked(&told, &clock);
+        assert_eq!(post(&mut hubbed, &hook("SessionStart", "ahead"), None), 200);
+        let compacted = Data::SessionCompacted(session::Compacted {
+            context_before: None,
+            context_after: None,
+        });
+        let ahead = of_the_session(
+            &first_of(&hubbed, "session.started"),
+            minute(60),
+            Source::Hook,
+            compacted,
+        );
+        append(&mut hubbed, vec![ahead]);
+        clock.set(minute(DAY_MINUTES + 59));
+        tick_ends(&mut hubbed);
+        assert_eq!(
+            ends(&hubbed),
+            Vec::<String>::new(),
+            "taken a day ago, stated within the day: held_past in crates/hive/src/daemon/unseen.rs"
+        );
+        clock.set(minute(DAY_MINUTES + 60));
+        tick_ends(&mut hubbed);
+        assert_eq!(
+            ends_at(&hubbed),
+            [minute(60).to_string()],
+            "a day after the time that it states, at it"
+        );
+    }
+    /// The session of the start of the place `place` among the starts in the log, with that
+    /// start.
+    fn started(hubbed: &Hubbed, place: usize) -> (SessionId, serde_json::Value) {
+        let start = hubbed
+            .texts()
+            .iter()
+            .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+            .filter(|event| event["kind"] == "session.started")
+            .nth(place)
+            .unwrap_or_else(|| panic!("a start at the place {place}"));
+        (field(&start, "session"), start)
+    }
+
+    /// The sessions with no end (`unseen.rs`), in the order of the changes of their last events,
+    /// as the hub keeps them up, once it is held that a rebuild from the log, as at a start, gives
+    /// the same.
+    fn unended_of(hubbed: &Hubbed) -> Vec<SessionId> {
+        let [kept, rebuilt] = hubbed.unended();
+        assert_eq!(
+            kept, rebuilt,
+            "kept up as a rebuild gives it: Unended in crates/hive/src/daemon/unseen.rs"
+        );
+        kept.between(None, core::num::NonZeroU64::MAX)
+    }
+
+    /// A compaction of a session, an event by which it goes on.
+    fn compacted() -> hive_core::event::Data {
+        use hive_core::event::{Data, session};
+
+        Data::SessionCompacted(session::Compacted {
+            context_before: None,
+            context_after: None,
+        })
+    }
+
+    /// An end of a session, `closed`.
+    fn closed() -> hive_core::event::Data {
+        use hive_core::event::{Data, session};
+
+        Data::SessionEnded(session::Ended {
+            cause: hive_core::spine::EndCause::Closed {},
+            harness_id: None,
+        })
+    }
+
+    /// An event that comes again under another session, as the store lets it, leaves the sessions
+    /// with no end as a rebuild from the log does: the end of the session `a` comes again as an
+    /// event of the session `b`, so `a` has no end again, and both stand among them, kept up as at
+    /// a start.
+    #[test]
+    fn an_event_that_comes_again_under_another_session_leaves_the_sessions_as_a_rebuild_does() {
+        use hive_core::event::Source;
+
+        let told = Arc::new(Told::default());
+        let clock = Arc::new(SimulatedClock::new(minute(0)));
+        let mut hubbed = hub_clocked(&told, &clock);
+        assert_eq!(post(&mut hubbed, &hook("SessionStart", "a"), None), 200);
+        assert_eq!(post(&mut hubbed, &hook("SessionStart", "b"), None), 200);
+        let ((a, started_a), (b, started_b)) = (started(&hubbed, 0), started(&hubbed, 1));
+        assert_eq!(unended_of(&hubbed), [a, b], "two starts");
+        // The two texts state one time, so they hold one id (`of_the_session`).
+        append(
+            &mut hubbed,
+            vec![of_the_session(
+                &started_a,
+                minute(1),
+                Source::Hook,
+                closed(),
+            )],
+        );
+        assert_eq!(unended_of(&hubbed), [b], "a ended");
+        append(
+            &mut hubbed,
+            vec![of_the_session(
+                &started_b,
+                minute(1),
+                Source::Hook,
+                compacted(),
+            )],
+        );
+        assert_eq!(
+            unended_of(&hubbed),
+            [a, b],
+            "the end of a came again as an event of b, and a has no end again"
+        );
+    }
+
+    /// The sessions with no end are those that the tree holds with no end that stands, and no
+    /// other, kept up as a rebuild from the log gives them: an end takes a session out; a line of
+    /// its transcript read after the end that states a time before it takes nothing back, and
+    /// leaves no entry, however many days pass; a line that states a later time takes the end
+    /// back, and the session in again; and an end that states a time before the session last went
+    /// on does not stand, and takes nothing out.
+    #[test]
+    fn the_sessions_with_no_end_are_those_that_the_tree_holds_with_no_end_that_stands() {
+        use hive_core::event::Source;
+
+        let told = Arc::new(Told::default());
+        let clock = Arc::new(SimulatedClock::new(minute(0)));
+        let mut hubbed = hub_clocked(&told, &clock);
+        assert_eq!(
+            post(&mut hubbed, &hook("SessionStart", "closes"), None),
+            200
+        );
+        clock.set(minute(5));
+        assert_eq!(post(&mut hubbed, &hook("SessionEnd", "closes"), None), 200);
+        let (closes, started_closes) = started(&hubbed, 0);
+        assert_eq!(unended_of(&hubbed), [], "closed");
+        let late = of_the_session(
+            &started_closes,
+            minute(2),
+            Source::TranscriptImport,
+            compacted(),
+        );
+        append(&mut hubbed, vec![late]);
+        assert_eq!(
+            unended_of(&hubbed),
+            [],
+            "a late line stated before the end takes nothing back: Unended::settle in crates/hive/src/daemon/unseen.rs"
+        );
+        for day in 1..=3 {
+            clock.set(minute(day * DAY_MINUTES + 10));
+            tick_ends(&mut hubbed);
+        }
+        assert_eq!(unended_of(&hubbed), [], "three days on");
+        assert_eq!(ends(&hubbed), ["closed"], "its end stands alone");
+        let after = of_the_session(
+            &started_closes,
+            minute(7),
+            Source::TranscriptImport,
+            compacted(),
+        );
+        append(&mut hubbed, vec![after]);
+        assert_eq!(
+            unended_of(&hubbed),
+            [closes],
+            "a line after the end takes it back"
+        );
+        assert_eq!(
+            post(&mut hubbed, &hook("SessionStart", "goes-on"), None),
+            200
+        );
+        let (goes_on, started_goes_on) = started(&hubbed, 1);
+        let on = of_the_session(
+            &started_goes_on,
+            minute(3 * DAY_MINUTES + 20),
+            Source::Hook,
+            compacted(),
+        );
+        append(&mut hubbed, vec![on]);
+        let early = of_the_session(
+            &started_goes_on,
+            minute(3 * DAY_MINUTES + 18),
+            Source::Hook,
+            closed(),
+        );
+        append(&mut hubbed, vec![early]);
+        assert_eq!(
+            unended_of(&hubbed),
+            [closes, goes_on],
+            "an end stated before the session last went on does not stand"
+        );
     }
 }

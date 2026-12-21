@@ -110,6 +110,9 @@
 //! nor a record names, ends so too, and its next prompt takes the end back: the importer cannot
 //! tell a harness that waits from one that is gone, and an hour of no line is where Hive presumes it
 //! gone.
+//!
+//! A session that nothing sees, whose transcripts the importer does not follow, ends a day after
+//! its last event (`unseen.rs`), after the quiet sessions and within the same budget.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -297,6 +300,22 @@ impl Quiet {
                 })
             })
             .collect()
+    }
+
+    /// Whether a look of the importer read on in the transcripts of a session, by its harness and
+    /// the harness's id of it, or first found them, after `since` (`Held::grew`): whether its
+    /// transcripts moved since then, as far as the importer sees them (`unseen.rs`). The first look
+    /// after a start counts, as what it reads grew while no daemon ran.
+    pub fn moved_since(&self, harness: &str, session: &str, since: Timestamp) -> bool {
+        self.held
+            .get(&(harness.to_owned(), session.to_owned()))
+            .is_some_and(|held| held.grew > since)
+    }
+
+    /// Whether a whole look of the importer of `harness` came since the start (`unseen.rs`, The
+    /// first looks).
+    pub fn had_a_whole_look(&self, harness: &str) -> bool {
+        self.whole.contains_key(harness)
     }
 
     /// Forgets a session, whose end the tree holds: a look that finds it grown takes it up again,
