@@ -55,6 +55,14 @@
 //! So what it holds grows with what stands open, with the ends of the turns of each session that
 //! stands, and with one time for each ended session, and not with the calls of the log.
 //!
+//! It parts that by group ([`Parted`]): as a group folds, it forgets every session of the group,
+//! what stands open in it, the ends of its turns and the time of its end, so that it keeps nothing
+//! of a folded group and holds one time for each ended session of a group that stands alone. An
+//! event of a folded session that comes later brings its group back from the log before it is
+//! taken (`docs/concepts/storage.md`, Retention), and with it the end of the session, so such an
+//! event finds the time of that end as it would have, had the group never folded. It names no
+//! group and keeps no record.
+//!
 //! One input is left open by this: an input of a session that Hive takes after the end of that
 //! session, though its hook ran before that end, finds no end of its turn, and an adapter leaves
 //! open the call that it opens. The daemon takes the hooks of the spool from before an end of a
@@ -70,6 +78,7 @@ use hive_core::id::{AgentId, ExternalId, SessionId, TurnId};
 use hive_core::spine::{TurnEnd, TurnEndCause};
 use hive_core::time::Timestamp;
 use hive_store::contract::{Projection, Reads, Stored};
+use hive_store::log::fold::{Group, Key, Parted};
 
 /// Where an event stands in the order of the answer: its time, then its id.
 type Point = (Timestamp, EventId);
@@ -396,9 +405,34 @@ impl Projection for Outstanding {
     }
 }
 
+/// What stands open is parted by the sessions of a group (the module doc, What it forgets).
+impl Parted for Outstanding {
+    /// Forgets every session of the group: what stands open in it, the ends of its turns and the
+    /// time of its end.
+    fn forget(&mut self, group: &Group) {
+        for session in &group.sessions {
+            self.sessions.remove(session);
+            self.ended.remove(session);
+        }
+    }
+
+    /// Whether it holds a session: what stands open in it, or the time of its end. It keeps
+    /// nothing by a run, an agent or a harness id.
+    fn holds(&self, key: &Key) -> bool {
+        match key {
+            Key::Session(session) => {
+                self.sessions.contains_key(session) || self.ended.contains_key(session)
+            }
+            _ => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use hive_core::clock::Draw;
+    use core::num::NonZeroUsize;
+
+    use hive_core::clock::{Clock as _, Draw, SimulatedClock};
     use hive_core::event::permission::{self, PermissionVerdict};
     use hive_core::event::tool::{self, ToolOutcome};
     use hive_core::event::{
@@ -407,7 +441,12 @@ mod tests {
     use hive_core::id::{NodeId, RANDOM_BYTES, RunId};
     use hive_core::spine::EndCause;
     use hive_core::time::Duration;
-    use hive_store::contract::{MemoryStore, Store, StoreId, Writer, catch_up, rebuild};
+    use hive_store::contract::{
+        MemoryStore, Reader as _, Scope, Store, StoreId, Writer, catch_up, rebuild,
+    };
+    use hive_store::log::fold::{EVERY_MS, FoldedWrite, Folding, Mark, MemoryFolds};
+    use hive_store::log::follow::{Followers, Refolding, refolded_as_followed};
+    use hive_store::projections::tree::Tree;
 
     use super::*;
 
@@ -510,7 +549,7 @@ mod tests {
                 at: time(second),
                 node: NodeId::new(time(0), random(1, 1)),
                 source: Source::Hook,
-                run: Some(RunId::new(time(0), random(2, 1))),
+                run: Some(RunId::derived(at.session)),
                 agent: Some(at.agent),
                 session: Some(at.session),
                 turn,
@@ -1022,5 +1061,389 @@ mod tests {
             ]
         );
         same_in_every_order(&log.texts);
+    }
+
+    /// The bytes that a copy of the projection takes on the heap.
+    fn bytes(open: &Outstanding) -> usize {
+        crate::daemon::bytes::of_copy(open)
+    }
+
+    /// The group of a session alone, with its own agent, in the run that the ingest opens around
+    /// it, as the tree names such a group when it folds.
+    fn group_of(number: u8) -> Group {
+        let mut group = Group::of(RunId::derived(session(number)));
+        group.agents.insert(agent(number));
+        group.sessions.insert(session(number));
+        group
+    }
+
+    /// Where session `number` stands, with its own agent: its first turn, and its second.
+    fn turns_of(number: u8) -> (In, In) {
+        let at = In {
+            session: session(number),
+            agent: agent(number),
+            turn: turn(number),
+        };
+        (
+            at,
+            In {
+                turn: turn(10 + number),
+                ..at
+            },
+        )
+    }
+
+    /// The events of session `number` up to its end: it called a tool that ended, asked for a
+    /// permission, called a tool that no end followed, ended a turn, called a tool in a second
+    /// turn and then ended, at the second 7.
+    fn up_to_its_end(log: &mut Log, number: u8) {
+        let (at, then) = turns_of(number);
+        log.call(1, at, "Read", Some("toolu_01"))
+            .end(2, at, "Read", Some("toolu_01"))
+            .request(3, at, "Bash")
+            .call(4, at, "Bash", Some("toolu_02"))
+            .turn_end(5, at)
+            .call(6, then, "Glob", Some("toolu_03"))
+            .session_end(7, at);
+    }
+
+    /// The events of session 3, which stands: a call that ended in a turn that ended, and a call
+    /// and a request open in its second turn.
+    fn standing(log: &mut Log) {
+        let (at, then) = turns_of(3);
+        log.call(1, at, "Read", Some("toolu_01"))
+            .end(2, at, "Read", Some("toolu_01"))
+            .turn_end(3, at)
+            .call(4, then, "Bash", Some("toolu_02"))
+            .request(5, then, "Bash");
+    }
+
+    /// Three sessions, each with its own agent in the run that the ingest opens around it. The
+    /// sessions 1 and 2 ended ([`up_to_its_end`]), and the session 2 was taken up again after its
+    /// end, with a call open in its second turn, so that what it holds open is more than the time
+    /// of its end. The session 3 stands ([`standing`]). The texts of the first two, and those of
+    /// the third.
+    fn two_ended_and_one_that_stands() -> (Vec<String>, Vec<String>) {
+        let mut log = Log::default();
+        for number in [1, 2] {
+            up_to_its_end(&mut log, number);
+        }
+        let (_, then) = turns_of(2);
+        log.call(8, then, "Grep", Some("toolu_04"));
+        let ended = log.texts.len();
+        standing(&mut log);
+        let stands = log.texts.split_off(ended);
+        (log.texts, stands)
+    }
+
+    /// A group that folds leaves no byte of itself (the module doc, What it forgets). Kept up over
+    /// three sessions, of which the sessions 1 and 2 ended and folded, each as a group of its own,
+    /// the projection takes as many bytes as the projection of the events of the session 3 alone,
+    /// which never saw the other two, and equals it. Before the fold each ended session held the
+    /// time of its end, and the session 2 the call that it opened after it. After it the projection
+    /// holds no session that folded, and the session that stands stands as it did.
+    #[test]
+    fn a_folded_group_leaves_no_byte_of_itself() {
+        let (ended, stands) = two_ended_and_one_that_stands();
+        let mut kept = open_of(&[ended, stands.clone()].concat());
+        let never = open_of(&stands);
+        assert!(
+            bytes(&kept) > bytes(&never),
+            "before the fold, each ended session holds the time of its end: {kept:#?}"
+        );
+        assert_eq!(
+            calls(&kept, session(2)),
+            ["toolu_04"],
+            "the session 2 went on after its end"
+        );
+        for number in [1, 2] {
+            assert!(kept.holds(&Key::Session(session(number))));
+            kept.forget(&group_of(number));
+        }
+        assert_eq!(
+            bytes(&kept),
+            bytes(&never),
+            "the projection that folded takes the bytes of one that never saw the folded groups: \
+             {kept:#?}"
+        );
+        assert_eq!(
+            kept, never,
+            "the fold leaves what the session that stands gives"
+        );
+        for number in [1, 2] {
+            assert!(
+                !kept.holds(&Key::Session(session(number))),
+                "a folded session is not held, so a later event of it brings its group back"
+            );
+            assert_eq!(kept.ended(session(number)), None);
+        }
+        assert!(kept.holds(&Key::Session(session(3))));
+        assert_eq!(calls(&kept, session(3)), ["toolu_02"]);
+        assert_eq!(requests(&kept, session(3)), ["Bash"]);
+        assert_eq!(kept.turn_ends(session(3), turn(3)).len(), 1);
+    }
+
+    /// Gives the projection the events of `texts` that it reads, one after another, as the net of
+    /// the fold gives it the events of a group that comes back, with nothing reset.
+    fn taken_again(open: &mut Outstanding, texts: Vec<String>) {
+        let mut store = store();
+        store.append(texts).expect("the store takes the events");
+        let page = store
+            .reader()
+            .read(&Scope::All, None, NonZeroUsize::MAX)
+            .expect("the store reads");
+        for stored in page.entries.iter().filter_map(|entry| entry.event()) {
+            if open.reads().takes(stored) {
+                open.apply(stored);
+            }
+        }
+    }
+
+    /// A group that comes back is taken again from its events: the events of the folded sessions,
+    /// read again after the fold as the net of the fold reads them, give the projection that never
+    /// folded, and with it the time of the end of each session, so a later event of one of them at
+    /// or before that end is not taken, as where nothing folded.
+    #[test]
+    fn a_group_that_comes_back_is_taken_again_from_its_events() {
+        let (ended, stands) = two_ended_and_one_that_stands();
+        let whole = [ended.clone(), stands].concat();
+        let mut kept = open_of(&whole);
+        for number in [1, 2] {
+            kept.forget(&group_of(number));
+        }
+        taken_again(&mut kept, ended);
+        assert_eq!(kept, open_of(&whole), "the group back is as it was");
+        let mut late = Log {
+            made: 100,
+            texts: Vec::new(),
+        };
+        let at = In {
+            session: session(1),
+            agent: agent(1),
+            turn: turn(1),
+        };
+        late.call(7, at, "Edit", Some("toolu_04"));
+        taken_again(&mut kept, late.texts);
+        assert!(
+            calls(&kept, session(1)).is_empty(),
+            "a call at the end of its session is of what that end forgot"
+        );
+    }
+
+    /// A day, in seconds.
+    const DAY: u64 = 24 * 3600;
+
+    /// An event of the life of session `number`: of the run that the ingest opens around it, of
+    /// its own agent, or of the session, as `named` says which of the agent and the session it
+    /// names, in the shapes that the tree takes.
+    fn life(
+        second: u64,
+        tag: u8,
+        number: u8,
+        named: (bool, bool),
+        kind: &str,
+        data: serde_json::Value,
+    ) -> String {
+        let actor = if kind == "run.started" {
+            serde_json::json!({"kind": "person", "person": "019af463-8f9b-7006-8203-040506070809"})
+        } else {
+            serde_json::Value::Null
+        };
+        serde_json::json!({
+            "id": EventId::new(time(second), random(8, tag + number)),
+            "at": time(second),
+            "node": NodeId::new(time(0), random(1, 1)),
+            "source": if kind == "session.started" { "hook" } else { "hive" },
+            "run": RunId::derived(session(number)),
+            "agent": named.0.then(|| agent(number)),
+            "session": named.1.then(|| session(number)),
+            "turn": null,
+            "actor": actor,
+            "kind": kind,
+            "version": 1,
+            "data": data,
+        })
+        .to_string()
+    }
+
+    /// The start of the run, the agent and the session of session `number`, at the second 0.
+    fn started(number: u8) -> Vec<String> {
+        vec![
+            life(
+                0,
+                10,
+                number,
+                (false, false),
+                "run.started",
+                serde_json::json!({"project": "019af463-8f9b-7006-8203-0a0b0c0d0e20",
+                    "name": "chores", "trigger": "person", "parent": null, "step": null,
+                    "loop": null, "shape": null, "ticket": null,
+                    "owner": "019af463-8f9b-7006-8203-040506070809"}),
+            ),
+            life(
+                0,
+                20,
+                number,
+                (true, false),
+                "agent.started",
+                serde_json::json!({"parent": null, "step": null, "template": null,
+                    "name": "helper", "role": null, "hosting": "own_session", "brief": null,
+                    "worker": null}),
+            ),
+            life(
+                0,
+                30,
+                number,
+                (true, true),
+                "session.started",
+                serde_json::json!({"harness": "hive-fake",
+                    "workspace": "019af463-8f9b-7006-8203-0a0b0c0d0e21", "harness_id": null}),
+            ),
+        ]
+    }
+
+    /// The log in the stages after which the test folds, a day apart. The first day: the
+    /// sessions 1 to 3 start, each in its run, the sessions 1 and 2 go up to their end
+    /// ([`up_to_its_end`]) and their runs end a second later, and the session 3 stands
+    /// ([`standing`]). A day later the session 3 ends its open call, by when the groups of the
+    /// sessions 1 and 2 fold. Then a late call of the session 1 at its end, as a hook taken late,
+    /// brings its group back, to fold again at once. A day after that the session 3 ends its
+    /// second turn. The stages, and the texts of the session 3 alone.
+    fn refold_stages() -> (Vec<Vec<String>>, Vec<String>) {
+        let mut first: Vec<String> = (1..=3).flat_map(started).collect();
+        let mut log = Log::default();
+        for number in [1, 2] {
+            up_to_its_end(&mut log, number);
+        }
+        for number in [1, 2] {
+            first.push(life(
+                8,
+                40,
+                number,
+                (false, false),
+                "run.ended",
+                serde_json::json!({"outcome": "met"}),
+            ));
+        }
+        let ended = log.texts.len();
+        standing(&mut log);
+        let mut alone = started(3);
+        alone.extend(log.texts[ended..].iter().cloned());
+        first.extend(log.texts);
+        let (one, _) = turns_of(1);
+        let (_, then) = turns_of(3);
+        let mut later = Log {
+            made: 100,
+            texts: Vec::new(),
+        };
+        later.end(DAY + 100, then, "Bash", Some("toolu_02"));
+        let next_day = later.texts.split_off(0);
+        later.call(7, one, "Edit", Some("toolu_05"));
+        let late = later.texts.split_off(0);
+        later.turn_end(2 * DAY + 200, then);
+        let last_day = later.texts.split_off(0);
+        alone.extend(next_day.iter().chain(&last_day).cloned());
+        (vec![first, next_day, late, last_day], alone)
+    }
+
+    /// The fold of the test: a hold of a day.
+    fn folding() -> Folding {
+        Folding::new(
+            Duration::from_millis(DAY * 1000).expect("a day"),
+            Duration::from_millis(EVERY_MS).expect("the step of a batch"),
+        )
+    }
+
+    fn mark() -> Mark {
+        Mark::of("build-1", "prices", "utc", &[], &[0; 32])
+    }
+
+    /// The tree, which names the groups, and what stands open, each parted.
+    fn followers() -> Followers {
+        let mut followers = Followers::new();
+        followers.add_parted(Tree::default()).expect("one tree");
+        followers
+            .add_parted(Outstanding::default())
+            .expect("one projection of what stands open");
+        followers
+    }
+
+    /// Kept up under the fold, with a fold after each stage at the time of its latest event,
+    /// what stands open holds no byte of a group that folded: after the last stage it is what the
+    /// events of the session 3 alone give, byte for byte, and holds neither folded session, the
+    /// session 1 among them, whose group came back and folded again. A restart over the log, in
+    /// batches of one and of more, folding as it goes, gives the projections and the rows that
+    /// were kept up.
+    #[test]
+    fn refolded_as_followed_what_stands_open_keeps_nothing_of_a_folded_group() {
+        let (stages, alone) = refold_stages();
+        let mut log = store();
+        let reader = log.reader();
+        let (mut followed, mut rows, mut fold) = (followers(), MemoryFolds::default(), folding());
+        let clock = SimulatedClock::new(time(0));
+        let mut folded = Vec::new();
+        for stage in &stages {
+            log.append(stage.clone())
+                .expect("the store takes the stage");
+            let latest = (stage.iter())
+                .map(|text| {
+                    serde_json::from_str::<serde_json::Value>(text).expect("JSON")["at"].clone()
+                })
+                .map(|at| serde_json::from_value::<Timestamp>(at).expect("a time"))
+                .max()
+                .expect("a stage holds a text");
+            if latest > clock.now() {
+                clock.set(latest);
+            }
+            let caught = followed
+                .catch_up_folded(&reader, &rows)
+                .expect("the catch-up reads");
+            rows.unfold(&caught.back)
+                .expect("the rows of a group back go");
+            let folds = followed
+                .fold(&clock, &mut fold, &mark(), &reader, &mut rows, |_, _| {
+                    Ok(Vec::new())
+                })
+                .expect("the fold reads");
+            assert!(folds.failed.is_empty(), "{:?}", folds.failed);
+            folded.push(folds.folded.len());
+        }
+        assert_eq!(
+            folded,
+            [0, 2, 1, 0],
+            "the groups of the sessions 1 and 2 fold a day on, and that of the session 1 again"
+        );
+        let open = followed
+            .get::<Outstanding>()
+            .expect("what stands open is followed");
+        let never = open_of(&alone);
+        assert_eq!(
+            bytes(open),
+            bytes(&never),
+            "kept up under the fold, it takes the bytes of one that never saw the folded groups: \
+             {open:#?}"
+        );
+        assert_eq!(*open, never, "it is what the session 3 gives");
+        for number in [1, 2] {
+            assert!(!followed.holds(&Key::Session(session(number))));
+        }
+        let whole: Vec<String> = stages.concat();
+        for batch in [1, 3, 64] {
+            let refolding = Refolding {
+                folding: folding(),
+                mark: mark(),
+                families: &[],
+                answers: &|_, _| Ok(Vec::new()),
+            };
+            let mut again = store();
+            let rows: [&mut dyn FoldedWrite; 2] =
+                [&mut MemoryFolds::default(), &mut MemoryFolds::default()];
+            let batch = NonZeroUsize::new(batch).expect("a size of a batch");
+            if let Err(unequal) =
+                refolded_as_followed(&mut again, rows, followers, &whole, batch, &refolding)
+            {
+                panic!("batches of {batch}: {unequal}");
+            }
+        }
     }
 }

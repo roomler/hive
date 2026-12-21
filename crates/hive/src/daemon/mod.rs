@@ -70,6 +70,8 @@
 
 pub mod assets;
 pub mod background;
+#[cfg(test)]
+mod bytes;
 pub mod command;
 pub mod defined;
 pub mod diagnostics;
