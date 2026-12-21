@@ -118,7 +118,7 @@ Definitions are files, so they are versioned and reviewable. A project that may 
 The `id` is the project's id, which stays when the project is renamed or moved. Hive never writes it into the file: `hive check` gives a fresh id to write for a file without one. Every checkout of a repository holds its `.hive/project.toml`, and checkouts whose files give one id, one name and one parent are one project: each checkout is a workspace of it, and it is sealed where any of them says so. A project is kept in its repositories or in a folder of the home, never in both.
 
 ```toml
-# .hive/project.toml   (syntax not final)
+# .hive/project.toml
 id = "0193a5b2-7c00-7abc-8def-0123456789ab"
 name = "shop-backend"
 parent = "clients/acme"

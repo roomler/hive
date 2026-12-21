@@ -90,7 +90,7 @@ A request counts on the day of its time, a calendar day in the zone of the insta
 The table is the file `prices.toml`. The one that Hive ships holds the vendors' list prices with the day they were read, and names each model by every spelling that a harness writes for it. A file of the same name in the home is laid over it: for each model, token class and conditions that the person prices, the person's rows hold from their first day on, and the shipped rows before it. `neutral` names each condition that changes no price with its setting, or with a list of its settings where a harness writes one setting in more than one word: Claude Code writes the standard speed as `standard` in a transcript and as `normal` in what its telemetry writes, so the shipped table names `speed = ["standard", "normal"]`. A list names one setting at least and each setting once, or the table is refused at that line. The neutral settings of the person's table join those of the shipped one. Amounts are US dollars per million tokens, or per million uses:
 
 ```toml
-# ~/.hive/prices.toml   (syntax not final)
+# ~/.hive/prices.toml
 as_of = 2026-12-01
 neutral = { speed = ["standard", "normal"] }
 

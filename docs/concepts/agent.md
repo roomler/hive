@@ -74,7 +74,7 @@ Agents talk through typed **messages**, not free text. Worker to coordinator: `s
 
 ```markdown
 ---
-# .hive/roles/reviewer.md   (syntax not final)
+# .hive/roles/reviewer.md
 name: reviewer
 tier: deep
 tools: [read, execute]

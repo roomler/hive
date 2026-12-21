@@ -53,7 +53,7 @@ A part that the router did not choose, because it took the part as it found the 
 A rule in a reason, whether it gave the harness or the tier or its ladder escalated, is named with the project whose router's file declares it, or none for one of the installation's own, since a pin of a parent holds in its children beside the child's own rules and a rule's name is unique only within the project that declares it.
 
 ```toml
-# .hive/router.toml   (syntax not final)
+# .hive/router.toml
 
 # A pin: the requirement, stated once, in a place that enforces it.
 [[rule]]
