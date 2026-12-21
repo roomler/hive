@@ -17,7 +17,7 @@ use hive_core::id::{
 };
 use hive_core::name::{HarnessName, RoleName};
 use hive_core::placement::{DialSetting, Reason, Tier, TierSource};
-use hive_core::spine::{AgentRole, Hosting, Trigger};
+use hive_core::spine::{AgentRole, EndCause, Hosting, RunOutcome, Trigger};
 use hive_core::time::{Duration, Timestamp};
 use hive_store::contract::{MemoryStore, Store, StoreId, Writer, rebuild};
 
@@ -244,6 +244,38 @@ pub(crate) fn session_started(
                 harness: harness(harness_name),
                 workspace: workspace_id(workspace),
                 harness_id: None,
+            }),
+        )
+    })
+}
+
+/// The end of the session `session` of the agent `agent` of the run `run`, closed, by the event
+/// `id` at `second`, from Hive.
+pub(crate) fn session_ended(id: u8, second: u64, (run, agent, session): (u8, u8, u8)) -> String {
+    text(EventFields {
+        run: Some(run_id(run)),
+        agent: Some(agent_id(agent)),
+        session: Some(session_id(session)),
+        ..fields(
+            id,
+            second,
+            Data::SessionEnded(session::Ended {
+                cause: EndCause::Closed {},
+                harness_id: None,
+            }),
+        )
+    })
+}
+
+/// The end of the run `run`, its goal met, by the event `id` at `second`, from Hive.
+pub(crate) fn run_ended(id: u8, second: u64, run: u8) -> String {
+    text(EventFields {
+        run: Some(run_id(run)),
+        ..fields(
+            id,
+            second,
+            Data::RunEnded(run::Ended {
+                outcome: RunOutcome::Met,
             }),
         )
     })
