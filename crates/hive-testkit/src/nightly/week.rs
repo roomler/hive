@@ -18,6 +18,15 @@
 //! hook moved by one span, whose last step ends at that time. The closes and the folds then come at
 //! the ticks of the daemon, and no code of the test reads the clock of the system.
 //!
+//! # A case on the first day
+//!
+//! [`Week::gathering`] plays the sessions of one case of the whole week on its first day: a step of
+//! a later day plays none of them, and a step of the first day plays, after its own sessions, those
+//! that the same step of each later day would have played, in the same projects. The week so plays
+//! as many sessions of each case, and the same hooks of each, as the week that it gathers. The soak
+//! gathers the case whose session ends in nothing, which no rule of a daemon ends within a week
+//! played in minutes, so that its sessions stand from the first day and grow nothing after it.
+//!
 //! The scale says how many sessions a step starts. At scale 1 the week is 1,008 steps of one
 //! session, measured to post 8,664 hooks that the store keeps as 12,442 events. The night plays
 //! [`NIGHT`], the least scale whose week holds a million events: 11,664 sessions a day, measured on
@@ -72,8 +81,9 @@ const SEED_TAG: [u8; 4] = *b"week";
 /// One hook of the week, as a shim posts it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Hook {
-    /// The session of its step that fires it, from 0 to the scale: the soak posts the hooks of one
-    /// session over one connection, in order.
+    /// The session of its step that fires it, from 0 to the scale, and on from the scale for the
+    /// sessions of a gathered case on the first day ([`Week::sessions`]): the soak posts the hooks
+    /// of one session over one connection, in order.
     pub session: u32,
     /// The case that its session plays.
     pub case: Case,
@@ -92,6 +102,9 @@ pub struct Week {
     pub scale: u32,
     /// The first time of the week, the start of its first step, in unix milliseconds.
     pub from_ms: i64,
+    /// The case whose sessions of the whole week the first day plays ([`Week::gathering`]), or
+    /// `None` where each step plays its own.
+    pub gathered: Option<Case>,
 }
 
 impl Week {
@@ -100,6 +113,17 @@ impl Week {
         Self {
             scale: scale.max(1),
             from_ms: FROM_MS,
+            gathered: None,
+        }
+    }
+
+    /// The same week, with the sessions of `case` of the whole week played on its first day (the
+    /// module doc, A case on the first day): a step of a later day plays none of them, and a step
+    /// of the first day plays, after its own sessions, those of the same step of each later day.
+    pub fn gathering(self, case: Case) -> Self {
+        Self {
+            gathered: Some(case),
+            ..self
         }
     }
 
@@ -129,17 +153,61 @@ impl Week {
         format!("week-{step}-{session}")
     }
 
-    /// The hooks of the step `step`, in the order in which they are posted: the sessions of the
-    /// step one after the other, each with the points of its case in the order in which they
-    /// arrive. The `n`th hook of the step is stamped `n` milliseconds after the start of the step.
-    pub fn step(&self, step: u32) -> Vec<Hook> {
+    /// The sessions that the step `step` plays, in order: the number of each in its step, its
+    /// case and its project. The case and the project of a session come from its place in the week,
+    /// the steps before it times the scale and its number. A week that gathers a case
+    /// ([`Week::gathering`]) plays none of its sessions after the first day, and plays them on the
+    /// first day after the step's own sessions, numbered on from the scale, each with the case and
+    /// the project of its place in the later step.
+    pub fn sessions(&self, step: u32) -> Vec<(u32, Case)> {
+        self.placed(step)
+            .into_iter()
+            .map(|(session, case, _)| (session, case))
+            .collect()
+    }
+
+    /// The sessions of the step `step` with the project of each ([`Week::sessions`]).
+    fn placed(&self, step: u32) -> Vec<(u32, Case, &'static str)> {
         let cases: Vec<Case> = Case::all().collect();
+        let at = |step: u32, session: u32| {
+            let place = u64::from(step) * u64::from(self.scale) + u64::from(session);
+            (
+                cases[usize::try_from(place % cases.len() as u64).expect("a place")],
+                PROJECTS[usize::try_from(place % FOLDERS as u64).expect("a place")],
+            )
+        };
+        let mut placed = Vec::new();
+        for session in 0..self.scale {
+            let (case, project) = at(step, session);
+            if step < DAY || self.gathered != Some(case) {
+                placed.push((session, case, project));
+            }
+        }
+        if let Some(gathered) = self.gathered
+            && step < DAY
+        {
+            let mut next = self.scale;
+            for later in (step + DAY..STEPS).step_by(DAY as usize) {
+                for session in 0..self.scale {
+                    let (case, project) = at(later, session);
+                    if case == gathered {
+                        placed.push((next, case, project));
+                        next += 1;
+                    }
+                }
+            }
+        }
+        placed
+    }
+
+    /// The hooks of the step `step`, in the order in which they are posted: the sessions of the
+    /// step one after the other ([`Week::sessions`]), each with the points of its case in the order
+    /// in which they arrive. The `n`th hook of the step is stamped `n` milliseconds after the start
+    /// of the step.
+    pub fn step(&self, step: u32) -> Vec<Hook> {
         let mut hooks = Vec::new();
         let mut n: u32 = 0;
-        for session in 0..self.scale {
-            let place = u64::from(step) * u64::from(self.scale) + u64::from(session);
-            let case = cases[usize::try_from(place % cases.len() as u64).expect("a place")];
-            let project = PROJECTS[usize::try_from(place % FOLDERS as u64).expect("a place")];
+        for (session, case, project) in self.placed(step) {
             let run = Run::at(
                 &Self::session_of(step, session),
                 Start::New,
@@ -309,6 +377,71 @@ mod tests {
             first,
             "a week moved back is the week"
         );
+    }
+
+    /// A week that gathers a case plays as many sessions of each case, and as many hooks, as the
+    /// week that it gathers, plays none of the gathered case after the first day, and gives each
+    /// hook a seed and a time of its own within the ten minutes of its step, and each session a
+    /// number of its own in its step, which its id names.
+    #[test]
+    fn a_week_that_gathers_a_case_plays_it_on_the_first_day_alone_and_as_often() {
+        let gathered = Case::TreeEnded;
+        let count = |week: &Week| {
+            let mut cases = std::collections::BTreeMap::<&str, usize>::new();
+            let mut hooks = 0;
+            for step in 0..STEPS {
+                for (_, case) in week.sessions(step) {
+                    *cases.entry(case.name()).or_default() += 1;
+                }
+                hooks += week.step(step).len();
+            }
+            (cases, hooks)
+        };
+        for scale in [1, 3] {
+            let (week, first) = (Week::at(scale), Week::at(scale).gathering(gathered));
+            assert_eq!(week.gathered, None);
+            assert_eq!(first.ending_at(FROM_MS).gathered, Some(gathered));
+            let (cases, hooks) = count(&week);
+            assert_eq!(count(&first), (cases.clone(), hooks), "at scale {scale}");
+            let (mut seeds, mut stamps, mut numbers) =
+                (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+            let mut on_the_first_day = 0;
+            for step in 0..STEPS {
+                let sessions = first.sessions(step);
+                let of_the_case = sessions
+                    .iter()
+                    .filter(|(_, case)| *case == gathered)
+                    .count();
+                if step < DAY {
+                    on_the_first_day += of_the_case;
+                } else {
+                    assert_eq!(of_the_case, 0, "the step {step} plays none of the case");
+                    assert_eq!(
+                        sessions,
+                        week.sessions(step)
+                            .into_iter()
+                            .filter(|(_, case)| *case != gathered)
+                            .collect::<Vec<_>>(),
+                        "a later step plays its own sessions but the case"
+                    );
+                }
+                let from = first.step_from_ms(step);
+                for hook in first.step(step) {
+                    assert!(seeds.insert(hook.seed), "a seed given twice: {hook:?}");
+                    assert!(stamps.insert(hook.at_ms), "a time given twice: {hook:?}");
+                    assert!((from..from + STEP_MS).contains(&hook.at_ms), "{hook:?}");
+                    let id = Week::session_of(step, hook.session);
+                    assert!(hook.input.contains(&id), "{id} fires {}", hook.input);
+                }
+                numbers.extend(sessions.iter().map(|(session, _)| (step, *session)));
+            }
+            assert_eq!(on_the_first_day, cases[gathered.name()], "at scale {scale}");
+            assert_eq!(
+                numbers.len(),
+                cases.values().sum::<usize>(),
+                "each session has a number of its own in its step"
+            );
+        }
     }
 
     #[test]
