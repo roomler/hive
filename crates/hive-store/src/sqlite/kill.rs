@@ -901,6 +901,7 @@ fn with_one_more() -> &'static [Migration] {
         version: schema::known() + 1,
         name: "later",
         sql: "CREATE TABLE later (one INTEGER PRIMARY KEY) STRICT;",
+        then: None,
     });
     Box::leak(migrations.into_boxed_slice())
 }

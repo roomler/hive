@@ -180,6 +180,20 @@ pub(crate) fn surface(store: &mut dyn FoldedWrite) {
         "a row reads back as it was written"
     );
     let all = Narrow::default();
+    let one_key = Key::Run(run(1)).text();
+    assert!(
+        (store.page(
+            &old,
+            KEYS,
+            Order::OldestFirst,
+            None,
+            &all,
+            NonZeroUsize::MIN
+        ))
+        .is_err()
+            && store.row(&old, KEYS, &one_key).is_err(),
+        "the keys that find a group are no family of answers"
+    );
     let (k1, k2) = (one.key.clone(), two.key.clone());
     assert_eq!(
         keys(store, &old, Order::NewestFirst, None, &all, 9),

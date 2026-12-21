@@ -23,7 +23,10 @@ use core::fmt;
 /// The application id of a store of Hive: `Hive` in ASCII.
 pub const APPLICATION_ID: i32 = 0x4869_7665;
 
-/// One migration: its number, its name and its SQL.
+/// What a migration does after its SQL, on the connection of the opening.
+pub type Then = fn(&rusqlite::Connection) -> Result<(), crate::contract::StoreError>;
+
+/// One migration: its number, its name, its SQL and what it does after its SQL.
 #[derive(Clone, Copy, Debug)]
 pub struct Migration {
     /// The version that a file holds once it ran.
@@ -32,6 +35,10 @@ pub struct Migration {
     pub name: &'static str,
     /// The SQL.
     pub sql: &'static str,
+    /// What the migration does after its SQL, in the same transaction, that SQL cannot do:
+    /// migration 5 deflates the streams of the data of the folded groups, which its SQL copies
+    /// as they are.
+    pub then: Option<Then>,
 }
 
 /// Every migration, in order. A later block adds one at the end and changes none.
@@ -40,21 +47,31 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 1,
         name: "events",
         sql: include_str!("../../migrations/0001-events.sql"),
+        then: None,
     },
     Migration {
         version: 2,
         name: "folded",
         sql: include_str!("../../migrations/0002-folded.sql"),
+        then: None,
     },
     Migration {
         version: 3,
         name: "rows-indexes",
         sql: include_str!("../../migrations/0003-rows-indexes.sql"),
+        then: None,
     },
     Migration {
         version: 4,
         name: "rows-of-group",
         sql: include_str!("../../migrations/0004-rows-of-group.sql"),
+        then: None,
+    },
+    Migration {
+        version: 5,
+        name: "folded-marks",
+        sql: include_str!("../../migrations/0005-folded-marks.sql"),
+        then: Some(super::folded::deflate_plain),
     },
 ];
 
@@ -119,11 +136,13 @@ mod tests {
             version: 1,
             name: "events",
             sql: "",
+            then: None,
         },
         Migration {
             version: 2,
             name: "later",
             sql: "",
+            then: None,
         },
     ];
 

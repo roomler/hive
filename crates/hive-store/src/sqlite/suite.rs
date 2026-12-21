@@ -29,8 +29,8 @@ use uuid::Uuid;
 
 use super::{FILE, SqliteReader, SqliteStore, backup};
 use crate::contract::{
-    Appended, BlobError, Blobs, Claim, Counts, Difference, Entry, MemoryStore, Page, Passed,
-    Position, ReadError, Reader, Scope, Store, StoreError, StoreId, Stored, Writer,
+    Appended, BlobError, Blobs, Claim, Counts, Difference, Earlier, Entry, MemoryStore, Page,
+    Passed, Position, ReadError, Reader, Scope, Store, StoreError, StoreId, Stored, Writer,
 };
 
 /// A store on SQLite in a home of the kit. The home is removed once the store and every reader
@@ -144,6 +144,10 @@ impl Reader for OnDiskReader {
         self.reader.ids_of(scope, until, page)
     }
 
+    fn earlier(&self, id: Uuid, before: u64) -> Result<Vec<Earlier>, StoreError> {
+        self.reader.earlier(id, before)
+    }
+
     fn get(&self, id: Uuid) -> Result<Option<Stored>, StoreError> {
         self.reader.get(id)
     }
@@ -162,6 +166,19 @@ impl Reader for OnDiskReader {
 }
 
 crate::store_suite!(make, copy);
+
+/// The store on SQLite gives the earlier places of an id (`Reader::earlier`), through the wrapper
+/// that the suite runs on, so that a wrapper that does not pass the method through fails here: an
+/// id that it never held has none. The property of the suite takes a store that refuses at every
+/// call, and fails one that gives for some ids, so on SQLite it holds every place.
+#[test]
+fn the_store_on_sqlite_gives_the_earlier_places_of_an_id() {
+    let earlier = make().reader().earlier(Uuid::nil(), u64::MAX);
+    assert!(
+        matches!(earlier.as_deref(), Ok([])),
+        "the store on SQLite gives the earlier places of an id, and none of an id that it never held: {earlier:?}. Look at read::earlier in crates/hive-store/src/sqlite/read.rs"
+    );
+}
 
 // The store against the store in memory, which the suite holds to the contract: the same appends
 // give the same answers, positions and pages, and a repeat changes nothing of the log.

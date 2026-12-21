@@ -37,10 +37,10 @@ use std::collections::BTreeSet;
 use hive_core::clock::Clock;
 use hive_core::id::RunId;
 use hive_core::time::Timestamp;
-use uuid::Uuid;
 
 use super::fold::{
-    Folded, FoldedRead, FoldedWrite, Folding, Group, Key, Mark, Parted, RECORDS, Row, record_key,
+    Folded, FoldedAt, FoldedRead, FoldedWrite, Folding, Group, Key, Mark, Parted, RECORDS, Row,
+    record_key,
 };
 use crate::contract::projection::MOST_PASSES;
 use crate::contract::{
@@ -353,27 +353,18 @@ impl Followers {
         Ok(true)
     }
 
-    /// A group as it folds under `mark` at `at`: its answers, the record that each parted
-    /// projection keeps of it, and the key of each event of it up to `at`, read through `reader`.
-    /// The events of a group without a record are those of its runs and of its sessions; those of
-    /// a group with one are those of its sessions and those of its runs whose envelope names no
-    /// session or one of its own, since the events of its parts are their own.
+    /// A group as it folds under `mark` at `at`: its answers and the record that each parted
+    /// projection keeps of it. It holds no key of an event: the key of an event finds the group by
+    /// the run and the session at which the log held the event ([`found_by`]), which the keys of
+    /// the group hold.
     fn folded_of(
         &self,
-        reader: &dyn Reader,
         group: Group,
         mark: Mark,
         at: Position,
         mut rows: Vec<Row>,
     ) -> Result<Folded, StoreError> {
         let records = self.records(&group);
-        let through = if records.is_empty() {
-            Through::All
-        } else {
-            Through::Own
-        };
-        let events = event_ids_of(reader, &group, through, at.change().get(), self.page)?;
-        rows.extend(events.into_iter().map(|id| Row::key(&Key::Event(id))));
         rows.extend(
             records
                 .into_iter()
@@ -499,8 +490,7 @@ impl Followers {
 
     /// Folds the groups that ended before the hold, by the hub's clock, group by group, and gives
     /// what became of them. For each group, `answers` gives its rows from the projections as they
-    /// hold it, the fold adds the key of each event of it up to the position of the projections,
-    /// read through `reader`, and the record that each parted projection keeps of it, the store
+    /// hold it, the fold adds the record that each parted projection keeps of it, and the store
     /// writes them with the keys of the group under `mark` in a unit of its own, and only then
     /// does every parted projection forget the group. The groups fold in the order in which the
     /// projection that names them gives them, a part before the group that it is of, so that a
@@ -536,12 +526,14 @@ impl Followers {
     /// duty alone: a group given that no longer ended folds all the same, with no event lost, as
     /// its next event brings it back, and a session that joined it after the caller's read stays
     /// in memory. Where no group is given, the call is the end of a fold, which bounds the memory
-    /// of the projections as a fold does where nothing folds.
+    /// of the projections as a fold does where nothing folds. The fold of a group reads nothing of
+    /// the log, since its rows hold no key of an event, and the reader stays in the call as its
+    /// callers give it.
     pub fn fold_given(
         &mut self,
         clock: &dyn Clock,
         folding: &mut Folding,
-        (mark, reader): (&Mark, &dyn Reader),
+        (mark, _reader): (&Mark, &dyn Reader),
         store: &mut dyn FoldedWrite,
         groups: Vec<Group>,
         mut answers: impl FnMut(&Self, &Group) -> Result<Vec<Row>, StoreError>,
@@ -567,7 +559,7 @@ impl Followers {
                 }
             };
             let run = group.run;
-            let folded = self.folded_of(reader, group, *mark, at, rows)?;
+            let folded = self.folded_of(group, *mark, at, rows)?;
             if let Err(error) = store.fold(core::slice::from_ref(&folded)) {
                 folds.failed.push((run, error));
                 continue;
@@ -965,7 +957,7 @@ impl Followers {
 
     /// The keys that an event names over what memory holds now: the run, the agent and the
     /// session of its envelope, each key that a parted projection says that it names, and its own
-    /// id where it comes again.
+    /// id where it comes again, whose key finds the groups that held it ([`found_by`]).
     fn keys_of(&self, event: &Stored) -> Vec<Key> {
         let mut named = stated_keys(event);
         for parted in self.parted_ones() {
@@ -1016,18 +1008,7 @@ impl Followers {
             if self.holds(key) {
                 continue;
             }
-            let found = folded.found(key)?;
-            if found.is_empty() {
-                // A key of an event that no row holds names the run, the agent and the session
-                // that the log holds of the event, such as the event that a report is about.
-                if let Key::Event(id) = key
-                    && let Some(event) = reader.get(*id)?
-                {
-                    brought |= self.back_to(reader, folded, &stated_keys(&event), until, back)?;
-                }
-                continue;
-            }
-            for found in found {
+            for found in found_by(reader, folded, key, until + 1)? {
                 if found.change.get() > until || back.contains(&found.group) {
                     continue;
                 }
@@ -1177,35 +1158,41 @@ fn every_folded(folded: &dyn FoldedRead, back: &mut Vec<RunId>) -> Result<(), St
     Ok(())
 }
 
-/// The ids of the events of a group that `through` names, of its runs by `Scope::Run` and of its
-/// sessions by `Scope::Session`, at changes up to `until`, each once: what [`events_of`] gives of
-/// their ids, read without their texts (`Reader::ids_of`), since the fold keeps no more of them
-/// than the key of each, and reads them in the hold of the projections.
-fn event_ids_of(
+/// Where the groups that a key finds are folded. No row holds the key of an event: the groups that
+/// held an event are those of the run, the agent and the session that the log holds of it, and of
+/// the run and the session that each change of its id below `before` that is no longer its last
+/// stated (`Reader::earlier`), each group under each mark once. A group that held the event when
+/// it folded held it by its run or its session, so the keys of the group find it by one of them:
+/// an event that comes again elsewhere, and the event that a report is about, find so the group
+/// that held it, and the fold keeps no key of an event for that. A group that held one of those
+/// runs or sessions and not the event, as the group of a run whose event a part of another group
+/// held, is found as well, which costs a fold and changes no answer.
+fn found_by<F: FoldedRead + ?Sized>(
     reader: &dyn Reader,
-    group: &Group,
-    through: Through,
-    until: u64,
-    page: NonZeroUsize,
-) -> Result<BTreeSet<Uuid>, StoreError> {
-    let runs = group.runs.iter().map(|run| Scope::Run(*run));
-    let sessions = group
-        .sessions
-        .iter()
-        .map(|session| Scope::Session(*session));
-    let mut ids = BTreeSet::new();
-    for scope in runs.chain(sessions) {
-        // A part holds the events of its own sessions: the events of a run that name another
-        // session are of a part.
-        let parts_apart = through == Through::Own && matches!(scope, Scope::Run(_));
-        for (id, session) in reader.ids_of(&scope, until, page)? {
-            let of_a_part = session.is_some_and(|session| !group.sessions.contains(&session));
-            if !(parts_apart && of_a_part) {
-                ids.insert(id);
+    folded: &F,
+    key: &Key,
+    before: u64,
+) -> Result<Vec<FoldedAt>, StoreError> {
+    let Key::Event(id) = key else {
+        return folded.found(key);
+    };
+    let mut keys = BTreeSet::new();
+    if let Some(event) = reader.get(*id)? {
+        keys.extend(stated_keys(&event));
+    }
+    for earlier in reader.earlier(*id, before)? {
+        keys.extend(earlier.run.map(Key::Run));
+        keys.extend(earlier.session.map(Key::Session));
+    }
+    let mut found: Vec<FoldedAt> = Vec::new();
+    for key in keys {
+        for at in folded.found(&key)? {
+            if !found.contains(&at) {
+                found.push(at);
             }
         }
     }
-    Ok(ids)
+    Ok(found)
 }
 
 /// Gives `each` the events of a group that `through` names, of its runs by `Scope::Run` and of
@@ -1846,10 +1833,11 @@ mod tests {
         }
     }
 
-    /// T137: a fold whose read fails gives the error before the end of the fold and forgets no
-    /// group: the next fold forgets the groups, and gives the end after them.
+    /// A fold reads nothing of the log, since its rows hold no key of an event: with a reader
+    /// whose every read fails, it folds both groups of the play and gives the end after them,
+    /// once, and a second fold finds nothing more to fold.
     #[test]
-    fn a_fold_whose_read_fails_gives_no_end_and_the_next_fold_gives_it() {
+    fn a_fold_reads_nothing_of_the_log() {
         use crate::log::fold::MemoryFolds;
         use crate::log::fold::play::{self, Ends};
         use crate::log::fold::tests::{at, mark};
@@ -1868,31 +1856,17 @@ mod tests {
             SimulatedClock::new(at(9, 0)),
             Failing::new(memory.reader(), 0, false),
         );
-        let failed = followers.fold(
-            &clock,
-            &mut folding,
-            &mark("build-1"),
-            &failing,
-            &mut rows,
-            play::answers,
-        );
-        assert!(failed.is_err(), "the read of the events of a group fails");
-        assert_eq!(
-            followers.get::<Ends>().expect("the stand-in is followed"),
-            &Ends::default(),
-            "no group is forgotten, and no end is given"
-        );
         let folds = followers
             .fold(
                 &clock,
                 &mut folding,
                 &mark("build-1"),
-                &memory.reader(),
+                &failing,
                 &mut rows,
                 play::answers,
             )
-            .expect("the fold writes");
-        assert_eq!(folds.folded.len(), 2, "the next fold folds both groups");
+            .expect("the fold reads nothing of the log");
+        assert_eq!(folds.folded.len(), 2, "the fold folds both groups");
         assert_eq!(
             followers.get::<Ends>().expect("the stand-in is followed"),
             &Ends {
@@ -1901,6 +1875,90 @@ mod tests {
             },
             "and gives the end after them"
         );
+        let again = followers
+            .fold(
+                &clock,
+                &mut folding,
+                &mark("build-1"),
+                &failing,
+                &mut rows,
+                play::answers,
+            )
+            .expect("the fold reads nothing of the log");
+        assert!(again.folded.is_empty(), "nothing more folds");
+    }
+
+    /// The key of an event finds the groups that held it by the run and the session at which the
+    /// log holds it, and once it moved, by those of each earlier change of its id below the bound
+    /// (`Reader::earlier`), since no row holds the key of an event: an event that names the run
+    /// and the session, one that names the session alone and one that names the run alone each
+    /// find the group of their run after they came again elsewhere. An id that the log does not
+    /// hold finds nothing.
+    #[test]
+    fn the_key_of_an_event_finds_its_group_through_its_earlier_places() {
+        use crate::log::fold::MemoryFolds;
+        use crate::log::fold::play;
+        use crate::log::fold::tests::{at, id, mark, run, session};
+
+        for n in [1, 2, 3] {
+            let mut memory = store(13);
+            memory
+                .append(play::play())
+                .expect("the store in memory appends");
+            let mut followers = play::followers(true);
+            followers
+                .catch_up(&memory.reader())
+                .expect("the projections catch up");
+            let (mut rows, mut folding) = (MemoryFolds::default(), play::folding());
+            let folds = followers
+                .fold(
+                    &SimulatedClock::new(at(9, 0)),
+                    &mut folding,
+                    &mark("build-1"),
+                    &memory.reader(),
+                    &mut rows,
+                    play::answers,
+                )
+                .expect("the fold writes");
+            assert!(folds.folded.contains(&run(1)), "the group of run 1 folds");
+            let groups = |reader: &MemoryReader, key: &Key, before: u64| {
+                found_by(reader, &rows, key, before)
+                    .expect("the keys read")
+                    .into_iter()
+                    .map(|found| found.group)
+                    .collect::<Vec<_>>()
+            };
+            let event = Key::Event(id::<Uuid>(3, n));
+            assert_eq!(
+                groups(&memory.reader(), &event, u64::MAX),
+                [run(1)],
+                "event {n}: where the log holds it"
+            );
+            let made = memory
+                .append(vec![play::again(
+                    n,
+                    at(0, 10),
+                    Some(run(9)),
+                    Some(session(9)),
+                )])
+                .expect("the store in memory appends");
+            let moved = match made.first() {
+                Some(crate::contract::Appended::Replaced { position, .. }) => {
+                    position.change().get()
+                }
+                other => panic!("event {n} comes again in place: {other:?}"),
+            };
+            assert_eq!(
+                groups(&memory.reader(), &event, moved + 1),
+                [run(1)],
+                "event {n}: by the place at which the log held it before"
+            );
+            assert_eq!(
+                groups(&memory.reader(), &Key::Event(id::<Uuid>(3, 99)), moved + 1),
+                [],
+                "an id that the log does not hold finds nothing"
+            );
+        }
     }
 
     /// A pass that fails in its middle leaves no projection with a part of it: every projection
