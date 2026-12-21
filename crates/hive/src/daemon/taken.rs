@@ -75,31 +75,64 @@
 //!
 //! # How long
 //!
-//! A stamp is kept while its input can come again. A shim keeps an input in the spool within its
-//! own life, which the harness ends at the timeout of the hook, a few seconds as the setup of Hive
-//! writes it (block B12), and a file that the spool holds stays there until a drain takes it. So
-//! on the tick of the daemon (`listen.rs`), which comes [`CLOSE_EVERY`] after the one before it at
-//! the soonest, a generation whose end, the beginning of the next, is [`HOLD_TICKS`] ticks ago
-//! goes with its file, and of its stamps those whose files the spool holds pass to the generation
-//! that stands ([`Taken::forget`]). A new generation begins once the one that stands is
-//! [`HOLD_TICKS`] ticks old, or once its file holds [`FILE_FULL`] bytes, so a stamp is kept for one
-//! to two holds. A hold is a day of ticks: far past the life of a shim, and past a night through
-//! which a computer that sleeps may hold a shim between its post and its spool, since the tick
-//! waits on the timer of the daemon (`sources.rs`), for which a sleep is one tick at most. A
-//! daemon that is stopped forgets nothing: the last generation that it left ends at its next
-//! start.
+//! A stamp is kept while its input can come again. A shim posts an input once, and keeps it in the
+//! spool where the answer did not come within its wait, within its own life: its wait and the room
+//! that it leaves for the keep, a second and a half at most (`cli/hook`), which the harness ends at
+//! the timeout of the hook all the same (block B12). A file that the spool holds stays there until
+//! a drain takes it, and a pass or a handing of the drain holds the hooks that it read for the
+//! seconds of their handing. So on the tick of the daemon (`listen.rs`), which comes
+//! [`CLOSE_EVERY`] after the one before it at the soonest, a generation that is due goes with its
+//! file, and of its stamps those whose files the spool holds pass to the generation that stands
+//! ([`Taken::forget`]), as do those whose batches are not kept yet, which their keep writes. A
+//! generation is due in either of two ways.
 //!
-//! A hold is counted in ticks, and not by the clock of the daemon, which is the time of day that a
-//! correction moves either way. So within a run a step of the clock back, forward, or back and
-//! forward again moves no forgetting: a stamp lives [`HOLD_TICKS`] ticks after the end of its
-//! generation. The clock names the generations, which orders them and names their files: the
-//! time at which a generation began, in milliseconds, or one after the name of the generation
-//! before it where that is later. A start counts no tick of the runs before it, so it reads the
-//! age of each generation that it finds from its name and the time of the start, in whole ticks,
-//! and none where the name is after that time. So a clock that went back across a restart delays
-//! the forgetting by one hold at most. One that went forward across it may forget at the first
-//! tick a generation that ended before the stop, but not the last one that the daemon left, whose
-//! stamps live a hold after the start.
+//! - **A hold of ticks.** Its end, the beginning of the next, is [`HOLD_TICKS`] ticks ago. A hold
+//!   is a day of ticks: far past the life of a shim, and past a night through which a computer
+//!   that sleeps may hold a shim between its post and its spool, since the tick waits on the timer
+//!   of the daemon (`sources.rs`), for which a sleep is one tick at most.
+//! - **A hold of the hooks' own time.** The newest stamp that the record took is [`HOLD_MS`] after
+//!   each stamp that the generation holds, its end is [`SETTLE_TICKS`] ticks ago, and it is not the
+//!   last generation that a stopped daemon left, the one before the generation that the start
+//!   began. The time of a stamp is when its shim ran, by the clock of its node, so where the hooks
+//!   come faster than the ticks, as in a simulated week, the record holds about a hold of their
+//!   time, and not every hook of a day of ticks.
+//!
+//! Two kinds of input come again after the hooks' own time moved a hold past them, and the second
+//! way keeps both. A daemon that took an input and stopped before the drain removed its file finds
+//! the file at a start days later, beside hooks stamped then: the spool holds the file, so its
+//! stamp passes on, and the last generation that the daemon left goes only a hold of ticks after
+//! the start, as it did before the hooks' own time counted. A computer that sleeps longer than a
+//! hold may hold a shim between its post and its spool, and on its wake a hook stamped after the
+//! sleep moves the newest stamp past the input of that shim. The shim keeps it within its life,
+//! and of the [`SETTLE_TICKS`] ticks after the end of its generation a sleep is one at most, so a
+//! minute of that life at least passes before the tick that lets the generation go, and its file
+//! is in the spool by then. A pass of the drain that hands a hook which a handing took a moment
+//! before is not held by the ticks: the drain looks at the files in flight and at the spool under
+//! the lock of the hub, the lock under which a tick forgets (`listen.rs`), and hands only a hook
+//! whose file the spool still holds, so each tick before the hand passed its stamp on. The ticks
+//! only add room there.
+//!
+//! A new generation begins once the one that stands is [`HOLD_TICKS`] ticks old, once the newest
+//! stamp that the record took is [`TURN_MS`] after the newest when it took the first stamp of that
+//! generation, or once its file holds [`FILE_FULL`] bytes. So a stamp is kept for a hold to a hold
+//! and a quarter of the hooks' own time, and at least [`SETTLE_TICKS`] ticks after the end of its
+//! generation, and for one to two holds of ticks at the most. A daemon that is stopped forgets
+//! nothing: the last generation that it left ends at its next start.
+//!
+//! Neither way reads the clock of the daemon, which is the time of day that a correction moves
+//! either way. So within a run a step of the clock back, forward, or back and forward again moves
+//! no forgetting. A stamp far ahead of the time, from a node whose clock ran ahead, lets each
+//! generation after it go once its [`SETTLE_TICKS`] ticks have passed and the spool does not hold
+//! its files, and the hooks' own time begins no generation until the stamps reach it: the hold of
+//! ticks bounds the record then. The clock names the generations, which orders them and names
+//! their files: the time at which a generation began, in milliseconds, or one after the name of
+//! the generation before it where that is later. A start counts no tick of the runs before it, so
+//! it reads the age of each generation that it finds from its name and the time of the start, in
+//! whole ticks, and none where the name is after that time, and counts the end of each from the
+//! start at the soonest for the hooks' own time. So a clock that went back across a restart delays
+//! the forgetting by one hold of ticks at most. One that went forward across it may forget at the
+//! first tick a generation that ended before the stop, but not the last one that the daemon left,
+//! whose stamps live a hold of ticks after the start.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -128,6 +161,16 @@ pub const TICK_MS: i64 = CLOSE_EVERY.as_millis() as i64;
 /// tick comes [`TICK_MS`] after the one before it at the soonest (the module doc, How long).
 pub const HOLD_TICKS: i64 = HOLD_MS / TICK_MS;
 
+/// The ticks after the end of a generation before the hooks' own time lets it go: two, of which a
+/// sleep of the computer is one at most, so that a shim held across a sleep keeps its input in the
+/// spool before them (the module doc, How long).
+pub const SETTLE_TICKS: i64 = 2;
+
+/// The hooks' own time, in milliseconds, after which a tick begins a new generation: a quarter of
+/// [`HOLD_MS`], counted from the newest stamp that the record took when the generation that stands
+/// took its first (the module doc, How long).
+pub const TURN_MS: i64 = HOLD_MS / 4;
+
 /// The most bytes of one file of the record that a start reads.
 const FILE_MOST: usize = 64 * 1024 * 1024;
 
@@ -146,6 +189,14 @@ pub struct Taken {
     generations: Vec<Generation>,
     /// The ticks counted since the record was opened or made ([`Taken::forget`]).
     ticks: i64,
+    /// The hooks' own time: the newest stamp that the record holds or held, in milliseconds, and
+    /// `i64::MIN` before it took one (the module doc, How long).
+    latest: i64,
+    /// The name of the generation that the start began, where a start opened the record of a home:
+    /// the one before it is the last that a stopped daemon left.
+    started: Option<i64>,
+    /// The stamps taken whose batches are not kept or let go yet, which no tick forgets.
+    pending: HashSet<Stamp>,
     /// The home whose record this is, and the file of the generation that stands, where the record
     /// is kept on the disk.
     record: Option<Record>,
@@ -176,6 +227,23 @@ struct Generation {
     /// The tick at which it began, from which its hold is counted: of the ticks since the record
     /// was opened, and before the first of them for a generation that the start found.
     began: i64,
+    /// The newest stamp that it holds, in milliseconds, and `i64::MIN` where it holds none.
+    newest: i64,
+    /// The hooks' own time when it took its first stamp, from which [`TURN_MS`] begins the next
+    /// generation, where it took one.
+    since: Option<i64>,
+}
+
+impl Generation {
+    /// A generation named `name` that began at the tick `began` and holds no stamp yet.
+    const fn named(name: i64, began: i64) -> Self {
+        Self {
+            name,
+            began,
+            newest: i64::MIN,
+            since: None,
+        }
+    }
 }
 
 /// The record of the takes in a home.
@@ -218,6 +286,9 @@ impl Taken {
             held: HashMap::new(),
             generations: Vec::new(),
             ticks: 0,
+            latest: i64::MIN,
+            started: None,
+            pending: HashSet::new(),
             record,
             full: FILE_FULL,
             files: Files::OWN,
@@ -285,10 +356,9 @@ impl Taken {
         }
         let mut passed_over = 0_usize;
         for (name, file) in named {
-            taken.generations.push(Generation {
-                name,
-                began: found_at(name, now),
-            });
+            taken
+                .generations
+                .push(Generation::named(name, found_at(name, now)));
             let bytes = match read_own(&file, FILE_MOST) {
                 Ok(bytes) => bytes,
                 Err(error) => {
@@ -313,6 +383,7 @@ impl Taken {
             );
             let mut kept_lines = Vec::new();
             let mut unknown = 0_usize;
+            let mut newest = i64::MIN;
             for (line, stamp, at) in lines {
                 if at.is_none_or(|at| known.contains(&at)) {
                     taken.held.insert(
@@ -322,11 +393,16 @@ impl Taken {
                             at,
                         },
                     );
+                    newest = newest.max(stamp.at.unix_millis());
                     kept_lines.extend_from_slice(line);
                     kept_lines.push(b'\n');
                 } else {
                     unknown += 1;
                 }
+            }
+            taken.latest = taken.latest.max(newest);
+            if let Some(found) = taken.generations.last_mut() {
+                found.newest = newest;
             }
             if unknown > 0 {
                 passed_over += unknown;
@@ -345,6 +421,7 @@ impl Taken {
             ));
         }
         taken.begin(now);
+        taken.started = Some(taken.standing().name);
         said.extend(taken.said());
         (taken, said)
     }
@@ -359,11 +436,13 @@ impl Taken {
     pub fn take(&mut self, stamp: Stamp, at: Option<Position>) {
         let generation = self.standing().name;
         self.held.insert(stamp, Held { generation, at });
+        self.pending.insert(stamp);
     }
 
     /// The batch of the take of `stamp` is kept, at `now`: the stamp passes to the generation that
     /// stands, and is written to the record of the home.
     pub fn kept(&mut self, stamp: &Stamp, now: Timestamp) {
+        self.pending.remove(stamp);
         let Some(at) = self.held.get(stamp).map(|held| held.at) else {
             return;
         };
@@ -376,25 +455,35 @@ impl Taken {
     /// The batch of the take of `stamp` is not kept: its job was undone, or its group did not
     /// commit, and the next take of the input takes it whole.
     pub fn not_kept(&mut self, stamp: &Stamp) {
+        self.pending.remove(stamp);
         self.held.remove(stamp);
     }
 
-    /// Counts a tick of the daemon, at `now` by its clock, and on it forgets the generations whose
-    /// end is [`HOLD_TICKS`] ticks ago, with their files, but the stamps whose files the spool of
-    /// the home holds, which pass to the generation that stands; begins a new generation, named
-    /// after `now`, where the one that stands is [`HOLD_TICKS`] ticks old; and gives the lines that
-    /// say a write of the record that failed and a file that was not removed, since the last such
-    /// lines (the module doc, How long). A spool that does not read forgets nothing until a later
-    /// tick, and a generation whose file was not removed is kept, with its stamps, until a later
-    /// tick removes it.
+    /// Counts a tick of the daemon, at `now` by its clock, and on it forgets the generations that
+    /// are due, by a hold of ticks or by a hold of the hooks' own time, with their files, but the
+    /// stamps whose files the spool of the home holds and those whose batches are not kept yet,
+    /// which pass to the generation that stands; begins a new generation, named after `now`, where
+    /// the one that stands is [`HOLD_TICKS`] ticks old or the hooks' own time moved [`TURN_MS`]
+    /// past it; and gives the lines that say a write of the record that failed and a file that was
+    /// not removed, since the last such lines (the module doc, How long). A spool that does not
+    /// read forgets nothing until a later tick, and a generation whose file was not removed is
+    /// kept, with its stamps, until a later tick removes it.
     pub fn forget(&mut self, now: Timestamp) -> Vec<String> {
         let now = now.unix_millis();
         self.ticks = self.ticks.saturating_add(1);
         let ticks = self.ticks;
+        let (latest, started) = (self.latest, self.started);
         let due: Vec<i64> = self
             .generations
             .windows(2)
-            .filter(|pair| pair[1].began.saturating_add(HOLD_TICKS) <= ticks)
+            .filter(|pair| {
+                let (generation, next) = (pair[0], pair[1]);
+                let ticked = next.began.saturating_add(HOLD_TICKS) <= ticks;
+                let passed = generation.newest.saturating_add(HOLD_MS) <= latest
+                    && next.began.max(0).saturating_add(SETTLE_TICKS) <= ticks
+                    && started != Some(next.name);
+                ticked || passed
+            })
             .map(|pair| pair[0].name)
             .collect();
         let spooled: Option<HashSet<Stamp>> = match &self.record {
@@ -418,12 +507,25 @@ impl Taken {
                     held.generation = generation;
                 }
             }
+            // A take whose batch is not kept yet passes as it is: its keep writes it.
+            let standing = self.standing().name;
+            for stamp in &self.pending {
+                if let Some(held) = self.held.get_mut(stamp)
+                    && due.contains(&held.generation)
+                {
+                    held.generation = standing;
+                }
+            }
             let gone: Vec<i64> = due.into_iter().filter(|name| self.removes(*name)).collect();
             self.held.retain(|_, held| !gone.contains(&held.generation));
             self.generations
                 .retain(|generation| !gone.contains(&generation.name));
         }
-        if self.standing().began.saturating_add(HOLD_TICKS) <= ticks {
+        let standing = self.standing();
+        let turned = standing
+            .since
+            .is_some_and(|since| since.saturating_add(TURN_MS) <= self.latest);
+        if turned || standing.began.saturating_add(HOLD_TICKS) <= ticks {
             self.begin(now);
         }
         self.said()
@@ -438,10 +540,10 @@ impl Taken {
 
     /// The generation that stands.
     fn standing(&self) -> Generation {
-        self.generations.last().copied().unwrap_or(Generation {
-            name: i64::MIN,
-            began: i64::MIN,
-        })
+        self.generations
+            .last()
+            .copied()
+            .unwrap_or(Generation::named(i64::MIN, i64::MIN))
     }
 
     /// Begins a generation at the tick that stands, named after `now`, after the one that stands,
@@ -451,10 +553,7 @@ impl Taken {
             .generations
             .last()
             .map_or(now, |last| last.name.saturating_add(1).max(now));
-        self.generations.push(Generation {
-            name,
-            began: self.ticks,
-        });
+        self.generations.push(Generation::named(name, self.ticks));
         let Some(record) = &mut self.record else {
             return;
         };
@@ -470,7 +569,8 @@ impl Taken {
 
     /// Writes the line of `stamp`, taken at `at`, to the file of the generation that stands, where
     /// the record is kept on the disk, after a new generation named after `now` where that file is
-    /// full, and gives the name of the generation that holds the line.
+    /// full, and gives the name of the generation that holds the line, whose newest stamp and the
+    /// hooks' own time it moves on to the stamp where that is later.
     fn write(&mut self, stamp: &Stamp, at: Option<&Position>, now: i64) -> i64 {
         let full = self.full;
         if self
@@ -480,7 +580,17 @@ impl Taken {
         {
             self.begin(now);
         }
-        let generation = self.standing().name;
+        let stamped = stamp.at.unix_millis();
+        self.latest = self.latest.max(stamped);
+        let latest = self.latest;
+        let generation = match self.generations.last_mut() {
+            Some(standing) => {
+                standing.newest = standing.newest.max(stamped);
+                standing.since.get_or_insert(latest);
+                standing.name
+            }
+            None => self.standing().name,
+        };
         let Some(record) = &mut self.record else {
             return generation;
         };

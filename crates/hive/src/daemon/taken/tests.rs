@@ -490,18 +490,19 @@ fn the_record_of_a_home_keeps_the_kept_takes_across_a_restart() {
     assert!(taken.holds(&stamp(1)) && taken.holds(&stamp(3)));
     assert!(!taken.holds(&stamp(2)), "a take that was let go");
     assert_eq!(
-        taken.generations,
+        taken
+            .generations
+            .iter()
+            .map(|generation| (generation.name, generation.began, generation.newest))
+            .collect::<Vec<_>>(),
         vec![
-            Generation {
-                name: at(0).unix_millis(),
-                began: 0
-            },
-            Generation {
-                name: at(1).unix_millis(),
-                began: 0
-            }
-        ]
+            (at(0).unix_millis(), 0, stamp(3).at.unix_millis()),
+            (at(1).unix_millis(), 0, i64::MIN)
+        ],
+        "the generation found holds the newest stamp that it names, and that of the start none"
     );
+    assert_eq!(taken.latest, stamp(3).at.unix_millis());
+    assert_eq!(taken.started, Some(at(1).unix_millis()));
     drop(taken);
     // A start a hold and a half after the first finds each generation begun as many whole ticks
     // before it as its name is before the time of the start.
@@ -786,6 +787,452 @@ fn the_hub_forgets_the_takes_of_its_hooks_two_holds_after_them() {
     assert!(
         again.kept_out > once.kept_out,
         "the hooks taken two holds ago are taken again, and the store keeps their events out: the counts went from {once:?} to {again:?}"
+    );
+}
+
+/// The stamp of a hook that the `n`-th shim of a test drew `ms` milliseconds after [`T0`], with a
+/// seed that no stamp of [`stamp`] bears.
+fn stamped_at(n: u16, ms: i64) -> Stamp {
+    let [high, low] = n.to_be_bytes();
+    let mut seed = [low; SEED_BYTES];
+    seed[0] = high;
+    seed[1] = 0x5a;
+    Stamp { at: at(ms), seed }
+}
+
+/// The input of the start of the session `session`, as the fake harness fires it.
+fn start_of(session: &str) -> String {
+    played(session, Case::InitOnly, Order::Harness, 0)
+        .into_iter()
+        .next()
+        .expect("a start fires a point")
+        .1
+        .input
+}
+
+/// The newest stamp of `points`, in milliseconds after [`T0`].
+fn newest_of_points(points: &[(Stamp, Fired)]) -> i64 {
+    points
+        .iter()
+        .map(|(stamp, _)| stamp.at.unix_millis() - T0)
+        .max()
+        .expect("a point")
+}
+
+/// A hub of these tests on the simulated `clock`, with the record of the takes of `home`.
+fn hubbed_on(home: &Home, clock: &Arc<SimulatedClock>) -> Hubbed {
+    let given = Arc::clone(clock);
+    let mut hubbed = hub_with(7, move |mut parts, token| {
+        parts.clock = given;
+        Hub::with(
+            parts,
+            Given {
+                token: Some(token),
+                ..Given::default()
+            },
+        )
+    });
+    let (taken, said) = Taken::open(home.folder(), clock.now(), |at| hubbed.hub.knows(at));
+    assert!(said.is_empty(), "{said:?}");
+    hubbed.hub.record_takes(taken);
+    hubbed
+}
+
+/// Moves the clock of the hub on a tick `times` times, and forgets on each (`Hub::forget_takes`).
+fn tick_hub(hubbed: &mut Hubbed, clock: &SimulatedClock, times: i64) {
+    let tick = Duration::from_millis(TICK_MS.unsigned_abs()).expect("a tick");
+    for _ in 0..times {
+        clock.advance(tick);
+        hubbed.hub.forget_takes().run();
+    }
+}
+
+/// A generation goes once the hooks' own time is a hold past its stamps, and not a millisecond
+/// before, however many ticks pass: two takes of the stamps of the first quarter of a hold are
+/// held across a dozen ticks while the newest stamp is a millisecond short of a hold after them,
+/// and go at the tick after a stamp a hold after them, while the later takes stay.
+#[test]
+fn a_generation_goes_a_hold_of_the_hooks_own_time_after_its_stamps() {
+    let clock = SimulatedClock::new(at(0));
+    let tick = Duration::from_millis(TICK_MS.unsigned_abs()).expect("a tick");
+    let mut taken = Taken::in_memory(clock.now());
+    let ticks = |taken: &mut Taken, times: i64| {
+        for _ in 0..times {
+            clock.advance(tick);
+            assert_eq!(taken.forget(clock.now()), NOTHING);
+        }
+    };
+    let first = [stamp(1), stamped_at(2, TURN_MS + 10)];
+    for stamp in first {
+        taken.take(stamp, None);
+        taken.kept(&stamp, clock.now());
+    }
+    ticks(&mut taken, 1);
+    assert_eq!(
+        taken.generations.len(),
+        2,
+        "a quarter hold of the hooks' own time ends a generation"
+    );
+    let short = stamped_at(3, TURN_MS + 10 + HOLD_MS - 1);
+    taken.take(short, None);
+    taken.kept(&short, clock.now());
+    ticks(&mut taken, 12);
+    assert!(
+        first.iter().all(|stamp| taken.holds(stamp)),
+        "a millisecond short of a hold of the hooks' own time, a dozen ticks forget nothing: {:?}",
+        taken.generations
+    );
+    let past = stamped_at(4, TURN_MS + 10 + HOLD_MS);
+    taken.take(past, None);
+    taken.kept(&past, clock.now());
+    ticks(&mut taken, 1);
+    assert!(
+        first.iter().all(|stamp| !taken.holds(stamp)),
+        "a hold of the hooks' own time after them, the takes go: {:?}",
+        taken.generations
+    );
+    assert!(taken.holds(&short) && taken.holds(&past));
+}
+
+/// After a sleep longer than a hold, a hook stamped on the wake moves the hooks' own time past the
+/// input of a shim that the sleep held between its post and its spool. The tick before the sleep
+/// ends the generation of its take, and the one tick that the sleep makes comes after the hook of
+/// the wake: that tick forgets nothing, since the generation is held for two ticks after its end.
+/// The shim keeps the input in the spool within its life, and the next tick, which lets the
+/// generation go, passes its stamp on and forgets the rest. The ticks are counted one by one, so a
+/// floor of one tick after the end, or of none, fails the test.
+#[test]
+fn a_shim_held_across_a_sleep_keeps_its_input_before_the_hooks_own_time_lets_it_go() {
+    let home = Home::new("taken-sleep").expect("a home of the test");
+    let clock = SimulatedClock::new(at(0));
+    let tick = Duration::from_millis(TICK_MS.unsigned_abs()).expect("a tick");
+    let (mut taken, said) = Taken::open(home.folder(), clock.now(), unasked);
+    assert!(said.is_empty(), "{said:?}");
+    let one_tick = |taken: &mut Taken| {
+        clock.advance(tick);
+        assert_eq!(taken.forget(clock.now()), NOTHING);
+    };
+    let (other, slept) = (stamp(1), stamped_at(2, TURN_MS + 10));
+    for stamp in [other, slept] {
+        taken.take(stamp, None);
+        taken.kept(&stamp, clock.now());
+    }
+    // The tick before the sleep ends the generation: the hooks' own time moved a quarter of a hold.
+    one_tick(&mut taken);
+    assert_eq!(taken.generations.len(), 2, "{:?}", taken.generations);
+    // The wake: a hook stamped two days after the shim's, then the one tick that the sleep makes,
+    // before the shim keeps its input.
+    let woke = stamped_at(3, TURN_MS + 10 + 2 * HOLD_MS);
+    taken.take(woke, None);
+    taken.kept(&woke, clock.now());
+    one_tick(&mut taken);
+    assert!(
+        taken.holds(&slept) && taken.holds(&other),
+        "the tick that the wake makes, one tick after the end, forgets nothing: {:?}",
+        taken.generations
+    );
+    spool::keep(home.folder(), "claude-code", &slept, b"{}", &BOUND).expect("the shim keeps it");
+    one_tick(&mut taken);
+    assert!(
+        taken.holds(&slept),
+        "the spool holds the input of the shim, so its stamp passes on"
+    );
+    assert!(
+        !taken.holds(&other),
+        "two ticks after its end, the generation goes: {:?}",
+        taken.generations
+    );
+    assert!(taken.holds(&woke));
+}
+
+/// A daemon that took a hook and stopped before the drain removed its file finds it at a start
+/// days later, beside hooks stamped then. The last generation that it left goes a hold of ticks
+/// after that start, whatever the hooks' own time says, so the hook is held while the drain takes
+/// it; a generation before it goes by the hooks' own time.
+#[test]
+fn the_last_generation_of_a_stopped_daemon_goes_a_hold_of_ticks_after_the_next_start() {
+    let home = Home::new("taken-stopped").expect("a home of the test");
+    let (mut taken, said) = Taken::open(home.folder(), at(0), unasked);
+    assert!(said.is_empty(), "{said:?}");
+    let earlier = [stamp(1), stamped_at(2, TURN_MS + 10)];
+    for stamp in earlier {
+        taken.take(stamp, None);
+        taken.kept(&stamp, at(0));
+    }
+    ticked(&mut taken, 1);
+    let left = stamped_at(3, TURN_MS + 20);
+    taken.take(left, None);
+    taken.kept(&left, at(TICK_MS));
+    drop(taken);
+    let start = 3 * HOLD_MS;
+    let (mut taken, said) = Taken::open(home.folder(), at(start), unasked);
+    assert!(said.is_empty(), "{said:?}");
+    let live = stamped_at(4, start);
+    taken.take(live, None);
+    taken.kept(&live, at(start));
+    let forgets = |taken: &mut Taken, until: i64| {
+        while taken.ticks < until {
+            let now = at(start + (taken.ticks + 1) * TICK_MS);
+            assert_eq!(taken.forget(now), NOTHING);
+        }
+    };
+    forgets(&mut taken, SETTLE_TICKS);
+    assert!(
+        earlier.iter().all(|stamp| !taken.holds(stamp)),
+        "a generation before the last goes: {:?}",
+        taken.generations
+    );
+    forgets(&mut taken, HOLD_TICKS - 1);
+    assert!(
+        taken.holds(&left) && taken.holds(&live),
+        "the last generation that the stopped daemon left is held a hold of ticks after the start: {:?}",
+        taken.generations
+    );
+    forgets(&mut taken, HOLD_TICKS);
+    assert!(
+        !taken.holds(&left) && taken.holds(&live),
+        "and goes then: {:?}",
+        taken.generations
+    );
+}
+
+/// A take whose batch is not kept yet, as one whose group waits on a slow commit, is never let go
+/// with its generation: it passes to the generation that stands, and its keep writes it there.
+#[test]
+fn a_take_whose_batch_is_not_kept_yet_passes_on_with_its_generation() {
+    let clock = SimulatedClock::new(at(0));
+    let tick = Duration::from_millis(TICK_MS.unsigned_abs()).expect("a tick");
+    let mut taken = Taken::in_memory(clock.now());
+    let ticks = |taken: &mut Taken, times: i64| {
+        for _ in 0..times {
+            clock.advance(tick);
+            assert_eq!(taken.forget(clock.now()), NOTHING);
+        }
+    };
+    let (waiting, early, turn) = (stamp(1), stamped_at(4, 0), stamped_at(2, TURN_MS + 10));
+    taken.take(waiting, None);
+    for kept in [early, turn] {
+        taken.take(kept, None);
+        taken.kept(&kept, clock.now());
+    }
+    ticks(&mut taken, 1);
+    let past = stamped_at(3, TURN_MS + 10 + HOLD_MS);
+    taken.take(past, None);
+    taken.kept(&past, clock.now());
+    ticks(&mut taken, SETTLE_TICKS);
+    assert!(
+        !taken.holds(&early) && !taken.holds(&turn),
+        "the generation went: {:?}",
+        taken.generations
+    );
+    assert!(
+        taken.holds(&waiting),
+        "the take whose batch is not kept yet passed on"
+    );
+    taken.kept(&waiting, clock.now());
+    assert_eq!(
+        taken.held.get(&waiting).map(|held| held.generation),
+        Some(taken.standing().name),
+        "its keep writes it to the generation that stands"
+    );
+}
+
+/// A simulated week of hooks that come faster than the ticks, as the soak plays them, a step of
+/// ten minutes of their time with four hooks and three ticks to a day of it, leaves about a day of
+/// takes in the record at its end, and not the week: the takes of the last day, and no more than
+/// a tick of stamps beside them.
+#[test]
+fn a_simulated_week_of_hooks_leaves_about_a_day_of_takes() {
+    const STEP_MS: i64 = 10 * 60_000;
+    const HOOKS: u16 = 4;
+    const TICKS_A_DAY: i64 = 3;
+    let steps_a_tick = HOLD_MS / TICKS_A_DAY / STEP_MS;
+    let clock = SimulatedClock::new(at(0));
+    let tick = Duration::from_millis(TICK_MS.unsigned_abs()).expect("a tick");
+    let mut taken = Taken::in_memory(clock.now());
+    let mut stamps: Vec<Stamp> = Vec::new();
+    for step in 0..7 * TICKS_A_DAY * steps_a_tick {
+        for hook in 0..HOOKS {
+            let n = u16::try_from(stamps.len()).expect("a few thousand hooks");
+            let stamp = stamped_at(n, step * STEP_MS + i64::from(hook));
+            taken.take(stamp, None);
+            taken.kept(&stamp, clock.now());
+            stamps.push(stamp);
+        }
+        if (step + 1) % steps_a_tick == 0 {
+            clock.advance(tick);
+            assert_eq!(taken.forget(clock.now()), NOTHING);
+        }
+    }
+    let day = usize::try_from(HOLD_MS / STEP_MS).expect("steps") * usize::from(HOOKS);
+    let a_tick = usize::try_from(steps_a_tick).expect("steps") * usize::from(HOOKS);
+    assert_eq!(stamps.len(), 7 * day, "a week of hooks");
+    let held: Vec<&Stamp> = stamps.iter().filter(|stamp| taken.holds(stamp)).collect();
+    assert!(
+        held.len() >= day && held.len() <= day + a_tick,
+        "the record holds {} takes of the {} of the week, where a day is {day}: {:?}",
+        held.len(),
+        stamps.len(),
+        taken.generations
+    );
+    let oldest = held
+        .iter()
+        .map(|stamp| stamp.at.unix_millis())
+        .min()
+        .expect("a take held");
+    let newest = stamps.last().expect("a hook").at.unix_millis();
+    assert!(
+        newest - oldest < HOLD_MS + HOLD_MS / TICKS_A_DAY,
+        "the oldest take held is {} ms before the newest stamp",
+        newest - oldest
+    );
+}
+
+/// The hub holds the take of a hook while the hooks' own time is within a hold of it, however far
+/// its clock and its ticks move: the hooks of a session posted again after a dozen ticks, with a
+/// hook of another session stamped a millisecond short of a hold after them, write nothing. Once a
+/// hook stamped a hold after them is taken, the next tick lets them go with the file of their
+/// generation, and the hooks posted again give the store their events again, which it keeps out.
+#[test]
+fn a_hook_sent_again_within_a_hold_of_the_hooks_own_time_is_taken_once() {
+    let home = Home::new("taken-within").expect("a home of the test");
+    let clock = Arc::new(SimulatedClock::new(at(0)));
+    let mut hubbed = hubbed_on(&home, &clock);
+    let points = stamped(Case::WorkerWaited, Order::Harness);
+    for (stamp, fired) in &points {
+        assert_eq!(post(&mut hubbed, stamp, &fired.input).0, 200, "{fired:?}");
+    }
+    let newest = newest_of_points(&points);
+    // A quarter hold of the hooks' own time later, the tick ends the generation of the session.
+    let turn = newest + TURN_MS;
+    assert_eq!(
+        post(&mut hubbed, &stamped_at(1, turn), &start_of("s-turn")).0,
+        200
+    );
+    tick_hub(&mut hubbed, &clock, 1);
+    let short = stamped_at(2, turn + HOLD_MS - 1);
+    assert_eq!(post(&mut hubbed, &short, &start_of("s-short")).0, 200);
+    tick_hub(&mut hubbed, &clock, 12);
+    let once = hubbed.counts();
+    for (stamp, fired) in &points {
+        assert_eq!(post(&mut hubbed, stamp, &fired.input).0, 200, "{fired:?}");
+    }
+    assert_eq!(
+        hubbed.counts(),
+        once,
+        "within a hold of the hooks' own time, the hooks sent again are taken once"
+    );
+    let past = stamped_at(3, turn + HOLD_MS);
+    assert_eq!(post(&mut hubbed, &past, &start_of("s-past")).0, 200);
+    tick_hub(&mut hubbed, &clock, 1);
+    assert!(
+        !home
+            .folder()
+            .join(TAKEN)
+            .join(at(0).unix_millis().to_string())
+            .exists(),
+        "the file of the generation of the session is gone"
+    );
+    let before = hubbed.counts();
+    for (stamp, fired) in &points {
+        post(&mut hubbed, stamp, &fired.input);
+    }
+    let again = hubbed.counts();
+    assert!(
+        again.kept_out > before.kept_out,
+        "a hold of the hooks' own time after them, the hooks are taken again, and the store keeps their events out: the counts went from {before:?} to {again:?}"
+    );
+}
+
+/// A hook of a session that ended is held as any other: by the hooks' own time and by the spool,
+/// never by the end of its session or by the clock of the hub. With the clock moved three days on,
+/// past the hold of a fold, and a dozen ticks after it, but no later hook, the record holds every
+/// hook of the session, and each sent again writes nothing. Once hooks stamped days later moved the
+/// hooks' own time a hold past them, as after a daemon that was stopped for days, the record holds
+/// the end that the spool kept, and no other hook of the session; the end sent again is taken once,
+/// and the others, taken again, leave every event of the log once.
+#[test]
+fn a_hook_of_a_session_that_ended_is_held_by_the_hooks_own_time_and_the_spool() {
+    let home = Home::new("taken-ended").expect("a home of the test");
+    let clock = Arc::new(SimulatedClock::new(at(0)));
+    let mut hubbed = hubbed_on(&home, &clock);
+    let points = stamped(Case::Exit, Order::Harness);
+    let (end, rest): (Vec<_>, Vec<_>) = points
+        .iter()
+        .cloned()
+        .partition(|(_, fired)| fired.input.contains("\"SessionEnd\""));
+    assert!(!end.is_empty() && !rest.is_empty(), "the session ends");
+    for (stamp, fired) in &points {
+        assert_eq!(post(&mut hubbed, stamp, &fired.input).0, 200, "{fired:?}");
+    }
+    let once = hubbed.counts();
+    clock.advance(Duration::from_millis((3 * HOLD_MS).unsigned_abs()).expect("three days"));
+    tick_hub(&mut hubbed, &clock, 12);
+    let unheld: Vec<&Fired> = points
+        .iter()
+        .filter(|(stamp, _)| held_at(&hubbed, stamp).is_none())
+        .map(|(_, fired)| fired)
+        .collect();
+    assert!(
+        unheld.is_empty(),
+        "the clock of the hub and the end of the session forget no take: {unheld:?}"
+    );
+    for (stamp, fired) in &points {
+        assert_eq!(post(&mut hubbed, stamp, &fired.input).0, 200, "{fired:?}");
+    }
+    assert_eq!(hubbed.counts(), once, "each hook sent again writes nothing");
+    let later = newest_of_points(&points) + 3 * HOLD_MS;
+    assert_eq!(
+        post(&mut hubbed, &stamped_at(1, later), &start_of("s-later")).0,
+        200
+    );
+    tick_hub(&mut hubbed, &clock, 1);
+    assert_eq!(
+        post(
+            &mut hubbed,
+            &stamped_at(2, later + HOLD_MS),
+            &start_of("s-after")
+        )
+        .0,
+        200
+    );
+    for (stamp, fired) in &end {
+        spool::keep(
+            home.folder(),
+            "claude-code",
+            stamp,
+            fired.input.as_bytes(),
+            &BOUND,
+        )
+        .expect("the end waits in the spool");
+    }
+    tick_hub(&mut hubbed, &clock, SETTLE_TICKS);
+    assert!(
+        end.iter()
+            .all(|(stamp, _)| held_at(&hubbed, stamp).is_some()),
+        "the record holds the end that the spool holds"
+    );
+    assert!(
+        rest.iter()
+            .all(|(stamp, _)| held_at(&hubbed, stamp).is_none()),
+        "a hold of the hooks' own time after them, the record lets the other hooks go"
+    );
+    let before = hubbed.counts();
+    for (stamp, fired) in &end {
+        assert_eq!(post(&mut hubbed, stamp, &fired.input).0, 200, "{fired:?}");
+    }
+    assert_eq!(
+        hubbed.counts(),
+        before,
+        "the end that the spool holds is taken once"
+    );
+    for (stamp, fired) in &rest {
+        assert_eq!(post(&mut hubbed, stamp, &fired.input).0, 200, "{fired:?}");
+    }
+    assert_eq!(
+        hubbed.counts().held,
+        before.held,
+        "the hooks taken again leave every event of the log once"
     );
 }
 
