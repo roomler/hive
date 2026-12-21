@@ -7,7 +7,10 @@
 //! path, the start at logon, and a profile of Claude Code in a folder of the user's that the check
 //! makes and names with `CLAUDE_CONFIG_DIR`, with the fake harness of the test kit on the path as
 //! `claude`. Then `hive doctor --json` must be green, the daemon must serve the web UI at `GET /`,
-//! and setup again from the installed binary must find each step done. `hive setup --undo
+//! the fake harness must play a case of Claude Code through the hooks and the status line that
+//! setup wrote into the profile, into the daemon that setup started, which must come to hold its
+//! session and its call of a tool ([`super::scenario`]), and setup again from the installed binary
+//! must find each step done. `hive setup --undo
 //! --remove-home` from the installed binary takes it all out, the check removes the profile that
 //! it made, and the lists must be as before.
 //!
@@ -54,6 +57,7 @@ use serde_json::{Value, json};
 
 use super::CHECK_VAR;
 use super::files::{Listing, differ, list};
+use super::scenario;
 
 /// The variable that names more folders for the lists to leave out.
 const SKIP_VAR: &str = "HIVE_RELEASE_SKIP";
@@ -167,11 +171,12 @@ fn run_all(archive: &Path, found: &mut Vec<Found>) -> bool {
         starts: check.start_bytes(),
         library: library_of_hive(&check.user),
     };
-    let steps: [(&'static str, Step); 5] = [
+    let steps: [(&'static str, Step); 6] = [
         ("unpack", Check::unpack),
         ("setup", Check::setup),
         ("doctor", Check::doctor),
         ("web", Check::web),
+        ("scenario", Check::scenario),
         ("again", Check::again),
     ];
     let mut every = true;
@@ -476,6 +481,24 @@ impl Check {
             return Err(format!("GET / answered {status}"));
         }
         Ok(format!("GET / answered {status} with a page"))
+    }
+
+    /// The scenario: the case of [`scenario::play`], which the fake harness on the path plays in a
+    /// folder of the check with the user's own environment but for the path and the profile, and
+    /// what the daemon of the default home holds of it.
+    fn scenario(&self) -> Result<String, String> {
+        let claude = self
+            .work
+            .join("harness")
+            .join(format!("claude{}", std::env::consts::EXE_SUFFIX));
+        let mut command = Command::new(&claude);
+        command.env_remove("HIVE_HOME").env("PATH", &self.path);
+        scenario::play(
+            command,
+            &self.profile,
+            &self.work.join("session"),
+            &self.home()?,
+        )
     }
 
     /// `hive setup --json` again, from the installed program: each step finds its work done.

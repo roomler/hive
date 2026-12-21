@@ -224,11 +224,12 @@ jobs:
           subject-checksums: dist/SHA256SUMS
 
   # The install of each archive on fresh runners of the forge, as a person makes it: setup from
-  # the archive, `hive doctor --json` green, the web UI served, setup again changing nothing, undo
-  # with --remove-home, and the user's folder and the system's entries for the user as before
-  # (crates/hive/tests/release). The check changes the user's own settings, which a fresh runner
-  # of the forge is for; the recipe runs it nowhere else. The images reach past those of the build:
-  # the oldest and the newest of each system that the forge hosts.
+  # the archive, `hive doctor --json` green, the web UI served, a case of the fake harness played
+  # through the hooks that setup wrote into the daemon that setup started, setup again changing
+  # nothing, undo with --remove-home, and the user's folder and the system's entries for the user
+  # as before (crates/hive/tests/release). The check changes the user's own settings, which a
+  # fresh runner of the forge is for; the recipe runs it nowhere else. The images reach past those
+  # of the build: the oldest and the newest of each system that the forge hosts.
   install:
     name: install (${{ matrix.runner }})
     needs: [version, build]

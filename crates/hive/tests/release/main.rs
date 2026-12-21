@@ -11,11 +11,15 @@
 //!   lists (decision D9 of block B22: the signatures of block B25's `nodes::files`, which this
 //!   module gives way to once B25's test kit holds it).
 //! - [`install`]: the list of the user's folder and of what the system holds for the user, setup
-//!   from the archive, `hive doctor --json` green, the web UI served, setup again changing
-//!   nothing, undo with `--remove-home`, and the lists again, equal.
+//!   from the archive, `hive doctor --json` green, the web UI served, a scenario played through the
+//!   hooks that setup wrote ([`scenario`]), setup again changing nothing, undo with
+//!   `--remove-home`, and the lists again, equal.
 //! - [`sample`]: the twelve hours of `ep-7` written into a home by the store of this checkout,
 //!   where `HIVE_SAMPLE_OUT` names the folder: the database that the check of the upgrade of the
 //!   release after this one starts from.
+//! - [`scenario`]: a case of Claude Code that the fake harness of the test kit plays through the
+//!   hooks and the status line that setup wrote, into the daemon that setup started, and what that
+//!   daemon holds of it.
 //! - [`upgrade`]: the release before set up over the sample and this release over it, under a
 //!   prefix and a home of the check, where `HIVE_UPGRADE_SAMPLE` names the sample: setup, the
 //!   doctor, the events and the views of `ep-7` after the upgrade, and the release before refusing
@@ -24,6 +28,7 @@
 mod files;
 mod install;
 mod sample;
+mod scenario;
 mod upgrade;
 
 /// The variable that names the archive under test, and lets these tests change the user's own
