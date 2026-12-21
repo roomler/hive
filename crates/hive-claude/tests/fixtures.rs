@@ -1740,19 +1740,22 @@ fn each_recorded_payload_of_each_supported_version_maps_to_its_expected_events()
     );
 }
 
-/// The run of the harness's own list of tasks mirrors the list: each task under the id derived
-/// from the session and the harness's id of it, owned by the agent that last moved it, in the
-/// status that the harness last gave it. The three tasks of the session's own agent end done, done
-/// and dropped, and the task that its worker made, which took the next id of the same list, ends
-/// done and is the worker's.
+/// The run of the harness's own list of tasks mirrors the list: each task is made once, under the
+/// id derived from the session and the harness's id of it, and then moved to each status that the
+/// harness reported, in the order of the reports and by the agent that reported it. Of the three
+/// tasks of the session's own agent the first two go through doing to done and the third is
+/// dropped, and the task that its worker made, which took the next id of the same list, goes to
+/// done, made and moved by the worker.
 #[test]
 fn the_recorded_task_list_is_mirrored_task_by_task() {
+    /// A task as the mirror gave it: who made it, and each move with who made that.
+    type Mirrored = (Option<AgentId>, Vec<(TaskStatus, Option<AgentId>)>);
     let release = &RELEASE_2_1_347_TASKS;
     let fixture = format!("{}/h3-tasks", release.folder);
     let taken = Taken::default();
     let mut own = None;
-    let mut tasks: BTreeMap<String, (Option<AgentId>, TaskStatus, bool)> = BTreeMap::new();
     let mut ids = BTreeMap::new();
+    let mut tasks: BTreeMap<String, Mirrored> = BTreeMap::new();
     for (_, line) in lines_of(&fixture, "hooks.jsonl") {
         let observed = observed(&line["input"], &taken);
         taken.take(&observed.events);
@@ -1765,27 +1768,19 @@ fn the_recorded_task_list_is_mirrored_task_by_task() {
                     assert_eq!(created.id, TaskId::derived(at, &harness_id));
                     assert_eq!(created.title, None);
                     assert_eq!(created.owner, event.agent);
-                    ids.insert(created.id, harness_id.as_str().to_owned());
-                    let entry = tasks.entry(harness_id.as_str().to_owned()).or_insert((
-                        None,
-                        TaskStatus::Todo,
-                        false,
-                    ));
-                    entry.2 = true;
-                    if entry.0.is_none() {
-                        entry.0 = created.owner;
-                    }
+                    let harness_id = harness_id.as_str().to_owned();
+                    ids.insert(created.id, harness_id.clone());
+                    let before = tasks.insert(harness_id.clone(), (created.owner, Vec::new()));
+                    assert!(before.is_none(), "task {harness_id} is made once");
                 }
                 Data::TaskUpdated(updated) => {
-                    let harness_id = ids
-                        .get(&updated.task)
-                        .cloned()
-                        .unwrap_or_else(|| format!("{}", updated.task));
-                    let entry = tasks
-                        .entry(harness_id)
-                        .or_insert((None, TaskStatus::Todo, false));
-                    entry.0 = updated.owner;
-                    entry.1 = updated.status;
+                    let harness_id = ids.get(&updated.task).expect("a task moves once made");
+                    assert_eq!(
+                        updated.owner, event.agent,
+                        "task {harness_id}: who moved it"
+                    );
+                    let task = tasks.get_mut(harness_id).expect("a task that was made");
+                    task.1.push((updated.status, updated.owner));
                 }
                 _ => {}
             }
@@ -1797,15 +1792,24 @@ fn the_recorded_task_list_is_mirrored_task_by_task() {
         worker.is_some() && worker != own,
         "the worker owns its task"
     );
+    let of = |agent, moves: &[TaskStatus]| -> Mirrored {
+        (agent, moves.iter().map(|status| (*status, agent)).collect())
+    };
     assert_eq!(
         tasks,
         BTreeMap::from([
-            ("1".to_owned(), (own, TaskStatus::Done, true)),
-            ("2".to_owned(), (own, TaskStatus::Done, true)),
-            ("3".to_owned(), (own, TaskStatus::Dropped, true)),
-            ("4".to_owned(), (worker, TaskStatus::Done, true)),
+            (
+                "1".to_owned(),
+                of(own, &[TaskStatus::Doing, TaskStatus::Done])
+            ),
+            (
+                "2".to_owned(),
+                of(own, &[TaskStatus::Doing, TaskStatus::Done])
+            ),
+            ("3".to_owned(), of(own, &[TaskStatus::Dropped])),
+            ("4".to_owned(), of(worker, &[TaskStatus::Done])),
         ]),
-        "each task made, as the harness last left it"
+        "each task made once and moved as the harness reported it"
     );
 }
 
