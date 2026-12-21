@@ -180,6 +180,13 @@ fn keeper(hub: &Arc<Mutex<Hub<MemoryStore>>>, writer: &Arc<dyn Write>) -> Keeper
         stopping: Arc::default(),
         clock: lock(hub).clock(),
         handed: false,
+        refused: false,
+        known: BTreeMap::new(),
+        // A home of no list, whose looks read no records; a test of the records sets its own.
+        home: std::env::temp_dir().join("hive-daemon-import-no-home"),
+        names: vec!["sample-node".to_owned()],
+        looks: folders::Looks::default(),
+        ticks: 0,
     }
 }
 
@@ -359,6 +366,10 @@ impl Write for Asks {
 
     fn flight(&self) -> Arc<Flight> {
         self.through.flight()
+    }
+
+    fn looked(&self, look: Look) {
+        self.through.looked(look);
     }
 }
 
@@ -787,5 +798,530 @@ fn the_daemon_names_the_importer_among_its_parts() {
     assert!(
         export.is_some() && export < import,
         "the importer starts after the export: {names:?}"
+    );
+}
+
+// The looks of the importer, and the end of a session whose transcript stays quiet (`quiet.rs`).
+
+/// The start of the clock of the daemon of these tests: 2030-01-10, three days after the session of
+/// the recorded transcript, so that its events are old.
+const START: i64 = 1_894_262_400_000;
+
+/// A hub over a store in memory whose clock is `clock`, and the writer of the parts through it.
+fn hub_at(clock: &Arc<SimulatedClock>) -> (Arc<Mutex<Hub<MemoryStore>>>, Arc<dyn Write>) {
+    let clock: Arc<dyn Clock> = Arc::clone(clock) as _;
+    let hub = hub_with(13, move |mut parts, _| {
+        parts.clock = clock;
+        Hub::new(parts)
+    })
+    .hub;
+    let hub = Arc::new(Mutex::new(hub));
+    let writer: Arc<dyn Write> = Arc::new(Through(Arc::clone(&hub)));
+    (hub, writer)
+}
+
+/// The time `minutes` after the start of the tests.
+fn minute(minutes: u64) -> hive_core::time::Timestamp {
+    let start = hive_core::time::Timestamp::from_unix_millis(START).expect("a time");
+    let since = hive_core::time::Duration::from_millis(minutes * 60 * 1000).expect("a duration");
+    start.checked_add(since).expect("a time")
+}
+
+/// The tick of the ends of the quiet sessions, as the socket runs it: the ends that it wrote.
+fn lose_quiet(hub: &Arc<Mutex<Hub<MemoryStore>>>) -> usize {
+    let before = losses(hub).len();
+    let waiting = lock(hub).lose_quiet();
+    if let Some(waiting) = waiting {
+        let kept = waiting.kept_now();
+        lock(hub).lost_quiet(kept);
+    }
+    losses(hub).len() - before
+}
+
+/// The tick of the close of the runs, as the socket runs it.
+fn close_runs(hub: &Arc<Mutex<Hub<MemoryStore>>>) {
+    let waiting = lock(hub).close_runs();
+    if let Some(waiting) = waiting {
+        let kept = waiting.kept_now();
+        lock(hub).closed(kept);
+    }
+}
+
+/// The times of the ends `lost` in the log, in its order.
+fn losses(hub: &Arc<Mutex<Hub<MemoryStore>>>) -> Vec<String> {
+    logged(hub)
+        .iter()
+        .filter(|event| {
+            event["kind"] == "session.ended" && event["data"]["cause"]["kind"] == "lost"
+        })
+        .map(|event| event["at"].as_str().expect("a time").to_owned())
+        .collect()
+}
+
+/// The times of the closes of runs in the log, in its order.
+fn closes(hub: &Arc<Mutex<Hub<MemoryStore>>>) -> Vec<String> {
+    logged(hub)
+        .iter()
+        .filter(|event| event["kind"] == "run.ended")
+        .map(|event| event["at"].as_str().expect("a time").to_owned())
+        .collect()
+}
+
+/// The time of the last event of the import by which a session went on: the latest of those
+/// that are no report.
+fn last_of_import(hub: &Arc<Mutex<Hub<MemoryStore>>>) -> String {
+    logged(hub)
+        .iter()
+        .filter(|event| event["source"] == "transcript_import")
+        .filter(|event| {
+            let kind = event["kind"].as_str().expect("a kind");
+            !kind.ends_with(".reported") && kind != "session.started"
+        })
+        .filter_map(|event| event["at"].as_str().map(str::to_owned))
+        .max()
+        .expect("the import wrote events")
+}
+
+/// A line of the assistant like the last of `recorded`, as a later request at `at`.
+fn later_line(recorded: &[u8], at: &str) -> Vec<u8> {
+    let last = recorded
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .rfind(|line| line["type"] == "assistant" && line["requestId"].is_string())
+        .expect("the transcript holds a request");
+    let mut line = last;
+    let again = |value: &Value| format!("{}2", value.as_str().expect("an id"));
+    line["uuid"] = Value::from(again(&line["uuid"]));
+    line["requestId"] = Value::from(again(&line["requestId"]));
+    line["message"]["id"] = Value::from(again(&line["message"]["id"]));
+    line["timestamp"] = Value::from(at);
+    let mut bytes = serde_json::to_vec(&line).expect("a line");
+    bytes.push(b'\n');
+    bytes
+}
+
+/// A session that the import alone knows ends `lost` once the looks of the importer found its
+/// transcript quiet for an hour, and not at 59 minutes: once, at its last event, whatever the time
+/// of the tick, and its run closes an hour after that end. A line that the import reads later
+/// takes the end back, and the session ends again an hour after the look that read it, at that
+/// line. A restart of the daemon starts the hour again: a session quiet before it ends no sooner
+/// than an hour after it.
+#[test]
+fn a_session_that_the_import_alone_knows_ends_lost_once_its_transcript_is_quiet_for_an_hour() {
+    /// Where the hour is counted.
+    const QUIET: &str = "Quiet::due in crates/hive/src/daemon/quiet.rs";
+
+    let recorded = recorded();
+    let (home, path) = listed("import-quiet-end", &recorded);
+    let clock = Arc::new(SimulatedClock::new(minute(0)));
+    let (hub, writer) = hub_at(&clock);
+    let mut kept = keeper(&hub, &writer);
+    let mut importer =
+        Importer::claude_code(home.folder(), &mut kept).expect("the importer starts");
+    let at = |minutes: u64, importer: &mut Importer, kept: &mut Keeper| {
+        clock.set(minute(minutes));
+        tick(importer, kept)
+    };
+    assert!(
+        at(0, &mut importer, &mut kept).parts > 0,
+        "the import reads the transcript"
+    );
+    let last = last_of_import(&hub);
+    assert_eq!(lose_quiet(&hub), 0, "a session that just grew");
+
+    at(59, &mut importer, &mut kept);
+    assert_eq!(lose_quiet(&hub), 0, "quiet for 59 minutes: {QUIET}");
+    at(60, &mut importer, &mut kept);
+    assert_eq!(lose_quiet(&hub), 1, "quiet for an hour: {QUIET}");
+    assert_eq!(
+        losses(&hub),
+        std::slice::from_ref(&last),
+        "lost at its last event, not at the tick"
+    );
+    at(62, &mut importer, &mut kept);
+    assert_eq!(lose_quiet(&hub), 0, "once");
+    close_runs(&hub);
+    let lost_at: hive_core::time::Timestamp = last.parse().expect("a time");
+    let hour = hive_core::time::Duration::from_millis(hive_store::ingest::CLOSE_AFTER_MS)
+        .expect("an hour");
+    let closed_at = lost_at.checked_add(hour).expect("a time").to_string();
+    assert_eq!(
+        closes(&hub),
+        [closed_at],
+        "the run closes an hour after the end"
+    );
+
+    // A later line of the transcript takes the end back, and the session is quiet again an hour
+    // after the look that read it.
+    let line_at = "2030-01-07T09:30:00.000Z";
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .expect("the transcript opens");
+    std::io::Write::write_all(&mut file, &later_line(&recorded, line_at)).expect("a line");
+    drop(file);
+    assert!(
+        at(70, &mut importer, &mut kept).parts > 0,
+        "the import reads the line"
+    );
+    assert_eq!(last_of_import(&hub), line_at);
+    at(129, &mut importer, &mut kept);
+    assert_eq!(
+        lose_quiet(&hub),
+        0,
+        "the line took the end back, and an hour has not passed"
+    );
+    assert_eq!(losses(&hub).len(), 1);
+
+    // A restart: the importer stops and writes the progress that waits, the memory of the looks
+    // goes, and the importer starts again from the log.
+    importer.stop(&mut kept);
+    *lock(&hub).quiet() = crate::daemon::quiet::Quiet::default();
+    let mut again = keeper(&hub, &writer);
+    let mut restarted =
+        Importer::claude_code(home.folder(), &mut again).expect("the importer starts again");
+    assert_eq!(
+        at(130, &mut restarted, &mut again).parts,
+        0,
+        "nothing more to read"
+    );
+    at(189, &mut restarted, &mut again);
+    assert_eq!(
+        lose_quiet(&hub),
+        0,
+        "quiet before the restart, and 59 minutes after it"
+    );
+    at(190, &mut restarted, &mut again);
+    assert_eq!(lose_quiet(&hub), 1, "an hour after the restart");
+    assert_eq!(losses(&hub), [last, line_at.to_owned()], "lost at the line");
+}
+
+/// The writer of a hub that keeps the looks that it is told.
+struct Looks {
+    /// The writer through the hub.
+    through: Arc<dyn Write>,
+    /// The looks, in their order.
+    looks: Mutex<Vec<Look>>,
+}
+
+impl Write for Looks {
+    fn write(&self, job: PartJob) -> Result<(), NotWritten> {
+        self.through.write(job)
+    }
+
+    fn hand(&self, handing: Handing) -> Result<Observed, NotWritten> {
+        self.through.hand(handing)
+    }
+
+    fn ask_shadow(&self) {
+        self.through.ask_shadow();
+    }
+
+    fn flight(&self) -> Arc<Flight> {
+        self.through.flight()
+    }
+
+    fn looked(&self, look: Look) {
+        self.looks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(look.clone());
+        self.through.looked(look);
+    }
+}
+
+/// What the looks of the importer tell: the sessions that a tick read on in, or that it knew for
+/// the first time, and whether the keeper refused none of its parts. A tick whose part the keeper
+/// refused, as at a stop, is no whole look.
+#[test]
+fn a_look_names_the_sessions_that_it_read_on_in_and_whether_it_was_whole() {
+    let recorded = recorded();
+    let session = session_of(&recorded);
+    let (home, path) = listed("import-looks", &recorded);
+    let (hub, through) = hub();
+    let looks = Arc::new(Looks {
+        through,
+        looks: Mutex::new(Vec::new()),
+    });
+    let writer: Arc<dyn Write> = Arc::clone(&looks) as Arc<dyn Write>;
+    let mut kept = keeper(&hub, &writer);
+    let mut importer =
+        Importer::claude_code(home.folder(), &mut kept).expect("the importer starts");
+    let look = |importer: &mut Importer, kept: &mut Keeper| {
+        tick(importer, kept);
+        let told = looks.looks.lock().unwrap_or_else(PoisonError::into_inner);
+        let look = told.last().expect("a tick tells its look").clone();
+        (look.grown.into_iter().collect::<Vec<_>>(), look.whole)
+    };
+    assert_eq!(
+        look(&mut importer, &mut kept),
+        (vec![session.clone()], true),
+        "the first read"
+    );
+    assert_eq!(
+        look(&mut importer, &mut kept),
+        (Vec::new(), true),
+        "nothing more to read"
+    );
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .expect("the transcript opens");
+    std::io::Write::write_all(
+        &mut file,
+        &later_line(&recorded, "2030-01-07T09:30:00.000Z"),
+    )
+    .expect("a line");
+    drop(file);
+    kept.stopping.store(true, Ordering::SeqCst);
+    assert_eq!(
+        look(&mut importer, &mut kept),
+        (Vec::new(), false),
+        "a refused part"
+    );
+    kept.stopping.store(false, Ordering::SeqCst);
+    assert_eq!(
+        look(&mut importer, &mut kept),
+        (vec![session], true),
+        "the line is read"
+    );
+}
+
+/// A look is whole only where the list of folders read and each listed folder that is there opens
+/// and lists, at each tick for as long as one does not, though the importer says the trouble once:
+/// a listed path that is no folder, and a list that does not read, keep every look from being
+/// whole, and a listed folder that is not there does not.
+#[test]
+fn a_look_is_whole_only_where_the_list_and_each_listed_folder_read() {
+    let recorded = recorded();
+    let (home, _) = listed("import-whole", &recorded);
+    let (hub, through) = hub();
+    let looks = Arc::new(Looks {
+        through,
+        looks: Mutex::new(Vec::new()),
+    });
+    let writer: Arc<dyn Write> = Arc::clone(&looks) as Arc<dyn Write>;
+    let mut kept = keeper(&hub, &writer);
+    kept.home = home.folder().to_owned();
+    let mut importer =
+        Importer::claude_code(home.folder(), &mut kept).expect("the importer starts");
+    let whole = |importer: &mut Importer, kept: &mut Keeper| {
+        let ticked = tick(importer, kept);
+        let told = looks.looks.lock().unwrap_or_else(PoisonError::into_inner);
+        (
+            told.last().expect("a tick tells its look").whole,
+            ticked.said.len(),
+        )
+    };
+    assert_eq!(whole(&mut importer, &mut kept), (true, 0), "the first read");
+    // A listed path that is a file and no folder.
+    let not_a_folder = home.folder().join("not-a-folder");
+    std::fs::write(&not_a_folder, "invented").expect("written");
+    assert!(folders::add(home.folder(), "claude-code", &not_a_folder).expect("listed"));
+    assert_eq!(
+        whole(&mut importer, &mut kept),
+        (false, 1),
+        "said, and not whole"
+    );
+    assert_eq!(
+        whole(&mut importer, &mut kept),
+        (false, 0),
+        "said no more, and still not whole"
+    );
+    std::fs::remove_file(&not_a_folder).expect("removed");
+    assert!(
+        whole(&mut importer, &mut kept).0,
+        "a listed folder that is not there"
+    );
+    // A list that does not read.
+    let list = folders::list_file(home.folder(), "claude-code");
+    let text = std::fs::read(&list).expect("the list reads");
+    std::fs::write(&list, [0xff, 0xfe, b'\n']).expect("written");
+    assert_eq!(
+        whole(&mut importer, &mut kept),
+        (false, 1),
+        "said, and not whole"
+    );
+    assert_eq!(
+        whole(&mut importer, &mut kept),
+        (false, 0),
+        "said no more, and still not whole"
+    );
+    std::fs::write(&list, text).expect("written");
+    assert_eq!(whole(&mut importer, &mut kept), (true, 0), "the list reads");
+}
+
+/// The users of the test of the kept looks: the user whose private group is `gid`, folders with no
+/// ACL on a file system that keeps them, and a count of the looks over the accounts, which find no
+/// other account of the group.
+#[cfg(target_os = "linux")]
+struct Counted {
+    user: u32,
+    gid: u32,
+    looks: Arc<std::sync::atomic::AtomicU64>,
+}
+
+#[cfg(target_os = "linux")]
+impl folders::Users for Counted {
+    fn effective(&self) -> u32 {
+        self.user
+    }
+
+    fn user(&self, uid: u32) -> Option<(String, u32)> {
+        (uid == self.user).then(|| ("dana".to_owned(), self.gid))
+    }
+
+    fn group(&self, gid: u32) -> Option<(String, Vec<String>)> {
+        (gid == self.gid).then(|| ("dana".to_owned(), Vec::new()))
+    }
+
+    fn file_system(&self, _place: folders::Place<'_>) -> Option<i64> {
+        folders::keeping_acls().first().copied()
+    }
+
+    fn access_acl(&self, _place: folders::Place<'_>) -> Option<bool> {
+        Some(false)
+    }
+
+    fn another_has_primary(&self, gid: u32, user: u32) -> Option<bool> {
+        assert_eq!((gid, user), (self.gid, self.user));
+        self.looks.fetch_add(1, Ordering::Relaxed);
+        Some(false)
+    }
+}
+
+/// The part keeps the answers of the looks over the accounts that its judgement of the listed
+/// folders makes for the ticks of a minute, as the importer keeps its own: a listed folder that the
+/// user's private group may write makes one look on the first tick, the other ticks of the minute
+/// make none, and the first tick after it looks again.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_part_looks_over_the_accounts_once_a_minute() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let recorded = recorded();
+    let (home, _) = listed("import-part-looks", &recorded);
+    let projects = home.folder().join("projects");
+    std::fs::set_permissions(&projects, std::fs::Permissions::from_mode(0o775))
+        .expect("the mode is set");
+    let metadata = std::fs::metadata(&projects).expect("the folder reads");
+    let (hub, writer) = hub();
+    let mut kept = keeper(&hub, &writer);
+    kept.home = home.folder().to_owned();
+    let looked = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    kept.looks = folders::Looks::of(Box::new(Counted {
+        user: metadata.uid(),
+        gid: metadata.gid(),
+        looks: Arc::clone(&looked),
+    }));
+    let mut importer =
+        Importer::claude_code(home.folder(), &mut kept).expect("the importer starts");
+    let looks = || looked.load(Ordering::Relaxed);
+    tick(&mut importer, &mut kept);
+    assert_eq!(looks(), 1, "the first tick looks");
+    for _ in 1..importer::PROGRESS_TICKS {
+        tick(&mut importer, &mut kept);
+    }
+    assert_eq!(looks(), 1, "the other ticks of the minute make no look");
+    tick(&mut importer, &mut kept);
+    assert_eq!(looks(), 2, "the first tick after the minute looks again");
+}
+
+/// The sessions whose transcripts moved: by the bytes read and by the scan of a long line, a
+/// transcript of a worker counted for its session, and every transcript the first time.
+#[test]
+fn the_sessions_grown_are_those_whose_transcripts_moved() {
+    use crate::import::follow::{Followed, Head, Scan};
+    use crate::import::progress::{Progress, Progressed};
+
+    let at = |read: u64, scanned: Option<u64>| Progress {
+        followed: Followed {
+            read,
+            head: None,
+            scanned: scanned.map(|to| Scan {
+                to,
+                first: Head("00".repeat(8)),
+            }),
+        },
+        ..Progress::default()
+    };
+    let mut known = BTreeMap::new();
+    let mut progressed = Progressed::default();
+    progressed.0.insert("one".to_owned(), at(10, None));
+    progressed.0.insert("two".to_owned(), at(10, None));
+    progressed.0.insert("two.worker".to_owned(), at(10, None));
+    let names = |grown: BTreeSet<String>| grown.into_iter().collect::<Vec<_>>();
+    assert_eq!(
+        names(grown(&mut known, &progressed)),
+        ["one", "two"],
+        "known first"
+    );
+    assert!(grown(&mut known, &progressed).is_empty(), "nothing moved");
+    progressed.0.insert("two.worker".to_owned(), at(20, None));
+    assert_eq!(
+        names(grown(&mut known, &progressed)),
+        ["two"],
+        "its worker read on"
+    );
+    progressed.0.insert("one".to_owned(), at(10, Some(64)));
+    assert_eq!(
+        names(grown(&mut known, &progressed)),
+        ["one"],
+        "a long line scanned on"
+    );
+    progressed.0.insert("one".to_owned(), at(0, None));
+    assert_eq!(
+        names(grown(&mut known, &progressed)),
+        ["one"],
+        "read again from its start"
+    );
+}
+
+/// A look hands the records of the live processes of this node in each profile whose folder of
+/// projects is on the list, and passes over a record of a process of another machine that shares
+/// the folder, which says nothing of the processes of this one. On Linux and macOS, where the form
+/// of the time of the start of a process is known from no recording, the records are skipped and
+/// counted, and none is handed.
+#[test]
+fn a_look_hands_the_records_of_the_processes_of_this_node_alone() {
+    use hive_claude::sessions::{self, SYSTEM};
+
+    let home = Home::new("records").expect("a home of the test");
+    let projects = home.folder().join("projects");
+    std::fs::create_dir_all(&projects).expect("the folder is made");
+    assert!(folders::add(home.folder(), "claude-code", &projects).expect("the list is written"));
+    let records = home.folder().join(sessions::FOLDER);
+    std::fs::create_dir_all(&records).expect("the folder is made");
+    let record = |pid: u32, machine: &str| {
+        format!(
+            r#"{{"pid":{pid},"sessionId":"s-{pid}","procStart":"134100000000000007","pidDomain":"{SYSTEM}:{machine}","version":"2.1.353","updatedAt":1893456000000}}"#
+        )
+    };
+    std::fs::write(records.join("41.json"), record(41, "Sample-Node")).expect("written");
+    std::fs::write(records.join("42.json"), record(42, "other-node")).expect("written");
+    std::fs::write(records.join("41.key"), "invented").expect("written");
+    let listed = |home: &Path| folders::listed(home, "claude-code").expect("the list reads");
+    let read = super::records(&listed(home.folder()), &["sample-node".to_owned()]);
+    assert_eq!(read.unread, 0);
+    if sessions::PROC_START_KNOWN {
+        let pids: Vec<u32> = read.records.iter().map(|record| record.pid).collect();
+        assert_eq!(pids, [41], "the record of the other machine is passed over");
+        assert!(read.skipped.is_empty(), "{:?}", read.skipped);
+        assert_eq!(read.elsewhere, 1, "and counted");
+    } else {
+        assert_eq!(read.records, []);
+        assert_eq!(
+            read.skipped.values().sum::<u64>() + read.elsewhere,
+            2,
+            "skipped and counted"
+        );
+    }
+    assert_eq!(
+        super::records(
+            &listed(&home.folder().join("no-home")),
+            &["sample-node".to_owned()]
+        ),
+        sessions::Read::default(),
+        "a home with no list"
     );
 }

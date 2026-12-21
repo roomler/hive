@@ -59,6 +59,52 @@
 //! system answered of failed its question is so watched no more: it ends `lost` at no tick, until a
 //! hook that the system answers of moves it.
 //!
+//! # The records
+//!
+//! Claude Code keeps a record of each of its live processes in the profile, which names the
+//! process, the time at which the system made it, and the session that it runs
+//! (`hive_claude::sessions`). The part of the importer reads the records of the profiles whose
+//! transcripts it follows at each of its ticks, keeps those of the processes of this node, and
+//! hands them to the hub with its look (`import.rs`, `quiet.rs`). On the tick of the ends, before
+//! it looks, the hub watches the process of each record whose session the tree holds the start of
+//! and no end of, and that Hive did not launch, as the job of a hook watches the process that the
+//! hook names ([`Watched::watch_record`]), as written at the last write of the record. So a
+//! session that no hook names, as one that the importer alone knows, ends `lost` once the process
+//! of its record is gone, at the last time that it showed life, as one whose hook named its process
+//! does.
+//!
+//! A process id is given again once its process ends, and a record outlives a process that was
+//! killed. A record names the time at which the system made its process, so a process of its id
+//! that the system made at another time is another one: the session is held as gone, and the ticks
+//! end it. A record that a process removed as it ended clean is no longer read, and the watch, which
+//! held the session under that process, finds it gone. A folder of records may be shared between
+//! machines, and a record of a process of another machine says nothing of the processes of this
+//! one: the part passes it over, and its session ends by what this node sees of it, or as a quiet
+//! one. Where the form of the time of a record is not known for the system, on Linux and macOS for
+//! now, the reader skips every record and counts it, and the hub says the count: the sessions end
+//! as quiet ones (`quiet.rs`). So does a session whose record and process were gone before the
+//! daemon came back, as after a restart: it has neither record nor hook.
+//!
+//! A record that ended its session is spent for it. Once the keeper kept the end `lost` that the
+//! job of the tick wrote for a session held under a process, by a hook or by a record, the record
+//! of that process, its id and the time at which the system made it, holds that session no more
+//! ([`Watched::ended`]): a record outlives a killed process, and a line that takes the loss back,
+//! as where the import runs behind or where the session goes on on another machine that shares the
+//! profile, whose record this node passes over, would otherwise be ended again by it two ticks
+//! later, after each such line. A session taken back so ends by the record of a process of this
+//! node that runs it, where the harness took it up again here, or as a quiet one. The watch keeps
+//! the processes so spent, one for each session that it ended, until the daemon stops.
+//!
+//! A process runs the session that its record names now. The harness writes the record of a process
+//! again when the process goes on in another session, as after `/clear` or `/resume`, so a session
+//! that the watch holds by the record of a process that names another session now is no longer run
+//! by it, and the watch lets go of it ([`Watched::moved_on`]): a later hook of it names its process
+//! again, a record of a process that runs it holds it, and otherwise it ends as a quiet one. A
+//! session that the watch holds by a hook, the last that named its process, is not let go on the
+//! word of a record alone: a record that the harness has not yet written again would let go of a
+//! live session at each tick. Such a session ends `lost` once its process is gone, as one that no
+//! record names.
+//!
 //! # The tick
 //!
 //! On the tick of the ends (`listen.rs`) the hub looks at what it watches
@@ -73,7 +119,8 @@
 //! - A session whose harness the system says is gone (held as gone, no process of its id runs, or
 //!   one that ended, or a later process under its id, or the system refuses its id) at this tick,
 //!   and said so at the tick before in the same process, ends with the end `lost` that the ingest
-//!   writes (`Ingest::lost`), at the time of the daemon's clock, in its run and under its agent,
+//!   writes (`Ingest::lost`), at the last time that the session showed life as the tree of the
+//!   writer holds it, and not at the time of the daemon's clock, in its run and under its agent,
 //!   where the job still finds it held under that process or held as gone. A hook whose job ran
 //!   between the look and the job of the tick, and moved the session to a process that runs, keeps
 //!   it from the end ([`Watched::still`]).
@@ -82,8 +129,9 @@
 //! a hook that moves the session to another process takes the mark away. So a hook of a new process
 //! of the harness that was fired before that tick, and whose job runs after the job of that tick,
 //! has a whole tick to move the session to its process. One whose job runs after the job of the
-//! next tick finds the session ended `lost` at the time of that tick, after its own, and the end
-//! stands until the next act of the new process takes it back. A session whose harness went, held
+//! next tick finds the session ended `lost` at its last sign of life before that hook, and the
+//! hook takes the end back where it says that the session went on, as a resume does; otherwise
+//! the next act of the new process takes it back. A session whose harness went, held
 //! under its process or as gone, is shown as running at most two ticks after it went, and longer
 //! only in three cases. A tick whose question of the system fails does not find the harness gone,
 //! and the two ticks that end the session are the next two that find it gone. A tick whose job the
@@ -93,16 +141,29 @@
 //! holds, takes the mark away as well, and the two ticks after that hook end the session: where it
 //! comes after the first tick that found the session gone, the session ends at the third.
 //!
-//! The next tick lets go of a session that ended so, as of any session that ended, and a tick whose
-//! job the keeper did not take or keep leaves the session marked, so the next tick that finds it
-//! gone ends it. The system answered of the harness of each session that the watch holds under a
-//! process, so a refusal of the question of its id says that the harness ended and the system gave
-//! its id to a process of another user: the harness is gone. A question of the system that failed
-//! at a tick, as a read of `/proc` with too many files open, is no answer: the session stays under
-//! its process, and the next tick asks again. One that failed at a hook holds the session as The
-//! order of the hooks says, and no tick asks of a session held as unanswered. An end that the
-//! harness reported stands over the end `lost` whenever it comes, and a later act of the session
-//! takes it back, as the tree reads every end that Hive presumed.
+//! Once the keeper keeps the job, the watch lets go of each session that the job ended so
+//! ([`Watched::ended`]), unless a hook took it up again after the end, and the next tick lets go of
+//! any other session that ended. A tick whose job the keeper did not take or keep, as a job that
+//! failed after it ended one session, whose end the store then rolled back, leaves every session as
+//! the job found it, marked, so the next tick that finds it gone ends it. The system answered of
+//! the harness of each session that the watch holds under a process, so a refusal of the question
+//! of its id says that the harness ended and the system gave its id to a process of another user:
+//! the harness is gone. A question of the system that failed at a tick, as a read of `/proc` with
+//! too many files open, is no answer: the session stays under its process, and the next tick asks
+//! again. One that failed at a hook holds the session as The order of the hooks says, and no tick
+//! asks of a session held as unanswered. An end that the harness reported stands over the end
+//! `lost` whenever it comes, and a later act of the session takes it back, as the tree reads every
+//! end that Hive presumed. The end is at the last sign of life of the session and not at the time
+//! of the tick: what the harness did after its last event no source saw, and the ticks that it took
+//! the daemon to find it gone, a question of the system that failed among them, are no time of the
+//! session. So a line of its transcript that the importer reads after the end, at a later time, as
+//! where the import runs behind by more than the two ticks, takes the end back. Once the end was
+//! kept, the watch let go of the session, and the record of the process that the job ended it under
+//! is spent for it (The records): where a record of a process of this node that runs the session
+//! names it, the watch takes the session up again by that record and ends it once that process is
+//! gone; otherwise the session ends as a quiet one does (`quiet.rs`), an hour after the look that
+//! read the line. Each end is at the last line that the log holds then, and the watch ends the
+//! session by a gone record once at most.
 //!
 //! The watch lives in the memory of the daemon. A restart forgets it, and the next hook of each
 //! session that still runs names its process again. A hook taken from the spool names no process:
@@ -110,9 +171,10 @@
 //! back stays as it was last seen.
 
 use core::fmt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use hive_claude::sessions::Record;
 use hive_core::id::SessionId;
 use hive_core::time::Timestamp;
 
@@ -222,6 +284,23 @@ struct Hold {
     fired: Timestamp,
     /// Whether the last tick found the harness gone, in the process in which it holds it.
     found_gone: bool,
+    /// The time at which the system made the process, as the record that named it last says, where
+    /// a record and not a hook did ([`Watched::ended`], [`Watched::moved_on`]).
+    record: Option<u64>,
+}
+
+/// A process under which the watch ended a session (the module doc, The records): its id, and the
+/// time at which the system made it where the watch knew it.
+type Spent = (u32, Option<u64>);
+
+/// What the watch held of a session as the job of the tick ended it `lost` ([`Watched::ending`]),
+/// which [`Watched::ended`] takes once the keeper kept the job.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Lost {
+    /// The session.
+    session: SessionId,
+    /// What the watch held of it then.
+    hold: Hold,
 }
 
 /// What the tick found in the watch ([`Watched::look`]).
@@ -245,6 +324,8 @@ impl Looked {
 pub struct Watched {
     processes: Arc<dyn Processes>,
     sessions: BTreeMap<SessionId, Hold>,
+    /// The processes under which it ended each session, whose records hold it no more.
+    spent: BTreeMap<SessionId, BTreeSet<Spent>>,
 }
 
 impl Default for Watched {
@@ -259,6 +340,7 @@ impl Watched {
         Self {
             processes,
             sessions: BTreeMap::new(),
+            spent: BTreeMap::new(),
         }
     }
 
@@ -272,6 +354,89 @@ impl Watched {
     /// it (`Watched::follows`).
     pub fn watch(&mut self, sessions: &[SessionId], id: u32, fired: Timestamp) {
         let seen = self.processes.process(id);
+        self.hold(sessions, (id, None), seen, fired);
+    }
+
+    /// Watches the process of `record`, a record of a live process of the harness, for `session`,
+    /// as [`Watched::watch`] watches the process that a hook names, as written at `fired`: but
+    /// where a process of its id runs that the system made at another time than the record names
+    /// ([`Record::made_at`]), the process of the record is gone, and a later one took its id, so
+    /// the session is held as gone (the module doc, The records). A record of a process under which
+    /// the watch ended `session` is spent for it, and changes nothing ([`Watched::ended`]).
+    pub fn watch_record(&mut self, session: SessionId, record: &Record, fired: Timestamp) {
+        let spent = self.spent.get(&session).is_some_and(|spent| {
+            spent
+                .iter()
+                .any(|&(id, made)| id == record.pid && made.is_none_or(|made| record.made_at(made)))
+        });
+        if spent {
+            return;
+        }
+        let seen = match self.processes.process(record.pid) {
+            Seen::Runs(process) if !record.made_at(process.made) => Seen::Gone,
+            seen => seen,
+        };
+        self.hold(
+            &[session],
+            (record.pid, Some(record.proc_start)),
+            seen,
+            fired,
+        );
+    }
+
+    /// Lets go of each session that it holds by a record under the process of `record` but
+    /// `session`, the one that the record names now, where the tree holds its start: the harness
+    /// went on in that process in another session (the module doc, The records). A session that a
+    /// hook holds under that process, the last that named it, stays: a record alone does not move
+    /// it.
+    pub fn moved_on(&mut self, record: &Record, session: Option<SessionId>) {
+        self.sessions.retain(|held, hold| {
+            let by_record = hold.record.is_some()
+                && matches!(
+                    hold.held,
+                    Held::Under(process) if process.id == record.pid && record.made_at(process.made)
+                );
+            !by_record || Some(*held) == session
+        });
+    }
+
+    /// What it holds of `session`, which the job of the tick ends `lost` now, for
+    /// [`Watched::ended`] once the keeper keeps the job: `None` where it does not hold it.
+    pub fn ending(&self, session: SessionId) -> Option<Lost> {
+        self.sessions
+            .get(&session)
+            .map(|&hold| Lost { session, hold })
+    }
+
+    /// Spends for the session of `lost`, whose end `lost` the keeper kept, the process under which
+    /// the watch held it as the job of the tick ended it (the module doc, The records): a record of
+    /// that process holds the session no more. A process held as gone whose time no record named is
+    /// spent by its id alone. It lets go of the session where it still holds it as it did then: a
+    /// hook whose job ran after the end, before the keeper kept it, and took the session up again
+    /// keeps it watched as the hook holds it. A job that the keeper did not keep wrote no end, and
+    /// changes nothing of the watch, so the next tick ends the session (the module doc, The tick).
+    pub fn ended(&mut self, lost: Lost) {
+        let Lost { session, hold } = lost;
+        let spent = match hold.held {
+            Held::Under(process) => (process.id, Some(process.made)),
+            Held::Gone(id) | Held::Unanswered(id) => (id, hold.record),
+        };
+        self.spent.entry(session).or_default().insert(spent);
+        if self.sessions.get(&session) == Some(&hold) {
+            self.sessions.remove(&session);
+        }
+    }
+
+    /// Holds each of `sessions` under the process `id` of which the system says `seen`, as a hook or
+    /// a record that was written at `fired` names it ([`Watched::watch`]), with the time at which
+    /// the system made it where a record names it.
+    fn hold(
+        &mut self,
+        sessions: &[SessionId],
+        (id, record): (u32, Option<u64>),
+        seen: Seen,
+        fired: Timestamp,
+    ) {
         for session in sessions {
             let was = self.sessions.get(session).copied();
             if was.is_some_and(|was| !self.follows(was, id, seen, fired)) {
@@ -296,6 +461,7 @@ impl Watched {
                     held,
                     fired,
                     found_gone,
+                    record,
                 },
             );
         }
@@ -376,6 +542,12 @@ impl Watched {
         }
     }
 
+    /// Whether it watches `session`: then the watch alone ends it, and no quiet transcript does
+    /// (`quiet.rs`).
+    pub fn holds(&self, session: SessionId) -> bool {
+        self.sessions.contains_key(&session)
+    }
+
     /// Lets go of `session`.
     pub fn let_go(&mut self, session: SessionId) {
         self.sessions.remove(&session);
@@ -409,7 +581,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use hive_api::contract::error::ErrorCode;
-    use hive_core::clock::{Entropy, NoEntropy};
+    use hive_core::clock::{Clock, Entropy, NoEntropy, SimulatedClock};
     use hive_core::id::RANDOM_BYTES;
 
     use super::super::hub::testing::{Hubbed, PORT, code, hub_with};
@@ -507,6 +679,31 @@ mod tests {
         hub_failing(told, &Arc::new(AtomicBool::new(false)))
     }
 
+    /// A hub of a test that asks `told` what runs, as [`hub`] makes it, on the clock `clock`,
+    /// which the test moves.
+    fn hub_clocked(told: &Arc<Told>, clock: &Arc<SimulatedClock>) -> Hubbed {
+        let told: Arc<dyn Processes> = Arc::clone(told) as _;
+        let clock: Arc<dyn Clock> = Arc::clone(clock) as _;
+        hub_with(3, move |mut parts, token| {
+            parts.adapters = vec![Arc::new(crate::daemon::hub::closer::Closer::new())];
+            parts.clock = clock;
+            let mut hub = Hub::with(
+                parts,
+                Given {
+                    token: Some(token),
+                    ..Given::default()
+                },
+            );
+            hub.watch_with(told);
+            hub
+        })
+    }
+
+    /// The time `minutes` after the time on the clock of the daemon of a test.
+    fn minute(minutes: i64) -> Timestamp {
+        Timestamp::from_unix_millis(NOW + minutes * 60 * 1000).expect("a time")
+    }
+
     /// The input of a hook of Claude Code at `point` of the session `session`.
     fn hook(point: &str, session: &str) -> String {
         let more = match point {
@@ -582,6 +779,13 @@ mod tests {
     fn tick(hubbed: &mut Hubbed) {
         if let Some(waiting) = hubbed.hub.lose_gone() {
             hubbed.hub.lost(waiting.kept_now());
+        }
+    }
+
+    /// The tick of the ends of the quiet sessions (`quiet.rs`), and the wait for its job.
+    fn tick_quiet(hubbed: &mut Hubbed) {
+        if let Some(waiting) = hubbed.hub.lose_quiet() {
+            hubbed.hub.lost_quiet(waiting.kept_now());
         }
     }
 
@@ -1531,17 +1735,24 @@ mod tests {
         );
     }
 
-    /// The end `lost` is written at the time of the daemon's clock at the tick that ends the
-    /// session, by no actor, from the source `hive`.
+    /// The end `lost` is written by no actor, from the source `hive`, at the last event of the
+    /// session and not at the time of the daemon's clock at the tick that ends it.
     #[test]
-    fn the_end_lost_is_hives_at_the_time_of_the_tick() {
+    fn the_end_lost_is_hives_at_the_last_event_of_the_session() {
         let told = Arc::new(Told::default());
         told.runs(41, 1);
-        let mut hubbed = hub(&told);
+        let clock = Arc::new(SimulatedClock::new(minute(0)));
+        let mut hubbed = hub_clocked(&told, &clock);
         assert_eq!(
             post(&mut hubbed, &hook("SessionStart", "one"), Some("41")),
             200
         );
+        clock.set(minute(5));
+        assert_eq!(
+            post(&mut hubbed, &hook("PreToolUse", "one"), Some("41")),
+            200
+        );
+        clock.set(minute(30));
         told.ended(41);
         ticks(&mut hubbed, 2);
         let lost = hubbed
@@ -1554,6 +1765,638 @@ mod tests {
         assert!(
             lost.get("actor").is_none_or(serde_json::Value::is_null),
             "{lost}"
+        );
+        assert_eq!(
+            lost["at"],
+            minute(5).to_string(),
+            "at the call of the tool, and not at the tick: {lost}"
+        );
+    }
+
+    /// A record of a live process of the harness: the process `pid`, made at `made`, runs the
+    /// session whose harness's id is `session`, and the record was last written at `updated`.
+    fn record(
+        pid: u32,
+        made: u64,
+        session: &str,
+        updated: Timestamp,
+    ) -> hive_claude::sessions::Record {
+        hive_claude::sessions::Record {
+            pid,
+            session: hive_core::id::ExternalId::from_reported(session).expect("an id"),
+            proc_start: made,
+            domain: format!("{}:sample-node", hive_claude::sessions::SYSTEM),
+            folder: None,
+            version: None,
+            updated_ms: Some(updated.unix_millis()),
+        }
+    }
+
+    /// A record names the process of its session as a hook does: the watch holds the session
+    /// under it while it runs, and finds it gone once it ends. A process of the id of the record
+    /// that the system made at another time is a later one, and the session is held as gone.
+    #[test]
+    fn a_record_names_the_process_of_its_session_and_a_later_process_of_its_id_is_none() {
+        let told = Arc::new(Told::default());
+        let mut watched = Watched::new(Arc::clone(&told) as Arc<dyn Processes>);
+        let session = draw_session(3);
+        let written = minute(10);
+        told.runs(52, 7);
+        watched.watch_record(session, &record(52, 7, "one", written), written);
+        assert_eq!(gone(&mut watched), Vec::new(), "its process runs");
+        assert!(watched.holds(session));
+        // The harness ended, and the system gave its id to a process made a tick later.
+        told.runs(52, 8);
+        watched.watch_record(session, &record(52, 7, "one", written), written);
+        assert_eq!(gone(&mut watched), vec![session], "two looks find it gone");
+        // A record whose process the system says is gone.
+        let mut ended = Watched::new(Arc::clone(&told) as Arc<dyn Processes>);
+        told.ended(53);
+        ended.watch_record(session, &record(53, 7, "one", written), written);
+        assert_eq!(gone(&mut ended), vec![session]);
+        // A record whose process runs, made at the tick that it names.
+        let mut runs = Watched::new(Arc::clone(&told) as Arc<dyn Processes>);
+        told.runs(54, 9);
+        runs.watch_record(session, &record(54, 9, "one", written), written);
+        assert_eq!(gone(&mut runs), Vec::new());
+    }
+
+    /// A session id of the tests, drawn from the seed `seed`.
+    fn draw_session(seed: u64) -> SessionId {
+        use hive_core::clock::{SeededEntropy, draw};
+        draw(&SimulatedClock::new(minute(0)), &SeededEntropy::new(seed))
+            .expect("seeded entropy draws")
+            .id(SessionId::new)
+    }
+
+    /// A session that the import alone knows, and whose record names its process, is not ended by
+    /// its quiet transcript while that process runs, and ends `lost` once at its last event, by the
+    /// watch, once the process is gone. A session with neither record nor hook ends as a quiet one.
+    #[test]
+    fn a_session_whose_record_names_a_process_that_is_gone_ends_lost_once_at_its_last_event() {
+        use crate::daemon::quiet::Look;
+
+        let told = Arc::new(Told::default());
+        let clock = Arc::new(SimulatedClock::new(minute(0)));
+        let mut hubbed = hub_clocked(&told, &clock);
+        assert_eq!(post(&mut hubbed, &hook("SessionStart", "one"), None), 200);
+        clock.set(minute(5));
+        assert_eq!(post(&mut hubbed, &hook("PreToolUse", "one"), None), 200);
+        assert_eq!(post(&mut hubbed, &hook("SessionStart", "two"), None), 200);
+        told.runs(52, 7);
+        let look = |minutes: i64, grown: &[&str]| Look {
+            harness: "claude-code".to_owned(),
+            grown: grown.iter().map(|session| (*session).to_owned()).collect(),
+            began: minute(minutes),
+            ended: minute(minutes),
+            whole: true,
+            records: hive_claude::sessions::Read {
+                records: vec![record(52, 7, "one", minute(5))],
+                ..hive_claude::sessions::Read::default()
+            },
+        };
+        hubbed.hub.looked(look(5, &["one", "two"]));
+        ticks(&mut hubbed, 2);
+        assert_eq!(ends(&hubbed), Vec::<String>::new(), "its process runs");
+        assert_eq!(
+            hubbed.hub.watched().len(),
+            1,
+            "the record's session is watched"
+        );
+        clock.set(minute(90));
+        hubbed.hub.looked(look(90, &[]));
+        ticks(&mut hubbed, 2);
+        tick_quiet(&mut hubbed);
+        assert_eq!(
+            ends(&hubbed),
+            ["lost"],
+            "the session with no record, after the quiet hour"
+        );
+        told.ended(52);
+        ticks(&mut hubbed, 2);
+        tick_quiet(&mut hubbed);
+        assert_eq!(
+            ends(&hubbed),
+            ["lost", "lost"],
+            "the watch ends the record's session"
+        );
+        let at: Vec<String> = hubbed
+            .texts()
+            .iter()
+            .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+            .filter(|event| event["kind"] == "session.ended")
+            .map(|event| event["at"].as_str().unwrap_or("").to_owned())
+            .collect();
+        assert_eq!(
+            at,
+            [minute(5).to_string(), minute(5).to_string()],
+            "each at its last event, the start of the one and the call of the other"
+        );
+        hubbed.hub.looked(look(91, &[]));
+        ticks(&mut hubbed, 3);
+        tick_quiet(&mut hubbed);
+        assert_eq!(ends(&hubbed), ["lost", "lost"], "once each");
+    }
+
+    /// Writes a turn of the session whose harness's id is `harness_id` at `at`, as the importer of
+    /// transcripts writes a line of its transcript, in the run and under the agent of its start.
+    fn imported_turn(hubbed: &mut Hubbed, harness_id: &str, at: Timestamp, seed: u8) {
+        use hive_core::clock::Draw;
+        use hive_core::event::{Data, Event, EventFields, EventId, Source, turn};
+        use hive_core::id::TurnId;
+
+        let started = hubbed
+            .texts()
+            .iter()
+            .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+            .find(|event| {
+                event["kind"] == "session.started" && event["data"]["harness_id"] == harness_id
+            })
+            .expect("the start of the session");
+        fn id<T: core::str::FromStr>(event: &serde_json::Value, field: &str) -> T {
+            let text = event[field].as_str().expect("an id");
+            text.parse().unwrap_or_else(|_| panic!("an id: {text}"))
+        }
+        let event = Event::new(EventFields {
+            id: Draw::given(at, [seed; RANDOM_BYTES]).id(EventId::new),
+            at,
+            node: id(&started, "node"),
+            source: Source::TranscriptImport,
+            run: Some(id(&started, "run")),
+            agent: Some(id(&started, "agent")),
+            session: Some(id(&started, "session")),
+            turn: Some(Draw::given(at, [seed; RANDOM_BYTES]).id(TurnId::new)),
+            actor: None,
+            data: Data::TurnStarted(turn::Started { harness_id: None }),
+        })
+        .expect("a turn");
+        let text = serde_json::to_string(&event).expect("a text");
+        let waiting = hubbed
+            .hub
+            .write(Box::new(move |writing| {
+                writing.writer().append(vec![text]).map(|_| ())
+            }))
+            .expect("the keeper takes the job");
+        hubbed
+            .hub
+            .written(waiting.kept_now())
+            .expect("the turn is kept");
+    }
+
+    /// The times of the ends of the sessions of the hub, in their order.
+    fn ends_at(hubbed: &Hubbed) -> Vec<String> {
+        hubbed
+            .texts()
+            .iter()
+            .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+            .filter(|event| event["kind"] == "session.ended")
+            .map(|event| event["at"].as_str().unwrap_or("").to_owned())
+            .collect()
+    }
+
+    /// A look of the importer at `minutes` that found the sessions `grown` grown, and that hands
+    /// `records` of this node and passes over one of another machine.
+    fn look_at(
+        minutes: i64,
+        grown: &[&str],
+        records: Vec<hive_claude::sessions::Record>,
+    ) -> crate::daemon::quiet::Look {
+        crate::daemon::quiet::Look {
+            harness: "claude-code".to_owned(),
+            grown: grown.iter().map(|session| (*session).to_owned()).collect(),
+            began: minute(minutes),
+            ended: minute(minutes),
+            whole: true,
+            records: hive_claude::sessions::Read {
+                records,
+                elsewhere: 1,
+                ..hive_claude::sessions::Read::default()
+            },
+        }
+    }
+
+    /// The order hook, loss, a late imported line, and the end again. The watch lets go of a
+    /// session once its end stands, so a line of its transcript later than its last hook, which
+    /// the importer reads after the loss, takes the loss back with nothing watching it. The record
+    /// of the process that the watch ended it under is spent for it, so where no record or that
+    /// one names the session the quiet hour ends it, an hour after the look that read the line, at
+    /// the late line; where the record of another process of this node that runs it names it, the
+    /// watch holds it by that record, and ends it at the late line once that process is gone.
+    #[test]
+    fn a_late_imported_line_takes_the_loss_back_and_the_session_ends_again() {
+        for by in [
+            "no record",
+            "the gone record",
+            "a record of a process that runs",
+        ] {
+            let told = Arc::new(Told::default());
+            told.runs(41, 1);
+            let clock = Arc::new(SimulatedClock::new(minute(0)));
+            let mut hubbed = hub_clocked(&told, &clock);
+            assert_eq!(
+                post(&mut hubbed, &hook("SessionStart", "one"), Some("41")),
+                200
+            );
+            clock.set(minute(5));
+            assert_eq!(
+                post(&mut hubbed, &hook("PreToolUse", "one"), Some("41")),
+                200
+            );
+            hubbed.hub.looked(look_at(5, &["one"], Vec::new()));
+            // The harness goes, and the watch ends the session at its last hook.
+            clock.set(minute(30));
+            told.ended(41);
+            ticks(&mut hubbed, 2);
+            assert_eq!(ends_at(&hubbed), [minute(5).to_string()], "the loss");
+            ticks(&mut hubbed, 1);
+            assert!(hubbed.hub.watched().is_empty(), "the watch let go of it");
+            // The importer, behind, reads a line written at minute 20, after the loss.
+            clock.set(minute(31));
+            imported_turn(&mut hubbed, "one", minute(20), 9);
+            let records = match by {
+                "no record" => Vec::new(),
+                "the gone record" => vec![record(41, 1, "one", minute(20))],
+                _ => {
+                    told.runs(43, 2);
+                    vec![record(43, 2, "one", minute(20))]
+                }
+            };
+            hubbed.hub.looked(look_at(31, &["one"], records.clone()));
+            ticks(&mut hubbed, 3);
+            tick_quiet(&mut hubbed);
+            assert_eq!(ends_at(&hubbed), [minute(5).to_string()], "{by}: not yet");
+            if by == "a record of a process that runs" {
+                assert_eq!(hubbed.hub.watched().len(), 1, "held by the record");
+                told.ended(43);
+                ticks(&mut hubbed, 2);
+            } else {
+                assert!(hubbed.hub.watched().is_empty(), "{by}: not held");
+                clock.set(minute(90));
+                hubbed.hub.looked(look_at(90, &[], records.clone()));
+                ticks(&mut hubbed, 3);
+                tick_quiet(&mut hubbed);
+                assert_eq!(
+                    ends_at(&hubbed),
+                    [minute(5).to_string()],
+                    "{by}: 59 minutes"
+                );
+                clock.set(minute(91));
+                hubbed.hub.looked(look_at(91, &[], records.clone()));
+                ticks(&mut hubbed, 2);
+                tick_quiet(&mut hubbed);
+            }
+            assert_eq!(
+                ends_at(&hubbed),
+                [minute(5).to_string(), minute(20).to_string()],
+                "{by}: ended again, at the late line"
+            );
+            hubbed.hub.looked(look_at(92, &[], records));
+            ticks(&mut hubbed, 3);
+            tick_quiet(&mut hubbed);
+            assert_eq!(ends_at(&hubbed).len(), 2, "{by}: once more, and no more");
+        }
+    }
+
+    /// A record that ended its session is spent for it. A session that the record of a killed
+    /// process of this node names ends `lost` once, two ticks after the look; the session then goes
+    /// on on another machine that shares the profile, whose record this node passes over, and three
+    /// of its lines, each read after the end, take the loss back. The stale record ends it no more:
+    /// the quiet hour ends it once, at its last line, or where the harness takes it up again in a
+    /// process of this node, the watch ends it by the record of that process once it is gone.
+    #[test]
+    fn a_record_that_ended_its_session_holds_it_no_more() {
+        for here in [false, true] {
+            let told = Arc::new(Told::default());
+            let clock = Arc::new(SimulatedClock::new(minute(0)));
+            let mut hubbed = hub_clocked(&told, &clock);
+            assert_eq!(post(&mut hubbed, &hook("SessionStart", "one"), None), 200);
+            clock.set(minute(5));
+            assert_eq!(post(&mut hubbed, &hook("PreToolUse", "one"), None), 200);
+            // The process of the record was killed, and the record stays.
+            told.ended(52);
+            let stale = record(52, 7, "one", minute(5));
+            hubbed.hub.looked(look_at(5, &["one"], vec![stale.clone()]));
+            ticks(&mut hubbed, 2);
+            assert_eq!(
+                ends_at(&hubbed),
+                [minute(5).to_string()],
+                "its process is gone"
+            );
+            for (seed, at) in [(9, 20), (10, 30), (11, 40)] {
+                clock.set(minute(at + 1));
+                imported_turn(&mut hubbed, "one", minute(at), seed);
+                hubbed
+                    .hub
+                    .looked(look_at(at + 1, &["one"], vec![stale.clone()]));
+                ticks(&mut hubbed, 3);
+                tick_quiet(&mut hubbed);
+            }
+            assert_eq!(
+                ends_at(&hubbed),
+                [minute(5).to_string()],
+                "the stale record ends it no more"
+            );
+            assert!(hubbed.hub.watched().is_empty(), "nor holds it");
+            if here {
+                told.runs(53, 9);
+                clock.set(minute(45));
+                let records = vec![stale.clone(), record(53, 9, "one", minute(44))];
+                hubbed.hub.looked(look_at(45, &[], records));
+                ticks(&mut hubbed, 2);
+                assert_eq!(ends_at(&hubbed).len(), 1, "its process here runs");
+                told.ended(53);
+                ticks(&mut hubbed, 2);
+            } else {
+                clock.set(minute(100));
+                hubbed.hub.looked(look_at(100, &[], vec![stale.clone()]));
+                ticks(&mut hubbed, 2);
+                tick_quiet(&mut hubbed);
+                assert_eq!(ends_at(&hubbed).len(), 1, "59 minutes");
+                clock.set(minute(101));
+                hubbed.hub.looked(look_at(101, &[], vec![stale.clone()]));
+                ticks(&mut hubbed, 2);
+                tick_quiet(&mut hubbed);
+            }
+            assert_eq!(
+                ends_at(&hubbed),
+                [minute(5).to_string(), minute(40).to_string()],
+                "ended again once, at its last line"
+            );
+            hubbed.hub.looked(look_at(102, &[], vec![stale]));
+            ticks(&mut hubbed, 3);
+            tick_quiet(&mut hubbed);
+            assert_eq!(ends_at(&hubbed).len(), 2, "and no more");
+        }
+    }
+
+    /// The harness writes the record of a process again where the process goes on in another
+    /// session, as after `/clear`: a session that the watch held under that process by its record,
+    /// whether a hook named the process first or not, is let go, and ends once as a quiet one, at
+    /// its last event, while the session that the process runs now stays held and does not end.
+    #[test]
+    fn a_session_whose_process_goes_on_in_another_session_is_let_go() {
+        for by_hook in [false, true] {
+            let told = Arc::new(Told::default());
+            told.runs(52, 7);
+            let clock = Arc::new(SimulatedClock::new(minute(0)));
+            let mut hubbed = hub_clocked(&told, &clock);
+            let pid = by_hook.then_some("52");
+            assert_eq!(post(&mut hubbed, &hook("SessionStart", "one"), pid), 200);
+            clock.set(minute(5));
+            assert_eq!(post(&mut hubbed, &hook("PreToolUse", "one"), pid), 200);
+            let named = |minutes: i64, grown: &[&str], session: &str| {
+                look_at(
+                    minutes,
+                    grown,
+                    vec![record(52, 7, session, minute(minutes))],
+                )
+            };
+            hubbed.hub.looked(named(5, &["one"], "one"));
+            ticks(&mut hubbed, 2);
+            assert_eq!(hubbed.hub.watched().len(), 1, "held under its process");
+            // The process goes on in another session.
+            clock.set(minute(6));
+            assert_eq!(post(&mut hubbed, &hook("SessionStart", "two"), pid), 200);
+            hubbed.hub.looked(named(6, &["two"], "two"));
+            ticks(&mut hubbed, 2);
+            tick_quiet(&mut hubbed);
+            assert_eq!(ends(&hubbed), Vec::<String>::new(), "its process runs");
+            clock.set(minute(206));
+            hubbed.hub.looked(named(206, &[], "two"));
+            ticks(&mut hubbed, 2);
+            tick_quiet(&mut hubbed);
+            assert_eq!(
+                ends_at(&hubbed),
+                [minute(5).to_string()],
+                "by hook {by_hook}: the first session ends at its last event"
+            );
+            ticks(&mut hubbed, 3);
+            tick_quiet(&mut hubbed);
+            assert_eq!(ends_at(&hubbed).len(), 1, "once");
+            assert_eq!(hubbed.hub.watched().len(), 1, "the second stays held");
+        }
+    }
+
+    /// A session that a hook holds is not let go on the word of the record of its process alone.
+    /// Where the harness goes on in another session, as after `/clear`, and its record still names
+    /// the session before, the session that the hook named stays held under the process, and no
+    /// quiet hour ends it while the process runs. Once the process is gone, each of the two ends
+    /// `lost` once, at its last event.
+    #[test]
+    fn a_session_that_a_hook_holds_is_not_let_go_by_a_record_that_lags_behind() {
+        let told = Arc::new(Told::default());
+        told.runs(52, 7);
+        let clock = Arc::new(SimulatedClock::new(minute(0)));
+        let mut hubbed = hub_clocked(&told, &clock);
+        assert_eq!(
+            post(&mut hubbed, &hook("SessionStart", "one"), Some("52")),
+            200
+        );
+        // The record names the first session, and the harness does not write it again.
+        let lagging = |minutes: i64, grown: &[&str]| {
+            look_at(minutes, grown, vec![record(52, 7, "one", minute(0))])
+        };
+        hubbed.hub.looked(lagging(0, &["one"]));
+        ticks(&mut hubbed, 2);
+        // The process goes on in another session, whose hook names it.
+        clock.set(minute(6));
+        assert_eq!(
+            post(&mut hubbed, &hook("SessionStart", "two"), Some("52")),
+            200
+        );
+        hubbed.hub.looked(lagging(6, &["two"]));
+        ticks(&mut hubbed, 2);
+        assert_eq!(
+            hubbed.hub.watched().len(),
+            2,
+            "the record holds the first session, and the hook the second"
+        );
+        clock.set(minute(206));
+        hubbed.hub.looked(lagging(206, &[]));
+        ticks(&mut hubbed, 2);
+        tick_quiet(&mut hubbed);
+        assert_eq!(
+            ends(&hubbed),
+            Vec::<String>::new(),
+            "no quiet hour ends a session whose process runs"
+        );
+        told.ended(52);
+        ticks(&mut hubbed, 2);
+        let mut ended = ends_at(&hubbed);
+        ended.sort();
+        assert_eq!(
+            ended,
+            [minute(0).to_string(), minute(6).to_string()],
+            "each ends once its process is gone, at its last event"
+        );
+        ticks(&mut hubbed, 3);
+        tick_quiet(&mut hubbed);
+        assert_eq!(ends_at(&hubbed).len(), 2, "once");
+        assert!(hubbed.hub.watched().is_empty());
+    }
+
+    /// The quiet sessions end at most [`QUIET_ENDS_MOST`](crate::daemon::quiet::QUIET_ENDS_MOST)
+    /// at a tick: a home with more of them ends the rest at the next ticks, each once.
+    #[test]
+    fn the_quiet_sessions_end_a_bounded_batch_at_a_tick() {
+        use crate::daemon::quiet::QUIET_ENDS_MOST;
+
+        let told = Arc::new(Told::default());
+        let clock = Arc::new(SimulatedClock::new(minute(0)));
+        let mut hubbed = hub_clocked(&told, &clock);
+        let sessions: Vec<String> = (0..QUIET_ENDS_MOST + 3)
+            .map(|n| format!("s-{n:02}"))
+            .collect();
+        for session in &sessions {
+            assert_eq!(post(&mut hubbed, &hook("SessionStart", session), None), 200);
+        }
+        let grown: Vec<&str> = sessions.iter().map(String::as_str).collect();
+        hubbed.hub.looked(look_at(0, &grown, Vec::new()));
+        clock.set(minute(60));
+        hubbed.hub.looked(look_at(60, &[], Vec::new()));
+        tick_quiet(&mut hubbed);
+        assert_eq!(ends(&hubbed).len(), QUIET_ENDS_MOST, "the first batch");
+        tick_quiet(&mut hubbed);
+        assert_eq!(ends(&hubbed).len(), sessions.len(), "the rest");
+        tick_quiet(&mut hubbed);
+        assert_eq!(ends(&hubbed).len(), sessions.len(), "each once");
+    }
+
+    /// The hub says the records that it skips once for each set of their versions, and not again
+    /// where only the count of the live processes of a version changes.
+    #[test]
+    fn the_records_skipped_are_said_once_for_each_set_of_their_versions() {
+        let (diagnostics, said) = crate::daemon::diagnostics::Diagnostics::new();
+        let mut hubbed = hub_with(3, move |mut parts, token| {
+            parts.diagnostics = diagnostics;
+            Hub::with(
+                parts,
+                Given {
+                    token: Some(token),
+                    ..Given::default()
+                },
+            )
+        });
+        let mut skipped = |counts: &[(&str, u64)]| {
+            let mut look = look_at(0, &[], Vec::new());
+            look.records.skipped = counts
+                .iter()
+                .map(|(version, count)| ((*version).to_owned(), *count))
+                .collect();
+            hubbed.hub.looked(look);
+            said.taken()
+        };
+        assert!(skipped(&[("2.1.353", 2)]).contains("2 of version 2.1.353"));
+        assert_eq!(skipped(&[("2.1.353", 3)]), "", "a count alone changed");
+        assert!(skipped(&[("2.1.353", 3), ("2.1.400", 1)]).contains("1 of version 2.1.400"));
+        assert_eq!(skipped(&[]), "", "none skipped");
+        assert!(skipped(&[("2.1.353", 1)]).contains("1 of version 2.1.353"));
+    }
+
+    /// Writes the launch of the session whose harness's id is `harness_id`, as Hive writes it for a
+    /// session that it launched, in the run and under the agent of its start.
+    fn launched(hubbed: &mut Hubbed, harness_id: &str) {
+        use hive_core::clock::Draw;
+        use hive_core::event::{Data, Event, EventFields, EventId, Source, session};
+
+        let started = hubbed
+            .texts()
+            .iter()
+            .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+            .find(|event| {
+                event["kind"] == "session.started" && event["data"]["harness_id"] == harness_id
+            })
+            .expect("the start of the session");
+        fn id<T: core::str::FromStr>(event: &serde_json::Value, field: &str) -> T {
+            let text = event[field].as_str().expect("an id");
+            text.parse().unwrap_or_else(|_| panic!("an id: {text}"))
+        }
+        let event = Event::new(EventFields {
+            id: Draw::given(minute(0), [5; RANDOM_BYTES]).id(EventId::new),
+            at: minute(0),
+            node: id(&started, "node"),
+            source: Source::Hive,
+            run: Some(id(&started, "run")),
+            agent: Some(id(&started, "agent")),
+            session: Some(id(&started, "session")),
+            turn: None,
+            actor: None,
+            data: Data::SessionLaunched(session::Launched {
+                rotation: None,
+                carry: None,
+                continues: None,
+            }),
+        })
+        .expect("a launch");
+        let text = serde_json::to_string(&event).expect("a text");
+        let waiting = hubbed
+            .hub
+            .write(Box::new(move |writing| {
+                writing.writer().append(vec![text]).map(|_| ())
+            }))
+            .expect("the keeper takes the job");
+        hubbed
+            .hub
+            .written(waiting.kept_now())
+            .expect("the launch is kept");
+    }
+
+    /// A session that the import knows and that a hook then names with the process of its harness
+    /// is watched from then on: a quiet transcript ends it not, and the watch ends it once its
+    /// harness is gone. A session that Hive launched ends by its launch, and no quiet transcript
+    /// ends it either. A session that a hook names with no process is not watched, and ends as a
+    /// quiet one does, at its last event.
+    #[test]
+    fn a_quiet_transcript_ends_no_session_that_a_hook_watches() {
+        use crate::daemon::quiet::Look;
+
+        let told = Arc::new(Told::default());
+        told.runs(41, 1);
+        let clock = Arc::new(SimulatedClock::new(minute(0)));
+        let mut hubbed = hub_clocked(&told, &clock);
+        let look = |minutes: i64, grown: &[&str]| Look {
+            harness: "claude-code".to_owned(),
+            grown: grown.iter().map(|session| (*session).to_owned()).collect(),
+            began: minute(minutes),
+            ended: minute(minutes),
+            whole: true,
+            records: hive_claude::sessions::Read::default(),
+        };
+        hubbed.hub.looked(look(0, &["one", "two", "three"]));
+        assert_eq!(
+            post(&mut hubbed, &hook("SessionStart", "one"), Some("41")),
+            200
+        );
+        assert_eq!(post(&mut hubbed, &hook("SessionStart", "two"), None), 200);
+        assert_eq!(post(&mut hubbed, &hook("SessionStart", "three"), None), 200);
+        launched(&mut hubbed, "three");
+        clock.set(minute(80));
+        hubbed.hub.looked(look(80, &[]));
+        tick_quiet(&mut hubbed);
+        assert_eq!(ends(&hubbed), ["lost"], "the session that no hook watches");
+        let lost = hubbed
+            .texts()
+            .iter()
+            .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+            .find(|event| event["kind"] == "session.ended")
+            .expect("the end of the session");
+        assert_eq!(lost["at"], minute(0).to_string(), "at its start: {lost}");
+        assert_eq!(hubbed.hub.watched().len(), 1, "the watched session stands");
+        tick_quiet(&mut hubbed);
+        assert_eq!(ends(&hubbed), ["lost"], "once, and not the watched one");
+        told.ended(41);
+        ticks(&mut hubbed, 2);
+        assert_eq!(ends(&hubbed), ["lost", "lost"], "the watch ends its own");
+        tick_quiet(&mut hubbed);
+        assert_eq!(
+            ends(&hubbed),
+            ["lost", "lost"],
+            "and never the launched one"
+        );
+        assert_eq!(
+            hubbed.hub.quiet().len(),
+            1,
+            "the quiet ones that ended are forgotten, and the launched one waits"
         );
     }
 

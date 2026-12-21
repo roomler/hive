@@ -95,6 +95,7 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 
 use super::hub::{Hub, NotWritten};
+use super::quiet::Look;
 use super::sources::Deadline;
 
 /// What a served resource is given with a request: the state of the daemon as the server of phase 1
@@ -340,6 +341,13 @@ pub trait Write: Send + Sync {
     /// The jobs of the hub that the writer holds, to which a part that hands its inputs back to
     /// back gives way (the module doc, The pace).
     fn flight(&self) -> Arc<Flight>;
+
+    /// Tells the hub what a look of the importer of transcripts found, so that a session whose
+    /// transcripts stay quiet ends `lost` (`quiet.rs`). It writes nothing. A writer that serves no
+    /// hub, as the double of a test of another part, takes the look and drops it.
+    fn looked(&self, look: Look) {
+        let _ = look;
+    }
 }
 
 /// An input that a part hands the adapter of a harness ([`Write::hand`]).
@@ -552,6 +560,13 @@ where
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .flight()
+    }
+
+    fn looked(&self, look: Look) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .looked(look);
     }
 }
 
