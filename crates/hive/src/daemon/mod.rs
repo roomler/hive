@@ -32,6 +32,8 @@
 //!   harness is gone without an end ends `lost`.
 //! - [`quiet`]: the looks of the importer of transcripts, so that a session that no hook watches
 //!   and whose transcript stays quiet for an hour ends `lost`.
+//! - [`unseen`]: the sessions that nothing sees, which end `lost` a day after their last event and
+//!   the last take of it.
 //! - [`spool`]: the hooks that the shim kept while no daemon answered, taken at the start and on a
 //!   tick while the daemon serves.
 //! - [`readings`]: the files of the last readings of the status line, which the start sweeps.
@@ -108,4 +110,5 @@ pub mod stamp;
 pub mod taken;
 pub mod telemetry;
 pub mod ui;
+pub mod unseen;
 pub mod watch;

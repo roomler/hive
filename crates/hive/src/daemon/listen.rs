@@ -237,11 +237,15 @@
 //! `lost` on the same tick once the looks of the importer read them to their end and their last
 //! event, and the last growth of their transcripts that a look saw, lie an hour or more before the
 //! clock of the daemon, as many of them at a tick as the budget of time of its job allows
-//! (`Hub::lose_quiet`, `quiet.rs`); any other stays as it is until an end of it comes. Each end
-//! `lost` is at the last sign of life of its session. The hub also forgets the takes of hooks that
-//! cannot come again and the inputs of the ends of turns of the sessions that ended
-//! (`Hub::forget_takes`, `taken.rs` and `ends.rs`, How long), the inputs of the ends off its lock,
-//! so that a tick that finds thousands of them due holds no hook back (`ForgetEnds`).
+//! (`Hub::lose_quiet`, `quiet.rs`). Within the same budget, after them, it ends `lost` each session
+//! that nothing sees, that no hook or record holds by a live process, whose transcripts no look
+//! read on in for a day, and whose last event and the last take of it lie a day or more before the
+//! clock, unless Hive launched it, once each importer that runs had a whole look (`unseen.rs`); any
+//! other stays as it is until an end of it comes. Each end `lost` is at the last sign of life of
+//! its session. The hub also forgets the takes of hooks that cannot come again and the inputs of
+//! the ends of turns of the sessions that ended (`Hub::forget_takes`, `taken.rs` and `ends.rs`, How
+//! long), the inputs of the ends off its lock, so that a tick that finds thousands of them due
+//! holds no hook back (`ForgetEnds`).
 //!
 //! On the same tick, before the close, where the last fold of the log into the projections failed,
 //! or where they price by another table than the registry gave last, they are rebuilt by that table

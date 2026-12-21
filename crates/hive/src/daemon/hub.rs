@@ -127,6 +127,7 @@
 //! the ask of its firing is outside, and [`LOOK_EVERY`] while the scheduler stands stopped, so
 //! that a store that keeps refusing is not asked again on every turn.
 
+use core::num::NonZeroU64;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::num::NonZeroUsize;
@@ -208,6 +209,7 @@ use super::taken::Taken;
 use super::telemetry::{
     self, NotReceived, PART_RECORDS, Received, Receiver, Signal, TELEMETRY_MOST,
 };
+use super::unseen::{Fate, UNSEEN_FOR_MS, Unended, Unseen, held_past};
 use super::watch::{HARNESS_PROCESS, Lost, Watched, harness_process};
 use super::{parts, ui};
 use crate::cli::hook::Dropped;
@@ -339,6 +341,9 @@ pub struct Hub<S: Store> {
     /// What the looks of the importer of transcripts found (`quiet.rs`), which the tick of the ends
     /// reads for the sessions whose transcripts stay quiet.
     quiet: Quiet,
+    /// What the hub keeps of the sessions that nothing sees (`unseen.rs`), which the tick of the
+    /// ends reads after the quiet ones.
+    unseen: Unseen,
     /// The records of the live processes of each harness that the last look of its importer read
     /// (`watch.rs`, The records), which the tick of the ends watches.
     records: BTreeMap<String, Vec<Record>>,
@@ -1315,6 +1320,7 @@ where
             growth: Growth::new(None),
             watch: Arc::new(Mutex::new(Watched::default())),
             quiet: Quiet::default(),
+            unseen: Unseen::default(),
             records: BTreeMap::new(),
             records_skipped: BTreeSet::new(),
             taken,
@@ -3201,6 +3207,12 @@ where
         }
     }
 
+    /// Keeps whether the importer of transcripts of `harness` runs: no session that nothing sees
+    /// ends before the first whole look of each importer that runs (`unseen.rs`, The first looks).
+    pub fn importing(&mut self, harness: &str, runs: bool) {
+        self.unseen.importing(harness, runs);
+    }
+
     /// Takes in what a look of the importer of transcripts found (`quiet.rs`).
     pub fn looked(&mut self, mut look: Look) {
         let read = std::mem::take(&mut look.records);
@@ -3267,24 +3279,26 @@ where
     /// hour. The socket asks for it on the tick of the ends (`listen.rs`). It ends one that the
     /// tree of the projections holds the start of and no end of, that the watch of the harnesses
     /// does not hold, and that Hive did not launch, as many as the budget of the job lets it
-    /// ([`Spent`]), and the next ticks the rest (`quiet.rs`, The end).
-    /// It forgets each quiet session whose end the tree holds, and keeps one whose start it does
-    /// not hold yet. It gives the job, with each session to end, the last time that the session
-    /// showed life as the tree of the projections holds it (`Tree::lost_at`). The job of the writer
-    /// reads the tree as the writer sees it and the watch again, after the jobs handed before it,
-    /// and ends through `Ingest::lost` each session that still has no end, that no hook moved into
-    /// the watch meanwhile, and whose last sign of life the tree of the writer holds no later than
-    /// the hub saw it, whatever made the session quiet, at that time: a line that a part wrote
-    /// since the hub looked keeps its session. It is `None` where no session is to end or where
-    /// the keeper takes no job now, and the next tick looks again; otherwise it is the wait for the
-    /// job, which the caller hands back to [`Hub::lost_quiet`].
+    /// ([`Spent`]), and the next ticks the rest (`quiet.rs`, The end). After the quiet sessions,
+    /// within the same budget, it ends each session that nothing sees once its last event and the
+    /// last take of it lie a day before the clock, after the first whole look of each importer that
+    /// runs ([`judged`], `unseen.rs`). It forgets each quiet session whose end the tree holds, and
+    /// keeps one whose start it does not hold yet. It gives the job, with each session to end, the
+    /// last time that the session showed life as the tree of the projections holds it
+    /// (`Tree::lost_at`). The job of the writer reads the tree as the writer sees it and the watch
+    /// again, after the jobs handed before it, and ends through `Ingest::lost` each session that
+    /// still has no end, that no hook moved into the watch meanwhile, and whose last sign of life
+    /// the tree of the writer holds no later than the hub saw it, whatever made it due, at that
+    /// time: a line that a part wrote since the hub looked keeps its session. It is `None` where no
+    /// session is to end or where the keeper takes no job now, and the next tick looks again;
+    /// otherwise it is the wait for the job, which the caller hands back to [`Hub::lost_quiet`].
     pub fn lose_quiet(&mut self) -> Option<Waiting> {
-        if self.quiet.is_empty() {
-            return None;
-        }
         let now = self.clock.now();
         let (lose, ended) = {
-            let followers = self.projections();
+            let followers = self
+                .followers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let tree = tree_of(&followers);
             let session_of = |harness: &str, id: &str| {
                 let named = harness.parse::<HarnessName>().ok()?;
@@ -3314,6 +3328,31 @@ where
                     // With the last sign of life that the hub saw, which the job holds it to.
                     if let Some(at) = tree.lost_at(session) {
                         lose.push((session, at));
+                    }
+                }
+            }
+            // After the quiet ones, the sessions that nothing sees (`unseen.rs`), once each
+            // importer that runs had a whole look.
+            if let Some(at) = followers.at() {
+                self.unseen.took(now, at.change());
+            }
+            let quiet = &self.quiet;
+            let looked = (self.unseen.importers()).all(|harness| quiet.had_a_whole_look(harness));
+            if looked {
+                let unended = one_of::<Unended>(&followers);
+                let ending: BTreeSet<SessionId> =
+                    lose.iter().map(|(session, _)| *session).collect();
+                let due = self.unseen.due(unended, now);
+                let read = self.unseen.read();
+                for session in due {
+                    match judged(tree, (unended, read), quiet, &watch, session, now) {
+                        Fate::LetGo => self.unseen.let_go(session),
+                        Fate::Held => {}
+                        Fate::Ends(at) => {
+                            if !ending.contains(&session) {
+                                lose.push((session, at));
+                            }
+                        }
                     }
                 }
             }
@@ -3753,18 +3792,22 @@ where
         }
     }
 
-    /// Brings the projections up to the log. Where the store fails, the projections stand reset and
+    /// Brings the projections up to the log, and settles what they took of the sessions with no end
+    /// against their tree ([`settled`]). Where the store fails, the projections stand reset and
     /// start again from the beginning of the log at the next fold (`Followers::catch_up`), and the
     /// hub keeps the error and says it (the module doc, A fold that fails).
     fn catch_up(&mut self) {
         let (reached, fold) = {
             let mut followers = self.projections();
             let fold = followers.catch_up(&self.reader).map(drop);
+            settled(&followers);
             (followers.at().copied(), fold)
         };
         self.record_fold(fold);
         // The live streams wake to what the log holds now.
         if let Some(reached) = reached {
+            // The day of a session that nothing sees runs from here (`unseen.rs`).
+            self.unseen.took(self.clock.now(), reached.change());
             self.growth.grew(reached);
         }
     }
@@ -3861,6 +3904,7 @@ fn followed(zone: &str, prices: Option<PriceTable>) -> Followers {
         followers.add(ShadowLedger::new())?;
         followers.add(Recorded::default())?;
         followers.add(Outstanding::default())?;
+        followers.add(Unended::default())?;
         followers.add(Inbox::new())?;
         scheduler::follow(&mut followers)
     })();
@@ -3981,6 +4025,55 @@ fn done(tree: &Tree, session: SessionId) -> bool {
             .iter()
             .any(|record| record.id == session && record.end.is_some())
     })
+}
+
+/// Settles the sessions that the projection of the sessions with no end took since the last catch
+/// up against the tree of the same projections, as the watch lets a session go ([`done`]): each
+/// that the tree holds an end of that stands, or no start of, leaves it (`Unended::settle`).
+fn settled(followers: &Followers) {
+    let tree = tree_of(followers);
+    one_of::<Unended>(followers).settle(|session| done(tree, session));
+}
+
+/// What the tick makes of a session that came due among those that nothing sees (`unseen.rs`):
+/// it lets it go where it ended, where an event of it came after the change up to which the tick
+/// read (`read`), where the tree holds no session of it or an end of it, or where Hive launched it;
+/// it holds it where the watch holds it, where its last event lies within the day before `now`, or
+/// where a look of the importer read on in its transcripts within the day; and otherwise it ends
+/// it at its last event.
+fn judged(
+    tree: &Tree,
+    (unended, read): (&Unended, Option<NonZeroU64>),
+    quiet: &Quiet,
+    watch: &Watched,
+    session: SessionId,
+    now: Timestamp,
+) -> Fate {
+    let taken_since = unended
+        .last(session)
+        .is_none_or(|last| read.is_none_or(|read| last > read));
+    if taken_since || done(tree, session) || tree.launched(session) {
+        return Fate::LetGo;
+    }
+    let last = tree.lost_at(session);
+    let day = i64::try_from(UNSEEN_FOR_MS).unwrap_or(i64::MAX);
+    let since = Timestamp::from_unix_millis(now.unix_millis().saturating_sub(day)).ok();
+    let moved = tree
+        .run_and_agent(session)
+        .and_then(|(_, agent)| {
+            tree.sessions(agent)
+                .into_iter()
+                .find(|record| record.id == session)
+        })
+        .and_then(|record| Some((record.placement.harness(), record.harness_id.as_ref()?)))
+        .zip(since)
+        .is_some_and(|((harness, id), since)| {
+            quiet.moved_since(harness.as_str(), id.as_str(), since)
+        });
+    match last {
+        Some(at) if !watch.holds(session) && held_past(last, now) && !moved => Fate::Ends(at),
+        _ => Fate::Held,
+    }
 }
 
 /// The tree of the projections.
@@ -4373,7 +4466,7 @@ pub(crate) mod testing {
     use hive_store::ingest::{Home, Ingest};
     use uuid::Uuid;
 
-    use super::{Hub, Outstanding, Parts, Request};
+    use super::{Hub, Outstanding, Parts, Request, Unended};
     use crate::daemon::diagnostics::Diagnostics;
     use crate::daemon::keep::{Busy, Keeper};
 
@@ -4516,6 +4609,20 @@ pub(crate) mod testing {
             let mut rebuilt = Outstanding::default();
             rebuild(&mut rebuilt, &self.hub.reader).expect("the store reads");
             [live, writer, rebuilt]
+        }
+
+        /// The two views of the sessions with no end (`unseen.rs`): the projection that the hub
+        /// keeps up, and the one of the projections of the hub rebuilt from the log and settled
+        /// against their tree, as at a start.
+        pub(crate) fn unended(&self) -> [Unended; 2] {
+            let kept = super::one_of::<Unended>(&self.hub.projections()).clone();
+            let mut followers =
+                super::followed(&self.hub.installation.zone, Some(self.hub.priced.clone()));
+            followers
+                .rebuild(&self.hub.reader)
+                .expect("the store reads");
+            super::settled(&followers);
+            [kept, super::one_of::<Unended>(&followers).clone()]
         }
     }
 

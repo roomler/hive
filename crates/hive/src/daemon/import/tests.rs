@@ -749,6 +749,137 @@ fn the_stop_waits_for_the_start_of_the_importer_no_longer_than_its_grace() {
     );
 }
 
+/// The log of a hub whose reader fails at its first read by a panic, as a bug of the importer
+/// would.
+struct PanickingLog<'a> {
+    /// The hub.
+    hub: &'a Mutex<Hub<MemoryStore>>,
+}
+
+impl parts::Log for PanickingLog<'_> {
+    fn reader(&self) -> io::Result<Box<dyn Reader>> {
+        Ok(Box::new(PanickingReader(self.hub.reader()?)))
+    }
+
+    fn watch(&self) -> Watch {
+        self.hub.watch()
+    }
+
+    fn known(&self) -> parts::Known {
+        self.hub.known()
+    }
+}
+
+/// A reader whose every read of the log ends its thread by a panic; the rest is that of the log.
+struct PanickingReader(Box<dyn Reader>);
+
+impl Reader for PanickingReader {
+    fn store(&self) -> StoreId {
+        self.0.store()
+    }
+
+    fn read(
+        &self,
+        _scope: &Scope,
+        _after: Option<&Position>,
+        _limit: NonZeroUsize,
+    ) -> Result<Page, ReadError> {
+        panic!("the read of the importer fails by a panic, as the test asks");
+    }
+
+    fn get(&self, id: Uuid) -> Result<Option<Stored>, StoreError> {
+        self.0.get(id)
+    }
+
+    fn counts(&self) -> Result<Counts, StoreError> {
+        self.0.counts()
+    }
+
+    fn difference(&self, id: Uuid) -> Result<Option<Difference>, StoreError> {
+        self.0.difference(id)
+    }
+
+    fn run_named(&self, project: ProjectId, name: &RunName) -> Result<Option<RunId>, StoreError> {
+        self.0.run_named(project, name)
+    }
+}
+
+/// The writer of a hub that keeps what the part tells it of whether the importer runs.
+struct Runs {
+    /// The writer through the hub.
+    through: Arc<dyn Write>,
+    /// What the part told, in its order.
+    told: Mutex<Vec<bool>>,
+}
+
+impl Write for Runs {
+    fn write(&self, job: PartJob) -> Result<(), NotWritten> {
+        self.through.write(job)
+    }
+
+    fn hand(&self, handing: Handing) -> Result<Observed, NotWritten> {
+        self.through.hand(handing)
+    }
+
+    fn ask_shadow(&self) {
+        self.through.ask_shadow();
+    }
+
+    fn flight(&self) -> Arc<Flight> {
+        self.through.flight()
+    }
+
+    fn importing(&self, harness: &str, runs: bool) {
+        self.told
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(runs);
+        self.through.importing(harness, runs);
+    }
+}
+
+/// An importer whose thread ends by a panic tells the hub that it stopped, as one that ends in
+/// order does, so that no session that nothing sees waits for a whole look of an importer that is
+/// gone (`daemon/unseen.rs`, The first looks).
+#[test]
+fn an_importer_whose_thread_ends_by_a_panic_tells_the_hub_that_it_stopped() {
+    let home = Home::new("import-part-panics").expect("a home of the test");
+    let (hub, through) = hub();
+    let runs = Arc::new(Runs {
+        through,
+        told: Mutex::new(Vec::new()),
+    });
+    let writer: Arc<dyn Write> = Arc::clone(&runs) as Arc<dyn Write>;
+    let clock: Arc<dyn Clock> = lock(&hub).clock();
+    let (diagnostics, _queue) = Diagnostics::new();
+    let mut import = Import::default();
+    import
+        .start(&parts::With {
+            home: home.folder(),
+            diagnostics: &diagnostics,
+            writer: &writer,
+            clock: &clock,
+            port: PORT,
+            log: &PanickingLog { hub: &hub },
+            grace: WAIT,
+        })
+        .expect("the start of the daemon goes on");
+    let bound = Bound::after(WAIT);
+    while import.is_on() {
+        assert!(
+            !bound.passed(),
+            "the thread of the importer ends by its panic"
+        );
+        pause(Duration::from_millis(5));
+    }
+    import.stop();
+    assert_eq!(
+        *runs.told.lock().unwrap_or_else(PoisonError::into_inner),
+        [true, false],
+        "it ran, and then it stopped: Importing in crates/hive/src/daemon/import.rs"
+    );
+}
+
 /// An importer whose memory in the home does not read does not start: the daemon says so and goes
 /// on, and the part stops as one that started.
 #[test]

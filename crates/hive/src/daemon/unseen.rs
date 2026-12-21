@@ -1,0 +1,446 @@
+//! The sessions that nothing sees: a session that no hook watches and no record names, and whose
+//! transcript the importer does not follow, or follows in a folder that no longer reads, is seen
+//! by nothing once its harness is gone, as a harness that crashed under a session whose hooks named
+//! no process, or one whose transcript is kept where the importer does not look. Its run would
+//! stand, and the memory of the daemon would hold it, for as long as the daemon runs. So on the
+//! tick of the ends, after the quiet sessions and within the same budget of time of the writer
+//! (`quiet.rs`, The end), the hub ends `lost` each session that came due here and that:
+//!
+//! - the tree holds, started or only met, with no end, and Hive did not launch;
+//! - the watch of the harnesses does not hold: no hook and no record of this node names a live
+//!   process of it, by the id and the time at which the system made the process (`watch.rs`);
+//! - no look of the importer read on in its transcripts, or first found them, within the day
+//!   (`Quiet::moved_since`, which counts every look that read, the first after a start among them,
+//!   since what it reads grew while no daemon ran);
+//! - whose last event lies the day ([`UNSEEN_FOR_MS`]) or more before the clock of the daemon.
+//!
+//! The end is at its last event, as every end `lost` is, so its group folds at the next fold, and a
+//! later event of the session takes the end back. The job of the writer ends nothing where its own
+//! tree holds a later sign of life of the session than the one that the tick read, as for the quiet
+//! ones, so an event that came since keeps the session.
+//!
+//! # The day on two clocks
+//!
+//! The day runs from the last event of the session, by the time that the event states, and from
+//! the last take of an event of it by the projections of the hub, by the clock of the daemon. A
+//! session whose events still come, as a spool sent after a day with no daemon, an old transcript
+//! that the importer reads, or the week of the soak, which is stamped a day and more before the
+//! present of the daemon, is taken at each of its events, and so never ends while they come. The
+//! projections take the whole log at a start, so the day runs from the start at the earliest.
+//!
+//! The projection [`Unended`] keeps each session that the tree holds with no end that stands, by
+//! the change of the log of its last event, in their order, and no other: the hub asks the tree of
+//! each session that an event names, so that an event takes a session back in only where it takes
+//! its end back by the rule of the tree ([`Unended::settle`]). The hub keeps the changes that its
+//! projections reached, each with the time of the clock at which they had reached it, at most one
+//! a minute and for a day and a minute at most, whether or not a tick reads them
+//! ([`Unseen::took`]), and so knows the change that they had reached a day ago: the sessions of the
+//! index up to that change are due. A tick reads only the sessions that came due since the last
+//! tick, and those that it found due before and that something held then ([`Unseen::due`]). A
+//! session that an event takes up again leaves them, and comes due again a day after that event.
+//!
+//! # The first looks
+//!
+//! No session ends so before the first whole look of each importer of transcripts that runs since
+//! the start (`quiet.rs`, The looks): before it, the records of the live processes have not reached
+//! the watch, and the transcripts that move have not been read. An importer tells the hub that it
+//! runs before its first look, and that it stopped where it does ([`Unseen::importing`]).
+//!
+//! # Open
+//!
+//! - The watch lives in the memory of the daemon (`watch.rs`). Where no record names the process of
+//!   a session, as on Linux and macOS, where the reader skips every record for now, a session that
+//!   a hook alone held is held again only from its next hook after a restart, and one that stays
+//!   idle for a day after the restart ends `lost`; its next event takes the end back. Keeping the
+//!   watch over a restart is a later change.
+//! - A hook of a session with no start leaves a run and an agent with no session in the tree, and
+//!   nothing ends them; the session of its events is let go here, as the tree holds no session of
+//!   it. Ending such a run is a later change.
+
+use core::cell::RefCell;
+use core::num::NonZeroU64;
+use core::ops::Bound;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use hive_core::event::ReadEvent;
+use hive_core::id::SessionId;
+use hive_core::time::Timestamp;
+use hive_store::contract::{Projection, Reads, Stored};
+
+/// How long a session that nothing sees stands before it ends `lost`: a day, in milliseconds, from
+/// its last event and from the last take of an event of it, each on its own clock (the module doc,
+/// The day on two clocks). It is a day of its own, and no other hold of the daemon.
+pub const UNSEEN_FOR_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// The span within which the hub keeps one time of the changes that its projections reached.
+const MINUTE_MS: i64 = 60 * 1000;
+
+/// The sessions that the tree holds with no end that stands, by the change of the log of the last
+/// event of each (the module doc, The day on two clocks).
+///
+/// It takes each event that names a session at its change, an end among them, and the hub settles
+/// what it took against the tree after each catch up of its projections ([`Unended::settle`]): a
+/// session leaves where the tree holds an end of it that stands, or no start of it or of its
+/// agent, as the watch lets a session go (`done` in `hub.rs`). So an event of an ended session
+/// takes it back in only where it takes the end back by the rule of the tree, which alone says it,
+/// and an end that does not stand, as one that states a time before the session last went on,
+/// takes nothing out. Whether the tree holds an end of a session that stands changes only with an
+/// event of that session, and the ingest writes the start of the agent of a session before the
+/// start of the session or in the same take, so the answer at the take of the last event of a
+/// session holds until its next event.
+///
+/// Nothing else stays in it. A group of the fold, or a session that folds as a part of one, folds
+/// only once each session of it that the tree holds the start of has an end that stands
+/// (`Tree::ended_of`), so nothing of a folded group stays in it, and it takes no part in the fold.
+///
+/// No projection reads another, so the hub hands the tree to the settle, which changes what the
+/// projection holds behind a cell: the hub reads its projections by reference, under its lock.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct Unended {
+    /// What it holds, which the settle changes.
+    index: RefCell<Index>,
+}
+
+/// What [`Unended`] holds.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+struct Index {
+    /// The change of the last event of each session.
+    last: BTreeMap<SessionId, NonZeroU64>,
+    /// The sessions by the change of their last event.
+    order: BTreeMap<NonZeroU64, BTreeSet<SessionId>>,
+    /// The sessions taken since the last settle, which the tree has not been asked of yet.
+    unsettled: BTreeSet<SessionId>,
+}
+
+impl Unended {
+    /// The change of the last event of a session that has no end.
+    pub fn last(&self, session: SessionId) -> Option<NonZeroU64> {
+        self.index.borrow().last.get(&session).copied()
+    }
+
+    /// The sessions whose last event lies after the change `after`, or from the first, and at or
+    /// before `through`, in the order of their changes.
+    pub fn between(&self, after: Option<NonZeroU64>, through: NonZeroU64) -> Vec<SessionId> {
+        let from = after.map_or(Bound::Unbounded, Bound::Excluded);
+        self.index
+            .borrow()
+            .order
+            .range((from, Bound::Included(through)))
+            .flat_map(|(_, sessions)| sessions.iter().copied())
+            .collect()
+    }
+
+    /// Asks `ended` of each session taken since the last settle, and takes out each of which it
+    /// says that the tree holds an end that stands, or no start of it (the doc of the type).
+    pub fn settle(&self, ended: impl Fn(SessionId) -> bool) {
+        let mut index = self.index.borrow_mut();
+        for session in core::mem::take(&mut index.unsettled) {
+            if ended(session) {
+                index.end(session);
+            }
+        }
+    }
+}
+
+impl Index {
+    fn take(&mut self, session: SessionId, change: NonZeroU64) {
+        if let Some(before) = self.last.insert(session, change) {
+            self.out_of_order(session, before);
+        }
+        self.order.entry(change).or_default().insert(session);
+        self.unsettled.insert(session);
+    }
+
+    fn end(&mut self, session: SessionId) {
+        if let Some(before) = self.last.remove(&session) {
+            self.out_of_order(session, before);
+        }
+    }
+
+    fn out_of_order(&mut self, session: SessionId, change: NonZeroU64) {
+        if let Some(sessions) = self.order.get_mut(&change) {
+            sessions.remove(&session);
+            if sessions.is_empty() {
+                self.order.remove(&change);
+            }
+        }
+    }
+}
+
+impl Projection for Unended {
+    fn name(&self) -> &'static str {
+        "unended"
+    }
+
+    fn version(&self) -> u32 {
+        1
+    }
+
+    fn reads(&self) -> Reads {
+        Reads::All
+    }
+
+    fn apply(&mut self, stored: &Stored) {
+        let ReadEvent::Read(event) = &stored.event else {
+            return;
+        };
+        if let Some(session) = event.session {
+            self.index.get_mut().take(session, stored.position.change());
+        }
+    }
+
+    // An event that comes again is not taken in place: the session that its earlier place named
+    // may now stand at an earlier change, or have no end, and the projection keeps neither, so the
+    // framework rebuilds it, as it does the tree.
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// What the hub keeps of the sessions that nothing sees (the module doc).
+#[derive(Default, Debug)]
+pub struct Unseen {
+    /// The changes that the projections reached, each with the time of the clock of the daemon at
+    /// which they had reached it, oldest first, at most one a minute, for a day and a minute.
+    taken: VecDeque<(Timestamp, NonZeroU64)>,
+    /// The change up to which a tick read the sessions due.
+    read: Option<NonZeroU64>,
+    /// The sessions that a tick found due and that it neither ended nor let go.
+    held: BTreeSet<SessionId>,
+    /// The harnesses whose importer of transcripts runs.
+    importers: BTreeSet<String>,
+}
+
+/// What a tick makes of a session that came due (the module doc).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Fate {
+    /// It ended, Hive launched it, the tree holds no session of it, or an event took it up again
+    /// since it came due: it leaves the sessions due, and comes due again after its next event.
+    LetGo,
+    /// Something holds it now: the watch, a transcript that moved within the day, or a last event
+    /// within the day. A later tick reads it again.
+    Held,
+    /// It ends `lost`, at its last sign of life as the tree of the projections holds it, which the
+    /// job of the end holds the tree of the writer to.
+    Ends(Timestamp),
+}
+
+impl Unseen {
+    /// Keeps that the projections reached the change `change` by the time `at` of the clock of the
+    /// daemon: a later time of the same minute takes the place of the one before it, so that a
+    /// session is counted as taken at the end of its minute at the latest, never before it was. It
+    /// forgets the times that no tick at `at` or later needs, whether or not a tick reads them, so
+    /// that it keeps a day and a minute of them at most while no tick does, as before the first
+    /// whole look of an importer (`Unseen::forget`).
+    pub fn took(&mut self, at: Timestamp, change: NonZeroU64) {
+        if let Some(last) = self.taken.back_mut() {
+            if last.1 >= change {
+                return;
+            }
+            if last.0.unix_millis().div_euclid(MINUTE_MS) == at.unix_millis().div_euclid(MINUTE_MS)
+            {
+                *last = (at, change);
+                return;
+            }
+        }
+        self.taken.push_back((at, change));
+        self.forget(at);
+    }
+
+    /// Forgets each time of the takes that lies a day or more before `now`, but the latest of them:
+    /// a tick at `now` reads up to that one, and a tick at a later time up to it or to a later one,
+    /// so that no tick needs those before it. Gives the time a day before `now`, in milliseconds.
+    fn forget(&mut self, now: Timestamp) -> i64 {
+        let day = i64::try_from(UNSEEN_FOR_MS).unwrap_or(i64::MAX);
+        let until = now.unix_millis().saturating_sub(day);
+        while self
+            .taken
+            .get(1)
+            .is_some_and(|(at, _)| at.unix_millis() <= until)
+        {
+            self.taken.pop_front();
+        }
+        until
+    }
+
+    /// The sessions due at `now`: those that came due since the last tick, which the last event of
+    /// each, taken a day or more before `now`, makes due, and those found due before and held. It
+    /// forgets the times that it no longer needs.
+    pub fn due(&mut self, unended: &Unended, now: Timestamp) -> Vec<SessionId> {
+        let until = self.forget(now);
+        let through = (self.taken.front())
+            .filter(|(at, _)| at.unix_millis() <= until)
+            .map(|(_, change)| *change);
+        if let Some(through) =
+            through.filter(|through| self.read.is_none_or(|read| read < *through))
+        {
+            self.held.extend(unended.between(self.read, through));
+            self.read = Some(through);
+        }
+        self.held.iter().copied().collect()
+    }
+
+    /// The change up to which a tick read the sessions due.
+    pub fn read(&self) -> Option<NonZeroU64> {
+        self.read
+    }
+
+    /// Lets a session go (`Fate::LetGo`).
+    pub fn let_go(&mut self, session: SessionId) {
+        self.held.remove(&session);
+    }
+
+    /// Keeps whether the importer of transcripts of `harness` runs (the module doc, The first
+    /// looks).
+    pub fn importing(&mut self, harness: &str, runs: bool) {
+        if runs {
+            self.importers.insert(harness.to_owned());
+        } else {
+            self.importers.remove(harness);
+        }
+    }
+
+    /// The harnesses whose importer of transcripts runs.
+    pub fn importers(&self) -> impl Iterator<Item = &str> {
+        self.importers.iter().map(String::as_str)
+    }
+}
+
+/// Whether the last event of a session, `last`, lies [`UNSEEN_FOR_MS`] or more before `now`, the
+/// clock of the daemon.
+pub fn held_past(last: Option<Timestamp>, now: Timestamp) -> bool {
+    last.and_then(|last| now.since(last))
+        .is_some_and(|silent| u64::from(silent) >= UNSEEN_FOR_MS)
+}
+
+#[cfg(test)]
+mod tests {
+    use hive_core::clock::Draw;
+    use hive_core::id::RANDOM_BYTES;
+
+    use super::*;
+
+    fn at(minutes: i64) -> Timestamp {
+        Timestamp::from_unix_millis(1_893_456_000_000 + minutes * MINUTE_MS).expect("a time")
+    }
+
+    fn change(n: u64) -> NonZeroU64 {
+        NonZeroU64::new(n).expect("not zero")
+    }
+
+    fn session(n: u8) -> SessionId {
+        let mut random = [0; RANDOM_BYTES];
+        random[0] = n;
+        Draw::given(at(0), random).id(SessionId::new)
+    }
+
+    fn unended(sessions: &[(u8, u64)]) -> Unended {
+        let mut unended = Unended::default();
+        for (n, change) in sessions {
+            unended
+                .index
+                .get_mut()
+                .take(session(*n), self::change(*change));
+        }
+        unended
+    }
+
+    /// A session is due a day after the minute at which the projections took its last event, and
+    /// not before; a tick reads only what came due since the last, and keeps what it holds.
+    #[test]
+    fn a_session_is_due_a_day_after_its_last_take_and_read_once() {
+        const DAY: i64 = 24 * 60;
+        let mut unseen = Unseen::default();
+        unseen.took(at(0), change(2));
+        unseen.took(at(5), change(4));
+        let index = unended(&[(1, 2), (2, 4)]);
+        assert_eq!(
+            unseen.due(&index, at(DAY - 1)),
+            Vec::new(),
+            "a minute short"
+        );
+        assert_eq!(unseen.due(&index, at(DAY)), [session(1)]);
+        assert_eq!(
+            unseen.due(&index, at(DAY + 4)),
+            [session(1)],
+            "held, and the session 2 is not due"
+        );
+        unseen.let_go(session(1));
+        let due = unseen.due(&index, at(DAY + 5));
+        assert_eq!(due, [session(2)], "read once: the session 1 was let go");
+        assert_eq!(unseen.taken.len(), 1, "the times before are forgotten");
+    }
+
+    /// Two takes of one minute keep the later, so that a session is never counted as taken before
+    /// it was; a change that does not grow keeps nothing.
+    #[test]
+    fn a_minute_keeps_its_latest_take() {
+        let mut unseen = Unseen::default();
+        let second = Timestamp::from_unix_millis(at(0).unix_millis() + 30_000).expect("a time");
+        unseen.took(at(0), change(1));
+        unseen.took(second, change(3));
+        unseen.took(at(1), change(3));
+        assert_eq!(unseen.taken, [(second, change(3))]);
+    }
+
+    /// A session that the settle finds ended leaves the order, a later event of it puts it back at
+    /// its change, and the settle asks only of the sessions taken since the last.
+    #[test]
+    fn a_settle_takes_an_ended_session_out_and_a_later_event_puts_it_back() {
+        let mut unended = unended(&[(1, 2), (2, 3)]);
+        let asked = core::cell::RefCell::new(Vec::new());
+        unended.settle(|of| {
+            asked.borrow_mut().push(of);
+            of == session(1)
+        });
+        assert_eq!(asked.take(), [session(1), session(2)]);
+        assert_eq!(unended.between(None, change(9)), [session(2)]);
+        unended.index.get_mut().take(session(1), change(7));
+        unended.index.get_mut().take(session(2), change(8));
+        unended.settle(|of| {
+            asked.borrow_mut().push(of);
+            false
+        });
+        assert_eq!(asked.take(), [session(1), session(2)], "each once");
+        assert_eq!(
+            unended.between(Some(change(3)), change(9)),
+            [session(1), session(2)]
+        );
+        unended.settle(|_| true);
+        assert_eq!(
+            unended.between(None, change(9)),
+            [session(1), session(2)],
+            "nothing taken since"
+        );
+        assert_eq!(
+            unended.index.borrow().order.len(),
+            2,
+            "no change is left empty"
+        );
+    }
+
+    /// The times of the takes keep to a day and a minute while no tick reads them, as before the
+    /// first whole look of an importer that never comes, and a tick that reads them at last finds
+    /// what it would have found with every time kept.
+    #[test]
+    fn the_times_of_the_takes_keep_to_a_day_and_a_minute_while_no_tick_reads_them() {
+        const DAY: i64 = 24 * 60;
+        let of = |minute: i64| change(u64::try_from(minute + 1).expect("a change"));
+        let mut unseen = Unseen::default();
+        for minute in 0..3 * DAY {
+            unseen.took(at(minute), of(minute));
+        }
+        assert_eq!(
+            unseen.taken.len(),
+            usize::try_from(DAY + 1).expect("a length"),
+            "a day and a minute: Unseen::took in crates/hive/src/daemon/unseen.rs"
+        );
+        let index = unended(&[(1, 11), (2, 2 * 60 * 24), (3, 2 * 60 * 24 + 1)]);
+        assert_eq!(
+            unseen.due(&index, at(3 * DAY - 1)),
+            [session(1), session(2)],
+            "due up to the change taken a day before"
+        );
+    }
+}

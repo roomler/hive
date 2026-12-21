@@ -94,6 +94,9 @@
 //! thread ends. So a start that follows goes on from where the import stood, and reads no line
 //! twice. The stop waits for the thread no longer than the grace of the stop of the daemon
 //! ([`With::grace`]): a thread that has not ended by then is said, and the stop goes on without it.
+//! The part tells the hub that the importer runs before its thread starts, and that it stopped as
+//! the thread ends, where it ends by a panic as well, so that no session that nothing sees waits
+//! for a whole look of an importer that is gone (`unseen.rs`, The first looks).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -135,6 +138,27 @@ pub const GIVE_WAY_MOST: Duration = Duration::from_secs(60);
 #[derive(Default)]
 pub struct Import {
     running: Option<Running>,
+}
+
+/// The word to the hub that the importer of Claude Code runs, for as long as it stands: told as it
+/// is made, before the thread of the importer starts, and taken back as it goes, with the thread,
+/// whether the thread ends in order or by a panic, or where it never started. So no session that
+/// nothing sees waits for a whole look of an importer that is gone (`unseen.rs`, The first looks).
+struct Importing(Arc<dyn Write>);
+
+impl Importing {
+    /// Tells `writer` that the importer runs.
+    fn told(writer: &Arc<dyn Write>) -> Self {
+        writer.importing(hive_claude::adapter::HARNESS, true);
+        Self(Arc::clone(writer))
+    }
+}
+
+impl Drop for Importing {
+    fn drop(&mut self) {
+        // An importer that does not run holds no session that nothing sees back.
+        self.0.importing(hive_claude::adapter::HARNESS, false);
+    }
 }
 
 /// An importer that started.
@@ -195,6 +219,8 @@ impl Part for Import {
         };
         let home = with.home.to_owned();
         let diagnostics = with.diagnostics.clone();
+        // No session that nothing sees ends before the first whole look (`unseen.rs`).
+        let importing = Importing::told(with.writer);
         let (stop, stopped) = oneshot::channel();
         let (ending, ended) = oneshot::channel::<()>();
         let said = diagnostics.clone();
@@ -203,6 +229,9 @@ impl Part for Import {
             .spawn(move || {
                 // It goes with the thread, and so ends the wait of the stop.
                 let _ending = ending;
+                // It goes with the thread before it, by a panic as well, and tells the hub that the
+                // importer stopped before the stop ends its wait.
+                let _importing = importing;
                 match Importer::claude_code(&home, &mut keeper) {
                     Ok(started) => {
                         let say = |line: String| said.say(format!("hive daemon: {line}"));
