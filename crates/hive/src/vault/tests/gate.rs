@@ -13,11 +13,11 @@ use hive_vault::folder::Files;
 use hive_vault::scope::{Line, Step, Tree, UseOf};
 use hive_vault::vault::VaultError;
 
-use super::{Folder, Joined, added, everywhere, handle};
+use super::{Folder, Joined, added, everywhere, handle, store_body};
 use crate::daemon::hub::Hub;
 use crate::daemon::hub::testing::hub_with;
 use crate::vault::files::HomeFiles;
-use crate::vault::serve::{Opened, SecretsServe};
+use crate::vault::serve::{Held, Opened};
 use crate::vault::{By, NotOpened, SETTINGS, open};
 
 /// The use of a session of a test on `node`, whose ids are made of `n`.
@@ -119,9 +119,14 @@ fn the_use_route_admits_a_live_grant_alone_and_never_says_its_token() {
     assert_eq!(denied.len(), 1);
     assert_eq!(denied[0]["data"]["reason"]["kind"], "grant_unnamed");
 
+    // A handle that the book does not hold names nothing, and a live grant that asks for it is
+    // noted as unknown.
     let none = joined.ask("POST", &to("none"), &body(&text), true);
-    assert_eq!(none.status, 422, "a handle that the book does not hold");
-    assert_eq!(joined.events("secret.denied").len(), 2);
+    assert_eq!(none.status, 404, "a handle that the book does not hold");
+    let denied = joined.events("secret.denied");
+    assert_eq!(denied.len(), 2);
+    assert_eq!(denied[1]["data"]["handle"], "vault:acme/none");
+    assert_eq!(denied[1]["data"]["reason"]["kind"], "unknown");
 
     let env = joined.ask("POST", &to("env"), &body(&text), true);
     assert_eq!(env.status, 422, "a handle of the environment");
@@ -274,7 +279,10 @@ fn the_daemon_opens_the_book_and_ends_every_grant_of_a_daemon_before() {
         "the grant admits before the start"
     );
     let opened = Opened::of(joined.home.folder());
-    let book = opened.vault().expect("the daemon's vault opens");
+    let book = opened
+        .vault()
+        .expect("the daemon's vault opens")
+        .expect("the home holds a vault");
     assert!(
         HomeFiles.list(&grants).unwrap().is_empty(),
         "every grant of a daemon before is gone"
@@ -287,31 +295,188 @@ fn the_daemon_opens_the_book_and_ends_every_grant_of_a_daemon_before() {
     joined.no_value_anywhere(&[]);
 }
 
-/// A daemon without a vault for its node answers 501, and one whose vault did not open refuses
-/// each route and writes nothing.
+/// A daemon of a home that holds no vault makes none, at its start or at a request, and answers
+/// as over a book that holds no record; the person's first add makes the vault, and the daemon
+/// opens it at the request after, with no start again, so that a use of a grant is admitted.
+#[test]
+fn the_daemon_makes_no_vault_and_opens_the_one_that_the_first_add_makes() {
+    let joined = Joined::fresh("gate-first-add");
+    let folder = crate::vault::folder(joined.home.folder());
+    assert!(!folder.exists(), "the start of the daemon makes no vault");
+    let listed = joined.ask("GET", "/v1/secrets", b"", false);
+    assert_eq!(listed.status, 200, "the list of a home with no vault");
+    let listed: serde_json::Value = serde_json::from_slice(&listed.body).expect("a page");
+    assert_eq!(listed["items"], serde_json::json!([]));
+    let to = "/v1/secrets/vault%3Aacme%2Fkey/use";
+    let early = joined.ask("POST", to, &body("hive_grant_aaaaaaaaaaaaaaaa"), true);
+    assert_eq!(early.status, 404, "a use before the vault stands");
+    let one = joined.ask("GET", "/v1/secrets/vault%3Aacme%2Fkey", b"", false);
+    assert_eq!(one.status, 404, "a handle before the vault stands");
+    assert!(!folder.exists(), "a request makes no vault");
+
+    let key = added(&joined, "acme/key", Delivery::Helper, 0);
+    assert!(folder.is_dir(), "the add makes the vault");
+    let (_, token) = joined
+        .vault()
+        .grant(&session(joined.node, 7), std::slice::from_ref(&key))
+        .unwrap()
+        .after(|_| Ok::<(), ()>(()))
+        .unwrap()
+        .expect("a grant");
+    let text = token.expose(str::to_owned);
+    let admitted = joined.ask("POST", to, &body(&text), true);
+    assert_eq!(admitted.status, 202, "a use after the first add");
+    assert_eq!(joined.events("secret.used").len(), 1);
+    assert!(joined.events("secret.denied").is_empty());
+    joined.no_value_anywhere(&[]);
+}
+
+/// A vault that the daemon opened and kept, and that is taken away while the daemon runs, is
+/// answered as no vault at the request after: the list is empty, and a handle names nothing.
+#[test]
+fn a_vault_taken_away_while_the_daemon_runs_is_answered_as_no_vault() {
+    let joined = Joined::fresh("gate-taken-away");
+    let key = added(&joined, "acme/key", Delivery::Helper, 0);
+    let listed = joined.ask("GET", "/v1/secrets", b"", false);
+    assert_eq!(listed.status, 200);
+    let listed: serde_json::Value = serde_json::from_slice(&listed.body).expect("a page");
+    assert_eq!(
+        listed["items"].as_array().map(Vec::len),
+        Some(1),
+        "the daemon opens and keeps the vault"
+    );
+    let (_, token) = joined
+        .vault()
+        .grant(&session(joined.node, 7), std::slice::from_ref(&key))
+        .unwrap()
+        .after(|_| Ok::<(), ()>(()))
+        .unwrap()
+        .expect("a grant");
+    let text = token.expose(str::to_owned);
+    let store = store_body(&joined, &key);
+
+    std::fs::remove_dir_all(crate::vault::folder(joined.home.folder())).unwrap();
+    let listed = joined.ask("GET", "/v1/secrets", b"", false);
+    assert_eq!(listed.status, 200, "the list of a vault taken away");
+    let listed: serde_json::Value = serde_json::from_slice(&listed.body).expect("a page");
+    assert_eq!(
+        listed["items"],
+        serde_json::json!([]),
+        "a vault taken away is no vault: Opened::vault"
+    );
+    let one = joined.ask("GET", "/v1/secrets/vault%3Aacme%2Fkey", b"", false);
+    assert_eq!(one.status, 404, "a handle of a vault taken away");
+    let to = "/v1/secrets/vault%3Aacme%2Fkey/use";
+    let used = joined.ask("POST", to, &body(&text), true);
+    assert_eq!(used.status, 404, "a use of a vault taken away");
+    assert!(joined.events("secret.used").is_empty());
+    let stored = joined.ask("POST", "/v1/secrets", &store, true);
+    assert_eq!(stored.status, 422);
+    assert!(
+        String::from_utf8_lossy(&stored.body).contains("The home holds no vault"),
+        "a command is answered as in a home that holds no vault, not over the vault kept: \
+         Opened::vault: {}",
+        String::from_utf8_lossy(&stored.body)
+    );
+}
+
+/// A folder of the vault whose id the person's first add has not yet written is no vault yet: a
+/// request answers as over a book that holds no record, writes nothing, and meets no lock of the
+/// add. A vault that stands and does not open at a request refuses that request alone: the daemon
+/// keeps no such error, and the request after the add opens the vault.
+#[test]
+fn a_request_opens_the_vault_only_once_it_stands_and_opens() {
+    let joined = Joined::fresh("gate-first-held");
+    let folder = hive_vault::folder::Folder::at(crate::vault::folder(joined.home.folder()));
+    HomeFiles.folder(folder.root()).unwrap();
+    let held = folder.lock().expect("the lock of the first add");
+    let early = joined.ask("GET", "/v1/secrets", b"", false);
+    assert_eq!(early.status, 200, "a folder with no id is no vault yet");
+    assert!(!folder.id_file().exists(), "a request writes no id");
+    drop(held);
+    HomeFiles.write(&folder.id_file(), b"no id").unwrap();
+    let unread = joined.ask("GET", "/v1/secrets", b"", false);
+    assert_eq!(unread.status, 500, "an id that does not read");
+    HomeFiles.remove(&folder.id_file()).unwrap();
+    added(&joined, "acme/key", Delivery::Helper, 0);
+    let one = joined.ask("GET", "/v1/secrets/vault%3Aacme%2Fkey", b"", false);
+    assert_eq!(one.status, 200, "the request after the add opens the vault");
+    joined.no_value_anywhere(&[]);
+}
+
+/// A revoked grant that asks for a handle that the vault does not hold is answered as a handle that
+/// names nothing, and writes no event, as no live grant asked.
+#[test]
+fn a_revoked_grant_that_asks_for_a_handle_that_names_nothing_writes_nothing() {
+    let joined = Joined::new("gate-revoked-none");
+    let key = added(&joined, "acme/key", Delivery::Helper, 0);
+    let vault = joined.vault();
+    let (grant, token) = vault
+        .grant(&session(joined.node, 7), std::slice::from_ref(&key))
+        .unwrap()
+        .after(|_| Ok::<(), ()>(()))
+        .unwrap()
+        .expect("a grant");
+    vault.revoke(&grant).unwrap();
+    let text = token.expose(str::to_owned);
+    let none = joined.ask(
+        "POST",
+        "/v1/secrets/vault%3Aacme%2Fnone/use",
+        &body(&text),
+        true,
+    );
+    assert_eq!(
+        none.status, 404,
+        "a revoked grant on a handle that names nothing"
+    );
+    assert!(joined.events("secret.denied").is_empty());
+    assert!(joined.events("secret.used").is_empty());
+    joined.no_value_anywhere(&[]);
+}
+
+/// The node of the hub of a test, as its installation names it.
+fn node_of(hubbed: &mut crate::daemon::hub::testing::Hubbed) -> NodeId {
+    let bearer = hubbed.token.clone();
+    let installation = hubbed.ask("GET", "/v1/installation", &bearer, &[], b"");
+    let installation: serde_json::Value =
+        serde_json::from_slice(&installation.body).expect("the installation reads");
+    serde_json::from_value(installation["node"].clone()).expect("the installation names its node")
+}
+
+/// A daemon without a vault for its node, and one whose vault did not open, answer a look `500`
+/// and refuse each command `422`, writing nothing: the build serves the routes, so none answers
+/// `501`, and the installation names `secrets`.
 #[test]
 fn a_daemon_without_its_vault_answers_no_route_and_writes_nothing() {
-    let mut hubbed = hub_with(31, |parts, _| Hub::new(parts));
-    hubbed
-        .hub
-        .serving_resource(Box::new(SecretsServe::default()));
-    let bearer = hubbed.token.clone();
-    let none = hubbed.ask("GET", "/v1/secrets", &bearer, &[], b"");
-    assert_eq!(none.status, 501, "no part for the node of the daemon");
+    let mut none = hub_with(31, |parts, _| Hub::new(parts));
+    let mut opened = hub_with(33, |parts, _| Hub::new(parts));
+    let node = node_of(&mut opened);
+    let _held = Held::hold(
+        node,
+        Arc::new(Opened::over(Err("an invented reason".to_owned()))),
+    );
+    for (hubbed, n) in [(&mut none, 1), (&mut opened, 3)] {
+        check_no_vault(hubbed, n);
+    }
+}
 
-    let mut hubbed = hub_with(33, |parts, _| Hub::new(parts));
-    hubbed
-        .hub
-        .serving_resource(Box::new(SecretsServe::over(Arc::new(Opened::over(Err(
-            "an invented reason".to_owned(),
-        ))))));
+/// A look `500`, a store and a use `422`, nothing written, the token in no answer, and
+/// `secrets` named by the installation.
+fn check_no_vault(hubbed: &mut crate::daemon::hub::testing::Hubbed, n: u32) {
     let bearer = hubbed.token.clone();
+    let installation = hubbed.ask("GET", "/v1/installation", &bearer, &[], b"");
+    let installation: serde_json::Value =
+        serde_json::from_slice(&installation.body).expect("the installation reads");
+    assert!(
+        installation["serves"]
+            .as_array()
+            .is_some_and(|serves| serves.iter().any(|resource| resource == "secrets")),
+        "the installation names secrets"
+    );
     let look = hubbed.ask("GET", "/v1/secrets", &bearer, &[], b"");
-    assert_eq!(look.status, 500);
-    let command = [(
-        hive_api::contract::command::COMMAND,
-        "019af463-8f9b-7001-8203-040500000001",
-    )];
+    assert_eq!(look.status, 500, "a look, case {n}");
+    let id = format!("019af463-8f9b-7001-8203-04050000000{n}");
+    let command = [(hive_api::contract::command::COMMAND, id.as_str())];
     let store = serde_json::to_vec(&serde_json::json!({
         "handle": "vault:acme/key",
         "backend": "system",
@@ -321,11 +486,9 @@ fn a_daemon_without_its_vault_answers_no_route_and_writes_nothing() {
     }))
     .unwrap();
     let stored = hubbed.ask("POST", "/v1/secrets", &bearer, &command, &store);
-    assert_eq!(stored.status, 422);
-    let command = [(
-        hive_api::contract::command::COMMAND,
-        "019af463-8f9b-7001-8203-040500000002",
-    )];
+    assert_eq!(stored.status, 422, "a store, case {n}");
+    let id = format!("019af463-8f9b-7001-8203-04050000000{}", n + 1);
+    let command = [(hive_api::contract::command::COMMAND, id.as_str())];
     let used = hubbed.ask(
         "POST",
         "/v1/secrets/vault%3Aacme%2Fkey/use",
@@ -333,9 +496,14 @@ fn a_daemon_without_its_vault_answers_no_route_and_writes_nothing() {
         &command,
         &body("an-invented-token-0000"),
     );
-    assert_eq!(used.status, 422);
+    assert_eq!(used.status, 422, "a use, case {n}");
     assert!(!holds(&used.body, b"an-invented-token-0000"));
-    assert!(hubbed.texts().is_empty(), "nothing is written");
+    // A body that does not read is refused by step 4 of the order of a route, before the vault.
+    let id = format!("019af463-8f9b-7001-8203-0405000000a{n}");
+    let command = [(hive_api::contract::command::COMMAND, id.as_str())];
+    let unread = hubbed.ask("POST", "/v1/secrets", &bearer, &command, b"{\"handle\": 7}");
+    assert_eq!(unread.status, 400, "a body that does not read, case {n}");
+    assert!(hubbed.texts().is_empty(), "nothing is written, case {n}");
 }
 
 /// A `store` is refused where any one field is not the book's, and a `scope` where its scope is

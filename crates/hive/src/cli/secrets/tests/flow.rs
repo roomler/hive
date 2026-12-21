@@ -27,7 +27,7 @@ use crate::cli::secrets::prompt::Input;
 use crate::cli::secrets::value::NoValue;
 use crate::cli::words::Streams;
 use crate::vault::tests::{Joined, Store, everywhere, handle};
-use crate::vault::{By, NotOpened, open_over};
+use crate::vault::{By, NotOpened, open_over, standing_over};
 
 /// What a daemon of a test does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -73,8 +73,17 @@ struct Test {
 
 impl Test {
     fn new(word: &str, does: Does) -> Self {
+        Self::over(Joined::new(word), does)
+    }
+
+    /// The test `word` in a home that holds no vault, as before the person's first add.
+    fn fresh(word: &str, does: Does) -> Self {
+        Self::over(Joined::fresh(word), does)
+    }
+
+    fn over(joined: Joined, does: Does) -> Self {
         Self {
-            joined: Joined::new(word),
+            joined,
             does,
             typed: None,
             no_console: false,
@@ -174,16 +183,20 @@ impl World for Test {
         Ok(Box::new(TestDaemon(self)))
     }
 
-    fn vault(&self, by: By) -> Result<Vault, NotOpened> {
+    fn vault(&self, by: By) -> Result<Option<Vault>, NotOpened> {
         self.opened.set(self.opened.get() + 1);
-        let system = match by {
-            By::Book => Err(BackendError::Unavailable("reads no value".to_owned())),
-            By::Person | By::Helper => Ok(Box::new(TestStore(
-                Store(std::sync::Arc::clone(&self.joined.memory)),
-                self.store.get(),
-            )) as Box<dyn Backend>),
-        };
-        open_over(self.joined.home.folder(), self.joined.node, system).map_err(NotOpened::Vault)
+        standing_over(self.joined.home.folder(), self.joined.node, self.system(by))
+            .map_err(NotOpened::Vault)
+    }
+
+    fn made(&self) -> Result<Vault, NotOpened> {
+        self.opened.set(self.opened.get() + 1);
+        open_over(
+            self.joined.home.folder(),
+            self.joined.node,
+            self.system(By::Person),
+        )
+        .map_err(NotOpened::Vault)
     }
 
     fn input(&self) -> Input {
@@ -204,6 +217,24 @@ impl World for Test {
 
     fn grant(&self) -> Option<GrantToken> {
         self.grant.borrow_mut().take()
+    }
+}
+
+impl Test {
+    /// The vault of the home, opened `by`, which stands.
+    fn stood(&self, by: By) -> Vault {
+        self.vault(by).unwrap().expect("the vault stands")
+    }
+
+    /// The store of the system of the test, as a vault opened `by` has it.
+    fn system(&self, by: By) -> Result<Box<dyn Backend>, BackendError> {
+        match by {
+            By::Book => Err(BackendError::Unavailable("reads no value".to_owned())),
+            By::Person | By::Helper => Ok(Box::new(TestStore(
+                Store(std::sync::Arc::clone(&self.joined.memory)),
+                self.store.get(),
+            ))),
+        }
     }
 }
 
@@ -327,7 +358,7 @@ fn is_matcher(entry: &str) -> bool {
 /// The handles whose values the matcher of the vault finds in `value`.
 fn found(test: &Test, value: &[u8]) -> Vec<Handle> {
     let text = [b"in a text: ".as_slice(), value, b" and more"].concat();
-    let vault = test.vault(By::Person).unwrap();
+    let vault = test.stood(By::Person);
     vault
         .matcher()
         .expect("the matcher opens")
@@ -390,7 +421,7 @@ fn each_change_is_recorded_once_the_daemon_took_it_and_nothing_shows_a_value() {
     assert_eq!(code, Code::Done, "{errors}");
     outputs.push(output);
     assert_eq!(test.joined.events("secret.removed").len(), 1);
-    assert_eq!(test.vault(By::Book).unwrap().records().unwrap(), []);
+    assert_eq!(test.stood(By::Book).records().unwrap(), []);
     assert_eq!(
         entries(&test).len(),
         1,
@@ -424,11 +455,7 @@ fn a_change_that_the_daemon_did_not_take_is_taken_back() {
             errors.contains("The change was taken back"),
             "{does:?}: {errors}"
         );
-        assert_eq!(
-            test.vault(By::Book).unwrap().records().unwrap(),
-            [],
-            "{does:?}"
-        );
+        assert_eq!(test.stood(By::Book).records().unwrap(), [], "{does:?}");
         assert!(
             entries(&test).iter().all(|entry| is_matcher(entry)),
             "{does:?}: the entry of the value left its store: {:?}",
@@ -450,7 +477,7 @@ fn a_change_that_the_daemon_did_not_take_is_taken_back() {
         &hub.value(0),
     );
     assert_eq!(code, Code::Done, "{errors}");
-    let before = hub.vault(By::Book).unwrap().records().unwrap();
+    let before = hub.stood(By::Book).records().unwrap();
     let kept = entries(&hub);
     let mut said = Vec::new();
     for does in [Does::Refuses, Does::Conflicts, Does::Fails, Does::Silent] {
@@ -476,7 +503,7 @@ fn a_change_that_the_daemon_did_not_take_is_taken_back() {
                 "{does:?}: {errors}"
             );
             assert_eq!(
-                hub.vault(By::Book).unwrap().records().unwrap(),
+                hub.stood(By::Book).records().unwrap(),
                 before,
                 "{does:?} {words:?}: the record is as it was"
             );
@@ -495,7 +522,7 @@ fn a_change_that_the_daemon_did_not_take_is_taken_back() {
 /// The names of the entries that the records of the book of `test` name, and of the key of the
 /// matcher, in their order.
 fn named(test: &Test) -> Vec<String> {
-    let vault = test.vault(By::Book).unwrap();
+    let vault = test.stood(By::Book);
     let mut named: Vec<String> = vault
         .records()
         .unwrap()
@@ -534,8 +561,7 @@ fn an_undo_that_another_command_overtook_says_so_and_leaves_no_value_unnamed() {
         "the store keeps no value that no record names"
     );
     let record = test
-        .vault(By::Book)
-        .unwrap()
+        .stood(By::Book)
         .record(&handle("acme/raced"))
         .unwrap()
         .unwrap();
@@ -606,14 +632,173 @@ fn an_undo_that_finds_the_vault_busy_says_the_change_stands_and_names_the_entry_
             assert!(said.contains(&entry), "no words name {entry}");
         }
     }
-    let record = test
-        .vault(By::Book)
-        .unwrap()
-        .record(&handle("acme/busy"))
-        .unwrap();
+    let record = test.stood(By::Book).record(&handle("acme/busy")).unwrap();
     assert!(record.is_none(), "the removal stands");
     test.joined
         .no_value_anywhere(&[("the errors", said.as_bytes())]);
+}
+
+/// A removal of a handle that the book holds and the log never held as stored, as after a restore
+/// of an older copy of the database, is answered `404`: the removal stands and says so, and no
+/// event records it.
+#[test]
+fn a_removal_that_the_daemon_finds_never_stored_stands_and_says_so() {
+    let test = Test::new("secrets-never-stored", Does::Hub);
+    let vault = test.stood(By::Person);
+    vault
+        .add(
+            Add {
+                handle: handle("acme/restored"),
+                backend: None,
+                delivery: None,
+                scope: everywhere(),
+            },
+            Secret::new(test.value(0)),
+        )
+        .unwrap();
+    let (code, output, errors) = test.run(&["remove", "vault:acme/restored"], b"");
+    assert_eq!(code, Code::Failed, "{errors}");
+    assert!(
+        errors.contains("404") && errors.contains("no record of the handle as stored"),
+        "{errors}"
+    );
+    assert_eq!(
+        test.stood(By::Book).records().unwrap(),
+        [],
+        "the removal stands"
+    );
+    assert_eq!(
+        entries(&test).len(),
+        1,
+        "the key of the matcher alone stays"
+    );
+    assert!(test.joined.events("secret.removed").is_empty());
+    test.joined
+        .no_value_anywhere(&[("the output", &output), ("the errors", errors.as_bytes())]);
+}
+
+/// In a home that holds no vault, no command but an add that stands makes one: the list and the
+/// check answer as over a book that holds no record; a removal, a rotation and a change of scope
+/// say that the vault holds no such handle, and ask for no value; an add that the vault refuses
+/// before its change, and one that the daemon refuses, leave no vault behind and no entry in a
+/// store. The first add that the daemon takes makes the vault.
+#[test]
+fn in_a_home_with_no_vault_only_an_add_that_stands_makes_one() {
+    let refusing = Test::fresh("secrets-no-vault-refused", Does::Refuses);
+    let folder = crate::vault::folder(refusing.joined.home.folder());
+    let (code, output, errors) = refusing.run(&["list"], b"");
+    assert_eq!(code, Code::Done, "{errors}");
+    assert_eq!(output, crate::cli::secrets::list::EMPTY.as_bytes());
+    assert!(!folder.exists(), "the list makes no vault");
+    let (code, output, errors) = refusing.run(&["check"], b"");
+    assert_eq!(code, Code::Done, "{errors}");
+    assert_eq!(
+        output,
+        b"The matcher finds every guarded value of this node.\n"
+    );
+    assert!(!folder.exists(), "the check makes no vault");
+    let changes: [&[&str]; 3] = [
+        &["remove", "vault:acme/none"],
+        &["rotated", "vault:acme/none"],
+        &["scope", "vault:acme/none", "--role", "reviewer"],
+    ];
+    for words in changes {
+        let (code, _, errors) = refusing.run(words, &refusing.value(0));
+        assert_eq!(code, Code::Failed, "{words:?}");
+        assert!(
+            errors.contains("holds no handle vault:acme/none"),
+            "{words:?}: {errors}"
+        );
+    }
+    assert_eq!(refusing.asked.get(), 0, "no value is asked for");
+    assert!(!folder.exists(), "no command but an add makes the vault");
+    let looks = refusing.opened.get();
+    let (code, _, errors) = refusing.run(
+        &[
+            "add",
+            "vault:acme/short",
+            "--delivery",
+            "helper",
+            "--everywhere",
+        ],
+        b"short",
+    );
+    assert_eq!(code, Code::Failed);
+    assert!(errors.contains("too short"), "{errors}");
+    assert_eq!(
+        refusing.opened.get(),
+        looks,
+        "an add that its checks refuse opens no vault"
+    );
+    assert!(
+        !folder.exists(),
+        "an add that the vault refuses makes no vault"
+    );
+    let (code, _, errors) = refusing.run(
+        &["add", "vault:acme/refused", "--everywhere"],
+        &refusing.value(0),
+    );
+    assert_eq!(code, Code::Failed);
+    assert!(
+        errors.contains(
+            "The change was taken back, and the vault that this command made for it \
+             was taken away again."
+        ),
+        "{errors}"
+    );
+    assert!(
+        !folder.exists(),
+        "an add that the daemon refuses leaves no vault"
+    );
+    assert_eq!(entries(&refusing), Vec::<String>::new(), "and no entry");
+    refusing
+        .joined
+        .no_value_anywhere(&[("the errors", errors.as_bytes())]);
+
+    let taking = Test::fresh("secrets-no-vault-taken", Does::Hub);
+    let folder = crate::vault::folder(taking.joined.home.folder());
+    let (code, _, errors) = taking.run(
+        &["add", "vault:acme/first", "--everywhere"],
+        &taking.value(0),
+    );
+    assert_eq!(code, Code::Done, "{errors}");
+    assert!(
+        folder.is_dir(),
+        "the first add that the daemon takes makes the vault"
+    );
+    assert_eq!(taking.joined.events("secret.stored").len(), 1);
+}
+
+/// A vault that the daemon opened and kept, and that is taken away, as by a first add that was
+/// refused, is made again by the next add, and the daemon takes that add and serves the new vault
+/// with no new start.
+#[test]
+fn an_add_after_the_vault_was_taken_away_is_taken_with_no_new_start_of_the_daemon() {
+    let test = Test::fresh("secrets-made-again", Does::Hub);
+    let folder = crate::vault::folder(test.joined.home.folder());
+    let first = test.made().expect("the vault is made");
+    let listed = test.joined.ask("GET", "/v1/secrets", b"", false);
+    assert_eq!(listed.status, 200, "the daemon opens and keeps the vault");
+    assert!(first.unmake().unwrap(), "the vault is taken away");
+    assert!(!folder.exists());
+
+    let (code, _, errors) = test.run(&["add", "vault:acme/again", "--everywhere"], &test.value(0));
+    assert_eq!(
+        code,
+        Code::Done,
+        "the daemon takes the add into the vault made again: Opened::vault: {errors}"
+    );
+    assert_eq!(test.joined.events("secret.stored").len(), 1);
+    let listed = test.joined.ask("GET", "/v1/secrets", b"", false);
+    assert_eq!(listed.status, 200);
+    let listed: serde_json::Value = serde_json::from_slice(&listed.body).expect("a page");
+    assert_eq!(
+        listed["items"].as_array().map(Vec::len),
+        Some(1),
+        "the daemon serves the vault made again"
+    );
+    test.joined
+        .no_value_anywhere(&[("the errors", errors.as_bytes())]);
 }
 
 #[test]
@@ -631,7 +816,7 @@ fn a_202_whose_body_does_not_read_finishes_the_change_and_says_so() {
     let said = String::from_utf8(output.clone()).unwrap();
     assert!(said.starts_with("Stored vault:acme/unread"), "{said}");
     assert_eq!(
-        test.vault(By::Book).unwrap().records().unwrap().len(),
+        test.stood(By::Book).records().unwrap().len(),
         1,
         "the change stands, as the daemon took it"
     );
@@ -659,7 +844,7 @@ fn a_terminal_that_is_no_console_gives_no_value_and_says_how_to_give_one() {
         );
     }
     assert_eq!(test.asked.get(), 0, "nothing was typed or read");
-    assert_eq!(test.vault(By::Book).unwrap().records().unwrap(), []);
+    assert_eq!(test.stood(By::Book).records().unwrap(), []);
     assert!(
         entries(&test).iter().all(|entry| is_matcher(entry)),
         "no value was stored"
@@ -722,7 +907,7 @@ fn the_helper_writes_the_value_only_after_the_daemon_admitted_its_use() {
     );
     assert_eq!(code, Code::Done, "{errors}");
     let mut said = errors.into_bytes();
-    let vault = test.vault(By::Person).unwrap();
+    let vault = test.stood(By::Person);
     let handle = handle("acme/key");
     let granted = vault
         .grant(&session(&test), std::slice::from_ref(&handle))

@@ -285,43 +285,62 @@ pub struct Vault {
 
 impl Vault {
     /// Opens the vault in its folder, making the folder and the id where they are missing. Opening
-    /// reads no value. On Unix a folder of the vault, its folder of grants, or its folder of
-    /// encrypted files or any folder under it, that another user owns or that another may change
-    /// is refused ([`VaultError::Folder`]): such a user could remove a file, put back an older one,
-    /// as a grant from before its revoke, or move the encrypted file of one handle onto the name of
-    /// another, whose scope would then give the first value. So is a link under the folder of
-    /// encrypted files, which the reads would follow into a folder that is not checked. Checking
-    /// the folders of the files once at the opening is enough: only their owner adds a folder or a
-    /// link under a folder that holds, and the vault makes each folder for its user alone.
+    /// reads no value. Where the id is not made or not written, as on a full disk, an opening that
+    /// made the folder takes back what it made, the lock and the folder where it is empty, so that
+    /// no folder of a vault with no id stays behind. On Unix a folder of the vault, its folder of
+    /// grants, or its folder of encrypted files or any folder under it, that another user owns or
+    /// that another may change is refused ([`VaultError::Folder`]): such a user could remove a
+    /// file, put back an older one, as a grant from before its revoke, or move the encrypted file
+    /// of one handle onto the name of another, whose scope would then give the first value. So is a
+    /// link under the folder of encrypted files, which the reads would follow into a folder that is
+    /// not checked. Checking the folders of the files once at the opening is enough: only their
+    /// owner adds a folder or a link under a folder that holds, and the vault makes each folder for
+    /// its user alone.
     pub fn open(opening: Opening) -> Result<Self, VaultError> {
-        let folder = Folder::at(opening.folder);
+        let folder = Folder::at(opening.folder.clone());
+        let made = !folder.root().exists();
         opening.files.folder(folder.root())?;
-        held(folder.root())?;
-        held(&folder.grants())?;
-        held_below(&folder.files())?;
+        held_all(&folder)?;
         let id = match read_id(opening.files.as_ref(), &folder)? {
             Some(id) => id,
             None => {
-                let _lock = folder.lock()?;
+                let lock = folder.lock()?;
                 match read_id(opening.files.as_ref(), &folder)? {
                     Some(id) => id,
-                    None => {
-                        let id = VaultId::made(opening.keys.as_ref())?;
-                        let text = IdText {
-                            version: 1,
-                            vault: id.clone(),
-                        };
-                        let mut bytes =
-                            serde_json::to_vec_pretty(&text).expect("an id is always written");
-                        bytes.push(b'\n');
-                        opening.files.write(&folder.id_file(), &bytes)?;
-                        id
-                    }
+                    None => match written_id(&opening, &folder) {
+                        Ok(id) => id,
+                        Err(error) => {
+                            if made {
+                                // A folder with no id holds nothing of a vault. The lock goes, and
+                                // the folder where it is empty: `remove_dir` takes no folder that
+                                // holds what another put there.
+                                let _ = std::fs::remove_file(folder.lock_file());
+                                let _ = std::fs::remove_dir(folder.root());
+                            }
+                            drop(lock);
+                            return Err(error);
+                        }
+                    },
                 }
             }
         };
+        Ok(Self::over(opening, folder, id))
+    }
+
+    /// Opens the vault in its folder where it stands, and writes nothing: `None` where the folder
+    /// or its id is missing, as before the first add of the person makes the vault, and while that
+    /// add has made the folder and not yet written the id. The folders are checked as
+    /// [`Vault::open`] checks them, before the id is read.
+    pub fn standing(opening: Opening) -> Result<Option<Self>, VaultError> {
+        let folder = Folder::at(opening.folder.clone());
+        held_all(&folder)?;
+        Ok(read_id(opening.files.as_ref(), &folder)?.map(|id| Self::over(opening, folder, id)))
+    }
+
+    /// The vault of `id` in `folder`, over the stores and the sources of `opening`.
+    fn over(opening: Opening, folder: Folder, id: VaultId) -> Self {
         let file = FileStore::new(folder.clone(), Arc::clone(&opening.files));
-        Ok(Self {
+        Self {
             folder,
             id,
             node: opening.node,
@@ -333,7 +352,42 @@ impl Vault {
             clock: opening.clock,
             entropy: opening.entropy,
             keys: opening.keys,
-        })
+        }
+    }
+
+    /// Removes the vault whole where its book holds no record and no grant stands, as after the
+    /// first add of the person, which made it, was refused and taken back, and answers whether it
+    /// did. The key of the matcher that `known.json` records leaves its store. All of it goes under
+    /// the lock, which is let go only once the folder is gone, so a writer that waits for the lock
+    /// finds no vault and fails, and none writes into a vault that is going. A vault that holds a
+    /// record or a grant is kept, `Ok(false)`, and so is one whose key or folder does not go,
+    /// with the error.
+    pub fn unmake(self) -> Result<bool, VaultError> {
+        let lock = self.folder.lock()?;
+        if !self.book()?.records().is_empty() || !self.files.list(&self.folder.grants())?.is_empty()
+        {
+            return Ok(false);
+        }
+        if let Some(key) = self.known()?.key() {
+            match self
+                .backends
+                .forget_matcher_key(&EntryName::matcher(&self.id, KeyId::of_bytes(key)))
+            {
+                Ok(()) | Err(BackendError::Missing) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        std::fs::remove_dir_all(self.folder.root())?;
+        drop(lock);
+        Ok(true)
+    }
+
+    /// Whether the vault still stands in its folder as the vault that was opened: `vault.json`
+    /// holds its id. A read of that one file, with no lock and no write, for a reader that keeps
+    /// the vault open over many calls, as the daemon does: a vault that was unmade, or unmade and
+    /// made again with another id, no longer stands, and the reader looks for the vault again.
+    pub fn stands(&self) -> Result<bool, VaultError> {
+        Ok(read_id(self.files.as_ref(), &self.folder)?.as_ref() == Some(&self.id))
     }
 
     /// The id of the vault.
@@ -380,31 +434,7 @@ impl Vault {
         if book.get(&add.handle).is_some() {
             return Err(VaultError::Held(add.handle));
         }
-        if !add.scope.fits() {
-            return Err(VaultError::Scope);
-        }
-        if value.is_empty() {
-            return Err(VaultError::Value("the value is empty"));
-        }
-        if value.len() > MOST {
-            return Err(VaultError::Value(
-                "the value is larger than any store keeps",
-            ));
-        }
-        let (guard, delivery) = if value.len() < SHORTEST {
-            match add.delivery {
-                None | Some(Delivery::Brokered) => (Guard::TooShort, Delivery::Brokered),
-                Some(_) => return Err(VaultError::TooShort),
-            }
-        } else {
-            (
-                Guard::Guarded,
-                add.delivery.unwrap_or(Delivery::Environment),
-            )
-        };
-        if delivery != Delivery::Brokered {
-            carried(&value)?;
-        }
+        let (guard, delivery) = Self::fits(&add, &value)?;
         let kind = add.backend.unwrap_or_else(|| self.backends.default_kind());
         let store = self.backends.of(kind)?;
         let mark = Mark::made(self.keys.as_ref())?;
@@ -453,6 +483,40 @@ impl Vault {
                 self.unmade(printed.as_ref(), error),
             )),
         }
+    }
+
+    /// The checks of an add that ask nothing of a vault, in the order of [`Vault::add`]: the scope
+    /// fits, and the value is not empty, no larger than any store keeps, long enough to be guarded
+    /// for a delivery other than `brokered`, and UTF-8 with no NUL where it is carried. The guard
+    /// and the delivery that the add takes, or why it is refused. A command asks them before it
+    /// makes a vault for its add, so that an add that they refuse leaves no vault behind.
+    pub fn fits(add: &Add, value: &Secret) -> Result<(Guard, Delivery), VaultError> {
+        if !add.scope.fits() {
+            return Err(VaultError::Scope);
+        }
+        if value.is_empty() {
+            return Err(VaultError::Value("the value is empty"));
+        }
+        if value.len() > MOST {
+            return Err(VaultError::Value(
+                "the value is larger than any store keeps",
+            ));
+        }
+        let (guard, delivery) = if value.len() < SHORTEST {
+            match add.delivery {
+                None | Some(Delivery::Brokered) => (Guard::TooShort, Delivery::Brokered),
+                Some(_) => return Err(VaultError::TooShort),
+            }
+        } else {
+            (
+                Guard::Guarded,
+                add.delivery.unwrap_or(Delivery::Environment),
+            )
+        };
+        if delivery != Delivery::Brokered {
+            carried(value)?;
+        }
+        Ok((guard, delivery))
     }
 
     /// Writes the prints of an add and its record, under the lock: refused where another command
@@ -734,8 +798,12 @@ impl Vault {
     /// The daemon's side of a use through the helper: the grant of `token` is found by its tag, is
     /// not revoked, names `handle`, and the scope of the handle still lets the use of the grant
     /// through. Gives `secret.used` with the delivery `helper`, the tree of the grant and no actor,
-    /// or `secret.denied` with its reason: `grant_revoked` for a revoked grant, and
-    /// `grant_unnamed` for one that does not name the handle. Reads no value. The grant is the one
+    /// or `secret.denied` with its reason: `unknown` for a handle that the vault of this node does
+    /// not hold, asked by a live grant, before whether the grant names it, since a session that
+    /// asks for a handle that does not exist is a probe worth noting; `grant_revoked` for a
+    /// revoked grant, and `grant_unnamed` for one that does not name the handle. A revoked grant
+    /// that asks for a handle that the vault does not hold gives no event, as no live grant asked.
+    /// Reads no value. The grant is the one
     /// file named by the tag of the token, as its [`GrantId`] is, so no other file of the folder is
     /// read, and a grant that is written or revoked beside it changes nothing. A token of no grant
     /// is [`VaultError::Grant`], with no event, since no use can be named.
@@ -751,7 +819,15 @@ impl Vault {
             .filter(|grant| grant.id == id && same_tag(&grant.token_tag, &token.tag()))
             .ok_or(VaultError::Grant)?;
         let of = &grant.of;
-        let refused = if grant.revoked {
+        let book = self.book()?;
+        let held = book
+            .get(handle)
+            .is_some_and(|record| record.node == self.node);
+        let refused = if !held && grant.revoked {
+            return Ok(Delivered::new(None, Vec::new()));
+        } else if !held {
+            Some(DenyReason::Unknown {})
+        } else if grant.revoked {
             Some(DenyReason::GrantRevoked {})
         } else if grant.handles.contains(handle) {
             None
@@ -762,7 +838,6 @@ impl Vault {
             let denied = self.denied(of, handle, reason)?;
             return Ok(Delivered::new(None, vec![denied]));
         }
-        let book = self.book()?;
         match self.decide(&book, handle, of, Delivery::Helper)? {
             Err(reason) => Ok(Delivered::new(None, vec![self.denied(of, handle, reason)?])),
             Ok(_) => Ok(Delivered::new(
@@ -1051,6 +1126,13 @@ fn held(path: &std::path::Path) -> Result<(), VaultError> {
     Ok(())
 }
 
+/// The folders of the vault in `folder` held as [`held`] and [`held_below`] hold them.
+fn held_all(folder: &Folder) -> Result<(), VaultError> {
+    held(folder.root())?;
+    held(&folder.grants())?;
+    held_below(&folder.files())
+}
+
 /// [`held`] for the folder at `path` and for every folder under it, on Unix; nothing elsewhere. An
 /// entry under it that is a link is refused, a link to a file as well as one to a folder: the reads
 /// of the vault would follow a link that is not the last part of a path, into a folder that is not
@@ -1099,6 +1181,19 @@ fn carried(value: &Secret) -> Result<(), VaultError> {
             "the value is not UTF-8 or holds a NUL, which the environment cannot carry",
         )),
     })
+}
+
+/// Makes the id of a new vault and writes it in `vault.json` of `folder`.
+fn written_id(opening: &Opening, folder: &Folder) -> Result<VaultId, VaultError> {
+    let id = VaultId::made(opening.keys.as_ref())?;
+    let text = IdText {
+        version: 1,
+        vault: id.clone(),
+    };
+    let mut bytes = serde_json::to_vec_pretty(&text).expect("an id is always written");
+    bytes.push(b'\n');
+    opening.files.write(&folder.id_file(), &bytes)?;
+    Ok(id)
 }
 
 /// The id of the vault from `vault.json`, or `None` where there is no file.

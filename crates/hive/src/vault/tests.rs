@@ -1,6 +1,7 @@
 //! The tests of the vault of the home: `vault.toml`, the files of the home, and the routes of
-//! `secrets` through the hub of a test, whose `Serve` is the daemon's ([`serve::SecretsServe`])
-//! over a vault in a home of its own. The store of the system is the test's own, in memory: no
+//! `secrets` through the hub of a test, whose `Serve` is the one that the daemon names
+//! ([`serve::SecretsServe`]) over a vault in a home of its own, held for the node of the hub as the
+//! part of the daemon holds it ([`serve::Held`]). The store of the system is the test's own, in memory: no
 //! test touches the store of the person.
 //!
 //! [`Joined`] is the kit that the tests of `hive secrets` use as well.
@@ -10,7 +11,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use hive_api::contract::command::COMMAND;
-use hive_api::contract::error::Problem;
+use hive_api::contract::door::BODY_MOST;
+use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::secrets::{SecretOne, SecretPage};
 use hive_api::server::Answer;
 use hive_core::event::secret::{Delivery, Guard};
@@ -24,7 +26,7 @@ use hive_vault::handles::EntryName;
 use hive_vault::vault::{Add, Vault};
 
 use super::files::HomeFiles;
-use super::serve::{Opened, SecretsServe};
+use super::serve::{Held, Opened};
 use super::{NotOpened, System, open_over, settings};
 use crate::daemon::hub::Hub;
 use crate::daemon::hub::testing::{Hubbed, hub_with};
@@ -97,12 +99,34 @@ pub(crate) struct Joined {
     pub(crate) answers: Mutex<Vec<u8>>,
     /// The number of the next command, for its id.
     next: Mutex<u32>,
+    /// The vault of the daemon, held for the node of the hub until the kit drops.
+    _held: Held,
+}
+
+/// The seed of the hub of the test `word`: each test has a node of its own, so that the vaults
+/// that tests running side by side hold for their nodes are never the same (FNV-1a of the word).
+fn seed_of(word: &str) -> u64 {
+    word.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 impl Joined {
     /// The kit of the test `word`.
     pub(crate) fn new(word: &str) -> Self {
-        let mut hubbed = hub_with(29, |parts, _| Hub::new(parts));
+        Self::made(word, false)
+    }
+
+    /// The kit of the test `word` whose daemon started in a home with the ids of its node and no
+    /// vault, as a home is before the person's first `hive secrets add`.
+    pub(crate) fn fresh(word: &str) -> Self {
+        Self::made(word, true)
+    }
+
+    /// The kit of the test `word`, its daemon's vault opened by the kit, or as the part of a
+    /// daemon opens it in a home that holds none where `fresh`.
+    fn made(word: &str, fresh: bool) -> Self {
+        let mut hubbed = hub_with(seed_of(word), |parts, _| Hub::new(parts));
         let token = hubbed.token.clone();
         let installation = hubbed.ask("GET", "/v1/installation", &token, &[], b"");
         let installation: serde_json::Value =
@@ -110,16 +134,28 @@ impl Joined {
         let node: NodeId = serde_json::from_value(installation["node"].clone())
             .expect("the installation names its node");
         let home = TestHome::new(word).expect("a home of the test");
-        let daemon = open_over(
-            home.folder(),
-            node,
-            Err(BackendError::Unavailable("the daemon of a test".to_owned())),
-        )
-        .expect("the vault of the daemon opens");
-        let opened = Arc::new(Opened::over(Ok(daemon)));
-        hubbed
-            .hub
-            .serving_resource(Box::new(SecretsServe::over(opened)));
+        let opened = if fresh {
+            let at = hive_core::time::Timestamp::from_unix_millis(7).unwrap();
+            crate::daemon::ids::write_ids(
+                home.folder(),
+                &hive_store::ingest::Home {
+                    node,
+                    person: hive_core::id::PersonId::new(at, [3; 10]),
+                    unfiled: hive_core::id::ProjectId::new(at, [4; 10]),
+                },
+            )
+            .expect("the ids of the home");
+            Opened::of(home.folder())
+        } else {
+            let daemon = open_over(
+                home.folder(),
+                node,
+                Err(BackendError::Unavailable("the daemon of a test".to_owned())),
+            )
+            .expect("the vault of the daemon opens");
+            Opened::over(Ok(daemon))
+        };
+        let held = Held::hold(node, Arc::new(opened));
         Self {
             hubbed: Mutex::new(hubbed),
             home,
@@ -128,6 +164,7 @@ impl Joined {
             canary: Canary::new(SEED, 4),
             answers: Mutex::default(),
             next: Mutex::new(0),
+            _held: held,
         }
     }
 
@@ -531,7 +568,7 @@ fn a_home_without_ids_opens_no_vault() {
         Some(NotOpened::NoIds)
     );
     let opened = Opened::of(&folder.0);
-    assert!(opened.vault().is_err());
+    assert!(opened.vault().is_ok_and(|vault| vault.is_none()));
 }
 
 /// An add of `path` in the vault of `joined`, with the value `n` of its canary.
@@ -671,6 +708,125 @@ fn each_command_is_held_to_the_book_and_records_its_event_with_its_actor() {
             "\"secret.scoped\"",
             "\"secret.removed\""
         ],
+        "each refusal wrote nothing"
+    );
+    joined.no_value_anywhere(&[]);
+}
+
+/// Each route takes the handle of its path, its query and its body in the order of every route
+/// (the module doc of `routes.rs`), before the route itself, and a path whose handle names nothing
+/// is `404 not_found` before any rule of the route: no grant is asked and nothing is written.
+#[test]
+fn a_route_refuses_in_the_order_of_every_route_and_a_handle_that_names_nothing_is_not_found() {
+    let joined = Joined::new("routes-order");
+    let handle = added(&joined, "acme/held", Delivery::Helper, 0);
+    let stored = joined.ask("POST", "/v1/secrets", &store_body(&joined, &handle), true);
+    assert_eq!(stored.status, 202);
+    let held = "/v1/secrets/vault%3Aacme%2Fheld";
+    let too_large = vec![b' '; BODY_MOST + 1];
+    for (case, method, target, body, command, (status, error, parameter)) in [
+        (
+            "a parameter that the list does not take",
+            "GET",
+            "/v1/secrets?nothing=1".to_owned(),
+            &b""[..],
+            false,
+            (400, ErrorCode::BadParameter, Some("nothing")),
+        ),
+        (
+            "a parameter that a look at one does not take",
+            "GET",
+            format!("{held}?nothing=1"),
+            b"",
+            false,
+            (400, ErrorCode::BadParameter, Some("nothing")),
+        ),
+        (
+            "a segment that is no handle, before the query",
+            "GET",
+            "/v1/secrets/no-handle?nothing=1".to_owned(),
+            b"",
+            false,
+            (400, ErrorCode::BadParameter, Some("handle")),
+        ),
+        (
+            "a body on a look",
+            "GET",
+            "/v1/secrets".to_owned(),
+            b"{}",
+            false,
+            (400, ErrorCode::BadBody, None),
+        ),
+        (
+            "a body past the most on a command that takes one",
+            "POST",
+            "/v1/secrets".to_owned(),
+            &too_large,
+            true,
+            (413, ErrorCode::BodyTooLarge, None),
+        ),
+        (
+            "a body past the most on a command that takes none",
+            "POST",
+            format!("{held}/remove"),
+            &too_large,
+            true,
+            (413, ErrorCode::BodyTooLarge, None),
+        ),
+        (
+            "a parameter of a command, before the rule of the book",
+            "POST",
+            format!("{held}/remove?nothing=1"),
+            b"",
+            true,
+            (400, ErrorCode::BadParameter, Some("nothing")),
+        ),
+    ] {
+        let answer = joined.ask(method, &target, body, command);
+        let problem: Option<Problem> = serde_json::from_slice(&answer.body).ok();
+        assert_eq!(
+            (
+                answer.status,
+                problem.as_ref().map(|problem| problem.error),
+                problem.and_then(|problem| problem.parameter)
+            ),
+            (status, Some(error), parameter.map(str::to_owned)),
+            "{case}"
+        );
+    }
+    let nothing = "/v1/secrets/vault%3Aacme%2Fnothing";
+    let rotated = serde_json::to_vec(&serde_json::json!({"guard": "guarded"})).unwrap();
+    let scope = serde_json::to_vec(&serde_json::json!({"scope": everywhere()})).unwrap();
+    let grant = serde_json::to_vec(&serde_json::json!({"grant": "an-invented-token"})).unwrap();
+    for (route, body) in [
+        ("rotated", &rotated[..]),
+        ("scope", &scope),
+        ("use", &grant),
+        ("remove", b""),
+    ] {
+        let answer = joined.ask("POST", &format!("{nothing}/{route}"), body, true);
+        let problem: Option<Problem> = serde_json::from_slice(&answer.body).ok();
+        assert_eq!(
+            (answer.status, problem.map(|problem| problem.error)),
+            (404, Some(ErrorCode::NotFound)),
+            "{route} of a handle that names nothing"
+        );
+    }
+    // A handle that the log holds as removed names nothing to a remove again.
+    let change = joined.vault().remove(&handle).unwrap();
+    let removed = joined.ask("POST", &format!("{held}/remove"), b"", true);
+    assert_eq!(removed.status, 202);
+    joined.vault().done(change).unwrap();
+    let again = joined.ask("POST", &format!("{held}/remove"), b"", true);
+    assert_eq!(again.status, 404, "a handle that the log holds as removed");
+    let kinds: Vec<String> = joined
+        .texts()
+        .iter()
+        .map(|text| serde_json::from_str::<serde_json::Value>(text).unwrap()["kind"].to_string())
+        .collect();
+    assert_eq!(
+        kinds,
+        ["\"secret.stored\"", "\"secret.removed\""],
         "each refusal wrote nothing"
     );
     joined.no_value_anywhere(&[]);

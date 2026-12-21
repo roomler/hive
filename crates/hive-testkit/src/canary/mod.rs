@@ -121,6 +121,28 @@ impl Canary {
         &self.values
     }
 
+    /// `bytes` as text with every value in every form put out of sight as `<value n, form>`, for
+    /// the words of an assertion that fails: they show what a place held and never a value.
+    pub fn redacted(&self, bytes: &[u8]) -> String {
+        let mut kept = Vec::with_capacity(bytes.len());
+        let mut from = 0;
+        for found in self.search("", bytes) {
+            if found.at < from {
+                continue;
+            }
+            let long = self
+                .forms
+                .iter()
+                .find(|(value, form, _)| *value == found.value && *form == found.form)
+                .map_or(0, |(_, _, encoded)| encoded.len());
+            kept.extend_from_slice(&bytes[from..found.at]);
+            kept.extend_from_slice(format!("<value {}, {}>", found.value, found.form).as_bytes());
+            from = found.at + long;
+        }
+        kept.extend_from_slice(&bytes[from..]);
+        String::from_utf8_lossy(&kept).into_owned()
+    }
+
     /// Every value in every form in `bytes`, named `place`, ordered by where it starts and then by
     /// the number of the value.
     pub fn search(&self, place: &str, bytes: &[u8]) -> Vec<Found> {
@@ -190,6 +212,12 @@ fn places<'a>(haystack: &'a [u8], needle: &'a [u8]) -> impl Iterator<Item = usiz
         .enumerate()
         .filter(move |(_, window)| !needle.is_empty() && *window == needle)
         .map(|(at, _)| at)
+}
+
+/// Every form of `value` that a search of the kit looks for, by its name, for a secret that a test
+/// holds beside the values, as the token of a grant.
+pub fn forms_of(value: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
+    forms(value)
 }
 
 /// Every form of `value` by its name, two of the same bytes given once, the first kept.

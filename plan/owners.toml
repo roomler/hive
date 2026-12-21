@@ -439,6 +439,7 @@ B29 = [
   "crates/hive-vault/tests/load.rs",
   "crates/hive/src/vault/**",
   "crates/hive/tests/secrets.rs",
+  "crates/hive/tests/canary.rs",
 ]
 
 B30 = ["crates/hive-rules/src/sanitizer/**", "crates/hive-registry/src/kinds/sanitizer/**", "crates/hive/src/cli/sanitize/**"]
