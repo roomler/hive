@@ -3,9 +3,10 @@ import { execFileSync } from "node:child_process";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { argsOf, baseOf, CARGO_MUTANTS, CONFIG, configProblemsOf, coreOf, coresOf, examineOf, mutantOf, reportOf, resultOf } from "./mutants.mjs";
+import { argsOf, baseOf, CARGO_MUTANTS, CONFIG, configProblemsOf, coreOf, coresOf, examineOf, mutantOf, RAN, reportOf, resultOf, shardsIn } from "./mutants.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -148,4 +149,43 @@ test("a crate with a core that yields no viable mutant fails the week, and passe
 test("cargo-mutants that gives no answer fails the lane", () => {
   const result = resultOf({ system: "linux-x86_64", night: "2026-12-18", week: false }, [shard("0/1", {}, 4), shard("0/1", {}, null)], config, 1);
   assert.deepEqual(result.failures, ["linux-x86_64: a, shard 0/1: cargo-mutants ended with code 4", "linux-x86_64: a, shard 0/1: cargo-mutants ended with a signal"]);
+});
+
+test("the judge reads a night of one shard, which the download unpacks straight into its folder, and an empty night passes and says so", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hive-mutants-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const of = { system: "linux-x86_64", night: "2026-12-21", week: false };
+  /** @param {string} folder @param {object} ran */
+  const kept = (folder, ran) => {
+    fs.mkdirSync(path.join(folder, "a"), { recursive: true });
+    fs.writeFileSync(path.join(folder, "a", "night.diff"), "diff\n");
+    fs.writeFileSync(path.join(folder, RAN), JSON.stringify(ran));
+  };
+  /** @param {string} folder */
+  const given = (folder) => fs.readdirSync(folder).map((name) => path.join(folder, name));
+  // The one artifact of a night lies in the folder of the download itself, so `mutants-in/*` names
+  // its ran.json and the folder of its crate: cargo-mutants found nothing to mutate in the diff.
+  const empty = path.join(root, "empty");
+  kept(empty, { shard: "0/1", crates: { a: { code: 0, mutated: true, lists: { caught: [], missed: [], timeout: [], unviable: [] } }, b: { code: 0, mutated: false, lists: {} } } });
+  const passed = resultOf(of, shardsIn(given(empty)), config, 1);
+  assert.equal(passed.passed, true, passed.failures.join("\n"));
+  assert.deepEqual(reportOf(passed), [
+    "a: 0 caught, 0 timed out, 0 survived, 0 unviable: 100.0 %",
+    "b: 0 caught, 0 timed out, 0 survived, 0 unviable: 100.0 %",
+    "linux-x86_64: no mutant to test this night: nothing that cargo-mutants mutates changed in the pure cores since the base",
+  ]);
+  // The same layout with a mutant that survives still fails, and names it.
+  const survives = path.join(root, "survives");
+  kept(survives, shard("0/1", { caught: ["crates/a/src/x.rs:1:1: replace f -> u8 with 1"], missed: ["crates/a/src/x.rs:9:1: replace h -> bool with true"] }));
+  const failed = resultOf(of, shardsIn(given(survives)), config, 1);
+  assert.deepEqual(failed.failures, ["linux-x86_64: a mutant survives: a: crates/a/src/x.rs:9:1: replace h -> bool with true"]);
+  assert.ok(!reportOf(failed).some((line) => line.includes("no mutant to test")));
+  // Several artifacts lie each in a folder of its own, and a folder named twice counts once, so a
+  // shard that left nothing is still missed.
+  const week = path.join(root, "week");
+  kept(path.join(week, "mutants-shard-0"), shard("0/2", { caught: ["c:1:1: one"] }));
+  fs.mkdirSync(path.join(week, "mutants-shard-1"), { recursive: true });
+  const shards = shardsIn([...given(week), path.join(week, "mutants-shard-0"), path.join(week, "mutants-shard-0", RAN)]);
+  assert.deepEqual(shards.map((s) => s.shard), ["0/2"]);
+  assert.deepEqual(resultOf({ ...of, week: true }, shards, config, 2).failures.slice(0, 1), ["linux-x86_64: 1 of 2 shards left nothing: their job ended before cargo-mutants did"]);
 });

@@ -25,8 +25,11 @@
 //            the k-th of n slices of the mutants of each crate, from 0, and the plan of the night
 //            gives the shards (plan.mjs).
 //   judge    reads what the shards found, a folder of each, and writes the result
-//            nightly-out/mutants-<system>.json in the form of lane.mjs. A shard of the plan, given
-//            as its list of JSON, that left nothing fails the lane. On a night a mutant that
+//            nightly-out/mutants-<system>.json in the form of lane.mjs. The judge is given the
+//            folder of each shard, or the files of the one folder into which the download of the
+//            workflow unpacks a run of one shard alone, so a ran.json given as a file is a shard.
+//            A shard of the plan, given as its list of JSON, that left nothing fails the lane, and
+//            a night whose shards found no mutant to test passes and says so. On a night a mutant that
 //            survives fails the lane, unless mutants.json lists it as one that changes nothing a
 //            test can see, with its reason. In the week the lane holds the share of the mutants
 //            that the tests catch against the floor of each crate in mutants.json, and lists the
@@ -246,8 +249,10 @@ export function resultOf({ system, night, week }, shards, config, expected) {
 }
 
 /**
- * What the judge prints: the share of each crate, each mutant that survives, and each failure.
- * @param {{ shares: Record<string, { caught: number, missed: number, timeout: number, unviable: number, share: number }>, survivors: string[], failures: string[] }} result
+ * What the judge prints: the share of each crate, each mutant that survives, and each failure, or
+ * a line that says the night found no mutant to test, where it passed with none. In the week a
+ * crate without a viable mutant fails, so a lane that passes with none is a night.
+ * @param {{ system?: string, passed?: boolean, shares: Record<string, { caught: number, missed: number, timeout: number, unviable: number, share: number }>, survivors: string[], failures: string[] }} result
  * @returns {string[]}
  */
 export function reportOf(result) {
@@ -255,7 +260,28 @@ export function reportOf(result) {
     ...Object.entries(result.shares).map(([crate, s]) => `${crate}: ${s.caught} caught, ${s.timeout} timed out, ${s.missed} survived, ${s.unviable} unviable: ${(s.share * 100).toFixed(1)} %`),
     ...result.survivors.map((s) => `survives: ${s}`),
     ...result.failures,
+    ...(result.passed && Object.values(result.shares).every((s) => s.caught + s.missed + s.timeout + s.unviable === 0)
+      ? [`${result.system}: no mutant to test this night: nothing that cargo-mutants mutates changed in the pure cores since the base`]
+      : []),
   ];
+}
+
+/**
+ * What the shards found, from the paths given to the judge: a folder that holds the ran.json of a
+ * shard, or that file itself. The download of the workflow unpacks the artifact of each shard into
+ * a folder of its own where there are several, and the one artifact of a night straight into the
+ * folder of the download, so `mutants-in/*` names the ran.json of that night as a file. A path
+ * that is neither is passed over, and a file named twice counts once.
+ * @param {string[]} paths
+ * @returns {any[]}
+ */
+export function shardsIn(paths) {
+  const files = new Set();
+  for (const given of paths) {
+    const file = path.basename(given) === RAN ? given : path.join(given, RAN);
+    if (fs.existsSync(file) && fs.statSync(file).isFile()) files.add(fs.realpathSync(file));
+  }
+  return [...files].map((file) => JSON.parse(fs.readFileSync(file, "utf8")));
 }
 
 /** @param {string} root */
@@ -332,7 +358,7 @@ if (isMain(import.meta.url)) {
     const at = rest.findIndex((a) => a.startsWith("--"));
     const folders = at < 0 ? rest : rest.slice(0, at);
     const flags = flagsOf(at < 0 ? [] : rest.slice(at), ["system", "night", "week", "shards"]);
-    const shards = folders.filter((f) => fs.existsSync(path.join(f, RAN))).map((f) => JSON.parse(fs.readFileSync(path.join(f, RAN), "utf8")));
+    const shards = shardsIn(folders);
     const planned = JSON.parse(flags.shards ?? "[0]");
     if (!Array.isArray(planned) || planned.length === 0) throw new Error(`--shards is the list of the shards of the plan, not ${flags.shards}`);
     const result = resultOf({ system: flags.system ?? "", night: flags.night ?? "", week: flags.week === "true" }, shards, configIn(root), planned.length);
