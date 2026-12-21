@@ -3902,6 +3902,10 @@ impl Made for Beside<'_> {
         self.routed.items()
     }
 
+    fn router_session(&self, session: SessionId) -> Result<Option<RouterSessionView>, Problem> {
+        self.routed.item(session)
+    }
+
     fn findings(&self) -> Vec<FindingView> {
         self.found.items()
     }
