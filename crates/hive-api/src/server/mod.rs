@@ -433,7 +433,7 @@ fn served(
             no_body(body)?;
             let set = lists::expanded(query.project.as_ref(), views.projects())?;
             let items = views
-                .findings()
+                .findings()?
                 .into_iter()
                 .filter(|view| {
                     query.run.is_none_or(|run| run == view.run)

@@ -73,6 +73,28 @@ impl<'a> Reading<'a> {
     pub(crate) fn of(state: &Projected<'a>) -> Self {
         let spine = Spine::of(state.tree);
         let lines = state.cost.lines(&spine, &state.world.accounts).lines;
+        Self::summed(spine, lines)
+    }
+
+    /// The reading of the runs `runs` and the sessions `sessions` alone, the runs and the
+    /// sessions of whole groups of the tree, as a step of the fold reads the groups that it folds
+    /// (`Spine::of_runs`, `Cost::lines_of`): what it says of those runs, their agents and their
+    /// sessions is what [`Reading::of`] says of them, at the cost of those groups and not of
+    /// memory.
+    pub(crate) fn of_runs(
+        state: &Projected<'a>,
+        runs: &BTreeSet<RunId>,
+        sessions: &BTreeSet<SessionId>,
+    ) -> Self {
+        let spine = Spine::of_runs(state.tree, runs);
+        let lines = (state.cost)
+            .lines_of(&spine, &state.world.accounts, sessions)
+            .lines;
+        Self::summed(spine, lines)
+    }
+
+    /// The reading of `lines` over `spine`, with their sums by run and by agent.
+    fn summed(spine: Spine<'a>, lines: Vec<Line>) -> Self {
         let mut runs: BTreeMap<RunId, Amounts> = BTreeMap::new();
         let mut agents: BTreeMap<AgentId, Amounts> = BTreeMap::new();
         for line in &lines {
@@ -95,6 +117,11 @@ impl<'a> Reading<'a> {
     /// The sums of an agent.
     fn agent(&self, agent: AgentId) -> Amounts {
         self.agents.get(&agent).cloned().unwrap_or_default()
+    }
+
+    /// What an agent used, read over the spine of this reading ([`uses_by`]).
+    pub(crate) fn uses(&self, state: &Projected<'_>, agent: AgentId) -> Option<Uses> {
+        uses_by(state, &self.spine, agent)
     }
 }
 
@@ -264,10 +291,16 @@ pub(crate) fn every_agent(state: &Projected<'_>) -> Vec<AgentView> {
 
 /// What an agent used, its tools by class, or `None` where it called no tool.
 pub fn uses(state: &Projected<'_>, agent: AgentId) -> Option<Uses> {
-    let spine = Spine::of(state.tree);
+    uses_by(state, &Spine::of(state.tree), agent)
+}
+
+/// [`uses`] over a spine of the tree that the caller built once: the rows of a step of the fold
+/// read the uses of each of their agents over the spine of the step's reading, and never build one
+/// an agent.
+fn uses_by(state: &Projected<'_>, spine: &Spine<'_>, agent: AgentId) -> Option<Uses> {
     let tools: Vec<ToolUse> = state
         .time
-        .uses(&spine, agent, state.at)
+        .uses(spine, agent, state.at)
         .into_iter()
         .map(tool_use)
         .collect();
@@ -365,10 +398,33 @@ pub(crate) fn placement_records(
     after: Option<Place>,
     most: usize,
 ) -> Vec<PlacementView> {
+    placements_where(state, keep, (after, most), |_| true)
+}
+
+/// The placements of the sessions `sessions` alone, as [`every_placement`] gives them and in its
+/// order, as a step of the fold reads the groups that it folds: each other decision is passed
+/// over by its session, before anything is read or made of it.
+pub(crate) fn placements_of(
+    state: &Projected<'_>,
+    sessions: &BTreeSet<SessionId>,
+) -> Vec<PlacementView> {
+    placements_where(state, &Keep::default(), (None, usize::MAX), |session| {
+        sessions.contains(&session)
+    })
+}
+
+/// [`placement_records`] of the decisions whose session `of` takes.
+fn placements_where(
+    state: &Projected<'_>,
+    keep: &Keep,
+    (after, most): (Option<Place>, usize),
+    of: impl Fn(SessionId) -> bool,
+) -> Vec<PlacementView> {
     let mut decided: Vec<(&Decision, AgentId, &Run, EventId)> = state
         .decisions
         .newest_first()
         .into_iter()
+        .filter(|decision| of(decision.session))
         .filter_map(|decision| {
             let agent = decision.agent?;
             let run = state.tree.run(state.tree.agent(agent)?.agent.run)?;

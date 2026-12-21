@@ -91,11 +91,12 @@
 //! cost about 2 to 3 ms whatever the count. A job of 250 ends held the writer for 19.8 to 21 ms
 //! with its commit, and the hub for 4.3 to 4.6 ms after it; one of 400 held them for 33 to 36 ms
 //! and for 7.3 to 8.2 ms. So the budget of 20 ms ends about 250 sessions at a tick, and a backlog
-//! of 700 clears in three ticks of a minute, where the count of 16 at a tick that came before took
-//! about 45, while a hook that comes behind the job waits for it 20 ms at most, and for its commit
-//! and the hub's catch-up after it about 8 ms more, within the budget of its own answer, 50 ms
-//! (`served.rs`, The pace). The step of the inbox after the ends, which reads the items of the
-//! sessions that the job ended, lies outside the budget too, and was not measured.
+//! of 700 clears in three ticks, a minute apart, or 2 s apart once a tick folds the groups of the
+//! sessions that the one before it ended (`hub/fold.rs`, The tick), where the count of 16 at a tick
+//! that came before took about 45, while a hook that comes behind the job waits for it 20 ms at
+//! most, and for its commit and the hub's catch-up after it about 8 ms more, within the budget of
+//! its own answer, 50 ms (`served.rs`, The pace). The step of the inbox after the ends, which reads
+//! the items of the sessions that the job ended, lies outside the budget too, and was not measured.
 //!
 //! A session that a hook names with the process of its harness, or whose process a record of a live
 //! process of the harness names (`watch.rs`, The records), is watched from then on, and the watch
