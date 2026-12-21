@@ -5,10 +5,16 @@
 //!
 //! - **The order** is that of `sessions.list`: newest first, by the start of the session and then
 //!   by its id, both descending. The server narrows and pages the list (`hive_api::server`).
+//! - **A folded group** keeps its sessions in the list: the fold writes the item of each of its
+//!   sessions as a row of the family `router` ([`Routed::item`], `hive_api::server::rows`), while
+//!   the ledger and the cost still hold the group, and the server reads a page across the items
+//!   that the ledger gives and those rows, an item of the ledger winning over the row of its
+//!   session.
 //! - **A refusal** is the one that the writer of shadow mode keeps for the session's own agent
 //!   ([`Shadow::refused`]): a session refused with no dial of its tier on its harness reads as
 //!   `refused` with `no_dial`. The writer keeps its refusals in memory, so a restart forgets them
-//!   until its first pass over the log decides again.
+//!   until its first pass over the log decides again. The row of a folded session holds the
+//!   refusal as the writer held it when the row was written, and keeps it across a restart.
 //!
 //! **The writer of shadow mode** runs in the daemon (B19's `hive_router::shadow::writer`), in a
 //! pass of its own: a job of the writer of the store that catches up the ledger as the writer sees
@@ -48,20 +54,20 @@
 
 use core::cmp::Reverse;
 use core::fmt;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::router::RouterSessionView;
 use hive_core::clock::{Clock, Entropy, draw};
 use hive_core::event::{Event, EventId};
-use hive_core::id::{NodeId, WorkspaceId};
+use hive_core::id::{NodeId, SessionId, WorkspaceId};
 use hive_core::place::Folder;
-use hive_router::contract::Policy;
+use hive_router::contract::{NoPlacement, Policy};
 use hive_router::rules::files;
 use hive_router::shadow::decide::{Facts, ShadowEvent};
 use hive_router::shadow::drift::Spellings;
-use hive_router::shadow::ledger::Ledger;
+use hive_router::shadow::ledger::{Ledger, Subject};
 use hive_router::shadow::writer::Shadow;
 use hive_store::contract::StoreError;
 use hive_store::projections::cost::Cost;
@@ -124,27 +130,46 @@ impl Routed<'_> {
         let refused = writing.shadow.refused();
         let mut items = Vec::new();
         for session in self.ledger.sessions() {
-            let why = self
-                .ledger
-                .facts(session)
-                .and_then(|facts| refused.get(&(session, facts.agent)));
-            let made = view_of(
-                self.ledger,
-                session,
-                why,
-                self.cost,
-                &self.routing.spellings,
-            )
-            .map_err(|error| {
-                Problem::new(
-                    ErrorCode::Internal,
-                    format!("The list of the router is not made: {error}."),
-                )
-            })?;
-            items.extend(made);
+            items.extend(self.made(session, refused)?);
         }
         items.sort_by_key(|item| Reverse((item.started_at, item.session)));
         Ok(items)
+    }
+
+    /// The item of one session as [`Routed::items`] gives it, or `None` where the list gives
+    /// none of it, or the refusal of an item with a sum past what the API holds.
+    pub fn item(&self, session: SessionId) -> Result<Option<RouterSessionView>, Problem> {
+        let writing = self
+            .routing
+            .shadow
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.made(session, writing.shadow.refused())
+    }
+
+    /// The item of a session, with the refusals that the writer keeps.
+    fn made(
+        &self,
+        session: SessionId,
+        refused: &BTreeMap<Subject, NoPlacement>,
+    ) -> Result<Option<RouterSessionView>, Problem> {
+        let why = self
+            .ledger
+            .facts(session)
+            .and_then(|facts| refused.get(&(session, facts.agent)));
+        view_of(
+            self.ledger,
+            session,
+            why,
+            self.cost,
+            &self.routing.spellings,
+        )
+        .map_err(|error| {
+            Problem::new(
+                ErrorCode::Internal,
+                format!("The list of the router is not made: {error}."),
+            )
+        })
     }
 }
 

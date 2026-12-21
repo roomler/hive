@@ -18,9 +18,10 @@
 //! page at a time, after the place of its cursor and kept to the filters and the projects of the
 //! request, and each run, agent and session by its id, so that a request builds the views that it
 //! answers and no other (`lists.rs`), from the projections and from the answer rows of the groups
-//! that folded (`rows.rs`). The list of the router and the list of the findings, which the daemon
-//! makes from the ledger of shadow mode of block B19 and from the findings that the analyser of
-//! block B20 recorded ([`read::Made`]), come whole, and the server pages them itself. The events
+//! that folded (`rows.rs`). The list of the router, which the daemon makes from the ledger of
+//! shadow mode of block B19 ([`read::Made`]), is read a page at a time in the same way, across
+//! what the daemon makes and the rows. The list of the findings, which the daemon makes from the
+//! findings that the analyser of block B20 recorded, comes whole, and the server pages it itself. The events
 //! come from the store's reader (`events.rs`), the stream from `stream.rs`, and the two routes
 //! that change the door from `codes.rs`. A route of a
 //! resource that a build does not serve, such as one that a contract change adds before the daemon
@@ -412,17 +413,16 @@ fn served(
             let query: RouterSessionsQuery = read(route, query)?;
             no_body(body)?;
             let set = lists::expanded(query.project.as_ref(), views.projects())?;
-            let items = views
-                .router_sessions()?
-                .into_iter()
-                .filter(|view| {
-                    within(set.as_ref(), view.project)
-                        && query.run.is_none_or(|run| run == view.run)
-                })
-                .collect();
-            let (items, next) = lists::page(items, &query.paging, Order::NewestFirst, |view| {
-                Place::of(Some(view.started_at), view.session.as_bytes())
-            })?;
+            let keep = Keep {
+                projects: set.clone(),
+                run: query.run,
+                ..Keep::default()
+            };
+            let (items, next) = lists::paged(
+                &query.paging,
+                |after, most| views.router_sessions(&keep, after, most),
+                lists::router_place,
+            )?;
             Ok(ok(&Page {
                 next,
                 ..whole(state, set, items)

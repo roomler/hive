@@ -17,7 +17,10 @@
 //! The list of the router and the list of the findings are made by the daemon's own crate, from
 //! projections that this crate does not know: the ledger of shadow mode (block B19) beside the
 //! projection of cost, and the findings that the detectors of the analyser recorded (block B20)
-//! beside the tree. They reach [`Projected`] through [`Made`].
+//! beside the tree. They reach [`Projected`] through [`Made`]. The list of the router is read a
+//! page at a time across memory and the rows, as the runs are: the fold writes the item of each
+//! session of a group as its row (`rows.rs`, the family `router`), so that a page holds the
+//! sessions of a folded group once the ledger forgets them.
 //!
 //! The events are read from the store itself (`events.rs`), never from a view.
 
@@ -145,10 +148,17 @@ pub trait Views {
     /// counted (`narrowed_today`).
     fn today(&self) -> Day;
 
-    /// The list of the router: one item for each session that the server knows, newest first by
-    /// the start of the session and then by its id, as `sessions.list` orders its items. A list
-    /// that cannot be made, as one with a sum past what the API holds, is refused.
-    fn router_sessions(&self) -> Result<Vec<RouterSessionView>, Problem>;
+    /// The list of the router: of the items that `keep` keeps by their projects and their run,
+    /// one for each session that the server knows, newest first by the start of the session and
+    /// then by its id, as `sessions.list` orders its items, those after the place `after`, at most
+    /// `most`, and whether more follow. A list that cannot be made, as one with a sum past what
+    /// the API holds, is refused.
+    fn router_sessions(
+        &self,
+        keep: &Keep,
+        after: Option<Place>,
+        most: usize,
+    ) -> Result<(Vec<RouterSessionView>, bool), Problem>;
 
     /// The findings of the detectors: one item for each finding about a run whose project the
     /// server knows, newest first by its time and then by the id of its event, as
@@ -205,7 +215,7 @@ pub trait Whole {
     /// The day of the answer in the zone of the installation.
     fn today(&self) -> Day;
 
-    /// The list of the router ([`Views::router_sessions`]).
+    /// The list of the router, whole and newest first ([`Views::router_sessions`]).
     fn router_sessions(&self) -> Result<Vec<RouterSessionView>, Problem>;
 
     /// The findings of the detectors ([`Views::findings`]).
@@ -321,6 +331,11 @@ impl Keep {
         self.projects_hold(project)
             && self.run.is_none_or(|id| id == run)
             && self.session.is_none_or(|id| id == session)
+    }
+
+    /// Whether it keeps an item of the list of the router: by its project and its run.
+    pub fn router_session(&self, view: &RouterSessionView) -> bool {
+        self.projects_hold(view.project) && self.run.is_none_or(|run| run == view.run)
     }
 
     /// Whether it keeps a task of a run in `project`: a task whose run has no project is kept by
@@ -513,8 +528,21 @@ impl<W: Whole> Views for W {
         Whole::today(self)
     }
 
-    fn router_sessions(&self) -> Result<Vec<RouterSessionView>, Problem> {
-        Whole::router_sessions(self)
+    fn router_sessions(
+        &self,
+        keep: &Keep,
+        after: Option<Place>,
+        most: usize,
+    ) -> Result<(Vec<RouterSessionView>, bool), Problem> {
+        let items = Whole::router_sessions(self)?;
+        Ok(kept(
+            items,
+            after,
+            most,
+            Order::NewestFirst,
+            lists::router_place,
+            |view| keep.router_session(view),
+        ))
     }
 
     fn findings(&self) -> Vec<FindingView> {
@@ -526,8 +554,14 @@ impl<W: Whole> Views for W {
 /// the list of the router, from the ledger of shadow mode (block B19) and the projection of cost,
 /// and the list of the findings, from the findings that the analyser recorded (block B20).
 pub trait Made {
-    /// The list of the router, as [`Views::router_sessions`] gives it.
+    /// The list of the router, whole and newest first, as [`Views::router_sessions`] orders it:
+    /// one item for each session that the projections that make it hold.
     fn router_sessions(&self) -> Result<Vec<RouterSessionView>, Problem>;
+
+    /// The item of one session as [`Made::router_sessions`] gives it, or `None` where the list
+    /// gives none of this session. The fold writes it as the row of the session in the family
+    /// `router` (`rows.rs`), while the projections that make it still hold the session.
+    fn router_session(&self, session: SessionId) -> Result<Option<RouterSessionView>, Problem>;
 
     /// The findings, as [`Views::findings`] gives them.
     fn findings(&self) -> Vec<FindingView>;
@@ -540,6 +574,10 @@ pub struct Unmade;
 impl Made for Unmade {
     fn router_sessions(&self) -> Result<Vec<RouterSessionView>, Problem> {
         Ok(Vec::new())
+    }
+
+    fn router_session(&self, _session: SessionId) -> Result<Option<RouterSessionView>, Problem> {
+        Ok(None)
     }
 
     fn findings(&self) -> Vec<FindingView> {
@@ -785,8 +823,13 @@ impl Views for Projected<'_> {
         views::day(self.cost.zone().day(self.at))
     }
 
-    fn router_sessions(&self) -> Result<Vec<RouterSessionView>, Problem> {
-        self.made.router_sessions()
+    fn router_sessions(
+        &self,
+        keep: &Keep,
+        after: Option<Place>,
+        most: usize,
+    ) -> Result<(Vec<RouterSessionView>, bool), Problem> {
+        rows::router_sessions(self, keep, after, most)
     }
 
     fn findings(&self) -> Vec<FindingView> {

@@ -7,12 +7,12 @@
 //!   `400 bad_parameter`. A list of accounts and of nodes keeps every item and marks the share of
 //!   the chosen projects: `narrowed_today` from the cost lines of those projects, and
 //!   `narrowed_sessions` from their live sessions.
-//! - **Paging.** A list of runs, agents, sessions and placements is paged by a place in its order,
-//!   a time and an id ([`Place`]), which a token names as `p.<milliseconds>.<id>` and never as a
-//!   row, so the next page starts after that place whether its row is still there or not. A token
-//!   that this server did not make is `400 bad_parameter`. The views read one page after the place
-//!   and say whether more follow ([`paged`]), so that no list builds a view that its page does not
-//!   give.
+//! - **Paging.** A list of runs, agents, sessions, placements and the sessions of the router is
+//!   paged by a place in its order, a time and an id ([`Place`]), which a token names as
+//!   `p.<milliseconds>.<id>` and never as a row, so the next page starts after that place whether
+//!   its row is still there or not. A token that this server did not make is `400 bad_parameter`.
+//!   The views read one page after the place and say whether more follow ([`paged`]), so that no
+//!   list builds a view that its page does not give.
 //! - **The order** of each list is that of the golden views and of the mock of the test kit: runs,
 //!   sessions and placements newest first, agents by their starts, projects in the order of the
 //!   tree, accounts in the person's order, nodes with the home first.
@@ -26,6 +26,7 @@ use uuid::Uuid;
 use crate::contract::cursor::PageToken;
 use crate::contract::error::{ErrorCode, Problem};
 use crate::contract::query::{BadParameter, Paging, ProjectSet};
+use crate::contract::router::RouterSessionView;
 use crate::contract::tasks::TaskView;
 use crate::contract::views::{AgentView, PlacementView, RunView, SessionView};
 
@@ -103,6 +104,12 @@ pub fn session_place(view: &SessionView) -> Place {
 /// The place of a placement in the list of the placements.
 pub fn placement_place(view: &PlacementView) -> Place {
     Place::of(Some(view.at), view.event.as_bytes())
+}
+
+/// The place of an item in the list of the router: the start of its session and the id of the
+/// session, as in the list of the sessions.
+pub fn router_place(view: &RouterSessionView) -> Place {
+    Place::of(Some(view.started_at), view.session.as_bytes())
 }
 
 /// The place of a task in the list of the tasks.

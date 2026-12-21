@@ -12,7 +12,10 @@
 //!   ([`merged`]). It builds the views of its page alone.
 //! - **Memory wins.** A row of a run, an agent, a session, a decision or a line whose run, agent
 //!   or session memory holds is left out: a group brought back stands in memory while its rows
-//!   stay, and no read sees it twice.
+//!   stay, and no read sees it twice. A row of the list of the router is left out where the tree
+//!   holds its session, or where the list that the daemon makes from its ledger gives it
+//!   ([`super::read::Made`]): a ledger that does not forget a folded group shows its sessions
+//!   once.
 //! - **A part that reads the world is finished at the read**: the path of the project of a run,
 //!   and the account of a line as the accounts of the world list it.
 //! - **The log is the fallback** of one run, agent or session that neither memory nor the rows of
@@ -23,6 +26,13 @@
 //! - **A filter that no folded group can meet reads no rows**: the runs and the sessions that have
 //!   not ended, the sessions that need the person, and the sessions, agents and placements of a
 //!   run that memory holds whole. The lines of cost stop at the end of the window asked for.
+//!
+//! The list of the router is read in the same way as the sessions: the fold writes the item of
+//! each session of the group as the daemon makes it from the ledger of shadow mode and the
+//! projection of cost ([`ROUTER`]), and a page joins the list that the daemon makes, which holds
+//! the sessions that its ledger holds, and the rows of that family. A page reads the rows after its
+//! place until it holds one more than it gives, and never the whole family, so that the memory of a
+//! request does not grow with the folded sessions.
 //!
 //! The lists of the accounts and of the nodes read no session row: they read what the folded
 //! groups name of the world ([`Named`]), which the hub keeps, so that neither their time nor the
@@ -49,12 +59,15 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
-use super::lists::{Order, Place, agent_place, placement_place, run_place, session_place};
+use super::lists::{
+    Order, Place, agent_place, placement_place, router_place, run_place, session_place,
+};
 use super::read::{Keep, Projected, Rows};
 use super::views::{self, Reading, Seen};
 use crate::contract::cost::CostLine;
 use crate::contract::error::{ErrorCode, Problem};
 use crate::contract::query::Day;
+use crate::contract::router::RouterSessionView;
 use crate::contract::views::{
     AccountView, AgentView, NodeView, PlacementView, RunTree, RunView, SessionState, SessionView,
     Uses,
@@ -76,6 +89,10 @@ pub const PLACEMENTS: &str = "placement";
 /// The family of a line of cost, keyed by its session and its number among the lines of that
 /// session.
 pub const COSTS: &str = "cost";
+/// The family of an item of the list of the router, keyed by the id of its session, at the place of
+/// the list (`lists::router_place`), with its project, its run, its agent and its session. It holds
+/// the item as the daemon made it when the row was written (`Made::router_session`).
+pub const ROUTER: &str = "router";
 
 /// How many rows a scan reads at a time.
 const SCAN: usize = 1000;
@@ -150,8 +167,11 @@ impl Named {
 
 /// The rows of a group as the fold writes them, from the projections that hold it whole: the view
 /// and the tree of each of its runs, the view and the uses of each of its agents, each of its
-/// sessions, the placements of its sessions and their lines of cost. A run, an agent or a session
-/// that no list shows has no row, since no answer gives it.
+/// sessions, the placements of its sessions and their lines of cost, and the item of the list of
+/// the router of each of its sessions, as the daemon makes it from what it holds beside the
+/// projections (`Made::router_session`), which still hold the group. A run, an agent or a session
+/// that no list shows has no row, since no answer gives it, and a session of which the list of the
+/// router gives no item has no row of that family.
 pub fn of_group(state: &Projected<'_>, group: &Group) -> Result<Vec<Row>, StoreError> {
     let reading = Reading::of(state);
     let mut rows = Vec::new();
@@ -215,6 +235,21 @@ pub fn of_group(state: &Projected<'_>, group: &Group) -> Result<Vec<Row>, StoreE
         row.node = Some(record.placement.node());
         row.ended = record.end.as_ref().map(|end| end.at);
         rows.push(with_data(row, &SessionRow { view, named })?);
+    }
+    for session in &group.sessions {
+        let made = state
+            .made
+            .router_session(*session)
+            .map_err(|problem| StoreError::new(problem.message))?;
+        let Some(view) = made else {
+            continue;
+        };
+        let mut row = row_of(ROUTER, router_place(&view), session.as_bytes());
+        row.project = Some(view.project);
+        row.run = Some(view.run);
+        row.agent = Some(view.agent);
+        row.session = Some(view.session);
+        rows.push(with_data(row, &view)?);
     }
     for view in views::placement_records(state, &Keep::default(), None, usize::MAX) {
         if !group.sessions.contains(&view.session) {
@@ -810,6 +845,59 @@ pub(crate) fn placements(
                 &narrow,
                 most.saturating_add(1),
                 |row, _: &PlacementView| state.decisions.get(row.place.id).is_none(),
+            )?
+        }
+    };
+    let (items, more) = merged(memory, rows, Order::NewestFirst, most);
+    let items = items
+        .into_iter()
+        .map(|item| match item {
+            Item::Memory(view) | Item::Row(view) => view,
+        })
+        .collect();
+    Ok((items, more))
+}
+
+/// The list of the router of a page ([`super::read::Views::router_sessions`]): the items that the
+/// daemon makes ([`super::read::Made`]), bounded by what its memory holds, and the rows of the
+/// family [`ROUTER`], each kept by the projects and the run of `keep` and after the place, in the
+/// one order of the list. A row whose session the tree holds, or that the list that the daemon
+/// makes gives, is left out.
+pub(crate) fn router_sessions(
+    state: &Projected<'_>,
+    keep: &Keep,
+    after: Option<Place>,
+    most: usize,
+) -> Result<(Vec<RouterSessionView>, bool), Problem> {
+    let made = state.made.router_sessions()?;
+    let listed: BTreeSet<SessionId> = made.iter().map(|view| view.session).collect();
+    let memory: Vec<_> = made
+        .into_iter()
+        .filter(|view| {
+            keep.router_session(view)
+                && after.is_none_or(|after| Order::NewestFirst.after(router_place(view), after))
+        })
+        .take(most.saturating_add(1))
+        .map(|view| (router_place(&view), view))
+        .collect();
+    let rows = match state.rows {
+        Some(_) if keep.run.is_some_and(|run| whole_in_memory(state, run)) => Vec::new(),
+        None => Vec::new(),
+        Some(rows) => {
+            let narrow = Narrow {
+                projects: keep.projects.clone(),
+                run: keep.run,
+                ..Narrow::default()
+            };
+            rows.page(
+                ROUTER,
+                Order::NewestFirst,
+                after,
+                &narrow,
+                most.saturating_add(1),
+                |_, view: &RouterSessionView| {
+                    !held(state, &Key::Session(view.session)) && !listed.contains(&view.session)
+                },
             )?
         }
     };
