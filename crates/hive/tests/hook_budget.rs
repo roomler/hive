@@ -1304,14 +1304,15 @@ fn context<'a>(
 /// first reading of the session before its start or after it, and meets the session where the
 /// reading comes first, so the meeting that a start replaces is left out as well ([`tree`]).
 ///
-/// The daemon does not run the importer as its part yet: the keeper of the store that it gives a
-/// part and the line of the importer among its parts are joins in the name of block B14. So the
-/// test runs the importer in its own process beside the daemon of the test, over the folder of the
-/// transcripts of the profile on the list of the home, as `hive import transcripts` puts it there,
-/// with a keeper that hands each part to the adapter of Claude Code in the context that the daemon
-/// gives a hook: its node, the person of its home and the starts that its log holds. The tree is
-/// the log and the events that the adapter gave of the import, each of a keyed id once, as the
-/// store holds them.
+/// The daemon runs the importer as a part of its own, in `daemon/import.rs`, which ticks on the
+/// timer of the daemon. So that the test says where each reading of the transcript ends, and waits
+/// for no tick, it also runs the importer in its own process beside the daemon of the test, over
+/// the folder of the transcripts of the profile on the list of the home, as
+/// `hive import transcripts` puts it there, with a keeper that hands each part to the adapter of Claude
+/// Code in the context that the daemon gives a hook: its node, the person of its home and the starts
+/// that its log holds. The tree is the log and the events that the adapter gave of the import in the
+/// process of the test, each of a keyed id once, as the store holds them, so what the part of the
+/// daemon read as well counts once.
 #[test]
 fn with_the_daemon_stopped_mid_scenario_the_tree_is_complete_after_the_import() {
     let _turn = turn();
