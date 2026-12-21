@@ -38,6 +38,7 @@ use hive_core::time::{Duration, Timestamp};
 use crate::draw::layout::Kept;
 use crate::load::{Loaded, More};
 use crate::narrow;
+use crate::view::Selected;
 use tree::Branch;
 use zone::Zone;
 
@@ -191,6 +192,9 @@ impl RunState {
 pub struct CardRow {
     /// Where it stands in the tree.
     pub branch: Branch,
+    /// Its current session where that has not ended, for a key that acts on it. `None` for an
+    /// agent in its parent's session, before its first session, and where none is live.
+    pub session: Option<SessionId>,
     /// Its name.
     pub name: String,
     /// Its role.
@@ -393,6 +397,28 @@ impl Page {
                     .collect();
                 (*agent, lines)
             }),
+        }
+    }
+
+    /// The session that a key on the row `selected` acts on, with the name that the page gives its
+    /// agent: that of an item of NEEDS YOU, or the live one of a card. `None` for the row of a run,
+    /// for a card with no live session, and for a row that the page does not hold.
+    pub fn session_of(&self, selected: &Selected) -> Option<(SessionId, &str)> {
+        match selected {
+            Selected::NeedsYou(session) => self
+                .needs_you
+                .iter()
+                .find(|row| row.session == *session)
+                .map(|row| (row.session, row.who.as_str())),
+            Selected::Card(run, agent) => {
+                let block = self.runs.iter().find(|block| block.run == *run)?;
+                let card = block
+                    .cards
+                    .iter()
+                    .find(|card| card.branch.agent == *agent)?;
+                Some((card.session?, card.name.as_str()))
+            }
+            Selected::Run(_) => None,
         }
     }
 }
@@ -700,6 +726,9 @@ fn card_row(
     tokens.retain(|text| !text.ends_with(" 0"));
     CardRow {
         branch,
+        session: session
+            .filter(|session| own && session.state != SessionState::Ended)
+            .map(|session| session.session.id),
         name: view.agent.name.as_str().to_owned(),
         role: match &view.agent.role {
             Some(AgentRole::Role { role }) => role.as_str().to_owned(),
@@ -1694,6 +1723,61 @@ mod tests {
             let text = drawn(&page, width);
             assert!(!text.contains("no cache"), "{width} columns:\n{text}");
         }
+    }
+
+    #[test]
+    fn a_card_holds_its_live_session_and_none_where_it_has_no_session_of_its_own() {
+        /// The session of the card `name` of `export`.
+        fn held(page: &Page, name: &str) -> Option<String> {
+            page.runs[0]
+                .cards
+                .iter()
+                .find(|card| card.name == name)
+                .unwrap_or_else(|| panic!("{name} is a card of export"))
+                .session
+                .map(|session| session.to_string())
+        }
+        let page = page_at(&sample::loaded(), 0);
+        assert_eq!(held(&page, "coordinator"), Some(id(950)));
+        assert_eq!(held(&page, "developer-2"), Some(id(952)), "a running card");
+        assert_eq!(held(&page, "reviewer"), Some(id(953)));
+        assert_eq!(held(&page, "developer-1"), None, "its session ended");
+        assert_eq!(held(&page, "reader"), None, "it is in its parent's session");
+        assert_eq!(held(&developer_2_in("ended"), "developer-2"), None);
+        assert_eq!(held(&developer_2_in("lost"), "developer-2"), Some(id(952)));
+
+        // An agent in its parent's session has none of its own, whatever the tree names for it.
+        let mut table = Table::new();
+        let tree = format!("/v1/runs/{}/tree", id(930));
+        let reader =
+            &mut table.answers.get_mut(&tree).expect("the tree of export")["item"]["agents"][3];
+        assert_eq!(reader["agent"]["name"], serde_json::json!("reader"));
+        reader["current"] = serde_json::json!(id(952));
+        let loaded = load(&mut table, &ProjectSet::default(), &Stale::all(), None)
+            .expect("the sample loads");
+        assert_eq!(held(&page_at(&loaded, 0), "reader"), None);
+    }
+
+    #[test]
+    fn a_row_has_the_session_of_its_item_or_of_its_card() {
+        let page = page_at(&sample::loaded(), 0);
+        let (run, ended) = (page.runs[0].run, id_of(999));
+        let card = |name: &str| {
+            let cards = &page.runs[0].cards;
+            let card = cards.iter().find(|card| card.name == name);
+            Selected::Card(run, card.expect("a card of export").branch.agent)
+        };
+        let of = |selected: Selected| {
+            page.session_of(&selected)
+                .map(|(session, who)| (session.to_string(), who.to_owned()))
+        };
+        let held = |n: u16, who: &str| Some((id(n), who.to_owned()));
+        assert_eq!(of(Selected::NeedsYou(id_of(953))), held(953, "reviewer"));
+        assert_eq!(of(card("developer-2")), held(952, "developer-2"));
+        assert_eq!(of(card("developer-1")), None, "its session ended");
+        assert_eq!(of(Selected::Run(run)), None);
+        assert_eq!(of(Selected::NeedsYou(ended)), None, "it left the page");
+        assert_eq!(of(Selected::Card(run, id_of(999))), None);
     }
 
     /// The sample with the session of `developer-2` of `export` in this state, which has not
