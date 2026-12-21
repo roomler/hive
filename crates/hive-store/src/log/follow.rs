@@ -37,6 +37,7 @@ use std::collections::BTreeSet;
 use hive_core::clock::Clock;
 use hive_core::id::RunId;
 use hive_core::time::Timestamp;
+use uuid::Uuid;
 
 use super::fold::{
     Folded, FoldedRead, FoldedWrite, Folding, Group, Key, Mark, Parted, RECORDS, Row, record_key,
@@ -371,17 +372,7 @@ impl Followers {
         } else {
             Through::Own
         };
-        let mut events = BTreeSet::new();
-        events_of(
-            reader,
-            &group,
-            through,
-            at.change().get(),
-            self.page,
-            &mut |event| {
-                events.insert(event.event.id());
-            },
-        )?;
+        let events = event_ids_of(reader, &group, through, at.change().get(), self.page)?;
         rows.extend(events.into_iter().map(|id| Row::key(&Key::Event(id))));
         rows.extend(
             records
@@ -1184,6 +1175,37 @@ fn every_folded(folded: &dyn FoldedRead, back: &mut Vec<RunId>) -> Result<(), St
         }
     }
     Ok(())
+}
+
+/// The ids of the events of a group that `through` names, of its runs by `Scope::Run` and of its
+/// sessions by `Scope::Session`, at changes up to `until`, each once: what [`events_of`] gives of
+/// their ids, read without their texts (`Reader::ids_of`), since the fold keeps no more of them
+/// than the key of each, and reads them in the hold of the projections.
+fn event_ids_of(
+    reader: &dyn Reader,
+    group: &Group,
+    through: Through,
+    until: u64,
+    page: NonZeroUsize,
+) -> Result<BTreeSet<Uuid>, StoreError> {
+    let runs = group.runs.iter().map(|run| Scope::Run(*run));
+    let sessions = group
+        .sessions
+        .iter()
+        .map(|session| Scope::Session(*session));
+    let mut ids = BTreeSet::new();
+    for scope in runs.chain(sessions) {
+        // A part holds the events of its own sessions: the events of a run that name another
+        // session are of a part.
+        let parts_apart = through == Through::Own && matches!(scope, Scope::Run(_));
+        for (id, session) in reader.ids_of(&scope, until, page)? {
+            let of_a_part = session.is_some_and(|session| !group.sessions.contains(&session));
+            if !(parts_apart && of_a_part) {
+                ids.insert(id);
+            }
+        }
+    }
+    Ok(ids)
 }
 
 /// Gives `each` the events of a group that `through` names, of its runs by `Scope::Run` and of

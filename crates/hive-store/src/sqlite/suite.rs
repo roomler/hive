@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use hive_core::body::BodyRef;
 use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
 use hive_core::event::{Event, ReadEvent};
-use hive_core::id::{ProjectId, RunId};
+use hive_core::id::{ProjectId, RunId, SessionId};
 use hive_core::name::RunName;
 use hive_core::strategy::{
     changed_text, config, data, event_of, generators, timestamp, unread_text,
@@ -133,6 +133,15 @@ impl Reader for OnDiskReader {
         limit: NonZeroUsize,
     ) -> Result<Page, ReadError> {
         self.reader.read(scope, after, limit)
+    }
+
+    fn ids_of(
+        &self,
+        scope: &Scope,
+        until: u64,
+        page: NonZeroUsize,
+    ) -> Result<Vec<(Uuid, Option<SessionId>)>, StoreError> {
+        self.reader.ids_of(scope, until, page)
     }
 
     fn get(&self, id: Uuid) -> Result<Option<Stored>, StoreError> {
