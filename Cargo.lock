@@ -1209,7 +1209,9 @@ dependencies = [
 name = "hive-store"
 version = "0.0.0"
 dependencies = [
+ "hive-adapter",
  "hive-api",
+ "hive-claude",
  "hive-core",
  "hive-testkit",
  "jiff",
