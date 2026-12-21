@@ -9,6 +9,9 @@ use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
+use hive::cli::client::Client;
+use hive::daemon::home::{HOME_VAR, read_api_file};
+use hive::daemon::sources::pause;
 use hive::import::follow::{self, Bounds, Files, Followed, Head, Look};
 use hive::import::importer::{HEAD_TICKS, Importer, Keep, PROGRESS_TICKS, Part, Progressing};
 use hive::import::progress::{Looked, Progress, Progressed, Summary};
@@ -17,11 +20,14 @@ use hive_adapter::{Adapter as _, Cx, Input, Known, Observed, Resume, Tree};
 use hive_claude::adapter::ClaudeCode;
 use hive_core::clock::{SeededEntropy, SimulatedClock};
 use hive_core::event::{Data, Event, ReadEvent, Source};
-use hive_core::id::{ExternalId, NodeId, RANDOM_BYTES, SessionId};
+use hive_core::id::{ExternalId, NodeId, PersonId, RANDOM_BYTES, SessionId};
 use hive_core::spine::EndCause;
 use hive_core::time::Timestamp;
 use hive_store::contract::{Entry, MemoryStore, Reader as _, Scope, Store as _, StoreId, catch_up};
 use hive_store::ingest::{Around, Given, Ingest};
+use hive_testkit::fake::claude::case::{Case, Run, Start, transcript_in};
+use hive_testkit::fake::claude::hooks::Log;
+use hive_testkit::fake::claude::transcript::Transcripts;
 use hive_testkit::runner::home::Home;
 use hive_testkit::runner::process::{Deadline, Group};
 use proptest::prelude::*;
@@ -1880,14 +1886,401 @@ fn a_file_whose_lines_name_another_session_is_passed_over() {
     );
 }
 
-/// The log of a daemon of the kit, stopped at a drawn batch of an import and started again, is
-/// the log of one pass. It needs the kind `import.progressed` (#297), the handle of the keeper
-/// that the daemon of block B14 gives a part and the part of the importer named among the parts
-/// of the daemon (joins J2 and J4, in the name of B14 now that its daemon stands), and the
-/// transcripts of the fake harness (#299).
+/// The invented id of the session whose transcript a daemon imports across its stops and kills, in
+/// the harness's form.
+const S3: &str = "30000000-0000-4000-8000-000000000003";
+
+/// The folder of the session of [`S3`], as its hooks name it.
+const S3_FOLDER: &str = "/work/shop";
+
+/// The bound of a wait for a daemon: for its start, for its stop, or for twelve ticks of its
+/// importer to read what was appended.
+const DAEMON_WAIT: Duration = Duration::from_secs(60);
+
+/// The transcript of the session of [`S3`] as the fake harness of the kit writes it in `folder`:
+/// the case `allowed` in a new session, and then the case `refused-auto` in the same session taken
+/// up again with `--resume` in auto mode, which writes on in its file. Its lines are the kit's own,
+/// and no recording is read.
+fn played(folder: &Path) -> Vec<u8> {
+    let config = folder.join("config").display().to_string();
+    let mut transcript = PathBuf::new();
+    for (case, start) in [
+        (Case::Allowed, Start::New),
+        (Case::RefusedAuto, Start::Resumed),
+    ] {
+        let mut run = Run::at(S3, start, false, S3_FOLDER, &config);
+        run.transcript = transcript_in(folder, &run.cwd, S3);
+        let mut transcripts = Transcripts::new(Log::default(), true, &run);
+        for fired in case.points(&run) {
+            transcripts.point(fired.point, &fired.input);
+        }
+        transcript = PathBuf::from(run.transcript);
+    }
+    std::fs::read(&transcript).unwrap()
+}
+
+/// The daemon of the program `hive` in the foreground of a home of the test, whose standard input
+/// the test holds: it stops at the end of its input, as the kit stops a daemon, and a kill ends it
+/// at once with no stop, as a crash does. Its drop kills it where it still runs.
+struct Running {
+    child: std::process::Child,
+}
+
+impl Running {
+    /// Starts the daemon of `home`, its standard error written to `errors`, and waits within
+    /// [`DAEMON_WAIT`] until it answers at the port of a new `api.json`: a daemon that was killed
+    /// leaves its own behind, and each start draws a new token.
+    fn start(home: &Path, errors: &Path) -> Self {
+        let token = |home: &Path| {
+            read_api_file(home)
+                .ok()
+                .map(|file| file.token.as_str().to_owned())
+        };
+        let before = token(home);
+        let child = Command::new(env!("CARGO_BIN_EXE_hive"))
+            .args(["daemon", "--until-stdin-ends"])
+            .env(HOME_VAR, home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(errors).unwrap())
+            .spawn()
+            .unwrap_or_else(|why| panic!("the daemon does not start: {why}"));
+        let mut running = Self { child };
+        let deadline = Deadline::after(DAEMON_WAIT);
+        loop {
+            let serves = token(home).is_some_and(|now| Some(&now) != before.as_ref())
+                && Client::find(home)
+                    .and_then(|client| client.ask("GET", "/v1/installation", b"", DAEMON_WAIT))
+                    .is_ok_and(|answered| answered.status == 200);
+            if serves {
+                return running;
+            }
+            if let Ok(Some(ended)) = running.child.try_wait() {
+                panic!(
+                    "the daemon ended with {ended} before it served: {}",
+                    std::fs::read_to_string(errors).unwrap_or_default()
+                );
+            }
+            assert!(
+                !deadline.passed(),
+                "the daemon serves within {DAEMON_WAIT:?}"
+            );
+            pause(Duration::from_millis(100));
+        }
+    }
+
+    /// Ends the input of the daemon, and holds that it stops by itself within [`DAEMON_WAIT`],
+    /// with the exit code 0.
+    fn stop(mut self, errors: &Path) {
+        drop(self.child.stdin.take());
+        let deadline = Deadline::after(DAEMON_WAIT);
+        loop {
+            if let Some(ended) = self.child.try_wait().unwrap() {
+                assert!(
+                    ended.success(),
+                    "the daemon stops cleanly, and ended with {ended}: {}",
+                    std::fs::read_to_string(errors).unwrap_or_default()
+                );
+                return;
+            }
+            assert!(
+                !deadline.passed(),
+                "the daemon stops within {DAEMON_WAIT:?}"
+            );
+            pause(Duration::from_millis(100));
+        }
+    }
+
+    /// Kills the daemon with no stop, as a crash ends it, and waits for its end.
+    fn kill(mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Every event of the log of the daemon of `home`, in the order of the log, page after page.
+fn logged(home: &Path) -> Vec<serde_json::Value> {
+    let client = Client::find(home).unwrap();
+    let mut events = Vec::new();
+    let mut target = "/v1/events?limit=1000".to_owned();
+    loop {
+        let answered = client.ask("GET", &target, b"", DAEMON_WAIT).unwrap();
+        assert_eq!(
+            answered.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&answered.body)
+        );
+        let page: serde_json::Value = serde_json::from_slice(&answered.body).unwrap();
+        events.extend(
+            page["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["event"].clone()),
+        );
+        let Some(next) = page["next"].as_str() else {
+            return events;
+        };
+        target = format!("/v1/events?limit=1000&after={next}");
+    }
+}
+
+/// The events of the log that the import of a transcript wrote.
+fn of_the_import(log: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    log.iter()
+        .filter(|event| event["source"] == "transcript_import")
+        .cloned()
+        .collect()
+}
+
+/// The node and the person of the home of a daemon, from the run that its ingest opened around
+/// the session of the transcript, where it opened one.
+fn home_of(log: &[serde_json::Value]) -> Option<(NodeId, PersonId)> {
+    let opened = log.iter().find(|event| event["kind"] == "run.started")?;
+    let node = opened["node"].as_str()?.parse().ok()?;
+    let person = opened["actor"]["person"].as_str()?.parse().ok()?;
+    Some((node, person))
+}
+
+/// The events of one pass of the adapter of Claude Code over `lines`, in the context of a node and
+/// a person, of which Hive launched no session.
+fn one_pass_of(lines: &[u8], node: NodeId, person: Option<PersonId>) -> Vec<serde_json::Value> {
+    let clock = SimulatedClock::new(Timestamp::from_unix_millis(1_893_456_000_000).unwrap());
+    let entropy = SeededEntropy::new(7);
+    let cx = Cx::new(node, &clock, &entropy, &Nothing).with_person(person);
+    let source = Source::TranscriptImport;
+    ClaudeCode::observing()
+        .observe(Input::new(&source, lines), &cx)
+        .unwrap()
+        .events
+        .iter()
+        .map(|event| serde_json::to_value(event).unwrap())
+        .collect()
+}
+
+/// Whether `event` has a made id, which each reading draws anew: a UUID of version 7, where a keyed
+/// id is one of version 8.
+fn made(event: &serde_json::Value) -> bool {
+    event["id"]
+        .as_str()
+        .and_then(|id| id.chars().nth(14))
+        .is_some_and(|version| version == '7')
+}
+
+/// The events of an import as they compare: each as its text says it, but with no id where the id
+/// is made, in an order of their own.
+fn compared(events: &[serde_json::Value]) -> Vec<String> {
+    let mut compared: Vec<String> = events
+        .iter()
+        .map(|event| {
+            let mut event = event.clone();
+            if made(&event) {
+                event["id"] = serde_json::Value::Null;
+            }
+            event.to_string()
+        })
+        .collect();
+    compared.sort();
+    compared
+}
+
+/// Whether the log holds, of the import, the events of one pass over `lines`: the events of keyed
+/// ids alike, and each event of a made id once.
+fn is_one_pass(log: &[serde_json::Value], lines: &[u8]) -> bool {
+    home_of(log).is_some_and(|(node, person)| {
+        compared(&of_the_import(log)) == compared(&one_pass_of(lines, node, Some(person)))
+    })
+}
+
+/// Waits within [`DAEMON_WAIT`] until the log of the daemon of `home` holds the events of one pass
+/// over `lines`, and gives the log as it found it last.
+fn until_one_pass(home: &Path, lines: &[u8]) -> Vec<serde_json::Value> {
+    let deadline = Deadline::after(DAEMON_WAIT);
+    loop {
+        let log = logged(home);
+        if is_one_pass(&log, lines) || deadline.passed() {
+            return log;
+        }
+        pause(Duration::from_millis(250));
+    }
+}
+
+/// How far each `import.progressed` of the transcript of [`S3`] in the log read, in its order.
+fn progress_of_s3(log: &[serde_json::Value]) -> Vec<u64> {
+    log.iter()
+        .filter(|event| event["kind"] == "import.progressed")
+        .filter(|event| event["data"]["transcript"] == S3)
+        .map(|event| event["data"]["read"].as_u64().unwrap())
+        .collect()
+}
+
+/// The log of a daemon of the kit that imports the transcript of a session, and that is killed, as
+/// in a crash, or stopped at drawn lines of it and started again, is the log of one pass over the
+/// whole transcript. The transcript is one that the fake harness of the kit writes (`played`), a
+/// session and the same session taken up again in another mode, so it holds a mode at each start,
+/// whose event has a made id, which a second reading would draw anew. The harness writes it in
+/// parts, up to each of four drawn lines, and at some of them half of the next line too, as a
+/// writer that has not ended its line. Once the daemon has read a part, its log holds one pass over
+/// the whole lines of it. The daemon reads two parts in each run: it is stopped after the second,
+/// which writes the progress that waited, and killed after the fourth, which loses it, so that its
+/// next start reads again what the log holds no progress of. The first part that a run reads
+/// carries its progress, and so does a later part that holds an event of a made id, or a kill after
+/// it would read that event again under a new id: the drawn cases hold such a kill. The cases are
+/// few and drawn from the fixed seed of the property tests, since each starts a real daemon four
+/// times, and its importer looks at its folders every five seconds.
 #[test]
-#[ignore = "waits for the kind import.progressed (#297), joins J2 and J4 in the name of B14, and the transcripts of the fake harness (#299)"]
-fn an_import_interrupted_at_any_line_and_resumed_gives_the_same_log() {}
+fn an_import_interrupted_at_any_line_and_resumed_gives_the_same_log() {
+    let home = Home::new("import-interrupted").unwrap();
+    let written = played(&home.folder().join("played"));
+    let ends: Vec<usize> = written
+        .iter()
+        .enumerate()
+        .filter(|(_, byte)| **byte == b'\n')
+        .map(|(at, _)| at + 1)
+        .collect();
+    assert_eq!(
+        ends.last(),
+        Some(&written.len()),
+        "the transcript ends its lines"
+    );
+    let at = Timestamp::from_unix_millis(1_893_456_000_000).unwrap();
+    let node = NodeId::new(at, [7; RANDOM_BYTES]);
+    let modes = one_pass_of(&written, node, None)
+        .iter()
+        .filter(|event| event["kind"] == "permission.mode_set")
+        .count();
+    assert_eq!(modes, 2, "each start of the session sets its mode");
+    let case = std::cell::Cell::new(0u32);
+    let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
+        cases: 2,
+        max_shrink_iters: 0,
+        ..hive_core::strategy::config()
+    });
+    // A cut is drawn at a line that gives an event, the last line aside, so that the log shows that
+    // the daemon read up to it: a line that gives none leaves the log nothing to wait for.
+    let given = |line: usize| one_pass_of(&written[..ends[line]], node, None).len();
+    let lines: Vec<usize> = (0..ends.len() - 1)
+        .filter(|&line| given(line) > line.checked_sub(1).map_or(0, given))
+        .collect();
+    let drawn = (
+        prop::sample::subsequence(lines, 4),
+        prop::collection::vec(any::<bool>(), 4),
+    );
+    let made_then_killed = std::cell::Cell::new(0u32);
+    let result = runner.run(&drawn, |(cuts, halves)| {
+        case.set(case.get() + 1);
+        let folder = home.folder().join(format!("case-{}", case.get()));
+        interrupted(&folder, &written, &ends, &cuts, &halves);
+        let made_by = |cut: usize| {
+            one_pass_of(&written[..ends[cut]], node, None)
+                .iter()
+                .filter(|event| made(event))
+                .count()
+        };
+        if made_by(cuts[3]) > made_by(cuts[2]) {
+            made_then_killed.set(made_then_killed.get() + 1);
+        }
+        Ok(())
+    });
+    if let Err(failure) = result {
+        panic!("{failure}");
+    }
+    assert!(
+        made_then_killed.get() > 0,
+        "a drawn case kills the daemon after a part, not its run's first, that holds a mode"
+    );
+}
+
+/// One case of [`an_import_interrupted_at_any_line_and_resumed_gives_the_same_log`], in `folder`:
+/// the transcript `written`, whose lines end at `ends`, is written up to the end of each line of
+/// `cuts`, and half of the next line beside it where `halves` says so. The daemon is stopped after
+/// the second part and killed after the fourth.
+fn interrupted(folder: &Path, written: &[u8], ends: &[usize], cuts: &[usize], halves: &[bool]) {
+    let home = folder.join("hive");
+    let projects = folder.join("projects");
+    let path = PathBuf::from(transcript_in(&projects, S3_FOLDER, S3));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let errors = |start: usize| folder.join(format!("daemon-{start}.err"));
+    let mut starts = 0;
+    let mut daemon = Running::start(&home, &errors(starts));
+    assert!(folders::add(&home, "claude-code", &projects).unwrap());
+    let mut appended = 0;
+    let mut append = |to: usize| {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(&written[appended..to]).unwrap();
+        appended = to;
+    };
+    for (at, &cut) in cuts.iter().enumerate() {
+        let whole = ends[cut];
+        append(if halves[at] {
+            whole + (ends[cut + 1] - whole) / 2
+        } else {
+            whole
+        });
+        let log = until_one_pass(&home, &written[..whole]);
+        assert!(
+            is_one_pass(&log, &written[..whole]),
+            "the log holds one pass over the first {} lines: {log:?}",
+            cut + 1
+        );
+        match at {
+            1 => daemon.stop(&errors(starts)),
+            3 => daemon.kill(),
+            _ => continue,
+        }
+        starts += 1;
+        daemon = Running::start(&home, &errors(starts));
+    }
+    append(written.len());
+    let log = until_one_pass(&home, written);
+    assert!(
+        is_one_pass(&log, written),
+        "the log holds one pass over the whole transcript: {log:?}"
+    );
+    // The last lines give no event, so the daemon may not have read them yet. The stop writes the
+    // progress that waited, and the start after it reads on from there to the end.
+    daemon.stop(&errors(starts));
+    starts += 1;
+    let daemon = Running::start(&home, &errors(starts));
+    let deadline = Deadline::after(DAEMON_WAIT);
+    let mut log = logged(&home);
+    while progress_of_s3(&log).last() != Some(&(written.len() as u64)) && !deadline.passed() {
+        pause(Duration::from_millis(250));
+        log = logged(&home);
+    }
+    assert!(
+        is_one_pass(&log, written),
+        "the log holds one pass over the whole transcript: {log:?}"
+    );
+    let progress = progress_of_s3(&log);
+    assert_eq!(
+        progress.last(),
+        Some(&(written.len() as u64)),
+        "the log holds the progress of the import to the end of the transcript"
+    );
+    assert!(
+        progress.is_sorted(),
+        "the progress never goes back: {progress:?}"
+    );
+    let runs = log
+        .iter()
+        .filter(|event| event["kind"] == "run.started")
+        .count();
+    assert_eq!(runs, 1, "one run holds the session: {log:?}");
+    daemon.stop(&errors(starts));
+}
 
 #[test]
 fn the_import_of_a_folder_lists_it_once_and_waits_for_no_daemon_where_it_is_told() {
