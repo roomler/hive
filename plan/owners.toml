@@ -310,6 +310,7 @@ B13 = [
   "crates/hive/tests/telemetry.rs",
   "crates/hive/tests/pricing.rs",
   "crates/hive-claude/fixtures/background/**",
+  "crates/hive-claude/src/sessions/**",
 ]
 
 B14 = [
