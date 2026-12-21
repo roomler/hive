@@ -168,6 +168,28 @@ fn a_private_secret_service_keeps_the_contract() {
 }
 
 #[test]
+fn a_handle_is_added_used_and_removed_in_a_private_secret_service() {
+    let service = PrivateService::start("handle-service", Starts::Keyring);
+    let store = system::open(&service.place(), Interaction::Refused).unwrap();
+    let apart = system::open(&service.place(), Interaction::Refused).unwrap();
+    let scratch = Scratch::new("handle-service-vault");
+    super::handle::added_used_and_removed(&scratch, Ok(store), Some(apart.as_ref()));
+}
+
+#[test]
+fn a_handle_is_added_used_and_removed_in_the_encrypted_file_where_no_bus_answers() {
+    let scratch = Scratch::new("handle-no-bus");
+    let nowhere = format!("unix:path={}", scratch.path().join("no-bus").display());
+    let system = system::open(&SystemPlace::Bus(nowhere), Interaction::Refused);
+    assert!(
+        matches!(system, Err(BackendError::Unavailable(_))),
+        "{:?}",
+        system.as_ref().err()
+    );
+    super::handle::added_used_and_removed(&scratch, system, None);
+}
+
+#[test]
 fn a_locked_collection_is_refused_without_a_prompt() {
     let service = PrivateService::start("locked", Starts::Keyring);
     let store = system::open(&service.place(), Interaction::Refused).unwrap();

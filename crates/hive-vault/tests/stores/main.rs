@@ -11,6 +11,9 @@
 //!   temporary folder (`dbus-daemon` and `gnome-keyring-daemon`, which CI installs). A test fails,
 //!   and never skips, where they are missing. The same store is opened with no bus at all, which
 //!   is a server with no desktop.
+//!
+//! Over each, the contract of a backend (`suite.rs`), and a handle added, used and removed through
+//! the vault (`handle.rs`).
 
 use std::hash::{BuildHasher as _, RandomState};
 use std::io::{self, Write as _};
@@ -28,6 +31,7 @@ mod macos;
 #[cfg(windows)]
 mod windows;
 
+mod handle;
 mod suite;
 
 /// The id of a vault that no other run has: random bytes of the process, which the standard
@@ -97,13 +101,20 @@ impl Drop for Scratch {
 }
 
 /// The plain files of the standard library in the folder of a test, which the encrypted file
-/// writes through. They check no owner and set no rights: the files of a vault are held to those in
-/// the tests of the folder.
+/// writes through. They check no owner. On Unix a folder is made for its owner alone, whatever the
+/// umask of the run, since a vault is opened in no folder that another user may change.
 pub struct TestFiles;
 
 impl Files for TestFiles {
     fn folder(&self, path: &Path) -> io::Result<()> {
-        std::fs::create_dir_all(path)
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder.create(path)
     }
 
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {

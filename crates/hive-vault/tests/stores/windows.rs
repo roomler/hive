@@ -6,7 +6,7 @@ use hive_vault::backends::system::{self, SystemPlace};
 use hive_vault::backends::{Backend, BackendError, Interaction, Secret, contract};
 use hive_vault::handles::VaultId;
 
-use super::{entry, fresh_vault, on_a_runner_that_github_hosts};
+use super::{Scratch, entry, fresh_vault, handle, on_a_runner_that_github_hosts};
 
 /// The store of the user, on a runner that GitHub hosts, or none, said on the error stream.
 fn store_of_the_runner(test: &str) -> Option<Box<dyn Backend>> {
@@ -46,6 +46,18 @@ fn the_credential_store_keeps_the_contract() {
         vault: vault.clone(),
     };
     contract::check(store.as_ref(), &vault).unwrap();
+}
+
+#[test]
+fn a_handle_is_added_used_and_removed_in_the_credential_store() {
+    let Some(store) =
+        store_of_the_runner("a_handle_is_added_used_and_removed_in_the_credential_store")
+    else {
+        return;
+    };
+    let apart = system::open(&SystemPlace::Own, Interaction::Refused).unwrap();
+    let scratch = Scratch::new("handle-credential-store");
+    handle::added_used_and_removed(&scratch, Ok(store), Some(apart.as_ref()));
 }
 
 #[test]

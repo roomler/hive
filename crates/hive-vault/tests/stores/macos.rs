@@ -40,6 +40,15 @@ fn a_keychain_of_the_test_keeps_the_contract() {
 }
 
 #[test]
+fn a_handle_is_added_used_and_removed_in_a_keychain_of_the_test() {
+    let scratch = Scratch::new("handle-keychain");
+    let place = SystemPlace::Keychain(keychain(&scratch));
+    let store = system::open(&place, Interaction::Refused).unwrap();
+    let apart = system::open(&place, Interaction::Refused).unwrap();
+    super::handle::added_used_and_removed(&scratch, Ok(store), Some(apart.as_ref()));
+}
+
+#[test]
 fn an_entry_that_another_build_made_asks_and_is_refused_without_a_prompt() {
     let test = "macos::an_entry_that_another_build_made_asks_and_is_refused_without_a_prompt";
     if let (Ok(path), Ok(vault)) = (std::env::var(COPY_KEYCHAIN), std::env::var(COPY_VAULT)) {
