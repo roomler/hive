@@ -62,20 +62,25 @@
 //!
 //! After each tick, the part tells the hub what the tick found ([`Write::looked`]): the sessions in
 //! whose transcripts the tick read on, the transcripts of their workers among them, by the progress
-//! that the importer holds of each transcript before the tick and after it, and whether the tick
-//! looked at every transcript: a whole look. A look is whole where the keeper refused none of its
-//! parts, the importer said nothing that went wrong at the tick, the list of folders read, and each
-//! listed folder that is there opens, passes the judgement of a listed folder and lists its names,
-//! as the walk of the importer asks of it. The importer says a trouble once until it goes right, so
-//! the part asks the list and each listed folder itself after each tick, and a list or a folder
-//! that stays unreadable or refused keeps every look from being whole for as long as it does. A
-//! folder that is not there holds no transcript, and a look is whole without it. The part keeps the
-//! answers of the looks over the accounts that its judgements make for the ticks of a minute, as
-//! the importer keeps its own (`crate::import::folders::Looks`). The first tick
-//! after a start finds every transcript whose progress the log holds for the first time. So the hub
-//! sees which sessions the import alone keeps alive, and ends `lost` one whose transcripts stay
-//! quiet for an hour (`quiet.rs`). With the look go the records of the live processes of Claude
-//! Code of this node in each profile whose folder of projects is on the list of the importer, where
+//! that the importer holds of each transcript before the tick and after it; the sessions whose
+//! transcripts the importer held a progress of before the tick and the part did not know yet, and
+//! in none of which the tick read on; and whether the tick looked at every transcript: a whole
+//! look. A look is whole where the keeper refused none of its parts, the importer said nothing that
+//! went wrong at the tick, the list of folders read, and each listed folder that is there opens,
+//! passes the judgement of a listed folder and lists its names, as the walk of the importer asks of
+//! it. The importer says a trouble once until it goes right, so the part asks the list and each
+//! listed folder itself after each tick, and a list or a folder that stays unreadable or refused
+//! keeps every look from being whole for as long as it does. A folder that is not there holds no
+//! transcript, and a look is whole without it. The part keeps the answers of the looks over the
+//! accounts that its judgements make for the ticks of a minute, as the importer keeps its own
+//! (`crate::import::folders::Looks`). The first tick after a start finds every transcript whose
+//! progress the log holds for the first time, and one that did not grow while no daemon ran is read
+//! to its end where that look is whole. So the hub sees which sessions the import alone keeps alive
+//! and which it has read to their end, and ends `lost` one read to its end whose last event, and
+//! the last growth of its transcripts that a look saw after the first that read them, lie an hour
+//! or more before the clock of the daemon (`quiet.rs`), at the first whole look after a start
+//! where it was quiet before it. With the look go the records of the live processes of Claude Code
+//! of this node in each profile whose folder of projects is on the list of the importer, where
 //! setup puts it, which the part reads after the tick, on its own thread: the hub watches the
 //! process of each (`watch.rs`, The records).
 //!
@@ -282,6 +287,9 @@ fn run(
 fn tick(importer: &mut Importer, keeper: &mut Keeper) -> importer::Ticked {
     keeper.handed = false;
     keeper.refused = false;
+    // The transcripts that the importer held a progress of before the tick and that the part
+    // did not know yet: at the first tick after a start, every one whose progress the log holds.
+    let first = known_first(&mut keeper.known, importer.progressed());
     let began = keeper.clock.now();
     let ticked = importer.tick(keeper);
     let ended = keeper.clock.now();
@@ -296,9 +304,15 @@ fn tick(importer: &mut Importer, keeper: &mut Keeper) -> importer::Ticked {
         && listed
             .as_ref()
             .is_ok_and(|listed| listed.iter().all(|folder| opens(folder, &keeper.looks)));
+    let grown = grown(&mut keeper.known, importer.progressed());
+    let found = first
+        .into_iter()
+        .filter(|session| !grown.contains(session))
+        .collect();
     let look = Look {
         harness: hive_claude::adapter::HARNESS.to_owned(),
-        grown: grown(&mut keeper.known, importer.progressed()),
+        grown,
+        found,
         began,
         ended,
         whole,
@@ -367,6 +381,35 @@ fn node_names() -> Vec<String> {
 /// a line longer than a part was scanned.
 type Mark = (u64, Option<u64>);
 
+/// The harness's ids of the sessions of the transcripts whose progress `progressed` holds and
+/// `known` does not, the transcripts of workers, `<session>.<worker>`, counted for their sessions;
+/// `known` takes where each stands now. Before a tick, they are those that the importer held a
+/// progress of and the part did not know yet (the module doc, The looks).
+fn known_first(
+    known: &mut BTreeMap<String, Mark>,
+    progressed: &progress::Progressed,
+) -> BTreeSet<String> {
+    let mut first = BTreeSet::new();
+    for (key, progress) in &progressed.0 {
+        if known.contains_key(key) {
+            continue;
+        }
+        let followed = &progress.followed;
+        known.insert(
+            key.clone(),
+            (followed.read, followed.scanned.as_ref().map(|scan| scan.to)),
+        );
+        first.insert(session_of(key).to_owned());
+    }
+    first
+}
+
+/// The harness's id of the session of the transcript whose key is `key`: the key of the
+/// transcript of a worker is `<session>.<worker>`.
+fn session_of(key: &str) -> &str {
+    key.split_once('.').map_or(key, |(session, _)| session)
+}
+
 /// The harness's ids of the sessions whose transcripts moved since `known`, each one that
 /// `known` does not hold among them, the transcripts of workers, `<session>.<worker>`, counted for
 /// their sessions; `known` takes where each stands now, and the key of a transcript that it does
@@ -391,10 +434,7 @@ fn grown(
             }
         };
         if moved {
-            let session = key
-                .split_once('.')
-                .map_or(key.as_str(), |(session, _)| session);
-            grown.insert(session.to_owned());
+            grown.insert(session_of(key).to_owned());
         }
     }
     grown

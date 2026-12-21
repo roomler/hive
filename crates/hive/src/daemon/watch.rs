@@ -161,9 +161,9 @@
 //! kept, the watch let go of the session, and the record of the process that the job ended it under
 //! is spent for it (The records): where a record of a process of this node that runs the session
 //! names it, the watch takes the session up again by that record and ends it once that process is
-//! gone; otherwise the session ends as a quiet one does (`quiet.rs`), an hour after the look that
-//! read the line. Each end is at the last line that the log holds then, and the watch ends the
-//! session by a gone record once at most.
+//! gone; otherwise the session ends as a quiet one does (`quiet.rs`), once a whole look finds it
+//! read to its end and the line lies an hour before the clock of the daemon. Each end is at the
+//! last line that the log holds then, and the watch ends the session by a gone record once at most.
 //!
 //! The watch lives in the memory of the daemon. A restart forgets it, and the next hook of each
 //! session that still runs names its process again. A hook taken from the spool names no process:
@@ -1847,6 +1847,7 @@ mod tests {
         let look = |minutes: i64, grown: &[&str]| Look {
             harness: "claude-code".to_owned(),
             grown: grown.iter().map(|session| (*session).to_owned()).collect(),
+            found: std::collections::BTreeSet::new(),
             began: minute(minutes),
             ended: minute(minutes),
             whole: true,
@@ -1964,6 +1965,7 @@ mod tests {
         crate::daemon::quiet::Look {
             harness: "claude-code".to_owned(),
             grown: grown.iter().map(|session| (*session).to_owned()).collect(),
+            found: std::collections::BTreeSet::new(),
             began: minute(minutes),
             ended: minute(minutes),
             whole: true,
@@ -1979,9 +1981,10 @@ mod tests {
     /// session once its end stands, so a line of its transcript later than its last hook, which
     /// the importer reads after the loss, takes the loss back with nothing watching it. The record
     /// of the process that the watch ended it under is spent for it, so where no record or that
-    /// one names the session the quiet hour ends it, an hour after the look that read the line, at
-    /// the late line; where the record of another process of this node that runs it names it, the
-    /// watch holds it by that record, and ends it at the late line once that process is gone.
+    /// one names the session the quiet hour ends it, once a whole look found it read to its end
+    /// and the late line, and the look that read it, lie an hour before the clock, at that line;
+    /// where the record of another process of this node that runs it names it, the watch holds it
+    /// by that record, and ends it at the late line once that process is gone.
     #[test]
     fn a_late_imported_line_takes_the_loss_back_and_the_session_ends_again() {
         for by in [
@@ -2038,7 +2041,7 @@ mod tests {
                 assert_eq!(
                     ends_at(&hubbed),
                     [minute(5).to_string()],
-                    "{by}: 59 minutes"
+                    "{by}: 59 minutes after the look that read the line"
                 );
                 clock.set(minute(91));
                 hubbed.hub.looked(look_at(91, &[], records.clone()));
@@ -2111,7 +2114,11 @@ mod tests {
                 hubbed.hub.looked(look_at(100, &[], vec![stale.clone()]));
                 ticks(&mut hubbed, 2);
                 tick_quiet(&mut hubbed);
-                assert_eq!(ends_at(&hubbed).len(), 1, "59 minutes");
+                assert_eq!(
+                    ends_at(&hubbed).len(),
+                    1,
+                    "59 minutes after the look that read its last line"
+                );
                 clock.set(minute(101));
                 hubbed.hub.looked(look_at(101, &[], vec![stale.clone()]));
                 ticks(&mut hubbed, 2);
@@ -2235,31 +2242,163 @@ mod tests {
         assert!(hubbed.hub.watched().is_empty());
     }
 
-    /// The quiet sessions end at most [`QUIET_ENDS_MOST`](crate::daemon::quiet::QUIET_ENDS_MOST)
-    /// at a tick: a home with more of them ends the rest at the next ticks, each once.
+    /// The quiet sessions end within the budget of time of the job of a tick, on the clock of the
+    /// daemon: a backlog of 1,000 sessions, each quiet at the first whole look that found it, as
+    /// after a restart over a home of old transcripts, clears over the ticks, each tick ending as
+    /// many as the time of their appends fits in
+    /// [`QUIET_ENDS_BUDGET_MS`](crate::daemon::quiet::QUIET_ENDS_BUDGET_MS), and each session once.
     #[test]
-    fn the_quiet_sessions_end_a_bounded_batch_at_a_tick() {
-        use crate::daemon::quiet::QUIET_ENDS_MOST;
+    fn a_backlog_of_quiet_sessions_clears_over_ticks_each_within_the_budget() {
+        use std::collections::BTreeSet;
 
+        use crate::daemon::hub::testing::{Costly, hub_over};
+        use crate::daemon::quiet::{Look, QUIET_ENDS_BUDGET_MS};
+
+        /// The sessions of the backlog.
+        const BACKLOG: usize = 1000;
+        /// What each append of the writer costs on the clock of the daemon, in milliseconds.
+        const COST: u64 = 1;
+
+        let clock = Arc::new(SimulatedClock::new(minute(0)));
+        let cost = hive_core::time::Duration::from_millis(COST).expect("a cost");
+        let mut hubbed = hub_over(
+            3,
+            |store| Costly {
+                store,
+                clock: Arc::clone(&clock),
+                cost,
+            },
+            |mut parts, token| {
+                parts.clock = Arc::clone(&clock) as Arc<dyn Clock>;
+                Hub::with(
+                    parts,
+                    Given {
+                        token: Some(token),
+                        ..Given::default()
+                    },
+                )
+            },
+        );
+        let sessions: Vec<String> = (0..BACKLOG).map(|n| format!("s-{n:04}")).collect();
+        let token = hubbed.token.clone();
+        for session in &sessions {
+            let input = hook("SessionStart", session);
+            let answer = hubbed.ask("POST", "/hooks/claude-code", &token, &[], input.as_bytes());
+            assert_eq!(answer.status, 200);
+        }
+        hubbed.hub.looked(Look {
+            harness: "claude-code".to_owned(),
+            grown: BTreeSet::new(),
+            found: sessions.iter().cloned().collect(),
+            began: clock.now(),
+            ended: clock.now(),
+            whole: true,
+            records: hive_claude::sessions::Read::default(),
+        });
+        let ended = |hubbed: &Hubbed<Costly>| -> Vec<String> {
+            hubbed
+                .texts()
+                .iter()
+                .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+                .filter(|event| event["kind"] == "session.ended")
+                .map(|event| event["session"].as_str().unwrap_or("").to_owned())
+                .collect()
+        };
+        let fits = usize::try_from(QUIET_ENDS_BUDGET_MS / COST).expect("a count");
+        let mut ticks = 0;
+        let mut at = 120;
+        while ended(&hubbed).len() < BACKLOG {
+            ticks += 1;
+            assert!(ticks <= BACKLOG.div_ceil(fits), "the backlog clears");
+            clock.set(minute(at));
+            at += 1;
+            let before = ended(&hubbed).len();
+            let began = clock.now();
+            if let Some(waiting) = hubbed.hub.lose_quiet() {
+                hubbed.hub.lost_quiet(waiting.kept_now());
+            }
+            let spent = u64::from(clock.now().since(began).expect("the clock moves on"));
+            let now_ended = ended(&hubbed).len() - before;
+            assert!(
+                spent <= QUIET_ENDS_BUDGET_MS,
+                "tick {ticks}: {now_ended} ends took {spent} ms of the writer, past the budget: Spent::more in crates/hive/src/daemon/quiet.rs"
+            );
+            assert_eq!(
+                now_ended,
+                fits.min(BACKLOG - before),
+                "tick {ticks}: as many as the budget holds"
+            );
+        }
+        assert_eq!(ticks, BACKLOG.div_ceil(fits), "over the ticks");
+        let all = ended(&hubbed);
+        assert_eq!(
+            all.iter().collect::<BTreeSet<_>>().len(),
+            BACKLOG,
+            "each once"
+        );
+        clock.set(minute(at));
+        assert!(hubbed.hub.lose_quiet().is_none(), "nothing more to end");
+        assert_eq!(ended(&hubbed).len(), BACKLOG);
+        assert!(hubbed.hub.quiet().is_empty(), "each forgotten once ended");
+    }
+
+    /// A session that a hook holds under the process of its harness, or that the record of a live
+    /// process of this node names, is never quiet, however old its last event: the first whole look
+    /// after a restart finds its transcript read to its end, and the looks and ticks of hours after
+    /// it end it not while that process runs. Once the process is gone, the watch ends it, once.
+    #[test]
+    fn a_session_that_a_hook_or_a_live_record_holds_is_never_quiet() {
         let told = Arc::new(Told::default());
+        told.runs(41, 1);
+        told.runs(52, 7);
         let clock = Arc::new(SimulatedClock::new(minute(0)));
         let mut hubbed = hub_clocked(&told, &clock);
-        let sessions: Vec<String> = (0..QUIET_ENDS_MOST + 3)
-            .map(|n| format!("s-{n:02}"))
-            .collect();
-        for session in &sessions {
-            assert_eq!(post(&mut hubbed, &hook("SessionStart", session), None), 200);
+        assert_eq!(
+            post(&mut hubbed, &hook("SessionStart", "hooked"), Some("41")),
+            200
+        );
+        assert_eq!(
+            post(&mut hubbed, &hook("SessionStart", "recorded"), None),
+            200
+        );
+        let found = |minutes: i64| crate::daemon::quiet::Look {
+            found: ["hooked", "recorded"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            ..look_at(minutes, &[], vec![record(52, 7, "recorded", minute(0))])
+        };
+        // A restart: the first whole look finds both read to their end, hours after their last
+        // events.
+        clock.set(minute(300));
+        hubbed.hub.looked(found(300));
+        for at in 300..310 {
+            clock.set(minute(at));
+            hubbed
+                .hub
+                .looked(look_at(at, &[], vec![record(52, 7, "recorded", minute(0))]));
+            ticks(&mut hubbed, 1);
+            tick_quiet(&mut hubbed);
+            assert_eq!(
+                ends(&hubbed),
+                Vec::<String>::new(),
+                "minute {at}: their processes run: Hub::lose_quiet in crates/hive/src/daemon/hub.rs"
+            );
         }
-        let grown: Vec<&str> = sessions.iter().map(String::as_str).collect();
-        hubbed.hub.looked(look_at(0, &grown, Vec::new()));
-        clock.set(minute(60));
-        hubbed.hub.looked(look_at(60, &[], Vec::new()));
+        assert_eq!(hubbed.hub.watched().len(), 2, "both held");
+        told.ended(41);
+        told.ended(52);
+        ticks(&mut hubbed, 2);
         tick_quiet(&mut hubbed);
-        assert_eq!(ends(&hubbed).len(), QUIET_ENDS_MOST, "the first batch");
+        assert_eq!(
+            ends_at(&hubbed),
+            [minute(0).to_string(), minute(0).to_string()],
+            "the watch ends each once its process is gone, at its last event"
+        );
+        hubbed.hub.looked(look_at(311, &[], Vec::new()));
+        ticks(&mut hubbed, 3);
         tick_quiet(&mut hubbed);
-        assert_eq!(ends(&hubbed).len(), sessions.len(), "the rest");
-        tick_quiet(&mut hubbed);
-        assert_eq!(ends(&hubbed).len(), sessions.len(), "each once");
+        assert_eq!(ends_at(&hubbed).len(), 2, "once each");
     }
 
     /// The hub says the records that it skips once for each set of their versions, and not again
@@ -2357,6 +2496,7 @@ mod tests {
         let look = |minutes: i64, grown: &[&str]| Look {
             harness: "claude-code".to_owned(),
             grown: grown.iter().map(|session| (*session).to_owned()).collect(),
+            found: std::collections::BTreeSet::new(),
             began: minute(minutes),
             ended: minute(minutes),
             whole: true,

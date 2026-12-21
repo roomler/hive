@@ -900,14 +900,15 @@ fn later_line(recorded: &[u8], at: &str) -> Vec<u8> {
     bytes
 }
 
-/// A session that the import alone knows ends `lost` once the looks of the importer found its
-/// transcript quiet for an hour, and not at 59 minutes: once, at its last event, whatever the time
-/// of the tick, and its run closes an hour after that end. A line that the import reads later
-/// takes the end back, and the session ends again an hour after the look that read it, at that
-/// line. A restart of the daemon starts the hour again: a session quiet before it ends no sooner
-/// than an hour after it.
+/// A session that the import alone knows ends `lost` at the first whole look that finds its
+/// transcript read to its end, where its last event lies an hour or more before the clock of the
+/// daemon: not at the look that read it, once, at its last event, whatever the time of the tick,
+/// and its run closes an hour after that end. A line that the import reads later takes the end
+/// back, and the look that read it saw the transcript grow: the session ends again at that line
+/// once a whole look found it read to its end and that look, later than the line, lies an hour
+/// before the clock, and not a minute before.
 #[test]
-fn a_session_that_the_import_alone_knows_ends_lost_once_its_transcript_is_quiet_for_an_hour() {
+fn a_session_that_the_import_alone_knows_ends_lost_once_read_whole_an_hour_after_its_last_event() {
     /// Where the hour is counted.
     const QUIET: &str = "Quiet::due in crates/hive/src/daemon/quiet.rs";
 
@@ -927,18 +928,19 @@ fn a_session_that_the_import_alone_knows_ends_lost_once_its_transcript_is_quiet_
         "the import reads the transcript"
     );
     let last = last_of_import(&hub);
-    assert_eq!(lose_quiet(&hub), 0, "a session that just grew");
-
-    at(59, &mut importer, &mut kept);
-    assert_eq!(lose_quiet(&hub), 0, "quiet for 59 minutes: {QUIET}");
-    at(60, &mut importer, &mut kept);
-    assert_eq!(lose_quiet(&hub), 1, "quiet for an hour: {QUIET}");
+    assert_eq!(lose_quiet(&hub), 0, "the look read on in it");
+    at(1, &mut importer, &mut kept);
+    assert_eq!(
+        lose_quiet(&hub),
+        1,
+        "read whole, three days after its last event: {QUIET}"
+    );
     assert_eq!(
         losses(&hub),
         std::slice::from_ref(&last),
         "lost at its last event, not at the tick"
     );
-    at(62, &mut importer, &mut kept);
+    at(2, &mut importer, &mut kept);
     assert_eq!(lose_quiet(&hub), 0, "once");
     close_runs(&hub);
     let lost_at: hive_core::time::Timestamp = last.parse().expect("a time");
@@ -951,49 +953,585 @@ fn a_session_that_the_import_alone_knows_ends_lost_once_its_transcript_is_quiet_
         "the run closes an hour after the end"
     );
 
-    // A later line of the transcript takes the end back, and the session is quiet again an hour
-    // after the look that read it.
-    let line_at = "2030-01-07T09:30:00.000Z";
+    // A later line of the transcript, written five minutes before the look that reads it, takes
+    // the end back, and the session is quiet again an hour after the look that saw it grow, the
+    // later of the two.
+    let line_at = minute(5).to_string();
     let mut file = std::fs::OpenOptions::new()
         .append(true)
         .open(&path)
         .expect("the transcript opens");
-    std::io::Write::write_all(&mut file, &later_line(&recorded, line_at)).expect("a line");
+    std::io::Write::write_all(&mut file, &later_line(&recorded, &line_at)).expect("a line");
     drop(file);
     assert!(
-        at(70, &mut importer, &mut kept).parts > 0,
+        at(10, &mut importer, &mut kept).parts > 0,
         "the import reads the line"
     );
     assert_eq!(last_of_import(&hub), line_at);
-    at(129, &mut importer, &mut kept);
+    at(11, &mut importer, &mut kept);
+    assert_eq!(lose_quiet(&hub), 0, "read whole, the line six minutes old");
+    at(65, &mut importer, &mut kept);
     assert_eq!(
         lose_quiet(&hub),
         0,
-        "the line took the end back, and an hour has not passed"
+        "an hour after the line, and 55 minutes after the look that read it: {QUIET}"
     );
-    assert_eq!(losses(&hub).len(), 1);
+    at(69, &mut importer, &mut kept);
+    assert_eq!(lose_quiet(&hub), 0, "59 minutes after the look: {QUIET}");
+    at(70, &mut importer, &mut kept);
+    assert_eq!(
+        lose_quiet(&hub),
+        1,
+        "an hour after the look that read the line: {QUIET}"
+    );
+    assert_eq!(losses(&hub), [last, line_at], "lost at the line");
+}
 
-    // A restart: the importer stops and writes the progress that waits, the memory of the looks
-    // goes, and the importer starts again from the log.
+/// The transcript `recorded` as the transcript of another session, its `n`th copy: the id of its
+/// session and every other id of its lines changed, so that its events are other events, and the
+/// id of its session.
+fn copy_of(recorded: &[u8], n: u8) -> (Vec<u8>, String) {
+    /// Changes every id in `value` for the copy `digit`: the first digit of an id in the form of a
+    /// UUID, and the first character after the prefix of an id like `req_...`.
+    fn change(value: &mut Value, digit: char) {
+        match value {
+            Value::String(text) => {
+                let uuid = text.len() == 36
+                    && text.char_indices().all(|(at, c)| match at {
+                        8 | 13 | 18 | 23 => c == '-',
+                        _ => c.is_ascii_hexdigit(),
+                    });
+                let prefixed = text.len() > 4
+                    && text.as_bytes()[3] == b'_'
+                    && text[..3].bytes().all(|byte| byte.is_ascii_lowercase());
+                if uuid {
+                    text.replace_range(..1, &digit.to_string());
+                } else if prefixed {
+                    text.replace_range(4..5, &digit.to_string());
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|item| change(item, digit)),
+            Value::Object(fields) => fields.values_mut().for_each(|field| change(field, digit)),
+            _ => {}
+        }
+    }
+
+    let digit = char::from_digit(u32::from(n), 16).expect("a hexadecimal digit");
+    let mut copy = Vec::new();
+    for line in recorded.split(|&byte| byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let mut value: Value = serde_json::from_slice(line).expect("a line is JSON");
+        change(&mut value, digit);
+        copy.extend(serde_json::to_vec(&value).expect("a line"));
+        copy.push(b'\n');
+    }
+    let session = session_of(&copy);
+    (copy, session)
+}
+
+/// A restart over a home of old transcripts, each read to its end before it and each session's
+/// last event within the hour then: the first whole look after the restart finds each read to its
+/// end, and their last events now days old, so the tick after it ends each `lost`, once, at its
+/// last event, and does not wait an hour after the start of the daemon.
+#[test]
+fn a_restart_over_old_transcripts_read_whole_ends_them_at_the_first_whole_look() {
+    let recorded = recorded();
+    let home = Home::new("import-restart-quiet").expect("a home of the test");
+    let projects = home.folder().join("projects");
+    let copies: Vec<(Vec<u8>, String)> = (1..=3).map(|n| copy_of(&recorded, n)).collect();
+    for (copy, session) in &copies {
+        let path = projects.join("p-one").join(format!("{session}.jsonl"));
+        std::fs::create_dir_all(path.parent().expect("a folder")).expect("the folder is made");
+        std::fs::write(&path, copy).expect("the transcript is written");
+    }
+    assert!(folders::add(home.folder(), "claude-code", &projects).expect("the list is written"));
+    // The daemon ran ten minutes after the last line of the transcripts.
+    let ran: hive_core::time::Timestamp = "2030-01-07T08:10:00.000Z".parse().expect("a time");
+    let clock = Arc::new(SimulatedClock::new(ran));
+    let (hub, writer) = hub_at(&clock);
+    let mut kept = keeper(&hub, &writer);
+    let mut importer =
+        Importer::claude_code(home.folder(), &mut kept).expect("the importer starts");
+    assert!(tick(&mut importer, &mut kept).parts > 0, "the import reads");
+    assert_eq!(tick(&mut importer, &mut kept).parts, 0, "read to their end");
+    assert_eq!(
+        lose_quiet(&hub),
+        0,
+        "read whole, their last events ten minutes old"
+    );
+    let lasts: BTreeMap<String, String> = logged(&hub)
+        .iter()
+        .filter(|event| event["source"] == "transcript_import")
+        .filter(|event| {
+            let kind = event["kind"].as_str().expect("a kind");
+            !kind.ends_with(".reported") && kind != "session.started"
+        })
+        .filter_map(|event| {
+            let session = event["session"].as_str()?.to_owned();
+            Some((session, event["at"].as_str().expect("a time").to_owned()))
+        })
+        .fold(BTreeMap::new(), |mut lasts, (session, at)| {
+            let last = lasts.entry(session).or_insert_with(|| at.clone());
+            *last = (*last).clone().max(at);
+            lasts
+        });
+    assert_eq!(lasts.len(), 3, "three sessions");
+
+    // The restart, three days later: the importer stops and writes the progress that waits, the
+    // memory of the looks goes, and the importer starts again from the log.
     importer.stop(&mut kept);
     *lock(&hub).quiet() = crate::daemon::quiet::Quiet::default();
+    clock.set(minute(0));
     let mut again = keeper(&hub, &writer);
     let mut restarted =
         Importer::claude_code(home.folder(), &mut again).expect("the importer starts again");
     assert_eq!(
-        at(130, &mut restarted, &mut again).parts,
+        tick(&mut restarted, &mut again).parts,
         0,
         "nothing more to read"
     );
-    at(189, &mut restarted, &mut again);
+    assert_eq!(
+        lose_quiet(&hub),
+        3,
+        "at the first whole look after the restart: the found sessions of the look in crates/hive/src/daemon/import.rs, and Quiet::take in crates/hive/src/daemon/quiet.rs"
+    );
+    let mut lost: Vec<(String, String)> = logged(&hub)
+        .iter()
+        .filter(|event| {
+            event["kind"] == "session.ended" && event["data"]["cause"]["kind"] == "lost"
+        })
+        .map(|event| {
+            (
+                event["session"].as_str().expect("a session").to_owned(),
+                event["at"].as_str().expect("a time").to_owned(),
+            )
+        })
+        .collect();
+    lost.sort();
+    assert_eq!(
+        lost,
+        lasts.into_iter().collect::<Vec<_>>(),
+        "each at its last event"
+    );
+    clock.set(minute(1));
+    tick(&mut restarted, &mut again);
+    assert_eq!(lose_quiet(&hub), 0, "once each");
+}
+
+/// A folder put on the list while the daemon runs, of transcripts whose last events lie three days
+/// back: the look that first reads them saw no growth, as the first look after a restart, so the
+/// first whole look after it ends each `lost`, once, at its last event, and does not wait an hour
+/// after the look that read them.
+#[test]
+fn a_folder_put_on_the_list_while_the_daemon_runs_ends_its_old_sessions_at_its_first_whole_look() {
+    let recorded = recorded();
+    let home = Home::new("import-listed-later").expect("a home of the test");
+    let projects = home.folder().join("projects");
+    std::fs::create_dir_all(&projects).expect("the folder is made");
+    assert!(folders::add(home.folder(), "claude-code", &projects).expect("the list is written"));
+    let clock = Arc::new(SimulatedClock::new(minute(0)));
+    let (hub, writer) = hub_at(&clock);
+    let mut kept = keeper(&hub, &writer);
+    let mut importer =
+        Importer::claude_code(home.folder(), &mut kept).expect("the importer starts");
+    assert_eq!(tick(&mut importer, &mut kept).parts, 0, "an empty folder");
+    assert_eq!(lose_quiet(&hub), 0);
+    // Five minutes later, a folder of three old transcripts is put on the list.
+    let later = home.folder().join("later");
+    let copies: Vec<(Vec<u8>, String)> = (1..=3).map(|n| copy_of(&recorded, n)).collect();
+    for (copy, session) in &copies {
+        let path = later.join("p-two").join(format!("{session}.jsonl"));
+        std::fs::create_dir_all(path.parent().expect("a folder")).expect("the folder is made");
+        std::fs::write(&path, copy).expect("the transcript is written");
+    }
+    assert!(folders::add(home.folder(), "claude-code", &later).expect("the list is written"));
+    clock.set(minute(5));
+    assert!(
+        tick(&mut importer, &mut kept).parts > 0,
+        "the import reads them"
+    );
+    assert_eq!(lose_quiet(&hub), 0, "the look read on in them");
+    clock.set(minute(6));
+    assert_eq!(tick(&mut importer, &mut kept).parts, 0, "read to their end");
+    assert_eq!(
+        lose_quiet(&hub),
+        3,
+        "at the first whole look after the look that first read them: Quiet::take in crates/hive/src/daemon/quiet.rs"
+    );
+    let lasts: BTreeMap<String, String> = logged(&hub)
+        .iter()
+        .filter(|event| event["source"] == "transcript_import")
+        .filter(|event| {
+            let kind = event["kind"].as_str().expect("a kind");
+            !kind.ends_with(".reported") && kind != "session.started"
+        })
+        .filter_map(|event| {
+            let session = event["session"].as_str()?.to_owned();
+            Some((session, event["at"].as_str().expect("a time").to_owned()))
+        })
+        .fold(BTreeMap::new(), |mut lasts, (session, at)| {
+            let last = lasts.entry(session).or_insert_with(|| at.clone());
+            *last = (*last).clone().max(at);
+            lasts
+        });
+    assert_eq!(lasts.len(), 3, "three sessions");
+    let mut lost: Vec<(String, String)> = logged(&hub)
+        .iter()
+        .filter(|event| {
+            event["kind"] == "session.ended" && event["data"]["cause"]["kind"] == "lost"
+        })
+        .map(|event| {
+            (
+                event["session"].as_str().expect("a session").to_owned(),
+                event["at"].as_str().expect("a time").to_owned(),
+            )
+        })
+        .collect();
+    lost.sort();
+    assert_eq!(
+        lost,
+        lasts.into_iter().collect::<Vec<_>>(),
+        "each at its last event"
+    );
+    clock.set(minute(7));
+    tick(&mut importer, &mut kept);
+    assert_eq!(lose_quiet(&hub), 0, "once each");
+}
+
+/// A transcript longer than one tick reads stands in the middle of its file after that tick, and
+/// its session is never quiet there, however old its last event: the tick after the one that
+/// read on in it ends it not while it reads on. The look after the first that read on in it saw
+/// it grow, so once a whole look reads nothing more of it, the session is quiet an hour after the
+/// end of that look, and not a minute before, and ends at its last event.
+#[test]
+fn a_transcript_still_mid_file_is_never_quiet() {
+    use crate::import::follow::PART_LINES_MOST;
+    use crate::import::importer::PARTS_MOST;
+
+    let recorded = recorded();
+    let session = session_of(&recorded);
+    // More lines than one tick reads, after the recorded ones: lines of the mode of the session,
+    // from which the adapter writes no event.
+    let mut long = recorded.clone();
+    let filler = format!(r#"{{"type":"mode","mode":"normal","sessionId":"{session}"}}"#);
+    for _ in 0..(PARTS_MOST * PART_LINES_MOST + 900) {
+        long.extend_from_slice(filler.as_bytes());
+        long.push(b'\n');
+    }
+    let (home, _) = listed("import-mid-file", &long);
+    let clock = Arc::new(SimulatedClock::new(minute(0)));
+    let (hub, writer) = hub_at(&clock);
+    let mut kept = keeper(&hub, &writer);
+    let mut importer =
+        Importer::claude_code(home.folder(), &mut kept).expect("the importer starts");
+    let length = u64::try_from(long.len()).expect("a length");
+    let read = |importer: &Importer| {
+        importer
+            .progressed()
+            .0
+            .get(&session)
+            .map_or(0, |progress| progress.followed.read)
+    };
+    assert_eq!(
+        tick(&mut importer, &mut kept).parts,
+        u64::try_from(PARTS_MOST).expect("a count"),
+        "a tick reads its most parts of one file"
+    );
+    assert!(read(&importer) < length, "the import stands mid-file");
     assert_eq!(
         lose_quiet(&hub),
         0,
-        "quiet before the restart, and 59 minutes after it"
+        "mid-file, three days after its last event: Quiet::take in crates/hive/src/daemon/quiet.rs"
     );
-    at(190, &mut restarted, &mut again);
-    assert_eq!(lose_quiet(&hub), 1, "an hour after the restart");
-    assert_eq!(losses(&hub), [last, line_at.to_owned()], "lost at the line");
+    clock.set(minute(1));
+    assert!(tick(&mut importer, &mut kept).parts > 0, "it reads on");
+    assert_eq!(read(&importer), length, "to the end of the file");
+    assert_eq!(lose_quiet(&hub), 0, "the look read on in it");
+    clock.set(minute(2));
+    assert_eq!(tick(&mut importer, &mut kept).parts, 0, "nothing more");
+    assert_eq!(
+        lose_quiet(&hub),
+        0,
+        "read whole, a minute after the look that saw it grow: Quiet::due in crates/hive/src/daemon/quiet.rs"
+    );
+    clock.set(minute(60));
+    assert_eq!(tick(&mut importer, &mut kept).parts, 0, "nothing more");
+    assert_eq!(lose_quiet(&hub), 0, "59 minutes after that look");
+    clock.set(minute(61));
+    assert_eq!(tick(&mut importer, &mut kept).parts, 0, "nothing more");
+    assert_eq!(lose_quiet(&hub), 1, "an hour after it");
+    assert_eq!(losses(&hub), [last_of_import(&hub)], "at its last event");
+}
+
+/// A transcript that grows only with lines from which the adapter writes no event, as attachments
+/// and lines of the system, of the queue and of the mode, is read whole between the looks that read
+/// on in it, three days after its last event: it never ends while it grows, for an hour and a half,
+/// as each look after the first that reads on in it saw it grow. Once it stops growing, it ends an
+/// hour after the end of the last look that saw it grow, and not a minute before, at its last
+/// event.
+#[test]
+fn a_transcript_that_grows_with_no_event_never_ends_while_it_grows() {
+    /// Where the hour is counted.
+    const QUIET: &str = "Quiet::due in crates/hive/src/daemon/quiet.rs";
+
+    let recorded = recorded();
+    let session = session_of(&recorded);
+    let (home, path) = listed("import-grows-no-event", &recorded);
+    let clock = Arc::new(SimulatedClock::new(minute(0)));
+    let (hub, writer) = hub_at(&clock);
+    let mut kept = keeper(&hub, &writer);
+    let mut importer =
+        Importer::claude_code(home.folder(), &mut kept).expect("the importer starts");
+    assert!(tick(&mut importer, &mut kept).parts > 0, "the import reads");
+    let last = last_of_import(&hub);
+    let half_a_minute = hive_core::time::Duration::from_millis(30_000).expect("a duration");
+    for at in 1..=90 {
+        let now = minute(at);
+        let stamp = now.to_string();
+        let line = match at % 4 {
+            0 => json!({
+                "type": "attachment",
+                "attachment": {"type": "date"},
+                "sessionId": session,
+                "timestamp": stamp,
+            }),
+            1 => json!({
+                "type": "system",
+                "subtype": "turn_duration",
+                "durationMs": 5,
+                "sessionId": session,
+                "timestamp": stamp,
+            }),
+            2 => json!({
+                "type": "queue-operation",
+                "operation": "enqueue",
+                "sessionId": session,
+                "timestamp": stamp,
+            }),
+            _ => json!({"type": "mode", "mode": "normal", "sessionId": session}),
+        };
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("the transcript opens");
+        let mut bytes = serde_json::to_vec(&line).expect("a line");
+        bytes.push(b'\n');
+        std::io::Write::write_all(&mut file, &bytes).expect("a line");
+        drop(file);
+        clock.set(now);
+        assert!(
+            tick(&mut importer, &mut kept).parts > 0,
+            "minute {at}: the import reads the line"
+        );
+        assert_eq!(lose_quiet(&hub), 0, "minute {at}: the look read on in it");
+        // Half a minute later, a whole look reads it to its end.
+        clock.set(now.checked_add(half_a_minute).expect("a time"));
+        assert_eq!(
+            tick(&mut importer, &mut kept).parts,
+            0,
+            "minute {at}: nothing more"
+        );
+        assert_eq!(
+            lose_quiet(&hub),
+            0,
+            "minute {at}: read whole, half a minute after a look saw it grow: {QUIET}"
+        );
+    }
+    assert_eq!(last_of_import(&hub), last, "the lines gave no event");
+    assert!(losses(&hub).is_empty(), "never ended while it grew");
+    // The last look that saw it grow ended at minute 90.
+    clock.set(minute(149));
+    tick(&mut importer, &mut kept);
+    assert_eq!(lose_quiet(&hub), 0, "59 minutes after it: {QUIET}");
+    clock.set(minute(150));
+    tick(&mut importer, &mut kept);
+    assert_eq!(lose_quiet(&hub), 1, "an hour after it");
+    assert_eq!(losses(&hub), [last], "at its last event");
+}
+
+/// The writer of a hub that, once armed, runs the tick of the ends of the quiet sessions between
+/// the keep of the next input that a part hands and the catch-up of the hub to it: as where the
+/// writer runs the job of a part before the job of that tick, which the hub handed from
+/// projections that did not yet reflect the part.
+struct Landing {
+    /// The hub.
+    hub: Arc<Mutex<Hub<MemoryStore>>>,
+    /// The writer through the hub, for the rest.
+    through: Arc<dyn Write>,
+    /// Whether the tick runs at the next input.
+    armed: AtomicBool,
+    /// Whether that tick handed a job to the writer, and the ends that it wrote.
+    ticked: Mutex<Option<(bool, usize)>>,
+}
+
+impl Write for Landing {
+    fn write(&self, job: PartJob) -> Result<(), NotWritten> {
+        self.through.write(job)
+    }
+
+    fn hand(&self, handing: Handing) -> Result<Observed, NotWritten> {
+        let (waiting, gave) = lock(&self.hub).hand(handing)?;
+        let kept = waiting.kept_now();
+        if self.armed.swap(false, Ordering::SeqCst) {
+            let before = losses(&self.hub).len();
+            let waiting = lock(&self.hub).lose_quiet();
+            let handed = waiting.is_some();
+            if let Some(waiting) = waiting {
+                let kept = waiting.kept_now();
+                lock(&self.hub).lost_quiet(kept);
+            }
+            let ended = losses(&self.hub).len() - before;
+            *self.ticked.lock().unwrap_or_else(PoisonError::into_inner) = Some((handed, ended));
+        }
+        lock(&self.hub).written(kept)?;
+        let observed = gave.lock().unwrap_or_else(PoisonError::into_inner).take();
+        observed.ok_or(NotWritten::Lost)
+    }
+
+    fn ask_shadow(&self) {
+        self.through.ask_shadow();
+    }
+
+    fn flight(&self) -> Arc<Flight> {
+        self.through.flight()
+    }
+
+    fn looked(&self, look: Look) {
+        self.through.looked(look);
+    }
+}
+
+/// A line of the transcript that the writer keeps after the hub found its session quiet, and
+/// before the job of the tick of the ends, keeps the session: the hub found it read whole and its
+/// last event three days old by its projections, which did not yet reflect the line, and handed
+/// the job, and the tree of the writer holds the line, a later sign of life than the hub saw, so
+/// the job ends nothing.
+#[test]
+fn a_line_kept_before_the_job_of_the_quiet_ends_keeps_its_session() {
+    let recorded = recorded();
+    let (home, path) = listed("import-quiet-landing", &recorded);
+    let clock = Arc::new(SimulatedClock::new(minute(0)));
+    let (hub, through) = hub_at(&clock);
+    let landing = Arc::new(Landing {
+        hub: Arc::clone(&hub),
+        through,
+        armed: AtomicBool::new(false),
+        ticked: Mutex::new(None),
+    });
+    let writer: Arc<dyn Write> = Arc::clone(&landing) as Arc<dyn Write>;
+    let mut kept = keeper(&hub, &writer);
+    let mut importer =
+        Importer::claude_code(home.folder(), &mut kept).expect("the importer starts");
+    assert!(tick(&mut importer, &mut kept).parts > 0, "the import reads");
+    clock.set(minute(1));
+    assert_eq!(tick(&mut importer, &mut kept).parts, 0, "read to its end");
+    // A line of the session now, which the next tick reads and hands while the tick of the ends
+    // runs between its keep and the catch-up of the hub.
+    let line_at = minute(2).to_string();
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .expect("the transcript opens");
+    std::io::Write::write_all(&mut file, &later_line(&recorded, &line_at)).expect("a line");
+    drop(file);
+    clock.set(minute(2));
+    landing.armed.store(true, Ordering::SeqCst);
+    assert!(
+        tick(&mut importer, &mut kept).parts > 0,
+        "the import reads the line"
+    );
+    assert_eq!(
+        *landing
+            .ticked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+        Some((true, 0)),
+        "the hub handed the job, which ended nothing: Hub::lose_quiet in crates/hive/src/daemon/hub.rs"
+    );
+    assert_eq!(last_of_import(&hub), line_at, "the line is kept");
+    assert_eq!(lose_quiet(&hub), 0, "the look read on in it");
+    assert!(losses(&hub).is_empty(), "the session never ended");
+}
+
+/// The same where the session was quiet by the looks: the running daemon saw its transcript grow,
+/// with a line at minute 1, and a whole look began an hour after that; a line lands on the writer
+/// five seconds after that look, between the hub's look and the job of the tick of the ends. The
+/// job holds each end to the last sign of life that the hub saw, whatever made the session quiet,
+/// and ends nothing.
+#[test]
+fn a_line_kept_before_the_job_keeps_a_session_quiet_by_the_looks() {
+    use crate::daemon::quiet::Since;
+
+    let recorded = recorded();
+    let (home, path) = listed("import-quiet-landing-looks", &recorded);
+    let clock = Arc::new(SimulatedClock::new(minute(0)));
+    let (hub, through) = hub_at(&clock);
+    let landing = Arc::new(Landing {
+        hub: Arc::clone(&hub),
+        through,
+        armed: AtomicBool::new(false),
+        ticked: Mutex::new(None),
+    });
+    let writer: Arc<dyn Write> = Arc::clone(&landing) as Arc<dyn Write>;
+    let mut kept = keeper(&hub, &writer);
+    let mut importer =
+        Importer::claude_code(home.folder(), &mut kept).expect("the importer starts");
+    assert!(tick(&mut importer, &mut kept).parts > 0, "the import reads");
+    let append = |bytes: &[u8]| {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("the transcript opens");
+        std::io::Write::write_all(&mut file, bytes).expect("a line");
+    };
+    let first_line = later_line(&recorded, &minute(1).to_string());
+    append(&first_line);
+    clock.set(minute(1));
+    assert!(
+        tick(&mut importer, &mut kept).parts > 0,
+        "the import reads the line"
+    );
+    clock.set(minute(2));
+    assert_eq!(tick(&mut importer, &mut kept).parts, 0, "nothing more");
+    assert_eq!(lose_quiet(&hub), 0, "a minute after the line");
+    let seconds =
+        |count: u64| hive_core::time::Duration::from_millis(count * 1000).expect("a duration");
+    // A whole look ten seconds after the hour from the look that read the line.
+    let looked = minute(61).checked_add(seconds(10)).expect("a time");
+    clock.set(looked);
+    assert_eq!(tick(&mut importer, &mut kept).parts, 0, "nothing more");
+    let since: Vec<Since> = lock(&hub)
+        .quiet()
+        .due(looked, |_, _| None)
+        .into_iter()
+        .map(|due| due.since)
+        .collect();
+    assert_eq!(since, [Since::Looks], "quiet by the looks");
+    // Five seconds later, a line lands while the tick of the ends runs.
+    let mut grown = recorded.clone();
+    grown.extend_from_slice(&first_line);
+    let now = minute(61).checked_add(seconds(15)).expect("a time");
+    let line_at = now.to_string();
+    append(&later_line(&grown, &line_at));
+    clock.set(now);
+    landing.armed.store(true, Ordering::SeqCst);
+    assert!(
+        tick(&mut importer, &mut kept).parts > 0,
+        "the import reads the new line"
+    );
+    assert_eq!(
+        *landing
+            .ticked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner),
+        Some((true, 0)),
+        "the hub handed the job, which ended nothing: Hub::lose_quiet in crates/hive/src/daemon/hub.rs"
+    );
+    assert_eq!(last_of_import(&hub), line_at, "the line is kept");
+    assert_eq!(lose_quiet(&hub), 0, "the look read on in it");
+    assert!(losses(&hub).is_empty(), "the session never ended");
 }
 
 /// The writer of a hub that keeps the looks that it is told.
@@ -1275,6 +1813,29 @@ fn the_sessions_grown_are_those_whose_transcripts_moved() {
         ["one"],
         "read again from its start"
     );
+}
+
+/// The sessions found first: those of the transcripts whose progress the part did not know yet, a
+/// transcript of a worker counted for its session, and each once.
+#[test]
+fn the_sessions_found_first_are_those_whose_transcripts_the_part_did_not_know() {
+    use crate::import::progress::{Progress, Progressed};
+
+    let mut known = BTreeMap::new();
+    let mut progressed = Progressed::default();
+    progressed.0.insert("one".to_owned(), Progress::default());
+    progressed
+        .0
+        .insert("two.worker".to_owned(), Progress::default());
+    let names = |found: BTreeSet<String>| found.into_iter().collect::<Vec<_>>();
+    assert_eq!(names(known_first(&mut known, &progressed)), ["one", "two"]);
+    assert!(
+        grown(&mut known, &progressed).is_empty(),
+        "known, and nothing moved"
+    );
+    assert!(known_first(&mut known, &progressed).is_empty(), "once");
+    progressed.0.insert("three".to_owned(), Progress::default());
+    assert_eq!(names(known_first(&mut known, &progressed)), ["three"]);
 }
 
 /// A look hands the records of the live processes of this node in each profile whose folder of
