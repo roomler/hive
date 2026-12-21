@@ -38,8 +38,8 @@ pub mod suite;
 
 pub use blobs::{BlobError, Blobs, Checked, NoSanitizer, NotPassed, Passed, Sanitizer};
 pub use events::{
-    Appended, Claim, Counts, Difference, Entry, Page, Part, ReadError, Reader, Refusal, Scope,
-    Store, StoreError, Stored, Writer,
+    Appended, Claim, Counts, Difference, Earlier, Entry, Page, Part, ReadError, Reader, Refusal,
+    Scope, Store, StoreError, Stored, Writer,
 };
 pub use held::{Candidate, differs, held_first};
 pub use memory::{MemoryReader, MemoryStore};
