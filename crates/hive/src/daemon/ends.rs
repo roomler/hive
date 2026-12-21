@@ -46,7 +46,10 @@
 //!
 //! An input is kept while the session of its end stands: on the tick of the daemon (`listen.rs`),
 //! the inputs of a session whose end the log holds at or after their time go with their files, and
-//! so do those kept longer than a day, far past the time in which a late input reaches Hive.
+//! so do those kept longer than a day, far past the time in which a late input reaches Hive. The
+//! record forgets them in memory, under its lock, and gives their files ([`Gone`]), which the tick
+//! removes with no lock held: a removal takes about a millisecond a file on some systems, and a
+//! tick after a long load can find the files of thousands of sessions due.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -205,14 +208,14 @@ impl Ends {
     }
 
     /// Forgets the inputs of the ends of each session whose end `ended` gives at or after their
-    /// time, and those kept longer than a day before `now`, with their files, and gives the line
-    /// that says a write of the record that failed since the last such line (the module doc, How
-    /// long).
+    /// time, and those kept longer than a day before `now`, and gives their files to remove, with
+    /// the first write of the record that failed since the last forget ([`Gone::remove`]; the module
+    /// doc, How long). It removes no file itself, so that its caller lets go of the record first.
     pub fn forget(
         &mut self,
         ended: impl Fn(SessionId) -> Option<Timestamp>,
         now: Timestamp,
-    ) -> Option<String> {
+    ) -> Gone {
         let oldest = now.unix_millis().saturating_sub(HOLD_MS);
         let mut gone = Vec::new();
         for (session, ends) in &mut self.held {
@@ -227,21 +230,12 @@ impl Ends {
             });
         }
         self.held.retain(|_, ends| !ends.is_empty());
-        if let Some(folder) = &self.folder {
-            for name in gone {
-                let file = folder.join(name);
-                match fs::remove_file(file) {
-                    Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                        self.unwritten.get_or_insert(error);
-                    }
-                    _ => {}
-                }
-            }
+        Gone {
+            files: (self.folder.iter())
+                .flat_map(|folder| gone.iter().map(|name| folder.join(name)))
+                .collect(),
+            unwritten: self.unwritten.take(),
         }
-        let error = self.unwritten.take()?;
-        Some(format!(
-            "hive daemon: the record of the ends of turns was not written, so a hook that reaches Hive after the end of its turn may be closed as the adapter alone closes it: {error}"
-        ))
     }
 
     /// The sessions of which it holds inputs of ends.
@@ -259,6 +253,47 @@ impl Ends {
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.held.is_empty()
+    }
+}
+
+/// The files of the inputs of ends that the record forgot, to remove with no lock held, and the
+/// first write of the record that failed before the forget ([`Ends::forget`]).
+#[derive(Debug)]
+#[must_use = "the files of the ends forgotten stay until they are removed"]
+pub struct Gone {
+    files: Vec<PathBuf>,
+    unwritten: Option<io::Error>,
+}
+
+impl Gone {
+    /// How many files it holds to remove.
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    /// Whether it holds no file to remove.
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// Removes the files, and gives the line that says a write of the record or a removal that
+    /// failed. A file that is not there is gone already.
+    pub fn remove(self) -> Option<String> {
+        let mut failed = self.unwritten;
+        for file in self.files {
+            match fs::remove_file(file) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    failed.get_or_insert(error);
+                }
+                _ => {}
+            }
+        }
+        let error = failed?;
+        Some(format!(
+            "hive daemon: the record of the ends of turns was not written, so a hook that reaches Hive after the end of its turn may be closed as the adapter alone closes it: {error}"
+        ))
     }
 }
 
@@ -410,11 +445,22 @@ mod tests {
         ends.keep(session(2), end(2, 20));
         ends.keep(session(3), end(3, 30));
         let ended = |of: SessionId| (of == session(1)).then(|| at(15));
-        assert_eq!(ends.forget(ended, at(40)), None);
+        let gone = ends.forget(ended, at(40));
         assert_eq!(ends.len(), 2, "the end of session 1 goes with its session");
-        assert_eq!(ends.forget(|_| None, at(20 + HOLD_MS + 1)), None);
-        assert_eq!(ends.len(), 1, "the end kept longer than a day goes");
+        assert_eq!(gone.len(), 1, "its file is to remove");
         let folder = home.folder().join(TAKEN).join(FOLDER);
+        assert!(
+            folder.join(name(&end(1, 10))).is_file(),
+            "the forget removes no file itself"
+        );
+        assert!(gone.remove().is_none());
+        assert!(!folder.join(name(&end(1, 10))).exists(), "the removal does");
+        assert!(
+            ends.forget(|_| None, at(20 + HOLD_MS + 1))
+                .remove()
+                .is_none()
+        );
+        assert_eq!(ends.len(), 1, "the end kept longer than a day goes");
         let left: Vec<String> = fs::read_dir(&folder)
             .expect("the folder reads")
             .map(|entry| {

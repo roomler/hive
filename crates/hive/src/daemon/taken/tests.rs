@@ -769,7 +769,7 @@ fn the_hub_forgets_the_takes_of_its_hooks_two_holds_after_them() {
     let tick = Duration::from_millis(TICK_MS.unsigned_abs()).expect("a tick");
     for _ in 0..2 * HOLD_TICKS {
         clock.advance(tick);
-        hubbed.hub.forget_takes();
+        hubbed.hub.forget_takes().run();
     }
     assert!(
         !home

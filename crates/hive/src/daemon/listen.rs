@@ -238,7 +238,8 @@
 //! (`Hub::lose_quiet`, `quiet.rs`); any other stays as it is until an end of it comes. Each end
 //! `lost` is at the last sign of life of its session. The hub also forgets the takes of
 //! hooks that cannot come again and the inputs of the ends of turns of the sessions that ended
-//! (`Hub::forget_takes`, `taken.rs` and `ends.rs`, How long).
+//! (`Hub::forget_takes`, `taken.rs` and `ends.rs`, How long), the inputs of the ends off its
+//! lock, so that a tick that finds thousands of them due holds no hook back (`ForgetEnds`).
 //!
 //! On the same tick, before the close, where the last fold of the log into the projections failed,
 //! or where they price by another table than the registry gave last, they are rebuilt by that table
@@ -2446,7 +2447,21 @@ async fn close_on_the_tick(hub: Arc<Mutex<Hub<SqliteStore>>>) {
             let kept = waiting.kept().await;
             let _ = on_the_hub(&hub, move |hub| hub.fell_due(kept)).await;
         }
-        let _ = on_the_hub(&hub, Hub::forget_takes).await;
+        forget_apart(&hub).await;
+    }
+}
+
+/// The last step of the tick of the ends: the hub forgets the takes that are due under its lock
+/// (`Hub::forget_takes`), and the inputs of the ends of turns go off that lock, as their record
+/// waits for the job of a hook that holds it and their files are removed with no lock held
+/// (`ForgetEnds`).
+async fn forget_apart<S>(hub: &Arc<Mutex<Hub<S>>>)
+where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync,
+{
+    if let Some(forgetting) = on_the_hub(hub, Hub::forget_takes).await {
+        let _ = tokio::task::spawn_blocking(move || forgetting.run()).await;
     }
 }
 
@@ -4383,7 +4398,17 @@ mod tests {
         S::Reader: Send + Sync,
     {
         let at = Timestamp::from_unix_millis(1_893_456_000_000).expect("a time");
-        let clock: Arc<dyn Clock> = Arc::new(SimulatedClock::new(at));
+        hub_on(store, Arc::new(SimulatedClock::new(at)))
+    }
+
+    /// The hub of a test as [`hub_over`] makes it, on the clock `clock`.
+    fn hub_on<S: Store>(
+        store: impl FnOnce(StoreId) -> S,
+        clock: Arc<dyn Clock>,
+    ) -> (Arc<Mutex<Hub<S>>>, Token)
+    where
+        S::Reader: Send + Sync,
+    {
         let entropy: Arc<dyn Entropy> = Arc::new(SeededEntropy::new(7));
         let made = || draw(clock.as_ref(), entropy.as_ref()).expect("seeded entropy draws");
         let home = Home {
@@ -4422,6 +4447,90 @@ mod tests {
             sanitizer: None,
         };
         (Arc::new(Mutex::new(Hub::with(parts, given))), token)
+    }
+
+    /// A clock that stands still, and tells the test once it is read after the test asked it to
+    /// ([`Telling::tell`]).
+    #[derive(Default)]
+    struct Telling(Mutex<Option<mpsc::Sender<()>>>);
+
+    impl Telling {
+        /// Tells `tell` at the next reading of the clock.
+        fn tell(&self, tell: mpsc::Sender<()>) {
+            *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(tell);
+        }
+    }
+
+    impl Clock for Telling {
+        fn now(&self) -> Timestamp {
+            if let Some(tell) = self.0.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                let _ = tell.send(());
+            }
+            Timestamp::from_unix_millis(1_893_456_000_000).expect("a time")
+        }
+    }
+
+    /// The tick forgets the inputs of the ends of turns off the lock of the hub ([`forget_apart`]):
+    /// while another thread holds their record, as the job of a hook holds it across its writes, a
+    /// call on the hub made once the hub read its clock to forget is answered before that thread
+    /// lets go. A tick that waited for the record and removed the files of the ends under the lock
+    /// of the hub held every hook for that long, 19.5 s after a long load on one machine.
+    #[test]
+    fn a_call_on_the_hub_is_answered_while_the_tick_waits_for_the_record_of_the_ends() {
+        let clock = Arc::new(Telling::default());
+        let (hub, _) = hub_on(MemoryStore::new, Arc::clone(&clock) as Arc<dyn Clock>);
+        let ends = hub
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ends_record();
+        let let_go = Arc::new(AtomicBool::new(false));
+        let (held, holding) = mpsc::channel::<()>();
+        let (release, released) = mpsc::channel::<()>();
+        let holder = {
+            let let_go = Arc::clone(&let_go);
+            thread::spawn(move || {
+                let record = ends.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = held.send(());
+                let _ = released.recv_timeout(WAIT);
+                let_go.store(true, Ordering::SeqCst);
+                drop(record);
+            })
+        };
+        holding
+            .recv_timeout(WAIT)
+            .expect("the other thread holds the record");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime of the test");
+        let (tell, told) = mpsc::channel();
+        clock.tell(tell);
+        let forgets = runtime.spawn({
+            let hub = Arc::clone(&hub);
+            async move { forget_apart(&hub).await }
+        });
+        told.recv_timeout(WAIT)
+            .expect("the hub reads its clock to forget");
+        let (answer, answers) = mpsc::channel();
+        runtime.spawn({
+            let hub = Arc::clone(&hub);
+            async move {
+                let _ = answer.send(on_the_hub(&hub, |_| ()).await);
+            }
+        });
+        answers
+            .recv_timeout(WAIT)
+            .expect("a call on the hub is answered")
+            .expect("the call ran");
+        assert!(
+            !let_go.load(Ordering::SeqCst),
+            "the call is answered while the other thread still holds the record"
+        );
+        drop(release);
+        holder.join().expect("the other thread lets go");
+        runtime
+            .block_on(forgets)
+            .expect("the forget of the ends ends");
     }
 
     /// The answer to a request of the live stream of `hub`, as the socket hands it on.
