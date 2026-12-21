@@ -42,11 +42,19 @@
 //! (`hive_store::log::follow`): the tree and the activity of the run tree, cost, time and limits,
 //! the ledger of shadow mode, from which with cost the list of the router is made (`router.rs`),
 //! the findings that the analyser recorded, from which with the tree the list of the findings is
-//! made (`findings.rs`), and what stands open in each session (`open.rs`), caught up after each
-//! commit and before the answer. The tree of the writer, and what stands open as the writer sees
-//! it, are kept apart from them, on the thread of the keeper: they hold what a group wrote before
-//! its commit, which no reader sees yet, and they follow the writer's own view again where a group
-//! is rolled back.
+//! made (`findings.rs`), what stands open in each session (`open.rs`), the tasks and the inbox,
+//! caught up after each commit and before the answer. The tree of the writer, and what stands
+//! open, the inbox and the ledger of shadow mode as the writer sees them, are kept apart from them,
+//! on the thread of the keeper: they hold what a group wrote before its commit, which no reader
+//! sees yet, and they follow the writer's own view again where a group is rolled back. The
+//! daemon's hub folds (`Hub::folding`, `fold.rs`): the tree, the activity, the decisions, cost,
+//! time, limits, the ledger of shadow mode, what stands open and the inbox, and of the scheduler
+//! the book and what the analysis read, part their state by group, a group that ended past the
+//! hold leaves them and the writer's four, and its answers stand as rows of the store, which every
+//! read joins to what memory holds. The tasks and the findings take no part in the fold, nor do
+//! the sessions with no end (`unseen.rs`), which need none: a group folds only once each of its
+//! sessions has an end that stands, by when the settle of every catch up has let them go
+//! ([`settled`]).
 //!
 //! The made ids of a hook are drawn from its stamp: the observation and the ingest draw from the
 //! one clock and source of randomness of the stamp (`stamp.rs`). A hook comes again under its
@@ -175,7 +183,7 @@ use hive_store::ingest::attribute::{Declarations, NoDeclarations};
 use hive_store::ingest::door::Open;
 use hive_store::ingest::places::Disk;
 use hive_store::ingest::{Around, Given as Handed, Ingest, NotTaken, Seen as SeenSession};
-use hive_store::log::fold::{Mark, Row};
+use hive_store::log::fold::{FoldedRead, Mark, Row};
 use hive_store::log::follow::{Followers, Twice};
 use hive_store::projections::cost::Cost;
 use hive_store::projections::cost::day::Zone;
@@ -189,6 +197,7 @@ use hive_store::sqlite::Durability;
 use hive_store::sqlite::SqliteReader;
 use tokio::sync::{Notify, oneshot};
 
+use self::fold::{Fold, RowsOf};
 use super::diagnostics::Diagnostics;
 use super::ends::{Ends, Gone, KeptEnd};
 use super::findings::{Found as Findings, Recorded};
@@ -378,6 +387,9 @@ pub struct Hub<S: Store> {
     /// The sanitizer that passes the words of the items of the inbox (`inbox.rs`, Words): the one
     /// that the hub was given, or the sanitizer of phase 1, which passes nothing.
     sanitizer: Arc<dyn Sanitizer>,
+    /// The fold of the projections into the answer rows, where the store keeps them
+    /// ([`Hub::folding`], `fold.rs`), or `None`: the projections then hold the whole log.
+    fold: Option<Fold<S>>,
 }
 
 /// The scheduler of the hub, with what it was opened with, so that the hub opens it again after
@@ -576,13 +588,29 @@ fn read_own<S: Store>(store: &S, read: &mut dyn FnMut(&dyn Reader)) {
     read(&store.reader());
 }
 
+/// What [`Viewed::taken`] copies of the projections of the hub for [`Viewed::again`]: the four
+/// of the writer's view, which the fold bounds, with their position.
+struct Copies {
+    tree: Tree,
+    open: Outstanding,
+    inbox: Inbox,
+    ledger: ShadowLedger,
+    from: Option<Position>,
+}
+
 /// The tree, what stands open in each session, the ledger of shadow mode and the inbox
 /// (`inbox.rs`), as the writer sees them: what the commits and the jobs before the job that reads
 /// them in its open group wrote. They start from the projections of the hub, and each job of the
 /// ingest catches them up through the writer's own view before it reads them, the four of them at
-/// one position, so that a catch up reads the log once for them ([`Caught`]). Where a group is
-/// rolled back, the position names a change that the store no longer holds, and the next catch up
-/// builds them again from the log (`hive_store::contract::catch_up`).
+/// one position, so that a catch up reads the log once for them ([`Caught`]). The four forget a
+/// group as it folds, in the job that writes its rows (`hub/fold.rs`), as the projections of the
+/// hub forget it. Where a group is rolled back, the position names a change that the store no
+/// longer holds, and the catch up builds them again from the log
+/// (`hive_store::contract::catch_up`), as it does after a read that failed. In a hub that folds,
+/// the log holds every group that folded, which the projections of the hub no longer hold and no
+/// fold would find again, so the four take the projections of the hub again instead ([`Seed`]),
+/// as they do once the hub rebuilt its projections, by a new price table or after a fold of the
+/// log that failed.
 #[derive(Default)]
 struct Viewed {
     tree: Tree,
@@ -598,13 +626,115 @@ struct Viewed {
     asked: BTreeSet<WorkspaceId>,
     /// How many subjects held more than one shadow decision when the daemon last said so.
     twice: u64,
+    /// The projections of the hub, where it folds, which the four take again where they would
+    /// otherwise be built from the whole log.
+    seed: Option<Seed>,
+}
+
+/// The projections of a hub that folds, for its writer's view ([`Viewed`]): the four are copied
+/// from them again where they lost their place in the log, where a catch up would build them from
+/// the whole log, and once the hub swapped in projections that it rebuilt, which it marks here
+/// ([`Seed::again`]), so that the search of the fold, which runs over the writer's tree
+/// (`Hub::find_ended`), finds every group that the projections hold.
+#[derive(Clone)]
+struct Seed {
+    projections: Arc<Mutex<Followers>>,
+    again: Arc<AtomicBool>,
+}
+
+impl Seed {
+    /// Marks that the projections were swapped for a rebuild of them: the next catch up of the
+    /// writer's view takes them again.
+    fn again(&self) {
+        self.again.store(true, Ordering::SeqCst);
+    }
 }
 
 impl Viewed {
-    /// Takes what the writer holds after the position of the projections, through its own view,
-    /// in one read of the log for the four. Where the store fails, they start again from the
-    /// beginning of the log at the next catch up.
+    /// The tree, what stands open, the ledger and the inbox as the projections hold them, at their
+    /// position, with nothing asked or said yet, and the projections to take again where the hub
+    /// folds.
+    fn of(followers: &Followers, seed: Option<Seed>) -> Self {
+        Self {
+            tree: tree_of(followers).clone(),
+            open: one_of::<Outstanding>(followers).clone(),
+            ledger: one_of::<ShadowLedger>(followers).clone(),
+            inbox: one_of::<Inbox>(followers).clone(),
+            at: followers.at().copied(),
+            asked: BTreeSet::new(),
+            twice: 0,
+            seed,
+        }
+    }
+
+    /// A copy of the tree, what stands open, the inbox and the ledger of shadow mode of the
+    /// projections with their position, under their lock, for [`Viewed::again`].
+    fn taken(followers: &Followers) -> Copies {
+        Copies {
+            tree: tree_of(followers).clone(),
+            open: one_of::<Outstanding>(followers).clone(),
+            inbox: one_of::<Inbox>(followers).clone(),
+            ledger: one_of::<ShadowLedger>(followers).clone(),
+            from: followers.at().copied(),
+        }
+    }
+
+    /// Takes the four again from the projections, as [`Viewed::taken`] copied them, where a group
+    /// came back into them or they were rebuilt: the copies are brought up to the writer's own
+    /// view, in one read of the log for the four, and take the place of the writer's. The copy of
+    /// the ledger holds nothing that a writer has not taken yet, so the writer's next take from it
+    /// is a first take, which gives every subject that waits again, as after a rebuild
+    /// (`Ledger::take_fresh`), and what it decided since is in its view already. Where the store
+    /// fails, the four start again at the next catch up.
+    fn again<S>(&mut self, taken: Copies, writer: &S, view: Viewing<S>) -> Result<(), StoreError> {
+        let Copies {
+            mut tree,
+            mut open,
+            mut inbox,
+            mut ledger,
+            from,
+        } = taken;
+        let mut caught = Ok(None);
+        view(writer, &mut |reader| {
+            let mut four = Caught {
+                tree: &mut tree,
+                open: &mut open,
+                ledger: &mut ledger,
+                inbox: &mut inbox,
+                rebuilt: false,
+            };
+            caught = catch_up(&mut four, reader, from.as_ref());
+        });
+        match caught {
+            Ok(reached) => {
+                self.tree = tree;
+                self.open = open;
+                self.inbox = inbox;
+                self.ledger = ledger;
+                self.at = reached;
+                Ok(())
+            }
+            Err(error) => {
+                self.lost();
+                Err(error)
+            }
+        }
+    }
+
+    /// Takes what the writer holds after the position of the four, through its own view, in one
+    /// read of the log for the four. Where they hold no position, or the read built them from the
+    /// whole log, or the hub marked its projections rebuilt, and the hub folds, they take the
+    /// projections of the hub again ([`Seed`]). Where the store fails, they start again at the
+    /// next catch up.
     fn catch_up<S>(&mut self, writer: &S, view: Viewing<S>) -> Result<(), StoreError> {
+        let marked =
+            (self.seed.as_ref()).is_some_and(|seed| seed.again.swap(false, Ordering::SeqCst));
+        if (marked || self.at.is_none())
+            && let Some(seed) = self.seed.clone()
+        {
+            let taken = Viewed::taken(&lock(&seed.projections));
+            return self.again(taken, writer, view);
+        }
         let mut caught = Ok(None);
         let at = self.at;
         let mut four = Caught {
@@ -612,22 +742,34 @@ impl Viewed {
             open: &mut self.open,
             ledger: &mut self.ledger,
             inbox: &mut self.inbox,
+            rebuilt: false,
         };
         view(writer, &mut |reader| {
             caught = catch_up(&mut four, reader, at.as_ref());
         });
+        let rebuilt = four.rebuilt;
         match caught {
             Ok(reached) => {
+                if rebuilt && let Some(seed) = self.seed.clone() {
+                    let taken = Viewed::taken(&lock(&seed.projections));
+                    return self.again(taken, writer, view);
+                }
                 self.at = reached;
                 Ok(())
             }
             Err(error) => {
-                let twice = self.twice;
-                *self = Self::default();
-                self.twice = twice;
+                self.lost();
                 Err(error)
             }
         }
+    }
+
+    /// Drops the four and their position after a read that failed, so that the next catch up
+    /// starts them again, and keeps what the writer said and the projections to take again.
+    fn lost(&mut self) {
+        let (twice, seed) = (self.twice, self.seed.take());
+        *self = Self::default();
+        (self.twice, self.seed) = (twice, seed);
     }
 }
 
@@ -640,6 +782,8 @@ struct Caught<'v> {
     open: &'v mut Outstanding,
     ledger: &'v mut ShadowLedger,
     inbox: &'v mut Inbox,
+    /// Whether the catch up built the four from the whole log, as a rebuild resets them first.
+    rebuilt: bool,
 }
 
 impl Caught<'_> {
@@ -682,6 +826,7 @@ impl Projection for Caught<'_> {
     }
 
     fn reset(&mut self) {
+        self.rebuilt = true;
         for projection in self.each() {
             projection.reset();
         }
@@ -767,6 +912,8 @@ enum Took {
     /// A batch of the scheduler, with what the store answered of each of its texts
     /// ([`Hub::look_on_the_clock`]).
     Timers(Vec<Appended>),
+    /// The rows of a fold written, or those of groups brought back removed ([`Hub::fold_ended`]).
+    Folded,
 }
 
 /// What the receiver of a body of telemetry made of it beside its events: the readings that the
@@ -838,6 +985,7 @@ impl std::fmt::Debug for Took {
             Self::Lost => "Lost",
             Self::Timers(_) => "Timers",
             Self::Fell => "Fell",
+            Self::Folded => "Folded",
         })
     }
 }
@@ -1265,17 +1413,34 @@ where
     /// beside its parts: the hub of the walking skeleton. Its own paths take the token of its door,
     /// as the door judges it for a route that takes the token of `api.json` alone.
     pub fn new(parts: Parts<S>) -> Self {
-        Self::made(parts, Given::default(), OwnPaths::OfTheDoor)
+        Self::made(parts, Given::default(), OwnPaths::OfTheDoor, None)
     }
 
     /// A hub over a store, with what the daemon gives it beside its parts. Its own paths take
     /// [`Given::token`] alone, and where it is given none they take nothing.
     pub fn with(parts: Parts<S>, given: Given) -> Self {
         let own = OwnPaths::Given(given.token.clone());
-        Self::made(parts, given, own)
+        Self::made(parts, given, own, None)
     }
 
-    fn made(parts: Parts<S>, given: Given, own: OwnPaths) -> Self {
+    /// [`Hub::with`], over a store that keeps the answer rows, through `rows`, the rows of its
+    /// writer, and `read`, a reader of them ([`Hub::folding`]).
+    fn folding_by(
+        parts: Parts<S>,
+        given: Given,
+        rows: RowsOf<S>,
+        read: Box<dyn FoldedRead + Send + Sync>,
+    ) -> Self {
+        let own = OwnPaths::Given(given.token.clone());
+        Self::made(parts, given, own, Some((rows, read)))
+    }
+
+    fn made(
+        parts: Parts<S>,
+        given: Given,
+        own: OwnPaths,
+        folds: Option<(RowsOf<S>, Box<dyn FoldedRead + Send + Sync>)>,
+    ) -> Self {
         let reader = parts.store.reader();
         let apart = Arc::new(parts.store.reader());
         let world = homed(given.world, parts.installation.node);
@@ -1332,21 +1497,30 @@ where
             scheduling: None,
             rows: None,
             sanitizer: given.sanitizer.unwrap_or_else(|| Arc::new(NoSanitizer)),
+            fold: None,
         };
+        if let Some((rows, read)) = folds {
+            let seed = Seed {
+                projections: Arc::clone(&hub.followers),
+                again: Arc::default(),
+            };
+            let fold = Fold::new(
+                &hub.projections(),
+                &hub.installation.zone,
+                (rows, read),
+                seed,
+            );
+            hub.rows = Some(Folds {
+                folds: Arc::clone(&fold.joined) as _,
+                mark: fold.mark,
+                named: Named::default(),
+            });
+            hub.fold = Some(fold);
+        }
         hub.catch_up();
         // The writer sees what the projections read, before the first job (the module doc).
-        let seeded = {
-            let followers = hub.projections();
-            Viewed {
-                tree: tree_of(&followers).clone(),
-                open: one_of::<Outstanding>(&followers).clone(),
-                ledger: one_of::<ShadowLedger>(&followers).clone(),
-                inbox: one_of::<Inbox>(&followers).clone(),
-                at: followers.at().copied(),
-                asked: BTreeSet::new(),
-                twice: 0,
-            }
-        };
+        let seed = hub.fold.as_ref().map(|fold| fold.seed.clone());
+        let seeded = Viewed::of(&hub.projections(), seed);
         *hub.viewed.lock().unwrap_or_else(PoisonError::into_inner) = seeded;
         hub
     }
@@ -1776,7 +1950,20 @@ where
                 self.diagnostics.say(format!("{UNREBUILT}: {error}"));
             }
             failed => {
+                if let (Some(fold), Some(rows)) = (&mut self.fold, &mut self.rows) {
+                    fold.mark = fold::mark_of(&followers, &self.installation.zone);
+                    rows.mark = fold.mark;
+                }
+                // What the folded groups name of the world only grows, and is of the world, so a
+                // rebuild keeps it, and reads no row under the lock of the hub (`Named::seed`).
                 *self.projections() = followers;
+                // The rebuild holds every group of the log, those that folded among them, and the
+                // writer's view takes it at its next catch up, so that the next search of the fold
+                // finds every group that ended past the hold, folds it under the mark of the
+                // rebuild and forgets it in both copies (`hub/fold.rs`).
+                if let Some(fold) = &self.fold {
+                    fold.seed.again();
+                }
                 match failed {
                     None => self.catch_up(),
                     Some(error) => self.record_fold(Err(error)),
@@ -1952,7 +2139,12 @@ where
             return judge(stand_in.as_ref());
         }
         let followers = self.projections();
-        let beside = Beside::of(&followers, &self.routing, self.home.as_deref());
+        let beside = Beside::of(
+            &followers,
+            &self.routing,
+            self.home.as_deref(),
+            self.rows.as_ref(),
+        );
         judge(&Projected {
             rows: rows_over(self.rows.as_ref(), &self.reader),
             ..projected(
@@ -2130,7 +2322,12 @@ where
         let followers = Arc::clone(&self.followers);
         let followers = followers.lock().unwrap_or_else(PoisonError::into_inner);
         let cursor = self.cursor_at(followers.at());
-        let beside = Beside::of(&followers, &self.routing, self.home.as_deref());
+        let beside = Beside::of(
+            &followers,
+            &self.routing,
+            self.home.as_deref(),
+            self.rows.as_ref(),
+        );
         let projected = Projected {
             rows: rows_over(self.rows.as_ref(), &self.reader),
             ..projected(
@@ -2347,23 +2544,42 @@ where
         let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
         let gave: Gave = Arc::default();
         let giving = Arc::clone(&gave);
+        let back = self.back();
+        let settle = fold::Back::settle(back.as_ref(), |_| {});
+        let (hub_clock, hub_entropy) = (Arc::clone(&self.clock), Arc::clone(&self.entropy));
         let job = move |writer: &mut S, view: Viewing<S>| {
             let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
             viewed.catch_up(writer, view)?;
+            let mut taking = taking;
+            let mut brought = false;
+            let observed = loop {
+                let (clock, entropy) = taking.sources();
+                let known = KnownSessions {
+                    tree: &viewed.tree,
+                    open: &viewed.open,
+                    at: clock.now(),
+                    hiding: None,
+                    beside: None,
+                };
+                let cx = Cx::new(node, clock, entropy, &known).with_person(Some(person));
+                let input = match &resume {
+                    Some(resume) => Input::resumed(&source, &bytes, resume),
+                    None => Input::new(&source, &bytes),
+                };
+                let observed = adapter.observe(input, &cx).map_err(StoreError::new)?;
+                // A group that folded and that the input names comes back into the writer's tree
+                // before the input is taken, which is then observed again, as for a hook
+                // (`fold.rs`, one door back).
+                if let (Some(back), false) = (&back, brought) {
+                    brought = true;
+                    if back.door(&mut viewed, writer, view, &observed.events)? {
+                        taking = Taking::of(None, &hub_clock, &hub_entropy);
+                        continue;
+                    }
+                }
+                break observed;
+            };
             let (clock, entropy) = taking.sources();
-            let known = KnownSessions {
-                tree: &viewed.tree,
-                open: &viewed.open,
-                at: clock.now(),
-                hiding: None,
-                beside: None,
-            };
-            let cx = Cx::new(node, clock, entropy, &known).with_person(Some(person));
-            let input = match &resume {
-                Some(resume) => Input::resumed(&source, &bytes, resume),
-                None => Input::new(&source, &bytes),
-            };
-            let observed = adapter.observe(input, &cx).map_err(StoreError::new)?;
             let mut events = observed.events.clone();
             for data in adding(&observed)? {
                 let id = draw(clock, entropy)
@@ -2409,7 +2625,7 @@ where
             *lock(&giving) = Some(observed);
             Ok(Took::Written)
         };
-        Ok((self.hand_off_counted(job, |_| {}, durability, false)?, gave))
+        Ok((self.hand_off_counted(job, settle, durability, false)?, gave))
     }
 
     /// The jobs of the hub that the keeper holds, to which an input of a part gives way.
@@ -2691,6 +2907,7 @@ where
         let taken = Arc::clone(&self.taken);
         let ends = Arc::clone(&self.ends);
         let (hub_clock, hub_entropy) = (Arc::clone(&self.clock), Arc::clone(&self.entropy));
+        let back = self.back();
         // The stamp that the job took, which the answer of the writer settles.
         let recorded: Arc<Mutex<Option<Stamp>>> = Arc::default();
         let settle = {
@@ -2707,6 +2924,7 @@ where
                 }
             }
         };
+        let settle = fold::Back::settle(back.as_ref(), settle);
         let inbox = self.inbox();
         let watch = Arc::clone(&self.watch);
         let job = move |writer: &mut S, view: Viewing<S>| {
@@ -2721,35 +2939,49 @@ where
                 .filter(|_| !again)
                 .map(|stamp| Hiding::new(&kept_ends, stamp.at));
             let mut taking = taking;
-            let known = KnownSessions {
-                tree: &viewed.tree,
-                open: &viewed.open,
-                at: taking.sources().0.now(),
-                hiding: hiding.as_ref(),
-                beside: None,
-            };
-            let mut observed = {
-                let (clock, entropy) = taking.sources();
-                let cx = Cx::new(node, clock, entropy, &known).with_person(Some(person));
-                adapter.observe(Input::new(&source, &body), &cx)
-            };
-            let mut late = None;
-            if let (Ok(seen), Some(hiding)) = (&observed, &hiding) {
-                late = hiding.late(&seen.events);
-                if late.is_none() && hiding.hid() {
-                    // The input opens nothing before an end that it was not told: it is taken as
-                    // though it was told every end, under its stamp again, and the ingest draws on
-                    // from the sources of this observation, as the take of any input does.
-                    taking = Taking::of(stamp, &hub_clock, &hub_entropy);
-                    let known = KnownSessions {
-                        hiding: None,
-                        ..known
-                    };
+            let mut brought = false;
+            let (observed, late) = loop {
+                let known = KnownSessions {
+                    tree: &viewed.tree,
+                    open: &viewed.open,
+                    at: taking.sources().0.now(),
+                    hiding: hiding.as_ref(),
+                    beside: None,
+                };
+                let mut observed = {
                     let (clock, entropy) = taking.sources();
                     let cx = Cx::new(node, clock, entropy, &known).with_person(Some(person));
-                    observed = adapter.observe(Input::new(&source, &body), &cx);
+                    adapter.observe(Input::new(&source, &body), &cx)
+                };
+                let mut late = None;
+                if let (Ok(seen), Some(hiding)) = (&observed, &hiding) {
+                    late = hiding.late(&seen.events);
+                    if late.is_none() && hiding.hid() {
+                        // The input opens nothing before an end that it was not told: it is taken
+                        // as though it was told every end, under its stamp again, and the ingest
+                        // draws on from the sources of this observation, as the take of any input
+                        // does.
+                        taking = Taking::of(stamp, &hub_clock, &hub_entropy);
+                        let known = KnownSessions {
+                            hiding: None,
+                            ..known
+                        };
+                        let (clock, entropy) = taking.sources();
+                        let cx = Cx::new(node, clock, entropy, &known).with_person(Some(person));
+                        observed = adapter.observe(Input::new(&source, &body), &cx);
+                    }
                 }
-            }
+                // A group that folded and that the input names comes back into the writer's tree
+                // before the input is taken, which is then observed again (`fold.rs`).
+                if let (Some(back), Ok(seen), false) = (&back, &observed, brought) {
+                    brought = true;
+                    if back.door(&mut viewed, writer, view, &seen.events)? {
+                        taking = Taking::of(stamp, &hub_clock, &hub_entropy);
+                        continue;
+                    }
+                }
+                break (observed, late);
+            };
             let observed = match observed {
                 Ok(observed) => observed,
                 Err(not) => {
@@ -2981,32 +3213,46 @@ where
         let checkouts = self.checkouts.clone();
         let (node, person) = (self.installation.node, self.installation.person);
         let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
+        let back = self.back();
+        let settle = fold::Back::settle(back.as_ref(), |_| {});
         let job = move |writer: &mut S, view: Viewing<S>| {
             let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
             viewed.catch_up(writer, view)?;
-            let (clock, entropy) = taking.sources();
-            let known = KnownSessions {
-                tree: &viewed.tree,
-                open: &viewed.open,
-                at: clock.now(),
-                hiding: None,
-                beside: None,
-            };
-            let cx = Cx::new(node, clock, entropy, &known).with_person(Some(person));
-            let Received {
-                observed,
-                said,
-                said_once,
-            } = match receiver.receive(&body, &cx) {
-                Ok(received) => received,
-                // A body that does not read writes nothing.
-                Err(not) => {
-                    return Ok(Took::Telemetry {
-                        content_type,
-                        harness,
-                        received: Err(not),
-                    });
+            let mut brought = false;
+            let (observed, said, said_once) = loop {
+                let (clock, entropy) = taking.sources();
+                let known = KnownSessions {
+                    tree: &viewed.tree,
+                    open: &viewed.open,
+                    at: clock.now(),
+                    hiding: None,
+                    beside: None,
+                };
+                let cx = Cx::new(node, clock, entropy, &known).with_person(Some(person));
+                let Received {
+                    observed,
+                    said,
+                    said_once,
+                } = match receiver.receive(&body, &cx) {
+                    Ok(received) => received,
+                    // A body that does not read writes nothing.
+                    Err(not) => {
+                        return Ok(Took::Telemetry {
+                            content_type,
+                            harness,
+                            received: Err(not),
+                        });
+                    }
+                };
+                // A folded group that the events name comes back before they are taken, and the
+                // body is read again over the tree that holds it, as for a hook (`fold.rs`).
+                if let (Some(back), false) = (&back, brought) {
+                    brought = true;
+                    if back.door(&mut viewed, writer, view, &observed.events)? {
+                        continue;
+                    }
                 }
+                break (observed, said, said_once);
             };
             let Observed {
                 events,
@@ -3050,7 +3296,7 @@ where
         } else {
             Durability::Written
         };
-        match self.hand_off_counted(job, |_| {}, durability, false) {
+        match self.hand_off_counted(job, settle, durability, false) {
             Ok(waiting) => Ok(waiting),
             Err(NotWritten::Busy(busy)) => Err(telemetry::busy(busy)),
             Err(not) => Err(not_written(&not)),
@@ -3789,6 +4035,7 @@ where
                 ErrorCode::Internal,
                 "What fell due in the inbox answers no request.",
             ),
+            Took::Folded => refused(ErrorCode::Internal, "A fold answers no request."),
         }
     }
 
@@ -3796,19 +4043,82 @@ where
     /// against their tree ([`settled`]). Where the store fails, the projections stand reset and
     /// start again from the beginning of the log at the next fold (`Followers::catch_up`), and the
     /// hub keeps the error and says it (the module doc, A fold that fails).
+    ///
+    /// Where the hub folds (`fold.rs`), the projections take the log by the rebuild that folds as
+    /// it goes where they hold no position and the hub writes its store itself, as at the start,
+    /// and otherwise through the net of the fold, whose groups brought back leave the rows; and
+    /// where the clock of the hub moved an hour since the last fold, the groups that ended fold.
     fn catch_up(&mut self) {
+        let mut back = Vec::new();
+        let mut wrote = false;
         let (reached, fold) = {
-            let mut followers = self.projections();
-            let fold = followers.catch_up(&self.reader).map(drop);
+            let mut followers = lock(&self.followers);
+            let fold = match (&mut self.fold, &mut self.writes) {
+                (Some(fold), Writes::Own(store)) if followers.at().is_none() => {
+                    let world = (
+                        self.projects.as_slice(),
+                        &self.world,
+                        self.installation.node,
+                        self.clock.now(),
+                    );
+                    let mut wholes = fold::Wholes::default();
+                    wrote = true;
+                    followers
+                        .rebuild_folded(
+                            &self.reader,
+                            self.clock.as_ref(),
+                            &mut fold.folding,
+                            &fold.mark,
+                            (fold.rows_of)(store),
+                            |followers, group| {
+                                wholes.answers(followers, group, world, &self.routing)
+                            },
+                        )
+                        .map(|refolded| {
+                            let failed = refolded.failed.into_iter();
+                            for (run, error) in failed.filter(|(run, _)| !wholes.waits.contains(run)) {
+                                self.diagnostics.say(format!(
+                                    "hive daemon: the group of the run {run} did not fold at the start, and the next fold tries it again: {error}"
+                                ));
+                            }
+                        })
+                }
+                // The parts come back with each group that the net brings back, before the
+                // projections hear the end of the bring-back, once.
+                (Some(fold), _) => {
+                    let (reader, rows, mark) = (&self.reader, fold.joined.as_ref(), &fold.mark);
+                    (followers.catch_up_folded_then(reader, rows, |followers, brought| {
+                        fold::with_parts(followers, reader, rows, mark, brought)
+                    }))
+                    .map(|caught| back = caught.back)
+                }
+                (None, _) => followers.catch_up(&self.reader).map(drop),
+            };
+            // Whichever way the projections took the log, what they took of the sessions with no
+            // end is settled against their tree.
             settled(&followers);
             (followers.at().copied(), fold)
         };
         self.record_fold(fold);
+        // The rebuild that folds as it goes wrote and removed rows of the store itself, and not
+        // through the jobs of the writer, which hand the screen of the keys what they changed:
+        // the keys and what the folded groups name are read again, whether or not it passed.
+        if wrote {
+            self.name_again();
+        }
+        self.unfold_back(&back);
         // The live streams wake to what the log holds now.
         if let Some(reached) = reached {
             // The day of a session that nothing sees runs from here (`unseen.rs`).
             self.unseen.took(self.clock.now(), reached.change());
             self.growth.grew(reached);
+        }
+        if self
+            .fold
+            .as_ref()
+            .is_some_and(|fold| fold.folding.due(self.clock.as_ref()))
+        {
+            self.fold_ended();
         }
     }
 
@@ -3888,24 +4198,25 @@ fn no_prices() -> PriceTable {
 /// of its turns, and those of the scheduler (`scheduler::follow`): the book of the timers and what
 /// its jobs read. Cost counts its days in the zone of the installation, or in UTC where that is no
 /// zone it knows, and prices with `prices`, or with a table that prices nothing where there is
-/// none: every request stays unpriced.
+/// none: every request stays unpriced. Those that the fold forgets by group are added as parted,
+/// and the others hold what they took (`fold.rs`).
 fn followed(zone: &str, prices: Option<PriceTable>) -> Followers {
     let zone = Zone::named(zone).unwrap_or_else(|_| Zone::utc());
     let prices = prices.unwrap_or_else(no_prices);
     let mut followers = Followers::new();
     let added: Result<(), Twice> = (|| {
-        followers.add(Tree::default())?;
-        followers.add(Activity::default())?;
-        followers.add(Decisions::default())?;
-        followers.add(Cost::new(prices, zone))?;
-        followers.add(Time::default())?;
-        followers.add(Limits::default())?;
+        followers.add_parted(Tree::default())?;
+        followers.add_parted(Activity::default())?;
+        followers.add_parted(Decisions::default())?;
+        followers.add_parted(Cost::new(prices, zone))?;
+        followers.add_parted(Time::default())?;
+        followers.add_parted(Limits::default())?;
         followers.add(Tasks::default())?;
-        followers.add(ShadowLedger::new())?;
+        followers.add_parted(ShadowLedger::new())?;
         followers.add(Recorded::default())?;
-        followers.add(Outstanding::default())?;
+        followers.add_parted(Outstanding::default())?;
         followers.add(Unended::default())?;
-        followers.add(Inbox::new())?;
+        followers.add_parted(Inbox::new())?;
         scheduler::follow(&mut followers)
     })();
     added.unwrap_or_else(|Twice(name)| unreachable!("the projection {name} is added once"));
@@ -3959,8 +4270,9 @@ fn rows_over<'h>(rows: Option<&'h Folds>, log: &'h dyn Reader) -> Option<Rows<'h
 /// The answer rows that the hub reads: a reader of its store, the mark of the rows that the
 /// answers read, and what the folded groups name of the world.
 struct Folds {
-    /// The reader of the rows.
-    folds: Arc<SqliteReader>,
+    /// The reader of the rows: of the store, or, where the hub folds, of the store and the rows
+    /// that wait for its writer (`fold.rs`).
+    folds: Arc<dyn FoldedRead + Send + Sync>,
     /// The mark.
     mark: Mark,
     /// What the folded groups name.
@@ -3976,7 +4288,14 @@ struct Beside<'a> {
 }
 
 impl<'a> Beside<'a> {
-    fn of(followers: &'a Followers, routing: &'a Routing, home: Option<&'a Path>) -> Self {
+    /// The lists beside the projections, with the answer rows that the hub reads, where it reads
+    /// any, which give the project of a run of a finding that folded.
+    fn of(
+        followers: &'a Followers,
+        routing: &'a Routing,
+        home: Option<&'a Path>,
+        rows: Option<&'a Folds>,
+    ) -> Self {
         Self {
             routed: Routed {
                 ledger: one_of(followers),
@@ -3986,6 +4305,7 @@ impl<'a> Beside<'a> {
             found: Findings {
                 recorded: one_of(followers),
                 tree: tree_of(followers),
+                rows: rows.map(|rows| (rows.folds.as_ref() as &dyn FoldedRead, rows.mark)),
                 home,
             },
         }
@@ -4001,7 +4321,7 @@ impl Made for Beside<'_> {
         self.routed.item(session)
     }
 
-    fn findings(&self) -> Vec<FindingView> {
+    fn findings(&self) -> Result<Vec<FindingView>, Problem> {
         self.found.items()
     }
 }
@@ -4844,6 +5164,8 @@ pub(crate) mod testing {
         }
     }
 }
+
+mod fold;
 
 #[cfg(test)]
 pub(crate) mod closer;

@@ -321,11 +321,11 @@ impl Whole for Golden {
 
     /// The findings of the log as the mock of the kit makes them ([`finding_items`]), or those
     /// that the test gave.
-    fn findings(&self) -> Vec<FindingView> {
-        self.findings.clone().unwrap_or_else(|| {
+    fn findings(&self) -> Result<Vec<FindingView>, Problem> {
+        Ok(self.findings.clone().unwrap_or_else(|| {
             let after = usize::try_from(self.checkpoint().after).unwrap_or(usize::MAX);
             finding_items(&self.log.texts[..after], &self.positions, self.views())
-        })
+        }))
     }
 }
 

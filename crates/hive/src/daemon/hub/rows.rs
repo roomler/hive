@@ -395,8 +395,8 @@ impl Made for Router<'_> {
         self.0.item(session)
     }
 
-    fn findings(&self) -> Vec<FindingView> {
-        Vec::new()
+    fn findings(&self) -> Result<Vec<FindingView>, Problem> {
+        Ok(Vec::new())
     }
 }
 

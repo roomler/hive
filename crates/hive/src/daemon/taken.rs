@@ -80,11 +80,11 @@
 //! that it leaves for the keep, a second and a half at most (`cli/hook`), which the harness ends at
 //! the timeout of the hook all the same (block B12). A file that the spool holds stays there until
 //! a drain takes it, and a pass or a handing of the drain holds the hooks that it read for the
-//! seconds of their handing. So on the tick of the daemon (`listen.rs`), which comes
-//! [`CLOSE_EVERY`] after the one before it at the soonest, a generation that is due goes with its
-//! file, and of its stamps those whose files the spool holds pass to the generation that stands
-//! ([`Taken::forget`]), as do those whose batches are not kept yet, which their keep writes. A
-//! generation is due in either of two ways.
+//! seconds of their handing. So on the tick of the daemon that counts (`listen.rs`, `Hub::tick`),
+//! which comes [`CLOSE_EVERY`] after the one before it that counted at the soonest, a generation
+//! that is due goes with its file, and of its stamps those whose files the spool holds pass to the
+//! generation that stands ([`Taken::forget`]), as do those whose batches are not kept yet, which
+//! their keep writes. A generation is due in either of two ways.
 //!
 //! - **A hold of ticks.** Its end, the beginning of the next, is [`HOLD_TICKS`] ticks ago. A hold
 //!   is a day of ticks: far past the life of a shim, and past a night through which a computer
@@ -154,7 +154,8 @@ pub const TAKEN: &str = "taken";
 /// (the module doc, How long).
 pub const HOLD_MS: i64 = 24 * 3_600_000;
 
-/// The milliseconds between two ticks of the daemon at the soonest: [`CLOSE_EVERY`].
+/// The milliseconds between two ticks of the daemon that count at the soonest, on which the record
+/// forgets: [`CLOSE_EVERY`] (`Hub::tick`).
 pub const TICK_MS: i64 = CLOSE_EVERY.as_millis() as i64;
 
 /// A hold in ticks of the daemon, on which the record forgets: [`HOLD_MS`] at the least, since a

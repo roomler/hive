@@ -162,8 +162,8 @@ pub trait Views {
 
     /// The findings of the detectors: one item for each finding about a run whose project the
     /// server knows, newest first by its time and then by the id of its event, as
-    /// `placements.list` orders its items.
-    fn findings(&self) -> Vec<FindingView>;
+    /// `placements.list` orders its items. A row of a folded run that does not read is an error.
+    fn findings(&self) -> Result<Vec<FindingView>, Problem>;
 }
 
 /// Every view of phase 1 as whole lists, unnarrowed and in the order of each route: the golden
@@ -219,7 +219,7 @@ pub trait Whole {
     fn router_sessions(&self) -> Result<Vec<RouterSessionView>, Problem>;
 
     /// The findings of the detectors ([`Views::findings`]).
-    fn findings(&self) -> Vec<FindingView>;
+    fn findings(&self) -> Result<Vec<FindingView>, Problem>;
 }
 
 /// What a list keeps: each filter that is set holds, and a list sets only those of its query.
@@ -545,7 +545,7 @@ impl<W: Whole> Views for W {
         ))
     }
 
-    fn findings(&self) -> Vec<FindingView> {
+    fn findings(&self) -> Result<Vec<FindingView>, Problem> {
         Whole::findings(self)
     }
 }
@@ -564,7 +564,7 @@ pub trait Made {
     fn router_session(&self, session: SessionId) -> Result<Option<RouterSessionView>, Problem>;
 
     /// The findings, as [`Views::findings`] gives them.
-    fn findings(&self) -> Vec<FindingView>;
+    fn findings(&self) -> Result<Vec<FindingView>, Problem>;
 }
 
 /// The lists of a daemon that makes none: each list empty, as before the first event.
@@ -580,8 +580,8 @@ impl Made for Unmade {
         Ok(None)
     }
 
-    fn findings(&self) -> Vec<FindingView> {
-        Vec::new()
+    fn findings(&self) -> Result<Vec<FindingView>, Problem> {
+        Ok(Vec::new())
     }
 }
 
@@ -832,7 +832,7 @@ impl Views for Projected<'_> {
         rows::router_sessions(self, keep, after, most)
     }
 
-    fn findings(&self) -> Vec<FindingView> {
+    fn findings(&self) -> Result<Vec<FindingView>, Problem> {
         self.made.findings()
     }
 }
@@ -908,7 +908,7 @@ impl Whole for Every<'_> {
         self.0.made.router_sessions()
     }
 
-    fn findings(&self) -> Vec<FindingView> {
+    fn findings(&self) -> Result<Vec<FindingView>, Problem> {
         self.0.made.findings()
     }
 }
@@ -1048,8 +1048,8 @@ pub(crate) mod fixture {
             Ok(Vec::new())
         }
 
-        fn findings(&self) -> Vec<FindingView> {
-            Vec::new()
+        fn findings(&self) -> Result<Vec<FindingView>, Problem> {
+            Ok(Vec::new())
         }
     }
 

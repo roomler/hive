@@ -5,8 +5,10 @@
 //! of the analyser: the list shows what the log holds.
 //!
 //! - **A finding** is an event `analysis.finding_recorded` whose actor is a rule, its detector, in
-//!   a run whose project the tree knows, as [`view::rows`] says. A finding of the diagnosis, the
-//!   marker of the analyser and an event that this build does not read give no item.
+//!   a run whose project the tree knows, or, where the run folded and the tree forgot it, whose
+//!   row of the answer rows names it (`hub/fold.rs`), as [`view::rows`] says. A finding of the
+//!   diagnosis, the marker of the analyser and an event that this build does not read give no
+//!   item.
 //! - **The ratings** are read from their file in the home
 //!   ([`FILE`](hive_analyse::findings::rated::FILE)) at each answer, so that a rating that
 //!   `hive detect rate` adds shows at the next answer. A file that does not
@@ -15,15 +17,19 @@
 //! - **An event that comes again** in place of the earlier event of its id takes its place, and
 //!   one of another kind takes the finding out.
 
+use core::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use hive_analyse::findings::rated::Rating;
 use hive_analyse::findings::view::{self, Row};
+use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::findings::FindingView;
+use hive_api::server::rows::RUNS;
 use hive_core::event::{Data, Event, ReadEvent};
 use hive_core::id::{ProjectId, RunId};
-use hive_store::contract::{Projection, Reads, Stored};
+use hive_store::contract::{Projection, Reads, StoreError, Stored};
+use hive_store::log::fold::{FoldedRead, Key, Mark};
 use hive_store::projections::tree::Tree;
 
 use crate::cli::detect;
@@ -83,28 +89,91 @@ impl Projection for Recorded {
 }
 
 /// The list of the findings over the findings that the log holds and the tree, as of one cursor.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Found<'a> {
     /// The findings that the log holds.
     pub recorded: &'a Recorded,
-    /// The tree, which gives the project of each run.
+    /// The tree, which gives the project of each run that stands.
     pub tree: &'a Tree,
+    /// The answer rows that the hub reads and their mark, where it reads any: the row of a run
+    /// that folded gives its project, which the tree no longer holds.
+    pub rows: Option<(&'a dyn FoldedRead, Mark)>,
     /// The home whose file of ratings is read, or `None` to read none.
     pub home: Option<&'a Path>,
 }
 
+impl core::fmt::Debug for Found<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Found")
+            .field("recorded", &self.recorded)
+            .field("rows", &self.rows.map(|(_, mark)| mark))
+            .field("home", &self.home)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Found<'_> {
     /// The items of the list, newest first: by their time and then by the id of their event, both
-    /// descending.
-    pub fn items(&self) -> Vec<FindingView> {
+    /// descending. The project of a run is that of the tree, and of its row where it folded, each
+    /// row read once; a row that does not read is an error of the answer.
+    ///
+    /// # Errors
+    ///
+    /// Where the row of a run that folded does not read.
+    pub fn items(&self) -> Result<Vec<FindingView>, Problem> {
         let ratings: Vec<Rating> = self
             .home
             .and_then(|home| detect::ratings(home).ok())
             .map(|(ratings, _)| ratings)
             .unwrap_or_default();
-        let project = |run| self.tree.run(run).map(|record| record.project);
-        list(self.recorded, &project, &ratings)
+        let read: RefCell<BTreeMap<RunId, Option<ProjectId>>> = RefCell::default();
+        let failed: RefCell<Option<StoreError>> = RefCell::default();
+        let project = |run: RunId| {
+            if let Some(record) = self.tree.run(run) {
+                return Some(record.project);
+            }
+            let (rows, mark) = self.rows?;
+            if let Some(project) = read.borrow().get(&run) {
+                return *project;
+            }
+            let project = match folded_project(rows, mark, run) {
+                Ok(project) => project,
+                Err(error) => {
+                    failed.borrow_mut().get_or_insert(error);
+                    None
+                }
+            };
+            read.borrow_mut().insert(run, project);
+            project
+        };
+        let items = list(self.recorded, &project, &ratings);
+        match failed.into_inner() {
+            None => Ok(items),
+            Some(error) => Err(Problem::new(
+                ErrorCode::Internal,
+                format!("The rows of the folded runs were not read: {error}"),
+            )),
+        }
     }
+}
+
+/// The project of a run that folded, as its row names it: under the mark that the answers read,
+/// or under a mark that holds its group, where that mark holds no row of it.
+fn folded_project(
+    rows: &dyn FoldedRead,
+    mark: Mark,
+    run: RunId,
+) -> Result<Option<ProjectId>, StoreError> {
+    let text = run.to_string();
+    if let Some(row) = rows.row(&mark, RUNS, &text)? {
+        return Ok(row.project);
+    }
+    for at in rows.found(&Key::Run(run))? {
+        if let Some(row) = rows.row(&at.mark, RUNS, &text)? {
+            return Ok(row.project);
+        }
+    }
+    Ok(None)
 }
 
 /// The items over the findings held, the project of each run as `project` names it and the
