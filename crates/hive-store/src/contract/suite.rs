@@ -81,6 +81,7 @@ macro_rules! store_suite {
             a_read_says_when_an_id_comes_again,
             a_read_by_run_or_session_holds_unread_events,
             a_follower_of_a_scope_ends_with_what_a_new_reader_gets,
+            the_ids_of_a_scope_are_those_that_a_read_of_it_gives,
             every_append_is_answered_and_counted_as_the_rules_say,
             a_reader_sees_every_append_that_returned,
             a_position_reads_back_from_its_text,
@@ -1678,6 +1679,80 @@ fn different() -> BoxedStrategy<Different> {
     (twin(), 0..Different::CASES)
         .prop_map(|(twin, which)| Different { twin, which })
         .boxed()
+}
+
+/// A property: the ids of a scope up to a change, each with the session that its event states
+/// (`Reader::ids_of`), are those of the events that a read of the scope from the beginning gives at
+/// changes up to it, in their order, however the store reads them. It runs for the scope of every
+/// event, of each run and of each session that the texts state, up to every change of the store
+/// and up to `u64::MAX`, over texts from the generators and twins of them that differ in their
+/// data or their tree, so that ids that came again elsewhere are among them, appended in any order
+/// and batches, and asked for in pages of a size drawn small, so that a store that reads them page
+/// by page reads several.
+pub fn the_ids_of_a_scope_are_those_that_a_read_of_it_gives<S: Store>(make: impl Fn() -> S) {
+    let cases = texts().prop_flat_map(|texts| {
+        let n = texts.len();
+        (
+            Just(texts),
+            proptest::collection::vec(proptest::option::weighted(0.6, different()), n),
+            proptest::collection::vec(any::<u32>(), 2 * n),
+            proptest::collection::vec(1..=4_usize, 1..4),
+            1..=3_usize,
+        )
+    });
+    hold::<S, _>(
+        "the_ids_of_a_scope_are_those_that_a_read_of_it_gives",
+        "the ids of a scope up to a change are those of the events that a read of the scope from the beginning gives up to it",
+        "the doc of Reader::ids_of in crates/hive-store/src/contract/events.rs",
+        cases,
+        |(texts, twins, keys, sizes, size)| {
+            let mut all = texts.clone();
+            all.extend(
+                texts
+                    .iter()
+                    .zip(twins)
+                    .filter_map(|(text, twin)| twin.as_ref().map(|twin| twin.of(text))),
+            );
+            let mut keyed: Vec<(u32, String)> = keys.iter().copied().zip(all).collect();
+            keyed.sort_by_key(|(key, _)| *key);
+            let arrived: Vec<String> = keyed.into_iter().map(|(_, text)| text).collect();
+            let mut scopes = vec![Scope::All];
+            let mut named = BTreeSet::new();
+            for text in &arrived {
+                let stated = reading(text).stated;
+                named.extend(stated.run.map(ScopeKey::Run));
+                named.extend(stated.session.map(ScopeKey::Session));
+            }
+            scopes.extend(named.into_iter().map(ScopeKey::scope));
+            let mut store = make();
+            for batch in batches(&arrived, sizes) {
+                append(&mut store, batch)?;
+            }
+            let reader = store.reader();
+            let whole = arrived.len() + 1;
+            let page = NonZeroUsize::new(*size).unwrap_or(NonZeroUsize::MIN);
+            for scope in &scopes {
+                let read = read_all(&reader, scope, None, whole)?;
+                let last = read
+                    .iter()
+                    .map(|stored| stored.position.change().get())
+                    .max();
+                for until in (0..=last.unwrap_or(0) + 1).chain([u64::MAX]) {
+                    let want: Vec<(Uuid, Option<SessionId>)> = (read.iter())
+                        .filter(|stored| stored.position.change().get() <= until)
+                        .map(|stored| (stored.event.id(), stored.stated.session))
+                        .collect();
+                    let got = reader.ids_of(scope, until, page).map_err(store_failed)?;
+                    if got != want {
+                        return fail(format!(
+                            "The ids of {scope:?} up to the change {until}, in pages of {page}, are {got:?}, and a read of the scope gives {want:?}. Next: give the id and the stated session of each event of the scope at a change up to it, in the order of the changes"
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
 }
 
 /// A property: a follower of a scope, which reads page after page, each after the `until` of the
