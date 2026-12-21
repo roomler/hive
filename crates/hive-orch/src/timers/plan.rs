@@ -10,7 +10,9 @@
 //! A timer of a job that is off, or that this build or these settings do not know, is cancelled
 //! as `off` and never fires. A wish that is gone cancels its timer as `unwanted`, and a wish whose
 //! due time changed cancels its timer as `replaced` and sets a new one. A wish whose timer has
-//! fired at its due time is not set again.
+//! fired at its due time is not set again, also where the wish had another due time since: the
+//! timer of that one is `unwanted` then. While a timer whose wish changed is in flight, it stands
+//! beside the new one at one place and key, and the wish keeps the one of its own due time.
 //!
 //! A job that comes again wants one timer, of the installation and of no key: at the next time of
 //! its rule after its last firing, or after the look where it never fired. A timer not yet due
@@ -237,9 +239,9 @@ fn look_again(
 }
 
 /// The steps of a job that wants these timers: the timers that no wish wants are cancelled as
-/// unwanted, a timer whose wish has another due time is replaced, and a wish without a timer is
-/// set, unless its timer has fired at that due time. Of two wishes of one place and key, the
-/// first counts.
+/// unwanted, a wish keeps the timer of its place, its key and its due time, and any other wish is
+/// set, in place of a timer of its place and key where one is live, unless its timer has fired at
+/// that due time. Of two wishes of one place and key, the first counts.
 fn look_these(
     book: &Book,
     job: &JobName,
@@ -254,19 +256,18 @@ fn look_these(
         if !wished.insert((wish.place, wish.key.clone())) {
             continue;
         }
-        let live = mine
-            .iter()
-            .find(|(_, entry)| entry.place == wish.place && entry.key == wish.key);
-        match live {
-            Some((timer, entry)) => {
+        let live = || {
+            mine.iter()
+                .filter(|(_, entry)| entry.place == wish.place && entry.key == wish.key)
+        };
+        if let Some((timer, _)) = live().find(|(_, entry)| entry.due == wish.due) {
+            matched.insert(*timer);
+        } else if !fired_at(book, job, wish) {
+            if let Some((timer, _)) = live().next() {
                 matched.insert(*timer);
-                if entry.due != wish.due {
-                    sets.push(cancel(*timer, job, CancelWhy::Replaced));
-                    sets.push(set(job, wish.place, wish.key.clone(), wish.due));
-                }
+                sets.push(cancel(*timer, job, CancelWhy::Replaced));
             }
-            None if fired_at(book, job, wish) => {}
-            None => sets.push(set(job, wish.place, wish.key.clone(), wish.due)),
+            sets.push(set(job, wish.place, wish.key.clone(), wish.due));
         }
     }
     for (timer, _) in mine {

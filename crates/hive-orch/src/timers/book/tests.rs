@@ -350,8 +350,9 @@ proptest! {
     /// Of the timers of no place, a bounded book shows what the scheduler reads as the book that
     /// keeps every timer does, after each event of a log in its order, where the sets of a timer
     /// come before its end and a timer ends once, as the drive writes them: the live timers, the
-    /// next due time, whether a timer that it holds has ended, and the latest firing of the job. It holds no more than its
-    /// live timers, the timer whose end came last and that of the latest firing.
+    /// next due time, whether a timer that it holds has ended, and the latest firing of the job.
+    /// It holds no more than its live timers, the timer whose end came last and that of the latest
+    /// firing.
     #[test]
     fn a_bounded_book_shows_what_the_scheduler_reads_and_keeps_two_ended_timers(events in log()) {
         let mut events = events;

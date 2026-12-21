@@ -56,8 +56,8 @@ fn group(g: u16) -> Group {
     group
 }
 
-/// The text of the start of the turn `n` of the group `g` at `millis`, or of its end, in the session
-/// of the group, in the session of the group `s`.
+/// The text of the start of the turn `n` of the group `g` at `millis`, or of its end where
+/// `ended`, in the session of the group `s`.
 fn text(g: u16, n: u16, millis: i64, ended: bool, s: u16) -> String {
     let (data, of) = if ended {
         let cause = TurnEndCause::Finished {};
@@ -233,9 +233,10 @@ fn firing() -> Firing {
     }
 }
 
-/// The turns of a group go with it, those of its session, and a turn of another group stays. Its ended turns are its rows, one for each at the place
-/// of its end, and a turn still open has none. The projection then holds none of the group, and a
-/// group brought back from the log leaves it as it was.
+/// The turns of a group go with it, those of its session, and a turn of another group stays. Its
+/// ended turns are its rows, one for each at the place of its end, and a turn still open has none.
+/// The projection then holds none of the group, and a group brought back from the log leaves it as
+/// it was.
 #[test]
 fn the_turns_of_a_group_go_with_it_and_its_ended_turns_are_its_rows() {
     let mut daemon = Daemon::new();
@@ -350,31 +351,39 @@ fn retention_reads_the_same_turns_before_and_after_a_fold() {
 }
 
 /// The rows of folded turns that do not read fail the firing, which writes nothing and asks for
-/// nothing: the next firing reads them again. A row that names no turn does not read.
+/// nothing: the next firing reads them again. A row that names no turn does not read, and nor does
+/// one that holds no end.
 #[test]
 fn rows_that_do_not_read_fail_the_firing() {
-    /// Rows that fail, or that give a row naming no turn.
-    struct Broken(bool);
-    impl Folded for Broken {
+    /// Rows that fail, or that give a row naming no turn, or one holding no end.
+    #[derive(Clone, Copy)]
+    enum Broken {
+        Gone,
+        NoTurn,
+        NoEnd,
+    }
+    impl FoldedTurns for Broken {
         fn turns(&self, after: Option<Place>, limit: NonZeroUsize) -> Result<Vec<Row>, StoreError> {
             let _ = (after, limit);
-            if self.0 {
-                return Err(StoreError::new("the store is gone"));
-            }
+            let (key, at) = match self {
+                Broken::Gone => return Err(StoreError::new("the store is gone")),
+                Broken::NoTurn => ("not a turn".to_owned(), Some(at(0))),
+                Broken::NoEnd => (turn(9, 9).to_string(), None),
+            };
             let place = Place {
-                at: Some(at(0)),
+                at,
                 id: Uuid::nil(),
             };
-            Ok(vec![Row::new(FAMILY, "not a turn".to_owned(), place)])
+            Ok(vec![Row::new(FAMILY, key, place)])
         }
     }
     let mut daemon = Daemon::new();
     daemon.take(ended(1, 1, 0).to_vec());
     let (settings, _) = Settings::of_home(Some("[retention]\non = true\nkeep_days = 1\n"));
-    for fails in [true, false] {
+    for broken in [Broken::Gone, Broken::NoTurn, Broken::NoEnd] {
         let mut retention = Retention::of(&settings)
             .expect("the settings read")
-            .reading(Box::new(Broken(fails)));
+            .reading(Box::new(broken));
         assert!(retention.due_turns(&daemon.seen, at(2 * DAY)).is_err());
         assert_eq!(
             retention.run(&firing(), &daemon.seen, at(2 * DAY)),
@@ -461,7 +470,8 @@ fn over_a_year_memory_holds_a_few_days_and_retention_reads_as_a_twin() {
         )
         .unwrap();
     assert_eq!(rows.len(), usize::from((DAYS - 2) * TURNS) - open);
-    // Forty days past the year, the oldest turns of the first days are due, read from the rows alone.
+    // Forty days past the year, the oldest turns of the first days are due, read from the rows
+    // alone.
     let later = at(i64::from(DAYS + 40) * DAY);
     let due = daemon.due(3, later);
     assert_eq!(due.len(), SLICE);
