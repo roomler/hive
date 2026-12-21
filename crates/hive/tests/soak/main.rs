@@ -50,6 +50,17 @@
 //! day from the takes that the files of the record surely held at the end of a day up to it, which
 //! it cannot be smaller than, so only what the table surely grew is left out of the rule.
 //!
+//! The fake harness has a case whose session ends in nothing, [`CRASH`]: a start, a turn and a
+//! tool call, then nothing, and the process gone. No rule of the daemon ends such a session within
+//! a week played in minutes: it ends one a day of its own clock after it last took an event of it.
+//! Played on every day, the sessions of that case would stand and grow the memory day by day, and
+//! the rule of a leak would count them. The week so plays every session of that case on its first
+//! day (`hive_testkit::nightly::week`, A case on the first day), as many as a week played them on
+//! every day, so that they stand from the first day and lie in the second, from which the rule of a
+//! leak judges. The other cases are played on every day as before. At the end of the week the test
+//! reads the sessions that stand, those with no end, from the list of the sessions ([`STANDING`]),
+//! and holds that they are those of that case and no others ([`stands_as_crashed`]).
+//!
 //! The day of the week at scale 1 runs on every change, so that the soak cannot rot between two
 //! nights: the same play, one day long, asserts the answers, the sessions and the queries. Beside
 //! it, the play and the judgement of a week run against stand-ins for the daemon ([`Mode`]): one
@@ -73,6 +84,7 @@ use hive::daemon::taken::TAKEN;
 use hive_core::time::Timestamp;
 use hive_store::contract::Position;
 use hive_store::projections::tree::CLOSE_AFTER_MS;
+use hive_testkit::fake::claude::case::Case;
 use hive_testkit::nightly::budget::{Measure, Spread, Unit};
 use hive_testkit::nightly::usage::{self, Usage};
 use hive_testkit::nightly::week::{self, DAY, STEPS, Week};
@@ -180,6 +192,19 @@ const PROBES: usize = 3;
 /// that a week played in less than a minute waits for the first tick. It bounds a failure alone:
 /// at the scale of the night the runs of the first day closed days of the week before its end.
 const CLOSE_WAIT: Duration = Duration::from_secs(300);
+
+/// The case of the fake harness whose session ends in nothing: a start, a turn and a tool call,
+/// then nothing, and the process gone. The week plays its sessions on its first day alone (the
+/// module doc), and they are the sessions that stand at its end.
+const CRASH: Case = Case::TreeEnded;
+
+/// The list of the sessions that stand, in every state but ended, a page of the most items at a
+/// time: the sessions with no end.
+const STANDING: &str =
+    "/v1/sessions?state=starting,running,idle,waiting,compacting,lost&limit=1000";
+
+/// How many sessions of each side a failure of the sessions that stand names.
+const NAMED: usize = 5;
 
 /// What the soak plays into: the daemon, or the stand-in of a test of the soak itself.
 trait Under: Server {
@@ -357,12 +382,18 @@ fn present(daemon: &impl Server) -> i64 {
 /// week), and every group of every day is past the hold of a fold when it is posted.
 fn week_of(daemon: &impl Server, scale: u32) -> Week {
     let present = present(daemon);
-    let week = Week::at(scale).ending_at(present - LEAD_MS);
+    let week = played_week(scale).ending_at(present - LEAD_MS);
     println!(
         "the week at scale {scale} ends a day and an hour before the daemon's present, {}",
         Timestamp::from_unix_millis(present).expect("a present")
     );
     week
+}
+
+/// The week that the soak plays at `scale`: the sessions of [`CRASH`] of the whole week on its
+/// first day, and every other case on every day (the module doc).
+fn played_week(scale: u32) -> Week {
+    Week::at(scale).gathering(CRASH)
 }
 
 /// A session of the week whose run the test follows to its close: one that names no session but
@@ -621,6 +652,9 @@ struct Played {
     started: BTreeSet<String>,
     /// The harness's id of each session that a hook of the play names.
     sessions: BTreeSet<String>,
+    /// The harness's id of each session that a hook of [`CRASH`] names: the sessions that end in
+    /// nothing.
+    crashed: BTreeSet<String>,
 }
 
 /// The bytes of the store of the home: its file, and its journal, which a checkpoint empties into
@@ -840,6 +874,7 @@ fn play(daemon: &impl Under, week: Week, steps: u32, print: &mut dyn FnMut(&Meas
         posting: Duration::ZERO,
         started: BTreeSet::new(),
         sessions: BTreeSet::new(),
+        crashed: BTreeSet::new(),
     };
     let (mut sent, mut heard) = (0, 0);
     let mut measuring = Duration::ZERO;
@@ -856,6 +891,9 @@ fn play(daemon: &impl Under, week: Week, steps: u32, print: &mut dyn FnMut(&Meas
             let session = input["session_id"].as_str().unwrap_or_default().to_owned();
             if input["hook_event_name"] == "SessionStart" {
                 played.started.insert(session.clone());
+            }
+            if hook.case == CRASH {
+                played.crashed.insert(session.clone());
             }
             played.sessions.insert(session);
             each[hook.session as usize % CONNECTIONS].push(hook);
@@ -1016,6 +1054,85 @@ fn held(daemon: &impl Server) -> Held {
     }
 }
 
+/// The harness's id of each session that stands in the daemon, one with no end ([`STANDING`]),
+/// read page after page over one kept connection, or what went wrong where a page gives no answer
+/// or the pages do not end. The play named `sessions` sessions, and a page holds at least one
+/// session where more follow, so a list of them ends within one page more than that: a `next` that
+/// comes again, or a page past that bound, is an error, and the reading ends.
+fn standing(daemon: &impl Server, sessions: usize) -> Result<BTreeSet<String>, String> {
+    let mut kept = Kept::open(daemon.address(), &daemon.token());
+    let mut stood = BTreeSet::new();
+    let mut nexts = BTreeSet::new();
+    let most = sessions + 1;
+    let mut target = STANDING.to_owned();
+    for _ in 0..most {
+        let (status, body) = kept
+            .get(&target)
+            .map_err(|why| format!("GET {target}: {why}"))?;
+        if status != 200 {
+            return Err(format!(
+                "GET {target}: {status} {}",
+                String::from_utf8_lossy(&body)
+            ));
+        }
+        let page: Value = serde_json::from_slice(&body)
+            .map_err(|why| format!("GET {target}: a page of sessions: {why}"))?;
+        for item in page["items"].as_array().into_iter().flatten() {
+            let session = &item["session"];
+            if session["end"].is_null() {
+                let id = session["harness_id"].as_str().unwrap_or_default();
+                stood.insert(id.to_owned());
+            }
+        }
+        let Some(next) = page["next"].as_str() else {
+            return Ok(stood);
+        };
+        if !nexts.insert(next.to_owned()) {
+            return Err(format!(
+                "GET {target}: the page names the next {next:?} again, which an earlier page named"
+            ));
+        }
+        target = format!("{STANDING}&next={next}");
+    }
+    Err(format!(
+        "GET {STANDING}: the pages do not end within {most}, more than the {sessions} sessions of the play fill"
+    ))
+}
+
+/// What fails of the sessions that stand at the end of a play, `stood`, against the sessions of
+/// [`CRASH`] that it played, `crashed`: they are those, and no session of another case stands.
+fn stands_as_crashed(crashed: &BTreeSet<String>, stood: &BTreeSet<String>) -> Option<String> {
+    let others: Vec<&String> = stood.difference(crashed).collect();
+    let ended: Vec<&String> = crashed.difference(stood).collect();
+    (!others.is_empty() || !ended.is_empty()).then(|| {
+        format!(
+            "the sessions that stand at the end are the {} of the case {} and no others: {} of another case stand, the first: {:?}; {} of the case do not, the first: {:?}",
+            crashed.len(),
+            CRASH.name(),
+            others.len(),
+            &others[..others.len().min(NAMED)],
+            ended.len(),
+            &ended[..ended.len().min(NAMED)]
+        )
+    })
+}
+
+/// What fails of the sessions that stand in the daemon at the end of `played`
+/// ([`stands_as_crashed`]), or that the list of them gives no answer.
+fn stands(daemon: &impl Server, played: &Played) -> Option<String> {
+    let stood = match standing(daemon, played.sessions.len()) {
+        Ok(stood) => stood,
+        Err(why) => return Some(format!("the sessions that stand are read: {why}")),
+    };
+    println!(
+        "{} sessions stand at the end, of which {} of the case {}",
+        stood.len(),
+        stood.intersection(&played.crashed).count(),
+        CRASH.name()
+    );
+    stands_as_crashed(&played.crashed, &stood)
+}
+
 /// What the asks of one route found: the spread of its answers, and what went wrong where it
 /// gave no answer.
 struct Asked {
@@ -1121,8 +1238,8 @@ fn answered(hooks: usize, kept: usize) -> Option<String> {
 
 /// Plays the steps `0..steps` of `week` into the daemon, asks each route `asks` times, and gives
 /// what fails of what holds on every machine, each found in turn, with `print` for each measure.
-/// The measures of the play, the rule of a leak and the closes of the runs come before any route
-/// is asked, so that a route that does not answer takes none of them: at the scale of the night the
+/// The measures of the play, the rule of a leak, the closes of the runs and the sessions that stand
+/// come before any route is asked, so that a route that does not answer takes none of them: at the scale of the night the
 /// list of runs held the daemon for minutes after the ask that it did not answer.
 fn judged(
     daemon: &impl Under,
@@ -1185,6 +1302,8 @@ fn judged(
         ));
     }
     failures.extend(daemon.closes(week));
+    // The sessions that stand are read once the closes have come, before the routes are asked.
+    failures.extend(stands(daemon, &played));
     let queries = asked(daemon, asks);
     for query in &queries {
         for measure in query.spread.measures(BUDGET, query.name) {
@@ -1252,6 +1371,18 @@ fn a_day_of_the_week_at_scale_one_is_answered() {
         held.events,
         played.hooks
     );
+    // The day plays every session of the crash case of the week, and they alone stand.
+    let every: usize = (0..STEPS)
+        .map(|step| {
+            Week::at(1)
+                .sessions(step)
+                .iter()
+                .filter(|(_, case)| *case == CRASH)
+                .count()
+        })
+        .sum();
+    assert_eq!(played.crashed.len(), every, "the crash case of the week");
+    assert_eq!(stands(&daemon, &played), None);
     let queries = asked(&daemon, DAY_ASKS);
     assert_eq!(queries.len(), QUERIES.len());
     let unanswered: Vec<&String> = queries
@@ -1272,8 +1403,8 @@ fn a_day_of_the_week_at_scale_one_is_answered() {
 enum Mode {
     /// It answers every hook 200 and every route.
     Answering,
-    /// It answers every hook 200, and closes the connection of a route other than the events
-    /// unanswered, as a daemon that grew slow is given up on.
+    /// It answers every hook 200, and closes the connection of a route other than the events and
+    /// the sessions that stand unanswered, as a daemon that grew slow is given up on.
     Slow,
     /// It answers every hook 503, as a daemon that is always busy, and its drain takes the hooks
     /// that the play kept in the spool.
@@ -1281,14 +1412,49 @@ enum Mode {
 }
 
 /// A stand-in for the daemon, for the tests of the soak itself: it keeps the session of each
-/// `SessionStart` that it takes, serves those sessions as the events of its store, and counts the
-/// asks of the other routes, which it answers with an empty list, each as its [`Mode`] says.
+/// `SessionStart` and of each `SessionEnd` that it takes, serves the sessions that started as the
+/// events of its store and those that did not end as the sessions that stand ([`STANDING`]), and
+/// counts the asks of the other routes, which it answers with an empty list, each as its [`Mode`]
+/// says.
 struct StandIn {
     address: SocketAddr,
     home: Home,
     mode: Mode,
     asked: Arc<AtomicUsize>,
-    started: Arc<Mutex<Vec<String>>>,
+    taken: Arc<Mutex<Taken>>,
+}
+
+/// What a stand-in took of the sessions.
+#[derive(Default)]
+struct Taken {
+    /// The session of each `SessionStart`, in the order taken.
+    started: Vec<String>,
+    /// The session of each `SessionEnd`.
+    ended: BTreeSet<String>,
+    /// A session whose `SessionEnd` the stand-in does not take, so that it stands, as a daemon
+    /// that leaves a session of another case standing.
+    left: Option<String>,
+    /// How the stand-in gives the `next` of its pages of the sessions that stand.
+    paging: Paging,
+    /// How many pages of the sessions that stand it served.
+    pages: usize,
+}
+
+/// How many sessions a page of the sessions that stand of a stand-in holds at most: fewer than the
+/// limit that [`STANDING`] asks for, as a daemon may give, so that the end check of every test
+/// against a stand-in reads them over several pages.
+const STAND_IN_PAGE: usize = 4;
+
+/// How a stand-in gives the `next` of its pages of the sessions that stand.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Paging {
+    /// The place after the last session of a page, where more follow, as the daemon gives it.
+    #[default]
+    Placed,
+    /// The `next` of the first page on every page, so that the list never moves on.
+    Repeated,
+    /// A `next` of its own on every page, past the last session too, so that the list never ends.
+    Endless,
 }
 
 /// The token of the stand-in.
@@ -1296,19 +1462,27 @@ const STAND_IN_TOKEN: &str = "stand-in";
 
 impl StandIn {
     fn start(mode: Mode) -> Self {
+        Self::leaving(mode, None)
+    }
+
+    /// A stand-in that takes no `SessionEnd` of the session `left`, which so stands.
+    fn leaving(mode: Mode, left: Option<String>) -> Self {
         let home = Home::new("soak").expect("a home");
         // A store of a few bytes, which the play measures.
         std::fs::write(home.folder().join(hive_store::sqlite::FILE), [0u8; 64]).expect("a store");
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a port");
         let address = listener.local_addr().expect("an address");
         let asked = Arc::new(AtomicUsize::new(0));
-        let started = Arc::new(Mutex::new(Vec::<String>::new()));
-        let (counted, serving) = (Arc::clone(&asked), Arc::clone(&started));
+        let taken = Arc::new(Mutex::new(Taken {
+            left,
+            ..Taken::default()
+        }));
+        let (counted, serving) = (Arc::clone(&asked), Arc::clone(&taken));
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { return };
-                let (asked, started) = (Arc::clone(&counted), Arc::clone(&serving));
-                thread::spawn(move || serve(stream, mode, &asked, &started));
+                let (asked, taken) = (Arc::clone(&counted), Arc::clone(&serving));
+                thread::spawn(move || serve(stream, mode, &asked, &taken));
             }
         });
         Self {
@@ -1316,7 +1490,7 @@ impl StandIn {
             home,
             mode,
             asked,
-            started,
+            taken,
         }
     }
 
@@ -1350,7 +1524,7 @@ impl Under for StandIn {
     fn drain(&self) {
         if self.mode == Mode::Busy {
             let taken = spool::drain(self.home(), |_, body| {
-                took(body, &self.started);
+                took(body, &self.taken);
                 Ok(())
             });
             assert!(
@@ -1362,12 +1536,16 @@ impl Under for StandIn {
     }
 }
 
-/// Keeps the session of the hook `body` where it is a `SessionStart`.
-fn took(body: &[u8], started: &Mutex<Vec<String>>) {
+/// Keeps the session of the hook `body` where it is a `SessionStart` or a `SessionEnd`, but the
+/// end of the session that the stand-in leaves standing.
+fn took(body: &[u8], taken: &Mutex<Taken>) {
     let input: Value = serde_json::from_slice(body).expect("a hook is JSON");
+    let id = input["session_id"].as_str().unwrap_or_default().to_owned();
+    let mut taken = taken.lock().expect("the sessions");
     if input["hook_event_name"] == "SessionStart" {
-        let id = input["session_id"].as_str().unwrap_or_default().to_owned();
-        started.lock().expect("the sessions").push(id);
+        taken.started.push(id);
+    } else if input["hook_event_name"] == "SessionEnd" && taken.left.as_ref() != Some(&id) {
+        taken.ended.insert(id);
     }
 }
 
@@ -1375,7 +1553,7 @@ fn took(body: &[u8], started: &Mutex<Vec<String>>) {
 /// written whole in one write, on a connection that does not hold back small writes, as a real
 /// server writes: an answer in several small writes waits on Linux for the delayed acknowledgement
 /// of the first, about 40 ms a hook.
-fn serve(stream: TcpStream, mode: Mode, asked: &AtomicUsize, started: &Mutex<Vec<String>>) {
+fn serve(stream: TcpStream, mode: Mode, asked: &AtomicUsize, taken: &Mutex<Taken>) {
     stream.set_nodelay(true).expect("no delay");
     let stream = Arc::new(stream);
     let mut answers = BufReader::new(ReadHalf(Arc::clone(&stream)));
@@ -1409,13 +1587,42 @@ fn serve(stream: TcpStream, mode: Mode, asked: &AtomicUsize, started: &Mutex<Vec
             if mode == Mode::Busy {
                 ("503 Service Unavailable", "{}".to_owned())
             } else {
-                took(&body, started);
+                took(&body, taken);
                 ("200 OK", "{}".to_owned())
             }
+        } else if target.starts_with(STANDING) {
+            let mut taken = taken.lock().expect("the sessions");
+            let stood: BTreeSet<&String> = taken
+                .started
+                .iter()
+                .filter(|id| !taken.ended.contains(*id))
+                .collect();
+            let from = target
+                .split_once("&next=s.")
+                .and_then(|(_, at)| at.parse::<usize>().ok())
+                .unwrap_or(0);
+            let after = from + STAND_IN_PAGE;
+            let items: Vec<Value> = stood
+                .iter()
+                .skip(from)
+                .take(STAND_IN_PAGE)
+                .map(|id| serde_json::json!({ "session": { "harness_id": id, "end": null }, "state": "running" }))
+                .collect();
+            let next = match taken.paging {
+                Paging::Placed => (after < stood.len()).then(|| format!("s.{after}")),
+                Paging::Repeated => Some(format!("s.{STAND_IN_PAGE}")),
+                Paging::Endless => Some(format!("s.{after}")),
+            };
+            taken.pages += 1;
+            (
+                "200 OK",
+                serde_json::json!({ "items": items, "next": next }).to_string(),
+            )
         } else if target.starts_with("/v1/events") {
-            let items: Vec<Value> = started
+            let items: Vec<Value> = taken
                 .lock()
                 .expect("the sessions")
+                .started
                 .iter()
                 .map(|id| {
                     serde_json::json!({ "event": { "kind": "session.started", "data": { "harness_id": id } } })
@@ -1459,7 +1666,7 @@ const MEASURED_FIRST: &[&str] = &[
 fn a_week_is_measured_before_a_route_is_asked_and_a_route_that_gives_no_answer_fails_it() {
     let stand_in = StandIn::start(Mode::Slow);
     let mut printed = Vec::new();
-    let failures = judged(&stand_in, Week::at(1), 2 * DAY, 3, &mut |measure| {
+    let failures = judged(&stand_in, played_week(1), 2 * DAY, 3, &mut |measure| {
         printed.push((measure.measure.clone(), stand_in.asked()));
     });
     for name in MEASURED_FIRST {
@@ -1499,7 +1706,7 @@ fn a_week_is_measured_before_a_route_is_asked_and_a_route_that_gives_no_answer_f
     );
     // A stand-in whose routes answer passes.
     let answering = StandIn::start(Mode::Answering);
-    let failures = judged(&answering, Week::at(1), 2 * DAY, 3, &mut |_| {});
+    let failures = judged(&answering, played_week(1), 2 * DAY, 3, &mut |_| {});
     assert!(failures.is_empty(), "{failures:?}");
     assert_eq!(
         answering.asked(),
@@ -1511,7 +1718,7 @@ fn a_week_is_measured_before_a_route_is_asked_and_a_route_that_gives_no_answer_f
 #[test]
 fn the_rate_of_a_day_counts_its_hooks_over_its_posting_alone() {
     let stand_in = StandIn::start(Mode::Answering);
-    let week = Week::at(1);
+    let week = played_week(1);
     let mut rates = Vec::new();
     let played = play(&stand_in, week, 2 * DAY, &mut |measure| {
         if measure.measure.starts_with("hooks.per_second.day") {
@@ -1572,7 +1779,7 @@ const BUSY_STEPS: u32 = 6;
 #[test]
 fn a_daemon_that_answers_every_hook_503_fails_the_week_though_its_drain_takes_them_all() {
     let busy = StandIn::start(Mode::Busy);
-    let failures = judged(&busy, Week::at(1), BUSY_STEPS, 1, &mut |_| {});
+    let failures = judged(&busy, played_week(1), BUSY_STEPS, 1, &mut |_| {});
     assert!(
         failures.iter().any(|failure| failure
             .starts_with("the daemon answers no more than one hook in 10 with 503: it answered")),
@@ -1757,5 +1964,181 @@ fn a_leak_beside_the_record_of_the_takes_fails_the_week() {
     assert!(
         judged(&lower, &table, second / 5 + MEBIBYTE).is_err(),
         "a record read low on the second day hides no leak"
+    );
+}
+
+/// The sessions of [`CRASH`] that `week` has played by the end of each of its days: the sessions
+/// that end in nothing, which stand from then to the end of the week.
+fn crashed_by_day(week: Week) -> Vec<u64> {
+    let mut by = 0;
+    (0..STEPS / DAY)
+        .map(|day| {
+            by += (day * DAY..(day + 1) * DAY)
+                .map(|step| {
+                    week.sessions(step)
+                        .iter()
+                        .filter(|(_, case)| *case == CRASH)
+                        .count() as u64
+                })
+                .sum::<u64>();
+            by
+        })
+        .collect()
+}
+
+/// The resident memory beside the sessions of the crash case in the weeks of the tests of that
+/// case: about what the daemon held on the second day of the week at the scale of the night.
+const CRASH_REST: u64 = 600 * 1024 * 1024;
+
+/// A week of the tests of the crash case whose resident memory at the end of each day is
+/// [`CRASH_REST`] and `bytes` for each session of the case that stands then, `crashed`.
+fn crash_week(crashed: &[u64], bytes: u64) -> Vec<Usage> {
+    crashed
+        .iter()
+        .map(|stand| Usage {
+            resident: CRASH_REST + stand * bytes,
+            handles: 100,
+        })
+        .collect()
+}
+
+/// The week that the soak plays holds every session of the crash case of the week from its first
+/// day, so those sessions lie in the second day, from which the rule of a leak judges, and grow
+/// nothing after it: a week whose memory is theirs and a level rest is level however much each of
+/// them holds, here a mebibyte a session, more than the rest together.
+#[test]
+fn a_week_whose_crash_sessions_stand_from_the_first_day_gives_no_leak() {
+    let every: u64 = crashed_by_day(Week::at(week::NIGHT))
+        .last()
+        .copied()
+        .unwrap_or_default();
+    let crashed = crashed_by_day(played_week(week::NIGHT));
+    assert!(every > 0, "the week plays the crash case");
+    assert_eq!(
+        crashed,
+        vec![every; crashed.len()],
+        "every session of the crash case of the week stands from the first day"
+    );
+    let days = crash_week(&crashed, 1024 * 1024);
+    assert!(days[1].resident > 2 * CRASH_REST, "{days:?}");
+    assert_eq!(usage::level(&days, HANDLE_SLACK), Ok(()), "{days:?}");
+}
+
+/// The crash case played on every day grows the memory from the second day to the last by the
+/// sessions of five days, which the rule of a leak counts against a fifth of the second day: with
+/// a level rest of [`CRASH_REST`], it fails where a session of the case holds more than that rest
+/// over five times the sessions of the last day less six times those of the second, and passes
+/// below. At the scale of the night a session of the case held some 44 KB of live memory, about
+/// half that bound, and the resident memory of the night grew by more than a fifth with them, the
+/// rest of its growth beside them. The week that the soak plays is level at ten times the bound.
+#[test]
+fn the_crash_case_played_on_every_day_fails_the_rule_of_a_leak() {
+    let crashed = crashed_by_day(Week::at(week::NIGHT));
+    let (second, last) = (crashed[1], crashed[crashed.len() - 1]);
+    assert!(
+        last > 3 * second,
+        "the sessions of the case stand more each day: {crashed:?}"
+    );
+    let bound = CRASH_REST / (5 * last - 6 * second);
+    let over = crash_week(&crashed, bound + 1024);
+    assert!(
+        usage::level(&over, HANDLE_SLACK).is_err(),
+        "a crash case of {} bytes a session played every day fails the rule: {over:?}",
+        bound + 1024
+    );
+    let under = crash_week(&crashed, bound - 1024);
+    assert_eq!(usage::level(&under, HANDLE_SLACK), Ok(()), "{under:?}");
+    let first = crash_week(&crashed_by_day(played_week(week::NIGHT)), 10 * bound);
+    assert_eq!(usage::level(&first, HANDLE_SLACK), Ok(()), "{first:?}");
+}
+
+/// The sessions that stand at the end of a play are those of the crash case and no others: a
+/// stand-in that leaves standing a session of another case, one that ended, fails the week by them
+/// alone, and names that session; a crash session that does not stand fails it too; and so do as
+/// many sessions as the case played, where they are not its sessions, naming each side.
+#[test]
+fn a_session_of_another_case_left_standing_fails_the_end_check() {
+    let week = played_week(1);
+    let left = Probe::of(week)
+        .into_iter()
+        .next()
+        .expect("the first day holds a session that ends")
+        .id;
+    let leaving = StandIn::leaving(Mode::Answering, Some(left.clone()));
+    let failures = judged(&leaving, week, DAY, 1, &mut |_| {});
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+        failures[0].starts_with("the sessions that stand at the end are the ")
+            && failures[0].contains(&format!("of the case {}", CRASH.name()))
+            && failures[0].contains(&format!("1 of another case stand, the first: [{left:?}]"))
+            && failures[0].contains("0 of the case do not"),
+        "{failures:?}"
+    );
+    let crashed: BTreeSet<String> = ["week-7-0", "week-45-0"].map(str::to_owned).into();
+    assert_eq!(stands_as_crashed(&crashed, &crashed), None);
+    let one: BTreeSet<String> = ["week-7-0"].map(str::to_owned).into();
+    let failure = stands_as_crashed(&crashed, &one).expect("a crash session that does not stand");
+    assert!(
+        failure.contains("0 of another case stand")
+            && failure.contains("1 of the case do not, the first: [\"week-45-0\"]"),
+        "{failure}"
+    );
+    let other: BTreeSet<String> = ["week-7-0", "week-9-0"].map(str::to_owned).into();
+    assert_eq!(other.len(), crashed.len());
+    let failure = stands_as_crashed(&crashed, &other).expect("as many sessions, but not the same");
+    assert!(
+        failure.contains("1 of another case stand, the first: [\"week-9-0\"]")
+            && failure.contains("1 of the case do not, the first: [\"week-45-0\"]"),
+        "{failure}"
+    );
+}
+
+/// A stand-in with these sessions started, none ended, whose pages of the sessions that stand
+/// give their `next` as `paging` says.
+fn paged_stand_in(ids: &[String], paging: Paging) -> StandIn {
+    let stand_in = StandIn::start(Mode::Answering);
+    let mut taken = stand_in.taken.lock().expect("the sessions");
+    taken.started.extend(ids.iter().cloned());
+    taken.paging = paging;
+    drop(taken);
+    stand_in
+}
+
+/// The sessions that stand are read over every page that the list gives, and a list whose `next`
+/// comes again, or whose pages run past what the sessions of the play can fill, is an error and
+/// not a reading without end.
+#[test]
+fn the_sessions_that_stand_are_read_over_every_page_and_the_pages_are_bounded() {
+    let ids: Vec<String> = (0..3 * STAND_IN_PAGE + 1)
+        .map(|n| format!("week-7-{n}"))
+        .collect();
+    let all: BTreeSet<String> = ids.iter().cloned().collect();
+    let placed = paged_stand_in(&ids, Paging::Placed);
+    assert_eq!(standing(&placed, ids.len()), Ok(all));
+    assert_eq!(
+        placed.taken.lock().expect("the sessions").pages,
+        4,
+        "a page of {STAND_IN_PAGE} at a time"
+    );
+    let repeated = paged_stand_in(&ids, Paging::Repeated);
+    let failure = standing(&repeated, ids.len()).expect_err("a next that comes again");
+    assert!(
+        failure.contains("names the next \"s.4\" again"),
+        "{failure}"
+    );
+    assert_eq!(repeated.taken.lock().expect("the sessions").pages, 2);
+    let endless = paged_stand_in(&ids, Paging::Endless);
+    let failure = standing(&endless, ids.len()).expect_err("pages without end");
+    assert!(
+        failure.contains(&format!(
+            "the pages do not end within {}, more than the {} sessions of the play fill",
+            ids.len() + 1,
+            ids.len()
+        )),
+        "{failure}"
+    );
+    assert_eq!(
+        endless.taken.lock().expect("the sessions").pages,
+        ids.len() + 1
     );
 }
