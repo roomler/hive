@@ -217,16 +217,19 @@ jobs:
     # The one job of macOS builds and tests the whole workspace in one shard. In two of three tries
     # of the change of the analyser of block B20 its build took 26 and 22 minutes, where it took 10
     # to 11 otherwise, and a limit of 30 minutes left no time for the tests. Until the cause is
-    # found, the job of macOS has 60 minutes, which still stops a run that hangs. A shard of Linux
-    # or Windows has 45: the first shard of Windows runs half the tests and then the examples in
-    # the documentation, and took 24 to 29 minutes in the runs of 2026-12-19. In four runs of the
-    # merge queue it passed every test and was then stopped at 30 minutes in the step of the
-    # examples. Running the examples in a job of their own is the cure at the root, and is a later
-    # change. A limit of 45 minutes still stops a run that hangs. In the merge queue the last shard
-    # of Linux and Windows also builds and runs the tests of the start at logon. That shard took 17
-    # minutes, and the tests about five and a half more on Windows in a try, well inside 45, so it
-    # needs no limit of its own.
-    timeout-minutes: ${{ matrix.system == 'macos-arm64' && 60 || 45 }}
+    # found, the job of macOS has 60 minutes, which still stops a run that hangs. It runs the
+    # examples in the documentation after its tests, and took 34.6 to 50.2 minutes in the 30 runs
+    # of the merge queue of 2026-12-21. On Linux and Windows the examples run in the job `doctest`,
+    # so a shard runs its tests alone. In those 30 runs the tests of a shard of Windows rose through
+    # the day from 23 to 38 minutes. The first shard then ran the examples, and the last shard runs
+    # the tests of the start at logon, which took 4.5 to 7.8 minutes, so that job is its tests and 7
+    # to 10 minutes more, about 47 at the worst. Each shard had 45 minutes, and each was stopped
+    # there once: the first in the step of the examples, the last in the step of the start at logon
+    # after 37.4 minutes of tests. A shard of Windows has 60, as macOS does, which leaves 13
+    # minutes, over a quarter of the worst job, to spare and still stops a run that hangs. A job of
+    # a shard of Linux, the tests of the start at logon included, took 13 to 28 minutes in those
+    # runs and has 45.
+    timeout-minutes: ${{ startsWith(matrix.system, 'linux') && 45 || 60 }}
     steps:
       - name: Check out the change
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -290,8 +293,10 @@ jobs:
         run: |
           read -r -a flags <<<"$FLAGS"
           just cover "$SHARD" "$SHARDS" "${flags[@]}"
-      - name: The examples in the documentation
-        if: matrix.shard == 1 && steps.crates.outputs.doc != ''
+      # A run has one job on macOS, so the examples run there in this one, and on Linux and Windows
+      # in the job `doctest`.
+      - name: The examples in the documentation, on macOS
+        if: matrix.system == 'macos-arm64' && steps.crates.outputs.doc != ''
         env:
           FLAGS: ${{ steps.crates.outputs.doc }}
         run: |
@@ -382,6 +387,67 @@ jobs:
             echo "This commit has no test target setup, so its tests of the start at logon do not run."
           fi
 
+  # The examples in the documentation of the crates, which nextest does not run, on each system of
+  # the test job but macOS, for the crates whose tests run. A run has one job on macOS, so the test
+  # job runs them there. They are built plainly, without coverage, so this job keeps a build of its
+  # own. In the runs of the merge queue of 2026-12-21, after the tests of the first shard and from
+  # a kept build, they took 4 to 8 minutes on Windows and 2 to 4 on Linux. In two runs of the
+  # change that made this job, with no build kept for it yet and every crate chosen, the job took
+  # 8 and 11 minutes on Windows and under 6 on Linux. It has 25, over twice its longest time, which
+  # still stops a run that hangs.
+  doctest:
+    name: examples (${{ matrix.system }})
+    needs: scope
+    if: needs.scope.outputs.rust != 'none'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON('[{"system":"linux-x86_64","runner":"ubuntu-24.04"},{"system":"linux-aarch64","runner":"ubuntu-24.04-arm"},{"system":"windows-x86_64","runner":"windows-2025"}]') }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - name: Check out the change
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE }}
+      - name: Install the Rust toolchain that rust-toolchain.toml names
+        run: rustup toolchain install
+      - name: Install just
+        if: runner.os != 'Windows'
+        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        with:
+          tool: just@1.59.0
+      # The action unpacks the zip of just with an unzip that the Windows images lack since
+      # 20261207.335.1 (tools/ci/install-just.ps1 says more).
+      - name: Install just on Windows, from its release
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tools/ci/install-just.ps1
+      - name: Keep what was built between runs
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: ${{ needs.scope.outputs.kept }}
+          shared-key: doctest-${{ matrix.system }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Choose the crates, those the change touches and those that depend on them
+        id: crates
+        env:
+          RUST: ${{ needs.scope.outputs.rust }}
+        run: node tools/ci/crates.mjs "$RUST"
+      # The flags are words for cargo, so they are read into a list of words. Where no chosen crate
+      # has a library, there is no example to run, and the step is passed over.
+      - name: The examples in the documentation
+        if: steps.crates.outputs.doc != ''
+        env:
+          FLAGS: ${{ steps.crates.outputs.doc }}
+        run: |
+          read -r -a flags <<<"$FLAGS"
+          just doctest "${flags[@]}"
+
   coverage:
     name: coverage
     needs: [scope, test]
@@ -418,8 +484,8 @@ jobs:
 
   # The web UI and its flows in a browser, Chromium, on Linux and Windows. On macOS, where the run
   # has macOS, the job `test` checks them. The engine goes into a folder of the runner outside the
-  # checkout, and the mock of the API that the flows run against is built anew: only `test` keeps a
-  # build between runs.
+  # checkout, and the mock of the API that the flows run against is built anew: only `lint`, `test`
+  # and `doctest` keep a build between runs.
   ui:
     name: web UI (${{ matrix.system }})
     needs: scope
@@ -466,7 +532,7 @@ jobs:
   checks:
     name: checks
     if: always()
-    needs: [scope, lint, plan, test, coverage, ui]
+    needs: [scope, lint, plan, test, doctest, coverage, ui]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
