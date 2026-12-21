@@ -13,12 +13,13 @@
 //!
 //! The lists leave out what the runner and the build of the check write while it runs, which is no
 //! part of the user's state that setup touches: the folders of the runner's work, its temporary
-//! folder, its tools, its own install in the user's folder (`actions-runner`), the folder of
-//! temporary files, `.cargo` and `.rustup` of the user; on Windows the files of the user's part of
-//! the registry in the user's folder, whose state the list of `HKCU\Environment` holds, and the
-//! store of the notifications of the shell and the cache of the web views of the system; on macOS
-//! each folder of `~/Library` but `LaunchAgents`, and the library of Photos, which the services of
-//! the system write while the check runs.
+//! folder, its tools, the folder `actions-runner` of the user, and each other install of the runner
+//! at most three levels below the user's folder, which its program or its log of diagnostics shows
+//! under any name (`extracted`); the folder of temporary files, `.cargo` and `.rustup` of the user;
+//! on Windows the files of the user's part of the registry in the user's folder, whose state the
+//! list of `HKCU\Environment` holds, and the store of the notifications of the shell and the cache
+//! of the web views of the system; on macOS each folder of `~/Library` but `LaunchAgents`, and the
+//! library of Photos, which the services of the system write while the check runs.
 //! `HIVE_RELEASE_SKIP` names more, as a list of paths.
 //!
 //! Three things are held apart from the lists. The profile, empty before setup, is listed on its
@@ -294,8 +295,8 @@ impl Check {
         skip.push(self.profile.clone());
         skip.extend([self.user.join(".cargo"), self.user.join(".rustup")]);
         // The runner's own install, where a hosted runner keeps it in the user's folder: it writes
-        // the logs of the job into `_diag` while the check runs.
-        skip.push(self.user.join("actions-runner"));
+        // the logs of the job into `_diag` while the check runs. Each image names it as it will.
+        skip.extend(runner_installs(&self.user));
         // Windows: the store of the notifications of the shell, which the system writes at any
         // time.
         if cfg!(windows) {
@@ -470,21 +471,8 @@ impl Check {
         let home = self.home()?;
         let client = hive::cli::client::Client::find(&home)
             .map_err(|error| format!("api.json of {}: {error}", home.display()))?;
-        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, client.port()))
-            .map_err(|error| format!("the port {}: {error}", client.port()))?;
-        stream
-            .set_read_timeout(Some(ANSWER_WAIT))
-            .map_err(|error| error.to_string())?;
-        stream
-            .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-            .map_err(|error| error.to_string())?;
-        let mut answer = Vec::new();
-        stream
-            .read_to_end(&mut answer)
-            .map_err(|error| error.to_string())?;
-        let answer = String::from_utf8_lossy(&answer);
-        let status = answer.lines().next().unwrap_or_default().to_owned();
-        if !status.contains(" 200 ") || !answer.to_ascii_lowercase().contains("<html") {
+        let (status, page) = page_at(client.port())?;
+        if !status.contains(" 200 ") || !page {
             return Err(format!("GET / answered {status}"));
         }
         Ok(format!("GET / answered {status} with a page"))
@@ -513,6 +501,91 @@ impl Check {
             outcome(&self.run(&program, &["setup", "--undo", "--remove-home", "--json"])?)?;
         Ok(steps_of(&outcome))
     }
+}
+
+/// The program of the runner of the forge, below the folder of its install.
+const RUNNER_PROGRAM: [&str; 2] = ["bin", "Runner.Worker.dll"];
+
+/// The folder of the runner's logs of diagnostics, in the folder of its install.
+const RUNNER_LOGS: &str = "_diag";
+
+/// The folder of the user's in which most images keep the runner, left out whole.
+const RUNNER_FOLDER: &str = "actions-runner";
+
+/// How many levels below the user's folder an install of the runner is looked for: an image keeps
+/// one in `<folder>/cached/<version>`.
+const RUNNER_DEPTH: usize = 3;
+
+/// The folders of the runner's installs in the user's folder `user`: [`RUNNER_FOLDER`], whatever it
+/// holds, and each other folder at most [`RUNNER_DEPTH`] levels below `user` that holds the program
+/// of the runner (`bin/Runner.Worker.dll`), or its log of diagnostics, a folder `_diag` that holds
+/// a log of its worker or its listener (`Worker_*`, `Runner_*`). The runner writes there while the
+/// check runs, and setup never does.
+fn runner_installs(user: &Path) -> Vec<PathBuf> {
+    let is_install = |folder: &Path| {
+        let program = RUNNER_PROGRAM
+            .iter()
+            .fold(folder.to_owned(), |path, part| path.join(part));
+        program.is_file()
+            || fs::read_dir(folder.join(RUNNER_LOGS))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    name.starts_with("Worker_") || name.starts_with("Runner_")
+                })
+    };
+    let folders = |of: &Path| -> Vec<PathBuf> {
+        fs::read_dir(of)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect()
+    };
+    let named = user.join(RUNNER_FOLDER);
+    let mut level = folders(user);
+    level.retain(|folder| *folder != named);
+    let mut found = vec![named];
+    for depth in 1..=RUNNER_DEPTH {
+        let (installs, others): (Vec<_>, Vec<_>) =
+            level.into_iter().partition(|folder| is_install(folder));
+        found.extend(installs);
+        if depth == RUNNER_DEPTH {
+            break;
+        }
+        level = others.iter().flat_map(|folder| folders(folder)).collect();
+    }
+    found
+}
+
+/// The request of a browser at the address of the web UI, `http://127.0.0.1:<port>/`: its `Host`
+/// names the port, as the door of the daemon asks of every request.
+fn page_request(port: u16) -> String {
+    format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
+}
+
+/// `GET /` of the daemon at `port` of loopback, as a browser asks it ([`page_request`]): the
+/// status line of the answer, and whether its body holds a page of HTML.
+fn page_at(port: u16) -> Result<(String, bool), String> {
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .map_err(|error| format!("the port {port}: {error}"))?;
+    stream
+        .set_read_timeout(Some(ANSWER_WAIT))
+        .map_err(|error| error.to_string())?;
+    stream
+        .write_all(page_request(port).as_bytes())
+        .map_err(|error| error.to_string())?;
+    let mut answer = Vec::new();
+    stream
+        .read_to_end(&mut answer)
+        .map_err(|error| error.to_string())?;
+    let answer = String::from_utf8_lossy(&answer);
+    let status = answer.lines().next().unwrap_or_default().to_owned();
+    Ok((status, answer.to_ascii_lowercase().contains("<html")))
 }
 
 /// A path without the `\\?\` that Windows puts before a path that it made canonical.
@@ -756,7 +829,14 @@ fn report(archive: &Path, found: &[Found]) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, mpsc};
+
+    use hive::daemon::diagnostics::Diagnostics;
+    use hive::daemon::listen::{Config, serve, start};
+    use hive_core::clock::{SeededEntropy, SimulatedClock};
+    use hive_core::time::Timestamp;
     use hive_testkit::runner::home::Home;
+    use tokio::sync::oneshot;
 
     use super::*;
 
@@ -797,6 +877,93 @@ mod tests {
         assert!(
             left[2].starts_with("library: new ") && left[2].ends_with("hive"),
             "{left:#?}"
+        );
+    }
+
+    /// The request of the step `web` passes the door of a daemon of this build, which refuses a
+    /// `Host` that does not name its port with `403`: the answer is the page, or `404` in a build
+    /// that holds no web UI, as a plain `cargo build` holds none.
+    #[test]
+    fn the_page_is_asked_with_the_host_that_the_door_of_the_daemon_admits() {
+        let home = Home::new("release-install-web").expect("a folder of the test");
+        let at = Timestamp::from_unix_millis(1_797_890_000_000).expect("a time");
+        let started = start(
+            &Config {
+                home: home.folder().to_owned(),
+                until_stdin_ends: false,
+                detached: false,
+                dev: None,
+            },
+            Arc::new(SimulatedClock::new(at)),
+            Arc::new(SeededEntropy::new(7)),
+            Diagnostics::new().0,
+        )
+        .unwrap_or_else(|why| panic!("the daemon of the test starts: {why}"));
+        let port = started.port;
+        let (stop, stops) = oneshot::channel::<()>();
+        let (ended, end) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = ended.send(serve(started, async move {
+                let _ = stops.await;
+            }));
+        });
+        let asked = page_at(port);
+        let _ = stop.send(());
+        end.recv_timeout(ANSWER_WAIT)
+            .expect("the daemon of the test stops")
+            .expect("the daemon of the test served well");
+        let (status, page) = asked.expect("the daemon answers");
+        assert!(
+            (status.contains(" 200 ") && page) || status.contains(" 404 "),
+            "GET / answered {status}"
+        );
+        assert!(page_request(port).contains(&format!("\r\nHost: 127.0.0.1:{port}\r\n")));
+    }
+
+    #[test]
+    fn the_installs_of_the_runner_are_found_by_its_program_or_its_logs() {
+        let home = Home::new("release-install-runner").expect("a folder of the test");
+        let user = home.folder().join("user");
+        let made = |path: &Path| {
+            fs::create_dir_all(path.parent().expect("a folder")).expect("a folder");
+            fs::write(path, b"x").expect("a file");
+        };
+        made(&user.join("extracted").join("bin").join("Runner.Worker.dll"));
+        made(&user.join("listener").join("_diag").join("Runner_1.log"));
+        made(
+            &user
+                .join("runners")
+                .join("2.0")
+                .join("_diag")
+                .join("Worker_1.log"),
+        );
+        // The layout of an image, under its own name, which is left out whole, and under another.
+        for folder in ["actions-runner", "runner"] {
+            let version = user.join(folder).join("cached").join("2.338.2");
+            made(&version.join("_diag").join("Worker_1.log"));
+        }
+        let deeper = user.join("a").join("b").join("c").join("d");
+        made(&deeper.join("_diag").join("Worker_1.log"));
+        made(&user.join("notes").join("_diag").join("other.log"));
+        made(&user.join("work").join("bin").join("Runner.Listener.dll"));
+        made(&user.join("Runner.Worker.dll"));
+        let mut found = runner_installs(&user);
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                user.join("actions-runner"),
+                user.join("extracted"),
+                user.join("listener"),
+                user.join("runner").join("cached").join("2.338.2"),
+                user.join("runners").join("2.0"),
+            ]
+        );
+        let nobody = home.folder().join("nobody");
+        assert_eq!(
+            runner_installs(&nobody),
+            [nobody.join("actions-runner")],
+            "the folder of the runner is left out by its name alone"
         );
     }
 
