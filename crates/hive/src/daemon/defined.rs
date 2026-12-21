@@ -25,7 +25,10 @@
 //! - the folders that declare a project, by which the ingest files the run of a session that the
 //!   person started by hand ([`Declared`], block B09's `Declarations`), with the definitions of the
 //!   same snapshot that stand for a run of each project ([`Definitions`]), by which the ingest
-//!   records what defined each run that it opens.
+//!   records what defined each run that it opens;
+//! - the rules of the file `rules.toml` of the home, or why that file gives none
+//!   (`crate::rules::file`), from which the start makes the list of rules in force before it makes
+//!   the hub (`crate::rules::daemon`).
 //!
 //! # The scan
 //!
@@ -33,7 +36,8 @@
 //! daemon that the registry names for its next scan ([`Watching::due_in`]), on the timer of the
 //! daemon (`sources::Deadline`), and scans every root at the time of the clock on a thread that
 //! may block ([`Watching::scan`]). Where a definition, a problem or a root changed, the hub takes
-//! what the snapshot that then stands defines (`Hub::define`). The task ends with the serving,
+//! what the snapshot that then stands defines (`Hub::define`), and the rules take their file again,
+//! which changes the list in force only where that file changed. The task ends with the serving,
 //! before the parts stop. A clock that a correction moved back holds no scan back for longer than
 //! the interval of the scans (`hive_registry::version::SCAN_EVERY_MS`).
 //!
@@ -115,6 +119,8 @@ use hive_store::ingest::places::Resolve;
 
 use super::hub::{Checkouts, first_world, unfiled};
 use super::router::Policies;
+use crate::rules::file::{self as rules_file, Unread};
+use crate::rules::making::Definitions as RuleDefinitions;
 
 /// What the files of the person define for the hub at one time (the module doc).
 #[derive(Clone)]
@@ -128,15 +134,18 @@ pub struct Defined {
     pub declarations: Arc<dyn Declarations>,
     /// The policies by which the writer of shadow mode decides ([`Policied`]).
     pub policies: Arc<dyn Policies>,
+    /// The definitions of the list of rules, or why the file of rules gives none.
+    pub rules: Result<RuleDefinitions, Unread>,
 }
 
 impl Defined {
-    /// What `snapshot` defines for the home `ids`, its folders resolved and spelled on `places`,
-    /// the file system of the node of the home, for the person whose folder is `person`, below
-    /// which the accounts file names a folder by `~`.
+    /// What `snapshot` defines for the home `ids` in the folder `folder`, its folders resolved and
+    /// spelled on `places`, the file system of the node of the home, for the person whose folder is
+    /// `person`, below which the accounts file names a folder by `~`.
     pub fn of(
         snapshot: &Arc<Snapshot>,
         ids: Home,
+        folder: &Path,
         places: &dyn Resolve,
         person: Option<&Path>,
     ) -> Self {
@@ -175,6 +184,7 @@ impl Defined {
             prices: list.map(|list| list.table),
             declarations: Arc::new(Declared::of(snapshot, ids.node, places)),
             policies: Arc::new(Policied::of(snapshot, places)),
+            rules: rules_file::of_snapshot(snapshot, folder),
         }
     }
 }
@@ -468,6 +478,7 @@ impl Watching {
         Defined::of(
             &self.current(),
             self.ids,
+            &self.home,
             self.places.as_ref(),
             self.person.as_deref(),
         )
@@ -549,6 +560,7 @@ impl Watching {
             Defined::of(
                 &snapshot,
                 self.ids,
+                &self.home,
                 self.places.as_ref(),
                 self.person.as_deref(),
             ),

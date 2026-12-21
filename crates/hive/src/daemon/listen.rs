@@ -19,7 +19,9 @@
 //!    not stop cleanly, and the events read again for a build that reads other kinds. A store that
 //!    another program writes ends the start with an error that names its file. It loads the
 //!    registry of the definition files over the home (`defined.rs`), and says how many problems
-//!    the files have where they have any. The hub is built over the store with what the files
+//!    the files have where they have any. It makes the list of rules in force from the file of
+//!    rules, publishes its table for the shim, and says why where it refuses that file
+//!    (`crate::rules::start`). The hub is built over the store with what the files
 //!    define, and its projections follow the log from its beginning. A fold of the log into them
 //!    that fails, as where a read of the store fails, is asked for again, `FOLDS` folds at most
 //!    a tenth of a second apart, and where none passes the start ends with the error of the last,
@@ -473,6 +475,9 @@ use super::starting::{Starting, Step};
 use super::taken::Taken;
 use super::telemetry::{GIVES_WAY_MOST, TELEMETRY_MOST};
 use super::ui;
+use crate::rules::daemon::Rules;
+use crate::rules::file::Unread;
+use crate::rules::making::{Definitions, HomeProfiles};
 use crate::scheduler::{self, NotJoined, Seams};
 
 mod front;
@@ -743,8 +748,8 @@ fn start_from(
         diagnostics.say(line);
     }
     // What the files of the home define, before the hub is made (the module doc, The start).
-    let (beside, watching) = match beside {
-        Some(beside) => (beside, None),
+    let (beside, watching, file_of_rules) = match beside {
+        Some(beside) => (beside, None, None),
         None => {
             let watching = Watching::load(
                 &config.home,
@@ -765,7 +770,7 @@ fn start_from(
                 policies: Some(defined.policies),
                 ..Given::default()
             };
-            (given, Some(watching))
+            (given, Some(watching), Some(defined.rules))
         }
     };
     // From here on a start that fails closes its store as a stop does.
@@ -831,7 +836,14 @@ fn start_from(
         },
         OPENS_AFTER,
     )?;
+    // The daemon takes the person's answers where its door says that the setting steer is on, and
+    // the list of rules then keeps them the person's (`crate::rules::order`).
+    let rules = match file_of_rules {
+        Some(read) => Some(rules_kept(&config.home, read, door.steer, &diagnostics)?),
+        None => beside.rules.clone(),
+    };
     let given = Given {
+        rules,
         token: Some(token.clone()),
         dev: config.dev.clone(),
         hook_keys: Some(hook_keys),
@@ -946,6 +958,24 @@ fn start_from(
         token,
         watching,
     })
+}
+
+/// The rules that the daemon keeps, their list in force made of `read`, what the registry read of
+/// the file of rules at the start of the daemon of `home`, and its table published for the shim
+/// (`crate::rules::daemon`). `takes_answers` says whether the daemon takes the person's answers to
+/// the items of the inbox. What came of it is said.
+fn rules_kept(
+    home: &Path,
+    read: Result<Definitions, Unread>,
+    takes_answers: bool,
+    diagnostics: &Diagnostics,
+) -> io::Result<Arc<Rules>> {
+    let profiles = Arc::new(HomeProfiles(home.to_owned()));
+    let (rules, said) = Rules::start(home, read, profiles, takes_answers)?;
+    for line in said {
+        diagnostics.say(line);
+    }
+    Ok(Arc::new(rules))
 }
 
 /// Asks the hub of a start for folds of the log into its projections while they fail, [`FOLDS`]
@@ -1188,13 +1218,14 @@ pub fn serve_within(
     // The record of the hooks taken, which the stop closes before it lets go of the lock, the end
     // of the live streams and the jobs in flight, which the stop sends without the lock of the hub,
     // and the door of the stop, which judges and answers a stop asked through it without that lock.
-    let (takes, ending, flight, door_of_the_stop) = {
+    let (takes, ending, flight, door_of_the_stop, rules) = {
         let hub = hub.lock().unwrap_or_else(PoisonError::into_inner);
         (
             hub.takes(),
             hub.ending(),
             hub.flight(),
             hub.door_of_the_stop(),
+            hub.rules(),
         )
     };
     let mut parts = match started_parts(&home, &diagnostics, port, &hub, bounds.grace) {
@@ -1267,6 +1298,7 @@ pub fn serve_within(
             if let Some(watching) = watching {
                 runtime.spawn(scan_on_the_clock(
                     watching,
+                    rules,
                     Arc::clone(&hub),
                     diagnostics.clone(),
                 ));
@@ -2643,29 +2675,56 @@ async fn asked(hub: Arc<Mutex<Hub<SqliteStore>>>, firing: Outside, seams: Arc<dy
 /// The scans of the definition files: when the registry names its next scan, by the clock of the
 /// daemon, the files are scanned on a thread that may block, and where anything changed the hub
 /// takes what they define now, and the daemon says how many files changed (the module doc, The
-/// serving). It runs until the runtime of the serving ends; a scan that panicked ends it, and the
+/// serving). `rules` take their file again on the same thread, with no lock of the hub held, as
+/// they write their table, and what they say of it is said ([`scanned`]). It runs until the runtime
+/// of the serving ends; a scan that panicked ends it, and the
 /// panic is said as every panic is.
 async fn scan_on_the_clock(
     mut watching: Watching,
+    rules: Option<Arc<Rules>>,
     hub: Arc<Mutex<Hub<SqliteStore>>>,
     diagnostics: Diagnostics,
 ) {
     loop {
         Deadline::after(watching.due_in()).await;
-        let Ok((back, changed)) = tokio::task::spawn_blocking(move || {
-            let changed = watching.scan();
-            (watching, changed)
+        let rules = rules.clone();
+        let Ok((back, defined, said)) = tokio::task::spawn_blocking(move || {
+            let (defined, said) = scanned(watching.scan(), rules.as_deref());
+            (watching, defined, said)
         })
         .await
         else {
             return;
         };
         watching = back;
-        if let Some((defined, line)) = changed {
+        for line in said {
             diagnostics.say(line);
+        }
+        if let Some(defined) = defined {
             take_defined(&hub, defined).await;
         }
     }
+}
+
+/// What a scan changed of the definition files, with the lines to say of it, once `rules` took
+/// its file of rules. A scan that changed nothing has the rules publish the table of their list
+/// again where it was not written, since the fault that kept it from the disk passes without a
+/// change of a file.
+fn scanned(
+    changed: Option<(Defined, String)>,
+    rules: Option<&Rules>,
+) -> (Option<Defined>, Vec<String>) {
+    let Some((defined, line)) = changed else {
+        return (
+            None,
+            rules.and_then(Rules::publish_again).into_iter().collect(),
+        );
+    };
+    let mut said = vec![line];
+    if let Some(rules) = rules {
+        said.extend(rules.take(defined.rules.clone()));
+    }
+    (Some(defined), said)
 }
 
 /// The line that says what a drain did, `None` where the spool held nothing.
@@ -4615,6 +4674,7 @@ mod tests {
             home: None,
             sanitizer: None,
             starting: None,
+            rules: None,
         };
         (Arc::new(Mutex::new(Hub::with(parts, given))), token)
     }
@@ -4999,6 +5059,7 @@ mod tests {
                 prices: Some(hive_testkit::runner::bench::prices(Timestamp::MIN)),
                 declarations: Arc::new(hive_store::ingest::attribute::NoDeclarations),
                 policies: Arc::new(crate::daemon::router::NoPolicies),
+                rules: Ok(Definitions::default()),
             },
         ));
         let after = handled(&hub, &token, "/v1/sessions");

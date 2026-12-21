@@ -915,3 +915,147 @@ fn a_session_below_a_checkout_is_decided_in_shadow_by_the_router_file_of_the_che
     );
     serving.stop();
 }
+
+/// A file of one rule, `name`, that refuses the call of a tool and closes its point while the
+/// daemon does not answer.
+fn a_rule(name: &str) -> String {
+    format!(
+        "[[rule]]\nname = \"{name}\"\nat = [\"tool.before_call\"]\ndo = \"deny\"\nreason = \"a reason of the test\"\nunreachable = \"closed\"\n"
+    )
+}
+
+impl Serving {
+    /// The names of the rules of the list in force, in their order.
+    fn in_force(&self) -> Vec<String> {
+        let rules = self
+            .hub
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .rules()
+            .expect("the daemon keeps the rules of its home");
+        let list = rules.asker().in_force();
+        list.rules()
+            .map(|(rule, _)| rule.name().as_str().to_owned())
+            .collect()
+    }
+
+    /// The names of the rules of the table that the home holds for the shim, in their order.
+    fn published(&self) -> Vec<String> {
+        hive::rules::table::read(self.home.folder())
+            .expect("the daemon published the table of its rules")
+            .rules
+            .iter()
+            .map(|row| row.name.as_str().to_owned())
+            .collect()
+    }
+}
+
+/// The start puts the list of the home's file of rules in force and publishes its table before it
+/// serves, and a home without that file has a list of no rule. A scan that finds the file changed
+/// puts its new list in force and publishes that one, while the daemon serves.
+#[test]
+fn the_rules_of_the_home_are_in_force_from_the_start_and_a_scan_takes_their_file_again() {
+    let serving = Serving::start(Home::new("registry-rules").expect("a home of the test"));
+    assert_eq!(serving.in_force(), Vec::<String>::new(), "no file, no rule");
+    assert_eq!(serving.published(), Vec::<String>::new());
+    write(
+        serving.home.folder(),
+        "rules.toml",
+        &a_rule("no-force-push"),
+    );
+    serving.past_the_next_scan();
+    let bound = Deadline::after(WAIT);
+    while serving.published().is_empty() && !bound.passed() {
+        pause(Duration::from_millis(20));
+    }
+    assert_eq!(serving.published(), ["no-force-push"], "taken by the scan");
+    assert_eq!(serving.in_force(), ["no-force-push"]);
+    let serving = serving.restarted();
+    assert_eq!(serving.in_force(), ["no-force-push"], "taken by the start");
+    assert_eq!(serving.published(), ["no-force-push"]);
+    serving.stop();
+}
+
+/// A start whose file of rules is refused serves all the same: the list in force holds what the
+/// rules of the file would decide, the table says so to the shim, and the daemon says why. A scan
+/// that finds the file mended puts its list in force, and one that finds it refused again leaves
+/// that list and says that the file has a problem.
+#[test]
+fn a_refused_file_of_rules_is_said_and_held_until_a_scan_finds_it_mended() {
+    let home = Home::new("registry-refused").expect("a home of the test");
+    // An agent on a point that every request passes.
+    let refused = "[[rule]]\nname = \"look\"\nat = [\"tool.before_call\"]\ndo = \"template\"\ntemplate = \"look\"\nruns = \"agent\"\nlimit = \"30m\"\n";
+    write(home.folder(), "rules.toml", refused);
+    let serving = Serving::start(home);
+    let said = serving
+        .said
+        .line_with("the file of rules is refused at the start of the daemon");
+    assert!(said.contains("is held and asked of the person"), "{said}");
+    serving
+        .said
+        .line_with("an agent stands only on a point of minutes");
+    assert_eq!(serving.in_force(), [hive::rules::start::HELD]);
+    assert_eq!(serving.published(), [hive::rules::start::HELD]);
+    assert_eq!(serving.get("/v1/projects").0, 200, "the daemon serves");
+    write(
+        serving.home.folder(),
+        "rules.toml",
+        &a_rule("no-force-push"),
+    );
+    serving.past_the_next_scan();
+    let bound = Deadline::after(WAIT);
+    while serving.published() != ["no-force-push"] && !bound.passed() {
+        pause(Duration::from_millis(20));
+    }
+    assert_eq!(serving.in_force(), ["no-force-push"], "the mended file");
+    write(serving.home.folder(), "rules.toml", refused);
+    serving.past_the_next_scan();
+    serving.said.line_with(
+        "each run that starts from now on takes them; hive daemon: the definition files have 1 problem",
+    );
+    assert_eq!(serving.in_force(), ["no-force-push"], "the list stays");
+    assert_eq!(serving.published(), ["no-force-push"]);
+    serving.stop();
+}
+
+/// A start that cannot write the table of its rules serves and says so, and a scan that finds no
+/// file changed writes it once it can, so that the shim closes the points of the list again
+/// without a restart or an edit of the file.
+#[test]
+fn a_table_of_rules_that_the_start_could_not_write_is_written_by_a_later_scan() {
+    let home = Home::new("registry-unwritten").expect("a home of the test");
+    write(home.folder(), "rules.toml", &a_rule("no-force-push"));
+    // A file where the folder of the table would stand, so that the table cannot be written.
+    let blocked = home.folder().join(hive::rules::table::FOLDER);
+    std::fs::write(&blocked, b"not a folder").expect("the file of the test");
+    let serving = Serving::start(home);
+    serving
+        .said
+        .line_with("the table of the rules in force was not written");
+    assert_eq!(serving.in_force(), ["no-force-push"], "the daemon answers");
+    std::fs::remove_file(&blocked).expect("the file of the test goes");
+    serving.past_the_next_scan();
+    serving
+        .said
+        .line_with("the table of the rules in force is written now");
+    assert_eq!(serving.published(), ["no-force-push"]);
+    serving.stop();
+}
+
+/// The rule that keeps the answers to the items of the inbox with the person stands in the list
+/// of the daemon where the door says that the setting steer is on, which is where the daemon
+/// takes such answers, and nowhere else. So the setting cannot go on without the rule.
+#[test]
+fn the_rule_of_the_answers_is_in_force_where_the_door_says_that_steer_is_on() {
+    let serving = Serving::start(Home::new("registry-answers").expect("a home of the test"));
+    let steer = serving
+        .hub
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .door()
+        .steer;
+    let rule = hive_rules::guard::answers::NAME.to_owned();
+    assert_eq!(serving.in_force().contains(&rule), steer);
+    assert_eq!(serving.published().contains(&rule), steer);
+    serving.stop();
+}

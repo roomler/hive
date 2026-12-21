@@ -225,6 +225,7 @@ use super::unseen::{Fate, UNSEEN_FOR_MS, Unended, Unseen, held_past};
 use super::watch::{HARNESS_PROCESS, Lost, Watched, harness_process};
 use super::{parts, ui};
 use crate::cli::hook::Dropped;
+use crate::rules::daemon::Rules;
 use crate::scheduler::{self, Scheduler, Seams};
 
 /// What the daemon says where a fold of the log into the projections failed after one that passed,
@@ -396,6 +397,9 @@ pub struct Hub<S: Store> {
     /// The sanitizer that passes the words of the items of the inbox (`inbox.rs`, Words): the one
     /// that the hub was given, or the sanitizer of phase 1, which passes nothing.
     sanitizer: Arc<dyn Sanitizer>,
+    /// The rules that the daemon keeps ([`Given::rules`]), which take their file again after a scan
+    /// (`listen.rs`).
+    rules: Option<Arc<Rules>>,
     /// The fold of the projections into the answer rows, where the store keeps them
     /// ([`Hub::folding`], `fold.rs`), or `None`: the projections then hold the whole log.
     fold: Option<Fold<S>>,
@@ -471,6 +475,9 @@ pub struct Given {
     /// The word of the start of the daemon (`starting.rs`), to which the read of the whole log says
     /// how far it is, or `None` to say nothing.
     pub starting: Option<Arc<Starting>>,
+    /// The rules that the daemon keeps (block B28, `crate::rules::daemon`), whose list in force the
+    /// start made, or `None` for a hub without a list.
+    pub rules: Option<Arc<Rules>>,
 }
 
 /// Where the hub writes (the module doc).
@@ -1514,6 +1521,7 @@ where
             scheduling: None,
             rows: None,
             sanitizer: given.sanitizer.unwrap_or_else(|| Arc::new(NoSanitizer)),
+            rules: given.rules,
             fold: None,
             starting: given.starting,
         };
@@ -2663,6 +2671,12 @@ where
             Ok(Took::Written)
         };
         Ok((self.hand_off_counted(job, settle, durability, false)?, gave))
+    }
+
+    /// The rules that the daemon keeps, which it gave the hub at the start, or `None` for a hub
+    /// without a list.
+    pub fn rules(&self) -> Option<Arc<Rules>> {
+        self.rules.clone()
     }
 
     /// The jobs of the hub that the keeper holds, to which an input of a part gives way.
