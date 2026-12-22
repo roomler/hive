@@ -28,7 +28,7 @@
 //
 // The chosen projects follow the address ([`./filter/filter.ts`]): an id that the tree does not
 // hold is taken out of the address, in the place of its entry of the history, and the status line
-// says which. The page keeps its last choice in the storage of its origin, and an opening by a
+// says so. The page keeps its last choice in the storage of its origin, and an opening by a
 // code whose address names no project takes it (D4). The choice is judged only against a tree that
 // came: until one comes, the address stays as it is, nothing is said of it, and every project is
 // shown.
