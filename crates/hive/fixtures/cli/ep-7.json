@@ -25,3 +25,5 @@
 {"at":"2030-01-07T22:25:00.000Z","cursor":"m1-2f39a380217bbcdf.10789","items":[{"cache":null,"compactions":6,"context":{"share":111351,"tokens":111351,"window":1000000},"cost":{"money":70420000,"unpriced":0},"idle_for":null,"project":"01b8fbd1-2d00-73d3-bb66-6a1e21da3fda","requests":664,"run":"01b8fbd1-2d00-77cb-84a1-33c2d0f653fc","session":{"agent":"01b8fbd1-2d00-7363-b25c-aeb7c570ef68","end":null,"generation":1,"harness_id":null,"id":"01b8fbd1-2d00-75e1-803b-f45858072d0d","placement":{"account":null,"effort":null,"harness":"hive-fake","kind":"observed","model":"opus-5.5","node":"01b8fbd1-2d00-73cb-a1e4-59320dd7044c","workspace":"d0ee10b8-724e-800b-858b-0a06c37f7d58"},"rotation":null,"started_at":"2030-01-07T10:00:00.000Z"},"since":"2030-01-07T22:00:00.000Z","state":"running","tokens":{"cache_read":70417200,"cache_write":[],"input":3519760,"output":704504}}],"narrowed":null,"next":null}
 -- hive jobs --json (0)
 [{"at":"2030-01-07T22:25:00.000Z","cursor":"m1-2f39a380217bbcdf.10789","items":[],"narrowed":null,"next":null}]
+-- hive why --json (0)
+{"at":"2030-01-07T22:25:00.000Z","cursor":"m1-2f39a380217bbcdf.10789","items":[],"narrowed":null,"next":null}

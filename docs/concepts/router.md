@@ -50,6 +50,8 @@ The reason of a placement says, for each part, what chose it:
 
 A part that the router did not choose, because it took the part as it found the session, as for a session the person started by hand, has no source. The account has none where no order of accounts is known, and a placement whose account has no source names no account. A placement may name the source of an account that is not known: a worker shares its parent's account and a rotation keeps its account, also where no harness has reported which account that is. The router names no actor of its decision: a person behind a placement is in the sources of its reason, and who asked for the launch or the rotation is the actor of the launch.
 
+`hive why <session>` shows each decision for a session and for the workers that it hosts, with what chose each part.
+
 A rule in a reason, whether it gave the harness or the tier or its ladder escalated, is named with the project whose router's file declares it, or none for one of the installation's own, since a pin of a parent holds in its children beside the child's own rules and a rule's name is unique only within the project that declares it.
 
 ```toml

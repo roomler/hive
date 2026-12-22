@@ -284,6 +284,7 @@ A look asks the daemon through the API and never opens the database. It takes `-
 | `hive rules` | 1 | B28 | yes | The interceptor's rules, in the order in which they are asked. |
 | `hive doctor` | 1 | B22 | yes | Checks an installation and says what to fix. |
 | `hive jobs` | 2 | B34 | yes | Hive's own jobs: what is due and what ran. |
+| `hive why` | 2 | B36 | yes | The placement of a session, and what decided each part. |
 | `hive secrets` | 2 | B29 | yes | The vault's handles, never a value; changes wait for the daemon. |
 | `hive answer` | 2 | B33 | yes | Answers an item of the inbox. |
 | `hive proposals` | 2 | B37 | no | The proposals of the optimizer, by the saving they expect. |

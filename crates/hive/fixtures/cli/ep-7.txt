@@ -35,6 +35,8 @@ No session.
  No session runs.
 -- hive jobs (0)
  No job has a timer. A job runs once jobs.toml in the home switches it on.
+-- hive why (0)
+No decision of the router is recorded.
 == after 638 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  11:00
@@ -187,6 +189,8 @@ flowchart TB
  2  coordinator  ep-7  running  no cache  -         -           11%
 -- hive jobs (0)
  No job has a timer. A job runs once jobs.toml in the home switches it on.
+-- hive why (0)
+No decision of the router is recorded.
 == after 1915 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  12:00
@@ -351,6 +355,8 @@ flowchart TB
  2  coordinator  ep-7  running  no cache  -         -           11%
 -- hive jobs (0)
  No job has a timer. A job runs once jobs.toml in the home switches it on.
+-- hive why (0)
+No decision of the router is recorded.
 == after 2906 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  13:00
@@ -539,6 +545,8 @@ flowchart TB
  6  coordinator  ep-7  running  no cache  -         -           11%
 -- hive jobs (0)
  No job has a timer. A job runs once jobs.toml in the home switches it on.
+-- hive why (0)
+No decision of the router is recorded.
 == after 3980 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  14:00
@@ -722,6 +730,8 @@ flowchart TB
  1  coordinator  ep-7  running  no cache  -         -           11%
 -- hive jobs (0)
  No job has a timer. A job runs once jobs.toml in the home switches it on.
+-- hive why (0)
+No decision of the router is recorded.
 == after 4303 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  14:34
@@ -909,6 +919,8 @@ flowchart TB
  1  coordinator  ep-7  running  no cache  -         -           11%
 -- hive jobs (0)
  No job has a timer. A job runs once jobs.toml in the home switches it on.
+-- hive why (0)
+No decision of the router is recorded.
 == after 4734 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  15:00
@@ -1099,6 +1111,8 @@ flowchart TB
  2  coordinator  ep-7  running  no cache  -         -           11%
 -- hive jobs (0)
  No job has a timer. A job runs once jobs.toml in the home switches it on.
+-- hive why (0)
+No decision of the router is recorded.
 == after 5699 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  16:00
@@ -1293,6 +1307,8 @@ flowchart TB
  2  coordinator  ep-7  running  no cache  -         -           11%
 -- hive jobs (0)
  No job has a timer. A job runs once jobs.toml in the home switches it on.
+-- hive why (0)
+No decision of the router is recorded.
 == after 6386 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  16:42
@@ -1488,6 +1504,8 @@ flowchart TB
  1  coordinator  ep-7  running  no cache  -         -           11%
 -- hive jobs (0)
  No job has a timer. A job runs once jobs.toml in the home switches it on.
+-- hive why (0)
+No decision of the router is recorded.
 == after 6692 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  17:00
@@ -1689,6 +1707,8 @@ flowchart TB
  2  coordinator  ep-7  running  no cache  -         -           11%
 -- hive jobs (0)
  No job has a timer. A job runs once jobs.toml in the home switches it on.
+-- hive why (0)
+No decision of the router is recorded.
 == after 7444 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  18:00
@@ -1894,6 +1914,8 @@ flowchart TB
  1  coordinator  ep-7  running  no cache  -         -           11%
 -- hive jobs (0)
  No job has a timer. A job runs once jobs.toml in the home switches it on.
+-- hive why (0)
+No decision of the router is recorded.
 == after 8217 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  19:00
@@ -2105,6 +2127,8 @@ flowchart TB
  1  coordinator  ep-7  idle for you  no cache  -         -           11%
 -- hive jobs (0)
  No job has a timer. A job runs once jobs.toml in the home switches it on.
+-- hive why (0)
+No decision of the router is recorded.
 == after 8530 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  20:00
@@ -2321,6 +2345,8 @@ flowchart TB
  2  coordinator  ep-7  running  no cache  -         -           11%
 -- hive jobs (0)
  No job has a timer. A job runs once jobs.toml in the home switches it on.
+-- hive why (0)
+No decision of the router is recorded.
 == after 9261 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  21:00
@@ -2545,6 +2571,8 @@ flowchart TB
  3  coordinator  ep-7  running  no cache  -         -           11%
 -- hive jobs (0)
  No job has a timer. A job runs once jobs.toml in the home switches it on.
+-- hive why (0)
+No decision of the router is recorded.
 == after 10709 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  22:00
@@ -2771,6 +2799,8 @@ flowchart TB
  1  coordinator  ep-7  running  no cache  -         -           11%
 -- hive jobs (0)
  No job has a timer. A job runs once jobs.toml in the home switches it on.
+-- hive why (0)
+No decision of the router is recorded.
 == after 10789 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Mon 7 Jan  22:25
@@ -2997,3 +3027,5 @@ flowchart TB
  1  coordinator  ep-7  running  no cache  -         -           11%
 -- hive jobs (0)
  No job has a timer. A job runs once jobs.toml in the home switches it on.
+-- hive why (0)
+No decision of the router is recorded.

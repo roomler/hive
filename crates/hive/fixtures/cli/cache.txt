@@ -35,6 +35,8 @@ No session.
  No session runs.
 -- hive jobs (0)
  No job has a timer. A job runs once jobs.toml in the home switches it on.
+-- hive why (0)
+No decision of the router is recorded.
 == after 10 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  10:00
@@ -91,6 +93,8 @@ flowchart TB
  1  analyst  cache  running  warm 5m  5m        $0.05       21%
 -- hive jobs (0)
  No job has a timer. A job runs once jobs.toml in the home switches it on.
+-- hive why (0)
+No decision of the router is recorded.
 == after 13 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  10:02
@@ -149,6 +153,8 @@ flowchart TB
  1  analyst  cache  running  warm 5m  5m        $0.05       20%
 -- hive jobs (0)
  No job has a timer. A job runs once jobs.toml in the home switches it on.
+-- hive why (0)
+No decision of the router is recorded.
 == after 14 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  10:10
@@ -208,6 +214,8 @@ flowchart TB
  1  analyst  cache  idle for you  cold   5m        $0.05       20%
 -- hive jobs (0)
  No job has a timer. A job runs once jobs.toml in the home switches it on.
+-- hive why (0)
+No decision of the router is recorded.
 == after 18 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  10:12
@@ -270,6 +278,8 @@ flowchart TB
  1  analyst  cache  running  warm 5m  5m        $0.05       21%
 -- hive jobs (0)
  No job has a timer. A job runs once jobs.toml in the home switches it on.
+-- hive why (0)
+No decision of the router is recorded.
 == after 19 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  10:12
@@ -333,6 +343,8 @@ flowchart TB
  1  analyst  cache  running  warm 5m  5m        $0.05       21%
 -- hive jobs (0)
  No job has a timer. A job runs once jobs.toml in the home switches it on.
+-- hive why (0)
+No decision of the router is recorded.
 == after 20 ==
 -- hive status (0)
  HIVE  laptop, 1 node online, projects: all                     Wed 9 Jan  10:12
@@ -397,3 +409,5 @@ flowchart TB
  1  analyst  cache  idle for you  warm 5m  5m        $0.05       21%
 -- hive jobs (0)
  No job has a timer. A job runs once jobs.toml in the home switches it on.
+-- hive why (0)
+No decision of the router is recorded.

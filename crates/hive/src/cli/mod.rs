@@ -102,6 +102,7 @@ pub const COMMANDS: &[Command] = &[
     accounts::COMMAND,
     cache::COMMAND,
     jobs::COMMAND,
+    why::COMMAND,
     secrets::COMMAND,
     steer::COMMAND,
     answer::COMMAND,

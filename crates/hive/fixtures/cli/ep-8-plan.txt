@@ -35,6 +35,8 @@ No session.
  No session runs.
 -- hive jobs (0)
  No job has a timer. A job runs once jobs.toml in the home switches it on.
+-- hive why (0)
+No decision of the router is recorded.
 == after 6 ==
 -- hive status (0)
  HIVE  laptop, 0 nodes online, projects: all                    Wed 9 Jan  15:09
@@ -81,3 +83,5 @@ No session.
  No session runs.
 -- hive jobs (0)
  No job has a timer. A job runs once jobs.toml in the home switches it on.
+-- hive why (0)
+No decision of the router is recorded.
