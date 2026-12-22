@@ -7,6 +7,10 @@ use crate::file::{FilePath, Memory};
 use crate::kind::Kinds;
 use crate::registry::load;
 
+// The evidence of the kind of definition `inbox` for the coverage ledger:
+// `every_kind_of_the_build_reads_the_file_of_the_home_and_of_a_project` below reads both files.
+// Ledger: definition: inbox
+
 /// The id of the project of the repository of a test.
 const SHOP: &str = "0193a5b2-7c00-7abc-8def-0123456789ab";
 
@@ -58,6 +62,40 @@ fn said(snapshot: &Snapshot) -> Vec<(u32, u32, Code)> {
         .iter()
         .map(|problem| (problem.line, problem.column, problem.code))
         .collect()
+}
+
+/// The build's list of kinds holds this one, so the file is read wherever definitions are loaded.
+#[test]
+fn every_kind_of_the_build_reads_the_file_of_the_home_and_of_a_project() {
+    let memory = Memory::new();
+    memory.write(
+        &Path::new("home").join("inbox.toml"),
+        b"[[rule]]\nname = \"later\"\nrecommended = { kinds = [\"question\"], after = \"30m\" }\n",
+    );
+    let hive = Path::new("repo").join(".hive");
+    memory.write(
+        &hive.join("project.toml"),
+        format!("id = \"{SHOP}\"\nname = \"shop\"\n").as_bytes(),
+    );
+    memory.write(
+        &hive.join("inbox.toml"),
+        b"[[rule]]\nname = \"never-quietly\"\nask = { consequences = [\"deletes\"] }\n",
+    );
+    let snapshot = load(
+        &crate::kinds::every(),
+        &[
+            Root::Home(Path::new("home").to_owned()),
+            Root::Repository(Path::new("repo").to_owned()),
+        ],
+        &memory,
+    );
+    assert_eq!(said(&snapshot), []);
+    let names: Vec<String> = in_force(&snapshot)
+        .iter()
+        .map(|rule| rule.name.as_str().to_owned())
+        .collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert!(names.contains(&"later".to_owned()) && names.contains(&"never-quietly".to_owned()));
 }
 
 /// The rules of the home's file.

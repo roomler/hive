@@ -1,0 +1,214 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "InboxFile",
+  "description": "The inbox file as it is written.",
+  "type": "object",
+  "properties": {
+    "rule": {
+      "description": "The standing rules, in their order.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/RuleFile"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "AskFile": {
+      "description": "The form `ask` as it is written.",
+      "type": "object",
+      "properties": {
+        "classes": {
+          "description": "The tool classes it asks about, or none for every class.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/ToolClass"
+          }
+        },
+        "consequences": {
+          "description": "The consequences it always asks about.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/Consequence"
+          }
+        },
+        "patterns": {
+          "description": "The patterns of what a call asks that it asks about, or none for every call.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "maxLength": 256,
+            "minLength": 1
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "Consequence": {
+      "description": "What a call may do that no rule allows unless it says so in words.",
+      "oneOf": [
+        {
+          "description": "It sends work out: a push, a publish of a package, a release.",
+          "type": "string",
+          "const": "publishes"
+        },
+        {
+          "description": "It merges a branch or a pull request.",
+          "type": "string",
+          "const": "merges"
+        },
+        {
+          "description": "It deletes files, branches or anything else.",
+          "type": "string",
+          "const": "deletes"
+        }
+      ]
+    },
+    "RecommendedFile": {
+      "description": "The form `recommended` as it is written.",
+      "type": "object",
+      "properties": {
+        "after": {
+          "description": "The wait from the raise: a number and `s`, `m`, `h` or `d`.",
+          "type": "string",
+          "pattern": "^[0-9]*[1-9][0-9]*[smhd]$"
+        },
+        "kinds": {
+          "description": "The kinds whose recommendation it takes: `question`, `failure`, `firing` or `limit`.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "question",
+              "failure",
+              "firing",
+              "limit"
+            ]
+          },
+          "minItems": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kinds",
+        "after"
+      ]
+    },
+    "RuleFile": {
+      "description": "A `[[rule]]` as it is written.",
+      "type": "object",
+      "properties": {
+        "ask": {
+          "description": "Always ask.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AskFile"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "description": "Its name, unique in its file.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/RuleName"
+            }
+          ]
+        },
+        "projects": {
+          "description": "The paths of the projects in which it holds, and those under them; none for everywhere.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "recommended": {
+          "description": "Take the recommendation after a wait.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/RecommendedFile"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "yes": {
+          "description": "Always yes to a permission of these classes and patterns.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/YesFile"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ]
+    },
+    "RuleName": {
+      "description": "The name of a rule that acts without a person: a rule of the router, a loop, a rule of a\nworkflow, a standing rule of the inbox, an interceptor rule, or a project's rule for ticket\nevents. It is unique within the project whose files declare the rule, and among the\ninstallation's own rules, so an actor that is a rule names that project beside it, or none\nfor one of the installation's own ([`Actor`](crate::actor::Actor)). In a run that project is\nthe run's or an ancestor of it, since a rule of a parent acts in the runs of its children.",
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1,
+      "not": {
+        "pattern": "^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "ToolClass": {
+      "description": "The class of a tool, against which policies are written so that they hold on every harness.\n\nSerialised as the text a role lists: `\"read\"`, `\"write\"`, `\"execute\"`, `\"network\"`,\n`\"browser\"`, `\"delegate\"`, or `\"connector:<name>\"` for the tools of one connector.",
+      "type": "string",
+      "maxLength": 74,
+      "minLength": 4,
+      "not": {
+        "pattern": "^connector:(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$"
+      },
+      "pattern": "^(?:read|write|execute|network|browser|delegate|connector:[a-z0-9][a-z0-9_-]{0,63})$"
+    },
+    "YesFile": {
+      "description": "The form `yes` as it is written.",
+      "type": "object",
+      "properties": {
+        "also": {
+          "description": "The consequences the person allows in words.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/Consequence"
+          }
+        },
+        "classes": {
+          "description": "The tool classes it answers.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/ToolClass"
+          }
+        },
+        "patterns": {
+          "description": "The patterns of what a call asks that it allows.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "maxLength": 256,
+            "minLength": 1
+          }
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

@@ -40,6 +40,8 @@ pub fn every() -> Kinds {
         .with(accounts::AccountsKind)
         // B28
         .with(rules::RulesKind)
+        // B33
+        .with(inbox::InboxKind)
         // B55
         .later(Later {
             kind: "connector",

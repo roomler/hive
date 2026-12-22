@@ -208,6 +208,7 @@ Row `definition`. Each kind of the registry, by a sketch of the docs that loads 
 |---|---|---|---|
 | `accounts` | [crates/hive-registry/tests/sketches.txt](../../crates/hive-registry/tests/sketches.txt) | [crates/hive-registry/fixtures/seeded/expected.txt](../../crates/hive-registry/fixtures/seeded/expected.txt) | tested |
 | `connector` | none | none | waits for B55 |
+| `inbox` | none | none | tested, by a line Ledger: in [crates/hive-registry/src/kinds/inbox/tests.rs](../../crates/hive-registry/src/kinds/inbox/tests.rs) |
 | `landscape` | none | none | waits for B54 |
 | `prices` | [crates/hive-registry/tests/sketches.txt](../../crates/hive-registry/tests/sketches.txt) | [crates/hive-registry/fixtures/seeded/expected.txt](../../crates/hive-registry/fixtures/seeded/expected.txt) | tested |
 | `project` | [crates/hive-registry/tests/sketches.txt](../../crates/hive-registry/tests/sketches.txt) | [crates/hive-registry/fixtures/seeded/expected.txt](../../crates/hive-registry/fixtures/seeded/expected.txt) | tested |
