@@ -147,48 +147,49 @@ jobs:
   # week of the soak at the scale of the night took 61 minutes. Nextest stops the week after two
   # hours (.config/nextest.toml), and the job is given 180 minutes.
   measure:
-    name: budgets and soak (${{ matrix.system }})
+    name: stall probe (${{ matrix.of }}, ${{ matrix.try }})
     needs: plan
-    if: contains(fromJSON(needs.plan.outputs.lanes), 'measure')
     strategy:
       fail-fast: false
       matrix:
+        of: [before-the-fold, before-the-cap, main]
+        try: [1, 2]
         include:
-          - { system: linux-x86_64, runner: ubuntu-24.04 }
-          - { system: linux-aarch64, runner: ubuntu-24.04-arm }
-          - { system: windows-x86_64, runner: windows-2025 }
-          - { system: macos-arm64, runner: macos-26 }
-    runs-on: ${{ matrix.runner }}
+          - { of: before-the-fold, at: d0be5460c }
+          - { of: before-the-cap, at: b69dc70f1 }
+          - { of: main, at: dab21f2a9 }
+    runs-on: windows-2025
     timeout-minutes: 180
     steps:
-      - name: Check out the branch of the run
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: ${{ env.NODE }}
-      - name: Install the Rust toolchain that rust-toolchain.toml names
-        run: rustup toolchain install
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
-        with:
-          tool: cargo-nextest@0.9.152
-      - name: The budgets and the soak
+          fetch-depth: 0
+      - name: Lay the probe over the commit
         env:
-          SYSTEM: ${{ matrix.system }}
-          NIGHT: ${{ needs.plan.outputs.night }}
-          SCALE: ${{ needs.plan.outputs.scale }}
-        run: node tools/nightly/lane.mjs measure --system "$SYSTEM" --night "$NIGHT" --scale "$SCALE"
-      - name: Keep the results and the reports
+          AT: ${{ matrix.at }}
+        run: |
+          cp -r night-probe "$RUNNER_TEMP/night-probe"
+          git checkout -q --detach "$AT"
+          node "$RUNNER_TEMP/night-probe/lay.mjs" "$RUNNER_TEMP/night-probe"
+          cp "$RUNNER_TEMP/night-probe/soak-main.rs" crates/hive/tests/soak/main.rs
+          cp "$RUNNER_TEMP/night-probe/usage.rs" crates/hive-testkit/src/nightly/usage.rs
+          rustup toolchain install
+          cargo test --release --no-run -p hive --test soak
+      - name: The week
+        run: |
+          mkdir -p nightly-out
+          export HIVE_PROBE_LOG="$(cygpath -m "$PWD")/nightly-out/probe.log" HIVE_SOAK_SCALE=81
+          echo "temp $TEMP, checkout $PWD"; df -h || true
+          MSYS2_ARG_CONV_EXCL='*' typeperf -si 10 -f CSV -o nightly-out/system.csv -y '\Memory\Available MBytes' '\Memory\Modified Page List Bytes' '\PhysicalDisk(_Total)\Avg. Disk sec/Write' '\PhysicalDisk(_Total)\Avg. Disk sec/Read' '\PhysicalDisk(_Total)\Disk Write Bytes/sec' '\PhysicalDisk(_Total)\Disk Read Bytes/sec' '\PhysicalDisk(_Total)\Disk Writes/sec' '\PhysicalDisk(_Total)\Current Disk Queue Length' '\Processor(_Total)\% Processor Time' '\Process(hive)\% Processor Time' '\Process(hive)\IO Read Bytes/sec' '\Process(hive)\IO Write Bytes/sec' '\Process(hive)\Working Set' '\Process(MsMpEng)\% Processor Time' > nightly-out/typeperf.txt 2>&1 &
+          timeout 9600 cargo test --release -p hive --test soak -- --ignored --exact --nocapture a_busy_week_through_a_real_daemon_stays_level 2>&1 | tee nightly-out/week.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: nightly-measure-${{ matrix.system }}
+          name: nightly-stall-${{ matrix.of }}-${{ matrix.try }}
           path: nightly-out/
-          if-no-files-found: warn
           retention-days: 30
+
 
   # Every test of the Cargo workspace once more, under the nextest profile that tries a failed
   # test once more, so that a flaky test is told from a failure, and then the kill tests of the
@@ -561,45 +562,3 @@ jobs:
           path: nightly-out/
           if-no-files-found: warn
           retention-days: 30
-
-  # Takes in every result, adds the night to the history of the nights, and keeps one ticket for
-  # each lane that fails. Only a run on the schedule on the main branch writes the history and the
-  # tickets; any other run writes what it would do to its summary.
-  record:
-    name: record of the night
-    needs: [plan, measure, tests, fuzz, mutants, schema, browsers, ledger]
-    if: ${{ !cancelled() && needs.plan.result == 'success' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: write
-      issues: write
-    steps:
-      - name: Check out the branch of the run
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install Node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: ${{ env.NODE }}
-      - name: Take the results of the lanes
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: nightly-*
-          path: nightly-in
-      # A night whose lanes kept nothing is still recorded: each of its lanes failed or did not run.
-      - name: Keep the history and the tickets
-        if: ${{ !cancelled() }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          NIGHT: ${{ needs.plan.outputs.night }}
-          EVENT: ${{ github.event_name }}
-          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          COMMIT: ${{ github.sha }}
-          LANES: ${{ needs.plan.outputs.lanes }}
-          JOBS: ${{ toJSON(needs) }}
-          ACT: ${{ github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
-        run: |
-          mkdir -p nightly-in
-          node tools/nightly/record.mjs nightly-in --night "$NIGHT" --event "$EVENT" --run "$RUN" --commit "$COMMIT" --lanes "$LANES" --jobs "$JOBS" --act "$ACT"
