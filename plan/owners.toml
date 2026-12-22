@@ -293,6 +293,7 @@ B12 = [
   "crates/hive/src/cli/statusline/**",
   "crates/hive/src/setup/claude/**",
   "crates/hive/tests/hook_budget.rs",
+  "crates/hive/tests/launched_hook.rs",
   "crates/hive/tests/setup_claude.rs",
 ]
 

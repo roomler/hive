@@ -16,8 +16,9 @@
 //!    input by it, so it takes the input once however often it comes (`daemon/stamp.rs`,
 //!    `daemon/taken.rs`).
 //! 3. It names the process of the harness, where the harness gives the hook its id: Claude Code
-//!    gives it as `CLAUDE_PID`, which the shim reads, and nothing else of its environment. The
-//!    daemon watches that process, and a session whose harness is gone without an end ends `lost`
+//!    gives it as `CLAUDE_PID`, which the shim reads, beside the variable of a session that Hive
+//!    launched (below), and nothing else of its environment but the home. The daemon watches that
+//!    process, and a session whose harness is gone without an end ends `lost`
 //!    (`daemon/watch.rs`).
 //! 4. It posts the input to the daemon (`POST /hooks/<harness>`) with its stamp, the process of the
 //!    harness and a fresh nonce ([`post`]). It connects within [`CONNECT_MOST`], and gives the
@@ -37,6 +38,13 @@
 //!    shim spooled as well comes to the daemon twice under one stamp, and the daemon takes it once.
 //! 7. An answer `400`, `404`, `405` or `413` refuses what the input holds or the path that it
 //!    names, which the same input would get again: the input is dropped.
+//!
+//! # A session that Hive launched
+//!
+//! The launch of a session gives it hooks of Hive's own, with the word `--launched`, and they run
+//! beside those that setup wrote. The hook of setup stands down ([`Delivered::StoodDown`]) where it
+//! knows that the hook of the launch hands the same input over, and hands it over itself wherever it
+//! does not know: [`launched`] says when.
 //!
 //! # It never fails the harness
 //!
@@ -65,6 +73,7 @@ use hive_api::contract::proof::{NONCE, Nonce, PROOF};
 use hive_claude::adapter::HARNESS as CLAUDE_CODE;
 use hive_claude::hooks::point::HookPoint;
 use hive_claude::setup::TIMEOUT;
+use hive_claude::setup::launched::Launched;
 use hive_core::clock::Clock;
 use hive_core::time::Timestamp;
 
@@ -77,6 +86,7 @@ use crate::daemon::spool::{self, BOUND, Bound, Kept, SPOOL};
 use crate::daemon::stamp::{STAMP, Stamp};
 use crate::daemon::watch::HARNESS_PROCESS;
 
+pub mod launched;
 #[cfg(test)]
 mod orders;
 #[cfg(test)]
@@ -132,6 +142,9 @@ pub enum Delivered {
     Spooled(PathBuf),
     /// It was dropped, and why.
     Dropped(Dropped),
+    /// The hook that the launch of its session gave the harness hands it over, so this one did
+    /// nothing ([`launched`]).
+    StoodDown,
 }
 
 /// Why the shim dropped an input.
@@ -195,11 +208,15 @@ pub struct Around {
     pub made: Option<Timestamp>,
     /// The bound of the spool.
     pub bound: Bound,
+    /// What the launch of the session says to this hook, where Hive launched it and this is a hook
+    /// that setup wrote ([`launched::said`]).
+    pub launched: Option<Launched>,
 }
 
 impl Around {
-    /// What the shim of `harness` takes from this process and its environment (the module doc).
-    pub fn here(harness: &str) -> Self {
+    /// What the shim of `harness`, run with the words `words`, takes from this process and its
+    /// environment (the module doc).
+    pub fn here(harness: &str, words: &[&str]) -> Self {
         Self {
             stamp: stamp(),
             harness: harness_process(harness, &|name| std::env::var_os(name)),
@@ -207,6 +224,7 @@ impl Around {
             waited: WAITED_ANSWER_WAIT,
             made: created(std::process::id()),
             bound: BOUND,
+            launched: launched::said(harness, words, &|name| std::env::var_os(name)),
         }
     }
 
@@ -285,9 +303,16 @@ pub fn named_home(words: &[&str]) -> Option<PathBuf> {
         .map(|pair| PathBuf::from(pair[1]))
 }
 
-/// Runs the shim: the input of the hook in, the answer of the daemon out. It always succeeds.
-pub fn run(harness: &str, home: &Path, input: &mut dyn Read, output: &mut dyn Write) -> ExitCode {
-    let _ = deliver(harness, home, input, output, &Around::here(harness));
+/// Runs the shim with the words `words`: the input of the hook in, the answer of the daemon out. It
+/// always succeeds.
+pub fn run(
+    harness: &str,
+    words: &[&str],
+    home: &Path,
+    input: &mut dyn Read,
+    output: &mut dyn Write,
+) -> ExitCode {
+    let _ = deliver(harness, home, input, output, &Around::here(harness, words));
     ExitCode::SUCCESS
 }
 
@@ -339,7 +364,13 @@ fn handed(
     if input.take(HOOK_MOST as u64 + 1).read_to_end(body).is_err() {
         return Delivered::Dropped(Dropped::Unread);
     }
-    if body.len() > HOOK_MOST {
+    let cut = body.len() > HOOK_MOST;
+    if let Some(launched) = &around.launched
+        && launched::hands_over(launched, home, around.harness, body, cut)
+    {
+        return Delivered::StoodDown;
+    }
+    if cut {
         return Delivered::Dropped(Dropped::TooLarge);
     }
     let Some(stamp) = around.stamp else {
