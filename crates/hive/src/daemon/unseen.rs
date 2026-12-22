@@ -48,11 +48,12 @@
 //!
 //! # Open
 //!
-//! - The watch lives in the memory of the daemon (`watch.rs`). Where no record names the process of
-//!   a session, as on Linux and macOS, where the reader skips every record for now, a session that
-//!   a hook alone held is held again only from its next hook after a restart, and one that stays
-//!   idle for a day after the restart ends `lost`; its next event takes the end back. Keeping the
-//!   watch over a restart is a later change.
+//! - The home keeps the process of each session that the watch holds under one, so that a session
+//!   whose harness still runs is held over a restart (`watch/kept.rs`). One that the watch held as
+//!   unanswered, or whose file did not read, and that no record names, as on Linux and macOS, where
+//!   the reader skips every record for now, is held again only from the next hook that names its
+//!   process, and where it stays idle for a day after the restart it ends `lost`; its next event
+//!   takes the end back.
 //! - A hook of a session with no start leaves a run and an agent with no session in the tree, and
 //!   nothing ends them; the session of its events is let go here, as the tree holds no session of
 //!   it. Ending such a run is a later change.

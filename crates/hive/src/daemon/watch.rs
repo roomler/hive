@@ -167,10 +167,16 @@
 //! read to its end and the line lies an hour before the clock of the daemon. Each end is at the
 //! last line that the log holds then, and the watch ends the session by a gone record once at most.
 //!
-//! The watch lives in the memory of the daemon. A restart forgets it, and the next hook of each
-//! session that still runs names its process again. A hook taken from the spool names no process:
-//! its harness ran while no daemon did, and a session whose harness ended before the daemon came
-//! back stays as it was last seen.
+//! # Over a restart
+//!
+//! The watch lives in the memory of the daemon, and the home keeps the process of each session that
+//! it holds under one (`watch/kept.rs`). A daemon that starts asks the system of each, and holds
+//! again the sessions whose processes still run, before it serves; it holds one whose question fails
+//! under its process as well, and asks again at each tick. A session so held is held by the file
+//! alone until a hook or a record of the harness names its process, and the watch says so
+//! ([`Watched::by_the_file_alone`]). A session whose harness ended before the daemon came back is not
+//! held, and stays as it was last seen until it ends as a quiet one or as one that nothing sees. A
+//! hook taken from the spool names no process: its harness ran while no daemon did.
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
@@ -181,6 +187,10 @@ use hive_core::id::SessionId;
 use hive_core::time::Timestamp;
 
 use super::sources::{self, Process, Seen};
+
+mod kept;
+
+pub use kept::WATCH_FILE;
 
 /// The header that names the process of the harness that ran a hook: its id on the node, in
 /// decimal digits without a sign or a leading zero.
@@ -261,6 +271,14 @@ impl Held {
         }
     }
 
+    /// The process that it holds the harness under, where the system named it.
+    fn process(self) -> Option<Process> {
+        match self {
+            Self::Under(process) => Some(process),
+            Self::Gone(_) | Self::Unanswered(_) => None,
+        }
+    }
+
     /// Whether `next` holds the harness in the process that this holds it in: the same process,
     /// or the process of this held as gone. A process under an id held as gone is a later one, and
     /// a hold as unanswered is in the same process as none.
@@ -289,6 +307,12 @@ struct Hold {
     /// The time at which the system made the process, as the record that named it last says, where
     /// a record and not a hook did ([`Watched::ended`], [`Watched::moved_on`]).
     record: Option<u64>,
+    /// Whether the daemon before kept it, and the system has not answered of its process since the
+    /// start (`watch/kept.rs`, The start).
+    untold: bool,
+    /// Whether the file of the home alone names its process: no hook and no record of the harness
+    /// has named it since the start ([`Watched::by_the_file_alone`]).
+    by_the_file: bool,
 }
 
 /// A process under which the watch ended a session (the module doc, The records): its id, and the
@@ -328,6 +352,8 @@ pub struct Watched {
     sessions: BTreeMap<SessionId, Hold>,
     /// The processes under which it ended each session, whose records hold it no more.
     spent: BTreeMap<SessionId, BTreeSet<Spent>>,
+    /// Where the home keeps it (`watch/kept.rs`), or `None` for a watch in memory alone.
+    keeping: Option<kept::Keeping>,
 }
 
 impl Default for Watched {
@@ -343,6 +369,7 @@ impl Watched {
             processes,
             sessions: BTreeMap::new(),
             spent: BTreeMap::new(),
+            keeping: None,
         }
     }
 
@@ -353,10 +380,13 @@ impl Watched {
     /// watch holds under another id is watched no more and one that it does not hold is not
     /// watched, and where the question fails, the session is held under `id` as unanswered. A hook
     /// that comes before the hook that named what the watch holds of a session changes nothing of
-    /// it (`Watched::follows`).
+    /// it (`Watched::follows`). Where the process of a session changed, the home keeps it before
+    /// the call ends (`watch/kept.rs`).
     pub fn watch(&mut self, sessions: &[SessionId], id: u32, fired: Timestamp) {
         let seen = self.processes.process(id);
-        self.hold(sessions, (id, None), seen, fired);
+        if self.hold(sessions, (id, None), seen, fired) {
+            self.keep();
+        }
     }
 
     /// Watches the process of `record`, a record of a live process of the harness, for `session`,
@@ -364,7 +394,8 @@ impl Watched {
     /// where a process of its id runs that the system made at another time than the record names
     /// ([`Record::made_at`]), the process of the record is gone, and a later one took its id, so
     /// the session is held as gone (the module doc, The records). A record of a process under which
-    /// the watch ended `session` is spent for it, and changes nothing ([`Watched::ended`]).
+    /// the watch ended `session` is spent for it, and changes nothing ([`Watched::ended`]). The home
+    /// keeps what the records of a tick changed at the look of that tick ([`Watched::look`]).
     pub fn watch_record(&mut self, session: SessionId, record: &Record, fired: Timestamp) {
         let spent = self.spent.get(&session).is_some_and(|spent| {
             spent
@@ -392,6 +423,7 @@ impl Watched {
     /// hook holds under that process, the last that named it, stays: a record alone does not move
     /// it.
     pub fn moved_on(&mut self, record: &Record, session: Option<SessionId>) {
+        let before = self.sessions.len();
         self.sessions.retain(|held, hold| {
             let by_record = hold.record.is_some()
                 && matches!(
@@ -400,6 +432,9 @@ impl Watched {
                 );
             !by_record || Some(*held) == session
         });
+        if self.sessions.len() < before {
+            self.changed();
+        }
     }
 
     /// What it holds of `session`, which the job of the tick ends `lost` now, for
@@ -425,21 +460,31 @@ impl Watched {
         };
         self.spent.entry(session).or_default().insert(spent);
         if self.sessions.get(&session) == Some(&hold) {
-            self.sessions.remove(&session);
+            self.let_go(session);
         }
     }
 
     /// Holds each of `sessions` under the process `id` of which the system says `seen`, as a hook or
     /// a record that was written at `fired` names it ([`Watched::watch`]), with the time at which
-    /// the system made it where a record names it.
+    /// the system made it where a record names it. It says whether the process of a session changed,
+    /// which the home does not keep yet.
     fn hold(
         &mut self,
         sessions: &[SessionId],
         (id, record): (u32, Option<u64>),
         seen: Seen,
         fired: Timestamp,
-    ) {
+    ) -> bool {
+        let mut changed = false;
         for session in sessions {
+            // Whatever its time, it names the very process that the file named.
+            if let Some(hold) = self.sessions.get_mut(session)
+                && let Seen::Runs(process) = seen
+                && hold.held == Held::Under(process)
+            {
+                hold.untold = false;
+                hold.by_the_file = false;
+            }
             let was = self.sessions.get(session).copied();
             if was.is_some_and(|was| !self.follows(was, id, seen, fired)) {
                 // An earlier act of the harness than the one that the watch follows.
@@ -450,13 +495,15 @@ impl Watched {
                 (Seen::Gone, _) => Held::Gone(id),
                 (Seen::Refused | Seen::Unanswered, Some(was)) if was.held.id() == id => was.held,
                 (Seen::Unanswered, _) => Held::Unanswered(id),
-                (Seen::Refused, Some(_)) => {
+                (Seen::Refused, Some(was)) => {
                     self.sessions.remove(session);
+                    changed |= was.held.process().is_some();
                     continue;
                 }
                 (Seen::Refused, None) => continue,
             };
             let found_gone = was.is_some_and(|was| was.found_gone && was.held.same_process(held));
+            changed |= was.and_then(|was| was.held.process()) != held.process();
             self.sessions.insert(
                 *session,
                 Hold {
@@ -464,9 +511,17 @@ impl Watched {
                     fired,
                     found_gone,
                     record,
+                    // The harness ran since the start, so its end is one as any other.
+                    untold: false,
+                    // The system did not say that the process it named is the one of the file.
+                    by_the_file: was.is_some_and(|was| was.by_the_file && was.held == held),
                 },
             );
         }
+        if changed {
+            self.changed();
+        }
+        changed
     }
 
     /// Whether a hook fired at `fired`, which names the process `id` that the system says `seen`
@@ -508,8 +563,14 @@ impl Watched {
     /// watch took the harness. It marks the harness of each session as found gone or not, for the
     /// next tick: a session whose question failed is not found gone, and the next tick asks again,
     /// and one held as unanswered is never found gone. It lets go of nothing: the job of the tick
-    /// does (the module doc).
+    /// does (the module doc). Before it looks, it reads the file of the home where no read has passed
+    /// yet, asks again of each process that the daemon before kept and that the system has not
+    /// answered of since the start, and lets go of those gone; and it has the home keep what changed
+    /// and is not kept yet (`watch/kept.rs`).
     pub fn look(&mut self, done: impl Fn(SessionId) -> bool) -> Looked {
+        self.take_up();
+        self.ask_of_the_untold(|| true);
+        self.keep();
         let mut looked = Looked::default();
         for (session, hold) in &mut self.sessions {
             if done(*session) {
@@ -519,6 +580,8 @@ impl Watched {
             let gone = match hold.held {
                 Held::Gone(_) => true,
                 Held::Unanswered(_) => false,
+                // Asked just now, with no answer.
+                Held::Under(_) if hold.untold => false,
                 Held::Under(process) => match self.processes.process(process.id) {
                     Seen::Runs(running) => running != process,
                     Seen::Gone | Seen::Refused => true,
@@ -550,9 +613,22 @@ impl Watched {
         self.sessions.contains_key(&session)
     }
 
+    /// Whether it holds `session` by the file of the home alone: the daemon before kept it, and
+    /// since the start no hook and no record of the harness named the process that the file names.
+    /// Another process of the user may have written the file, so such a hold may refuse a request
+    /// as the session's, and lets none through: whoever asks whether the process of the session is
+    /// known takes it as not known (`watch/kept.rs`, What the file is worth).
+    pub fn by_the_file_alone(&self, session: SessionId) -> bool {
+        self.sessions
+            .get(&session)
+            .is_some_and(|hold| hold.by_the_file)
+    }
+
     /// Lets go of `session`.
     pub fn let_go(&mut self, session: SessionId) {
-        self.sessions.remove(&session);
+        if self.sessions.remove(&session).is_some() {
+            self.changed();
+        }
     }
 
     /// The harness of each session that it watches, in the order of the sessions: what a climb of
@@ -593,11 +669,11 @@ mod tests {
     /// Processes of a test, which run as the test says. An id that the test names nowhere names
     /// no process.
     #[derive(Default)]
-    struct Told(Mutex<BTreeMap<u32, Seen>>);
+    pub(super) struct Told(Mutex<BTreeMap<u32, Seen>>);
 
     impl Told {
         /// Says `seen` of the process `id`.
-        fn says(&self, id: u32, seen: Seen) {
+        pub(super) fn says(&self, id: u32, seen: Seen) {
             self.0
                 .lock()
                 .expect("the processes of the test")
@@ -605,22 +681,22 @@ mod tests {
         }
 
         /// The process `id` runs, made at `made`.
-        fn runs(&self, id: u32, made: u64) {
+        pub(super) fn runs(&self, id: u32, made: u64) {
             self.says(id, Seen::Runs(Process { id, made }));
         }
 
         /// The process `id` runs no more.
-        fn ended(&self, id: u32) {
+        pub(super) fn ended(&self, id: u32) {
             self.says(id, Seen::Gone);
         }
 
         /// The question of the process `id` fails.
-        fn fails(&self, id: u32) {
+        pub(super) fn fails(&self, id: u32) {
             self.says(id, Seen::Unanswered);
         }
 
         /// The system refuses the question of the process `id`.
-        fn refuses(&self, id: u32) {
+        pub(super) fn refuses(&self, id: u32) {
             self.says(id, Seen::Refused);
         }
     }
@@ -677,7 +753,7 @@ mod tests {
 
     /// A hub of a test that asks `told` what runs, as [`hub_failing`] makes it, whose randomness
     /// never fails.
-    fn hub(told: &Arc<Told>) -> Hubbed {
+    pub(super) fn hub(told: &Arc<Told>) -> Hubbed {
         hub_failing(told, &Arc::new(AtomicBool::new(false)))
     }
 
@@ -702,12 +778,12 @@ mod tests {
     }
 
     /// The time `minutes` after the time on the clock of the daemon of a test.
-    fn minute(minutes: i64) -> Timestamp {
+    pub(super) fn minute(minutes: i64) -> Timestamp {
         Timestamp::from_unix_millis(NOW + minutes * 60 * 1000).expect("a time")
     }
 
     /// The input of a hook of Claude Code at `point` of the session `session`.
-    fn hook(point: &str, session: &str) -> String {
+    pub(super) fn hook(point: &str, session: &str) -> String {
         let more = match point {
             "SessionStart" => r#","cwd":"/work/shop","source":"startup""#,
             "SessionEnd" => r#","cwd":"/work/shop","reason":"prompt_input_exit""#,
@@ -718,7 +794,7 @@ mod tests {
     }
 
     /// Posts a hook that names the process `id`, and gives its status.
-    fn post(hubbed: &mut Hubbed, input: &str, id: Option<&str>) -> u16 {
+    pub(super) fn post(hubbed: &mut Hubbed, input: &str, id: Option<&str>) -> u16 {
         let token = hubbed.token.clone();
         let named: Vec<(&str, &str)> = id.map(|id| (HARNESS_PROCESS, id)).into_iter().collect();
         let answer = hubbed.ask(
@@ -761,7 +837,7 @@ mod tests {
     }
 
     /// The ends of sessions in the log, by their causes.
-    fn ends(hubbed: &Hubbed) -> Vec<String> {
+    pub(super) fn ends(hubbed: &Hubbed) -> Vec<String> {
         hubbed
             .texts()
             .iter()
@@ -778,7 +854,7 @@ mod tests {
 
     /// The tick of the ends: looks at what the hub watches, and waits for the job of what it found,
     /// where it found anything.
-    fn tick(hubbed: &mut Hubbed) {
+    pub(super) fn tick(hubbed: &mut Hubbed) {
         if let Some(waiting) = hubbed.hub.lose_gone() {
             hubbed.hub.lost(waiting.kept_now());
         }
@@ -792,7 +868,7 @@ mod tests {
     }
 
     /// The ticks of the ends, `n` of them.
-    fn ticks(hubbed: &mut Hubbed, n: usize) {
+    pub(super) fn ticks(hubbed: &mut Hubbed, n: usize) {
         for _ in 0..n {
             tick(hubbed);
         }
@@ -1777,7 +1853,7 @@ mod tests {
 
     /// A record of a live process of the harness: the process `pid`, made at `made`, runs the
     /// session whose harness's id is `session`, and the record was last written at `updated`.
-    fn record(
+    pub(super) fn record(
         pid: u32,
         made: u64,
         session: &str,
@@ -1824,7 +1900,7 @@ mod tests {
     }
 
     /// A session id of the tests, drawn from the seed `seed`.
-    fn draw_session(seed: u64) -> SessionId {
+    pub(super) fn draw_session(seed: u64) -> SessionId {
         use hive_core::clock::{SeededEntropy, draw};
         draw(&SimulatedClock::new(minute(0)), &SeededEntropy::new(seed))
             .expect("seeded entropy draws")

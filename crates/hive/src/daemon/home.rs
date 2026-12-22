@@ -541,6 +541,25 @@ pub(crate) fn open_own(path: &Path) -> io::Result<File> {
     }
 }
 
+/// Fails where another program has the file of the home at `path` open or holds it under an oplock,
+/// and waits for neither. On Windows the removal of a file and a move onto it wait for the break of
+/// an oplock that another program holds on it, and no flag of theirs ends that wait. So the file is
+/// opened as a reader opens it (the module doc, The readers), but with no share: an open that shares
+/// leaves in place an oplock of reading and of the handle, as a scanner or an indexer takes one, for
+/// which the move waits all the same. Whatever else the open says is for the removal or the move to
+/// meet, and so is an oplock that is taken after it. Elsewhere neither waits.
+pub(crate) fn held_by_none(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        rights::held_by_none(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
 /// Makes a folder of the home where it is missing, for its user alone, as the home is made (the
 /// module doc, The home): the folder of the logs and those of the spool.
 pub(crate) fn make_own_folder(path: &Path) -> io::Result<()> {
@@ -699,9 +718,9 @@ mod rights {
         FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
     };
     use windows_sys::Win32::Foundation::{
-        ERROR_SUCCESS, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
-        LocalFree, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_OPLOCK_BREAK_IN_PROGRESS,
-        UNICODE_STRING,
+        ERROR_SHARING_VIOLATION, ERROR_SUCCESS, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, HANDLE,
+        INVALID_HANDLE_VALUE, LocalFree, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError,
+        STATUS_OPLOCK_BREAK_IN_PROGRESS, UNICODE_STRING,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT,
@@ -1039,15 +1058,43 @@ mod rights {
         )
     }
 
-    /// Opens the file at `path` with the rights `access`, the shares of reading, writing and
-    /// deleting, and the disposition `disposition` of `NtCreateFile`, which creates it with the
+    /// Fails where another program has the file at `path` open or holds it under an oplock
+    /// ([`super::held_by_none`]).
+    pub(super) fn held_by_none(path: &Path) -> io::Result<()> {
+        let what = "that is to be replaced";
+        match nt_opened_sharing(path, (FILE_GENERIC_READ, 0), FILE_OPEN, ptr::null(), what) {
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    || error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.cast_signed()) =>
+            {
+                Err(error)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Opens the file at `path` as [`nt_opened_sharing`] does, with the shares of reading, writing
+    /// and deleting.
+    fn nt_opened(
+        path: &Path,
+        access: u32,
+        disposition: u32,
+        descriptor: *const c_void,
+        what: &str,
+    ) -> io::Result<File> {
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        nt_opened_sharing(path, (access, share), disposition, descriptor, what)
+    }
+
+    /// Opens the file at `path` with the rights `access`, the shares `share`, and the disposition
+    /// `disposition` of `NtCreateFile`, which creates it with the
     /// descriptor `descriptor` where the disposition creates it, without following a link and
     /// without waiting on an oplock that another program holds on it (the module doc, The
     /// readers): a file under such an oplock is closed as it was opened and refused as
     /// `WouldBlock`. `what` names the file in an error.
-    fn nt_opened(
+    fn nt_opened_sharing(
         path: &Path,
-        access: u32,
+        (access, share): (u32, u32),
         disposition: u32,
         descriptor: *const c_void,
         what: &str,
@@ -1085,7 +1132,7 @@ mod rights {
                 &raw mut status_block,
                 ptr::null(),
                 FILE_ATTRIBUTE_NORMAL,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                share,
                 disposition,
                 FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_REPARSE_POINT | FILE_COMPLETE_IF_OPLOCKED,
                 ptr::null(),
@@ -1314,8 +1361,9 @@ pub(crate) mod testing {
             REQUEST_OPLOCK_INPUT_FLAG_REQUEST, REQUEST_OPLOCK_OUTPUT_BUFFER,
         };
 
-        /// An oplock of reading, writing and the handle on a file: any open of it by another
-        /// breaks it. It is let go when it drops.
+        /// An oplock on a file: one of reading, writing and the handle, which any open of the file by
+        /// another breaks ([`hold`]), or one of reading and the handle ([`hold_reading`]). It is let
+        /// go when it drops.
         pub(crate) struct Held {
             file: File,
             /// What the request of the oplock writes when it completes, which lives until then.
@@ -1325,6 +1373,19 @@ pub(crate) mod testing {
 
         /// Takes an oplock on the file at `path`, which no other handle holds open.
         pub(crate) fn hold(path: &Path) -> Held {
+            let all =
+                OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_WRITE | OPLOCK_LEVEL_CACHE_HANDLE;
+            held_at(path, all)
+        }
+
+        /// Takes an oplock of reading and of the handle on the file at `path`, as a scanner or an
+        /// indexer does: an open of the file that shares what its holder asked for leaves it.
+        pub(crate) fn hold_reading(path: &Path) -> Held {
+            held_at(path, OPLOCK_LEVEL_CACHE_READ | OPLOCK_LEVEL_CACHE_HANDLE)
+        }
+
+        /// Takes an oplock of the level `level` on the file at `path`.
+        fn held_at(path: &Path, level: u32) -> Held {
             let file = std::fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(FILE_FLAG_OVERLAPPED)
@@ -1335,9 +1396,7 @@ pub(crate) mod testing {
                     .expect("the version is a number of 16 bits"),
                 StructureLength: u16::try_from(size_of::<REQUEST_OPLOCK_INPUT_BUFFER>())
                     .expect("the size is a number of 16 bits"),
-                RequestedOplockLevel: OPLOCK_LEVEL_CACHE_READ
-                    | OPLOCK_LEVEL_CACHE_WRITE
-                    | OPLOCK_LEVEL_CACHE_HANDLE,
+                RequestedOplockLevel: level,
                 Flags: REQUEST_OPLOCK_INPUT_FLAG_REQUEST,
             };
             let mut held = Held {

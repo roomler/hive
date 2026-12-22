@@ -24,7 +24,8 @@
 //!    of `hub.rs`, A fold that fails). The store goes to its writer thread (`keep.rs`). The hub
 //!    takes the record of the hooks that the daemons of the home took (`taken.rs`), and that of
 //!    the inputs of the ends of turns of the sessions that stand (`ends.rs`), and the start says
-//!    where one does not read.
+//!    where one does not read. It takes up the watch of the harnesses that the home kept, once the
+//!    system said which of them still run (`watch/kept.rs`).
 //! 3. It binds `127.0.0.1` on the port that the hooks of the form `http` name where the home holds
 //!    their key (`hook_key.rs`), else on the port of the start before, or on a drawn port, or on
 //!    one that the system picks (`kept.rs`), and says which and why.
@@ -831,6 +832,8 @@ fn start_from(
         said.say(line);
     }
     hub.record_ends(ends);
+    // The harnesses that the daemons of the home watched and that still run (`watch/kept.rs`).
+    hub.keep_watch(&config.home);
     // The scheduler, over the book that the projections read (the module doc, The serving).
     hub.schedule(&config.home, started_at, Arc::new(NotJoined));
     // A session that starts below a checkout has the registry add the checkout before its run is
