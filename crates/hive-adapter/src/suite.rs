@@ -1710,6 +1710,10 @@ pub fn a_stop_leaves_no_process_of_the_session<A: Adapter>(
 /// harness's id of the session that it takes up again, and a fork or a fresh session under the id
 /// that its launch gives the harness, where the harness takes one, and under an id of its own
 /// otherwise. Each reaches the harness, and a stop of its session leaves no process of it.
+///
+/// A fresh session is given a brief that is not empty, since the brief is what it carries over. One
+/// with an empty brief carries nothing over, so an adapter may refuse it: then nothing reaches the
+/// harness and no process of it runs. An adapter that takes it is held to the rest as well.
 pub fn a_carry_over_runs_its_session_under_the_id_hive_gave<A: Adapter>(
     make: impl Fn() -> A,
     _recording: impl Fn(&Take) -> Recording,
@@ -1721,7 +1725,7 @@ pub fn a_carry_over_runs_its_session_under_the_id_hive_gave<A: Adapter>(
         "a carry-over that the declaration grants runs its session under the id that Hive gave, and a stop leaves no process of it",
         "the doc of Control, of CarryOver and of Launch in crates/hive-adapter/src/control.rs",
         (tested_version(&declared), carried_over()),
-        |(installed, (calls, [fork, handoff, pack]))| {
+        |(installed, (calls, [fork, handoff, pack, empty]))| {
             let Some((adapter, harness)) = controlled(&controls) else {
                 return Ok(());
             };
@@ -1765,24 +1769,40 @@ pub fn a_carry_over_runs_its_session_under_the_id_hive_gave<A: Adapter>(
                 });
             }
             for (how, session) in [(CarryHow::Handoff, handoff), (CarryHow::Pack, pack)] {
-                carries.push(CarryOver::Fresh {
-                    launch: calls.launch_given(*session, declaration),
-                    how,
-                });
+                carries.push(fresh(calls.launch_given(*session, declaration), how));
             }
+            let mut launch = calls.launch_given(*empty, declaration);
+            launch.brief.clear();
+            carries.push(CarryOver::Fresh {
+                launch,
+                how: CarryHow::Handoff,
+            });
             let mut ids = BTreeSet::from([from]);
             for carry in carries {
                 let what = told(&carry);
                 let given = under(&carry).cloned();
                 let new = !matches!(carry, CarryOver::Resume { fork: false, .. });
+                let may_be_refused =
+                    matches!(&carry, CarryOver::Fresh { launch, .. } if launch.brief.is_empty());
                 let (running, reached) = (harness.running(), harness.reached());
-                let carried = control
-                    .carry(carry, &token, Arc::new(Collected::default()))
-                    .map_err(|error| {
-                        TestCaseError::fail(format!(
+                let carried = match control.carry(carry, &token, Arc::new(Collected::default())) {
+                    Ok(carried) => carried,
+                    Err(error) if may_be_refused => {
+                        let (now, runs) = (harness.reached(), harness.running());
+                        if now.len() != reached.len() || runs != running {
+                            return fail(format!(
+                                "{what}, whose brief is empty, was refused with {error:?}, and reached the harness with {:?} and left the processes {runs:?}, where {running:?} ran before. Next: refuse a carry-over before anything of it reaches the harness",
+                                now.get(reached.len()..).unwrap_or_default()
+                            ));
+                        }
+                        continue;
+                    }
+                    Err(error) => {
+                        return fail(format!(
                             "{what}, which the declaration grants, with the token of the installed harness, of the tested version {installed}, gave {error:?}. Next: carry a session over by every kind that the declaration grants, where the token is the installed harness's"
-                        ))
-                    })?;
+                        ));
+                    }
+                };
                 let id = &carried.harness_id;
                 let wrong = match &given {
                     Some(given) if id != given => Some(format!("Hive gave it {given:?}")),
@@ -2263,7 +2283,7 @@ impl Calls {
                 from: from.clone(),
                 fork: *fork,
             },
-            Carry::Fresh(how) => CarryOver::Fresh { launch, how: *how },
+            Carry::Fresh(how) => fresh(launch, *how),
         })
     }
 
@@ -2316,6 +2336,18 @@ impl Calls {
             Call::Stop => control.stop(reach, token),
         }
     }
+}
+
+/// The brief of a fresh session that carries something over, where the drawn brief is empty.
+const CARRIED: &str = "What the session did so far.";
+
+/// The carry-over into a fresh session of this launch, with a brief that is not empty: the brief is
+/// what a fresh session carries over.
+fn fresh(mut launch: Launch, how: CarryHow) -> CarryOver {
+    if launch.brief.is_empty() {
+        CARRIED.clone_into(&mut launch.brief);
+    }
+    CarryOver::Fresh { launch, how }
 }
 
 /// A carry-over, in words, for a message.
@@ -2662,28 +2694,30 @@ fn unmade_folders() -> (PathBuf, PathBuf) {
 
 /// What the test of carry-overs sends: a launch of any placement and brief, with no carry-over or
 /// steer of its own, and the sessions of Hive's own that the launched session is carried over
-/// into: a fork, and a fresh session from a handoff and from a pack. No two of the four sessions
-/// have one id.
-fn carried_over() -> impl Strategy<Value = (Calls, [SessionId; 3])> {
+/// into: a fork, a fresh session from a handoff and from a pack, and a fresh session with an empty
+/// brief. No two of the five sessions have one id.
+fn carried_over() -> impl Strategy<Value = (Calls, [SessionId; 4])> {
     (
-        proptest::array::uniform4(generate::id(SessionId::new)),
+        proptest::array::uniform5(generate::id(SessionId::new)),
         generate::placement(),
         generate::reported_text(),
     )
         .prop_filter("two sessions of one id", |(sessions, _, _)| {
             sessions.iter().collect::<BTreeSet<_>>().len() == sessions.len()
         })
-        .prop_map(|([session, fork, handoff, pack], placement, brief)| {
-            let calls = Calls {
-                session,
-                placement,
-                brief,
-                carries: Vec::new(),
-                steers: Vec::new(),
-                folders: unmade_folders(),
-            };
-            (calls, [fork, handoff, pack])
-        })
+        .prop_map(
+            |([session, fork, handoff, pack, empty], placement, brief)| {
+                let calls = Calls {
+                    session,
+                    placement,
+                    brief,
+                    carries: Vec::new(),
+                    steers: Vec::new(),
+                    folders: unmade_folders(),
+                };
+                (calls, [fork, handoff, pack, empty])
+            },
+        )
 }
 
 /// Any version the harness may report: a version that the declaration was tested against, an end
