@@ -37,7 +37,10 @@
 //! - `tags` are names (the type `Tag` of `hive-core`), each once.
 //! - `accounts` under `[limits]` are `tag:<tag>`, or an account's name in a kept folder. A file in
 //!   a repository names an account by a tag alone, since a repository file names nobody's account:
-//!   a name there is `account_by_name`.
+//!   a name there is `account_by_name`. A file without the list restricts no account, and an empty
+//!   list would read the same, though whoever writes one most likely means that the project may use
+//!   none. So an empty list is refused in a project that is not sealed. A sealed project with no
+//!   account listed may use none, with the key or without it.
 //! - `handles` under `[limits]` are handles, `vault:` and names joined by `/`, where the last name
 //!   may be `*` for every handle below. Any other text there is `not_a_handle`, and the problem
 //!   does not repeat it.
@@ -161,7 +164,7 @@ impl Kind for ProjectKind {
             check_tracker(tracker, file, &mut problems);
         }
         let defaults = defaults_of(fields.defaults, file, &mut problems);
-        let limits = limits_of(fields.limits, file, &mut problems);
+        let limits = limits_of(fields.limits, fields.sealed, file, &mut problems);
         match (id, path) {
             (Some(id), Some(path)) if problems.is_empty() => Ok(ProjectDefinition {
                 id,
@@ -289,9 +292,9 @@ pub struct Limits {
     pub budget_per_run_usd: Option<Amount>,
     /// The most a day may cost, in US dollars.
     pub budget_per_day_usd: Option<Amount>,
-    /// The accounts allowed: `tag:<tag>`, or a name in a kept folder.
-    #[serde(default)]
-    pub accounts: Vec<String>,
+    /// The accounts allowed: `tag:<tag>`, or a name in a kept folder. An empty list is refused in a
+    /// project that is not sealed.
+    pub accounts: Option<Vec<String>>,
     /// The landscapes allowed.
     #[serde(default)]
     pub landscapes: Vec<LandscapeName>,
@@ -474,8 +477,14 @@ fn defaults_of(
     }
 }
 
-/// The limits read: money, accounts by tag or by name, and handles.
-fn limits_of(limits: Limits, file: &FileOf<'_>, problems: &mut Vec<Problem>) -> LimitsDefinition {
+/// The limits read: money, accounts by tag or by name, and handles. `sealed` says whether the file
+/// seals the project.
+fn limits_of(
+    limits: Limits,
+    sealed: bool,
+    file: &FileOf<'_>,
+    problems: &mut Vec<Problem>,
+) -> LimitsDefinition {
     let mut money = |amount: Option<Amount>, key: &str| -> Option<Money> {
         let money = amount.as_ref().map(Amount::money)?;
         if money.is_err() {
@@ -492,7 +501,14 @@ fn limits_of(limits: Limits, file: &FileOf<'_>, problems: &mut Vec<Problem>) -> 
     let in_repository = matches!(file.origin, Origin::Root(root) if root.in_repository());
     let accounts_at = Places::key("limits", "accounts");
     let mut accounts = Vec::new();
-    for (index, text) in limits.accounts.iter().enumerate() {
+    if !sealed && limits.accounts.as_ref().is_some_and(Vec::is_empty) {
+        problems.push(file.problem(
+            &accounts_at,
+            Code::WrongValue,
+            "an empty list lets every account through, as no list does: leave the key out, name the tags of the accounts allowed, or seal the project to let none through",
+        ));
+    }
+    for (index, text) in limits.accounts.iter().flatten().enumerate() {
         let at = Places::item(&accounts_at, index);
         let selector = match text.strip_prefix("tag:") {
             Some(tag) => tag.parse().ok().map(AccountSelector::Tag),
@@ -624,7 +640,8 @@ pub struct LimitsDefinition {
     pub budget_per_run: Option<Money>,
     /// The most a day may cost.
     pub budget_per_day: Option<Money>,
-    /// The accounts allowed.
+    /// The accounts allowed, or none where the file has no list, since an empty list is refused
+    /// unless the project is sealed. A sealed project with none here may use no account.
     pub accounts: Vec<AccountSelector>,
     /// The landscapes allowed.
     pub landscapes: Vec<LandscapeName>,
@@ -1126,6 +1143,34 @@ mod tests {
             kept.limits.accounts[1],
             AccountSelector::Name("personal-max".parse().unwrap_or_else(|_| panic!("a name")))
         );
+    }
+
+    #[test]
+    fn an_empty_list_of_accounts_is_refused_unless_the_project_is_sealed() {
+        for (rest, problems) in [
+            ("[limits]\naccounts = []\n", vec![(4, 1, Code::WrongValue)]),
+            (
+                "sealed = false\n[limits]\naccounts = []\n",
+                vec![(5, 1, Code::WrongValue)],
+            ),
+            // A sealed project with no account listed may use none, so the two say the same.
+            ("sealed = true\n[limits]\naccounts = []\n", vec![]),
+            ("sealed = true\n", vec![]),
+            ("[limits]\n", vec![]),
+            ("[limits]\naccounts = [\"tag:work\"]\n", vec![]),
+        ] {
+            let text = format!("id = \"{A}\"\nname = \"app\"\n{rest}");
+            for (file, root) in [
+                ("app/.hive/project.toml", repository("app")),
+                ("home/projects/app/project.toml", home()),
+            ] {
+                let snapshot = loaded(&[(file, &text)], &[root]);
+                assert_eq!(said(&snapshot), problems, "{file}: {rest}");
+                // A file with a problem gives no definition, so nobody takes it for no list.
+                let read = snapshot.all::<ProjectKind>().len();
+                assert_eq!(read, usize::from(problems.is_empty()), "{file}: {rest}");
+            }
+        }
     }
 
     #[test]

@@ -38,7 +38,7 @@
         }
       ],
       "default": {
-        "accounts": [],
+        "accounts": null,
         "budget_per_day_usd": null,
         "budget_per_run_usd": null,
         "handles": [],
@@ -243,9 +243,11 @@
       "type": "object",
       "properties": {
         "accounts": {
-          "description": "The accounts allowed: `tag:<tag>`, or a name in a kept folder.",
-          "type": "array",
-          "default": [],
+          "description": "The accounts allowed: `tag:<tag>`, or a name in a kept folder. An empty list is refused in a\nproject that is not sealed.",
+          "type": [
+            "array",
+            "null"
+          ],
           "items": {
             "type": "string"
           }
