@@ -51,14 +51,18 @@
 //! session. A follower whose follow broke, and whose keeper is then gone by the rule of a take-up
 //! again, gives the rest of the stream from its file first, as a take-up again does: a keeper that
 //! ended while the connection of its follower was broken loses it no line.
+//!
+//! The spawn keeps how far each stream was given from its first byte ([`Given`]), so that the part
+//! of the daemon that stops a session lets it go only once its stream was given to its end.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufRead as _, BufReader, Read, Seek as _, SeekFrom, Write as _};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use hive_claude::launch::env::EnvPlan;
 use hive_claude::launch::spawn::{Lines, Plan, Spawn};
@@ -85,6 +89,17 @@ const VERSION_MOST: u64 = 64 * 1024;
 /// the daemon's clock again.
 const PACE_LOOK: u64 = 20;
 
+/// How far the stream of a session was given, from its first byte.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Given {
+    /// A follower gives it.
+    Following,
+    /// Each line of it was given, to its end.
+    Whole,
+    /// Its follower gave up before its end.
+    Broken,
+}
+
 /// Starts each session in a keeper of its own, and reaches it there.
 #[derive(Clone)]
 pub struct KeeperSpawn {
@@ -104,6 +119,8 @@ pub struct KeeperSpawn {
     /// How long a start waits for a keeper's reach, and a version for the program's answer:
     /// [`ANSWER_WAIT`] unless a test makes it shorter.
     answer_wait: std::time::Duration,
+    /// How far each stream was given from its first byte, by the folder of its session.
+    given: Arc<Mutex<BTreeMap<String, Given>>>,
 }
 
 impl core::fmt::Debug for KeeperSpawn {
@@ -132,6 +149,29 @@ impl KeeperSpawn {
             diagnostics,
             again_most: AGAIN_MOST,
             answer_wait: ANSWER_WAIT,
+            given: Arc::default(),
+        }
+    }
+
+    /// How far the stream of the session in the folder `process` was given from its first byte, or
+    /// `None` where this spawn never gave it so.
+    pub fn given(&self, process: &str) -> Option<Given> {
+        self.given
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(process)
+            .copied()
+    }
+
+    /// Keeps that the stream of `process`, given from byte `from`, was given so far. A stream once
+    /// given whole stays so, whatever a later follower of it does.
+    fn gave(&self, process: &str, from: u64, given: Given) {
+        if from != 0 {
+            return;
+        }
+        let mut all = self.given.lock().unwrap_or_else(PoisonError::into_inner);
+        if all.get(process) != Some(&Given::Whole) {
+            all.insert(process.to_owned(), given);
         }
     }
 
@@ -325,9 +365,13 @@ fn follow(
     let mut connection = asked_again(&*clock, most, reach, &Ask::Follow { from })?;
     let reach = reach.clone();
     let diagnostics = spawn.diagnostics.clone();
+    let (kept, folder) = (spawn, process);
+    let spawn = spawn.clone();
     let process = process.to_owned();
+    kept.gave(folder, from, Given::Following);
     std::thread::Builder::new().spawn(move || {
         let gave_up = |why: String| {
+            spawn.gave(&process, from, Given::Broken);
             diagnostics.say(format!(
                 "The daemon follows the launched session in {process} no more: {why}"
             ));
@@ -340,7 +384,7 @@ fn follow(
                         lines.line(at, &line);
                         next = at.saturating_add(len).saturating_add(1);
                     }
-                    Tell::Ended { .. } => return,
+                    Tell::Ended { .. } => return spawn.gave(&process, from, Given::Whole),
                     Tell::Refused { why } => {
                         return gave_up(format!("its keeper refused to give the stream on: {why}"));
                     }
@@ -355,9 +399,12 @@ fn follow(
                 Ok(again) => connection = again,
                 Err(error) if gone(&error) && keeper_ended(reach.keeper) => {
                     return gave_up(match replay(&process, next, &*lines) {
-                        Ok(()) => format!(
-                            "its keeper is gone ({error}), and the lines of the stream from byte {next} on were read from its file"
-                        ),
+                        Ok(()) => {
+                            spawn.gave(&process, from, Given::Whole);
+                            format!(
+                                "its keeper is gone ({error}), and the lines of the stream from byte {next} on were read from its file"
+                            )
+                        }
                         Err(unread) => format!(
                             "its keeper is gone ({error}), and the stream's file could not be read from byte {next}: {unread}"
                         ),
@@ -376,7 +423,8 @@ fn follow(
                 }
             }
         }
-    })?;
+    })
+    .inspect_err(|_| kept.gave(folder, from, Given::Broken))?;
     Ok(())
 }
 
@@ -541,14 +589,20 @@ fn paused(clock: &dyn Clock, millis: u64) {
 }
 
 /// The answer of a keeper to one ask, which ends at the first thing that it tells, within
-/// [`ANSWER_WAIT`].
+/// [`ANSWER_WAIT`]. The refusal of a prompt whose id the keeper wrote before is the error
+/// `AlreadyExists`, any other refusal is `Other`, and a connection closed unanswered is
+/// `ConnectionAborted`.
 fn answered(reach: &Reach, ask: &Ask) -> io::Result<Tell> {
     let mut connection = keeper::ask(reach, ask)?;
     connection.get_ref().set_read_timeout(Some(ANSWER_WAIT))?;
     match read_tell(&mut connection)? {
+        Some((Tell::Refused { why }, _)) if why.ends_with(keeper::WRITTEN_BEFORE) => {
+            Err(io::Error::new(io::ErrorKind::AlreadyExists, why))
+        }
         Some((Tell::Refused { why }, _)) => Err(io::Error::other(why)),
         Some((tell, _)) => Ok(tell),
-        None => Err(io::Error::other(
+        None => Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
             "the keeper closed the connection unanswered",
         )),
     }
@@ -681,6 +735,7 @@ impl Spawn for KeeperSpawn {
             return Err(error);
         }
         replay(process, from, &*lines)?;
+        self.gave(process, from, Given::Whole);
         Err(io::Error::new(
             io::ErrorKind::NotConnected,
             "the keeper of the session no longer runs",
@@ -698,7 +753,29 @@ mod tests {
     use hive_testkit::runner::home::Home;
     use hive_testkit::runner::process::Deadline;
 
-    use super::answer_of;
+    use super::{Given, KeeperSpawn, answer_of};
+    use crate::daemon::diagnostics::Diagnostics;
+    use crate::daemon::sources::SystemClock;
+
+    /// A stream that was given whole stays so, whatever a later follower of it does, and one that
+    /// is given from another byte than the first says nothing of the whole.
+    #[test]
+    fn a_stream_given_whole_stays_so() {
+        let spawn = KeeperSpawn::new(
+            "keeper".into(),
+            Vec::new(),
+            std::sync::Arc::new(SystemClock),
+            Diagnostics::new().0,
+        );
+        spawn.gave("one", 7, Given::Whole);
+        assert_eq!(spawn.given("one"), None);
+        spawn.gave("one", 0, Given::Broken);
+        spawn.gave("one", 0, Given::Whole);
+        for later in [Given::Following, Given::Broken] {
+            spawn.gave("one", 0, later);
+            assert_eq!(spawn.given("one"), Some(Given::Whole));
+        }
+    }
 
     /// The variable that names the file into which the helper below writes its id.
     const SILENT: &str = "HIVE_LAUNCHED_SPAWN_SILENT";

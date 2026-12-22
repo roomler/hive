@@ -15,7 +15,9 @@
 //! - answers each connection, which carries one [`Ask`], as [`ask`] sends it: [`Ask::Follow`]
 //!   gives the lines of the stream from the start of a line on, each read from the file, those
 //!   written before and each new one as it is written, and then the end of the session;
-//!   [`Ask::Send`] writes one line on the harness's standard input; [`Ask::End`] ends the tree,
+//!   [`Ask::Send`] writes one line on the harness's standard input, and refuses the line of a
+//!   prompt whose id it wrote before, so that a prompt that a daemon sends again after its restart
+//!   reaches the harness once ([`prompt_id`]); [`Ask::End`] ends the tree,
 //!   politely and then hard ([`Tree::end`]), and answers once none of it runs;
 //! - ends the tree once the harness's output ends, as where the harness ended by itself, tells each
 //!   follower that the session ended, removes [`TREE`] and then [`REACH`], and ends itself with the
@@ -60,7 +62,7 @@
 //! session writes nothing for hours as it waits for the person: a watch reads the connection of
 //! each follow while it waits for the next line, and the connection's end wakes it ([`watched`]).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek as _, SeekFrom, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
@@ -588,6 +590,7 @@ fn keep(
         proof,
         path,
         input: Mutex::new(tree.harness().stdin.take()),
+        prompts: Mutex::default(),
         tree: Mutex::new(Some(tree)),
         code: Mutex::new(None),
         clock,
@@ -736,6 +739,9 @@ struct Keep {
     path: PathBuf,
     /// The harness's standard input, until the harness ended.
     input: Mutex<Option<ChildStdin>>,
+    /// The ids of the prompts written on the harness's standard input, each once; locked under
+    /// `input`.
+    prompts: Mutex<BTreeSet<String>>,
     /// The tree, until it ended.
     tree: Mutex<Option<Tree>>,
     /// How the end of the tree went, once it ended.
@@ -1214,12 +1220,25 @@ fn refuse(to: &mut impl Write, why: &str) {
     );
 }
 
+/// The words by which a keeper refuses the line of a prompt whose id it wrote before: the prompt
+/// reached the harness.
+pub const WRITTEN_BEFORE: &str = "was written on the harness's input before";
+
 /// Writes the line of an [`Ask::Send`] on the harness's standard input.
 fn send(to: &mut impl Write, keep: &Keep, line: &str) {
     if line.contains('\n') {
         return refuse(to, "a line for the harness holds a line feed");
     }
     let mut input = lock(&keep.input);
+    let prompt = prompt_id(line);
+    let mut prompts = lock(&keep.prompts);
+    if let Some(prompt) = &prompt
+        && prompts.contains(prompt)
+    {
+        drop(prompts);
+        drop(input);
+        return refuse(to, &format!("the prompt {prompt} {WRITTEN_BEFORE}"));
+    }
     let written = input.as_mut().map_or_else(
         || Err(io::Error::other("the harness takes no input")),
         |input| {
@@ -1228,6 +1247,12 @@ fn send(to: &mut impl Write, keep: &Keep, line: &str) {
             input.flush()
         },
     );
+    if written.is_ok()
+        && let Some(prompt) = prompt
+    {
+        prompts.insert(prompt);
+    }
+    drop(prompts);
     drop(input);
     match written {
         Ok(()) => {
@@ -1235,6 +1260,16 @@ fn send(to: &mut impl Write, keep: &Keep, line: &str) {
         }
         Err(error) => refuse(to, &format!("the line was not written: {error}")),
     }
+}
+
+/// The id of the prompt that `line` gives the harness, where it is the line of a prompt with an id:
+/// a message of the user whose `uuid` is text (`hive_claude::steer::prompt`).
+pub fn prompt_id(line: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    if value.get("type")?.as_str()? != "user" {
+        return None;
+    }
+    value.get("uuid")?.as_str().map(str::to_owned)
 }
 
 /// Gives a follower the lines of the stream from `from`, which is 0 or the byte after a line feed
@@ -1506,6 +1541,24 @@ mod tests {
         assert!(!before.bound(&stream), "a connection is read past its wait");
     }
 
+    /// The id of a prompt is kept as written only once its line was: where the harness took no line,
+    /// the prompt asked again is not taken for one that reached it.
+    #[test]
+    fn a_line_that_was_not_written_takes_no_id() {
+        let folder = hive_testkit::runner::home::Home::new("keeper-unwritten").expect("a folder");
+        let (keep, _) = kept(folder.folder(), None);
+        let line = r#"{"type":"user","uuid":"0d6b4ff2-7c1e-4b3a-9f0e-5a2c8d7e1b64"}"#;
+        for _ in 0..2 {
+            let mut told = Vec::new();
+            send(&mut told, &keep, line);
+            let told = String::from_utf8_lossy(&told).into_owned();
+            assert!(
+                told.contains("was not written") && !told.contains(WRITTEN_BEFORE),
+                "{told}"
+            );
+        }
+    }
+
     #[test]
     fn an_end_that_left_a_process_of_the_tree_running_is_told_as_a_refusal_that_names_it() {
         assert_eq!(told_end(&Ok(Some(3))), Tell::Ended { code: Some(3) });
@@ -1552,6 +1605,7 @@ mod tests {
             proof: ProofKey::from_bytes([0x17; 32]),
             path,
             input: Mutex::new(None),
+            prompts: Mutex::default(),
             tree: Mutex::new(None),
             code: Mutex::new(code),
             clock: Arc::new(hive_core::clock::SimulatedClock::new(at)),
