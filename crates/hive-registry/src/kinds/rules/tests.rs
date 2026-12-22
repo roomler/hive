@@ -202,6 +202,31 @@ fn an_agent_on_a_hot_point_is_refused_at_its_line() {
     );
 }
 
+/// The refusal of a template on a point that may not run it names its rule, among the others of the
+/// file, and stands at the point.
+#[test]
+fn an_agent_or_a_script_on_a_hot_point_is_refused_by_the_name_of_its_rule() {
+    for (runs, what) in [("agent", "an agent"), ("script", "a script")] {
+        let text = format!(
+            "[[rule]]\nname = \"quiet\"\nat = [\"tool.before_call\"]\ndo = \"allow\"\n\n[[rule]]\nname = \"look-at-each-call\"\nat = [\"tool.before_call\"]\ndo = \"template\"\ntemplate = \"look\"\nruns = \"{runs}\"\nlimit = \"90s\"\n"
+        );
+        let snapshot = loaded(&text);
+        let [problem] = snapshot.problems() else {
+            panic!("{runs}: one problem, not {:?}", snapshot.problems());
+        };
+        assert!(
+            problem
+                .message
+                .starts_with(&format!("the rule `look-at-each-call` runs {what} here: ")),
+            "{runs}: {problem}"
+        );
+        assert!(
+            problem.to_string().contains("rules.toml:8:7: "),
+            "{runs}: at the point of the second rule: {problem}"
+        );
+    }
+}
+
 #[test]
 fn an_action_without_what_it_needs_is_refused_at_its_line() {
     // A refusal needs its reason, said at the rule.

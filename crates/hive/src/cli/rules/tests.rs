@@ -104,14 +104,15 @@ fn a_file_that_makes_no_list_is_said_with_its_line_the_list_in_force_and_the_cod
             && errors.ends_with(none),
         "{errors}"
     );
-    // A file that does not load is said with the line of its problem.
+    // A file that puts an agent on a point of milliseconds is said with the line of its problem
+    // and the name of its rule.
     let hot = FILE.replace("\"agent.says_done\", ", "\"tool.before_call\", ");
     let (code, output, errors) = said(&home.0, &with_file(&home.0, &hot));
     assert_eq!((code, output.as_str()), (Code::Failed, ""));
     assert!(
         errors.starts_with("hive rules: no list: the file of rules does not load\n")
             && errors
-                .contains("rules.toml:14:7: error: an agent stands only on a point of minutes")
+                .contains("rules.toml:14:7: error: the rule `review-when-done` runs an agent here: an agent stands only on a point of minutes")
             && errors.ends_with(none),
         "{errors}"
     );
