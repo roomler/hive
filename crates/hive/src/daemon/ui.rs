@@ -51,6 +51,13 @@
 //! chooses the path, the query and the fragment. An address says what is shown and never what is
 //! done, and a command is sent by a click or a key of the person in the page.
 //!
+//! Two rules of the page follow from it, on paths of block B17. The page repeats no word of its
+//! address that has not the form of an id (`isId` of `ui/src/shell/address.ts`), or a link could put
+//! a sentence of its writer into it. And a page may open Hive under the pointer of a person who is
+//! about to click, so a control that sends a command takes no click and no key in the first half
+//! second after its window was shown or came to the front, nor after what it is about changed under
+//! it. One control holds that (`ui/src/shell/send/guard.ts`), and no other element sends a command.
+//!
 //! # The mode of development
 //!
 //! `hive daemon --dev [<origin>]` starts the door with the origin of the dev server among its

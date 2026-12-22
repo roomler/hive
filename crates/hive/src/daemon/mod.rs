@@ -96,6 +96,7 @@ pub mod live;
 pub mod lock;
 pub mod logs;
 pub mod open;
+pub mod opened;
 pub mod parts;
 pub mod paths;
 pub mod quiet;

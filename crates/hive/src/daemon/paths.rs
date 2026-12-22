@@ -10,6 +10,8 @@
 //! - `POST /daemon/stop` takes the token of `api.json`, and the stop answers it.
 //! - `POST /daemon/hook-key` takes the token of `api.json`, and gives, draws or turns the key of
 //!   the hooks of the type `http`, or forgets it (`hook_key.rs`).
+//! - `POST /daemon/code` takes the token of `api.json`, and says whether a page handed in a one-time
+//!   code (`opened.rs`).
 //! - `GET /`, `GET /ui/<path>` and `GET /assets/<file>` take nothing, and the web UI answers them
 //!   (`ui.rs`).
 //!
@@ -66,6 +68,9 @@ pub const STOP: &str = "/daemon/stop";
 /// The path that gives the key of the hooks of the type `http`.
 pub const HOOK_KEY: &str = "/daemon/hook-key";
 
+/// The path that says whether a one-time code was used.
+pub const CODE: &str = "/daemon/code";
+
 /// One request of each kind of path of the daemon's own, by its method and its path: what a test of
 /// the door asks beside every route of the document, so that the door holds every path that the
 /// daemon answers. A test holds the list to every kind of [`Own`].
@@ -75,6 +80,7 @@ pub const EXAMPLES: &[(&str, &str)] = &[
     ("POST", "/telemetry/claude-code/v1/logs"),
     ("POST", STOP),
     ("POST", HOOK_KEY),
+    ("POST", CODE),
     ("GET", "/"),
     ("GET", "/ui/runs"),
     ("GET", "/assets/index.js"),
@@ -104,6 +110,8 @@ pub enum Own<'a> {
     Stop,
     /// The key of the hooks of the type `http`.
     HookKey,
+    /// Whether a one-time code was used.
+    Code,
     /// A page of the web UI.
     Page {
         /// The path, as it came.
@@ -129,6 +137,9 @@ impl<'a> Own<'a> {
         }
         if path == HOOK_KEY {
             return Some(Self::HookKey);
+        }
+        if path == CODE {
+            return Some(Self::Code);
         }
         if path == "/" || path.starts_with("/ui/") || path.starts_with("/assets/") {
             return Some(Self::Page { path });
@@ -174,11 +185,12 @@ mod tests {
             Own::Page { .. } => 3,
             Own::StatusLine { .. } => 4,
             Own::HookKey => 5,
+            Own::Code => 6,
         }
     }
 
     /// The kinds of [`kind`].
-    const KINDS: usize = 6;
+    const KINDS: usize = 7;
 
     #[test]
     fn every_kind_of_path_of_the_daemons_own_has_an_example() {

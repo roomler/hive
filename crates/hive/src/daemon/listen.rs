@@ -2828,7 +2828,7 @@ fn body_most(own: Option<&Own<'_>>) -> usize {
     match own {
         Some(Own::Hook { .. } | Own::StatusLine { .. }) => HOOK_MOST,
         Some(Own::Telemetry { .. }) => TELEMETRY_MOST,
-        Some(Own::Stop | Own::HookKey | Own::Page { .. }) | None => BODY_MOST + 1,
+        Some(Own::Stop | Own::HookKey | Own::Code | Own::Page { .. }) | None => BODY_MOST + 1,
     }
 }
 
