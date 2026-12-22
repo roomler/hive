@@ -1,8 +1,11 @@
 //! The play of the reference model against the importer, on disk: each operation of the play
 //! ([`super::play`]) is made on a tree of folders and files of a temporary home, each tick of the
 //! play is a tick of the importer over that tree, and after each tick the importer has handed on
-//! exactly the lines that the model handed on, in the same order. No anchored clause and no list
-//! of cases that do not count.
+//! exactly the lines that the model handed on, in the same order, and it leaves for the readers of
+//! each session of the play what the model leaves ([`super::find`]): the file that the model bound,
+//! at its path, with its identity and the byte from which it may be shown, or the reason why not. A
+//! reader that opens that file by the same judgement reads what the play's file holds, or is
+//! refused where that judgement refuses. No anchored clause and no list of cases that do not count.
 //!
 //! The judgement of the importer is the play's ([`Sighted`]): a folder or a file is refused where
 //! the sight of the tick gives it refused, a file before its first read by the judgement before a
@@ -33,12 +36,13 @@ use hive_testkit::runner::home::Home;
 use proptest::test_runner::{Config, TestCaseError, TestError, TestRunner};
 use serde_json::Value;
 
+use super::find::{self, Finding, Place, Places, Unopened};
 use super::folders;
-use super::handle::{Handle, Kind, deny_listing};
+use super::handle::{Handle, Kind, Opened, deny_listing};
 use super::importer::{Importer, Keep, Part, Progressing};
 use super::play::{self, Mirror, Op, Play};
 use super::progress::taken;
-use super::reference::{Id, Listed, Sight};
+use super::reference::{self, Id, Listed, Sight};
 use super::walk::{Judge, What};
 
 /// The harness of the play.
@@ -488,7 +492,98 @@ impl Disk {
                 ticked.said
             ));
         }
+        self.left(play, &judge)
+            .map_err(|why| format!("{why}; the importer said {:?}", ticked.said))
+    }
+
+    /// The places of the importer, which the readers find by its home.
+    fn places(&self) -> Option<std::sync::Arc<Places>> {
+        find::of(&self.home, HARNESS)
+    }
+
+    /// Holds what the importer left for the readers of each session of the play to what the model
+    /// left, and what a reader reads by the judgement `judge` of the tick to what the file holds.
+    fn left(&self, play: &Play, judge: &Sighted) -> Result<(), String> {
+        let places = self.places().ok_or("an importer that runs has no places")?;
+        for n in 1..=play::KEYS {
+            let model = play.finding(n);
+            let found = places.find(&play::session(n));
+            let agrees = match (&model, &found) {
+                (reference::Finding::At { path, from, .. }, Finding::At(place)) => {
+                    let at = self.disk(path);
+                    if place.listed.join(&place.under) != at || place.from() != *from as u64 {
+                        false
+                    } else {
+                        self.read(play, judge, path, place)?;
+                        true
+                    }
+                }
+                (reference::Finding::NotLooked, Finding::NotLooked)
+                | (reference::Finding::NoneListed, Finding::NoneListed)
+                | (reference::Finding::NotSure, Finding::NotSure)
+                | (reference::Finding::Gone, Finding::Gone)
+                | (reference::Finding::Refused, Finding::Refused) => true,
+                _ => false,
+            };
+            if !agrees {
+                return Err(format!(
+                    "the tick leaves {found:?} of the session {n} in the importer and {model:?} in the model"
+                ));
+            }
+        }
         Ok(())
+    }
+
+    /// Reads the file at `place` as a reader does, by the judgement `judge` of the tick, and holds it
+    /// to the play's file at `path`: the same bytes, where the judgement passes before the read and
+    /// after it, and another file where one took its place between the walk and the reads.
+    fn read(&self, play: &Play, judge: &Sighted, path: &str, place: &Place) -> Result<(), String> {
+        let text = play
+            .text(path)
+            .ok_or("the model bound no file of the play")?;
+        let (before, after, _) = judge.item(&self.disk(path));
+        let expected = if play.slipped().iter().any(|slipped| slipped == path) {
+            Err(Unopened::Another)
+        } else if before || after {
+            Err(Unopened::Refused)
+        } else {
+            Ok(text.into_bytes())
+        };
+        let read = place
+            .open_by(judge)
+            .and_then(|reading| reading.read_at(0, usize::MAX));
+        if read != expected {
+            return Err(format!(
+                "a reader reads {read:?} of {path} and the play gives {expected:?}"
+            ));
+        }
+        // The file there is the one that the importer names.
+        let identity = match Handle::at(&self.disk(path)) {
+            Ok(Opened::File(file)) => file.identity().map_err(|error| error.to_string())?,
+            other => return Err(format!("no file lies at {path}: {other:?}")),
+        };
+        if (identity == place.identity) == (expected == Err(Unopened::Another)) {
+            return Err(format!("the place of {path} names another file"));
+        }
+        Ok(())
+    }
+
+    /// Holds that a start has looked at nothing yet, and that nobody finds the places of an importer
+    /// that went.
+    fn unlooked(&self, runs: bool) -> Result<(), String> {
+        match self.places() {
+            Some(places) if runs => {
+                for n in 1..=play::KEYS {
+                    let found = places.find(&play::session(n));
+                    if found != Finding::NotLooked {
+                        return Err(format!("a start leaves {found:?} of the session {n}"));
+                    }
+                }
+                Ok(())
+            }
+            None if !runs => Ok(()),
+            places => Err(format!("the importer runs: {runs}, and it left {places:?}")),
+        }
     }
 }
 
@@ -500,6 +595,8 @@ impl Mirror for Disk {
         match op {
             Op::Tick => self.tick(play, None),
             Op::Short(n) => self.tick(play, Some(*n)),
+            Op::Start => self.unlooked(true),
+            Op::Stop => self.unlooked(false),
             _ => Ok(()),
         }
     }

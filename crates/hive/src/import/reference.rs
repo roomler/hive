@@ -92,6 +92,18 @@
 //! A read that finds another file at the path than the walk found, put there between the walk and
 //! the read, judges and reads nothing of it, in step 4 and in step 5: the file is not chosen, and a
 //! binding stays where it was.
+//!
+//! **What a tick leaves for the readers.** After a tick the model says of each session which file a
+//! reader may show ([`Model::finding`]): refused, where the file that it is bound to or the session
+//! is marked, or where it is bound to none and a file of its name is marked or was refused on the
+//! tick; the bound file, where the tick found it under a name of its session and no line of it named
+//! another session; gone, where the session is bound and neither holds; not looked at, where it is
+//! bound to none and the store stopped the tick that found a file of its name; and not sure, where
+//! it is bound to none and the tick found no file of its name that it takes, but refused a folder or
+//! did not find a listed one. The file is shown
+//! from a byte that moves with the reads: to the end of the file where a read took a mark away; with
+//! the session to a file that takes it over and begins with the same line, no further than its end;
+//! and to the start of a file that takes it over and begins with another.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -241,6 +253,34 @@ pub(super) struct Model {
     nameless: BTreeMap<Id, usize>,
     /// The ticks since the start: memory alone.
     ticks: u64,
+    /// The files that a judgement refused on the last tick, each with the key of its name.
+    refused: BTreeSet<(Id, String)>,
+    /// Whether the store stopped the last tick at a part.
+    stopped: bool,
+}
+
+/// What the readers may show of a session after a tick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Finding {
+    /// The file at the path, of the identity, from the byte.
+    At {
+        /// Its path in the tree.
+        path: String,
+        /// Its identity.
+        id: Id,
+        /// The byte from which its lines may be shown.
+        from: usize,
+    },
+    /// The tick did not get to a file of it.
+    NotLooked,
+    /// No file is bound to it.
+    NoneListed,
+    /// No file is bound to it, and a folder was refused or not there.
+    NotSure,
+    /// The file that it is bound to is not its transcript any more.
+    Gone,
+    /// Its file, or the session, is marked or refused.
+    Refused,
 }
 
 /// A session that a tick bound to a file.
@@ -258,6 +298,8 @@ pub(super) struct Session {
     pub(super) head: Option<String>,
     /// Whether a refusal marked it.
     pub(super) marked: bool,
+    /// The byte from which the lines of its file may be shown.
+    pub(super) from: usize,
 }
 
 /// What a tick hands on and passes over, each line with the identity of the file that it was read
@@ -297,6 +339,8 @@ impl Model {
     /// says so.
     pub(super) fn tick(&mut self, sight: &Sight, short: Option<usize>) -> Ticked {
         self.ticks += 1;
+        self.refused.clear();
+        self.stopped = false;
         // 1. The walk and the judgement of each folder.
         let mut refused: BTreeSet<Id> = BTreeSet::new();
         let mut entered: Vec<Id> = Vec::new();
@@ -424,12 +468,12 @@ impl Model {
                 // A read of its first line that names a session, judged before it and after it.
                 ticked.judged.push(item.id);
                 if item.refused {
-                    self.refuse(item.id, item.own);
+                    self.refuse(item.id, key, item.own);
                     continue;
                 }
                 ticked.read.push(item.id);
                 if item.refused_after {
-                    self.refuse(item.id, item.own);
+                    self.refuse(item.id, key, item.own);
                     continue;
                 }
                 match file.named() {
@@ -467,6 +511,7 @@ impl Model {
                     read: 0,
                     head: None,
                     marked: false,
+                    from: 0,
                 },
                 _ => continue,
             };
@@ -483,7 +528,7 @@ impl Model {
             }
             ticked.judged.push(item.id);
             if item.refused {
-                self.refuse(item.id, item.own);
+                self.refuse(item.id, key, item.own);
                 continue;
             }
             let same = session.read == 0
@@ -494,9 +539,19 @@ impl Model {
             let lines: Vec<String> = file.from(from).unwrap_or_default().to_vec();
             ticked.read.push(item.id);
             if item.refused_after {
-                self.refuse(item.id, item.own);
+                self.refuse(item.id, key, item.own);
                 continue;
             }
+            // From where its lines may be shown.
+            let left = self.sessions.get(key).map(|left| left.bound);
+            let copy = file.lines.first() == session.head.as_ref();
+            let shown = if marked {
+                length
+            } else if left == Some(item.id) || copy {
+                session.from.min(length)
+            } else {
+                0
+            };
             let read = if marked {
                 ticked
                     .passed
@@ -512,6 +567,7 @@ impl Model {
                 self.others.insert((item.id, key.clone()));
                 continue;
             } else if short == Some(parts) {
+                self.stopped = true;
                 break;
             } else {
                 parts += 1;
@@ -534,6 +590,7 @@ impl Model {
                     read,
                     head: file.lines.first().cloned(),
                     marked: false,
+                    from: shown,
                     ..session
                 },
             );
@@ -548,9 +605,55 @@ impl Model {
         self.handed.remove(&id);
     }
 
-    /// A file that a judgement refused: marked where the person or the system owns it, and each
-    /// session that is bound to it is marked.
-    fn refuse(&mut self, id: Id, own: bool) {
+    /// What the readers may show of the session `key` after the last tick, which saw `sight`.
+    pub(super) fn finding(&self, key: &str, sight: &Sight) -> Finding {
+        let mut named = sight
+            .listed
+            .iter()
+            .filter_map(|listed| match listed {
+                Listed::Walked { items, .. } => Some(items),
+                Listed::Away | Listed::Refused { .. } => None,
+            })
+            .flatten()
+            .filter(|item| item.file().is_some_and(|file| file.key == key));
+        let Some(session) = self.sessions.get(key) else {
+            let named: Vec<&Item> = named.collect();
+            return if named.iter().any(|item| {
+                self.marked.contains(&item.id) || self.refused.contains(&(item.id, key.to_owned()))
+            }) {
+                Finding::Refused
+            } else if self.stopped && !named.is_empty() {
+                Finding::NotLooked
+            } else if sight.listed.iter().any(|listed| match listed {
+                Listed::Away | Listed::Refused { .. } => true,
+                Listed::Walked { items, .. } => items
+                    .iter()
+                    .any(|item| matches!(item.kind, Kind::Folder) && item.refused),
+            }) {
+                Finding::NotSure
+            } else {
+                Finding::NoneListed
+            };
+        };
+        if session.marked || self.marked.contains(&session.bound) {
+            return Finding::Refused;
+        }
+        if self.others.contains(&(session.bound, key.to_owned())) {
+            return Finding::Gone;
+        }
+        named
+            .find(|item| item.id == session.bound)
+            .map_or(Finding::Gone, |item| Finding::At {
+                path: item.path.clone(),
+                id: item.id,
+                from: session.from,
+            })
+    }
+
+    /// A file that a judgement refused, read under the name of the session `key`: marked where the
+    /// person or the system owns it, and each session that is bound to it is marked.
+    fn refuse(&mut self, id: Id, key: &str, own: bool) {
+        self.refused.insert((id, key.to_owned()));
         if own {
             self.marked.insert(id);
         }

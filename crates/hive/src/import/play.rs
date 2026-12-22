@@ -41,6 +41,11 @@
 //! the file or a folder above it was seen at more than one path, or at a path that held another
 //! object.
 //!
+//! What the model leaves for the readers after each tick ([`super::reference::Finding`]) is held to
+//! the same promise: every line of the file that a reader may show of a session, from the byte that
+//! the model gives, is the person's, or a line of the other account that had an excuse on the first
+//! tick after which it may be shown, as if the model had handed it on then.
+//!
 //! A play may be made on disk as well, against the importer ([`Mirror`], [`super::against`]).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -50,7 +55,7 @@ use proptest::prelude::*;
 use proptest::test_runner::{Config, TestCaseError, TestError, TestRunner};
 
 use super::importer::{HEAD_TICKS, spread};
-use super::reference::{File, Id, Item, Kind, Listed, Model, Sight, Ticked};
+use super::reference::{File, Finding, Id, Item, Kind, Listed, Model, Sight, Ticked};
 
 /// The listed folders, in the order of the list.
 pub(super) const LISTED: [&str; 2] = ["la", "up/lb"];
@@ -59,7 +64,7 @@ pub(super) const LISTED: [&str; 2] = ["la", "up/lb"];
 const FIXED: [&str; 4] = ["la", "up", "up/lb", "aside"];
 
 /// The keys of the transcripts of the play.
-const KEYS: u32 = 4;
+pub(super) const KEYS: u32 = 4;
 
 /// The names that a folder is renamed to.
 const NAMES: [&str; 5] = ["a", "m", "z", "p", "q"];
@@ -550,6 +555,12 @@ pub(super) struct Play {
     disagreed: Option<String>,
     /// A line that a tick of the model handed on from a file that it did not read, where one did.
     unread_handed: Option<String>,
+    /// The lines of the other account that a reader may show, by the session, the file and the
+    /// number of the line, since a tick on which each had an excuse.
+    shown: BTreeSet<(u32, Id, usize)>,
+    /// A line of the other account that a reader may show after a tick with no excuse, where one
+    /// may.
+    shown_unexcused: Option<String>,
 }
 
 impl Play {
@@ -614,6 +625,8 @@ impl Play {
             mirror: None,
             disagreed: None,
             unread_handed: None,
+            shown: BTreeSet::new(),
+            shown_unexcused: None,
         };
         for folder in ["la", "up", "up/lb", "aside", "la/a", "la/m", "up/lb/x"] {
             play.insert(folder, true, Who::P, Vec::new());
@@ -712,6 +725,53 @@ impl Play {
             .map(|(line, _)| self.lines[*line].text.clone())
             .collect();
         (texts, self.handed.len())
+    }
+
+    /// What the readers may show of the session `n` after the last tick.
+    pub(super) fn finding(&self, n: u32) -> Finding {
+        self.last_sight().map_or(Finding::NotLooked, |sight| {
+            self.model.finding(&session(n), sight)
+        })
+    }
+
+    /// Holds each line of the other account that a reader may show of a session, after the tick that
+    /// saw `sight`, whose identities in the tree `ids` gives, to an excuse on the first such tick:
+    /// from then on it is excused, until a tick leaves the session refused.
+    fn hold_shown(&mut self, sight: &Sight, ids: &BTreeMap<Id, Id>) {
+        for n in 1..=KEYS {
+            let (path, seen, from) = match self.model.finding(&session(n), sight) {
+                Finding::At { path, id, from } => (path, id, from),
+                Finding::Refused => {
+                    self.shown.retain(|(of, _, _)| *of != n);
+                    continue;
+                }
+                Finding::NotLooked | Finding::NoneListed | Finding::NotSure | Finding::Gone => {
+                    continue;
+                }
+            };
+            let file = sight.listed.iter().find_map(|listed| match listed {
+                Listed::Walked { items, .. } => items.iter().find(|item| item.path == path)?.file(),
+                Listed::Away | Listed::Refused { .. } => None,
+            });
+            let keys = keys_of(sight, &seen);
+            let id = ids.get(&seen).copied().unwrap_or(seen);
+            let mut start = 0;
+            for text in file.map(|file| file.lines.as_slice()).unwrap_or_default() {
+                let shown = start >= from;
+                start += text.len();
+                let line = self.by_text[text];
+                if !shown || self.lines[line].by == Who::P || self.shown.contains(&(n, id, line)) {
+                    continue;
+                }
+                if self.excuses(line, id, &keys).is_empty() && self.shown_unexcused.is_none() {
+                    self.shown_unexcused = Some(format!(
+                        "the line {line} of the other account may be shown of {path}, from the byte {from}, with no excuse after: {}",
+                        self.played()
+                    ));
+                }
+                self.shown.insert((n, id, line));
+            }
+        }
     }
 
     /// The object at `path`.
@@ -1482,6 +1542,7 @@ impl Play {
                 self.others.push((line, excuses));
             }
         }
+        self.hold_shown(&sight, &ids);
         // What this tick found counts as read from the next tick on.
         self.ever_one.extend(self.named_ones.keys().copied());
         for session in std::mem::take(&mut self.seen_now) {
@@ -1826,11 +1887,16 @@ impl Play {
     /// The oracle of the meaning: each line handed on comes from a file that its tick read, each
     /// line of the other account handed on has an excuse, and each line of the person in the one
     /// file of its session in the last sight, which passes and has the name of its session and a
-    /// first line that names a session and names it, is handed on, passed over or taken as read.
+    /// first line that names a session and names it, is handed on, passed over or taken as read;
+    /// and each line of the other account that a reader may show after a tick has an excuse then.
     /// It settles the play first.
     pub(super) fn check(&mut self) -> Result<(), String> {
         self.settle();
-        if let Some(why) = &self.unread_handed {
+        if let Some(why) = self
+            .unread_handed
+            .as_ref()
+            .or(self.shown_unexcused.as_ref())
+        {
             return Err(why.clone());
         }
         for (line, excuses) in self.other_handed() {

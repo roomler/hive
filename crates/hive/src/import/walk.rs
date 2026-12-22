@@ -43,6 +43,13 @@
 //! not open is given as unread with the folders above it ([`Walked::unread`]), so that a marked
 //! folder keeps its mark while anything under it was not read.
 //!
+//! A transcript that another program holds, so that it does not open to be read
+//! ([`super::handle::held`]), is no such case in the walk of the importer. That says nothing of who
+//! may write it, and its rights read beside the program that holds it ([`Handle::beside`]). So the
+//! walk gives it as any other, and the importer judges it and leaves it for a later tick
+//! ([`super::importer`], The read). One whose rights do not read, as under an oplock, is refused, and
+//! so is a folder that another program holds, as nothing under it can be looked at meanwhile.
+//!
 //! Where an open, a listing or a judgement fails because the system has no more open files or
 //! memory for the process ([`super::handle::wanting`]), nothing is refused and nothing is unread:
 //! the walk ends there with that error ([`Walked::wanting`], [`Looked::Wanting`]), and what it did
@@ -53,6 +60,12 @@
 //! identity and its owner ([`Walked::others`]): a mark goes from a folder to each file of the user
 //! under it, whatever its name. A folder whose names do not read is not entered
 //! ([`Walked::entered`]).
+//!
+//! The walk for one path ([`down`]) goes to one file whose path under a listed folder is known, as
+//! the walk for the tree goes to each: the listed folder and its way judged, and each folder of the
+//! path opened relative to the one above it, as itself, and judged before it is entered. It lists
+//! no folder and holds the handle of one alone while it opens what lies in it. A name of the path
+//! that the walk for the tree would pass over, as a link, ends it.
 //!
 //! The judgements keep the answers of their looks over the accounts in the [`folders::Looks`] of
 //! the walk, so a walk makes one look for a group and not one for each folder or file. The census
@@ -72,7 +85,7 @@ use std::path::{Path, PathBuf};
 use hive_claude::transcript::file::{self, Of};
 
 use super::folders::{self, Looks};
-use super::handle::{Handle, Hint, Identity, Kind, Opened, copied, wanting};
+use super::handle::{Handle, Hint, Identity, Kind, Opened, copied, held, wanting};
 
 /// What the judgement of a handle is of.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -286,70 +299,22 @@ pub fn listed(
     judged: Judged,
     marked: &BTreeSet<Identity>,
 ) -> Looked {
-    let handle = match Handle::listed(folder) {
-        Ok(handle) => handle,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Looked::Unread(error),
-        Err(error) if wanting(&error) => return Looked::Wanting(error),
-        Err(error) => {
-            // Looked at for its identity and its owner alone, and refused.
-            let glimpse = match Handle::glimpse_listed(folder) {
-                Err(again) if again.kind() == io::ErrorKind::NotFound => {
-                    return Looked::Unread(error);
-                }
-                Err(again) if wanting(&again) => return Looked::Wanting(again),
-                glimpse => glimpse.ok(),
-            };
-            return Looked::Refused {
-                identity: glimpse.map(|glimpse| glimpse.identity),
-                own: judge.glimpsed(
-                    folder,
-                    Kind::Folder,
-                    glimpse.and_then(|glimpse| glimpse.own),
-                ),
-                error,
-            };
-        }
-    };
-    let identity = match handle.identity() {
-        Ok(identity) => identity,
-        Err(error) if wanting(&error) => return Looked::Wanting(error),
-        Err(error) => {
-            return Looked::Refused {
-                identity: None,
-                own: judge.glimpsed(folder, Kind::Folder, None),
-                error,
-            };
-        }
-    };
-    let refused = |error| {
-        if wanting(&error) {
-            return Looked::Wanting(error);
-        }
-        Looked::Refused {
-            identity: Some(identity),
-            own: judge.owned(&handle, folder),
+    let (handle, identity) = match top(folder, judge) {
+        Ok(top) => top,
+        Err(Shut::Unread(error)) => return Looked::Unread(error),
+        Err(Shut::Wanting(error)) => return Looked::Wanting(error),
+        Err(Shut::Refused {
+            identity,
+            own,
             error,
+        }) => {
+            return Looked::Refused {
+                identity,
+                own,
+                error,
+            };
         }
     };
-    if let Err(error) = judge.judge(&handle, folder, What::Listed) {
-        return refused(error);
-    }
-    match judge.way(folder) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Looked::Unread(error),
-        Err(error) => return refused(error),
-    }
-    // The way that was judged leads to the folder that the handle holds.
-    match Handle::listed(folder).and_then(|again| again.identity()) {
-        Ok(again) if again == identity => {}
-        Ok(_) => {
-            return Looked::Unread(io::Error::other(
-                "another folder came to its path while its way was judged",
-            ));
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Looked::Unread(error),
-        Err(error) => return refused(error),
-    }
     let mut walked = under(handle, folder, identity, (judge, judged), marked);
     // A listed folder whose names do not read is refused whole.
     if let Some(at) = walked
@@ -365,6 +330,148 @@ pub fn listed(
         };
     }
     Looked::Walked { identity, walked }
+}
+
+/// Why no walk goes under a listed folder, as [`Looked`] says it.
+enum Shut {
+    /// [`Looked::Unread`].
+    Unread(io::Error),
+    /// [`Looked::Wanting`].
+    Wanting(io::Error),
+    /// [`Looked::Refused`].
+    Refused {
+        identity: Option<Identity>,
+        own: bool,
+        error: io::Error,
+    },
+}
+
+/// The listed folder `folder`, held open with its identity where a walk may go under it, as
+/// [`listed`] says of the folder and its way.
+fn top(folder: &Path, judge: &dyn Judge) -> Result<(Handle, Identity), Shut> {
+    let handle = match Handle::listed(folder) {
+        Ok(handle) => handle,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(Shut::Unread(error)),
+        Err(error) if wanting(&error) => return Err(Shut::Wanting(error)),
+        Err(error) => {
+            // Looked at for its identity and its owner alone, and refused.
+            let glimpse = match Handle::glimpse_listed(folder) {
+                Err(again) if again.kind() == io::ErrorKind::NotFound => {
+                    return Err(Shut::Unread(error));
+                }
+                Err(again) if wanting(&again) => return Err(Shut::Wanting(again)),
+                glimpse => glimpse.ok(),
+            };
+            return Err(Shut::Refused {
+                identity: glimpse.map(|glimpse| glimpse.identity),
+                own: judge.glimpsed(
+                    folder,
+                    Kind::Folder,
+                    glimpse.and_then(|glimpse| glimpse.own),
+                ),
+                error,
+            });
+        }
+    };
+    let identity = match handle.identity() {
+        Ok(identity) => identity,
+        Err(error) if wanting(&error) => return Err(Shut::Wanting(error)),
+        Err(error) => {
+            return Err(Shut::Refused {
+                identity: None,
+                own: judge.glimpsed(folder, Kind::Folder, None),
+                error,
+            });
+        }
+    };
+    let refused = |error| {
+        if wanting(&error) {
+            return Shut::Wanting(error);
+        }
+        Shut::Refused {
+            identity: Some(identity),
+            own: judge.owned(&handle, folder),
+            error,
+        }
+    };
+    if let Err(error) = judge.judge(&handle, folder, What::Listed) {
+        return Err(refused(error));
+    }
+    match judge.way(folder) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(Shut::Unread(error)),
+        Err(error) => return Err(refused(error)),
+    }
+    // The way that was judged leads to the folder that the handle holds.
+    match Handle::listed(folder).and_then(|again| again.identity()) {
+        Ok(again) if again == identity => Ok((handle, identity)),
+        Ok(_) => Err(Shut::Unread(io::Error::other(
+            "another folder came to its path while its way was judged",
+        ))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(Shut::Unread(error)),
+        Err(error) => Err(refused(error)),
+    }
+}
+
+/// What the walk for one path came to ([`down`]).
+#[derive(Debug)]
+pub(super) enum Down {
+    /// The plain file at the path, held open as itself and not judged: whoever reads it judges it.
+    File(Handle),
+    /// No file there: a name of the path is not there, or is one that the walk for the tree passes
+    /// over or takes for another thing, as a link in the place of a folder or of the file.
+    Absent,
+    /// The listed folder, a folder of the path or the file does not open, or a judgement of a
+    /// folder refused it or does not read. An error that says that the system had no more open
+    /// files or memory ([`super::handle::wanting`]), or that another program holds one of them
+    /// ([`super::handle::held`]), refuses nothing: whoever asked asks again.
+    Unopened(io::Error),
+}
+
+/// The walk for the one path `path` under the listed folder `folder` (the module doc), with
+/// `judge` judging the listed folder, its way and each folder of the path.
+pub(super) fn down(folder: &Path, path: &Path, judge: &dyn Judge) -> Down {
+    let mut handle = match top(folder, judge) {
+        Ok((handle, _)) => handle,
+        Err(Shut::Refused { error, .. } | Shut::Wanting(error)) => return Down::Unopened(error),
+        Err(Shut::Unread(_)) => return Down::Absent,
+    };
+    let mut at = folder.to_owned();
+    let mut names = path.iter().peekable();
+    while let Some(name) = names.next() {
+        at.push(name);
+        let opened = match handle.open(name) {
+            Ok(opened) => opened,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Down::Absent,
+            Err(error) => return Down::Unopened(error),
+        };
+        match (opened, names.peek()) {
+            (Opened::Folder(folder), Some(_)) => {
+                if let Err((_, error)) = passes(&folder, &at, judge) {
+                    return Down::Unopened(error);
+                }
+                handle = folder;
+            }
+            (Opened::File(file), None) => return Down::File(file),
+            _ => return Down::Absent,
+        }
+    }
+    Down::Absent
+}
+
+/// The identity of the folder under a listed folder that `handle` holds at `path`, where a walk may
+/// enter it: its identity reads and its judgement passes. Otherwise why it is refused, with its
+/// identity where that reads.
+fn passes(
+    handle: &Handle,
+    path: &Path,
+    judge: &dyn Judge,
+) -> Result<Identity, (Option<Identity>, io::Error)> {
+    let identity = handle.identity().map_err(|error| (None, error))?;
+    match judge.judge(handle, path, What::Folder) {
+        Ok(()) => Ok(identity),
+        Err(error) => Err((Some(identity), error)),
+    }
 }
 
 /// The transcripts under `folder`, as `hive import transcripts` counts them: the folder opened as
@@ -516,39 +623,29 @@ fn under(
                 continue;
             }
         };
-        let identity = match handle.identity() {
+        // An identity that does not read, and a judgement that refuses or does not read, refuse the
+        // folder.
+        let identity = match passes(&handle, &path, judge) {
             Ok(identity) => identity,
-            Err(error) if wanting(&error) => {
+            Err((_, error)) if wanting(&error) => {
                 walked.wanting = Some(error);
                 continue;
             }
-            Err(error) => {
+            Err((identity, error)) => {
+                let own = match identity {
+                    Some(_) => judge.owned(&handle, &path),
+                    None => judge.glimpsed(&path, Kind::Folder, None),
+                };
                 walked.refused.push(Refused {
-                    own: judge.glimpsed(&path, Kind::Folder, None),
                     path,
-                    identity: None,
+                    identity,
                     above,
+                    own,
                     error,
                 });
                 continue;
             }
         };
-        // A judgement that refuses, or that does not read, refuses the folder.
-        if let Err(error) = judge.judge(&handle, &path, What::Folder) {
-            if wanting(&error) {
-                walked.wanting = Some(error);
-                continue;
-            }
-            let own = judge.owned(&handle, &path);
-            walked.refused.push(Refused {
-                path,
-                identity: Some(identity),
-                above,
-                own,
-                error,
-            });
-            continue;
-        }
         let mut inner = above;
         inner.push(identity);
         if let Some(next) = level(handle, path, inner, (judge, judged, marked), &mut walked) {
@@ -633,27 +730,35 @@ fn level(
                 Ok(Opened::Link | Opened::Other) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) if wanting(&error) => walked.wanting = Some(error),
-                // A transcript that does not open is looked at for its identity and its owner
-                // alone, and refused.
-                Err(error) => match handle.glimpse(&name, &path.join(&name)) {
-                    Ok(glimpse) if glimpse.kind == Kind::Folder => folders.push(name),
-                    Ok(glimpse) => walked.refused_transcripts.push(Refused {
-                        own: judge.glimpsed(&path.join(&name), Kind::File, glimpse.own),
-                        path: path.join(&name),
-                        identity: Some(glimpse.identity),
-                        above: above.clone(),
-                        error,
-                    }),
-                    Err(again) if again.kind() == io::ErrorKind::NotFound => {}
-                    Err(again) if wanting(&again) => walked.wanting = Some(again),
-                    Err(_) => walked.refused_transcripts.push(Refused {
-                        own: judge.glimpsed(&path.join(&name), Kind::File, None),
-                        path: path.join(&name),
-                        identity: None,
-                        above: above.clone(),
-                        error,
-                    }),
-                },
+                Err(error) if judged == Judged::AtTheRead && held(&error) => {
+                    match handle.beside(&name) {
+                        // Another program holds it: found as any other, and judged at its read.
+                        Ok(file) => {
+                            let own = under_marked.then(|| judge.owned(&file, &path.join(&name)));
+                            transcript(
+                                &file,
+                                path.join(&name),
+                                (of, own),
+                                &above,
+                                (judge, judged),
+                                walked,
+                            );
+                        }
+                        Err(again) if wanting(&again) => walked.wanting = Some(again),
+                        Err(_) => {
+                            let at = path.join(&name);
+                            if unopened(&handle, (&name, at), &above, error, judge, walked) {
+                                folders.push(name);
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    let at = path.join(&name);
+                    if unopened(&handle, (&name, at), &above, error, judge, walked) {
+                        folders.push(name);
+                    }
+                }
             },
         }
     }
@@ -666,6 +771,38 @@ fn level(
         above,
         folders: folders.into_iter(),
     })
+}
+
+/// Looks at the entry `name` of the folder that `handle` holds, at `path` and under the folders
+/// `above`, for its identity and its owner alone, where it bears the name of a transcript and did not
+/// open with `error`, and gives it to what the walk refused. Whether it is a folder instead, for the
+/// walk to enter.
+fn unopened(
+    handle: &Handle,
+    (name, path): (&OsStr, PathBuf),
+    above: &[Identity],
+    error: io::Error,
+    judge: &dyn Judge,
+    walked: &mut Walked,
+) -> bool {
+    let (identity, own) = match handle.glimpse(name, &path) {
+        Ok(glimpse) if glimpse.kind == Kind::Folder => return true,
+        Ok(glimpse) => (Some(glimpse.identity), glimpse.own),
+        Err(again) if again.kind() == io::ErrorKind::NotFound => return false,
+        Err(again) if wanting(&again) => {
+            walked.wanting = Some(again);
+            return false;
+        }
+        Err(_) => (None, None),
+    };
+    walked.refused_transcripts.push(Refused {
+        own: judge.glimpsed(&path, Kind::File, own),
+        path,
+        identity,
+        above: above.to_vec(),
+        error,
+    });
+    false
 }
 
 /// Gives the plain file of another name that `file` holds at `path`, under the folders `above`, to
@@ -750,7 +887,7 @@ fn transcript(
 
 /// What the entry `name` of the folder at `folder` is of, where its name is that of a transcript,
 /// from its name and the names of the two folders above it.
-fn transcript_of(name: &OsStr, folder: &Path) -> Option<Of> {
+pub(super) fn transcript_of(name: &OsStr, folder: &Path) -> Option<Of> {
     let name = name.to_str()?;
     if !name.ends_with(file::ENDING) {
         return None;

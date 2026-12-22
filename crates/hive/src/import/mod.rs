@@ -17,6 +17,10 @@
 //! session in the docs states this promise in plain words and names its limits: what the guard of
 //! the import does not stand against, and what it costs the user.
 //!
+//! The importer alone says which file a transcript is. After each tick it leaves that for the
+//! readers of the daemon that show a transcript, with the read of the file under its own judgement
+//! ([`find`]).
+//!
 //! The follower never blocks the harness and never writes to its files. It opens a file for
 //! reading alone, with every sharing flag that lets another process write, rename and remove it,
 //! reads what it needs and closes the file at once, so it holds no handle between two looks. It
@@ -39,6 +43,7 @@
 mod against;
 pub mod background;
 pub mod command;
+pub mod find;
 pub mod folders;
 pub mod follow;
 pub mod handle;
