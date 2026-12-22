@@ -159,7 +159,8 @@ flowchart TB
  today      $0.06   no tier 100%
             cache hit 48%  cold starts 1  $0.05
 -- hive inbox (0)
- 1  analyst  research/cache  idle for you  7m
+ -  analyst  research/cache  idle for you  7m
+    cannot be answered here
 -- hive runs (0)
  #  run    project   took  agents  cost   state
  1  cache  research   10m       1  $0.06  needs you
@@ -343,7 +344,8 @@ flowchart TB
  today      $0.12   no tier 100%
             cache hit 31%  cold starts 2  $0.11
 -- hive inbox (0)
- 1  analyst  research/cache  idle for you  <1m  cold in 5m
+ -  analyst  research/cache  idle for you  <1m  cold in 5m
+    cannot be answered here
 -- hive runs (0)
  #  run    project   took  agents  cost   state
  1  cache  research   12m       1  $0.12  needs you

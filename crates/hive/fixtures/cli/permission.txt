@@ -45,7 +45,13 @@ No session.
  today      $0.01   no tier 100%
             cache hit 97%  cold starts 0  $0.00
 -- hive inbox (0)
- 1  developer  shop-backend/export  waiting  <1m
+ 1  developer  shop-backend/export  permission  <1m
+    | May the tool run?
+    1. | Option 1
+       then | The agent takes option 1.
+    2. | Option 2
+       then | The agent takes option 2.
+    1 blocked
 -- hive runs (0)
  #  run     project       took  agents  cost   state
  1  export  shop-backend   <1m       2  $0.01  needs you
@@ -115,7 +121,8 @@ flowchart TB
  today      $0.01   no tier 100%
             cache hit 97%  cold starts 0  $0.00
 -- hive inbox (0)
- 1  coordinator  shop-backend/export  idle for you  <1m
+ -  coordinator  shop-backend/export  idle for you  <1m
+    cannot be answered here
 -- hive runs (0)
  #  run     project       took  agents  cost   state
  1  export  shop-backend    1m       2  $0.01  needs you

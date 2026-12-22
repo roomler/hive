@@ -8,12 +8,16 @@
 //! the stored output holds for them (`snapshot::filled`).
 //! `hive status --json` holds one member for each route that its loader asked
 //! ([`hive::cli::status::MEMBERS`]), and `trees` as a list of trees. `hive jobs --json` holds a
-//! list of pages of `events.list`, each held as one page ([`PAGED`]).
+//! list of pages of `events.list`, each held as one page ([`PAGED`]). `hive inbox --json` holds the
+//! page of `inbox.list` and beside it, in the member `waiting`, a page of `sessions.list`; of a daemon
+//! that does not serve the inbox it holds that page of sessions alone ([`inbox_faults`]).
 
 use std::path::PathBuf;
 
+use hive::cli::inbox::WAITING;
 use hive::cli::status::MEMBERS;
 use hive_api::contract::cost::CostTable;
+use hive_api::contract::inbox::InboxPage;
 use hive_api::contract::live::EventPage;
 use hive_api::contract::views::{
     AccountPage, Installation, NodePage, One, PlacementPage, ProjectPage, RunPage, RunTree,
@@ -44,6 +48,7 @@ fn held_to(route: &str, value: &Value) -> Result<(), String> {
         "runs.tree" => through::<One<RunTree>>(value),
         "sessions.list" => through::<SessionPage>(value),
         "placements.list" => through::<PlacementPage>(value),
+        "inbox.list" => through::<InboxPage>(value),
         "accounts.list" => through::<AccountPage>(value),
         "cost.get" => through::<CostTable>(value),
         "events.list" => through::<EventPage>(value),
@@ -64,7 +69,7 @@ fn route_of(command: &str) -> Option<&'static str> {
         "tree" => "runs.tree",
         "cost" => "cost.get",
         "accounts" => "accounts.list",
-        "cache" | "sessions" | "inbox" => "sessions.list",
+        "cache" | "sessions" => "sessions.list",
         "events" | "jobs" => "events.list",
         "why" => "placements.list",
         _ => return None,
@@ -102,10 +107,31 @@ fn status_faults(value: &Value) -> Vec<String> {
     faults
 }
 
+/// What `hive inbox --json` holds that does not read as its routes.
+fn inbox_faults(value: &Value) -> Vec<String> {
+    let mut page = value.clone();
+    let waiting = page
+        .as_object_mut()
+        .and_then(|members| members.remove(WAITING));
+    let held = match &waiting {
+        Some(waiting) => vec![
+            ("the page", held_to("inbox.list", &page)),
+            (WAITING, held_to("sessions.list", waiting)),
+        ],
+        None => vec![("the page", held_to("sessions.list", &page))],
+    };
+    held.into_iter()
+        .filter_map(|(member, held)| held.err().map(|why| format!("{member}: {why}")))
+        .collect()
+}
+
 /// What the JSON that `hive <command> --json` printed holds that does not read as its routes.
 pub fn faults_of(command: &str, value: &Value) -> Vec<String> {
     if command == "status" {
         return status_faults(value);
+    }
+    if command == "inbox" {
+        return inbox_faults(value);
     }
     let held = route_of(command).map(|route| {
         if PAGED.contains(&command) {

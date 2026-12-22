@@ -100,25 +100,32 @@ impl Names {
     /// The names of `sessions`: the tree of each of their runs, asked once for each, and the
     /// nodes where `nodes` says so. A run whose tree the daemon does not have is named by its id.
     pub fn of(look: &Look<'_>, sessions: &[SessionView], nodes: bool) -> Result<Self, Fault> {
-        let mut runs: Vec<RunId> = Vec::new();
-        for session in sessions {
-            if !runs.contains(&session.run) {
-                runs.push(session.run);
-            }
-        }
-        let mut names = Self::default();
-        for run in runs {
-            match look.get::<One<RunTree>>("runs.tree", &format!("/v1/runs/{run}/tree"), &[]) {
-                Ok(tree) => names.trees.push(tree.typed.item),
-                Err(fault) if fault.code() == Code::NotThere => {}
-                Err(fault) => return Err(fault),
-            }
-        }
+        let mut names = Self::of_runs(look, sessions.iter().map(|session| session.run))?;
         if nodes && !sessions.is_empty() {
             names.nodes = look
                 .get::<NodePage>("nodes.list", "/v1/nodes", &[])?
                 .typed
                 .items;
+        }
+        Ok(names)
+    }
+
+    /// The names of `runs` and of their agents: the tree of each, asked once. A run whose tree the
+    /// daemon does not have is named by its id.
+    pub fn of_runs(look: &Look<'_>, runs: impl IntoIterator<Item = RunId>) -> Result<Self, Fault> {
+        let mut once: Vec<RunId> = Vec::new();
+        for run in runs {
+            if !once.contains(&run) {
+                once.push(run);
+            }
+        }
+        let mut names = Self::default();
+        for run in once {
+            match look.get::<One<RunTree>>("runs.tree", &format!("/v1/runs/{run}/tree"), &[]) {
+                Ok(tree) => names.trees.push(tree.typed.item),
+                Err(fault) if fault.code() == Code::NotThere => {}
+                Err(fault) => return Err(fault),
+            }
         }
         Ok(names)
     }
