@@ -6,6 +6,10 @@
 //! - a logon trigger of the user alone (`<LogonTrigger><UserId>`), which a user may make without
 //!   elevation, where a trigger of any user needs it;
 //! - the principal: the user, `InteractiveToken`, `LeastPrivilege`;
+//! - the user, in both places, by the SID of the token of this process
+//!   ([`crate::daemon::home::user_sid`]), and by no name: the variables that name a user are what
+//!   the program above set, and a session of OpenSSH has the workgroup in `USERDOMAIN`, which is
+//!   the domain of no account, so the Task Scheduler refused the task;
 //! - the settings: `DisallowStartIfOnBatteries` and `StopIfGoingOnBatteries` false,
 //!   `ExecutionTimeLimit` `PT0S` (none), `MultipleInstancesPolicy` `IgnoreNew`,
 //!   `RestartOnFailure` three times a minute apart, `Hidden`, and `Priority` 5, that of a
@@ -30,12 +34,16 @@
 //! of the language of the system, so where it fails the list of every task, in the form of CSV
 //! and without a line of headings, tells the two apart: a task that the list does not name is not
 //! there, and a task that it names, or a list that failed as well, is an error (`installed_of`).
+//! A task is found and removed by its own name and read for its program alone, so an entry that an
+//! older Hive wrote, which names the user as `DOMAIN\name`, is found, removed and written anew as
+//! any other.
 
 use std::path::Path;
 
 use super::Entry;
 
-/// The XML of the task of an entry, for the user `user` (`DOMAIN\name` as Windows names the user).
+/// The XML of the task of an entry, for the user `user`: the text of the user's SID, such as
+/// `S-1-5-21-...`.
 pub fn task_xml(entry: &Entry, user: &str) -> String {
     let user = escaped(user);
     let name = escaped(&entry.name());
@@ -179,18 +187,16 @@ fn task_file(entry: &Entry, xml: &str) -> std::io::Result<std::path::PathBuf> {
     Ok(file)
 }
 
-/// The user of this process as Windows names it, `DOMAIN\name`.
+/// The user that a task of this process names: the SID of its token, as Windows gives it
+/// (the module doc).
 #[cfg(windows)]
 fn user() -> std::io::Result<String> {
-    let named = |variable: &str| std::env::var(variable).ok().filter(|text| !text.is_empty());
-    match (named("USERDOMAIN"), named("USERNAME")) {
-        (Some(domain), Some(name)) => Ok(format!("{domain}\\{name}")),
-        (None, Some(name)) => Ok(name),
-        _ => Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "the user of this process is not named: USERNAME is not set",
-        )),
-    }
+    crate::daemon::home::user_sid().map_err(|error| {
+        std::io::Error::new(
+            error.kind(),
+            format!("Windows does not say which user this process runs as: {error}"),
+        )
+    })
 }
 
 #[cfg(windows)]
@@ -319,6 +325,9 @@ mod tests {
     use super::*;
     use crate::daemon::install::testing::{entry, snapshots};
 
+    /// The SID of an invented user.
+    const USER: &str = "S-1-5-21-1000000001-1000000002-1000000003-1001";
+
     /// The namespace of a task of the Task Scheduler.
     const NAMESPACE: &str = "http://schemas.microsoft.com/windows/2004/02/mit/task";
 
@@ -328,7 +337,7 @@ mod tests {
             r"C:\Program Files\Hive\hive.exe",
             r"C:\Users\dev\Work & Play\hive home",
         );
-        let xml = task_xml(&entry, r"EXAMPLE\dev");
+        let xml = task_xml(&entry, USER);
         // The check of fixtures holds a snapshot to no address of the web, so the snapshot names
         // the namespace of a task by a word, and the test holds the address here.
         assert!(xml.contains(NAMESPACE), "the task names its namespace");
@@ -336,7 +345,6 @@ mod tests {
         hold::snapshot(&snapshots().join("task.xml"), &held).unwrap_or_else(|why| panic!("{why}"));
         for line in [
             "<LogonTrigger>",
-            r"<UserId>EXAMPLE\dev</UserId>",
             "<LogonType>InteractiveToken</LogonType>",
             "<RunLevel>LeastPrivilege</RunLevel>",
             "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
@@ -351,6 +359,11 @@ mod tests {
             assert!(xml.contains(line), "the task holds {line}:\n{xml}");
         }
         assert_eq!(
+            xml.matches(&format!("<UserId>{USER}</UserId>")).count(),
+            2,
+            "the trigger and the principal name the user by the SID:\n{xml}"
+        );
+        assert_eq!(
             program_of(&xml).as_deref(),
             Some(r"C:\Program Files\Hive\hive.exe"),
             "the program reads back from the XML"
@@ -360,9 +373,54 @@ mod tests {
             ..entry
         };
         assert!(
-            task_xml(&default, r"EXAMPLE\dev").contains("<Arguments>daemon --detached</Arguments>"),
+            task_xml(&default, USER).contains("<Arguments>daemon --detached</Arguments>"),
             "the task of the default home names no home"
         );
+    }
+
+    /// The user of a task is the SID that the system's own `whoami` prints for this process, and no
+    /// name that a variable holds: a session of OpenSSH has the workgroup in `USERDOMAIN`, which is
+    /// the domain of no account.
+    #[cfg(windows)]
+    #[test]
+    fn the_user_of_a_task_is_the_sid_of_the_process_and_no_name_of_a_variable() {
+        let user = user().unwrap_or_else(|why| panic!("Windows names the user: {why}"));
+        let whoami = Path::new(&std::env::var_os("SystemRoot").expect("the folder of Windows"))
+            .join("System32")
+            .join("whoami.exe");
+        let said = std::process::Command::new(whoami)
+            .args(["/user", "/FO", "CSV", "/NH"])
+            .output()
+            .expect("whoami runs");
+        let said = String::from_utf8_lossy(&said.stdout).into_owned();
+        let sid = said.trim().rsplit(',').next().unwrap_or_default();
+        assert!(sid.starts_with("\"S-1-"), "whoami prints a SID last");
+        assert!(
+            sid.trim_matches('"') == user,
+            "the task names the user by the SID of the process, as whoami prints it"
+        );
+    }
+
+    /// An entry that an older Hive wrote names the user as `DOMAIN\name`. It is read as any other,
+    /// so `uninstall` finds it, and an install of the same program finds it there and writes it anew.
+    #[test]
+    fn an_entry_that_names_its_user_as_an_older_hive_did_is_found() {
+        use super::super::{Done, Installed};
+
+        let entry = entry(r"C:\Hive\hive.exe", r"C:\hive home");
+        let older = task_xml(&entry, r"EXAMPLE\dev");
+        assert!(older.contains(r"<UserId>EXAMPLE\dev</UserId>"));
+        let was = installed_of(&entry.name(), Ok(older), || {
+            panic!("a query that answered asks for no list")
+        })
+        .expect("the task reads");
+        assert_eq!(
+            was,
+            Installed::Yes {
+                program: entry.program.clone()
+            }
+        );
+        assert_eq!(done_of(&was, &entry.program), Done::AlreadyInstalled);
     }
 
     /// A query of a task that failed is told apart by the list of every task: a task that the list
@@ -376,7 +434,7 @@ mod tests {
         use super::super::Installed;
 
         let tasks = "\"\\Example Update Task\",\"12/15/2026 1:00:00 PM\",\"Ready\"\r\n\"\\Example\\hive-daemon\",\"N/A\",\"Ready\"\r\n\"\\HIVE-DAEMON-0A1B2C3D\",\"N/A\",\"Running\"\r\n";
-        let xml = task_xml(&entry(r"C:\Hive\hive.exe", r"C:\hive home"), r"EXAMPLE\dev");
+        let xml = task_xml(&entry(r"C:\Hive\hive.exe", r"C:\hive home"), USER);
         let failed = || Err(io::Error::other("schtasks ended with 1: a message"));
         let listed = Cell::new(0);
         let list = |answer: io::Result<&'static str>| {
