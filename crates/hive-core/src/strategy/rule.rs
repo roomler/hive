@@ -29,16 +29,8 @@ pub(super) fn rule_kinds() -> Vec<Generator> {
         every(),
         duration(),
     )
-        .prop_map(
-            |((rule, project), point, call, asked, done, took)| rule::Decided {
-                rule,
-                project,
-                point,
-                call,
-                asked,
-                done,
-                took,
-            },
-        );
+        .prop_map(|((rule, project), point, call, asked, done, took)| {
+            rule::Decided::by_the_daemon(rule, project, point, call, asked, done, took)
+        });
     vec![kind(decided)]
 }
