@@ -38,6 +38,7 @@ fn found(installed: bool) -> Found {
         elevated: false,
         home_exists: installed,
         database: installed,
+        unproven: hive::setup::made::Unproven::default(),
         missing: Vec::new(),
         record: None,
         profiles: vec![(profile(), Profile::Clear)],

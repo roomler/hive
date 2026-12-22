@@ -40,6 +40,9 @@ const MARK: &[u8; 16] = b"SQLite format 3\0";
 /// the most significant first.
 const USER_VERSION: usize = 60;
 
+/// Where that header keeps the application id, in the same form.
+const APPLICATION: usize = 68;
+
 /// The ending of the journal of write-ahead beside a database.
 const JOURNAL: &str = "-wal";
 
@@ -95,12 +98,82 @@ pub fn judge(home: &Path) -> Guarded {
     }
 }
 
+/// Whether `file` is a database of Hive, by the application id that the store gives it. The id is
+/// read from the header, and where that holds none yet, from the journal: a store that was never
+/// closed has it there alone. The files are read as they lie and not through SQLite, which would
+/// make files beside the database of another program. What does not read is none of Hive.
+pub fn is_of_hive(file: &Path) -> bool {
+    let mut header = [0_u8; APPLICATION + 4];
+    if !File::open(file)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .is_ok_and(|()| header.starts_with(MARK))
+    {
+        return false;
+    }
+    match application(&header) {
+        Some(0) => {
+            // Beside the file, or, on Linux and macOS, beside what it leads to as a link.
+            let target = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+            is_journal_of_hive(&journal_of(file)) || is_journal_of_hive(&journal_of(&target))
+        }
+        id => id == Some(schema::APPLICATION_ID),
+    }
+}
+
+/// Whether `file` is a database of Hive by its journal alone, which then must not go before it.
+pub fn by_journal(file: &Path) -> bool {
+    let mut header = [0_u8; APPLICATION + 4];
+    File::open(file)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .is_ok_and(|()| application(&header) == Some(0))
+        && is_of_hive(file)
+}
+
+/// The journal of write-ahead beside `file`.
+fn journal_of(file: &Path) -> PathBuf {
+    let mut journal = file.as_os_str().to_owned();
+    journal.push(JOURNAL);
+    PathBuf::from(journal)
+}
+
+/// Whether `journal` is one of write-ahead that holds the first page of a database of Hive.
+pub fn is_journal_of_hive(journal: &Path) -> bool {
+    in_journal(journal).is_ok_and(|found| found)
+}
+
+/// The application id in the first page of a database.
+fn application(page: &[u8]) -> Option<i32> {
+    let id = page.get(APPLICATION..APPLICATION + 4)?;
+    Some(i32::from_be_bytes(id.try_into().ok()?))
+}
+
+/// Whether a journal holds a first page with the application id of Hive. The journal
+/// begins with a header of 32 bytes, with the size of a page at byte 8, and holds one frame after
+/// the other: 24 bytes, with the number of the page first, and the page.
+fn in_journal(journal: &Path) -> std::io::Result<bool> {
+    let mut journal = File::open(journal)?;
+    let mut header = [0_u8; 32];
+    journal.read_exact(&mut header)?;
+    let size = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+    if !(512..=65536).contains(&size) || !size.is_power_of_two() {
+        return Ok(false);
+    }
+    let mut frame = vec![0_u8; 24 + size as usize];
+    loop {
+        // The end of the journal is an error, which says that no such page came.
+        journal.read_exact(&mut frame)?;
+        if frame.starts_with(&[0, 0, 0, 1])
+            && application(&frame[24..]) == Some(schema::APPLICATION_ID)
+        {
+            return Ok(true);
+        }
+    }
+}
+
 /// Whether the journal of write-ahead beside `file` holds no change: it is missing, or a file
 /// of no bytes. A journal that cannot be looked at may hold changes.
 fn journal_is_empty(file: &Path) -> bool {
-    let mut journal = PathBuf::from(file).into_os_string();
-    journal.push(JOURNAL);
-    match fs::metadata(journal) {
+    match fs::metadata(journal_of(file)) {
         Ok(journal) => journal.is_file() && journal.len() == 0,
         Err(error) => error.kind() == ErrorKind::NotFound,
     }

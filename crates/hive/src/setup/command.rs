@@ -9,7 +9,7 @@
 //! | Code | When |
 //! |---|---|
 //! | 0 | every step ran, or `--dry-run` printed them |
-//! | 1 | a step failed, an entry of the start at logon that this user may not change is left ([`State::Left`](super::steps::State::Left)), the home's database is newer than this build ([`super::guard`]), or the process is elevated ([`super::session`]) |
+//! | 1 | a step failed, an entry of the start at logon that this user may not change is left ([`State::Left`](super::steps::State::Left)), the home's database is newer than this build ([`super::guard`]), the home is a folder that is none and holds files under names of Hive's ([`super::made::unproven`]), a dry run finds that the home may not go, or the process is elevated ([`super::session`]) |
 //! | 2 | the words are wrong |
 //!
 //! Without `--json` each step is said on the standard output as it ends, and what the children
@@ -140,7 +140,7 @@ pub const COMMAND: Command = Command {
             value: Value::Flag,
             many: false,
             required: false,
-            about: "With --undo, removes the home last, its database and logs with it.",
+            about: "With --undo, removes what Hive made in the home last, its database and logs with it.",
         },
     ],
     clashes: &[],
@@ -474,7 +474,7 @@ fn setup(
         }
     };
     if options.dry_run {
-        return dry_run(&options, &found, output, errors);
+        return dry_run(&options, &found, user.as_deref(), output, errors);
     }
     let mut doer = Real {
         home: found.layout.home.clone(),
@@ -563,7 +563,12 @@ fn found(
         logon,
         elevated: session::elevated(),
         home_exists: layout.home.is_dir(),
-        database: layout.home.join(hive_store::sqlite::FILE).is_file(),
+        database: super::made::holds_hive(&layout.home),
+        unproven: if options.undo {
+            super::made::Unproven::default()
+        } else {
+            super::made::unproven(&layout.home)
+        },
         missing: steps::missing(&layout, entries.as_deref()),
         this,
         installed,
@@ -574,26 +579,34 @@ fn found(
     })
 }
 
-/// `--dry-run`: the steps, and nothing done.
+/// `--dry-run`: the steps, and nothing done. It ends with 1 where the run would be refused, and where
+/// a step of it would be.
 fn dry_run(
     options: &Options,
     found: &Found,
+    user: Option<&Path>,
     output: &mut dyn Write,
     errors: &mut dyn Write,
 ) -> ExitCode {
-    if found.elevated {
-        let _ = writeln!(errors, "hive setup: {}", steps::Refused::Elevated);
+    if let Some(refused) = steps::refused(options, found) {
+        let _ = writeln!(errors, "hive setup: {refused}");
         return ExitCode::FAILURE;
     }
     let plan = steps::plan(options, found);
-    let outcome = planned(&plan, &found.layout);
+    let outcome = planned(&plan, &found.layout, user);
+    let mut code = ExitCode::SUCCESS;
     if options.json {
-        return json(&outcome, output, errors);
+        code = json(&outcome, output, errors);
     }
     for ran in &outcome.steps {
-        let _ = writeln!(output, "hive setup would: {}", ran.says);
+        if ran.state == State::Failed {
+            let _ = writeln!(errors, "hive setup would fail: {}", ran.says);
+            code = ExitCode::FAILURE;
+        } else if !options.json {
+            let _ = writeln!(output, "hive setup would: {}", ran.says);
+        }
     }
-    ExitCode::SUCCESS
+    code
 }
 
 /// The end of a run: the outcome as JSON, or, once, the step at which a failed run stopped and why,
