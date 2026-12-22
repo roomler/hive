@@ -28,8 +28,9 @@
 //! (no token), where the point takes no answer, and where the answer goes on with nothing to add.
 //! A reply never says `allow`: the list never grants a permission ([`Go::On`]). A refusal or a hold
 //! is the whole reply, with no context beside it. What a point cannot take of an answer is left
-//! out: the list gives no more than its point can take, and the reply holds that again. Several
-//! texts of context are joined by a blank line.
+//! out, and the rest of it is given: a refusal at a point that cannot refuse is the reply of its
+//! rewrite and its context. The list gives no more than its point can take, and the reply holds
+//! that again. Several texts of context are joined by a blank line.
 
 use std::collections::BTreeMap;
 
@@ -97,8 +98,8 @@ pub fn reply(point: Point, answer: &Answer, tested: Option<&Tested>) -> Vec<u8> 
     let value = match &answer.go {
         Go::Refused { reason, .. } if can.refuse => refused(point, name, reason),
         Go::Held { reason, .. } if can.hold => held(point, name, reason),
-        Go::Refused { .. } | Go::Held { .. } => None,
-        Go::On => went_on(point, name, can, answer),
+        // A refusal or a hold that the point cannot take is left out, and the rest is given.
+        Go::Refused { .. } | Go::Held { .. } | Go::On => went_on(point, name, can, answer),
         // A way to go that a later contract adds has no form here until this module names it.
         _ => unread(point, name, can),
     };

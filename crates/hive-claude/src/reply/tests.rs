@@ -267,6 +267,38 @@ fn a_reply_holds_no_more_than_its_point_can_take() {
     }
 }
 
+/// A refusal or a hold that its point cannot take is left out, and the rest of the answer is
+/// replied: the rewrite and the context reach the harness as they do with no refusal beside them.
+#[test]
+fn a_refusal_that_a_point_cannot_take_costs_nothing_else_of_the_answer() {
+    let token = token();
+    let mut given = 0;
+    for (point, can) in points() {
+        for answer in answers() {
+            let stops = match answer.go {
+                Go::Refused { .. } => can.refuse,
+                Go::Held { .. } => can.hold,
+                _ => true,
+            };
+            if stops {
+                continue;
+            }
+            let rest = Answer {
+                go: Go::On,
+                ..answer.clone()
+            };
+            let reply_of_all = reply(point, &answer, Some(&token));
+            assert_eq!(
+                String::from_utf8_lossy(&reply_of_all),
+                String::from_utf8_lossy(&reply(point, &rest, Some(&token))),
+                "{point:?}: {answer:?}"
+            );
+            given += usize::from(!reply_of_all.is_empty());
+        }
+    }
+    assert!(given > 0, "some of them hold a rewrite or context");
+}
+
 /// The points that the reply declares are those that the hooks of setup reach, each within the
 /// most that an answer may do at its point, and the capabilities are those that the points need.
 #[test]
