@@ -87,19 +87,18 @@ impl Folders {
 }
 
 impl Drop for Folders {
-    /// A test that fails midway leaves no daemon of its prefix running: undo, through the
-    /// installed program, stops it and takes back what setup did. Nothing here may panic, as a
+    /// A test that fails midway leaves no daemon of its prefix running: undo, through the binary of
+    /// this build, stops it and takes back what setup did. Nothing here may panic, as a
     /// second panic would end the run.
     fn drop(&mut self) {
-        let program = self.program();
-        if !std::thread::panicking() || !program.is_file() {
+        if !std::thread::panicking() || !self.program().is_file() {
             return;
         }
         let Some(prefix) = self.prefix.to_str() else {
             return;
         };
         let starts = starts();
-        let child = Command::new(&program)
+        let child = Command::new(this_build())
             .args([
                 "setup",
                 "--prefix",
@@ -772,5 +771,70 @@ fn setup_with_logon_starts_the_daemon_and_undo_removes_the_entry() {
         installed(&entry).expect("the system reads"),
         Entered::No,
         "undo removed the entry"
+    );
+}
+
+/// Puts a file that the system does not start in the place of the installed program, whose own file
+/// goes to `aside` while its daemon runs from it: one without the right to run, as on a disk that
+/// starts no program, one that the system kills as it starts, as macOS does with a program that its
+/// policy forbids, or on Windows a file that is no program.
+fn unstartable(program: &Path, aside: &Path, killed: bool) {
+    fs::create_dir_all(aside.parent().expect("a folder")).expect("the folder is made");
+    fs::rename(program, aside).expect("the installed program is moved aside");
+    fs::write(program, b"#!/bin/sh\nkill -9 $$\n").expect("the file is written");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = if killed { 0o755 } else { 0o644 };
+        fs::set_permissions(program, fs::Permissions::from_mode(mode)).expect("its mode");
+    }
+    #[cfg(not(unix))]
+    let _ = killed;
+}
+
+/// Where the system does not start the installed program, setup from a download still replaces it,
+/// and undo from a download still takes everything out: the program that runs stops the daemon and
+/// undoes the profile in its place.
+#[test]
+fn an_installed_program_that_does_not_start_stops_neither_setup_nor_undo() {
+    let folders = Folders::new("setup-prefix-unstartable");
+    let before = listed(folders.test.folder());
+    let aside = folders.test.folder().join("aside");
+    let mut words = vec!["--no-logon"];
+    words.extend(folders.config_dir());
+    outcome(&folders.setup(this_build(), &words), 0);
+    unstartable(&folders.program(), &aside.join("first"), false);
+    outcome(&folders.setup(this_build(), &words), 0);
+    assert_eq!(
+        fs::read(folders.program()).expect("the program is installed"),
+        fs::read(this_build()).expect("the binary of this build reads"),
+        "setup from the download puts a program that starts in its place"
+    );
+    assert!(
+        folders.prefix_home().join("api.json").is_file(),
+        "the daemon of the home runs"
+    );
+    unstartable(&folders.program(), &aside.join("second"), true);
+    // Undo waits for the process of the daemon by the program that it runs, which the test moved.
+    #[cfg(windows)]
+    let daemon = hive::setup::remove::daemon_of(&folders.prefix_home(), &aside.join("second"))
+        .expect("the daemon runs from the file that was moved aside");
+    words.push("--undo");
+    let undone = outcome(&folders.setup(this_build(), &words), 0);
+    assert_eq!(undone.record, None);
+    #[cfg(windows)]
+    assert!(
+        daemon.ended(std::time::Duration::from_secs(60)),
+        "undo stopped the daemon"
+    );
+    words.push("--remove-home");
+    outcome(&folders.setup(this_build(), &words), 0);
+    // The home, which the first undo kept, kept the prefix that setup made around it.
+    fs::remove_dir(&folders.prefix).expect("nothing is left under the prefix");
+    fs::remove_dir_all(&aside).expect("no daemon runs from the files that were moved aside");
+    assert_eq!(
+        listed(folders.test.folder()),
+        before,
+        "undo leaves every file as it was before setup"
     );
 }
