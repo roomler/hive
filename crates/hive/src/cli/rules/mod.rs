@@ -8,6 +8,11 @@
 //! daemon published (`crate::rules::table`) and says whether the daemon holds this list, another,
 //! or none.
 //!
+//! Whether the daemon takes the person's answers to the items of the inbox is a setting of the
+//! daemon and no line of the file, and it switches on the rule that keeps those answers with the
+//! person. The command knows it from the same table: the rule is in the list that it makes where
+//! it is in the list that the daemon published.
+//!
 //! A file that makes no list is said on the standard error, with the line of each problem of the
 //! file or with the rule that the list refused, and then the list in force: the version of the
 //! list that the daemon holds, which stays in force, or that no daemon has published one. Nothing
@@ -21,7 +26,8 @@ use hive_core::id::SessionId;
 use hive_core::time::Timestamp;
 use hive_registry::file::{Disk, Files};
 use hive_rules::contract::SanitizerRules;
-use hive_rules::guard::{CacheClocks, CacheNow};
+use hive_rules::guard::{CacheClocks, CacheNow, answers};
+use hive_rules::list::Origin;
 use hive_rules::points;
 
 use super::code::Code;
@@ -76,12 +82,14 @@ fn parsed(call: &mut Call<'_, '_>) -> Code {
 
 /// Runs `hive rules` in the home `home`, reading its files through `files`.
 pub fn run(home: &Path, files: &dyn Files, output: &mut dyn Write, errors: &mut dyn Write) -> Code {
+    let published = table::read(home);
     let made = file::read(home, files)
         .map_err(|unread| unread.to_string())
         .and_then(|definitions| {
             let handles = Handles {
                 caches: Arc::new(NoCaches),
                 profiles: Arc::new(making::HomeProfiles(home.to_owned())),
+                takes_answers: published.as_ref().is_some_and(takes_answers),
             };
             making::make(SanitizerRules::of_this_build(), &definitions, &handles)
                 .map(|list| Table::of(&list, &definitions))
@@ -91,7 +99,7 @@ pub fn run(home: &Path, files: &dyn Files, output: &mut dyn Write, errors: &mut 
         Ok(table) => table,
         Err(said) => {
             let _ = writeln!(errors, "hive rules: no list: {said}");
-            let _ = match table::read(home) {
+            let _ = match published {
                 Some(held) => writeln!(
                     errors,
                     "hive rules: the daemon holds the list of the version {}, which stays in force.",
@@ -105,7 +113,7 @@ pub fn run(home: &Path, files: &dyn Files, output: &mut dyn Write, errors: &mut 
             return Code::Failed;
         }
     };
-    let in_force = match table::read(home) {
+    let in_force = match published {
         Some(held) if held.version == table.version => InForce::Same,
         Some(held) => InForce::Other(held.version),
         None => InForce::None,
@@ -114,6 +122,15 @@ pub fn run(home: &Path, files: &dyn Files, output: &mut dyn Write, errors: &mut 
         Ok(()) => Code::Done,
         Err(_) => Code::Failed,
     }
+}
+
+/// Whether the daemon that published this table takes the person's answers to the items of the
+/// inbox (the module doc).
+fn takes_answers(published: &Table) -> bool {
+    published
+        .rules
+        .iter()
+        .any(|row| row.from == Origin::BuiltIn && row.name.as_str() == answers::NAME)
 }
 
 /// Writes the lines of a list.

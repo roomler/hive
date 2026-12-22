@@ -2,14 +2,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use hive_core::id::SessionId;
+use hive_core::event::tool::ToolClass;
+use hive_core::id::{ExternalId, NodeId, RANDOM_BYTES, SessionId};
 use hive_core::name::{RuleName, TemplateName};
 use hive_core::time::{Duration, Timestamp};
-use hive_rules::contract::{Answered, Ask, ListError, Point, Runner, Unreachable, Verdict, Wait};
-use hive_rules::guard::{self, CacheClocks, CacheNow, GuardSettings};
+use hive_rules::contract::{
+    Answered, Ask, Can, ListError, Point, Runner, Subject, Through, Unreachable, Verdict, Wait,
+};
+use hive_rules::guard::{self, CacheClocks, CacheNow, GuardSettings, answers};
 use hive_rules::list::Origin;
 use hive_rules::list::asker::Asker;
 use hive_rules::list::defined::{Act, Definition, When};
+use serde_json::value::to_raw_value;
 
 use super::*;
 
@@ -50,7 +54,39 @@ pub(in crate::rules) fn handles() -> Handles {
     Handles {
         caches: Arc::new(NoCaches),
         profiles: Arc::new(NoProfiles),
+        takes_answers: false,
     }
+}
+
+/// The handles of a daemon that takes the person's answers to the items of the inbox.
+pub(in crate::rules) fn taking_answers() -> Handles {
+    Handles {
+        takes_answers: true,
+        ..handles()
+    }
+}
+
+/// A command by which an agent would answer an item of the inbox.
+pub(in crate::rules) const ANSWERS: &str = "curl -X POST http://127.0.0.1:7777/v1/inbox/1/answer";
+
+/// The ask of a shell's call that runs `command`, about to run, of a harness that lets an answer
+/// refuse, hold, rewrite and add context.
+pub(in crate::rules) fn runs(command: &str) -> Ask {
+    let at = Timestamp::from_unix_millis(2_000).unwrap_or_else(|error| panic!("{error:?}"));
+    let mut ask = Ask::new(
+        Point::ToolAboutToRun,
+        Through::Hook,
+        at,
+        NodeId::new(at, [28; RANDOM_BYTES]),
+        Subject::ToolCall {
+            tool: ExternalId::from_reported("Bash").unwrap_or_else(|error| panic!("{error:?}")),
+            class: Some(ToolClass::Execute),
+            input: to_raw_value(&serde_json::json!({ "command": command }))
+                .unwrap_or_else(|error| panic!("{error}")),
+        },
+    );
+    ask.can = Can::new(true, true, true, true);
+    ask
 }
 
 pub(in crate::rules) fn name(text: &str) -> RuleName {
@@ -142,14 +178,23 @@ fn the_built_in_rules_stand_before_the_rules_of_the_file() {
     };
     let list = make(SanitizerRules::of_this_build(), &definitions, &handles())
         .unwrap_or_else(|error| panic!("the list is made: {error}"));
-    assert_eq!(
-        names(&list),
-        vec![
-            (guard::NAME.to_owned(), Origin::BuiltIn),
-            ("no-force-push".to_owned(), Origin::File),
-            ("no-secrets".to_owned(), Origin::File),
-        ]
-    );
+    let by_the_file = vec![
+        (guard::NAME.to_owned(), Origin::BuiltIn),
+        ("no-force-push".to_owned(), Origin::File),
+        ("no-secrets".to_owned(), Origin::File),
+    ];
+    assert_eq!(names(&list), by_the_file);
+    // Where the daemon takes the person's answers, the rule that keeps them the person's stands
+    // before every other, with no line in the file.
+    let taking = make(
+        SanitizerRules::of_this_build(),
+        &definitions,
+        &taking_answers(),
+    )
+    .unwrap_or_else(|error| panic!("the list is made: {error}"));
+    let mut expected = vec![(answers::NAME.to_owned(), Origin::BuiltIn)];
+    expected.extend(by_the_file);
+    assert_eq!(names(&taking), expected);
     assert_eq!(
         list.unreachables()
             .closed_by(Point::ToolAboutToRun, Answered::Node),

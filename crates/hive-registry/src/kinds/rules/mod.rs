@@ -32,7 +32,9 @@
 //! Each is a problem at its line, so that `hive check` says it before the daemon refuses the list.
 //!
 //! - Every rule has a `name`, unique in its file: `duplicate_name` at the second. Where
-//!   `[cache_guard]` stands, the name of the guard, [`GUARD_NAME`], is taken too:
+//!   `[cache_guard]` stands, the name of the guard, [`GUARD_NAME`], is taken too, and the name of
+//!   the rule that keeps the answers to the inbox with the person, [`ANSWERS_NAME`], is taken in
+//!   every file, since the daemon switches that rule on and no line of the file does:
 //!   `duplicate_name` at the rule that has it.
 //! - `at` names one point at least, and each point is one of [`POINTS`]: `wrong_value` at the
 //!   point otherwise, with the points listed.
@@ -47,8 +49,9 @@
 //!   `unreachable = "closed"` beside it is `wrong_value`.
 //!
 //! The kind keeps its own copy of the names of the points and of how long each waits, and of the
-//! name of the guard, since the registry does not build on the crate of the rules. A test of
-//! `hive` holds each copy equal to the rules' (`the_registry_knows_the_points_as_the_rules_do`).
+//! names of the two rules built into Hive, since the registry does not build on the crate of the
+//! rules. A test of `hive` holds each copy equal to the rules'
+//! (`the_registry_knows_the_points_as_the_rules_do`).
 //!
 //! # The schema
 //!
@@ -58,7 +61,7 @@
 //! `h`. What the reader alone refuses, since it weighs keys against each other or rules against
 //! the list, is the rest of the rules above: a key that the action needs or does not take, a
 //! template on a point that may not run it, `reports = true` beside `unreachable = "closed"`, a
-//! name given twice or the guard's, and a limit too large for a time.
+//! name given twice or that of a rule built into Hive, and a limit too large for a time.
 
 use hive_core::event::template::Point;
 use hive_core::event::tool::ToolClass;
@@ -86,6 +89,10 @@ const PATTERNS: &[Pattern] = &[Pattern {
 /// The name of the cache guard among the rules of the list. A copy of the rules'
 /// `guard::NAME`.
 pub const GUARD_NAME: &str = "cache-guard";
+
+/// The name of the rule built into Hive that keeps the answers to the items of the inbox with the
+/// person. A copy of the rules' `guard::answers::NAME`.
+pub const ANSWERS_NAME: &str = "answers-are-the-persons";
 
 /// How long a point waits for its answer, as the rules' `Wait` says it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -177,6 +184,14 @@ impl Kind for RulesKind {
                     Code::DuplicateName,
                     format!(
                         "each rule has a name of its own, and the cache guard, which `[cache_guard]` switches on, has `{GUARD_NAME}`"
+                    ),
+                ));
+            } else if entry.name.as_str() == ANSWERS_NAME {
+                problems.push(file.problem(
+                    &Places::key(&at, "name"),
+                    Code::DuplicateName,
+                    format!(
+                        "each rule has a name of its own, and the rule built into Hive that keeps the answers to the inbox with the person has `{ANSWERS_NAME}`"
                     ),
                 ));
             }

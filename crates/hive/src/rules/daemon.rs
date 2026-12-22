@@ -85,7 +85,8 @@ struct Unwritten {
 impl Rules {
     /// Makes the list in force at the start of the daemon of `home` from the file as the registry
     /// read it, `read`, with the profiles of Hive's setups that a list may not close a point of,
-    /// `profiles`, and says what came of it.
+    /// `profiles`, and says what came of it. `takes_answers` says whether the daemon takes the
+    /// person's answers to the items of the inbox (`Handles::takes_answers`).
     ///
     /// # Errors
     ///
@@ -94,11 +95,13 @@ impl Rules {
         home: &Path,
         read: Result<Definitions, Unread>,
         profiles: Arc<dyn Profiles>,
+        takes_answers: bool,
     ) -> io::Result<(Self, Vec<String>)> {
         let caches = Arc::new(Caches::default());
         let handles = Handles {
             caches: Arc::clone(&caches) as Arc<dyn CacheClocks>,
             profiles,
+            takes_answers,
         };
         let definitions = read.as_ref().ok().cloned();
         let (asker, started) = start::start(home, SanitizerRules::of_this_build(), read, &handles)?;

@@ -2,12 +2,15 @@
 //! before the installation's.
 //!
 //! One line for each rule, with a comment naming its block above it, so that the blocks that add
-//! a rule later add their own lines and change no other. Each rule is on only where its settings
-//! say so: a build adds no behaviour that the person did not switch on.
+//! a rule later add their own lines and change no other. Each rule is on only where the person
+//! switched on what it is for: a build adds no behaviour that the person did not switch on. Most
+//! are switched on by their settings in the installation's file of rules. A rule that is on
+//! whatever that file says, or fails to say, stands before them ([`whatever_the_file_says`]).
 
 use std::sync::Arc;
 
 use hive_rules::contract::Rule;
+use hive_rules::guard::answers::AnswersAreThePersons;
 use hive_rules::guard::{CacheClocks, CacheGuard, GuardSettings};
 
 /// The settings of the rules built into Hive, from the installation's file of rules.
@@ -25,10 +28,33 @@ pub struct Handles {
     /// The profiles of Hive's setups, which a list may not close a point of where they still
     /// hold a hook of the type `http` (`making.rs`).
     pub profiles: Arc<dyn super::making::Profiles>,
+    /// Whether the daemon takes the person's answers to the items of the inbox, which is where
+    /// the person switched on the installation's setting steer.
+    pub takes_answers: bool,
 }
 
-/// The rules built into Hive that the settings switch on, in order.
+/// The rules built into Hive, in order: those that are on whatever the file says, then those that
+/// its settings switch on.
 pub fn built_in(settings: &Settings, handles: &Handles) -> Vec<Arc<dyn Rule>> {
+    let mut rules = whatever_the_file_says(handles);
+    rules.extend(by_the_file(settings, handles));
+    rules
+}
+
+/// The rules built into Hive that are on whatever the installation's file of rules says, in order.
+/// They stand where that file is refused as well (`super::start`).
+pub fn whatever_the_file_says(handles: &Handles) -> Vec<Arc<dyn Rule>> {
+    let mut rules: Vec<Arc<dyn Rule>> = Vec::new();
+    // B28
+    if handles.takes_answers {
+        rules.push(Arc::new(AnswersAreThePersons::new()));
+    }
+    rules
+}
+
+/// The rules built into Hive that the settings of the installation's file of rules switch on, in
+/// order.
+pub fn by_the_file(settings: &Settings, handles: &Handles) -> Vec<Arc<dyn Rule>> {
     let mut rules: Vec<Arc<dyn Rule>> = Vec::new();
     // B28
     if let Some(guard) = settings.cache_guard {
