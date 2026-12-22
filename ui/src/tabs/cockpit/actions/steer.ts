@@ -1,0 +1,138 @@
+// The actions on one session, stop and pause: how a question names the session, and what the page
+// says of a command.
+//
+// Each is a command of the API with the person as its actor, as on the command line (`hive steer`)
+// and in the terminal UI: `sessions.stop` and `sessions.interrupt`. Each asks once more before it is
+// sent. What becomes of it is held by `commands.ts`, which outlives the row that it was asked in.
+
+import { Refused } from "../../../api/client.ts";
+import { plain } from "../model/page.ts";
+
+/** An action on a session. */
+export type Action = "stop" | "pause";
+
+/** What became of a command. */
+export type Stand =
+  /** It is on its way. */
+  | { at: "sending" }
+  /** The daemon took it: the event that records it is kept. It acts on the session after that, and
+   * says a failure in its log alone, so the page does not say yet that the session stopped. */
+  | { at: "taken" }
+  /** The daemon says that the session ended. */
+  | { at: "ended" }
+  /** The daemon says that it knows no such session. */
+  | { at: "gone" }
+  /** The session of a stop was asked for long enough, and did not end as far as the page knows, as `why`
+   * says. */
+  | { at: "still"; why: string }
+  /** The daemon refused it, as `why` says in whole sentences. */
+  | { at: "refused"; why: string }
+  /** Whether the daemon took it is not known, as `why` says. */
+  | { at: "unknown"; why: string };
+
+/** Where a command stands that the person should look at. */
+export const ALARMS: readonly Stand["at"][] = ["refused", "unknown", "still", "gone"];
+
+/** A session as its row names it. */
+export interface Row {
+  id: string;
+  /** The number and the name of the agent. Needs you gives no number. */
+  number?: number;
+  name?: string;
+  /** The path of its project and the name of its run. */
+  run?: string;
+  /** Its node, where the installation has more than one and the page knows it. */
+  node?: string | null;
+}
+
+/** What the page knows of the node of a session that its row does not name: it asks whether the
+ * installation has more than one, it has and the page does not know which one, or it has one alone. */
+export type Where = "asking" | "lost" | "one";
+
+/** The last eight characters of a session's id, which its row shows. The first ones are the time that it was
+ * made at, which sessions that started together share. */
+export const shortOf = (id: string): string => id.slice(-8);
+
+/** What stands in the place of a node that the row does not name. */
+const NODE: Record<Where, string> = { asking: "asking for it", lost: "not known to this page", one: "the only one" };
+
+/** A name that an agent or a person gave, as text alone: nothing in it turns the words around it or
+ * stands unseen. */
+const named = (name: string): string => plain({ text: name, cut: false });
+
+/** The same inside a sentence, between quotes that nothing in it closes, so that it does not read as
+ * more words of Hive's. */
+const quoted = (name: string): string => `"${named(name).replace(/["\p{Pi}\p{Pf}\u201e\u201a\u275b-\u275e\u301d-\u301f\uff02]/gu, "'")}"`;
+
+/** What the question says of the session, each name behind its label and on a line of its own, so that
+ * no name reads as another line or as words of Hive's. The line of the node always stands there, so that
+ * what the page learns of it moves nothing below. */
+export function namesOf(row: Row, where: Where): [label: string, name: string][] {
+  const names: [string, string][] = [];
+  if (row.name !== undefined) names.push(["agent", `${row.number === undefined ? "" : `#${row.number} `}${named(row.name)}`]);
+  if (row.run !== undefined && row.run !== "") names.push(["run", named(row.run)]);
+  names.push(["session", shortOf(row.id)]);
+  names.push(["node", row.node != null ? named(row.node) : NODE[where]]);
+  return names;
+}
+
+/** A session in one sentence, by the same names. */
+export function whoSaid(row: Row, where: Where): string {
+  const agent = row.name === undefined ? [] : [`${row.number === undefined ? "" : `#${row.number} `}${quoted(row.name)}`];
+  const run = row.run === undefined || row.run === "" ? [] : [quoted(row.run)];
+  const node = row.node != null ? [`node ${quoted(row.node)}`] : where === "lost" ? ["on a node that this page does not know"] : [];
+  return [...agent, ...run, `session ${shortOf(row.id)}`, ...node].join(", ");
+}
+
+/** What the person is asked before an action. */
+export function questionOf(action: Action): string {
+  return action === "stop"
+    ? "Stop this session, with the processes that it started? A stop cannot be undone."
+    : "Pause this session? Its turn is interrupted, and it waits for its next prompt.";
+}
+
+/** What the person judges before the answer, in one text: the question and every name in it. */
+export function aboutOf(action: Action, names: readonly (readonly [string, string])[]): string {
+  return JSON.stringify([questionOf(action), names]);
+}
+
+/** What is said of a stop once its session was asked for `minutes` long: `seen` is how many minutes after the
+ * stop the daemon last answered about it, which was always that it did not end, or `null` where it never
+ * did. */
+export function openOf(minutes: number, seen: number | null): string {
+  if (seen !== null && seen >= minutes) return `The session has not ended ${minutes} minutes later. Look at it.`;
+  const after = seen === 0 ? "less than a minute" : seen === 1 ? "1 minute" : `${seen} minutes`;
+  return seen !== null
+    ? `The session had not ended ${after} after the stop, when the daemon last answered about it. Whether it ended since is not known. Look at it.`
+    : `Whether the session ended is not known, since the daemon gave no answer about it for ${minutes} minutes. Look at it.`;
+}
+
+/** What the page says of a command. */
+export function saidOf(action: Action, stand: Stand): string {
+  switch (stand.at) {
+    case "sending":
+      return action === "stop" ? "Sending the stop." : "Sending the pause.";
+    case "taken":
+      return action === "stop"
+        ? "The stop is recorded, and the daemon now ends its processes. Where that fails, the daemon's log says so."
+        : "The pause is recorded, and the daemon now interrupts the turn. Where that fails, the daemon's log says so.";
+    case "ended":
+      return "The session ended.";
+    case "gone":
+      return "The daemon no longer knows the session.";
+    default:
+      return stand.why;
+  }
+}
+
+/** What became of a command that brought an error. That nothing was done is said only of a refusal of
+ * the first send. A command is sent a second time where the first send brought no answer, and the
+ * daemon may have taken that one, whatever it says to the second (`again`). It may have taken one that
+ * it answered with a failure of its own, too. */
+export function broke(action: Action, error: unknown): Stand {
+  const done = action === "stop" ? "stopped" : "paused";
+  if (!(error instanceof Refused)) return { at: "unknown", why: `The daemon did not answer, so the session may be ${done} all the same.` };
+  const said = error.problem?.message ?? `The daemon answered ${error.status}.`;
+  if (!error.again && error.status < 500) return { at: "refused", why: `Not ${done}. ${said}` };
+  return { at: "unknown", why: `${said} The session may be ${done} all the same${error.again ? ", since the command was sent before that and brought no answer" : ""}.` };
+}

@@ -471,7 +471,7 @@ B36 = ["crates/hive-router/src/enforce/**", "crates/hive-router/src/budget/**", 
 
 B37 = ["crates/hive-analyse/src/optimizer/**", "crates/hive-analyse/src/proposals/**"]
 
-B38 = ["ui/src/tabs/cockpit/actions/**", "crates/hive-tui/src/actions/**", "crates/hive/src/cli/steer/**", "ui/tests/steer/**", "crates/hive/tests/steer.rs"]
+B38 = ["ui/src/tabs/cockpit/actions/**", "crates/hive-tui/src/actions/**", "crates/hive/src/cli/steer/**", "ui/tests/steer/**", "crates/hive/tests/steer.rs", "ui/tests/actions/**"]
 
 B39 = ["crates/hive/src/import/**", "docs/switching-off.md", "crates/hive/src/doctor/leftover/**"]
 
