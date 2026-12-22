@@ -206,6 +206,7 @@ use super::inbox::{self as items, Unwritten};
 use super::keep::{Busy, Keeper};
 use super::live::{Ending, Growth, OwnReader, Place, Places, Watch};
 use super::open::{Opens, Outstanding, opens};
+use super::opened::Used;
 use super::parts::Serve;
 use super::paths::{Own, installation_only};
 use super::quiet::{Due, Look, Quiet, Spent};
@@ -368,6 +369,8 @@ pub struct Hub<S: Store> {
     ends: Arc<Mutex<Ends>>,
     /// The key of the hooks of the type `http` (`hook_key.rs`).
     hook_keys: Arc<Keys>,
+    /// The one-time codes that pages handed in (`opened.rs`).
+    opened: Used,
     /// The crates that serve resources beside the server of phase 1 (`parts::serves`).
     serves: Vec<Box<dyn Serve>>,
     /// The resources of the server of phase 1 whose routes go to the `Serve` that names them all
@@ -1491,6 +1494,7 @@ where
             taken,
             ends: Arc::new(Mutex::new(Ends::in_memory())),
             hook_keys: given.hook_keys.unwrap_or_else(|| Arc::new(Keys::none())),
+            opened: Used::default(),
             serves: parts::serves(),
             handed: Vec::new(),
             commands: Arc::default(),
@@ -2313,6 +2317,11 @@ where
                 }
                 Own::Stop => stop(passed.method(), request.query),
                 Own::HookKey => self.give_hook_key(passed.method(), request.query, request.body),
+                Own::Code => Served::Whole(self.opened.answer(
+                    passed.method(),
+                    request.query,
+                    request.body,
+                )),
                 Own::Page { .. } => unreachable!("a page is served before the door's answer"),
             };
         }
@@ -2392,7 +2401,13 @@ where
             };
         }
         match server::answer(asking, &state, &mut self.door, &mut draw) {
-            Answered::Whole(answer) => Served::Whole(self.naming_the_served(&reached, answer)),
+            Answered::Whole(answer) => {
+                // The one route that takes a code gave a credential for it.
+                if matches!(reached, Reached::Code { .. }) && answer.status == 200 {
+                    self.opened.note(request.body);
+                }
+                Served::Whole(self.naming_the_served(&reached, answer))
+            }
             Answered::Stream(stream) => Served::Stream(stream),
             Answered::List(listing) => Served::List(listing),
         }
