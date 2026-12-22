@@ -526,6 +526,9 @@ pub fn run(
         }
     };
     let Some(node) = cx.node else {
+        if options.undo {
+            return undo_without_a_node(&options, cx, output, errors);
+        }
         let _ = writeln!(
             errors,
             "hive setup claude: the home {} has no node yet: start the daemon once (hive daemon)",
@@ -1152,6 +1155,26 @@ fn undo(
         file.display()
     );
     Ok(http.is_some())
+}
+
+/// Undo under a home without a node, as after the home was removed. The key of a record names the
+/// node, so such a home holds the record of no profile, and there is nothing for which a daemon
+/// would have to start: undo takes out of each profile what it can without one.
+fn undo_without_a_node(
+    options: &Options,
+    cx: &Context<'_>,
+    output: &mut dyn Write,
+    errors: &mut dyn Write,
+) -> ExitCode {
+    let mut code = ExitCode::SUCCESS;
+    for profile in &options.profiles {
+        let file = settings(profile);
+        if let Err(why) = unrecorded(cx.files, &file, cx.home, options.dry_run, output) {
+            let _ = writeln!(errors, "hive setup claude: {}: {why}", file.display());
+            code = ExitCode::FAILURE;
+        }
+    }
+    code
 }
 
 /// Undoes setup of one profile of which the home holds no record (the module doc, Undo): Hive's

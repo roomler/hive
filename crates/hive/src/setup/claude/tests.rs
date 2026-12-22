@@ -1234,6 +1234,55 @@ fn a_home_that_is_not_the_default_is_named_and_undo_without_its_record_takes_out
     assert!(errors.contains("nothing to undo"), "{errors}");
 }
 
+/// Undo after the home is gone starts no daemon and asks for none: it takes out the hooks, and says
+/// that nothing is to be undone where the file holds nothing of Hive's. Setup still needs the node.
+#[test]
+fn undo_without_a_home_takes_out_the_hooks_and_asks_for_no_daemon() {
+    let place = Place::new("setup-undo-no-home");
+    std::fs::write(place.settings(), br#"{"model": "sonnet"}"#).unwrap();
+    let words = named_words(&place, &[]);
+    let (code, _, errors) = place.run(&words, &OsFiles);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    std::fs::remove_dir_all(&place.home).unwrap();
+    let without = |more: &[&str]| {
+        let cx = Context {
+            home: &place.home,
+            files: &OsFiles,
+            env: &|_: &str| -> Option<OsString> { None },
+            user: Some(&place.root),
+            binary: Path::new(BINARY),
+            node: None,
+            system: System::here(),
+            daemon: &FakeDaemon::new(),
+        };
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        let code = run(&named_words(&place, more), &cx, &mut output, &mut errors);
+        (
+            code,
+            String::from_utf8(output).unwrap(),
+            String::from_utf8(errors).unwrap(),
+        )
+    };
+    let set = read(&place.settings());
+    let (_, output, errors) = without(&["--undo", "--dry-run"]);
+    assert!(output.contains("SessionStart"), "{output}");
+    assert!(!errors.contains("start the daemon"), "{errors}");
+    assert_eq!(read(&place.settings()), set, "a dry run writes nothing");
+    let (_, output, errors) = without(&["--undo"]);
+    assert!(output.contains("Hive's hooks are taken out"), "{output}");
+    assert!(!errors.contains("start the daemon"), "{errors}");
+    std::fs::write(place.settings(), br#"{"model": "sonnet"}"#).unwrap();
+    let (code, output, errors) = without(&["--undo"]);
+    assert_eq!(code, ExitCode::FAILURE);
+    assert!(errors.contains("nothing to undo"), "{errors}");
+    assert!(!errors.contains("start the daemon"), "{errors}");
+    assert_eq!(output, "");
+    assert!(!place.home.exists(), "undo makes no home");
+    let (code, _, errors) = without(&[]);
+    assert_eq!(code, ExitCode::FAILURE);
+    assert!(errors.contains("start the daemon once"), "{errors}");
+}
+
 /// The status line names the binary by its absolute path, as the hooks do, also where the `PATH`
 /// of setup leads to it by the name `hive`: a harness started with another `PATH` finds no
 /// `hive`, or another.
