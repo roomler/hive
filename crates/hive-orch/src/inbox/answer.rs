@@ -1,0 +1,143 @@
+//! The checks of a command of the person on an item, before the daemon writes it: an answer
+//! (`inbox.answer`) and a deferral (`inbox.defer`) of the API (`hive_api::contract::inbox`).
+//!
+//! The daemon checks a command against the writer's own copy of the inbox, in the job that writes
+//! it, so that two commands on one item are judged in the order in which they were written. What
+//! the checks here do not judge is the daemon's: the actor, which is the person of the credential,
+//! and which a session's processes never are; and the words of an answer, which go to the store
+//! only through the sanitizer.
+//!
+//! In the order in which they are judged:
+//!
+//! 1. An item that the inbox does not hold is not found.
+//! 2. An item that no longer waits is refused: it was answered, it expired or it was withdrawn.
+//!    An item that a standing rule took still waits, and the person's answer overturns or closes
+//!    it.
+//! 3. An answer whose `seen` is not the event of the answer in force conflicts: someone answered
+//!    since the client read the item, a rule among them. A deferral names nothing that it saw.
+//! 4. An answer that names no option and no words, or an option that the item does not offer, is
+//!    refused. So is a permission answered in words alone: the harness takes a yes or a no, and
+//!    words grant nothing.
+//! 5. A deferral to a time that is not later than now is refused.
+
+use hive_core::event::EventId;
+use hive_core::needs::{NeedsYouId, NeedsYouKind};
+use hive_core::time::Timestamp;
+
+use super::item::{Entry, State};
+use super::record::Inbox;
+
+/// What an answer of the person asks, as the body of `inbox.answer` gives it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Asked {
+    /// The option chosen, by its place from 0, or `None`.
+    pub choice: Option<u32>,
+    /// Whether it gives words of the person.
+    pub words: bool,
+    /// The event of the answer in force that the client read, or `None` where it read none.
+    pub seen: Option<EventId>,
+}
+
+/// Why a command on an item is not written.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Refusal {
+    /// The inbox holds no item of this id: `404 not_found`.
+    Unknown,
+    /// The item no longer waits, and this is where it stands: `422 command_refused`.
+    Closed(State),
+    /// The answer in force is not the one that the client read, and this is the one in force, or
+    /// `None` where there is none: `409 command_conflict`.
+    Conflict(Option<EventId>),
+    /// The answer names no option and no words: `422 command_refused`.
+    Empty,
+    /// The option is not one that the item offers: `422 command_refused`.
+    NoSuchOption,
+    /// A permission is answered in words alone: `422 command_refused`.
+    NoChoice,
+    /// The time to put the item aside until is not later than now: `422 command_refused`.
+    Passed,
+}
+
+impl core::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Unknown => f.write_str("The inbox holds no item of this id."),
+            Self::Closed(state) => write!(f, "The item no longer waits: it {}.", closed(state)),
+            Self::Conflict(None) => {
+                f.write_str("The item was answered since it was read: read it again.")
+            }
+            Self::Conflict(Some(_)) => f.write_str(
+                "The answer in force is not the one that was read: read the item again.",
+            ),
+            Self::Empty => f.write_str("An answer chooses an option, gives words, or both."),
+            Self::NoSuchOption => f.write_str("The item offers no option at that place."),
+            Self::NoChoice => {
+                f.write_str("A permission is answered with an option: words alone grant nothing.")
+            }
+            Self::Passed => f.write_str("The time to put the item aside until has passed."),
+        }
+    }
+}
+
+/// How a state that no longer waits reads in a refusal.
+fn closed(state: &State) -> &'static str {
+    match state {
+        State::Answered(_) => "was answered",
+        State::Expired { .. } => "expired",
+        State::Withdrawn { .. } => "was withdrawn, as what it asked about went away",
+        State::Open | State::Taken(_) => "waits",
+    }
+}
+
+/// The item, where it still waits.
+fn waiting(inbox: &Inbox, item: NeedsYouId) -> Result<Entry, Refusal> {
+    let entry = inbox.entry(item).ok_or(Refusal::Unknown)?;
+    let state = entry.state();
+    if state.waits() {
+        Ok(entry)
+    } else {
+        Err(Refusal::Closed(state))
+    }
+}
+
+/// Whether the person's answer `asked` to `item` is written, as the module says.
+///
+/// # Errors
+///
+/// The first [`Refusal`] in the order of the module.
+pub fn answer(inbox: &Inbox, item: NeedsYouId, asked: &Asked) -> Result<Entry, Refusal> {
+    let entry = waiting(inbox, item)?;
+    let in_force = entry.answer().map(|given| given.event);
+    if asked.seen != in_force {
+        return Err(Refusal::Conflict(in_force));
+    }
+    match asked.choice {
+        None if !asked.words => return Err(Refusal::Empty),
+        None if matches!(entry.raised.kind, NeedsYouKind::Permission { .. }) => {
+            return Err(Refusal::NoChoice);
+        }
+        Some(at) if usize::try_from(at).map_or(true, |at| at >= entry.raised.options.len()) => {
+            return Err(Refusal::NoSuchOption);
+        }
+        _ => {}
+    }
+    Ok(entry)
+}
+
+/// Whether the person's deferral of `item` until `until` is written at `now`, as the module says.
+///
+/// # Errors
+///
+/// The first [`Refusal`] in the order of the module.
+pub fn defer(
+    inbox: &Inbox,
+    item: NeedsYouId,
+    until: Timestamp,
+    now: Timestamp,
+) -> Result<Entry, Refusal> {
+    let entry = waiting(inbox, item)?;
+    if until <= now {
+        return Err(Refusal::Passed);
+    }
+    Ok(entry)
+}

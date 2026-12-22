@@ -7,11 +7,13 @@
 //! [`record::Inbox`], asks [`source`] what to raise and [`due::due`] what falls due at a time: an
 //! expiry, or the withdrawal of an item whose cause went away. [`rank::rank`] gives the items that
 //! wait in the order of what their wait costs, from the facts of [`facts::StoreFacts`], and
-//! [`note::line`] the line that says that cost.
+//! [`note::line`] the line that says that cost. [`answer`] checks an answer or a deferral of the
+//! person before the daemon writes it.
 //!
 //! The state of the inbox depends only on the set of events it took and on the time of the
 //! question, never on the order in which they came: the rule of a projection of `hive-store`.
 
+pub mod answer;
 pub mod due;
 pub mod facts;
 pub mod item;
