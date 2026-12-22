@@ -880,6 +880,8 @@ fn play(daemon: &impl Under, week: Week, steps: u32, print: &mut dyn FnMut(&Meas
     let mut measuring = Duration::ZERO;
     let whole = Span::within(WEEK_MOST);
     let (mut today, mut posted_today) = (Span::within(WEEK_MOST), 0usize);
+    let mut probed: BTreeSet<String> = BTreeSet::new();
+    let mut gone: BTreeSet<String> = BTreeSet::new();
     for step in 0..steps {
         let mut each: Vec<Vec<week::Hook>> = (0..CONNECTIONS).map(|_| Vec::new()).collect();
         for hook in week.step(step) {
@@ -902,6 +904,22 @@ fn play(daemon: &impl Under, week: Week, steps: u32, print: &mut dyn FnMut(&Meas
             batch.send(hooks).expect("a connection of the test posts");
             sent += 1;
         }
+        let names: BTreeSet<String> = std::fs::read_dir(home.join(TAKEN))
+            .map(|all| {
+                all.flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for name in names.difference(&probed) {
+            println!("probe: turn {name} at step {step}, {:.1} s", whole.took().as_secs_f64());
+        }
+        for name in probed.difference(&names) {
+            if gone.insert(name.clone()) {
+                println!("probe: gone {name} at step {step}, {:.1} s", whole.took().as_secs_f64());
+            }
+        }
+        probed.extend(names);
         // The reports that came, so that they do not pile up over a week.
         while let Ok(posted) = reports.try_recv() {
             heard += 1;
