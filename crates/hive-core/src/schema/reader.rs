@@ -61,6 +61,30 @@ const ACROSS: &[(&str, &str, Edge, &str)] = &[
         "a finding names every event it rests on up to 32",
     ),
     (
+        "budget.refused",
+        "/data/bound/cap",
+        Edge::Lowest,
+        "a refusal for a price names a reached budget exactly where the cap is spent",
+    ),
+    (
+        "budget.refused",
+        "/data/bound/cap",
+        Edge::Highest,
+        "a refusal for a price names a reached budget exactly where the cap is spent",
+    ),
+    (
+        "budget.refused",
+        "/data/bound/spent",
+        Edge::Lowest,
+        "a refusal for a price names a reached budget exactly where the cap is spent",
+    ),
+    (
+        "budget.refused",
+        "/data/bound/spent",
+        Edge::Highest,
+        "a refusal for a price names a reached budget exactly where the cap is spent",
+    ),
+    (
         "import.progressed",
         "/data/lines",
         Edge::Lowest,

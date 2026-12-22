@@ -18,7 +18,7 @@ A needs-you item gives every such moment the same form and puts it in one list.
 | **gate** | a [workflow](workflow.md) reaches a step that needs a decision. The item names the step, its visit and its item |
 | **done, awaiting you** | an agent finished its turn and nobody else is working |
 | **limit** | an [account](account.md) is used up and the next step is the person's: a move to [another subscription account](account.md#between-subscriptions) of the same provider, or an order with nothing left and no rule for it. The item names, each where it is known, the account that is used up, the account that the work would move to, or none where the order has nothing left, and the window |
-| **budget** | a [budget](cost.md) is reached. The item names the event that recorded it, with the place of the budget, its cap, its unit and the spend. That event is of a kind that the block of budgets adds |
+| **budget** | a [budget](cost.md) is reached. The item names the event that recorded it, `budget.reached`, with the place of the budget, its cap, its unit, the spend and the count of the requests of unknown cost |
 | **failure** | a session crashed, a stop rule ended a [loop](loop.md), a check failed twice, or a use of a [template](template.md) failed. The item names what failed: the iteration that stopped the loop, the task and the item of the check, or the use |
 | **review** | a [checklist](task-and-checklist.md) item that only the person may tick |
 | **secret** | the [sanitizer](sanitizer.md) held a prompt it could not rewrite, or a secret reached a model through a door it could not close. The item names the handle to rotate, never the value |

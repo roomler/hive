@@ -2458,6 +2458,88 @@
         "agent",
         "session"
       ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "$ref": "#/$defs/Actor"
+        },
+        "agent": {
+          "type": "null"
+        },
+        "data": {
+          "$ref": "#/$defs/budget.set"
+        },
+        "kind": {
+          "const": "budget.set"
+        },
+        "session": {
+          "type": "null"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "actor"
+      ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "type": "null"
+        },
+        "agent": {
+          "type": "null"
+        },
+        "data": {
+          "$ref": "#/$defs/budget.reached"
+        },
+        "kind": {
+          "const": "budget.reached"
+        },
+        "session": {
+          "type": "null"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data"
+      ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "type": "null"
+        },
+        "data": {
+          "$ref": "#/$defs/budget.refused"
+        },
+        "kind": {
+          "const": "budget.refused"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data"
+      ]
     }
   ],
   "required": [
@@ -3084,6 +3166,68 @@
       },
       "pattern": "^[a-z][a-z0-9-]{0,15}:(?:[0-9a-f]{2}){16,64}$"
     },
+    "BoundPlace": {
+      "description": "Where a budget stands that bound a piece of work. A leaf type.\n\nIt names its run, where a [`BudgetPlace`] does not: the budget may be the one of a run above the\nrun of the envelope. Serialised with its kind: `{\"kind\":\"run\",\"run\":\"<id>\"}`,\n`{\"kind\":\"project\",\"project\":\"<id>\"}` or\n`{\"kind\":\"account\",\"account\":{\"kind\":\"listed\",\"account\":\"<id>\"}}`.",
+      "oneOf": [
+        {
+          "description": "A run with every run started inside it, over its whole life.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "run"
+            },
+            "run": {
+              "description": "The run.",
+              "$ref": "#/$defs/RunId"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "run"
+          ]
+        },
+        {
+          "description": "A project and every project below it, on a day.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "project"
+            },
+            "project": {
+              "description": "The project.",
+              "$ref": "#/$defs/ProjectId"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "project"
+          ]
+        },
+        {
+          "description": "An API account, on a day.",
+          "type": "object",
+          "properties": {
+            "account": {
+              "description": "The account.",
+              "$ref": "#/$defs/AccountRef"
+            },
+            "kind": {
+              "type": "string",
+              "const": "account"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "account"
+          ]
+        }
+      ]
+    },
     "BriefLine": {
       "description": "One line of a brief: under which heading, where it came from, and its text as a body. A leaf\ntype.\n\nThe lines of the plan are the source of the brief. The body that `agent.started` names for the\nroot agent is composed from them, and is never read back to learn the brief. Serialised as\n`{\"part\":\"goal\",\"origin\":\"request\",\"text\":\"sha256:...\"}`.",
       "type": "object",
@@ -3135,6 +3279,218 @@
           "description": "A reference.",
           "type": "string",
           "const": "reference"
+        }
+      ]
+    },
+    "BudgetBound": {
+      "description": "A budget as it stood when it bound a piece of work: it refused the work, lowered its tier, or\nleft an account out. A leaf type.\n\nSerialised as `{\"place\":{\"kind\":\"project\",\"project\":\"<id>\"},\"day\":{\"from\":\"...\",\"until\":\"...\"},\n\"cap\":80000000,\"unit\":\"money\",\"spent\":60000000,\"unpriced\":0,\"held\":15000000,\"pin\":null,\n\"cure\":\"wait\"}`.",
+      "type": "object",
+      "properties": {
+        "cap": {
+          "description": "The cap that it had then.",
+          "$ref": "#/$defs/Money"
+        },
+        "cure": {
+          "description": "What would have let the work through.",
+          "$ref": "#/$defs/BudgetCure"
+        },
+        "day": {
+          "description": "The day that it counted, or `None` for a budget of a run, which has no day.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BudgetDay"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "held": {
+          "description": "What it held then for work that was placed and had not spent yet.",
+          "$ref": "#/$defs/Money"
+        },
+        "pin": {
+          "description": "The pin that gave the tier, where a lower tier would have fitted, or `None`. A budget never\nlowers a pin, so the person changes one of the two.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BudgetPin"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "place": {
+          "description": "The place of the budget.",
+          "$ref": "#/$defs/BoundPlace"
+        },
+        "spent": {
+          "description": "What its place had spent then, by the requests whose cost is known.",
+          "$ref": "#/$defs/Money"
+        },
+        "unit": {
+          "description": "What the cap and the spend count.",
+          "$ref": "#/$defs/BudgetUnit"
+        },
+        "unpriced": {
+          "description": "The requests of its place whose cost was not known then.",
+          "$ref": "#/$defs/Count"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "place",
+        "cap",
+        "unit",
+        "spent",
+        "unpriced",
+        "held",
+        "cure"
+      ]
+    },
+    "BudgetCure": {
+      "description": "What would have let the work through that a budget bound.\n\nSerialised as `\"cap\"`, `\"price\"` or `\"wait\"`.",
+      "oneOf": [
+        {
+          "description": "A higher cap, or the next day of a budget of a day.",
+          "type": "string",
+          "const": "cap"
+        },
+        {
+          "description": "A price: the price table has none for the model of the tier, and no cap lets that through.",
+          "type": "string",
+          "const": "price"
+        },
+        {
+          "description": "Time: the budget held the money for other work, which spends it or ends.",
+          "type": "string",
+          "const": "wait"
+        }
+      ]
+    },
+    "BudgetDay": {
+      "description": "The span of a day of a budget: a calendar day in the zone of the installation, as a day of cost\nis, so it lasts 23, 24 or 25 hours where the zone moves its clock. Serialised as\n`{\"from\":\"2026-12-21T23:00:00.000Z\",\"until\":\"2026-12-22T23:00:00.000Z\"}`.",
+      "type": "object",
+      "properties": {
+        "from": {
+          "description": "Its first moment.",
+          "$ref": "#/$defs/Timestamp"
+        },
+        "until": {
+          "description": "The first moment of the day after it.",
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "from",
+        "until"
+      ]
+    },
+    "BudgetPin": {
+      "description": "The pin that a budget did not lower: a rule of a router's file, by its name in the project whose\nfile declares it. Serialised as `{\"rule\":\"net-and-media\",\"project\":\"<id>\"}`.",
+      "type": "object",
+      "properties": {
+        "project": {
+          "description": "The project whose router's file declares it, or `None` for a rule of the installation's own.\nIt scopes the rule's name.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rule": {
+          "description": "The rule.",
+          "$ref": "#/$defs/RuleName"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "rule"
+      ]
+    },
+    "BudgetPlace": {
+      "description": "Where a budget stands. A leaf type.\n\nSerialised with its kind: `{\"kind\":\"run\"}`, `{\"kind\":\"project\",\"project\":\"<id>\"}` or\n`{\"kind\":\"account\",\"account\":{\"kind\":\"listed\",\"account\":\"<id>\"}}`. A kind without fields is an\nempty struct variant, so that it refuses an unknown field as the others do.",
+      "oneOf": [
+        {
+          "description": "The run of the envelope with every run started inside it, over its whole life.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "run"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "A project and every project below it, on each day. A day is a calendar day in the zone of\nthe installation, as a day of cost is.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "project"
+            },
+            "project": {
+              "description": "The project.",
+              "$ref": "#/$defs/ProjectId"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "project"
+          ]
+        },
+        {
+          "description": "An API account, on each day.",
+          "type": "object",
+          "properties": {
+            "account": {
+              "description": "The account.",
+              "$ref": "#/$defs/AccountRef"
+            },
+            "kind": {
+              "type": "string",
+              "const": "account"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "account"
+          ]
+        }
+      ]
+    },
+    "BudgetUnit": {
+      "description": "What a budget counts.\n\nSerialised as `\"money\"`.",
+      "oneOf": [
+        {
+          "description": "API-equivalent money at list prices, in micro-dollars, as a cost of the record is.",
+          "type": "string",
+          "const": "money"
+        }
+      ]
+    },
+    "BudgetWork": {
+      "description": "The work that a budget refuses.\n\nSerialised as `\"launch\"` or `\"worker\"`.",
+      "oneOf": [
+        {
+          "description": "A session that Hive was to launch.",
+          "type": "string",
+          "const": "launch"
+        },
+        {
+          "description": "A worker that a session was to start inside itself.",
+          "type": "string",
+          "const": "worker"
         }
       ]
     },
@@ -4929,6 +5285,94 @@
           "description": "It came due while the daemon ran and did not look: the machine slept, the process stood\nstill, or the clock of the system was moved on.",
           "type": "string",
           "const": "away"
+        }
+      ]
+    },
+    "LeftOut": {
+      "description": "An account that a placement passed over. A leaf type.\n\nSerialised as `{\"account\":{\"kind\":\"listed\",\"account\":\"<id>\"},\"why\":{\"kind\":\"not_allowed\"}}`.",
+      "type": "object",
+      "properties": {
+        "account": {
+          "description": "The account, or `None` for the one of a session before a rotation that is not known.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AccountRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "why": {
+          "description": "Why it was passed over.",
+          "$ref": "#/$defs/LeftOutWhy"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "why"
+      ]
+    },
+    "LeftOutWhy": {
+      "description": "Why an account was passed over.\n\nSerialised with its kind: `{\"kind\":\"not_allowed\"}`, `{\"kind\":\"used_up\",\"resets\":\"...\"}` or\n`{\"kind\":\"budget\",\"bound\":{...}}`.",
+      "oneOf": [
+        {
+          "description": "A list or a seal of the project, or of one above it, does not let the account through, or\nnobody knows whether it does, since the account is not known.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "not_allowed"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "It had no headroom left.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "used_up"
+            },
+            "resets": {
+              "description": "When its window resets, or `None` where no source has said so.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Timestamp"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "A budget did not take the work on it.",
+          "type": "object",
+          "properties": {
+            "bound": {
+              "description": "The budget as it stood.",
+              "$ref": "#/$defs/BudgetBound"
+            },
+            "kind": {
+              "type": "string",
+              "const": "budget"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "bound"
+          ]
         }
       ]
     },
@@ -8557,6 +9001,124 @@
       "required": [
         "kind",
         "tasks"
+      ]
+    },
+    "budget.reached": {
+      "description": "`budget.reached`: a budget took no more work.\n\nWhat was left of the budget placed no tier that the work could take, so it is reached where its\nplace spent the whole cap, and also where less is left than the least tier costs: `spent` may be\nbelow `cap`. Hive writes it once for a run, or for a budget and a day, until the cap changes, and\na needs-you item of the kind `budget` names it by its id. A session that runs is not stopped by\nit: a worker in the middle of a step finishes the step. It names no actor, since nobody caused\nit.\n\n`spent` is the money of the requests whose cost is known. Where `unpriced` is not 0 it is the\nleast that was spent, and whoever shows it says \"at least\": an unknown cost is never counted as\nnothing. Serialised as `{\"budget\":{\"kind\":\"project\",\"project\":\"<id>\"},\n\"day\":{\"from\":\"2026-12-21T23:00:00.000Z\",\"until\":\"2026-12-22T23:00:00.000Z\"},\n\"cap\":80000000,\"unit\":\"money\",\"spent\":79100000,\"unpriced\":0}`.",
+      "type": "object",
+      "properties": {
+        "budget": {
+          "description": "The place of the budget.",
+          "$ref": "#/$defs/BudgetPlace"
+        },
+        "cap": {
+          "description": "The cap that it had then.",
+          "$ref": "#/$defs/Money"
+        },
+        "day": {
+          "description": "The day on which it was reached, or `None` for a budget of a run, which has no day.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BudgetDay"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "spent": {
+          "description": "What its place had spent then, over the run or on the day, by the requests whose cost is\nknown.",
+          "$ref": "#/$defs/Money"
+        },
+        "unit": {
+          "description": "What the cap and the spend count.",
+          "$ref": "#/$defs/BudgetUnit"
+        },
+        "unpriced": {
+          "description": "The requests of its place, over the run or on the day, whose cost was not known then: 0\nwhere each had a price.",
+          "$ref": "#/$defs/Count"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "budget",
+        "cap",
+        "unit",
+        "spent",
+        "unpriced"
+      ]
+    },
+    "budget.refused": {
+      "description": "`budget.refused`: a budget refused a piece of work.\n\nThe envelope says whose work it was, as far as it is known: the run, and the agent and the\nsession that asked for a worker. The budget stands beside it with what was spent at the refusal,\nwhich may be more than when it was reached. Work that waits only for money that is held for\nother work is asked for again and is not refused, so no cure of a refusal is `wait`. It names no\nactor. Serialised as `{\"reached\":\"<id>\",\"work\":\"worker\",\"tier\":\"deep\",\"bound\":{\"place\":\n{\"kind\":\"run\",\"run\":\"<id>\"},\"day\":null,\"cap\":80000000,\"unit\":\"money\",\"spent\":79100000,\n\"unpriced\":0,\"held\":0,\"pin\":null,\"cure\":\"cap\"},\"left_out\":[]}`.",
+      "type": "object",
+      "properties": {
+        "bound": {
+          "description": "The budget as it stood, and what would have let the work through.",
+          "$ref": "#/$defs/BudgetBound"
+        },
+        "left_out": {
+          "description": "The accounts that were left out before the work was refused, in the order in which they\nwere. Where the budget is an account's, that account is one of them.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LeftOut"
+          }
+        },
+        "reached": {
+          "description": "The budget that refused it: the id of the event `budget.reached`. It is named wherever the\nbudget is reached, whatever the cure, and `None` where the cure is `price` and the money is\nnot spent, since a missing price alone is no reached budget.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EventId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tier": {
+          "description": "The tier that the rules gave the work.",
+          "$ref": "#/$defs/Tier"
+        },
+        "work": {
+          "description": "What was refused.",
+          "$ref": "#/$defs/BudgetWork"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "work",
+        "tier",
+        "bound",
+        "left_out"
+      ]
+    },
+    "budget.set": {
+      "description": "`budget.set`: the person set a budget, changed its cap, or took the budget away.\n\nIt replaces the budget that its place had before. The actor is a person: neither an agent, a\nschedule nor a rule sets a budget, since work that could raise the cap that holds it would be\nheld by none. Serialised as\n`{\"budget\":{\"kind\":\"run\"},\"cap\":250000000,\"unit\":\"money\"}`.",
+      "type": "object",
+      "properties": {
+        "budget": {
+          "description": "The place of the budget.",
+          "$ref": "#/$defs/BudgetPlace"
+        },
+        "cap": {
+          "description": "The most that the place may spend, over the run or on each day, or `None` where the budget\nis taken away.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Money"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "unit": {
+          "description": "What the cap counts.",
+          "$ref": "#/$defs/BudgetUnit"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "budget",
+        "unit"
       ]
     },
     "import.progressed": {

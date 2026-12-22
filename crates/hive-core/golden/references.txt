@@ -350,3 +350,24 @@ run.defined /definitions/#(router)/origin(project)/project ProjectId
 run.defined /definitions/#(router)/version ExternalId label
 session.met /harness HarnessName definition of a harness, as the installation's adapters name it
 session.met /harness_id ExternalId join session.started /harness_id
+budget.set /budget(account)/account(fingerprint)/fingerprint AccountFingerprint label
+budget.set /budget(account)/account(listed)/account AccountId
+budget.set /budget(project)/project ProjectId
+budget.reached /budget(account)/account(fingerprint)/fingerprint AccountFingerprint label
+budget.reached /budget(account)/account(listed)/account AccountId
+budget.reached /budget(project)/project ProjectId
+budget.refused /bound/pin/project ProjectId
+budget.refused /bound/pin/rule RuleName definition of a rule
+budget.refused /bound/place(account)/account(fingerprint)/fingerprint AccountFingerprint label
+budget.refused /bound/place(account)/account(listed)/account AccountId
+budget.refused /bound/place(project)/project ProjectId
+budget.refused /bound/place(run)/run RunId
+budget.refused /left_out/#/account(fingerprint)/fingerprint AccountFingerprint label
+budget.refused /left_out/#/account(listed)/account AccountId
+budget.refused /left_out/#/why(budget)/bound/pin/project ProjectId
+budget.refused /left_out/#/why(budget)/bound/pin/rule RuleName definition of a rule
+budget.refused /left_out/#/why(budget)/bound/place(account)/account(fingerprint)/fingerprint AccountFingerprint label
+budget.refused /left_out/#/why(budget)/bound/place(account)/account(listed)/account AccountId
+budget.refused /left_out/#/why(budget)/bound/place(project)/project ProjectId
+budget.refused /left_out/#/why(budget)/bound/place(run)/run RunId
+budget.refused /reached EventId
