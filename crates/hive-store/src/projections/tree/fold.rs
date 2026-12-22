@@ -319,11 +319,25 @@ impl Tree {
 
     /// The group that a run is of, from the links of the module doc.
     fn closure(&self, run: RunId) -> Group {
+        self.closure_from(run, vec![run], Vec::new())
+    }
+
+    /// The group that a session is of, from the same links.
+    fn closure_of_session(&self, session: SessionId) -> Group {
+        self.closure_from(RunId::derived(session), Vec::new(), vec![session])
+    }
+
+    /// The group that the links reach from some runs and sessions, named by `run` where it has no
+    /// run of its own.
+    fn closure_from(
+        &self,
+        run: RunId,
+        mut runs: Vec<RunId>,
+        mut sessions: Vec<SessionId>,
+    ) -> Group {
         let mut group = Group::of(run);
         group.runs.clear();
-        let mut runs = vec![run];
         let mut agents = Vec::new();
-        let mut sessions = Vec::new();
         loop {
             if let Some(run) = runs.pop() {
                 if !group.runs.insert(run) {
@@ -427,16 +441,7 @@ impl Tree {
         if !self.holds_run(run) {
             return Vec::new();
         }
-        let whole = self.closure(run);
-        if !whole.runs.iter().any(|run| self.shown.contains_key(run)) {
-            return Vec::new();
-        }
-        let (mut workers, mut sessions, rest) = self.ended_of_whole(whole, before);
-        workers.sort_by_key(|part| part.run);
-        sessions.sort_by_key(|part| part.run);
-        workers.extend(sessions);
-        workers.extend(rest);
-        workers
+        self.ended_through([Key::Run(run)], before)
     }
 
     /// The parts of a whole group that ended before `before`, the workers and then the sessions
@@ -452,6 +457,39 @@ impl Tree {
         let rest = self.ended_before(&rest, before).then_some(rest);
         let sessions = workers.split_off(of_workers);
         (workers, sessions, rest)
+    }
+
+    /// The parts and the rests that ended before `before` of the groups of the runs and the sessions
+    /// given, each group once, in the order of [`Parted::ended`]. A group that shows no run gives
+    /// none.
+    fn ended_through(&self, keys: impl IntoIterator<Item = Key>, before: Timestamp) -> Vec<Group> {
+        let mut seen: BTreeSet<Key> = BTreeSet::new();
+        let (mut workers, mut sessions, mut groups) = (Vec::new(), Vec::new(), Vec::new());
+        for key in keys {
+            if seen.contains(&key) {
+                continue;
+            }
+            let whole = match key {
+                Key::Run(run) => self.closure(run),
+                Key::Session(session) => self.closure_of_session(session),
+                _ => continue,
+            };
+            seen.extend(whole.runs.iter().copied().map(Key::Run));
+            seen.extend(whole.sessions.iter().copied().map(Key::Session));
+            if !whole.runs.iter().any(|run| self.shown.contains_key(run)) {
+                continue;
+            }
+            let (found, parts, rest) = self.ended_of_whole(whole, before);
+            workers.extend(found);
+            sessions.extend(parts);
+            groups.extend(rest);
+        }
+        for parts in [&mut workers, &mut sessions, &mut groups] {
+            parts.sort_by_key(|part| part.run);
+        }
+        workers.extend(sessions);
+        workers.extend(groups);
+        workers
     }
 
     /// Whether a group ended before a time, as the module doc says.
@@ -1067,25 +1105,18 @@ impl Parted for Tree {
     /// (`Tree::parts`). A worker folds before a session that hosts it, so its record names that
     /// session ([`Parted::record`]), as where the worker folded in an earlier fold.
     fn ended(&self, before: Timestamp) -> Vec<Group> {
-        let mut seen: BTreeSet<RunId> = BTreeSet::new();
-        let (mut workers, mut sessions, mut groups) = (Vec::new(), Vec::new(), Vec::new());
-        for run in self.shown.keys() {
-            if seen.contains(run) {
-                continue;
-            }
-            let whole = self.closure(*run);
-            seen.extend(whole.runs.iter().copied());
-            let (found, parts, rest) = self.ended_of_whole(whole, before);
-            workers.extend(found);
-            sessions.extend(parts);
-            groups.extend(rest);
-        }
-        for parts in [&mut workers, &mut sessions, &mut groups] {
-            parts.sort_by_key(|part| part.run);
-        }
-        workers.extend(sessions);
-        workers.extend(groups);
-        workers
+        self.ended_through(self.shown.keys().copied().map(Key::Run), before)
+    }
+
+    /// What [`Parted::ended`] gives of the groups of the runs and the sessions of `keys`, at the
+    /// cost of those groups and not of the tree. A key that the tree holds nothing of leads to
+    /// none, as in [`Tree::ended_of`].
+    fn ended_among(&self, keys: &BTreeSet<Key>, before: Timestamp) -> Vec<Group> {
+        let held = keys.iter().filter(|key| match key {
+            Key::Run(run) => self.holds_run(*run),
+            key => self.holds(key),
+        });
+        self.ended_through(held.cloned(), before)
     }
 
     /// Forgets every fact of the group and what the tree made of them, and keeps the earliest
