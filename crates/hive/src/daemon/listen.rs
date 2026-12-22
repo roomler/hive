@@ -3197,8 +3197,8 @@ where
             .collect(),
     });
     let own = Own::of(&owned.path);
-    // A page passes on to the hub where the door refused it only for the credential that a page
-    // does not carry (the module doc of `paths.rs`).
+    // A page passes on to the hub where a page is served after the door's refusal
+    // (`ui::served_after`), and the hub judges it again.
     let page = matches!(own, Some(Own::Page { .. }));
     let most = body_most(own.as_ref());
     // A stop with the token of `api.json` passes the door of the stop and is answered there,
@@ -3238,6 +3238,7 @@ where
             {
                 Ok(false)
             }
+            Err(code) if page && ui::served_after(code, &asked) => Ok(false),
             Err(code) => Err(code),
         }
     });
@@ -3250,7 +3251,6 @@ where
     };
     let closes = match admitted {
         Some(Ok(closes)) => closes,
-        Some(Err(ErrorCode::TokenMissing)) if page => false,
         Some(Err(code)) => {
             pace.begin(Phase::Answer);
             return response(server::refuse(code), true);

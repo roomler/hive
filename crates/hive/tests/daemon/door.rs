@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use hive::cli::client::read_answer;
 use hive::daemon::paths::{EXAMPLES, Own};
+use hive::daemon::ui::is_document;
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::routes::{ROUTES, Takes};
 use hive_testkit::runner::server::{Daemon, Server as _};
@@ -70,6 +71,11 @@ fn ask(port: u16, method: &str, target: &str, head: &str) -> (u16, Option<ErrorC
     (answered.status, code)
 }
 
+/// The lines of the head by which a browser says that it opens a document in a tab from a page of
+/// another site, as it does for the file of `hive open` and for a link.
+const OPENED_FROM_ELSEWHERE: &str =
+    "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\n";
+
 /// One request that the door refuses: what is wrong with it, the lines of its head, and the code of
 /// its refusal.
 struct Wrong {
@@ -80,7 +86,8 @@ struct Wrong {
 
 /// The heads that the door refuses on any path, with the token of `api.json` where the head
 /// carries a credential: no credential, a host of another name or port, and a page of another site
-/// or port.
+/// or port. A frame of another site is refused on every path as well, and a tab that is opened from
+/// one ([`OPENED_FROM_ELSEWHERE`]) on every path but a document of the web UI.
 fn wrong_heads(port: u16, token: &str) -> Vec<Wrong> {
     let host = format!("Host: 127.0.0.1:{port}\r\n");
     let bearer = format!("Authorization: Bearer {token}\r\n");
@@ -116,8 +123,23 @@ fn wrong_heads(port: u16, token: &str) -> Vec<Wrong> {
             head: format!("{host}Sec-Fetch-Site: cross-site\r\n{bearer}"),
             refused: ErrorCode::OriginRefused,
         },
+        Wrong {
+            case: "a frame of another site",
+            head: format!(
+                "{host}Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: iframe\r\n{bearer}"
+            ),
+            refused: ErrorCode::OriginRefused,
+        },
+        Wrong {
+            case: A_TAB,
+            head: format!("{host}{OPENED_FROM_ELSEWHERE}{bearer}"),
+            refused: ErrorCode::OriginRefused,
+        },
     ]
 }
+
+/// The case of [`wrong_heads`] that a document of the web UI is served in.
+const A_TAB: &str = "a tab that is opened from another site";
 
 /// Every request that a test of the door asks: each route of the contract with its example path,
 /// and each path of the daemon's own, each with whether it takes a credential.
@@ -146,6 +168,10 @@ fn no_token_a_foreign_origin_or_a_foreign_host_is_refused_on_every_route() {
         for wrong in wrong_heads(port, &token) {
             if wrong.refused == ErrorCode::TokenMissing && !takes_a_credential {
                 // A page and the route that takes a code take no credential.
+                continue;
+            }
+            if wrong.case == A_TAB && method == "GET" && is_document(&path) {
+                // A person opens a document from elsewhere: the test of the pages asks it.
                 continue;
             }
             let (status, code) = ask(port, method, &path, &wrong.head);
@@ -319,11 +345,17 @@ fn a_page_is_served_without_a_credential_and_only_after_the_host_and_the_origin(
         .collect();
     assert!(!pages.is_empty(), "the examples hold the pages");
     let mut wrong = Vec::new();
+    let mut documents = 0;
     for path in &pages {
-        for head in [
+        let mut heads = vec![
             host.clone(),
             format!("{host}Origin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: same-origin\r\n"),
-        ] {
+        ];
+        if is_document(path) {
+            heads.push(format!("{host}{OPENED_FROM_ELSEWHERE}"));
+            documents += 1;
+        }
+        for head in heads {
             // The build of a test may hold the web UI or not: a page is the file, or the word that
             // the build holds none, and never a refusal of the door.
             let (status, code) = ask(port, "GET", path, &head);
@@ -335,7 +367,9 @@ fn a_page_is_served_without_a_credential_and_only_after_the_host_and_the_origin(
             }
         }
         for refused in wrong_heads(port, &token) {
-            if refused.refused == ErrorCode::TokenMissing {
+            if refused.refused == ErrorCode::TokenMissing
+                || (refused.case == A_TAB && is_document(path))
+            {
                 continue;
             }
             // The same heads without the token: a page carries no credential, and the door holds
@@ -355,7 +389,12 @@ fn a_page_is_served_without_a_credential_and_only_after_the_host_and_the_origin(
     }
     assert!(
         wrong.is_empty(),
-        "a page is got without a credential once its host and its origin passed the door, and these were not so: {wrong:#?}"
+        "a page is got without a credential once its host and its origin passed the door, a document from elsewhere too, and these were not so: {wrong:#?}"
+    );
+    assert_eq!(
+        (documents, pages.len()),
+        (2, 3),
+        "the examples hold two documents, which a person opens from elsewhere, and a file that is none"
     );
     stopped(daemon);
 }

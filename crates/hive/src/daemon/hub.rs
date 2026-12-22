@@ -2283,7 +2283,7 @@ where
         };
         let admitted = admit(&self.door, &asked);
         if let Some(Own::Page { path }) = Own::of(request.path) {
-            return self.page(request.method, path, request.query, &admitted);
+            return self.page(&asked, path, request.query, &admitted);
         }
         let passed = match admitted {
             Ok(passed) => passed,
@@ -2804,15 +2804,16 @@ where
         }
     }
 
-    /// A page of the web UI: served where the door passed it, or refused it only for the credential
-    /// that a page does not carry, which proves that the rules of the host and the origin passed
-    /// (the module doc of `paths.rs`).
-    fn page(&self, method: &str, path: &str, query: &str, admitted: &Admitted<'_>) -> Served {
+    /// A page of the web UI: served where the door passed it, or where a page is served after the
+    /// door's refusal ([`ui::served_after`]).
+    fn page(&self, asked: &Asked<'_>, path: &str, query: &str, admitted: &Admitted<'_>) -> Served {
         match admitted {
-            Ok(_) | Err(ErrorCode::TokenMissing) => {}
-            Err(code) => return Served::Whole(server::refuse(*code)),
+            Err(code) if !ui::served_after(*code, asked) => {
+                return Served::Whole(server::refuse(*code));
+            }
+            _ => {}
         }
-        if method != "GET" {
+        if asked.method != "GET" {
             return Served::Whole(server::problem(
                 &Problem::new(ErrorCode::MethodNotAllowed, "A page is got."),
                 &[Method::Get],
