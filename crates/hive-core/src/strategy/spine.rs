@@ -253,5 +253,6 @@ pub fn placement_decided() -> impl Strategy<Value = placement::Decided> {
             reason,
         })
     });
-    (chosen, every()).prop_map(|(placement, level)| placement::Decided { placement, level })
+    (chosen, every())
+        .prop_map(|(placement, level)| placement::Decided::by_the_router(placement, level))
 }

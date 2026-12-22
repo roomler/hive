@@ -48,6 +48,16 @@ pub struct Decided {
     pub level: Level,
 }
 
+impl Decided {
+    /// A decision of the router that was held to nothing beside it.
+    ///
+    /// Who makes a decision makes it here and not by its fields, so that a later version of the
+    /// kind adds a field without a change to them.
+    pub fn by_the_router(placement: Chosen, level: Level) -> Self {
+        Self { placement, level }
+    }
+}
+
 /// A placement that the router chose: the fields of a chosen [`Placement`], which keep its rules.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
