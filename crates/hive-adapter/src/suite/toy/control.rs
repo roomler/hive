@@ -326,6 +326,10 @@ impl Control for ToyControl {
         {
             return Err(ControlError::Cannot);
         }
+        // A fresh session with an empty brief would carry nothing over.
+        if matches!(&carry, CarryOver::Fresh { launch, .. } if launch.brief.is_empty()) {
+            return Err(ControlError::Cannot);
+        }
         match &carry {
             CarryOver::Resume { launch, from, .. } => Self::takes(launch, Some(from))?,
             CarryOver::Fresh { launch, .. } => Self::takes(launch, None)?,
