@@ -385,8 +385,30 @@ class PlaywrightTab implements Tab {
     await this.#page.locator(selector).click();
   }
 
+  async point(selector: string, across = 0): Promise<void> {
+    const box = await this.#page.locator(selector).boundingBox();
+    if (box === null) throw new Error(`${selector} is not drawn, so the pointer cannot go there`);
+    await this.#page.mouse.move(box.x + box.width / 2 + across, box.y + box.height / 2);
+  }
+
+  async away(): Promise<void> {
+    await this.#page.mouse.move(-5, -5);
+  }
+
+  async pointer(way: "down" | "up"): Promise<void> {
+    await this.#page.mouse[way]();
+  }
+
   async press(key: string): Promise<void> {
     await this.#page.keyboard.press(key);
+  }
+
+  async key(way: "down" | "up", key: string): Promise<void> {
+    await this.#page.keyboard[way](key);
+  }
+
+  async focus(selector: string): Promise<void> {
+    await this.#page.locator(selector).focus();
   }
 
   async focused(): Promise<Focused> {

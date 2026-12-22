@@ -8,11 +8,11 @@
 // is `Unreached`. The client keeps nothing between requests, and reads the clock for the id of a
 // command alone.
 //
-// Every action of the page is a command of the API (`command`): a `POST` with the header
-// `Hive-Command`, an id that the client makes once for the command ([`./command.ts`]). Where the
-// connection broke before the whole of an answer came, the daemon may have taken the command, so
-// the client sends it once more under the same id: the daemon keeps the answer of each id, and the
-// command is done once.
+// Every action of the page is a command of the API (`command`), sent for one press of the person
+// ([`./press.ts`]): a `POST` with the header `Hive-Command`, an id that the client makes once for
+// the command ([`./command.ts`]). Where the connection broke before the whole of an answer came, the
+// daemon may have taken the command, so the client sends it once more under the same id: the daemon
+// keeps the answer of each id, and the command is done once.
 //
 // Every request names no cookie (`credentials: "omit"`), takes no answer from a cache
 // (`cache: "no-store"`), follows no redirect (`redirect: "error"`) and names no page that it came
@@ -22,6 +22,7 @@
 
 import { browserId, COMMAND } from "./command.ts";
 import type { Accepted, Credential, Operations, Problem } from "./generated.ts";
+import type { Press } from "./press.ts";
 import { type Asked, type Command, type Read, ROUTES } from "./routes.ts";
 
 /** What sends a request: `window.fetch` in the page, a fake in a test. */
@@ -48,11 +49,15 @@ export type BodyOf<K extends Command> = [Operations[K]["body"]] extends [never] 
 export class Refused extends Error {
   readonly status: number;
   readonly problem: Problem | null;
+  /** Whether it is the answer to a command that was sent before and got no answer then. The daemon
+   * may have taken the first one, so the refusal does not say that nothing was done. */
+  readonly again: boolean;
 
-  constructor(status: number, problem: Problem | null) {
+  constructor(status: number, problem: Problem | null, again = false) {
     super(problem?.message ?? `the daemon answered ${status}`);
     this.status = status;
     this.problem = problem;
+    this.again = again;
   }
 
   /** Whether the credential of the page has ended: it is refused or missing, and the page opens
@@ -101,12 +106,13 @@ export class Api {
     return (await body(answer)) as Operations[K]["answer"];
   }
 
-  /** Sends a command of the person and gives what the daemon took, or throws `Refused`, as for
+  /** Sends a command for `press`, a press of the person of this turn that sent none before ([`./press.ts`]), and
+   * gives what the daemon took, or throws `Refused`, as for
    * `409 command_conflict` and `422 command_refused`, or `Unreached`, where neither of two sends
-   * under one id brought an answer. The daemon may have taken the command all the same where the
-   * first send brought no answer, so after `Unreached`, and after a `Refused` of the second send,
-   * as `401` where the credential ended between the two. */
-  async command<K extends Command>(id: K, values: Operations[K]["values"], ...[sent]: BodyOf<K>): Promise<Accepted> {
+   * under one id brought an answer: the daemon may have taken the command all the same, as it may
+   * where the second one was `Refused` (`again`). */
+  async command<K extends Command>(press: Press, id: K, values: Operations[K]["values"], ...[sent]: BodyOf<K>): Promise<Accepted> {
+    press.use();
     const headers: Record<string, string> = { [COMMAND]: this.#newId() };
     const init: RequestInit = { method: "POST", headers };
     if (sent !== undefined) {
@@ -121,7 +127,9 @@ export class Api {
       return await once();
     } catch (error) {
       if (!(error instanceof Unreached)) throw error;
-      return once();
+      return once().catch((second: unknown) => {
+        throw second instanceof Refused ? new Refused(second.status, second.problem, true) : second;
+      });
     }
   }
 
