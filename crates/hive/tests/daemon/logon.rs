@@ -60,11 +60,14 @@ impl Drop for Installed {
     }
 }
 
-/// Runs `hive <words>` in `home` with `input` on its standard input, bounded as [`run`] is.
+/// Runs `hive <words>` in `home` with `input` on its standard input, bounded as [`run`] is, and
+/// with a `USERDOMAIN` that is the domain of no account, as a session of OpenSSH on Windows has the
+/// workgroup there: Hive takes no user from a variable.
 fn run_with(home: &Path, words: &[&str], input: &str) -> Ran {
     let mut child = Command::new(hive())
         .args(words)
         .env(hive::daemon::home::HOME_VAR, home)
+        .env("USERDOMAIN", "NO-SUCH-DOMAIN")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -139,8 +142,12 @@ fn install_starts_the_daemon_and_a_scenario_runs_through_the_command_line() {
     }
     let home = Installed::new("logon");
     let entry = home.entry();
-    let first = run(home.folder(), &["daemon", "install"]);
-    assert_eq!(first.code(), Some(0), "install is done: {first:?}");
+    let first = run_with(home.folder(), &["daemon", "install"], "");
+    assert_eq!(
+        first.code(),
+        Some(0),
+        "install is done, whatever USERDOMAIN holds: {first:?}"
+    );
     assert!(
         first.output.contains(&entry.name()),
         "install names its entry: {first:?}"

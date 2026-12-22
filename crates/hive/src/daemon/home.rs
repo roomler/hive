@@ -668,6 +668,13 @@ pub fn rights_line(home: &Path) -> Option<String> {
     })
 }
 
+/// The user of this process as Windows itself names it: the text of the SID of the token, such as
+/// `S-1-5-21-...`. No variable takes part, since any program above may have set those.
+#[cfg(windows)]
+pub(crate) fn user_sid() -> io::Result<String> {
+    rights::written(&rights::user()?)
+}
+
 /// The rights of the home and of `api.json` on Windows (the module doc): a protected DACL that
 /// names their owner and SYSTEM alone, and the judgement of a reader of the owner and the DACL of
 /// `api.json`. The standard library makes a file or a folder with the rights that its folder hands
@@ -696,7 +703,9 @@ mod rights {
         LocalFree, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, STATUS_OPLOCK_BREAK_IN_PROGRESS,
         UNICODE_STRING,
     };
-    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT,
+    };
     use windows_sys::Win32::Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
         AclSizeInformation, AddAccessAllowedAceEx, CONTAINER_INHERIT_ACE, CreateWellKnownSid,
@@ -786,6 +795,22 @@ mod rights {
             let mut copy = vec![0_u32; size.div_ceil(4)];
             ptr::copy_nonoverlapping(sid.cast::<u8>(), copy.as_mut_ptr().cast::<u8>(), size);
             Ok(Sid(copy))
+        }
+    }
+
+    /// The text of a SID, such as `S-1-5-32-545`.
+    pub(super) fn written(sid: &Sid) -> io::Result<String> {
+        let mut text = ptr::null_mut();
+        // SAFETY: the SID is whole, and the call writes a text that it allocated, which is read up
+        // to its zero and freed here.
+        unsafe {
+            if ConvertSidToStringSidW(sid.as_psid(), &raw mut text) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let length = (0..).take_while(|at| *text.add(*at) != 0).count();
+            let read = String::from_utf16(std::slice::from_raw_parts(text, length));
+            LocalFree(text.cast());
+            read.map_err(io::Error::other)
         }
     }
 

@@ -7,12 +7,12 @@
   <Triggers>
     <LogonTrigger>
       <Enabled>true</Enabled>
-      <UserId>EXAMPLE\dev</UserId>
+      <UserId>S-1-5-21-1000000001-1000000002-1000000003-1001</UserId>
     </LogonTrigger>
   </Triggers>
   <Principals>
     <Principal id="Author">
-      <UserId>EXAMPLE\dev</UserId>
+      <UserId>S-1-5-21-1000000001-1000000002-1000000003-1001</UserId>
       <LogonType>InteractiveToken</LogonType>
       <RunLevel>LeastPrivilege</RunLevel>
     </Principal>
