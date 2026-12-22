@@ -14,6 +14,11 @@
 //! reaches no start at logon, since `hive setup claude` needs the node of the home, which the
 //! daemon makes at its first start; `hive setup claude` for each profile; the record.
 //!
+//! A setup that stopped a daemon that ran, and whose later step fails before the daemon runs
+//! again, starts it again through the program that is in place then ([`Step::StartAgain`]): the
+//! new one where it was placed, and else the one before. So no failure leaves a home without the
+//! daemon that it had. Undo stops the daemon because it is asked to, and starts none.
+//!
 //! **Undo**, in the other order: `hive setup claude --undo` for each profile; `hive daemon
 //! uninstall`, or `hive daemon stop` where the daemon was started once; the path; the binary; the
 //! record; the home, with `--remove-home` alone. Where the home holds a record, the record decides
@@ -27,7 +32,7 @@ use std::path::{Path, PathBuf};
 use super::binary::{self, Placed};
 use super::guard::{self, Guarded};
 use super::harness::{self, Profile};
-use super::joins::pause;
+use super::joins::{HomeLock, pause};
 use super::layout::Layout;
 use super::path::{self, Added, Note};
 use super::record::{self, FileDone, HarnessDone, LogonDone, PathDone, Record};
@@ -40,6 +45,12 @@ pub enum Step {
     /// Stop the daemon of the home through the program that is installed, before it is replaced.
     StopDaemon {
         /// The installed program.
+        program: PathBuf,
+    },
+    /// Start the daemon that [`Step::StopDaemon`] stopped again, after a later step of setup
+    /// failed. No plan holds it: the runner adds it ([`run`]).
+    StartAgain {
+        /// The program in the place of the installed one.
         program: PathBuf,
     },
     /// Put the binary in place ([`super::binary`]).
@@ -99,6 +110,7 @@ impl Step {
         match self {
             Self::Guard => "guard",
             Self::StopDaemon { .. } => "stop_daemon",
+            Self::StartAgain { .. } => "start_again",
             Self::PlaceBinary { .. } => "place_binary",
             Self::AddPath { .. } => "add_path",
             Self::Child { words, .. } => {
@@ -129,6 +141,11 @@ impl Step {
                     program.display()
                 )
             }
+            Self::StartAgain { program } => format!(
+                "start the daemon that ran before again: run {} daemon start with HIVE_HOME={}",
+                program.display(),
+                layout.home.display()
+            ),
             Self::PlaceBinary { source, target } => format!(
                 "write the bytes of {} as {}",
                 source.display(),
@@ -223,7 +240,8 @@ pub enum State {
     Done,
     /// The step had nothing to do.
     Skipped,
-    /// The step failed, and the run stopped.
+    /// The step failed, and the run stopped. Where setup had stopped a daemon, `start_again`
+    /// follows, and may have failed as well.
     Failed,
     /// `--dry-run`: the step would run.
     Planned,
@@ -232,9 +250,9 @@ pub enum State {
 /// One step of an [`Outcome`].
 #[derive(Clone, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Ran {
-    /// The step, by its name: `guard`, `stop_daemon`, `place_binary`, `add_path`, `logon`,
-    /// `harness`, `remove_path`, `remove_binary`, `remove_home`, `record`, or `words` for a word of
-    /// undo that the record passes over.
+    /// The step, by its name: `guard`, `stop_daemon`, `start_again`, `place_binary`, `add_path`,
+    /// `logon`, `harness`, `remove_path`, `remove_binary`, `remove_home`, `record`, or `words` for
+    /// a word of undo that the record passes over.
     pub step: String,
     /// `done`, `skipped`, `failed`, or `planned` in a dry run.
     pub state: State,
@@ -642,6 +660,10 @@ pub trait Doer {
         output: &mut dyn Write,
         note: &mut Note<'_>,
     ) -> io::Result<Done>;
+
+    /// Whether a daemon of the home runs now: asked before [`Step::StopDaemon`], so that a setup
+    /// that fails later starts again what it stopped, and nothing that did not run.
+    fn daemon_runs(&self) -> bool;
 }
 
 /// What a step did, for the record and the outcome.
@@ -700,15 +722,24 @@ pub fn planned(plan: &Plan, layout: &Layout) -> Outcome {
 }
 
 /// Runs the steps of a plan in order with a doer (the module doc), saying each on `output` as it
-/// ends. Stops at the first step that fails.
+/// ends. Stops at the first step that fails, which it does not say there: the outcome holds why,
+/// and the command says it once, with what to run next. Where a daemon that ran was stopped and
+/// does not run again by then, [`Step::StartAgain`] follows the step that failed.
 pub fn run(plan: &Plan, layout: &Layout, doer: &mut dyn Doer, output: &mut dyn Write) -> Outcome {
     let home = &layout.home;
     let mut record = plan.record.clone();
     let mut ran = Vec::new();
+    // The program whose daemon was stopped, until a daemon runs again.
+    let mut stopped = None;
     for step in &plan.steps {
         if let Step::Skip { says, .. } = step {
             said(&mut ran, output, step, State::Skipped, says.clone());
             continue;
+        }
+        if let Step::StopDaemon { program } = step
+            && doer.daemon_runs()
+        {
+            stopped = Some(program);
         }
         let before = if plan.undo || matches!(step, Step::Guard) {
             Ok(())
@@ -735,6 +766,9 @@ pub fn run(plan: &Plan, layout: &Layout, doer: &mut dyn Doer, output: &mut dyn W
                 break;
             }
         };
+        if matches!(step, Step::Child { words, .. } if starts(words)) {
+            stopped = None;
+        }
         if let Some(record) = record.as_mut() {
             note(record, step, &done, plan.undo);
         }
@@ -764,6 +798,20 @@ pub fn run(plan: &Plan, layout: &Layout, doer: &mut dyn Doer, output: &mut dyn W
             record = None;
         }
     }
+    let failed = ran.last().is_some_and(|ran| ran.state == State::Failed);
+    if let Some(program) = stopped.filter(|_| failed) {
+        let step = Step::StartAgain {
+            program: program.clone(),
+        };
+        let (state, says) = match doer.step(&step, output, &mut |_| Ok(())) {
+            Ok(done) => told(&step, &done, layout, plan.undo),
+            Err(error) => (
+                State::Failed,
+                format!("{}: {error}", step.line(layout, plan.undo)),
+            ),
+        };
+        said(&mut ran, output, &step, state, says);
+    }
     Outcome {
         setup: FORMAT,
         undo: plan.undo,
@@ -772,9 +820,12 @@ pub fn run(plan: &Plan, layout: &Layout, doer: &mut dyn Doer, output: &mut dyn W
     }
 }
 
-/// Says how a step ended on `output`, and keeps it for the outcome.
+/// Says how a step ended on `output`, but for one that failed ([`run`]), and keeps it for the
+/// outcome.
 fn said(ran: &mut Vec<Ran>, output: &mut dyn Write, step: &Step, state: State, says: String) {
-    let _ = writeln!(output, "hive setup: {says}");
+    if state != State::Failed {
+        let _ = writeln!(output, "hive setup: {says}");
+    }
     ran.push(Ran {
         step: step.name().to_owned(),
         state,
@@ -853,6 +904,10 @@ fn told(step: &Step, done: &Done, layout: &Layout, undo: bool) -> (State, String
         )),
         (Step::StopDaemon { program }, _) => done_with(format!(
             "the daemon of the home is stopped through {}, so that its binary can be replaced",
+            program.display()
+        )),
+        (Step::StartAgain { program }, _) => done_with(format!(
+            "the daemon that ran before is started again through {}",
             program.display()
         )),
         (Step::PlaceBinary { target, .. }, Done::Placed(placed)) => match placed {
@@ -1018,6 +1073,9 @@ impl Doer for Real {
                 STOP_MOST,
                 false,
             ),
+            Step::StartAgain { program } => {
+                self.child(program, &words(&["daemon", "start"]), output)
+            }
             Step::PlaceBinary { source, target } => {
                 binary::place(source, target, &pause).map(Done::Placed)
             }
@@ -1055,6 +1113,20 @@ impl Doer for Real {
             Step::Record | Step::Skip { .. } => Ok(Done::Nothing),
         }
     }
+
+    /// By the lock of the home, which a daemon holds as long as it runs. A lock that does not read
+    /// counts for none: the stop fails for it then, and stops nothing.
+    fn daemon_runs(&self) -> bool {
+        self.home.is_dir() && HomeLock::probe(&self.home).unwrap_or(false)
+    }
+}
+
+/// Whether `words` start the daemon: `daemon start` and `daemon install`.
+fn starts(words: &[OsString]) -> bool {
+    words.first().is_some_and(|word| word == "daemon")
+        && words
+            .get(1)
+            .is_some_and(|word| word == "start" || word == "install")
 }
 
 /// Whether `words` stop the daemon: `daemon stop` and `daemon uninstall`.
@@ -1125,8 +1197,8 @@ impl Real {
     }
 
     /// Runs `program` with `words` and `HIVE_HOME` set to the home, and gives what it printed to
-    /// `output`. A child that ends with another code than 0 is the error, with the last lines that
-    /// it wrote on its standard error.
+    /// `output`. A child that ends with another code than 0 is the error, with what it wrote on its
+    /// standard error, which `output` does not get then, so that it is said once.
     fn child(
         &self,
         program: &Path,
@@ -1145,8 +1217,8 @@ impl Real {
                 )
             })?;
         let _ = output.write_all(&ran.stdout);
-        let _ = output.write_all(&ran.stderr);
         if ran.status.success() {
+            let _ = output.write_all(&ran.stderr);
             return Ok(Done::Nothing);
         }
         let errors = String::from_utf8_lossy(&ran.stderr);
@@ -1345,9 +1417,15 @@ mod tests {
         steps: Vec<Step>,
         records: Vec<Option<Record>>,
         fail: Option<&'static str>,
+        runs: bool,
+        starts_again: bool,
     }
 
     impl Doer for Seen {
+        fn daemon_runs(&self) -> bool {
+            self.runs
+        }
+
         fn step(
             &mut self,
             step: &Step,
@@ -1368,6 +1446,9 @@ mod tests {
             }
             if self.fail == Some(step.name()) {
                 return Err(io::Error::other("the test fails it"));
+            }
+            if !self.starts_again && matches!(step, Step::StartAgain { .. }) {
+                return Err(io::Error::other("it does not start"));
             }
             Ok(match step {
                 Step::PlaceBinary { target, .. } => Done::Placed(Placed::Written {
@@ -1409,6 +1490,96 @@ mod tests {
             steps: Vec::new(),
             records: Vec::new(),
             fail,
+            runs: true,
+            starts_again: true,
+        }
+    }
+
+    /// The steps of an outcome, by name and state.
+    fn states(outcome: &Outcome) -> Vec<(&str, State)> {
+        outcome
+            .steps
+            .iter()
+            .map(|ran| (ran.step.as_str(), ran.state))
+            .collect()
+    }
+
+    /// Setup over an installed Hive stops its daemon first. Whichever step fails before the daemon
+    /// runs again, the daemon is started again, once, and the step that failed stays named.
+    #[test]
+    fn a_step_that_fails_after_the_daemon_was_stopped_starts_it_again() {
+        for (fail, starts_again) in [
+            ("stop_daemon", true),
+            ("place_binary", true),
+            ("add_path", true),
+            ("logon", true),
+            ("logon", false),
+        ] {
+            let home = Home::new("setup-steps-again").expect("a folder of the test");
+            let mut found = found(&home);
+            found.installed = true;
+            let mut doer = seen(&found, Some(fail));
+            doer.starts_again = starts_again;
+            let mut output = Vec::new();
+            let outcome = carry_out(&Options::default(), &found, &mut doer, &mut output)
+                .expect("a process that is not elevated runs");
+            assert!(!outcome.done(), "{fail}");
+            let again = if starts_again {
+                State::Done
+            } else {
+                State::Failed
+            };
+            assert_eq!(
+                states(&outcome)[outcome.steps.len() - 2..],
+                [(fail, State::Failed), ("start_again", again)],
+                "the daemon starts again after the step that failed"
+            );
+            assert_eq!(
+                doer.steps.last(),
+                Some(&Step::StartAgain {
+                    program: found.layout.program()
+                }),
+                "{fail}: by the program in place"
+            );
+            let output = String::from_utf8(output).expect("text");
+            assert!(
+                !output.contains("the test fails it") && !output.contains("it does not start"),
+                "{fail}: the command says a failure once, on the standard error: {output}"
+            );
+            assert_eq!(
+                output.contains("the daemon that ran before is started again"),
+                starts_again,
+                "{fail}: {output}"
+            );
+        }
+    }
+
+    /// Nothing is started that did not run before setup or runs again already, and undo starts
+    /// nothing.
+    #[test]
+    fn a_failing_step_starts_no_daemon_that_did_not_run_or_that_runs_again() {
+        let home = Home::new("setup-steps-not-again").expect("a folder of the test");
+        let mut found = found(&home);
+        found.installed = true;
+        for (undo, fail, runs) in [
+            (false, "add_path", false),
+            (false, "harness", true),
+            (false, "guard", true),
+            (true, "remove_binary", true),
+        ] {
+            let mut doer = seen(&found, Some(fail));
+            doer.runs = runs;
+            let options = Options {
+                undo,
+                ..Options::default()
+            };
+            let outcome = carry_out(&options, &found, &mut doer, &mut io::sink())
+                .expect("a process that is not elevated runs");
+            assert_eq!(
+                states(&outcome).last(),
+                Some(&(fail, State::Failed)),
+                "{outcome:?}"
+            );
         }
     }
 
@@ -1463,13 +1634,8 @@ mod tests {
         let outcome = carry_out(&Options::default(), &found, &mut doer, &mut io::sink())
             .expect("a process that is not elevated runs");
         assert!(!outcome.done());
-        let states: Vec<(&str, State)> = outcome
-            .steps
-            .iter()
-            .map(|ran| (ran.step.as_str(), ran.state))
-            .collect();
         assert_eq!(
-            states,
+            states(&outcome),
             [
                 ("guard", State::Done),
                 ("place_binary", State::Done),
@@ -1827,6 +1993,10 @@ mod tests {
     }
 
     impl Doer for AtLogon {
+        fn daemon_runs(&self) -> bool {
+            self.real.daemon_runs()
+        }
+
         fn step(
             &mut self,
             step: &Step,

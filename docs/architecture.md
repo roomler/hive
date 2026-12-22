@@ -233,7 +233,7 @@ Hive is installed for one user, with no rights of an administrator, by the binar
 | The start at logon | `hive daemon install`, or `hive daemon start` with `--no-logon` or in a session that reaches no start at logon | `hive daemon uninstall`, or `hive daemon stop` |
 | The harness | `hive setup claude` for each profile of Claude Code that is named or found, which is the one code of Hive that writes its configuration | `hive setup claude --undo` for each |
 
-Each part that ran is written in the record of the home, `setup/install.json`, before and after each step, and before each start file, so a setup that stopped says where, and undo takes back what the record names. Undo keeps the home, with its database and logs, unless `--remove-home` is given. `--prefix <folder>` puts the binary and the home under one folder, as the selftest of a release does, and `--json` prints what each step did. `hive doctor` reads the record, and reads the parts of the install without changing them.
+Each part that ran is written in the record of the home, `setup/install.json`, before and after each step, and before each start file, so a setup that stopped says where, and undo takes back what the record names. A setup that stopped a running daemon and fails before the daemon runs again starts it again, through the program that is in place then. Undo keeps the home, with its database and logs, unless `--remove-home` is given. `--prefix <folder>` puts the binary and the home under one folder, as the selftest of a release does, and `--json` prints what each step did. `hive doctor` reads the record, and reads the parts of the install without changing them.
 
 ## 7. Surfaces
 

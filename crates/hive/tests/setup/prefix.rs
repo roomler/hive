@@ -521,6 +521,85 @@ fn an_upgrade_under_a_prefix_replaces_the_binary_and_keeps_the_home() {
     );
 }
 
+/// An upgrade that fails after it stopped the daemon leaves the home with a daemon, and says the
+/// failure once. One that found no daemon starts none.
+#[test]
+fn a_setup_that_fails_after_it_stopped_the_daemon_starts_it_again() {
+    let folders = Folders::new("setup-prefix-fails");
+    let words = ["--no-logon", "--no-harness"];
+    let daemon = |word: &str| {
+        run(
+            &folders.program(),
+            ["daemon", word],
+            &folders.prefix_home(),
+            &folders.profile,
+        )
+    };
+    outcome(&folders.setup(this_build(), &words), 0);
+    let ran = daemon("status");
+    assert_eq!(ran.status.code(), Some(0), "{}", said(&ran));
+    // A folder in the place of the new file, which setup writes beside the binary: the binary is
+    // not replaced.
+    let new = hive::setup::binary::beside(&folders.program(), hive::setup::binary::NEW);
+    fs::create_dir(&new).expect("a folder where the new file would be");
+    let failing = folders.setup(this_build(), &words);
+    let failed = outcome(&failing, 1);
+    let ends = states(&failed);
+    assert_eq!(
+        ends[ends.len() - 3..],
+        [
+            ("stop_daemon".to_owned(), State::Done),
+            ("place_binary".to_owned(), State::Failed),
+            ("start_again".to_owned(), State::Done),
+        ],
+        "{failed:?}"
+    );
+    let errors = String::from_utf8_lossy(&failing.stderr).into_owned();
+    assert_eq!(
+        errors.matches("write the bytes of").count(),
+        1,
+        "the failure is said once: {errors}"
+    );
+    assert!(
+        errors.contains("hive setup: stopped: the step place_binary failed: ")
+            && errors.contains("hive setup again goes on from there"),
+        "the step and what to run next: {errors}"
+    );
+    let runs = daemon("status");
+    assert_eq!(
+        runs.status.code(),
+        Some(0),
+        "the home has its daemon again: {}",
+        said(&runs)
+    );
+    // The person stopped the daemon: setup that fails leaves it stopped.
+    let stopped = daemon("stop");
+    assert_eq!(stopped.status.code(), Some(0), "{}", said(&stopped));
+    let failed = outcome(&folders.setup(this_build(), &words), 1);
+    assert_eq!(
+        states(&failed).last(),
+        Some(&("place_binary".to_owned(), State::Failed)),
+        "{failed:?}"
+    );
+    assert_ne!(
+        daemon("status").status.code(),
+        Some(0),
+        "no daemon is started that did not run"
+    );
+    // What was in the way is gone, and setup again goes on.
+    fs::remove_dir(&new).expect("the folder goes");
+    outcome(&folders.setup(this_build(), &words), 0);
+    let ran = daemon("status");
+    assert_eq!(ran.status.code(), Some(0), "{}", said(&ran));
+    outcome(
+        &folders.setup(
+            &folders.program(),
+            &["--no-logon", "--no-harness", "--undo", "--remove-home"],
+        ),
+        0,
+    );
+}
+
 #[test]
 fn a_newer_database_stops_setup_before_it_changes_anything() {
     let folders = Folders::new("setup-prefix-newer");
