@@ -1,0 +1,238 @@
+<!-- One conversation: whose it is, its items, and what Hive says of them. The items are the harness's own
+file, read as it grows (`./read/follow.ts`), and are drawn as text alone (`./list/`). What Hive says stands
+above and below them, outside every box of a text. The line at the top stays in sight, with the way back
+that the view gives it.
+
+What is not shown is said where it is missing: the records of the harness's own that are passed over, the
+lines before the first, a line that the harness is still writing, a file that was cut or replaced, and that
+there is no conversation to read. The foot stays in sight. It says what runs in the session now, from the
+log of events (`./now/`), whether new lines come by themselves, and how many came below the window. For a
+reader of the screen only the last is said as it changes, and the rest is there to be read. -->
+<script setup lang="ts">
+import { computed, onUnmounted, ref, watch } from "vue";
+
+import { useShell } from "../shell/context.ts";
+import { useViews } from "../shell/views.ts";
+import { visible } from "../shell/visible.ts";
+import { dayOf, since, timeOfDay, zoneOr } from "../shell/words.ts";
+import { followed } from "./door.ts";
+import List from "./list/List.vue";
+import { many } from "./model/row.ts";
+import { followSession } from "./now/follow.ts";
+import { nowOf } from "./now/say.ts";
+import { namesOf, type Whose } from "./place.ts";
+import { Conversation, type Dropped, PAGE_MS, type StreamState } from "./read/follow.ts";
+import { transcriptFrames } from "./read/frames.ts";
+import { CONNECTIONS, Sight } from "./read/sight.ts";
+
+/** How many items a page asks for. */
+const PAGE = 50;
+
+const props = defineProps<{ whose: Whose }>();
+const shell = useShell();
+const views = useViews();
+
+const values = { session: props.whose.session };
+const query = props.whose.agent === null ? {} : { agent: props.whose.agent };
+const talk = new Conversation(shell.clock, {
+  page: (before, signal) => shell.api.get("transcripts.get", { values, query: { ...query, ...(before === null ? {} : { before }), limit: PAGE } }, signal),
+  stream: async (after, lastId, signal) => transcriptFrames(await shell.api.stream("transcripts.live", { values, query: { ...query, ...(after === null ? {} : { after }) } }, lastId, signal)),
+  ended: () => shell.live.stop(true),
+});
+const session = followSession(shell, props.whose);
+// A page that is hidden holds no connection: its own stream goes on after the last line that it gave.
+const sight = new Sight(window.document, window.navigator.locks ?? null, (hidden) => {
+  if (hidden) {
+    talk.pause();
+    session.rests();
+  } else {
+    talk.resume();
+    session.wakes();
+  }
+});
+if (sight.hidden) talk.pause();
+talk.start();
+onUnmounted(() => {
+  sight.stop();
+  talk.stop();
+  session.stop();
+});
+
+const zone = computed(() => zoneOr(shell.installation.value.zone));
+const known = session.known;
+const today = computed(() => (session.now.value === null ? "" : dayOf(session.now.value, zone.value)));
+
+/** Whose conversation it is: the agent, its session and its run. */
+const about = computed(() => {
+  if (known.value === null) return null;
+  const { tree, session: view, agent, worker } = known.value;
+  const name = agent?.agent.name ?? "an agent";
+  return {
+    title: visible(worker?.agent.name ?? name),
+    of: worker !== null ? `in-session worker of ${visible(name)}` : `session ${view.session.generation} of the agent`,
+    run: visible(tree.run.run.name),
+    started: timeOfDay(Date.parse(view.session.started_at), zone.value),
+  };
+});
+/** The conversation of the session that a worker runs in. */
+const host = computed(() => (props.whose.agent === null || views === null ? null : namesOf({ session: props.whose.session, agent: null })));
+function openHost(event: MouseEvent): void {
+  if (views === null || host.value === null || !followed(event)) return;
+  event.preventDefault();
+  views.open("transcript", host.value);
+}
+
+const now = computed(() => {
+  if (known.value === null || session.now.value === null) return null;
+  const at = session.now.value;
+  const said = nowOf(known.value.session, known.value.worker, known.value.running);
+  const when = (from: number): string => `since ${timeOfDay(from, zone.value)}, ${since(from, at)}`;
+  return {
+    words: said.words,
+    when: said.since === null ? "" : when(said.since),
+    tools: said.tools.map((tool) => ({ name: visible(tool.tool), when: when(tool.at) })),
+    more: said.more,
+  };
+});
+
+const STREAM: Record<StreamState, string> = {
+  connecting: "Connecting: new lines come in a moment.",
+  live: "New lines come by themselves.",
+  retrying: "The connection broke. The page connects again and misses no line.",
+  busy: "Hive serves as many conversations at once as it can. New lines come once another is closed.",
+  paused: "Paused while the page is hidden.",
+  off: "",
+};
+const DROPPED: Record<string, string> = {
+  cut: "The harness cut the file of this conversation. The page dropped what it held and goes by the file as it is now.",
+  replaced: "The file of this conversation is another one now. The page dropped what it held and goes by the new one.",
+} satisfies Record<Exclude<Dropped, "other">, string>;
+const dropped = computed(() => (talk.dropped.value === null ? null : (DROPPED[talk.dropped.value] ?? "What the page held of this conversation no longer stands. It goes by the file as it is now.")));
+/** The same at the foot, for a person who reads far from the top: short, since it stays. */
+const droppedShort = computed(() => (dropped.value === null ? null : talk.dropped.value === "cut" ? "The file was cut since it was opened." : "The file was replaced since it was opened."));
+
+/** How many conversations this browser had in sight when a page did not come in time, or `null`. */
+const beside = ref<number | null>(null);
+watch(talk.late, async (late) => (beside.value = late ? await sight.count() : null));
+/** Why a page may not have come in time. */
+const late = computed(() => {
+  if (!talk.late.value) return null;
+  const count = beside.value === null || beside.value < 2 ? "" : ` This browser has ${beside.value} in sight now.`;
+  return `No answer came within ${PAGE_MS / 1_000} seconds. The browser may have no connection left: it opens ${CONNECTIONS} to Hive in all its tabs together, and each conversation in sight takes two.${count} Hide or close one of them.`;
+});
+
+const top = ref<HTMLElement | null>(null);
+/** What the page says where the server has no such conversation, once it is known whether the run holds the
+ * worker: a worker that it holds is one of a session before the one that was asked for. */
+const missing = computed(() => {
+  if (!talk.missing.value) return null;
+  if (known.value === null && !session.behind.value) return { words: "Loading", fault: false };
+  if (known.value?.worker != null) return { words: "This worker belongs to an earlier session of its host, whose conversation is not shown yet.", fault: false };
+  return { words: "Hive holds no such session, or no such worker in it.", fault: true };
+});
+
+const list = ref<InstanceType<typeof List> | null>(null);
+const below = ref(0);
+const empty = computed(() => {
+  void talk.changes.value;
+  return talk.held.first === talk.held.end;
+});
+/** What the page says of the lines before the first that it holds: that there are none, or in the words of the
+ * server why it holds them back. */
+const start = computed(() => {
+  switch (talk.older.value) {
+    case "none":
+      return talk.heldBack.value !== null ? talk.heldBack.value : empty.value ? null : "The conversation starts here.";
+    case "loading":
+      return "Loading older lines.";
+    case "failed":
+      return "The older lines did not come.";
+    default:
+      return null;
+  }
+});
+</script>
+
+<template>
+  <div ref="top" class="top">
+    <slot />
+    <h2 v-if="about !== null"><bdi>{{ about.title }}</bdi></h2>
+    <a v-if="host !== null" class="host" :href="views?.address('transcript', host)" @click="openHost">Its session</a>
+  </div>
+  <header class="about">
+    <p v-if="about !== null" class="of">
+      <span>{{ about.of }}</span> <span>run <bdi>{{ about.run }}</bdi></span> <span>started {{ about.started }}</span>
+    </p>
+    <p v-if="talk.loaded.value && !empty" class="said-of">
+      The words stand as the harness wrote them, as text alone.
+      <template v-if="talk.passed.value > 0">{{ many(talk.passed.value, "record") }} that the harness keeps for itself {{ talk.passed.value === 1 ? "is" : "are" }} not shown.</template>
+    </p>
+  </header>
+  <p v-if="dropped !== null" class="problem" role="status">{{ dropped }}</p>
+  <p v-if="talk.problem.value !== null" class="problem" role="status">{{ talk.problem.value }}<template v-if="late !== null">{{ " " }}{{ late }}</template></p>
+  <p v-if="missing !== null" :class="missing.fault ? 'problem' : 'nothing'" role="status">{{ missing.words }}</p>
+  <p v-else-if="!talk.loaded.value && talk.problem.value === null" role="status">Loading</p>
+  <template v-if="talk.loaded.value">
+    <p v-if="!empty || start !== null" class="start">
+      <button v-if="talk.older.value !== 'none'" type="button" :aria-disabled="talk.older.value === 'loading'" @click="talk.loadOlder()">Older lines</button>
+      <span v-if="start !== null" role="status">{{ start }}<template v-if="late !== null && talk.older.value === 'failed'">{{ " " }}{{ late }}</template></span>
+    </p>
+    <List v-if="!empty" ref="list" :of="talk" :zone="zone" :today="today" :over="() => top?.offsetHeight ?? 0" @older="talk.loadOlder()" @below="(count) => (below = count)" />
+    <p v-if="talk.unread.value !== null" class="problem unread" role="status">{{ talk.unread.value }}<template v-if="!empty"> What stands above was read before.</template></p>
+    <p v-else-if="empty && talk.older.value === 'none'" class="nothing">Nothing was said yet.</p>
+    <p v-if="talk.unfinished.value > 0" class="writing">The harness is writing a line: {{ many(talk.unfinished.value, "byte") }} so far. It is shown once it is whole.</p>
+  </template>
+  <footer class="foot">
+    <p v-if="now !== null" class="now">
+      <span>{{ now.words }}<template v-if="now.when !== ''"> {{ now.when }}</template></span>
+      <template v-for="(tool, place) in now.tools" :key="place">{{ " " }}<span class="tool"><bdi class="text mono name">{{ tool.name }}</bdi> {{ tool.when }}</span></template>
+      <template v-if="now.more > 0">{{ " " }}<span>and {{ now.more }} more</span></template>
+      <template v-if="session.behind.value">{{ " " }}<span>as Hive knew it last</span></template>
+    </p>
+    <p v-if="droppedShort !== null" class="problem again">{{ droppedShort }}</p>
+    <p v-if="talk.unread.value === null && STREAM[talk.stream.value] !== ''" class="stream">{{ STREAM[talk.stream.value] }}</p>
+    <p class="below">
+      <span role="status">{{ below > 0 ? `${many(below, "new item")} below.` : "" }}</span>
+      <button type="button" @click="list?.toEnd()">Go to the end</button>
+    </p>
+  </footer>
+</template>
+
+<style>
+/* The list keeps the place of the person itself, and the browser does not move the page beside it. */
+:root:has(.conversation) { overflow-anchor: none; scroll-padding: 4em 0 5em; }
+.conversation { max-width: 72rem; }
+/* One line that stays in sight: the way back, and whose words these are. */
+.conversation .top { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 1em; height: 2.25em; background: var(--surface); border-bottom: 1px solid var(--line); white-space: nowrap; }
+.conversation h2 { font-size: 1.05em; margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.conversation .top a { flex: none; }
+.conversation .top .host { margin-left: auto; }
+.conversation p { margin: 0.25em 0; }
+.conversation .of { display: flex; flex-wrap: wrap; gap: 0 1.5em; }
+.conversation .of, .conversation .said-of, .conversation .start, .conversation .nothing, .conversation .writing, .conversation .stream { color: var(--muted); }
+.conversation .problem { color: var(--alarm-text); }
+
+/* A row: Hive's words, then each text in a box. The room between two rows is inside them, so that their
+   heights add up. */
+.conversation .row { padding-bottom: 1em; min-width: 0; }
+.conversation .by { position: sticky; top: 2.25em; z-index: 1; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 1em; padding: 0.25em 0; background: var(--surface); }
+.conversation .by p { margin: 0; }
+.conversation .by time { color: var(--muted); font-variant-numeric: tabular-nums; }
+.conversation .who { font-weight: 600; }
+.conversation .by button { min-width: 0; text-align: left; padding: 0 0.5em; font-size: 0.9em; }
+.conversation .note { color: var(--muted); }
+.conversation .unsure .who { font-weight: 400; font-style: italic; }
+
+/* A text of the conversation. Nothing in it is drawn outside its box. */
+.conversation .text { overflow: hidden; border-left: 3px solid var(--line); padding: 0 0 0 0.75em; margin: 0.25em 0; max-width: 100%; contain: paint; }
+.conversation .text p { margin: 0; white-space: pre-wrap; tab-size: 4; overflow-wrap: anywhere; unicode-bidi: isolate; }
+.conversation .mono { font-family: var(--mono); font-size: 0.9em; }
+.conversation .person .text { border-left-color: var(--focus); border-left-width: 6px; background: var(--raised); }
+.conversation .caller .text { border-left-style: double; border-left-width: 6px; }
+.conversation .name { font-weight: 600; }
+
+/* The foot stays in sight, over the last lines. */
+.conversation .foot { position: sticky; bottom: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 1.5em; padding: 0.25em 0; background: var(--surface); border-top: 1px solid var(--line); }
+.conversation .foot .text { display: inline-block; vertical-align: bottom; max-width: 24em; max-height: 1.6em; white-space: nowrap; text-overflow: ellipsis; margin: 0; padding-left: 0.4em; }
+.conversation .foot .below { display: flex; align-items: baseline; gap: 0.75em; margin-left: auto; }
+</style>
