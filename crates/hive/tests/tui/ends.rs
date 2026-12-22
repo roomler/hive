@@ -182,7 +182,8 @@ fn mock_of(log: &Path, home: &Path, hold: bool) -> MockApi {
 }
 
 /// The frame of a cockpit that has just loaded what the server of `home` answers now: the page at
-/// the time of the answers, with nothing selected, as a snapshot draws it.
+/// the time of the answers, with nothing selected, as a snapshot draws it, and with the keys of the
+/// extensions that the cockpit names in its key line.
 fn snapshot(home: &Path) -> String {
     let loaded = load::load(
         &mut Asker::new(home),
@@ -197,7 +198,7 @@ fn snapshot(home: &Path) -> String {
         page: Some(&page),
         view: &view,
         trouble: None,
-        extensions: &[],
+        extensions: hive_tui::EXTENSIONS,
     };
     hive_tui::draw::text(&shown, WIDTH, HEIGHT)
 }
