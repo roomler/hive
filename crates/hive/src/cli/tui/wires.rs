@@ -84,6 +84,9 @@ pub fn start(
                 let loaded =
                     load::load(&mut asker, &narrowing, &stale, None).map_err(Failed::Asked)?;
                 last = Some(loaded.clone());
+                if let Some(inbox) = load::inbox(&mut asker, &narrowing, &stale, &loaded) {
+                    effects.extend(cockpit.on(Input::Inbox(Box::new(inbox)), clock.now()));
+                }
                 effects.extend(cockpit.on(Input::Loaded(Box::new(Ok(loaded))), clock.now()));
             }
             other => effects.push(other),
@@ -269,6 +272,11 @@ pub fn loader(
         let answer = load::load(&mut asker, &narrowing, &stale, last.as_ref());
         if let Ok(loaded) = &answer {
             last = Some(loaded.clone());
+            if let Some(inbox) = load::inbox(&mut asker, &narrowing, &stale, loaded)
+                && inputs.send(Input::Inbox(Box::new(inbox))).is_err()
+            {
+                return;
+            }
         }
         if inputs.send(Input::Loaded(Box::new(answer))).is_err() {
             return;

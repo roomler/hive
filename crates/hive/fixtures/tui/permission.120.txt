@@ -42,7 +42,7 @@
 == after 21 ==
  HIVE  laptop, 1 node online, projects: all                                                            Mon 7 Jan  08:00
 +- NEEDS YOU (1) ------------------------------------------------------------------------------------------------------+
-|   1  developer  shop-backend/export  waiting <1m                                                                     |
+|   1  developer  shop-backend/export  permission <1m                                                                  |
 +- RUNS (1 active) ----------------------------------------------------------------------------------------------------+
 |   export          needs you    <1m  $0.01  shop-backend  agents 1m                                                   |
 |     coordinator   running      <1m  $0.01  fake-model  g1  ctx 24%  #1  laptop  hive-fake   1 req                    |
@@ -83,7 +83,7 @@
 == after 30 ==
  HIVE  laptop, 1 node online, projects: all                                                            Mon 7 Jan  08:01
 +- NEEDS YOU (1) ------------------------------------------------------------------------------------------------------+
-|   1  coordinator  shop-backend/export  idle for you <1m                                                              |
+|   -  coordinator  shop-backend/export  idle for you <1m, not here                                                    |
 +- RUNS (1 active) ----------------------------------------------------------------------------------------------------+
 |   export          needs you    1m  $0.01  shop-backend  agents 2m                                                    |
 |     coordinator   WAITING <1m  1m  $0.01  fake-model  g1  ctx 24%  #1  laptop  hive-fake   1 req                     |

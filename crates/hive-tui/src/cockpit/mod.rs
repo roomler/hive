@@ -85,7 +85,7 @@ use hive_core::time::Timestamp;
 use crate::draw::{Drawn, Screen, Shown};
 use crate::extend::{Ask, Extension};
 use crate::live::{Broken, News, Position};
-use crate::load::{Asked, Loaded, Stale};
+use crate::load::{Asked, Inbox, Loaded, Stale};
 use crate::page::Page;
 use crate::page::words::since;
 use crate::page::zone::{Zone, next_tick};
@@ -141,6 +141,9 @@ pub enum Input {
         /// The rows.
         height: u16,
     },
+    /// What the load whose answers come next read of the inbox. A load that did not ask it hands
+    /// nothing here, and the inbox read before stands.
+    Inbox(Box<Inbox>),
     /// The answers of a load, merged into those before, or why there are none.
     Loaded(Box<Result<Loaded, Asked>>),
     /// What came on a connection of the stream since its last news, folded, and how it ended
@@ -235,11 +238,19 @@ pub enum Timer {
     Reconnect,
     /// The next try of a load that got no answer.
     Retry,
+    /// The next load of the lists after one whose read of the inbox failed.
+    Inbox,
 }
 
 impl Timer {
     /// Every timer of the cockpit.
-    const ALL: [Self; 4] = [Self::Minute, Self::Reload, Self::Reconnect, Self::Retry];
+    const ALL: [Self; 5] = [
+        Self::Minute,
+        Self::Reload,
+        Self::Reconnect,
+        Self::Retry,
+        Self::Inbox,
+    ];
 }
 
 /// Where the stream stands.
@@ -342,6 +353,10 @@ pub struct Cockpit {
     view: View,
     zone: Zone,
     loaded: Option<Loaded>,
+    /// What was read of the inbox, of the last load that asked it.
+    inbox: Inbox,
+    /// What the load under way read of the inbox, until its answers come.
+    read: Option<Inbox>,
     /// When the last answers came, by the clock: the figures that run to now count from it.
     came: Option<Timestamp>,
     page: Option<Page>,
@@ -395,6 +410,8 @@ impl Cockpit {
             view: View::narrowed(narrowing.clone()),
             zone: Zone::utc(),
             loaded: None,
+            inbox: Inbox::default(),
+            read: None,
             came: None,
             page: None,
             stale: Stale::default(),
@@ -444,6 +461,7 @@ impl Cockpit {
                 }
                 draw(&mut effects);
             }
+            Input::Inbox(inbox) => self.read = Some(*inbox),
             Input::Loaded(answer) => self.loaded(*answer, now, &mut effects),
             Input::Stream(connection, news) => self.stream(connection, news, now, &mut effects),
             Input::Going { what } => {
@@ -628,6 +646,7 @@ impl Cockpit {
                 }
                 Timer::Reload => {}
                 Timer::Retry => self.retrying = false,
+                Timer::Inbox => self.stale.lists = true,
                 Timer::Reconnect => self.connect(&mut effects),
             }
         }
@@ -777,6 +796,7 @@ impl Cockpit {
     fn loaded(&mut self, answer: Result<Loaded, Asked>, now: Timestamp, effects: &mut Vec<Effect>) {
         self.loading = false;
         let asked = core::mem::take(&mut self.asking);
+        let read = self.read.take();
         if core::mem::take(&mut self.outdated) {
             self.load(now, effects);
             return;
@@ -800,6 +820,15 @@ impl Cockpit {
         self.came = Some(now);
         self.timers.set(Timer::Minute, next_tick(loaded.at, now));
         self.loaded = Some(loaded);
+        if let Some(inbox) = read {
+            // The rest of the page stands without the inbox, so only the lists wait for its retry.
+            if matches!(inbox, Inbox::Unread(_)) {
+                self.timers.set(Timer::Inbox, retry_after(now));
+            } else {
+                self.timers.cancel(&Timer::Inbox);
+            }
+            self.inbox = inbox;
+        }
         self.repage(now, effects);
         self.said(now, effects);
         if self.link == Link::Wanted {
@@ -925,7 +954,8 @@ impl Cockpit {
         let (Some(loaded), Some(came)) = (&self.loaded, self.came) else {
             return;
         };
-        let mut page = Page::of(loaded, page_time(loaded.at, came, now), &self.zone);
+        let now = page_time(loaded.at, came, now);
+        let mut page = Page::with_inbox(loaded, &self.inbox, now, &self.zone);
         if self.page.as_ref() == Some(&page) {
             return;
         }
@@ -2705,6 +2735,53 @@ mod tests {
             );
         }
         assert!(wakes >= 67, "a wake at each minute up to {far}: {wakes}");
+    }
+
+    #[test]
+    fn an_inbox_that_was_not_read_is_said_and_asked_again_with_the_lists() {
+        let (mut cockpit, _) = Cockpit::new(ProjectSet::default());
+        let unread = || Inbox::Unread(Asked::Broken("the connection was reset".to_owned()));
+        let read = || Inbox::Read {
+            items: Vec::new(),
+            more: false,
+        };
+        let is_unread = |cockpit: &Cockpit| cockpit.page().map(|page| page.inbox_unread);
+        let effects = cockpit.on(Input::Inbox(Box::new(unread())), start());
+        assert!(effects.is_empty(), "the answers of the load come next");
+        cockpit.on(Input::Loaded(Box::new(Ok(loaded(1, start())))), start());
+        assert_eq!(is_unread(&cockpit), Some(true));
+        assert_eq!(cockpit.shown(&[]).trouble, None, "the rest was loaded");
+
+        // The lists load again after the pause, and not before.
+        let due = retry_after(start());
+        assert!(loads(&cockpit.due(after_ms(start(), RETRY_MS - 1))).is_empty());
+        assert_eq!(loads(&cockpit.due(due)), vec![lists()]);
+        // A load that gets no answer keeps what was read before it.
+        cockpit.on(Input::Inbox(Box::new(read())), due);
+        let failed = Input::Loaded(Box::new(Err(Asked::NoDaemon)));
+        cockpit.on(failed, due);
+        assert_eq!(is_unread(&cockpit), Some(true));
+        let again = retry_after(due);
+        assert_eq!(loads(&cockpit.due(again)), vec![lists()]);
+        // Neither what a failed load read of it nor a load that did not ask it changes what stands.
+        cockpit.on(Input::Loaded(Box::new(Ok(loaded(2, again)))), again);
+        assert_eq!(is_unread(&cockpit), Some(true));
+        // The inbox fails once more, and a load that something else asked for reads it before its
+        // retry is due, which then asks nothing.
+        cockpit.on(Input::Inbox(Box::new(unread())), again);
+        cockpit.on(Input::Loaded(Box::new(Ok(loaded(3, again)))), again);
+        assert!(
+            cockpit.timers.clone().cancel(&Timer::Inbox),
+            "its retry waits"
+        );
+        let due = retry_after(again);
+        cockpit.on(Input::Inbox(Box::new(read())), again);
+        cockpit.on(Input::Loaded(Box::new(Ok(loaded(4, again)))), again);
+        assert_eq!(is_unread(&cockpit), Some(false));
+        assert!(
+            loads(&cockpit.due(due)).is_empty(),
+            "nothing is asked again"
+        );
     }
 
     #[test]

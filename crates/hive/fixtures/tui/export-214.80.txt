@@ -247,7 +247,7 @@
 == after 3820 ==
  HIVE  laptop, 1 node online, projects: all                    Fri 4 Jan  22:02
 +- NEEDS YOU (1) --------------------------------------------------------------+
-|   1  reviewer  shop-backend/export-214  waiting <1m                          |
+|   1  reviewer  shop-backend/export-214  question <1m                         |
 +- RUNS (1 active) ------------------------------------------------------------+
 |   export-214        needs you    3h00m  $17.62  agents 7h04m  tasks 4/6      |
 |     coordinator     running      3h00m  $5.32   deep       a  g2  ctx 2%  #1 |
@@ -288,7 +288,7 @@
 == after 4332 ==
  HIVE  laptop, 1 node online, projects: all                    Fri 4 Jan  22:14
 +- NEEDS YOU (1) --------------------------------------------------------------+
-|   1  reviewer  shop-backend/export-214  waiting 12m                          |
+|   1  reviewer  shop-backend/export-214  question 12m                         |
 +- RUNS (1 active) ------------------------------------------------------------+
 |   export-214        needs you    3h12m  $18.39  agents 7h40m  tasks 4/6      |
 |     coordinator     running      3h12m  $6.10   deep       a  g2  ctx 41%    |

@@ -188,14 +188,11 @@ fn mock_of(log: &Path, home: &Path, hold: bool) -> MockApi {
 /// the time of the answers, with nothing selected, as a snapshot draws it, and with the keys of the
 /// extensions that the cockpit names in its key line.
 fn snapshot(home: &Path) -> String {
-    let loaded = load::load(
-        &mut Asker::new(home),
-        &Default::default(),
-        &Stale::all(),
-        None,
-    )
-    .expect("the server answers");
-    let page = Page::of(&loaded, loaded.at, &Zone::utc());
+    let (mut asker, narrowing, stale) = (Asker::new(home), Default::default(), Stale::all());
+    let loaded = load::load(&mut asker, &narrowing, &stale, None).expect("the server answers");
+    let inbox = load::inbox(&mut asker, &narrowing, &stale, &loaded)
+        .expect("a load of everything asks the inbox");
+    let page = Page::with_inbox(&loaded, &inbox, loaded.at, &Zone::utc());
     let view = View::new();
     let shown = Shown {
         page: Some(&page),

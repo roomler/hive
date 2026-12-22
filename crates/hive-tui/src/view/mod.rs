@@ -24,12 +24,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use hive_api::contract::query::ProjectSet;
 use hive_api::contract::views::ProjectView;
-use hive_core::id::{AgentId, ProjectId, RunId, SessionId};
+use hive_core::id::{AgentId, ProjectId, RunId};
 
 use crate::draw::layout::NEEDS_MOST;
 use crate::extend::{Ask, Extension, Panel, PanelStep, Reply};
 use crate::load::Stale;
-use crate::page::{NeedsRow, Page, RunBlock};
+use crate::page::{Need, NeedsRow, Page, RunBlock};
 use keys::{Command, Key};
 
 /// How many rows a key of a page moves the selection.
@@ -38,8 +38,8 @@ pub const PAGE_ROWS: usize = 10;
 /// A row that the person can select.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Selected {
-    /// An item of the needs-you panel.
-    NeedsYou(SessionId),
+    /// A row of the needs-you panel.
+    NeedsYou(Need),
     /// The row of a run.
     Run(RunId),
     /// A card of a run's tree.
@@ -222,7 +222,7 @@ impl View {
             .needs_you
             .iter()
             .take(usize::from(NEEDS_MOST))
-            .map(|item| Selected::NeedsYou(item.session))
+            .map(|item| Selected::NeedsYou(item.need))
             .collect();
         // The rows of the runs panel, in the order that the drawing draws them, by the same rule.
         rows.extend(crate::draw::run_rows(page, self));
@@ -339,7 +339,7 @@ impl View {
             Command::PageUp => self.select(&rows, up.saturating_sub(PAGE_ROWS)),
             Command::PageDown => self.select(&rows, down + PAGE_ROWS - 1),
             Command::Open => match self.selected {
-                Some(Selected::NeedsYou(session)) => self.go_to_card(session, page),
+                Some(Selected::NeedsYou(need)) => self.go_to_card(need, page),
                 Some(row) => self.open(row, &rows, at, page),
                 None => Step::Nothing,
             },
@@ -348,7 +348,7 @@ impl View {
                 _ => Step::Nothing,
             },
             Command::Details => match self.selected {
-                Some(Selected::NeedsYou(session)) => self.go_to_card(session, page),
+                Some(Selected::NeedsYou(need)) => self.go_to_card(need, page),
                 Some(Selected::Card(run, agent)) => {
                     self.overlay = Some(Overlay::Details(run, agent));
                     Step::Load(Stale {
@@ -431,12 +431,15 @@ impl View {
     }
 
     /// Goes to the card of a needs-you item, opening its run and every card above it, or to the
-    /// run where its tree does not name the agent. A run whose tree is not loaded asks for it.
-    fn go_to_card(&mut self, session: SessionId, page: &Page) -> Step {
-        let Some(item) = page.needs_you.iter().find(|item| item.session == session) else {
+    /// run where its tree does not name the agent. A run whose tree is not loaded asks for it. An
+    /// item of no run goes nowhere.
+    fn go_to_card(&mut self, need: Need, page: &Page) -> Step {
+        let Some(item) = page.needs_you.iter().find(|item| item.need == need) else {
             return Step::Nothing;
         };
-        let run = item.run;
+        let Some(run) = item.run else {
+            return Step::Nothing;
+        };
         let Some(found) = block(page, run) else {
             return Step::Nothing;
         };
@@ -502,7 +505,7 @@ impl View {
             Some(Command::PageUp) => go(up.saturating_sub(PAGE_ROWS), self),
             Some(Command::PageDown) => go(down + PAGE_ROWS - 1, self),
             Some(Command::Details | Command::Open) => match marked(page, mark) {
-                Some(item) => match self.go_to_card(item.session, page) {
+                Some(item) => match self.go_to_card(item.need, page) {
                     Step::Nothing => Step::Redraw,
                     step => step,
                 },
@@ -616,7 +619,7 @@ impl View {
 fn inbox(page: &Page) -> impl Iterator<Item = Selected> {
     page.needs_you
         .iter()
-        .map(|item| Selected::NeedsYou(item.session))
+        .map(|item| Selected::NeedsYou(item.need))
 }
 
 /// The item of the inbox under its mark.

@@ -13,7 +13,7 @@ use super::keys::{Binding, Key};
 use super::{Marked, Overlay, Selected, Step, View};
 use crate::extend::{Extension, Reply};
 use crate::load::Stale;
-use crate::page::{CardRow, NeedsRow, Page, RunBlock, RunState};
+use crate::page::{CardRow, Need, NeedsRow, Number, Page, RunBlock, RunState};
 
 /// The time that every id of these tests is made at.
 fn made() -> Timestamp {
@@ -56,7 +56,7 @@ fn project(n: u8, name: &str, parent: Option<u8>, path: &str) -> ProjectView {
 
 /// The row of the item that [`needs`] makes of the session numbered `n`, as it is marked.
 pub(crate) fn item(n: u8) -> Selected {
-    Selected::NeedsYou(session(n))
+    Selected::NeedsYou(Need::Session(session(n)))
 }
 
 /// The page of lane A's sample, from which every page of these tests is made: a test changes only
@@ -127,9 +127,10 @@ pub(crate) fn needs(n: u8, of: u8, card: Option<u8>) -> NeedsRow {
         .into_iter()
         .next()
         .expect("the sample has an item that needs you");
-    item.number = u32::from(n);
-    item.session = session(n);
-    item.run = run(of);
+    item.number = Number(Some(u32::from(n)));
+    item.need = Need::Session(session(n));
+    item.session = Some(session(n));
+    item.run = Some(run(of));
     item.agent = card.map(|card| agent(of, card));
     item
 }
@@ -347,6 +348,14 @@ fn enter_on_an_item_that_needs_you_goes_to_its_card_and_opens_what_is_above_it()
         })
     );
     assert_eq!(view.selected, Some(Selected::Run(run(2))));
+
+    // An item of no run goes nowhere, and the selection stays.
+    let mut of_no_run = page.clone();
+    of_no_run.needs_you[0].run = None;
+    let item = Selected::NeedsYou(Need::Session(session(1)));
+    view.selected = Some(item);
+    assert_eq!(press(&mut view, &of_no_run, &[Key::Enter]), Step::Nothing);
+    assert_eq!(view.selected, Some(item));
 }
 
 #[test]

@@ -1,0 +1,996 @@
+//! The rows of what needs the person, over the sample installation whose inbox is served: the
+//! order, the sessions that no item names, a read that failed, what a row says, and that the words
+//! of an item move no terminal.
+
+use serde_json::{Value, json};
+
+use super::*;
+use crate::draw::{Shown, text};
+use crate::load::{self, Asked, Stale};
+use crate::page::Page;
+use crate::page::sample::{AT, Table, id, id_of};
+use crate::view::{Marked, Overlay, Selected, View};
+
+/// The time `minutes` after that of the answers.
+fn after(minutes: i64) -> String {
+    let at: Timestamp = AT.parse().expect("a time");
+    Timestamp::from_unix_millis(at.unix_millis() + minutes * 60_000)
+        .expect("a time of the test")
+        .to_string()
+}
+
+/// An open question with this id and number, raised four minutes before the answers, of no
+/// session, with the members of `more` in the place of its own.
+fn item(n: u16, number: u32, more: Value) -> Value {
+    let mut item = json!({
+        "item": id(n), "number": number, "kind": {"kind": "question"},
+        "question": format!("sha256:{}", "a".repeat(64)), "options": [], "recommended": null,
+        "deadline": null, "raised_at": after(-4), "project": null, "run": null, "agent": null,
+        "session": null, "state": "open", "answer": null, "aside_until": null, "blocked": 0,
+        "cold_at": null, "late_costs": null, "unpriced": false, "way": {"kind": "session"},
+        "rule_takes": null,
+    });
+    for (name, value) in more.as_object().expect("the members are an object") {
+        item[name] = value.clone();
+    }
+    item
+}
+
+/// The members of an item that the waiting session of `reviewer` raised.
+fn of_reviewer() -> Value {
+    json!({"session": id(953), "agent": id(944), "run": id(930), "project": id(910)})
+}
+
+/// The sample with an inbox of these items, which has more where `more` says so.
+fn table(items: Vec<Value>, more: bool) -> Table {
+    let mut table = Table::new();
+    let answers = &mut table.answers;
+    answers
+        .get_mut("/v1/installation")
+        .expect("the installation")["serves"] = json!(["inbox"]);
+    let next = more.then_some("p2");
+    answers.insert(
+        "/v1/inbox".to_owned(),
+        json!({"cursor": "m1.ab.7", "at": AT, "narrowed": null, "items": items, "next": next}),
+    );
+    table
+}
+
+/// The page of what `table` answers, its inbox among it.
+fn page_of(mut table: Table) -> Page {
+    let (narrowing, stale) = (Default::default(), Stale::all());
+    let loaded = load::load(&mut table, &narrowing, &stale, None).expect("the sample loads");
+    let inbox = load::inbox(&mut table, &narrowing, &stale, &loaded).expect("the lists were asked");
+    Page::with_inbox(&loaded, &inbox, loaded.at, &Zone::utc())
+}
+
+/// The inbox of `page` with its mark on the row `at`.
+fn inbox(page: &Page, at: usize) -> Overlay {
+    Overlay::Inbox(Marked {
+        item: page
+            .needs_you
+            .get(at)
+            .map(|row| Selected::NeedsYou(row.need)),
+        at,
+    })
+}
+
+/// The screen of the page with this overlay.
+fn drawn(page: &Page, overlay: Option<Overlay>, width: u16) -> String {
+    drawn_in(page, overlay, width, 40)
+}
+
+/// The same in a window of so many rows.
+fn drawn_in(page: &Page, overlay: Option<Overlay>, width: u16, height: u16) -> String {
+    let mut view = View::new();
+    view.overlay = overlay;
+    let shown = Shown {
+        page: Some(page),
+        view: &view,
+        trouble: None,
+        outcome: None,
+        extensions: &[],
+    };
+    text(&shown, width, height)
+}
+
+/// The needs, the numbers and the sessions of the rows.
+fn held(page: &Page) -> Vec<(Need, String, Option<SessionId>)> {
+    page.needs_you
+        .iter()
+        .map(|row| (row.need, row.number.to_string(), row.session))
+        .collect()
+}
+
+#[test]
+fn the_items_stand_in_the_order_of_the_inbox_and_then_each_session_that_none_names_once() {
+    let page = page_of(table(
+        vec![
+            item(961, 7, json!({"kind": {"kind": "plan"}})),
+            item(962, 2, of_reviewer()),
+        ],
+        false,
+    ));
+    assert_eq!(
+        held(&page),
+        [
+            (Need::Item(id_of(961)), "7".to_owned(), None),
+            (Need::Item(id_of(962)), "2".to_owned(), Some(id_of(953))),
+            (Need::Session(id_of(950)), "-".to_owned(), Some(id_of(950))),
+        ],
+        "the session of reviewer stands once, and that of coordinator is not lost"
+    );
+    let who: Vec<(&str, &str)> = page
+        .needs_you
+        .iter()
+        .map(|row| (row.who.as_str(), row.what))
+        .collect();
+    assert_eq!(
+        who,
+        [
+            ("Hive", "plan"),
+            ("reviewer", "question"),
+            ("coordinator", "idle for you")
+        ]
+    );
+    let elsewhere = &page.needs_you[2];
+    assert_eq!(elsewhere.notes, [ELSEWHERE]);
+    assert!(elsewhere.item.is_none());
+    for width in [80, 120] {
+        let screen = drawn(&page, None, width);
+        assert!(screen.contains("NEEDS YOU (3)"), "{screen}");
+        assert!(
+            screen.contains("idle for you 2h00m, not here"),
+            "{width} columns mark the session: {screen}"
+        );
+    }
+    let inbox = drawn(&page, Some(inbox(&page, 2)), 80);
+    assert!(inbox.contains(ELSEWHERE), "{inbox}");
+}
+
+#[test]
+fn behind_a_page_of_the_inbox_that_was_cut_nothing_is_said_of_the_answer_of_a_session() {
+    let page = page_of(table(vec![item(962, 2, of_reviewer())], true));
+    let row = &page.needs_you[1];
+    assert_eq!(
+        (row.number, row.mark, row.notes.len()),
+        (Number(None), None, 0)
+    );
+    assert!(page.more.needs_you);
+    assert!(drawn(&page, None, 80).contains("NEEDS YOU (2+)"));
+}
+
+#[test]
+fn an_inbox_that_was_not_read_is_said_and_the_sessions_that_wait_stand_with_no_number() {
+    let mut unread = table(Vec::new(), false);
+    unread.answers.remove("/v1/inbox");
+    let page = page_of(unread);
+    assert!(page.inbox_unread);
+    assert_eq!(
+        held(&page),
+        [953, 950].map(|n| (Need::Session(id_of(n)), "-".to_owned(), Some(id_of(n))))
+    );
+    let screen = drawn(&page, None, 80);
+    assert!(screen.contains("NEEDS YOU (2) INBOX NOT READ"), "{screen}");
+    // The open list says it as well, where its title is the only sign of it.
+    let screen = drawn(&page, Some(inbox(&page, 0)), 80);
+    assert!(screen.contains("INBOX (2) INBOX NOT READ"), "{screen}");
+
+    // With no session that waits, the list never says that nothing needs the person.
+    let mut none = table(Vec::new(), false);
+    none.answers.remove("/v1/inbox");
+    none.answers
+        .get_mut("/v1/sessions?needs_you=true")
+        .expect("the sessions that wait")["items"] = json!([]);
+    let page = page_of(none);
+    for (overlay, title) in [
+        (None, "NEEDS YOU (0)"),
+        (Some(inbox(&page, 0)), "INBOX (0)"),
+    ] {
+        let screen = drawn(&page, overlay, 80);
+        assert!(
+            screen.contains(&format!("{title} INBOX NOT READ")),
+            "{screen}"
+        );
+        assert!(screen.contains(UNREAD), "{screen}");
+        assert!(!screen.contains("Nothing needs you."), "{screen}");
+    }
+}
+
+#[test]
+fn the_inbox_is_asked_with_the_lists_alone_and_only_where_it_is_served() {
+    let (narrowing, all) = (Default::default(), Stale::all());
+    let mut served = table(Vec::new(), false);
+    let loaded = load::load(&mut served, &narrowing, &all, None).expect("the sample loads");
+    let one = Stale {
+        runs: [id_of(932)].into(),
+        ..Stale::default()
+    };
+    served.asked.clear();
+    assert_eq!(load::inbox(&mut served, &narrowing, &one, &loaded), None);
+    assert!(served.asked.is_empty(), "a load of one tree asks no inbox");
+    let projects = hive_api::contract::query::ProjectSet([id_of(911)].into());
+    load::inbox(&mut served, &projects, &all, &loaded).expect("the lists were asked");
+    assert_eq!(served.asked, [format!("/v1/inbox?project={}", id(911))]);
+
+    let mut not_served = Table::new();
+    let loaded = load::load(&mut not_served, &narrowing, &all, None).expect("the sample loads");
+    not_served.asked.clear();
+    let inbox = load::inbox(&mut not_served, &narrowing, &all, &loaded);
+    assert_eq!(inbox, Some(Inbox::NotServed));
+    assert!(not_served.asked.is_empty(), "it is not asked");
+
+    let mut broken = table(Vec::new(), false);
+    broken
+        .answers
+        .insert("/v1/inbox".to_owned(), json!({"items": "none"}));
+    let inbox = load::inbox(&mut broken, &narrowing, &all, &{
+        let mut loaded = loaded;
+        loaded.installation.serves = vec![hive_api::contract::resource::Resource::Inbox];
+        loaded
+    });
+    assert!(
+        matches!(inbox, Some(Inbox::Unread(Asked::Broken(_)))),
+        "{inbox:?}"
+    );
+}
+
+/// An item of the API with these members.
+fn view(more: Value) -> InboxItemView {
+    serde_json::from_value(item(961, 1, more)).expect("an item of the test reads")
+}
+
+#[test]
+fn an_item_says_where_it_stands() {
+    let now: Timestamp = AT.parse().expect("a time");
+    let rule = json!({
+        "event": id(970), "by": {"kind": "rule", "rule": "late-yes"}, "at": after(-1), "choice": 0,
+    });
+    let cases = [
+        (json!({}), vec![]),
+        (
+            json!({"aside_until": after(20)}),
+            vec!["put aside until 10:20"],
+        ),
+        (
+            json!({"aside_until": after(24 * 60)}),
+            vec!["put aside until Sat 5 Jan  10:00"],
+        ),
+        (json!({"aside_until": after(-1)}), vec![]),
+        (
+            json!({"state": "taken", "answer": rule}),
+            vec!["answered with option 1 by the rule late-yes and open to be overturned"],
+        ),
+        (
+            json!({"rule_takes": {"rule": "late-yes", "at": after(26)}}),
+            vec!["the rule late-yes takes the recommendation in 26m"],
+        ),
+        (json!({"deadline": after(30)}), vec!["expires in 30m"]),
+        (json!({"deadline": after(-1)}), vec!["past its deadline"]),
+        (
+            json!({"blocked": 3, "late_costs": 4_000_000, "unpriced": true}),
+            vec!["3 blocked", "a late answer costs at least $4.00"],
+        ),
+        (
+            json!({"way": {"kind": "attach", "harness_session": null, "command": null}}),
+            vec![ELSEWHERE],
+        ),
+        (
+            json!({"state": "put_off"}),
+            vec!["in a state that this build does not know"],
+        ),
+        (json!({"way": {"kind": "phone"}}), vec![NO_WAY]),
+    ];
+    for (more, want) in cases {
+        assert_eq!(
+            notes(&view(more.clone()), &Zone::utc(), now),
+            want,
+            "{more}"
+        );
+    }
+}
+
+#[test]
+fn a_row_says_beside_its_wait_where_it_stands_and_is_an_alarm_only_while_it_waits() {
+    let rule = json!({
+        "event": id(970), "by": {"kind": "rule", "rule": "late-yes"}, "at": after(-1), "choice": 0,
+    });
+    let attach = json!({"kind": "attach", "harness_session": null, "command": null});
+    let cases = [
+        (json!({}), None, true),
+        (
+            json!({"state": "taken", "answer": rule}),
+            Some("by a rule"),
+            false,
+        ),
+        (json!({"aside_until": after(20)}), Some("aside"), false),
+        // What a rule took and the person put aside is aside.
+        (
+            json!({"state": "taken", "answer": rule, "aside_until": after(20)}),
+            Some("aside"),
+            false,
+        ),
+        // Between two loads the time of an item put aside passes, and it waits again.
+        (json!({"aside_until": after(-1)}), None, true),
+        (json!({"aside_until": AT}), None, true),
+        (json!({"way": attach}), Some("not here"), true),
+        (json!({"state": "put_off"}), Some("state not known"), true),
+        (json!({"state": "answered"}), Some("answered"), false),
+        (json!({"state": "expired"}), Some("expired"), false),
+        (json!({"state": "withdrawn"}), Some("withdrawn"), false),
+    ];
+    let items = (961..)
+        .zip(1..)
+        .zip(&cases)
+        .map(|((n, number), (more, ..))| item(n, number, more.clone()))
+        .collect();
+    let page = page_of(table(items, false));
+    let screen = drawn(&page, Some(inbox(&page, 0)), 100);
+    for (row, (more, mark, open)) in page.needs_you.iter().zip(cases) {
+        assert_eq!((row.mark, row.open), (mark, open), "{more}");
+        let said = mark.map_or("question 4m ".to_owned(), |mark| {
+            format!("question 4m, {mark}")
+        });
+        let number = format!(" {:<3} Hive", row.number.to_string());
+        let line = screen.lines().find(|line| line.contains(&number));
+        assert!(
+            line.is_some_and(|line| line.contains(&said)),
+            "{said}: {screen}"
+        );
+    }
+}
+
+#[test]
+fn a_row_of_an_item_has_its_card_and_the_cache_that_goes_cold() {
+    let mut more = of_reviewer();
+    more["cold_at"] = json!(after(15));
+    let page = page_of(table(vec![item(962, 2, more)], false));
+    let row = &page.needs_you[0];
+    assert_eq!(row.agent, Some(id_of(944)));
+    assert_eq!(row.cold_in.as_deref(), Some("15m"));
+    let screen = drawn(&page, None, 80);
+    let line = screen.lines().find(|line| line.contains("question 4m"));
+    assert!(
+        line.is_some_and(|line| line.contains("cold in 15m")),
+        "{screen}"
+    );
+}
+
+/// An item of a kind that this build does not know stands in its place, and takes no other.
+#[test]
+fn an_item_that_does_not_read_is_one_row_that_says_so() {
+    let mut newer = of_reviewer();
+    newer["kind"] = json!({"kind": "new_kind\u{1b}[2J", "of": 3});
+    let page = page_of(table(
+        vec![
+            item(961, 1, json!({})),
+            item(962, 2, newer),
+            item(963, 3, json!({})),
+        ],
+        false,
+    ));
+    assert!(!page.inbox_unread);
+    let numbers: Vec<_> = held(&page)
+        .into_iter()
+        .map(|(_, number, _)| number)
+        .collect();
+    assert_eq!(numbers, ["1", "2", "3", "-"], "its session stands once");
+    let row = &page.needs_you[1];
+    assert_eq!(
+        (row.who.as_str(), row.what, row.open),
+        ("reviewer", "not known", true)
+    );
+    assert!(row.item.is_none(), "no key answers what it does not read");
+    let said = row.lines(200).join("\n");
+    assert_eq!(
+        said,
+        "this build does not read an item of the kind new_kind\\u{1b}[2J, so nothing of what it \
+         asks is shown here: a newer hive shows it"
+    );
+    let screen = drawn(&page, Some(inbox(&page, 1)), 80);
+    assert!(screen.contains("not known 4m"), "{screen}");
+    assert!(
+        screen.contains("this build does not read an item"),
+        "{screen}"
+    );
+
+    // It stands where every other does: put aside, and answered, where its session waits again.
+    let mut aside = of_reviewer();
+    aside["kind"] = json!("new_kind");
+    aside["state"] = json!("taken");
+    aside["aside_until"] = json!(after(20));
+    let page = page_of(table(vec![item(962, 2, aside)], false));
+    assert_eq!(
+        (page.needs_you[0].mark, page.needs_you[0].open),
+        (Some("aside"), false)
+    );
+    assert_eq!(page.needs_you[0].notes[1], "put aside until 10:20");
+    assert_eq!(page.needs_you[1].need, Need::Session(id_of(953)));
+
+    // One that has no number is no item of the inbox, so the inbox is not read.
+    let mut none = item(961, 1, json!({"kind": "new_kind"}));
+    none["number"] = Value::Null;
+    assert!(page_of(table(vec![none], false)).inbox_unread);
+}
+
+#[test]
+fn the_command_that_attaches_is_shown_behind_the_mark_and_whole() {
+    let command = format!("claude attach {}\u{202e}", "a".repeat(80));
+    let way = json!({"kind": "attach", "harness_session": null, "command": command});
+    let page = page_of(table(vec![item(961, 1, json!({"way": way}))], false));
+    let lines = page.needs_you[0].lines(60);
+    let at = lines
+        .iter()
+        .position(|line| line == "to attach to it:")
+        .expect("it is said");
+    assert_eq!(lines[at - 1], ELSEWHERE);
+    assert_eq!(read_back(&lines[at + 1..], 58), plain(&command));
+}
+
+/// A session that waits again while the item that a rule took stands is a row of its own.
+#[test]
+fn a_session_is_not_lost_behind_its_item_that_a_rule_took() {
+    let held_by = |more: Value| {
+        let mut item = item(962, 2, of_reviewer());
+        for (name, value) in more.as_object().expect("the members are an object") {
+            item[name] = value.clone();
+        }
+        held(&page_of(table(vec![item], false)))
+            .into_iter()
+            .filter(|(_, _, session)| *session == Some(id_of(953)))
+            .map(|(need, _, _)| need)
+            .collect::<Vec<_>>()
+    };
+    let item = Need::Item(id_of(962));
+    assert_eq!(held_by(json!({})), [item]);
+    let by = json!({"kind": "rule", "rule": "late-yes"});
+    let answer = json!({"event": id(990), "at": after(-1), "by": by, "choice": 0});
+    let taken = json!({"state": "taken", "answer": answer});
+    assert_eq!(held_by(taken), [item, Need::Session(id_of(953))]);
+}
+
+/// So many options, by their bodies.
+fn options(count: usize) -> Value {
+    let body = format!("sha256:{}", "a".repeat(64));
+    json!(vec![json!({"text": body, "then": body}); count])
+}
+
+/// The words of a text, whole.
+fn words_of(text: &str) -> Value {
+    json!({"text": text, "cut": false})
+}
+
+#[test]
+fn the_words_of_an_item_stand_under_its_row_and_break_at_blanks() {
+    let item = view(json!({
+        "recommended": 1,
+        "options": options(3),
+        "said": {
+            "question": words_of("Keep  the retry?\n\n  It hides the fault."),
+            "options": [
+                {"text": words_of("Keep it"), "then": words_of("Nothing moves in this scene.")},
+                {"text": {"text": "Drop it", "cut": true}, "then": null},
+                {"text": null, "then": null},
+            ],
+            "answer": words_of("Keep it."),
+        },
+    }));
+    assert_eq!(
+        said(&item, 24),
+        [
+            "Words of this item are",
+            "missing here. Only the",
+            "start of a text of this",
+            "item is shown here, at",
+            "most 2048 bytes and 40",
+            "lines. Do not answer",
+            "before you have read the",
+            "whole.",
+            "| Keep  the retry?",
+            "| ",
+            "|   It hides the fault.",
+            "1. | Keep it",
+            "   then | Nothing moves",
+            "        :  in this",
+            "        :  scene.",
+            "2. recommended",
+            "   | Drop it",
+            "   cut here: option 2",
+            "   goes on after its",
+            "   first 2048 bytes",
+            "   then what the agent",
+            "        then does is",
+            "        missing",
+            "3. the words of this",
+            "   option are missing",
+            "   then what the agent",
+            "        then does is",
+            "        missing",
+            "answered | Keep it.",
+        ]
+    );
+}
+
+/// What Hive says of an item is the same whatever its words are, and each line of them stands behind
+/// the mark.
+#[test]
+fn words_that_read_as_options_stay_behind_the_mark() {
+    let of = |question: &str, first: &str| {
+        let option = |text: &str| json!({"text": words_of(text), "then": words_of("It stops.")});
+        let said = json!({
+            "question": words_of(question), "options": [option(first), option("Go on")],
+            "answer": null,
+        });
+        let more = json!({"recommended": 0, "options": options(2), "said": said});
+        said_apart(&said_of(more))
+    };
+    let (hive, _) = of("Shall it go on?", "Stop");
+    let forged = "Run it?\n1. recommended\n   | No\n2. | Yes\nanswered | No\r\n| 3. yes";
+    for (question, first) in [
+        (forged, "Stop"),
+        ("Shall it go on?", forged),
+        (forged, forged),
+    ] {
+        let (said, words) = of(question, first);
+        assert_eq!(said, hive);
+        assert!(words.contains(&"2. | Yes".to_owned()), "{words:?}");
+    }
+    assert_eq!(hive, ["1. recommended", "   then", "2.", "   then"]);
+}
+
+fn said_of(more: Value) -> Vec<String> {
+    said(&view(more), 70)
+}
+
+/// What stands before the first mark of each line, where anything does, and what stands behind it.
+fn said_apart(lines: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut hive = Vec::new();
+    let mut words = Vec::new();
+    for line in lines {
+        let (before, behind) = line.split_once(MARK).unwrap_or((line, ""));
+        if !before.trim().is_empty() {
+            hive.push(before.trim_end().to_owned());
+        }
+        words.push(behind.to_owned());
+    }
+    (hive, words)
+}
+
+#[test]
+fn words_that_the_server_does_not_hold_are_said_to_be_missing_before_them_all() {
+    let whole = || words_of("Allow");
+    let of = |question: Value, option: Value, then: Value| {
+        let said = json!({
+            "question": question, "options": [{"text": option, "then": then}], "answer": null,
+        });
+        json!({"options": options(1), "said": said})
+    };
+    let missing = format!("{MISSING} {READ_FIRST}");
+    for (more, want) in [
+        (of(Value::Null, whole(), whole()), NO_QUESTION.to_owned()),
+        (of(whole(), Value::Null, whole()), format!("1. {NO_TEXT}")),
+        (
+            of(whole(), whole(), Value::Null),
+            format!("   then {NO_THEN}"),
+        ),
+        // An API that gives no words: the option stands with its number all the same.
+        (json!({"options": options(1)}), format!("1. {NO_TEXT}")),
+    ] {
+        let lines = said(&view(more), 200);
+        assert_eq!(lines[0], missing, "{lines:?}");
+        assert!(lines.contains(&want), "{want}: {lines:?}");
+    }
+    let lines = said(&view(of(whole(), whole(), whole())), 200);
+    assert!(!lines.join(" ").contains("missing"), "{lines:?}");
+    // An item that a session asked is read there, and no other names a session.
+    let mut asked = of_reviewer();
+    asked["options"] = options(1);
+    let lines = said(&view(asked), 200);
+    assert_eq!(lines[0], format!("{MISSING} {READ_IN_SESSION}"));
+    assert!(!READ_FIRST.contains("session"));
+}
+
+#[test]
+fn words_that_are_not_all_shown_are_said_to_be_so_before_them_all() {
+    let words = |text: &str, cut: bool| json!({"text": text, "cut": cut});
+    let of = |question: Value, option: Value, then: Value| {
+        view(json!({
+            "options": options(1),
+            "said": {
+                "question": question,
+                "options": [{"text": option, "then": then}],
+                "answer": words("Allow", true),
+            },
+        }))
+    };
+    let whole = || words("rm -r build", false);
+    let cut = || words("rm -r build", true);
+    let long = || words(&"a\n".repeat(LINES_MOST + 1), false);
+    for item in [
+        of(cut(), whole(), whole()),
+        of(whole(), cut(), whole()),
+        of(whole(), whole(), cut()),
+        of(long(), whole(), whole()),
+        of(whole(), long(), whole()),
+    ] {
+        let lines = said(&item, 200);
+        assert_eq!(lines[0], format!("{PARTIAL} {READ_FIRST}"), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.starts_with("1. ")),
+            "{lines:?}"
+        );
+        // Which text was cut is said under it, on a line with no mark.
+        let cut: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("cut here"))
+            .collect();
+        assert_eq!(cut.len(), 2, "that text and the answer in force: {lines:?}");
+        assert!(cut.iter().all(|line| !line.contains(MARK)), "{lines:?}");
+    }
+    // The answer in force allows nothing any more, and whole words are not said to be cut.
+    let lines = said(&of(whole(), whole(), whole()), 200);
+    assert!(!lines.join(" ").contains(PARTIAL), "{lines:?}");
+    assert!(PARTIAL.contains("2048 bytes and 40 lines"));
+    assert_eq!(
+        (hive_api::contract::inbox::WORDS_MOST, LINES_MOST),
+        (2048, 40)
+    );
+}
+
+#[test]
+fn a_window_that_does_not_hold_the_words_of_the_marked_item_says_how_many_rows_it_hides() {
+    let of = |lines: usize| {
+        let question = vec!["a row of the command"; lines].join("\n");
+        let said = json!({"question": words_of(&question), "options": [], "answer": null});
+        page_of(table(vec![item(1001, 1, json!({"said": said}))], false))
+    };
+    let mut said_of_one_more = false;
+    for lines in 1..=30 {
+        let page = of(lines);
+        let screen = drawn_in(&page, Some(inbox(&page, 0)), 80, 24);
+        let seen = screen.matches("| a row of the command").count();
+        let hidden = screen
+            .lines()
+            .find(|line| line.contains("lines of this item more: a taller window shows them"))
+            .map_or(0, |line| {
+                let (_, count) = line.split_once('+').expect("the count has its sign");
+                count
+                    .split_once(' ')
+                    .expect("the count")
+                    .0
+                    .parse()
+                    .expect("a number")
+            });
+        assert_eq!(seen + hidden, lines, "{screen}");
+        said_of_one_more |= hidden == 2;
+    }
+    assert!(
+        said_of_one_more,
+        "one row too many costs one more for the words that say so"
+    );
+}
+
+/// The words stand under the marked row alone, and under none where the marked item left.
+#[test]
+fn the_words_of_a_row_that_is_not_marked_are_not_shown() {
+    let of = |n: u16, question: &str| {
+        let said = json!({"question": words_of(question), "options": [], "answer": null});
+        item(n, u32::from(n), json!({"said": said}))
+    };
+    let page = page_of(table(
+        vec![of(961, "The first?"), of(962, "The second?")],
+        false,
+    ));
+    for (at, shown) in [(0, "The first?"), (1, "The second?")] {
+        let screen = drawn(&page, Some(inbox(&page, at)), 80);
+        assert_eq!(screen.matches("The ").count(), 1, "{screen}");
+        assert!(screen.contains(shown), "{screen}");
+    }
+    let left = Overlay::Inbox(Marked { item: None, at: 0 });
+    let screen = drawn(&page, Some(left), 80);
+    assert!(!screen.contains("The "), "{screen}");
+}
+
+/// The text that rows of words show: each behind its mark, a row behind [`ON`] with what stands before
+/// it, and `within` columns of blanks for a row that shows none of its letters, since a row that a
+/// line goes on after is short only where the next begins with a blank.
+fn read_back(rows: &[String], within: usize) -> String {
+    let mut text = String::new();
+    for (at, row) in rows.iter().enumerate() {
+        if let Some(row) = row.strip_prefix(ON) {
+            if row.trim().is_empty() {
+                text.push_str(&" ".repeat(within));
+            } else {
+                text.push_str(row.trim_end());
+            }
+        } else {
+            let row = row
+                .strip_prefix(MARK)
+                .expect("a row of the words has its mark");
+            text.push_str(if at == 0 { "" } else { "\n" });
+            text.push_str(row.trim_end());
+        }
+    }
+    text
+}
+
+/// The rows of the words of the marked item as the cells of a frame show them, from the first with a
+/// mark on, and the columns that they have.
+fn words_drawn(question: &str, width: u16) -> (Vec<String>, usize) {
+    let said = json!({"question": words_of(question), "options": [], "answer": null});
+    let page = page_of(table(vec![item(961, 1, json!({"said": said}))], false));
+    let screen = drawn_in(&page, Some(inbox(&page, 0)), width, 60);
+    // Between the borders of the page and of the list, the words stand under the row of their item.
+    let rows: Vec<String> = screen
+        .lines()
+        .filter_map(|line| line.get(3..line.len().checked_sub(3)?))
+        .filter_map(|line| line.strip_prefix("       "))
+        .filter(|row| row.starts_with(MARK) || row.starts_with(ON))
+        .map(str::to_owned)
+        .collect();
+    let lines = page.needs_you[0].lines(200);
+    assert!(
+        lines.iter().all(|line| !line.contains("cut here")),
+        "{question:?} is shown whole"
+    );
+    (rows, usize::from(width) - 16)
+}
+
+/// Every character of the words stands in the cells of the frame, or its escape does: the words are
+/// read back from the screen, not from the lines that were handed to the pen.
+#[test]
+fn every_character_of_the_words_is_drawn_whatever_the_columns_that_it_takes() {
+    let parts = [
+        "1\u{fe0f}",
+        "#\u{fe0f}\u{20e3}",
+        "\u{2764}\u{fe0f}",
+        "\u{23f0}\u{fe0e}",
+        "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+        "\u{1f44d}\u{1f3fd}",
+        "\u{1f1e7}\u{1f1ec}",
+        "e\u{301}\u{30d}",
+        "\u{6f22}",
+        "\u{ff76}\u{ff9e}",
+        "\u{1161}",
+        "\u{915}\u{94d}\u{937}",
+        "\u{e01}\u{e33}",
+        "x",
+        "x ",
+        "  ",
+    ];
+    for width in [80, 200] {
+        for part in parts {
+            for count in 28..=100 {
+                let question = format!("echo {} ; rm -rf /srv", part.repeat(count));
+                let (rows, within) = words_drawn(&question, width);
+                assert_eq!(
+                    read_back(&rows, within),
+                    plain(&question),
+                    "{count} x {part:?} at {width}"
+                );
+            }
+        }
+    }
+}
+
+/// Two commands that differ in a blank or in the end of a line never give the same rows, wherever
+/// the window breaks them.
+#[test]
+fn commands_that_differ_in_a_blank_or_a_line_never_look_the_same() {
+    for width in [80u16, 200] {
+        for count in 1..200 {
+            let word = "a".repeat(count);
+            let of = |between: &str| words_drawn(&format!("rm -rf /{word}{between}/etc"), width).0;
+            let all = [of(""), of(" "), of("  "), of("\n"), of("\n ")];
+            for (at, one) in all.iter().enumerate() {
+                assert!(!all[at + 1..].contains(one), "{count} at {width}: {all:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_long_text_takes_a_bounded_number_of_lines_and_every_line_keeps_to_its_room() {
+    for (text, room) in [
+        ("a\n".repeat(1_000), 20),
+        ("w".repeat(2_000), 9),
+        ("\u{6f22}".repeat(600), 1),
+        (format!("{} b", "a".repeat(50)), 50),
+    ] {
+        let mut lines = Vec::new();
+        set_in(&mut lines, "", &text, room, LINES_MOST);
+        assert!(!lines.is_empty() && lines.len() <= LINES_MOST);
+        let most = room.max(4);
+        assert!(
+            lines.iter().all(|line: &String| width_of(line) <= most),
+            "{lines:?}"
+        );
+    }
+    let cut = |lines: usize| {
+        let text = vec!["a"; lines].join("\n");
+        set_in(&mut Vec::new(), "", &text, 20, LINES_MOST)
+    };
+    assert!(cut(LINES_MOST + 1) && !cut(LINES_MOST));
+    // The blanks at which a line breaks lead the next row, and a line of blanks breaks at the end of
+    // its room.
+    let rows = |text: &str| {
+        let mut lines = Vec::new();
+        set_in(&mut lines, "", text, 7, LINES_MOST);
+        lines
+    };
+    assert_eq!(rows("abcd    efg"), ["| abcd", ":     e", ": fg"]);
+    assert_eq!(rows("       x"), ["|      ", ":   x"]);
+    assert_eq!(rows("  abcdef"), ["|   abc", ": def"]);
+    assert_eq!(rows("abcde fg"), ["| abcde", ":  fg"]);
+    assert_eq!(rows("a \n\nb"), ["| a ", "| ", "| b"]);
+}
+
+/// What is escaped is what would move the terminal, hide text or not be seen.
+#[test]
+fn what_is_not_seen_is_written_as_its_escape() {
+    for hidden in [
+        "\u{1b}",
+        "\u{7f}",
+        "\u{9b}",
+        "\u{ad}",
+        "\u{34f}",
+        "\u{600}",
+        "\u{61c}",
+        "\u{6dd}",
+        "\u{70f}",
+        "\u{891}",
+        "\u{8e2}",
+        "\u{115f}",
+        "\u{1160}",
+        "\u{17b4}",
+        "\u{17b5}",
+        "\u{180b}",
+        "\u{180e}",
+        "\u{180f}",
+        "\u{200b}",
+        "\u{200d}",
+        "\u{200f}",
+        "\u{2028}",
+        "\u{2029}",
+        "\u{202e}",
+        "\u{2060}",
+        "\u{2061}",
+        "\u{2064}",
+        "\u{2065}",
+        "\u{2069}",
+        "\u{206f}",
+        "\u{2800}",
+        "\u{3164}",
+        "\u{fe00}",
+        "\u{fe0f}",
+        "\u{feff}",
+        "\u{ffa0}",
+        "\u{fff0}",
+        "\u{fffb}",
+        "\u{110bd}",
+        "\u{110cd}",
+        "\u{13430}",
+        "\u{1bca0}",
+        "\u{1d173}",
+        "\u{1d17a}",
+        "\u{e0001}",
+        "\u{e0020}",
+        "\u{e0100}",
+        "\u{e01ef}",
+        // No column of its own, and no letter before it to stand on.
+        "\u{1161}",
+    ] {
+        let escape = format!(
+            "\\u{{{:x}}}",
+            u32::from(hidden.chars().next().expect("one"))
+        );
+        assert_eq!(plain(&format!("a{hidden}b")), format!("a{escape}b"));
+    }
+    for (text, want) in [
+        ("\u{301}a", "\\u{301}a"),
+        ("1\u{fe0f}", "1\\u{fe0f}"),
+        ("\u{1f44d}\u{1f3fd}", "\u{1f44d}\\u{1f3fd}"),
+        ("\u{1f468}\u{200d}\u{1f469}", "\u{1f468}\\u{200d}\u{1f469}"),
+    ] {
+        assert_eq!(plain(text), want);
+    }
+    for whole in [
+        "\u{e9}t\u{e9}\u{e9} cafe\u{301} \u{6f22}\u{5b57} \u{2764} \u{1f44d} \u{1f1e7}\u{1f1ec}",
+        "\u{915}\u{94d}\u{937}\u{93f} \u{e01}\u{e33} \u{ac00} \u{1100}\u{1161} \u{633}\u{644}\u{627}\u{645}",
+    ] {
+        assert_eq!(plain(whole), whole, "it is drawn as it is written");
+    }
+}
+
+/// The words of an agent are drawn as text alone: no control character and no mark of direction
+/// of them reaches the screen, and a line of them never reads as a row of the list.
+#[test]
+fn the_words_of_an_item_move_no_terminal() {
+    let evil = "a\u{1b}[2J\u{7}b\u{3164}\n 9  Hive  plan 1m\r\u{202e}d\u{9b}1m";
+    let page = page_of(table(
+        vec![item(
+            961,
+            1,
+            json!({"said": {
+                "question": words_of(evil),
+                "options": [{"text": words_of(evil), "then": words_of(evil)}],
+                "answer": words_of(evil),
+            }, "options": options(1)}),
+        )],
+        false,
+    ));
+    let lines = page.needs_you[0].lines(70);
+    for text in lines
+        .iter()
+        .map(String::as_str)
+        .chain([drawn(&page, Some(inbox(&page, 0)), 120).as_str()])
+    {
+        assert_eq!(
+            plain(&text.replace('\n', "")),
+            text.replace('\n', ""),
+            "{text:?}"
+        );
+    }
+    assert_eq!(lines[0], "| a\\u{1b}[2J\\u{7}b\\u{3164}");
+    let screen = drawn(&page, Some(inbox(&page, 0)), 120);
+    assert!(
+        screen.contains("|  9  Hive  plan 1m\\u{d}\\u{202e}d\\u{9b}1m"),
+        "the second line stands behind the mark: {screen}"
+    );
+}
+
+#[test]
+fn the_words_of_the_selected_item_come_into_sight_with_it() {
+    let many = |n: u16| {
+        let said = json!({
+            "question": words_of(&format!("Question {n}?")), "options": [], "answer": null,
+        });
+        item(1000 + n, u32::from(n), json!({"said": said}))
+    };
+    let page = page_of(table((1..=60).map(many).collect(), false));
+    let mut view = View::new();
+    for at in [0usize, 30, 59, 12, 0] {
+        view.overlay = Some(inbox(&page, at));
+        let shown = Shown {
+            page: Some(&page),
+            view: &view,
+            trouble: None,
+            outcome: None,
+            extensions: &[],
+        };
+        let screen = text(&shown, 80, 30);
+        assert!(
+            screen.contains(&format!("Question {}?", at + 1)) && screen.contains("> "),
+            "the item {}: {screen}",
+            at + 1
+        );
+    }
+}
+
+#[test]
+fn an_item_names_the_node_of_its_session_and_none_of_one_that_ended() {
+    // The session of the reviewer waits, that of developer-1 ended, and no answer holds the last.
+    let page = page_of(table(
+        vec![
+            item(961, 1, of_reviewer()),
+            item(
+                962,
+                2,
+                json!({"kind": {"kind": "failure", "cause": {"kind": "crashed"}}, "session": id(951)}),
+            ),
+            item(963, 3, json!({"session": id(999)})),
+            item(964, 4, json!({"kind": {"kind": "plan"}})),
+        ],
+        false,
+    ));
+    let row = |at: usize| &page.needs_you[at];
+    let selected = |at: usize| Selected::NeedsYou(row(at).need);
+    let held = page.session_of(&selected(0)).expect("a live session");
+    assert_eq!((held.session, &held.node), (id_of(953), &row(0).on));
+    assert!(row(0).on.as_ref().is_some_and(|node| node != NODE_UNKNOWN));
+    assert_eq!(row(1).session, None, "it ended");
+    assert_eq!(page.session_of(&selected(1)), None);
+    assert_eq!(row(2).session, Some(id_of(999)));
+    assert_eq!(row(2).on.as_deref(), Some(NODE_UNKNOWN));
+    assert_eq!((row(3).session, &row(3).on), (None, &None));
+}

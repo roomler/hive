@@ -452,7 +452,7 @@
 == after 8217 ==
  HIVE  laptop, 1 node online, projects: all                    Mon 7 Jan  19:00
 +- NEEDS YOU (1) --------------------------------------------------------------+
-|   1  coordinator  media/ep-7  idle for you 10m                               |
+|   -  coordinator  media/ep-7  idle for you 10m, not here                     |
 +- RUNS (1 active) ------------------------------------------------------------+
 |   ep-7               needs you    9h00m  $164.20  agents 17h30m  tasks 5/5   |
 |     coordinator      WAITING 10m  9h00m  $52.92   opus-5.5    g1   ctx 11%   |
