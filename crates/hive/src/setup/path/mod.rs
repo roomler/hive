@@ -13,7 +13,10 @@
 //!
 //! Where the folder is on the path already, nothing is written and the record says so: on Windows
 //! where an entry of the registry's value names it, and on macOS and Linux where the `PATH` that
-//! setup runs with holds it, as a start file of the system or of the person put it there.
+//! setup runs with holds it, as a start file of the system or of the person put it there. Setup run
+//! again from the shell that ran it first finds a `PATH` without the folder and the block in each
+//! start file: it writes nothing then, says so, and the record names the files all the same
+//! ([`Added`]).
 //!
 //! Undo writes the value as it was where it is still as setup left it, and otherwise takes out
 //! exactly setup's entry or block and leaves every other change. A start file that setup made and
@@ -119,6 +122,16 @@ pub fn start_files(
     files
 }
 
+/// What [`add`] did: what the record says of the path, and whether anything was written.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Added {
+    /// What the record says of the path. The start files that held the block already are among it,
+    /// so that undo takes the block out of them.
+    pub done: PathDone,
+    /// Whether a start file or the value was written: not where each held the folder already.
+    pub wrote: bool,
+}
+
 /// Whether `folder` is on the path `path`, as the system compares folders.
 pub fn on_path(path: Option<&OsString>, folder: &Path) -> bool {
     path.is_some_and(|path| std::env::split_paths(path).any(|entry| entry == folder))
@@ -130,11 +143,13 @@ pub fn add(
     folder: &Path,
     env: &dyn Fn(&str) -> Option<OsString>,
     user: &Path,
-) -> io::Result<PathDone> {
+) -> io::Result<Added> {
     #[cfg(windows)]
     {
         let _ = (env, user);
-        add_registry(folder, super::registry::ENVIRONMENT)
+        let done = add_registry(folder, super::registry::ENVIRONMENT)?;
+        let wrote = matches!(done, PathDone::Registry { .. });
+        Ok(Added { done, wrote })
     }
     #[cfg(not(windows))]
     {
@@ -234,13 +249,17 @@ pub fn add_files(
     folder: &Path,
     env: &dyn Fn(&str) -> Option<OsString>,
     user: &Path,
-) -> io::Result<PathDone> {
+) -> io::Result<Added> {
     if on_path(env("PATH").as_ref(), folder) {
-        return Ok(PathDone::WasThere);
+        return Ok(Added {
+            done: PathDone::WasThere,
+            wrote: false,
+        });
     }
     let folder_text = text_of(folder)?;
     let user_text = text_of(user)?;
     let mut done = Vec::new();
+    let mut wrote = false;
     for start in start_files(env, user, &|path| path.exists()) {
         let (before, made) = match fs::read(&start.file) {
             Ok(text) => (text, false),
@@ -263,6 +282,7 @@ pub fn add_files(
             .map_err(|why| said(&start.file, &why))?;
         if after != before || made {
             write_start_file(&start.file, &after)?;
+            wrote = true;
         }
         // Hive's own file of fish is setup's to remove, as [`found_files`] counts it, also where an
         // earlier setup made it.
@@ -271,7 +291,10 @@ pub fn add_files(
             file: start.file,
         });
     }
-    Ok(PathDone::Files { files: done })
+    Ok(Added {
+        done: PathDone::Files { files: done },
+        wrote,
+    })
 }
 
 /// Takes the block out of each file, and removes a file that setup made and that holds nothing
@@ -489,7 +512,10 @@ mod tests {
         let env = env_of(vec![("PATH", path)]);
         assert_eq!(
             add_files(&folder, &env, user.folder()).expect("nothing is written"),
-            PathDone::WasThere
+            Added {
+                done: PathDone::WasThere,
+                wrote: false
+            }
         );
         assert_eq!(
             fs::read_dir(user.folder()).expect("it lists").count(),
@@ -514,7 +540,8 @@ mod tests {
         fs::create_dir_all(user.join(".config").join("fish").join("conf.d"))
             .expect("the folder of fish is made");
         let env = env_of(vec![("SHELL", "/bin/bash".into()), ("PATH", "".into())]);
-        let done = add_files(&folder, &env, user).expect("the blocks are written");
+        let Added { done, wrote } = add_files(&folder, &env, user).expect("the blocks are written");
+        assert!(wrote, "the first setup writes the blocks");
         let PathDone::Files { files } = &done else {
             panic!("the start files are written: {done:?}");
         };
@@ -557,7 +584,8 @@ mod tests {
             );
         }
         let again = add_files(&folder, &env, user).expect("setup again");
-        let PathDone::Files { files: again } = again else {
+        assert!(!again.wrote, "setup again writes no start file");
+        let PathDone::Files { files: again } = again.done else {
             panic!("setup again finds the start files: {again:?}");
         };
         assert_eq!(
@@ -630,7 +658,7 @@ mod tests {
         symlink(&kept, user.join(".bashrc")).expect("the link is made");
         let folder = user.join(".local").join("bin");
         let env = env_of(vec![("PATH", "".into())]);
-        let done = add_files(&folder, &env, user).expect("the blocks are written");
+        let Added { done, .. } = add_files(&folder, &env, user).expect("the blocks are written");
         let link = fs::symlink_metadata(user.join(".bashrc")).expect("the link is there");
         assert!(link.file_type().is_symlink(), "the link stays a link");
         assert!(
@@ -667,10 +695,12 @@ mod tests {
         symlink(&nowhere, user.join(".profile")).expect("the link is made");
         let folder = user.join(".local").join("bin");
         let env = env_of(vec![("PATH", "".into())]);
-        let done = add_files(&folder, &env, user).expect("setup goes on");
         assert_eq!(
-            done,
-            PathDone::Files { files: Vec::new() },
+            add_files(&folder, &env, user).expect("setup goes on"),
+            Added {
+                done: PathDone::Files { files: Vec::new() },
+                wrote: false
+            },
             "the link is not written, nor recorded"
         );
         assert_eq!(

@@ -245,6 +245,64 @@ fn setup_twice_changes_nothing_the_second_time() {
     outcome(&folders.setup(&folders.program(), &words), 0);
 }
 
+/// Setup with the path, as a person runs it twice in one shell: the `PATH` of the second run lacks
+/// the folder still, and the start files hold the block. On Windows the path is a value of the
+/// user's registry, which no test of a process changes: `path::tests` holds it in a key of its own.
+#[cfg(unix)]
+#[test]
+fn setup_twice_in_one_shell_writes_the_start_files_once() {
+    let folders = Folders::new("setup-prefix-path");
+    let user = folders.test.folder().join("user");
+    fs::create_dir_all(&user).expect("the user's folder is made");
+    fs::write(user.join(".bashrc"), b"alias ll='ls -l'\n").expect("a start file is written");
+    let before = listed(&user);
+    let setup = |program: &Path, words: &[&str]| {
+        let starts = starts();
+        let child = Command::new(program)
+            .args(["setup", "--prefix"])
+            .arg(&folders.prefix)
+            .args(["--no-logon", "--no-harness", "--json"])
+            .args(words)
+            .env("HIVE_HOME", &folders.home)
+            .env("HOME", &user)
+            .env("SHELL", "/bin/bash")
+            .env("PATH", "/usr/bin:/bin")
+            .env_remove("ZDOTDIR")
+            .env_remove("XDG_CONFIG_HOME")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("setup starts");
+        drop(starts);
+        outcome(&child.wait_with_output().expect("setup ends"), 0)
+    };
+    let of_the_path = |outcome: &Outcome| {
+        let step = outcome.steps.iter().find(|ran| ran.step == "add_path");
+        step.expect("a step of the path").clone()
+    };
+    let first = setup(this_build(), &[]);
+    assert_eq!(of_the_path(&first).state, State::Done, "{first:?}");
+    let written = listed(&user);
+    assert_ne!(written, before, "setup writes the start files");
+    let again = setup(&folders.program(), &[]);
+    let step = of_the_path(&again);
+    assert_eq!(step.state, State::Skipped, "nothing is written: {step:?}");
+    assert!(step.says.contains("nothing is written"), "{step:?}");
+    assert_eq!(listed(&user), written, "the start files are as they were");
+    assert_eq!(
+        again.record.expect("a record").path,
+        first.record.expect("a record").path,
+        "the record names the start files still"
+    );
+    setup(&folders.program(), &["--undo", "--remove-home"]);
+    assert_eq!(
+        listed(&user),
+        before,
+        "undo leaves the start files as they were"
+    );
+}
+
 #[test]
 fn an_upgrade_under_a_prefix_replaces_the_binary_and_keeps_the_home() {
     let folders = Folders::new("setup-prefix-upgrade");
