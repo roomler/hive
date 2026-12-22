@@ -8,7 +8,10 @@
 //!    already holds it: the start ends at once with an error that names the home, and the process
 //!    and the port of the first as its `daemon.json` says them, before it opens a store or binds a
 //!    port.
-//!    Under the lock it removes the files of the last readings of the status line that sessions
+//!    Under the lock it says that it starts, and how far it is at each step, in a file of the home
+//!    for the commands that wait for it (`starting.rs`), until step 5. It removes the `api.json`
+//!    that a killed daemon left, which names no daemon that answers.
+//!    It removes the files of the last readings of the status line that sessions
 //!    whose end never came left behind (`readings.rs`), and says how many stayed where any did.
 //! 2. It reads the node, the person and the project for unfiled work of the home, which the first
 //!    start drew and kept (`ids.rs`), and opens the store of the home (`hive_store::sqlite`). It
@@ -417,7 +420,7 @@ use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
 use axum::serve::{IncomingStream, Listener};
 use hive_api::contract::MAJOR;
-use hive_api::contract::door::{ApiFile, Asked, BODY_MOST, Door, Reached, Token, admit};
+use hive_api::contract::door::{API_FILE, ApiFile, Asked, BODY_MOST, Door, Reached, Token, admit};
 use hive_api::contract::error::ErrorCode;
 use hive_api::contract::proof::{ProofKey, proof_header};
 use hive_api::server::events::Listing;
@@ -464,6 +467,7 @@ use super::served::{Flight, Through, Write};
 use super::sources::{Deadline, pause, proof_bytes, token_bytes};
 use super::spool::{self, Cut, Drained, SPOOL, Spooled, UNREAD};
 use super::stamp::{SEED_BYTES, STAMP, Stamp};
+use super::starting::{Starting, Step};
 use super::taken::Taken;
 use super::telemetry::{GIVES_WAY_MOST, TELEMETRY_MOST};
 use super::ui;
@@ -707,6 +711,15 @@ fn start_from(
 ) -> io::Result<Started> {
     make_own_folder(&config.home)?;
     let lock = HomeLock::take(&config.home).map_err(|not| second(&config.home, not))?;
+    // From here on the start says how far it is, until it writes its api.json or fails
+    // (`starting.rs`).
+    let begun = Starting::begin(&config.home);
+    // The file of a daemon that was killed names a daemon that does not answer.
+    if let Err(error) = remove_api_file(&config.home) {
+        diagnostics.say(format!(
+            "hive daemon: the {API_FILE} of the daemon before was not removed: {error}"
+        ));
+    }
     // The files of the readings of sessions whose end never came (the module doc, The start).
     if let Some(line) = readings::said(&config.home, readings::sweep(&config.home, clock.now())) {
         diagnostics.say(line);
@@ -792,6 +805,7 @@ fn start_from(
         dev: config.dev.clone(),
         hook_keys: Some(hook_keys),
         home: Some(config.home.clone()),
+        starting: Some(begun.starting()),
         ..beside
     };
     let started_at = clock.now();
@@ -819,6 +833,7 @@ fn start_from(
         closing.store = hub.into_store();
         return Err(error);
     }
+    begun.starting().says(Step::Readies);
     // The hooks that the daemons of the home took, before the hub takes one, each held where the
     // store knows the position of its take (`taken.rs`).
     let (taken, lines) = Taken::open(&config.home, started_at, |at| hub.knows(at));
@@ -849,6 +864,8 @@ fn start_from(
     if let Some(waiting) = hub.decide_shadow() {
         hub.shadow_decided(waiting.kept_now());
     }
+    // The word of the start goes, and the api.json comes: a home holds one of the two at most.
+    drop(begun);
     write_api_file(
         &config.home,
         &ApiFile {
@@ -4070,7 +4087,6 @@ mod tests {
     use std::time::Duration;
 
     use hive_adapter::{Adapter, Control, Cx, Declaration, Input, ObserveError, Observed, Tested};
-    use hive_api::contract::door::API_FILE;
     use hive_api::contract::live::STREAMS_MOST;
     use hive_api::contract::proof::{NONCE, Nonce, PROOF};
     use hive_api::server::stream::{Next, Stream};
@@ -4505,6 +4521,7 @@ mod tests {
             hook_keys: None,
             home: None,
             sanitizer: None,
+            starting: None,
         };
         (Arc::new(Mutex::new(Hub::with(parts, given))), token)
     }
@@ -9235,6 +9252,101 @@ mod tests {
             .is_err(),
             "nothing listens at the port of the file"
         );
+    }
+
+    /// A clock of the time `at` that keeps what the home says of its start at each reading: the step
+    /// of its word, and whether it holds an `api.json`.
+    struct Looks {
+        at: Timestamp,
+        home: PathBuf,
+        seen: Mutex<Vec<(Option<Step>, bool)>>,
+    }
+
+    impl Clock for Looks {
+        fn now(&self) -> Timestamp {
+            let step = crate::daemon::starting::word(&self.home).map(|word| word.step);
+            self.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((step, self.home.join(API_FILE).exists()));
+            self.at
+        }
+    }
+
+    /// A start says that it starts, and how far it is, from the lock of its home until it writes
+    /// its `api.json`, beside no `api.json` of a daemon that was killed: a home holds one of the two
+    /// at most, so a command that waits knows a slow start from a daemon that does not answer.
+    #[test]
+    fn a_start_says_how_far_it_is_until_it_writes_its_api_json() {
+        let home = TestHome::new("says-start").expect("a home of the test");
+        let at = Timestamp::from_unix_millis(1_893_456_000_000).expect("a time");
+        let log = hive_testkit::mock_api::golden::GoldenLog::read(
+            &hive_testkit::golden::logs().join("permission"),
+        )
+        .unwrap_or_else(|why| panic!("{why}"));
+        // The home of a daemon before that took the log and was killed.
+        stop(started(&home)).expect("the daemon before stops");
+        let mut store = SqliteStore::open(
+            home.folder(),
+            draw(&SimulatedClock::new(at), &SeededEntropy::new(8)).expect("an id"),
+            &Roots::of_this_process(),
+            crate::cli::db::pause(),
+        )
+        .expect("the store of the home opens")
+        .store;
+        store.append(log.texts).expect("the store takes the log");
+        let of = store.counts().expect("the counts").held;
+        store.close().expect("the store closes");
+        write_api_file(
+            home.folder(),
+            &ApiFile {
+                api: MAJOR,
+                port: 1,
+                token: Token::from_bytes([7; 32]),
+                proof: ProofKey::from_bytes([9; 32]),
+            },
+        )
+        .expect("the api.json that the killed daemon left");
+        let clock = Arc::new(Looks {
+            at,
+            home: home.folder().to_owned(),
+            seen: Mutex::default(),
+        });
+        let mut at_api_json = None;
+        let started = start_read_by(
+            &Config {
+                home: home.folder().to_owned(),
+                until_stdin_ends: false,
+                detached: false,
+                dev: None,
+            },
+            Arc::clone(&clock) as Arc<dyn Clock>,
+            Arc::new(SeededEntropy::new(7)),
+            Diagnostics::new().0,
+            |folder: &Path| {
+                at_api_json = Some(crate::daemon::starting::word(folder));
+                read_api_file(folder)
+            },
+        )
+        .unwrap_or_else(|why| panic!("the daemon of the test does not start: {why}"));
+        let seen = clock
+            .seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert!(of > 0, "the log holds events");
+        for step in [Step::Opens, Step::Reads { read: 0, of }, Step::Readies] {
+            assert!(
+                seen.contains(&(Some(step), false)),
+                "the start says {step:?}, beside no api.json: {seen:?}"
+            );
+        }
+        assert_eq!(
+            at_api_json,
+            Some(None),
+            "the word is gone once the api.json is there"
+        );
+        stop(started).expect("the daemon stops");
     }
 
     /// A start removes the files of the last readings of the status line that were written more

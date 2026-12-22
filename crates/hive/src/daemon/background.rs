@@ -24,8 +24,9 @@
 //!   alone (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`), and is given its home as an argument (`--home`).
 //!
 //! The command then waits for `api.json` of the home and for an answer with the proof of its nonce
-//! to `GET /v1/installation`, at most [`super::command::WAIT_MOST`]. A child that ends first ends
-//! the wait with its code and the last lines of the log of the home.
+//! to `GET /v1/installation`, for as long as the daemon says that it starts (`starting.rs`), and at
+//! most [`super::command::WAIT_MOST`] where it says nothing. A child that ends first ends the wait
+//! with its code and the last lines of the log of the home.
 
 use std::io;
 use std::path::{Path, PathBuf};

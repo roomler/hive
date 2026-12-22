@@ -215,6 +215,7 @@ use super::served::{
     Command, Decided, Flight, Found, Handing, Ledger, On, PartJob, Reply, Sent, Serving, Viewing,
 };
 use super::stamp::{SEED_BYTES, STAMP, Sources, Stamp, StampClock, StampEntropy};
+use super::starting::Starting;
 use super::taken::Taken;
 use super::telemetry::{
     self, NotReceived, PART_RECORDS, Received, Receiver, Signal, TELEMETRY_MOST,
@@ -393,6 +394,9 @@ pub struct Hub<S: Store> {
     /// The fold of the projections into the answer rows, where the store keeps them
     /// ([`Hub::folding`], `fold.rs`), or `None`: the projections then hold the whole log.
     fold: Option<Fold<S>>,
+    /// The word of the start (`starting.rs`), to which the read of the whole log says how far it is
+    /// until the daemon serves. A hub that no start of a daemon makes has none.
+    starting: Option<Arc<Starting>>,
 }
 
 /// The scheduler of the hub, with what it was opened with, so that the hub opens it again after
@@ -459,6 +463,9 @@ pub struct Given {
     /// or `None` for the sanitizer of phase 1, which passes nothing: the words then stay out of
     /// the store (`inbox.rs`, Words).
     pub sanitizer: Option<Arc<dyn Sanitizer>>,
+    /// The word of the start of the daemon (`starting.rs`), to which the read of the whole log says
+    /// how far it is, or `None` to say nothing.
+    pub starting: Option<Arc<Starting>>,
 }
 
 /// Where the hub writes (the module doc).
@@ -1502,6 +1509,7 @@ where
             rows: None,
             sanitizer: given.sanitizer.unwrap_or_else(|| Arc::new(NoSanitizer)),
             fold: None,
+            starting: given.starting,
         };
         if let Some((rows, read)) = folds {
             let seed = Seed {
@@ -4103,9 +4111,15 @@ where
                     );
                     let mut wholes = fold::Wholes::default();
                     wrote = true;
+                    // At the start of the daemon the read of the log says how far it is.
+                    let says = (self.starting.as_ref()).map(|word| word.reading(&self.reader));
+                    let reader: &dyn Reader = match &says {
+                        Some(says) => says,
+                        None => &self.reader,
+                    };
                     followers
                         .rebuild_folded(
-                            &self.reader,
+                            reader,
                             self.clock.as_ref(),
                             &mut fold.folding,
                             &fold.mark,

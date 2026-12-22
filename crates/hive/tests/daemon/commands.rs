@@ -17,7 +17,8 @@ use hive::daemon::command::NOT_RUNNING;
 use hive::daemon::home::{HOME_VAR, write_api_file};
 use hive::daemon::kept::{KEPT_FILE, read_kept};
 use hive::daemon::lock::HomeLock;
-use hive::daemon::sources::pause;
+use hive::daemon::sources::{pause, process};
+use hive::daemon::starting::{STARTING_FILE, Step, Word, word, write_word};
 use hive_api::contract::MAJOR;
 use hive_api::contract::door::{API_FILE, ApiFile, Token};
 use hive_api::contract::proof::ProofKey;
@@ -414,6 +415,77 @@ fn status_ends_with_three_where_no_daemon_runs() {
     assert_eq!(stopped.code(), Some(0), "{stopped:?}");
     let after = run(&home.folder, &["daemon", "status"]);
     assert_eq!(after.code(), Some(i32::from(NOT_RUNNING)), "{after:?}");
+}
+
+/// A daemon that reads its events answers nobody for minutes on a home of many, and says so in its
+/// home. The process of the test stands for it, and writes its word: `status` says that the daemon
+/// starts and how far it is, and `start` starts no second daemon beside it, and waits for the one
+/// of the home, here a daemon in the foreground, until it answers.
+#[test]
+fn start_waits_for_a_daemon_that_says_that_it_starts_and_starts_none_beside_it() {
+    let home = Started::new("starts");
+    let starts = Word {
+        process: process(std::process::id()).expect("the system names the process of the test"),
+        step: Step::Reads {
+            read: 120,
+            of: 1800,
+        },
+    };
+    write_word(&home.folder, &starts).expect("the word is written");
+    let status = run(&home.folder, &["daemon", "status"]);
+    assert_eq!(status.code(), Some(i32::from(NOT_RUNNING)), "{status:?}");
+    assert!(
+        status.errors.contains("it has read 120 of its 1800 events")
+            && !status.errors.contains("no daemon runs"),
+        "status says that the daemon starts: {status:?}"
+    );
+    let folder = home.folder.clone();
+    let start = thread::spawn(move || run(&folder, &["daemon", "start"]));
+    let mut foreground = Foreground::start(&home.folder);
+    let started = start.join().expect("the command ran");
+    assert_eq!(started.code(), Some(0), "start is done: {started:?}");
+    let kept = read_kept(&home.folder)
+        .expect("daemon.json reads")
+        .expect("daemon.json is written");
+    assert!(
+        started.output.contains(&kept.process.to_string()),
+        "start names the daemon that answers: {started:?}"
+    );
+    assert!(
+        !home.folder.join("logs").join("daemon.log").exists(),
+        "start started no daemon in the background, which writes the log of its home"
+    );
+    assert_eq!(word(&home.folder), None, "the daemon took its word back");
+    assert!(!home.folder.join(STARTING_FILE).exists());
+    let stopped = run(&home.folder, &["daemon", "stop"]);
+    assert_eq!(stopped.code(), Some(0), "stop is done: {stopped:?}");
+    assert_eq!(foreground.ended().code(), Some(0));
+}
+
+/// A stop of a daemon that starts waits until the daemon takes a stop, and does not say that none
+/// runs: the test holds the lock of the home and the word of a start, as such a daemon does, and
+/// lets go of both after a second. That the wait goes on beyond the bound for a daemon that says
+/// nothing is held by the tests of `command.rs`, which take no real time.
+#[test]
+fn stop_waits_for_a_daemon_that_says_that_it_starts() {
+    let home = Started::new("stop-starts");
+    let lock = HomeLock::take(&home.folder).expect("the lock of the home");
+    let starts = Word {
+        process: process(std::process::id()).expect("the system names the process of the test"),
+        step: Step::Opens,
+    };
+    write_word(&home.folder, &starts).expect("the word is written");
+    let folder = home.folder.clone();
+    let stop = thread::spawn(move || run(&folder, &["daemon", "stop"]));
+    pause(Duration::from_secs(1));
+    assert!(
+        !stop.is_finished(),
+        "the stop waits while the daemon starts"
+    );
+    std::fs::remove_file(home.folder.join(STARTING_FILE)).expect("the word goes");
+    drop(lock);
+    let stopped = stop.join().expect("the command ran");
+    assert_eq!(stopped.code(), Some(0), "stop is done: {stopped:?}");
 }
 
 #[test]
