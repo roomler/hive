@@ -14,9 +14,10 @@
 //! nothing that a kind holds; `PostModelSwitch`, whose model the next reading of the status line
 //! gives; and `InstructionsLoaded`, which no reading needs.
 //!
-//! No input of a hook states the version of its harness, so each is observed with
-//! `Warning::NoVersion` and never steered. No reading takes a prompt's text, a tool's input or
-//! result, a message or an error's details: an event never holds what was said.
+//! No input of a hook states the version of its harness. The launch of Hive states it beside the
+//! hooks of its sessions, and a hook with none stated is observed and never steered. No event
+//! takes a prompt's text, a tool's input or result, a message or an error's details: an event
+//! never holds what was said. An ask of the rule list does ([`super::ask`]).
 
 use hive_rules::contract::Point;
 
@@ -107,9 +108,8 @@ impl HookPoint {
         }
     }
 
-    /// The point of a rule that this point of the harness is, where it is one. A hook whose
-    /// harness states no version is never steered, so in phase 1 this names the point of a rule
-    /// for the record and for block B28.
+    /// The point of a rule that this point of the harness is, where it is one. A hook of a tested
+    /// version asks the rule list there, where the declaration names the point.
     pub fn rule_point(self) -> Option<Point> {
         match self {
             Self::UserPromptSubmit => Some(Point::PromptSubmitted),

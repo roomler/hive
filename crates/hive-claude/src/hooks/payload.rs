@@ -6,6 +6,8 @@
 //! `SessionStart` has no `permission_mode`, and `PermissionRequest` has no `tool_use_id`, as the
 //! page says too.
 //!
+//! What an ask of the rule list takes of what was said is read apart, in [`super::ask`].
+//!
 //! No type here has a field for a prompt's text, a tool's input or result, a message, a summary
 //! or an error's details. serde skips every key that a type does not name, so what was said is
 //! never read into a value, and a release that adds a key changes nothing. Of a prompt the reading

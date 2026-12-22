@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use hive_adapter::{
-    Adapter, Cx, EndedTurn, Input, Known, Observed, OpenCall, OpenRequest, Seen, Skipped, Standing,
-    Tree, Warning,
+    Adapter, Cx, EndedTurn, HarnessVersion, Input, Known, Observed, OpenCall, OpenRequest, Seen,
+    Skipped, Standing, Tested, Tree, Warning,
 };
 use hive_core::actor::Actor;
 use hive_core::clock::{Entropy, NoEntropy, SeededEntropy, SimulatedClock, draw};
@@ -24,14 +24,18 @@ use hive_core::placement::DialSetting;
 use hive_core::spine::{AgentOutcome, AgentRole, EndCause, Hosting, TurnEnd, TurnEndCause};
 use hive_core::strategy::{config, reported_text};
 use hive_core::time::{Duration, Timestamp};
+use hive_rules::contract::{Answer, Ask, Go, Point, Subject, Through, Typed};
 use proptest::prelude::*;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 use hive_core::task::{TaskId, TaskStatus};
 
+use super::payload::TASK_NOTIFICATION;
+use super::point::HookPoint;
 use super::{
     NO_CALL, NO_FOLDER, NO_PROMPT, NO_SKILL, NO_TASK, NO_TOOL, NOT_A_HOOK, OWN_AGENT,
-    UNKNOWN_STATUS, not_read, status_of,
+    UNKNOWN_STATUS, class, not_read, status_of,
 };
 use crate::adapter::{ClaudeCode, declaration, harness};
 
@@ -3394,4 +3398,259 @@ fn a_call_with_its_decision_before_the_request_is_not_its_call() {
         "the call that stands"
     );
     assert_eq!(id, request_keyed(CALL));
+}
+
+/// The version of a recorded release.
+fn a_tested_version() -> HarnessVersion {
+    HarnessVersion::from_reported("2.1.347").expect("a version")
+}
+
+/// What the adapter makes of an input beside which this version is stated, with nothing held.
+fn observed_stated(input: &Value, stated: Option<&HarnessVersion>) -> Observed {
+    let (clock, entropy) = (SimulatedClock::new(start()), SeededEntropy::new(7));
+    let cx = Cx::new(node(), &clock, &entropy, &Nothing);
+    let input = bytes(input);
+    ClaudeCode::observing()
+        .observe(Input::new(&Source::Hook, &input).with_stated(stated), &cx)
+        .expect("the adapter reads a hook")
+}
+
+/// The ask of an input beside which a tested version is stated.
+fn asked(input: &Value) -> Option<Ask> {
+    observed_stated(input, Some(&a_tested_version())).ask
+}
+
+/// The value of a text of JSON.
+fn raw(text: &str) -> Box<RawValue> {
+    RawValue::from_string(text.to_owned()).expect("a value")
+}
+
+/// An input of each point that the adapter reads.
+fn one_of_each() -> Vec<Value> {
+    let inputs = vec![
+        session_start(),
+        session_end(),
+        prompt_submit("Deliver the ticket."),
+        prompt_expansion(),
+        pre_tool_use("Bash"),
+        post_tool_use("Bash"),
+        post_tool_use_failure("Read", false),
+        permission_request("Bash"),
+        permission_denied("Bash"),
+        subagent_start(),
+        subagent_stop(),
+        stop(),
+        stop_failure(),
+        interrupt("user"),
+        post_compact(),
+    ];
+    assert_eq!(inputs.len(), HookPoint::READ.len(), "one of each point");
+    inputs
+}
+
+/// Under a tested version each point that the declaration names asks the rule list, with what
+/// passes it as the harness gave it, in the session, the turn and the agent of the input. No other
+/// point asks.
+#[test]
+fn each_point_of_the_declaration_asks_with_what_passes_it() {
+    let (tool, shell) = (external("Bash"), class::class_of("Bash", None));
+    assert!(shell.is_some(), "the class of the tool of the tests");
+    let subjects = BTreeMap::from([
+        (
+            Point::PromptSubmitted,
+            Subject::Prompt {
+                text: "Deliver the ticket.".to_owned(),
+                typed: Typed::Person,
+            },
+        ),
+        (
+            Point::ToolAboutToRun,
+            Subject::ToolCall {
+                tool: tool.clone(),
+                class: shell.clone(),
+                input: raw(&json!({"command": "ls", "description": "List."}).to_string()),
+            },
+        ),
+        (
+            Point::PermissionRequested,
+            Subject::ToolCall {
+                tool: tool.clone(),
+                class: shell.clone(),
+                input: raw(&json!({"command": "ls"}).to_string()),
+            },
+        ),
+        (
+            Point::ToolResultBack,
+            Subject::ToolResult {
+                tool,
+                class: shell,
+                output: raw(&json!({"stdout": "notes.md", "interrupted": false}).to_string()),
+            },
+        ),
+        (
+            Point::WorkerAboutToStart,
+            Subject::Spawn {
+                role: None,
+                model: None,
+                input: raw(&subagent_start().to_string()),
+            },
+        ),
+        (Point::WorkerStopped, Subject::Lifecycle),
+        (Point::AgentSaysDone, Subject::Lifecycle),
+    ]);
+    let (tree, declared) = (by_hand(), declaration().points);
+    let mut points = BTreeSet::new();
+    for input in one_of_each() {
+        let Some(ask) = asked(&input) else {
+            continue;
+        };
+        let point = ask.point;
+        assert_eq!(Some(&ask.subject), subjects.get(&point), "{point:?}");
+        assert_eq!(Some(&ask.can), declared.get(&point), "{point:?}");
+        assert_eq!((ask.through, ask.at), (Through::Hook, start()));
+        assert_eq!((ask.node, ask.harness), (node(), Some(harness())));
+        let worker = matches!(point, Point::WorkerAboutToStart | Point::WorkerStopped);
+        let agent = if worker {
+            the_worker_agent()
+        } else {
+            tree.agent
+        };
+        assert_eq!(
+            (ask.run, ask.agent, ask.session, ask.turn),
+            (
+                Some(tree.run),
+                Some(agent),
+                Some(tree.session),
+                Some(the_turn())
+            ),
+            "{point:?}"
+        );
+        assert!(points.insert(point), "{point:?} asks once");
+    }
+    assert_eq!(points, declared.keys().copied().collect::<BTreeSet<_>>());
+}
+
+/// The version stated beside a hook changes the token, the warning and the ask, and no event: a
+/// tested one gives the token, another the warning that names it, and none the warning of none.
+/// Only the tested one asks.
+#[test]
+fn only_a_tested_version_asks_and_the_events_are_the_same_under_each() {
+    let (tested, untested) = (
+        a_tested_version(),
+        HarnessVersion::from_reported("2.1.345").expect("a version"),
+    );
+    for input in one_of_each() {
+        let none = observed_stated(&input, None);
+        assert_eq!(none.warnings, [Warning::NoVersion]);
+        assert!(none.ask.is_none() && none.tested.is_none(), "{input}");
+        let other = observed_stated(&input, Some(&untested));
+        assert_eq!(other.warnings, [Warning::Untested(untested.clone())]);
+        assert!(other.ask.is_none() && other.tested.is_none(), "{input}");
+        let steered = observed_stated(&input, Some(&tested));
+        assert!(steered.warnings.is_empty(), "{input}");
+        assert_eq!(steered.tested.as_ref().map(Tested::version), Some(&tested));
+        assert_eq!(steered.events, none.events);
+        assert_eq!(other.events, none.events);
+    }
+}
+
+/// A prompt that the harness submits as the notice of a task was typed by nobody. A call inside a
+/// worker is asked as the worker's.
+#[test]
+fn an_ask_says_who_typed_a_prompt_and_which_agent_makes_a_call() {
+    let notice = format!("{TASK_NOTIFICATION}The build ended.</task-notification>");
+    let ask = asked(&prompt_submit(&notice)).expect("a prompt asks");
+    let nobody = Subject::Prompt {
+        text: notice,
+        typed: Typed::Nobody,
+    };
+    assert_eq!(ask.subject, nobody);
+    let ask = asked(&inside_the_worker(pre_tool_use("Bash"))).expect("a call asks");
+    assert_eq!(ask.agent, Some(the_worker_agent()));
+}
+
+/// What is missing from an input or has another form costs that part of the ask, and never the
+/// ask, so that a rule that needs no such part still decides. A call of no tool that reads, and
+/// the stop of an agent that the harness runs for itself, ask nothing.
+#[test]
+fn an_input_that_misses_a_part_still_asks() {
+    for input in [
+        without(pre_tool_use("Bash"), &["tool_input"]),
+        with(pre_tool_use("Bash"), &[("tool_input", Value::Null)]),
+    ] {
+        let ask = asked(&input).expect("the call asks");
+        let Subject::ToolCall { tool, input, .. } = ask.subject else {
+            panic!("a call: {:?}", ask.subject);
+        };
+        assert_eq!((tool, input.get()), (external("Bash"), "null"));
+    }
+    let odd = with(prompt_submit(""), &[("prompt", json!({"text": "Go."}))]);
+    let ask = asked(&odd).expect("the prompt asks");
+    assert!(matches!(ask.subject, Subject::Prompt { text, .. } if text.is_empty()));
+    let ask = asked(&without(pre_tool_use("Bash"), &["prompt_id"])).expect("the call asks");
+    assert_eq!(ask.turn, None, "the input names no turn");
+    assert!(asked(&without(pre_tool_use("Bash"), &["tool_name"])).is_none());
+    let own = with(subagent_stop(), &[("agent_type", json!(""))]);
+    assert!(asked(&own).is_none(), "an agent of the harness's own");
+}
+
+/// The handler of a hook reads from the body and the stated version alone the point and the token
+/// that observing them gives, at each point that the declaration names and at no other.
+#[test]
+fn the_handler_reads_the_point_and_the_token_that_observing_gives() {
+    let adapter = ClaudeCode::observing();
+    let untested = HarnessVersion::from_reported("2.1.345").expect("a version");
+    let mut points = BTreeSet::new();
+    for input in one_of_each() {
+        for stated in [None, Some(&untested), Some(&a_tested_version())] {
+            let hooked = adapter.hooked(&bytes(&input), stated);
+            let observed = observed_stated(&input, stated);
+            if let Some(ask) = &observed.ask {
+                assert_eq!(hooked.as_ref().map(|(point, _)| *point), Some(ask.point));
+            }
+            if let Some((point, token)) = hooked {
+                assert_eq!(token, observed.tested, "{point:?}");
+                points.insert(point);
+            }
+        }
+    }
+    assert_eq!(
+        points,
+        declaration()
+            .points
+            .keys()
+            .copied()
+            .collect::<BTreeSet<_>>()
+    );
+    for body in [&b"not a hook"[..], &bytes(&common("Notification"))] {
+        assert_eq!(adapter.hooked(body, Some(&a_tested_version())), None);
+    }
+}
+
+/// The adapter answers a hook of a tested version in the form of the harness, and one with no
+/// token with nothing.
+#[test]
+fn the_adapter_answers_a_hook_of_a_tested_version_alone() {
+    let adapter = ClaudeCode::observing();
+    let token = observed_stated(&pre_tool_use("Bash"), Some(&a_tested_version())).tested;
+    assert!(token.is_some());
+    let refusal = Answer {
+        go: Go::Refused {
+            by: "no-bash".parse().expect("a name of a rule"),
+            reason: "not in this session".to_owned(),
+        },
+        ..Answer::go_on()
+    };
+    let point = Point::ToolAboutToRun;
+    let reply = adapter.reply(point, &refusal, token.as_ref());
+    let reply: Value = serde_json::from_slice(&reply).expect("the reply is JSON");
+    assert_eq!(
+        reply,
+        json!({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": "not in this session",
+        }})
+    );
+    assert!(adapter.reply(point, &refusal, None).is_empty());
 }

@@ -4,10 +4,13 @@
 //! The recording is one session that the person started, made by hand in the forms of the points
 //! of the hooks and of the status line that the module docs of [`crate::hooks`] and
 //! [`crate::statusline`] give, since the dialect of the test kit does not yet speak them. The
-//! status line is the one input that states the version that the suite asks for. The session
-//! starts, has one turn with one call of a tool that asks, and ends. It holds no worker: the suite
-//! holds every event that names a session to the agent of that session, and a worker's events name
-//! the worker inside its session. No transcript is recorded, since its reader is block B13's.
+//! status line states the version that the suite asks for in its body, and each hook has it stated
+//! beside it, as the launch of Hive does. The session starts, has one turn with one call of a tool
+//! that asks, and ends. It holds no event of a worker: the suite holds every event that names a
+//! session to the agent of that session, and a worker's events name the worker inside its session.
+//! So the inputs of its worker name no id of it, as no recorded one does: they give no event, and
+//! still ask the rule list at their points, which the suite asks of every point declared. The
+//! tests of [`crate::hooks`] hold a worker's events. No transcript is recorded, since its reader is block B13's.
 
 use hive_adapter::suite::{Controls, Recording, Take};
 use hive_core::event::Source;
@@ -63,6 +66,7 @@ fn recording(take: &Take) -> Recording {
             "tool_input": {"command": "ls"},
         })
     };
+    let worker = |point: &str| json!({"hook_event_name": point, "prompt_id": PROMPT, "agent_type": "looker"});
     let mut ran = call("PostToolUse");
     ran["duration_ms"] = Value::from(12);
     let mut asked = call("PermissionRequest");
@@ -80,6 +84,8 @@ fn recording(take: &Take) -> Recording {
         hook(call("PreToolUse")),
         hook(asked),
         hook(ran),
+        hook(worker("SubagentStart")),
+        hook(worker("SubagentStop")),
         hook(json!({"hook_event_name": "Stop", "prompt_id": PROMPT})),
         hook(json!({
             "hook_event_name": "SessionEnd",
@@ -87,7 +93,7 @@ fn recording(take: &Take) -> Recording {
             "reason": "prompt_input_exit",
         })),
     ];
-    Recording::new(inputs, None)
+    Recording::new(inputs, None).with_stated(take.version.clone(), vec![Source::Hook])
 }
 
 hive_adapter::adapter_suite!(make, recording, controls);
