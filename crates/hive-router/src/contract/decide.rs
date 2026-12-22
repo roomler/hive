@@ -173,10 +173,7 @@ impl Decision {
         if self.observed && level != Level::Shadow {
             return Err(NotPlaced { level });
         }
-        Ok(Decided {
-            placement: self.chosen,
-            level,
-        })
+        Ok(Decided::by_the_router(self.chosen, level))
     }
 }
 

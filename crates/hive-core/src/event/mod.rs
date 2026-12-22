@@ -239,7 +239,7 @@ macro_rules! kinds {
                         version: <$kind as Kind>::VERSION,
                         depth: <$kind as Kind>::DEPTH,
                         who: <$kind as Kind>::WHO,
-                        data: <$kind as schemars::JsonSchema>::json_schema(generator),
+                        data: <$kind as Kind>::schema(generator),
                     });
                 )*
                 schemas
@@ -916,6 +916,10 @@ pub enum EventError {
     /// day, or a day that does not start before it ends. Also refused work that names no reached
     /// budget where a higher cap would help, that names one where it would not, or that only waits.
     Budget,
+    /// The limits of a decision that name a budget that lowered the tier where nothing lowered it, or
+    /// none where something did, or more than two, or a pin with one, that leave out the account that
+    /// was chosen, or that name what nobody could weigh out of its order or twice.
+    Limits,
 }
 
 impl fmt::Display for EventError {
@@ -955,6 +959,9 @@ impl fmt::Display for EventError {
             ),
             Self::Budget => f.write_str(
                 "a budget of a run stands in that run and has no day, a budget of a day stands in no run and names the day, which starts before it ends, and refused work names a reached budget exactly where a higher cap would let it through",
+            ),
+            Self::Limits => f.write_str(
+                "the limits of a decision name one or two budgets exactly where the tier was lowered, none of them with a pin, leave out no account that was chosen, and name what nobody could weigh in its order, each once",
             ),
             Self::Timer => f.write_str(
                 "only Hive sets, fires and cancels a timer, and a firing begins no earlier than its timer was due and no later than its event, late by the time between the two",
@@ -1132,6 +1139,9 @@ impl EventError {
             ),
             Self::Budget => Across(
                 "a budget of a run stands in that run and has no day, any other budget stands in no run and names its day, which starts before it ends, and refused work names a reached budget exactly where a higher cap would let it through, rules across the envelope and the data",
+            ),
+            Self::Limits => Across(
+                "the limits of a decision name one or two budgets exactly where its reason says that the tier was lowered, none of them with a pin, leave out no account that was chosen, and name what nobody could weigh in its order, each once, rules across the data and an order across the items of a list",
             ),
             Self::Timer => Across(
                 "only Hive sets, fires and cancels a timer, and a firing begins between the time its timer was due and the time of its event, a rule across the source, the times and the data",

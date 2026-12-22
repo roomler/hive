@@ -295,6 +295,7 @@ mod tests {
     use hive_api::contract::router::{ComparedCost, CostPrediction, DriftCounts};
     use hive_api::contract::views::CostSum;
     use hive_core::cost::Money;
+    use hive_core::event::placement::Level;
     use hive_core::name::HarnessName;
 
     use super::*;
@@ -350,20 +351,21 @@ mod tests {
     /// The items of the seed log: the one decision that the log holds of a session for its agent,
     /// or none. The seed log decides no worker hosted in a session.
     fn seed_items(views: &Views) -> Vec<RouterSessionView> {
-        made_by_hand(views, |item| {
-            views
-                .placements
-                .iter()
-                .find(|placement| {
-                    placement.session == item.session && placement.agent == item.agent
-                })
-                .map_or(RouterDecision::Undecided, |placement| {
-                    RouterDecision::Decided {
-                        event: placement.event,
-                        decided: Box::new(placement.decided.clone()),
-                    }
-                })
-        })
+        made_by_hand(views, |item| of_the_log(views, item))
+    }
+
+    /// The decision that the log holds of the session of an item for its agent, or none.
+    fn of_the_log(views: &Views, item: &RouterSessionView) -> RouterDecision {
+        views
+            .placements
+            .iter()
+            .find(|placement| placement.session == item.session && placement.agent == item.agent)
+            .map_or(RouterDecision::Undecided, |placement| {
+                RouterDecision::Decided {
+                    event: placement.event,
+                    decided: Box::new(placement.decided.clone()),
+                }
+            })
     }
 
     fn count(n: u64) -> Count {
@@ -393,12 +395,15 @@ mod tests {
             "the seed log holds a session that the router decided for and one that it did not: {right:?}"
         );
         assert_eq!(held(&right, &views), Vec::<String>::new());
-        // The item that the router decided for, each fact changed to that of a session of
-        // another run.
+        // The item that the router decided for in shadow mode, whose session asked a model, each
+        // fact changed to that of a session of another run.
         let at = right
             .iter()
-            .position(|item| matches!(item.decision, RouterDecision::Decided { .. }))
-            .expect("the seed log has a session that the router decided for");
+            .position(|item| {
+                matches!(&item.decision, RouterDecision::Decided { decided, .. }
+                    if decided.level == Level::Shadow)
+            })
+            .expect("the seed log has a session that the router decided for in shadow mode");
         let other = right
             .iter()
             .find(|item| item.run != right[at].run)
@@ -525,7 +530,7 @@ mod tests {
                         decided: decided.clone(),
                     }
                 } else {
-                    RouterDecision::Undecided
+                    of_the_log(&views, item)
                 }
             });
             held(&item, &views)
@@ -554,7 +559,7 @@ mod tests {
                 if item.session == session {
                     decision.clone()
                 } else {
-                    RouterDecision::Undecided
+                    of_the_log(&views, item)
                 }
             })
             .into_iter()

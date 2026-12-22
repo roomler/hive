@@ -39,7 +39,7 @@ Row `kind`. The current version of each kind of the ledger of kinds, by its gold
 | `permission.mode_set` | permission, version 1 | [crates/hive-core/golden/permission.mode_set/v1.jsonl](../../crates/hive-core/golden/permission.mode_set/v1.jsonl) | tested |
 | `permission.reported` | permission, version 1 | [crates/hive-core/golden/permission.reported/v1.jsonl](../../crates/hive-core/golden/permission.reported/v1.jsonl) | tested |
 | `permission.requested` | permission, version 1 | [crates/hive-core/golden/permission.requested/v1.jsonl](../../crates/hive-core/golden/permission.requested/v1.jsonl) | tested |
-| `placement.decided` | placement, version 1 | [crates/hive-core/golden/placement.decided/v1.jsonl](../../crates/hive-core/golden/placement.decided/v1.jsonl) | tested |
+| `placement.decided` | placement, version 2 | [crates/hive-core/golden/placement.decided/v2.jsonl](../../crates/hive-core/golden/placement.decided/v2.jsonl) | tested |
 | `plan.approved` | plan, version 1 | [crates/hive-core/golden/plan.approved/v1.jsonl](../../crates/hive-core/golden/plan.approved/v1.jsonl) | tested |
 | `plan.checked` | plan, version 1 | [crates/hive-core/golden/plan.checked/v1.jsonl](../../crates/hive-core/golden/plan.checked/v1.jsonl) | tested |
 | `plan.matched` | plan, version 1 | [crates/hive-core/golden/plan.matched/v1.jsonl](../../crates/hive-core/golden/plan.matched/v1.jsonl) | tested |

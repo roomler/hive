@@ -20,7 +20,7 @@ Nothing needs you.
 -- hive sessions (0)
 No session.
 -- hive events (0)
---after m1-57f4e6ed8f36115f.0 goes on from here.
+--after m1-121186367ddcf583.0 goes on from here.
 -- hive cost (0)
         cost   requests  cold starts
  total  $0.00         0            0  $0.00
@@ -91,7 +91,7 @@ flowchart TB
 2026-12-06T09:20:00Z  permission.requested       run 01a24a94  session 01a24a9f
 2026-12-06T09:21:00Z  account.limit_observed
 2026-12-06T09:22:00Z  account.limit_observed
---after m1-57f4e6ed8f36115f.17 goes on from here.
+--after m1-121186367ddcf583.17 goes on from here.
 -- hive cost (0)
         cost   requests  cold starts
  total  $0.51         2            2  $0.51
@@ -131,7 +131,7 @@ decided for its start 14m ago, at shadow: reported, and nothing changed
   harness   claude-code        as decided
   account   a                  as decided
   node      laptop             as decided
-== after 56 ==
+== after 57 ==
 -- hive status (0)
  HIVE  laptop, 2 nodes online, projects: all                    Sun 6 Dec  10:00
  needs you  1  editor-1     media/ep-7  waiting 40m      cold in 15m
@@ -214,6 +214,7 @@ flowchart TB
 2026-12-06T09:45:00Z  turn.ended                 run 01a24a94  session 01a24a96
 2026-12-06T09:46:00Z  (unread: kind)             run 01a24a94  session 01a24a9f
 2026-12-06T09:46:00Z  session.ended              run 01a24abb  session 01a24abd
+2026-12-06T09:46:00Z  placement.decided          run 01a24abb  session 01a24abf
 2026-12-06T09:47:00Z  session.started            run 01a24abb  session 01a24abf
 2026-12-06T09:47:00Z  session.reported           run 01a24abb  session 01a24abf
 2026-12-06T09:49:00Z  session.ended              run 01a24abb  session 01a24abf
@@ -228,7 +229,7 @@ flowchart TB
 2026-12-06T09:58:00Z  needs_you.answered
 2026-12-06T09:58:00Z  needs_you.raised           run 01a24a94  session 01a24a96
 2026-12-06T09:59:00Z  needs_you.deferred         run 01a24a94
---after m1-57f4e6ed8f36115f.56 goes on from here.
+--after m1-121186367ddcf583.57 goes on from here.
 -- hive cost (0)
         cost               requests  cold starts
  total  $0.51 +1 unpriced         3            2  $0.51
@@ -254,18 +255,19 @@ flowchart TB
 -- hive jobs (0)
  No job has a timer. A job runs once jobs.toml in the home switches it on.
 -- hive why (0)
-editor-1 in media/ep-7
-session 01a24a9f-db00-7008-8002-000000000000
-decided for its start 49m ago, at shadow: reported, and nothing changed
+coordinator in media/clips/promo-3
+session 01a24abf-e620-7008-8005-000000000000
+decided 14m ago, at advise: the person or the coordinator applies it
  part       chosen             by
  harness    claude-code        the default of the routes
- tier       standard           role editor
+ tier       deep               role coordinator
+ budget     standard           lowered the tier from deep
  model      claude-sonnet-4-5  the model set for this tier
- account    a                  the person's order
+ account    b                  the person's order
                                an account passed over is not recorded
  node       laptop             the node that fits
  workspace  01a1b016           made for the agent
- runs with  claude-sonnet-4-5  as decided
+ runs with  claude-opus-4-5    differs
   harness   claude-code        as decided
-  account   a                  as decided
+  account   a                  differs
   node      laptop             as decided

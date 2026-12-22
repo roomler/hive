@@ -2566,11 +2566,15 @@ mod tests {
             .map(|text| text.replace(r#""level":"shadow""#, r#""level":"enforce""#))
             .collect();
         let views = standing_of(&world, &texts).views(minute(&log, 60));
-        let decided = &views.placements[0].decided;
+        // The seed log holds one at the level advise as well, which stays what it is.
+        let mut placements = views.placements.iter();
+        let placed = placements
+            .find(|placed| placed.decided.level == Level::Enforce)
+            .expect("a decision at the level enforce");
+        let decided = &placed.decided;
         let chosen = decided.placement.placement().expect("a chosen placement");
-        assert_eq!(decided.level, Level::Enforce);
-        assert_eq!(views.placements[0].runs_with.as_ref(), Some(&chosen));
-        let session = session_view(&views, Some(views.placements[0].session));
+        assert_eq!(placed.runs_with.as_ref(), Some(&chosen));
+        let session = session_view(&views, Some(placed.session));
         assert_eq!(session.session.placement, chosen);
         let line = views
             .cost_lines

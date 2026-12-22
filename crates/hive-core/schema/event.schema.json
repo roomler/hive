@@ -777,7 +777,7 @@
           "$ref": "#/$defs/AgentId"
         },
         "data": {
-          "$ref": "#/$defs/placement.decided"
+          "$ref": "#/$defs/placement.decided.v1"
         },
         "kind": {
           "const": "placement.decided"
@@ -793,6 +793,42 @@
         },
         "version": {
           "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "run",
+        "agent",
+        "session"
+      ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "type": "null"
+        },
+        "agent": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "data": {
+          "$ref": "#/$defs/placement.decided"
+        },
+        "kind": {
+          "const": "placement.decided"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 2
         }
       },
       "required": [
@@ -3985,6 +4021,57 @@
       "maximum": 9007199254740991,
       "minimum": 1
     },
+    "DecidedLimits": {
+      "description": "What a decision was held to beside the router: the budgets, and the lists and the seals of the\nprojects. A leaf type.\n\nSerialised as `{\"lowered\":[],\"left_out\":[{\"account\":{\"kind\":\"listed\",\"account\":\"<id>\"},\"why\":\n{\"kind\":\"not_allowed\"}}],\"lost\":null,\"accounts\":\"asked\",\"unweighed\":[]}`.",
+      "type": "object",
+      "properties": {
+        "accounts": {
+          "description": "Whether the account of the work could be held to the lists and the seals of its project and of\nthose above it.",
+          "$ref": "#/$defs/ListsAsked"
+        },
+        "left_out": {
+          "description": "Each account that was passed over for the chosen one, in the order in which it was.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LeftOut"
+          }
+        },
+        "lost": {
+          "description": "The budget that lost the warm cache of the session before a rotation, so that the work starts\nanew, or `None` where none did. It is told also where one of the two above names the same budget.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BudgetBound"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lowered": {
+          "description": "The budgets that lowered the tier, none where none did and two at most: the one that lowers it\nby what is spent, then the one that lowers it, or lowers it further, by what is held for other\nwork alone.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/BudgetBound"
+          },
+          "maxItems": 2
+        },
+        "unweighed": {
+          "description": "The budgets that hold the work, or may, and that nobody could weigh, in the order of the kinds\nand each once: none where every budget was weighed.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Unweighed"
+          },
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "lowered",
+        "left_out",
+        "accounts",
+        "unweighed"
+      ]
+    },
     "Definition": {
       "description": "One definition that stood for a run: its kind, where its file comes from, the name of a role,\nand the version of the file. A leaf type of `run.defined`.\n\nThe project, the router and the prices have one file in a root, `project.toml`,\n`router.toml` and `prices.toml`, so the kind and the origin name the file. A role is named by\nits name, the stem of its file `roles/<name>.md`. The version is the version of the file, as\nthe registry of the definition files gives it, `sha256:` and the hash of its text, and opaque\nhere as everywhere ([`DefinitionVersion`]).\n\nThe order of a list of them is by kind, in the order project, router, role, prices; then by\norigin, in the order of [`DefinitionOrigin`]; then a role by its name; then by version. It is\nthe order of the type. Serialised with its kind:\n`{\"kind\":\"project\",\"origin\":{\"kind\":\"project\",\"project\":\"<id>\"},\"version\":\"sha256:...\"}`, or\n`{\"kind\":\"role\",\"origin\":{\"kind\":\"installation\"},\"role\":\"reviewer\",\"version\":\"sha256:...\"}`.",
       "oneOf": [
@@ -5475,6 +5562,26 @@
             "kind",
             "name"
           ]
+        }
+      ]
+    },
+    "ListsAsked": {
+      "description": "Whether the account of the work could be held to the lists and the seals of its project.\n\nSerialised as `\"asked\"`, `\"unknown\"` or `\"unread\"`.",
+      "oneOf": [
+        {
+          "description": "It was: they let it through, or none of them restricts the accounts.",
+          "type": "string",
+          "const": "asked"
+        },
+        {
+          "description": "A list or a seal restricts the accounts, and the account of the work is not known.",
+          "type": "string",
+          "const": "unknown"
+        },
+        {
+          "description": "The file of the project, or of one above it, did not read.",
+          "type": "string",
+          "const": "unread"
         }
       ]
     },
@@ -8308,6 +8415,21 @@
         }
       ]
     },
+    "Unweighed": {
+      "description": "A budget that nobody could weigh for a piece of work.\n\nSerialised as `\"account\"` or `\"runs\"`.",
+      "oneOf": [
+        {
+          "description": "One of an account: a budget stands on an account, and the one of the work is not known.",
+          "type": "string",
+          "const": "account"
+        },
+        {
+          "description": "One of a run: a run above the work is not known, and a budget stands on a run that is none of\nthose that are.",
+          "type": "string",
+          "const": "runs"
+        }
+      ]
+    },
     "UseCount": {
       "description": "How many times a request used one unit that is no token, such as a web search. Serialised as\n`{\"unit\":\"web_search_requests\",\"count\":2}`.",
       "type": "object",
@@ -9647,7 +9769,31 @@
       ]
     },
     "placement.decided": {
-      "description": "`placement.decided`: the router chose a placement for a session, with its reason\n(`docs/concepts/router.md`).\n\nThe envelope's session is the session the placement is for. Hive makes the session's id when it\ndecides, so the decision comes before the session's start. A decision is always a choice, so\nthe event carries the chosen placement as it is, with no kind beside it.\n\nWhat the router decided and what the session runs with, which the sources of the session\nreport in `session.reported`, may differ. In shadow mode the session is one that Hive observes\nand the decision is what the router would have chosen, and at the level advise the person or\nthe coordinator may apply it or not: that difference is the point of both levels. So the record\nof the session holds the chosen placement only where the level is `enforce`, and otherwise\nwhat the session's start and its reports observed.\n\nThe router decides and names no actor. A dial that a person set says so in its source, and who\nasked for the launch or the rotation is the actor of `session.launched`. Only Hive writes the\nkind, which has no key and a made id. Serialised as\n`{\"placement\":{\"harness\":\"claude-code\",\"node\":\"<id>\",\"workspace\":\"<id>\",\"tier\":\"deep\",\"model\":\"...\",\"effort\":\"high\",\"account\":null,\"reason\":{...}},\"level\":\"enforce\"}`.",
+      "description": "`placement.decided`: the router chose a placement for a session, with its reason\n(`docs/concepts/router.md`).\n\nThe envelope's session is the session the placement is for. Hive makes the session's id when it\ndecides, so the decision comes before the session's start. A decision is always a choice, so\nthe event carries the chosen placement as it is, with no kind beside it.\n\nWhat the router decided and what the session runs with, which the sources of the session\nreport in `session.reported`, may differ. In shadow mode the session is one that Hive observes\nand the decision is what the router would have chosen, and at the level advise the person or\nthe coordinator may apply it or not: that difference is the point of both levels. So the record\nof the session holds the chosen placement only where the level is `enforce`, and otherwise\nwhat the session's start and its reports observed.\n\nThe router decides and names no actor. A dial that a person set says so in its source, and who\nasked for the launch or the rotation is the actor of `session.launched`. Only Hive writes the\nkind, which has no key and a made id.\n\nThe second version adds what the choice was held to beside the router: the budgets, and the lists\nand the seals of the projects. A decision is written in the lowest version that holds it. One that\nwas held to nothing beside the router, as each of shadow mode, is written in the first, byte for\nbyte as before the second version, and one with its limits in the second. The reader reads both,\nthe first as a decision of which nobody said what held it, which is not \"nothing was left out\", and\nrefuses a text of the second version that the first holds. Serialised as\n`{\"placement\":{\"harness\":\"claude-code\",\"node\":\"<id>\",\"workspace\":\"<id>\",\"tier\":\"deep\",\"model\":\"...\",\"effort\":\"high\",\"account\":null,\"reason\":{...}},\"level\":\"enforce\"}`,\nand in the second version with `\"limits\":{...}` at its end.",
+      "type": "object",
+      "properties": {
+        "level": {
+          "description": "What became of the choice: reported, shown, or applied.",
+          "$ref": "#/$defs/Level"
+        },
+        "limits": {
+          "description": "What the choice was held to beside the router, or `None` where nothing was asked, as in shadow\nmode, or where nobody said, as in the first version. It stands only in the second version,\nwhich this build writes for a decision that has it alone.",
+          "$ref": "#/$defs/DecidedLimits"
+        },
+        "placement": {
+          "description": "The choice and the reason.",
+          "$ref": "#/$defs/Chosen"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "placement",
+        "level",
+        "limits"
+      ]
+    },
+    "placement.decided.v1": {
+      "description": "The first version of `placement.decided`, which this build writes for a decision that was held to\nnothing beside the router and reads through the upcast of the second. Serialised as\n`{\"placement\":{...},\"level\":\"shadow\"}`.",
       "type": "object",
       "properties": {
         "level": {

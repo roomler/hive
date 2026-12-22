@@ -3,9 +3,10 @@
 use proptest::prelude::*;
 
 use super::{
-    account_ref, agent_role, any_placement_fields, body_ref, dial, event_id, every, external_id,
-    id, name, shape, step_instance,
+    account_ref, agent_role, any_placement_fields, body_ref, budget_bound, dial, event_id, every,
+    external_id, id, left_out, name, shape, step_instance,
 };
+use crate::event::budget::BudgetBound;
 use crate::event::{agent, placement, run, session};
 use crate::id::{
     AccountId, AgentId, ExternalId, LoopId, PersonId, ProjectId, RunId, SessionId, WorkspaceId,
@@ -226,7 +227,42 @@ pub fn session_reported() -> impl Strategy<Value = session::Reported> {
         )
 }
 
-/// The data of any `placement.decided`, which may break the rules of a placement.
+/// The limits of any decision: a budget that lowered the tier exactly where it was lowered, and none
+/// with a pin, and no account that was chosen among those that were left out.
+fn decided_limits(
+    chosen: &placement::Chosen,
+) -> impl Strategy<Value = placement::DecidedLimits> + use<> {
+    let count = if chosen.reason.downgraded_from.is_some() {
+        1..=2
+    } else {
+        0..=0
+    };
+    let account = chosen.account.clone();
+    let all = vec![placement::Unweighed::Account, placement::Unweighed::Runs];
+    (
+        proptest::collection::vec(budget_bound(), count),
+        proptest::collection::vec(left_out(), 0..=2),
+        proptest::option::of(budget_bound()),
+        every(),
+        proptest::sample::subsequence(all, 0..=2),
+    )
+        .prop_map(move |(lowered, left_out, lost, accounts, unweighed)| {
+            let without = |bound: BudgetBound| BudgetBound { pin: None, ..bound };
+            let passes = |one: &crate::event::budget::LeftOut| {
+                one.account.is_none() || one.account != account
+            };
+            placement::DecidedLimits {
+                lowered: lowered.into_iter().map(without).collect(),
+                left_out: left_out.into_iter().filter(passes).collect(),
+                lost,
+                accounts,
+                unweighed,
+            }
+        })
+}
+
+/// The data of any `placement.decided`, which may break the rules of a placement: now and then one
+/// with its limits.
 pub fn placement_decided() -> impl Strategy<Value = placement::Decided> {
     let chosen = any_placement_fields().prop_filter_map("a chosen placement", |fields| {
         let PlacementFields::Chosen {
@@ -253,6 +289,16 @@ pub fn placement_decided() -> impl Strategy<Value = placement::Decided> {
             reason,
         })
     });
-    (chosen, every())
-        .prop_map(|(placement, level)| placement::Decided::by_the_router(placement, level))
+    (chosen, every(), any::<bool>()).prop_flat_map(|(placement, level, limited)| {
+        let limits = if limited {
+            decided_limits(&placement).prop_map(Some).boxed()
+        } else {
+            Just(None).boxed()
+        };
+        let decided = placement::Decided::by_the_router(placement, level);
+        limits.prop_map(move |limits| match limits {
+            Some(limits) => decided.clone().within(limits),
+            None => decided.clone(),
+        })
+    })
 }

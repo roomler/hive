@@ -91,6 +91,26 @@ permission.reported /about EventId
 permission.reported /on(decided)/scope ExternalId label
 permission.reported /on(requested)/asked BodyRef label
 permission.mode_set /mode ExternalId label
+placement.decided /limits/left_out/#/account(fingerprint)/fingerprint AccountFingerprint label
+placement.decided /limits/left_out/#/account(listed)/account AccountId
+placement.decided /limits/left_out/#/why(budget)/bound/pin/project ProjectId
+placement.decided /limits/left_out/#/why(budget)/bound/pin/rule RuleName definition of a rule
+placement.decided /limits/left_out/#/why(budget)/bound/place(account)/account(fingerprint)/fingerprint AccountFingerprint label
+placement.decided /limits/left_out/#/why(budget)/bound/place(account)/account(listed)/account AccountId
+placement.decided /limits/left_out/#/why(budget)/bound/place(project)/project ProjectId
+placement.decided /limits/left_out/#/why(budget)/bound/place(run)/run RunId
+placement.decided /limits/lost/pin/project ProjectId
+placement.decided /limits/lost/pin/rule RuleName definition of a rule
+placement.decided /limits/lost/place(account)/account(fingerprint)/fingerprint AccountFingerprint label
+placement.decided /limits/lost/place(account)/account(listed)/account AccountId
+placement.decided /limits/lost/place(project)/project ProjectId
+placement.decided /limits/lost/place(run)/run RunId
+placement.decided /limits/lowered/#/pin/project ProjectId
+placement.decided /limits/lowered/#/pin/rule RuleName definition of a rule
+placement.decided /limits/lowered/#/place(account)/account(fingerprint)/fingerprint AccountFingerprint label
+placement.decided /limits/lowered/#/place(account)/account(listed)/account AccountId
+placement.decided /limits/lowered/#/place(project)/project ProjectId
+placement.decided /limits/lowered/#/place(run)/run RunId
 placement.decided /placement/account(fingerprint)/fingerprint AccountFingerprint label
 placement.decided /placement/account(listed)/account AccountId
 placement.decided /placement/effort DialSetting label

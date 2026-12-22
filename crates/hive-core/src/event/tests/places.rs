@@ -265,6 +265,33 @@ pub(in crate::event) const NAMED: &[(&str, &str, What)] = &[
         "/placement/account(fingerprint)/fingerprint",
         Label,
     ),
+    (
+        "placement.decided",
+        "/limits/left_out/#/account(fingerprint)/fingerprint",
+        Label,
+    ),
+    (
+        "placement.decided",
+        "/limits/left_out/#/why(budget)/bound/pin/rule",
+        RULE,
+    ),
+    (
+        "placement.decided",
+        "/limits/left_out/#/why(budget)/bound/place(account)/account(fingerprint)/fingerprint",
+        Label,
+    ),
+    ("placement.decided", "/limits/lost/pin/rule", RULE),
+    (
+        "placement.decided",
+        "/limits/lost/place(account)/account(fingerprint)/fingerprint",
+        Label,
+    ),
+    ("placement.decided", "/limits/lowered/#/pin/rule", RULE),
+    (
+        "placement.decided",
+        "/limits/lowered/#/place(account)/account(fingerprint)/fingerprint",
+        Label,
+    ),
     ("placement.decided", "/placement/harness", HARNESS),
     (
         "placement.decided",
