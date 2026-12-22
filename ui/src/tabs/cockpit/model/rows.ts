@@ -6,9 +6,8 @@
 // finds the row of a run, an agent, a session or an account and holds its figures to the API.
 //
 // What the panels of the first screen show and phase 1 cannot give stays off the page, each with
-// the block that brings it: the question of a needs-you item and what it blocks (B33), budgets
-// (B36), plans (B45), the progress of tasks (`tasks` is null in phase 1), the name of a workspace
-// (B43). An observed placement has no tier, and the row shows its model in the place of the tier.
+// the block that brings it: budgets (B36), plans (B45), the progress of tasks (`tasks` is null in
+// phase 1), the name of a workspace (B43). An observed placement has no tier, and the row shows its model in the place of the tier.
 
 import type { RunTone } from "../../../shell/words.ts";
 
@@ -24,17 +23,26 @@ export interface HeadRow {
   time: string;
 }
 
-/** One item of Needs you: a session that waits for the person. */
+/** One row of Needs you: an item of the inbox, where the installation serves it, or a session that
+ * waits for the person. */
 export interface NeedRow {
-  /** The session. */
+  /** The item, or the session of a row with no item. */
   id: string;
-  /** Its place in the list, from 1. */
-  number: number;
-  /** The agent, by its name, or the session's id where no loaded tree names it. */
+  /** The item of the inbox, or nothing for a session that no item names. */
+  item: string | null;
+  /** The session that waits, or nothing for an item of no session, such as a plan. */
+  session: string | null;
+  /** The number of the item, which `hive answer` takes, or the place in a list of sessions, from 1.
+   * Nothing for a session beside the items that none of them names. */
+  number: number | null;
+  /** The agent, by its name, or the session's id where no loaded tree names it, or `Hive` for an
+   * item that no agent asked. */
   agent: string;
-  /** The project path and the run: `shop-backend/export-214`. */
+  /** The project path and the run: `shop-backend/export-214`. The project alone for an item of no
+   * run, and nothing for one of no project. */
   run: string;
-  /** `waiting`, in a turn for a permission or an answer, or `idle for you`, its turn done. */
+  /** What waits. Of an item, its kind: `permission`, `question`. Of a session `waiting`, in a turn
+   * for a permission or an answer, or `idle for you`, its turn done. */
   what: string;
   /** How long it has waited: `12m`. */
   since: string;
@@ -42,6 +50,45 @@ export interface NeedRow {
   cache: string | null;
   /** What its next message costs once the cache is cold: `$4.10`. */
   coldStart: string | null;
+  /** What more an item says, each in a few words: `3 blocked`, `a late answer costs $4.10`, `put
+   * aside until 22:15`, `answered by the rule late-yes`. */
+  notes: string[];
+  /** The words of the item, or nothing for a session that no item names. */
+  said: SaidRow | null;
+  /** What Hive says of the words before the way to answer: that some are missing, that some were
+   * cut. A person who answers here has then not seen all of what the answer allows. */
+  unseen: string[];
+  /** Whether it cannot be answered here: no item names the session, or the item goes back by
+   * attaching to the terminal alone. */
+  elsewhere: boolean;
+}
+
+/** The words of an item. They come from an agent, and an answer to them may grant a permission, so
+ * what Hive says of them is never in one text with them: the number of an option, the mark of the
+ * recommended one and what became of the item are fields of their own, which the panel draws in
+ * elements of their own. Words that the server does not hold are `null`, and are said to be missing. */
+export interface SaidRow {
+  question: Text | null;
+  options: OptionRow[];
+  /** The answer in force, where it was given in words. */
+  answer: Text | null;
+}
+
+/** One text of an agent. */
+export interface Text {
+  words: string;
+  /** Whether the API cut it. The page says so outside the words, which could say it too. */
+  cut: boolean;
+}
+
+/** One option of an item. */
+export interface OptionRow {
+  /** Its place from 1, by which it is answered. It keeps it where its words are missing. */
+  number: number;
+  recommended: boolean;
+  text: Text | null;
+  /** What the agent does when it is chosen. */
+  then: Text | null;
 }
 
 /** One run, with the rows of its tree. */
@@ -194,7 +241,7 @@ export interface TodayCache {
 /** What a list of the API holds beyond what the page shows, where the API cut it (`next`): the
  * page says so, and leaves nothing out unsaid (B16, D20 and D22). */
 export interface More {
-  /** More sessions need the person than Needs you shows. */
+  /** More items or sessions need the person than Needs you shows. */
   needs: boolean;
   /** More runs are live than Runs shows. */
   live: boolean;
@@ -203,8 +250,35 @@ export interface More {
   ended: boolean;
 }
 
-/** What the foot of Needs you says where the API cut its list. */
+/** What the foot of Needs you says where the API cut the list of the sessions. */
 export const MORE_NEEDS = "More sessions need you than are shown here.";
+/** What the foot of Needs you says where the API cut the inbox. */
+export const MORE_ITEMS = "More needs you than is shown here.";
+/** What a row says that cannot be answered here. */
+export const ELSEWHERE = "cannot be answered here";
+/** What stands before the way to answer where the API cut the words of an item: its bound is 2048
+ * bytes for a text (`WORDS_MOST` of `hive-api`). Nobody allows a command whose end they were not
+ * shown. */
+export const PARTIAL = "Only the first 2048 bytes of a text of this item are shown here.";
+/** What stands under a text that the API cut, named by what it is: `the question`. */
+export const cutHere = (of: string): string => `Cut here: ${of} goes on after its first 2048 bytes.`;
+/** What stands under a text of which a part is out of sight in its box, and where the page could not
+ * measure whether one is. */
+export const GOES_ON = "Part of this text is out of sight: scroll in its box to the end.";
+export const MAY_GO_ON = "Part of this text may be out of sight: scroll in its box to the end.";
+/** What stands there where the server does not hold words of an item. */
+export const MISSING = "Words of this item are missing here.";
+/** What follows either: where the whole is read, for an item that a session asked, and for one that
+ * no session asked. */
+export const READ_IN_SESSION = "Read the whole where it was asked, in the session itself, before you answer.";
+export const READ_FIRST = "Do not answer before you have read the whole.";
+/** What stands in the place of the words that are missing. */
+export const NO_QUESTION = "what it asks is missing";
+export const NO_TEXT = "the words of this option are missing";
+export const NO_THEN = "what the agent then does is missing";
+/** What Needs you says where the read of the inbox failed: its rows are the sessions that wait, and
+ * an item of no session has none. */
+export const INBOX_UNREAD = "The inbox could not be read, so what waits may be missing here. Below are the sessions that wait. The tab asks again.";
 /** What the foot of Runs says where the API cut the list of live runs. */
 export const MORE_LIVE = "More runs are live than are shown here.";
 /** What the foot of Runs says where the API cut the list of the runs that ended since the start
@@ -230,6 +304,8 @@ export interface EndedSaid {
 export interface CockpitPage {
   head: HeadRow;
   needs: NeedRow[];
+  /** The read of the inbox failed: Needs you says so, and never that nothing needs the person. */
+  inboxUnread: boolean;
   runs: RunBlock[];
   /** How many runs are live and not quiet, of those that the page shows. */
   live: number;

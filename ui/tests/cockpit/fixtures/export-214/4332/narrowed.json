@@ -153,6 +153,84 @@
    }
   },
   {
+   "asked": "/v1/inbox?project=01b8ee4e-5040-7e6a-beb0-d601981bc18b",
+   "answer": {
+    "cursor": "m1-7900bf7d40b021f6.4332",
+    "at": "2030-01-04T22:14:00.000Z",
+    "narrowed": [
+     "01b8ee4e-5040-7e6a-beb0-d601981bc18b"
+    ],
+    "items": [
+     {
+      "item": "01b8eef3-1bc0-70d5-85e9-7d3ce5fec033",
+      "number": 1,
+      "kind": {
+       "kind": "question"
+      },
+      "question": "sha256:01b8eef31bc0747d9f0b0ba85a361edb01b8eef31bc0747d9f0b0ba85a361edb",
+      "options": [
+       {
+        "text": "sha256:01b8eef31bc071528bf5d6f388c9e96001b8eef31bc071528bf5d6f388c9e960",
+        "then": "sha256:01b8eef31bc07bbf8bb434a3b44e1cfc01b8eef31bc07bbf8bb434a3b44e1cfc"
+       },
+       {
+        "text": "sha256:01b8eef31bc07bcca8548713e2bb132b01b8eef31bc07bcca8548713e2bb132b",
+        "then": "sha256:01b8eef31bc07de7a2999b1afcc9d4c701b8eef31bc07de7a2999b1afcc9d4c7"
+       }
+      ],
+      "recommended": null,
+      "deadline": null,
+      "raised_at": "2030-01-04T22:02:00.000Z",
+      "project": "01b8ee4e-5040-7e6a-beb0-d601981bc18b",
+      "run": "01b8ee4e-5040-7ead-a39c-b96328600a86",
+      "agent": "01b8eec3-8040-726d-b856-2853f7bf9f5f",
+      "session": "01b8eec3-8040-74d5-907d-13a4b93e5f9f",
+      "state": "open",
+      "answer": null,
+      "aside_until": null,
+      "blocked": 1,
+      "cold_at": null,
+      "late_costs": null,
+      "unpriced": false,
+      "way": {
+       "kind": "session"
+      },
+      "rule_takes": null,
+      "said": {
+       "question": {
+        "text": "Which way shall the agent go?",
+        "cut": false
+       },
+       "options": [
+        {
+         "text": {
+          "text": "Option 1",
+          "cut": false
+         },
+         "then": {
+          "text": "The agent takes option 1.",
+          "cut": false
+         }
+        },
+        {
+         "text": {
+          "text": "Option 2",
+          "cut": false
+         },
+         "then": {
+          "text": "The agent takes option 2.",
+          "cut": false
+         }
+        }
+       ],
+       "answer": null
+      }
+     }
+    ],
+    "next": null
+   }
+  },
+  {
    "asked": "/v1/runs?project=01b8ee4e-5040-7e6a-beb0-d601981bc18b&ended=false",
    "answer": {
     "cursor": "m1-7900bf7d40b021f6.4332",

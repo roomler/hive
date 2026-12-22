@@ -103,7 +103,9 @@ export class Api {
 
   /** Sends a command of the person and gives what the daemon took, or throws `Refused`, as for
    * `409 command_conflict` and `422 command_refused`, or `Unreached`, where neither of two sends
-   * under one id brought an answer: the daemon may have taken the command all the same. */
+   * under one id brought an answer. The daemon may have taken the command all the same where the
+   * first send brought no answer, so after `Unreached`, and after a `Refused` of the second send,
+   * as `401` where the credential ended between the two. */
   async command<K extends Command>(id: K, values: Operations[K]["values"], ...[sent]: BodyOf<K>): Promise<Accepted> {
     const headers: Record<string, string> = { [COMMAND]: this.#newId() };
     const init: RequestInit = { method: "POST", headers };

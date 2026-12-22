@@ -113,7 +113,8 @@ test("a request that does not reach the daemon, or whose answer does not read, i
   await assert.rejects(api.get("installation.get"), Unreached);
 });
 
-/** The form of the id of a command, as the contract reads it (`COMMAND_PATTERN`). */
+/** The form of the id of a command: the contract's `COMMAND_PATTERN`, and the variant of a UUID, which
+ * the pattern leaves open. */
 const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 /** What the daemon answers to a command that it took. */
@@ -160,26 +161,29 @@ test("a conflict and a refusal of a command are Refused with their problem, and 
 
 test("a command whose answer did not come is sent once more under its id, and twice at most", async () => {
   /** What becomes of each send: no connection, an answer cut in its middle, or a 202. */
-  const sends = async (...ends: ("broke" | "cut" | "taken")[]): Promise<{ ids: (string | null)[]; came: unknown }> => {
-    const ids: (string | null)[] = [];
+  const sends = async (...ends: ("broke" | "cut" | "taken")[]): Promise<{ sent: Sent[]; came: unknown }> => {
+    const sent: Sent[] = [];
     const send: Send = async (target, init) => {
-      ids.push(idOf({ target, init }));
-      const end = ends[ids.length - 1];
+      sent.push({ target, init });
+      const end = ends[sent.length - 1];
       if (end === "broke") throw new TypeError("network");
       return end === "cut" ? new Response("{", { status: 202 }) : answer(202, TAKEN);
     };
-    const came = await new Api(send, { token: () => "t1" }).command("sessions.stop", { session: "s1" }).catch((caught: unknown) => caught);
-    return { ids, came };
+    const came = await new Api(send, { token: () => "t1" }).command("inbox.defer", { item: "i1" }, { until: "2030-01-04T11:00:00.000Z" }).catch((caught: unknown) => caught);
+    return { sent, came };
   };
   for (const first of ["broke", "cut"] as const) {
-    const { ids, came } = await sends(first, "taken");
+    const { sent, came } = await sends(first, "taken");
     assert.deepEqual(came, TAKEN, first);
-    assert.equal(ids.length, 2, first);
-    assert.equal(ids[0], ids[1], "the second send is the same command");
+    assert.equal(sent.length, 2, first);
+    const [one, again] = sent.map((each) => ({ id: idOf(each), method: each.init.method, target: each.target, body: each.init.body }));
+    assert.match(one!.id ?? "", ID);
+    assert.equal(one!.body, JSON.stringify({ until: "2030-01-04T11:00:00.000Z" }));
+    assert.deepEqual(again, one, "the second send is the same command, with its path and its body");
   }
-  const { ids, came } = await sends("broke", "broke", "taken");
+  const { sent, came } = await sends("broke", "broke", "taken");
   assert.ok(came instanceof Unreached);
-  assert.equal(ids.length, 2);
+  assert.equal(sent.length, 2);
 });
 
 test("the id of a command is a UUID of version 7 of its time and its random bytes", () => {

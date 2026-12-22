@@ -15,14 +15,23 @@ import type {
   CostKey,
   CostSum,
   CostTable,
+  InboxItemView,
   LimitView,
+  NeedsYouKind,
   RunTree,
   RunView,
   SessionView,
+  Words,
 } from "../../../api/generated.ts";
-import { accountName, agentState, cacheWords, countdown, head, money, percent, runState, since, span, timeOfDay } from "../../../shell/words.ts";
+import { accountName, agentState, cacheWords, countdown, dayOf, head, money, percent, runState, since, span, timeOfDay } from "../../../shell/words.ts";
 import { endedToday, holdsNothing, type Loaded } from "../load.ts";
 import {
+  MISSING,
+  PARTIAL,
+  READ_FIRST,
+  READ_IN_SESSION,
+  type SaidRow,
+  type Text,
   type AccountRow,
   type AgentRow,
   type CacheRow,
@@ -63,6 +72,7 @@ export function pageOf(loaded: Loaded, seen: Seen): CockpitPage {
   return {
     head: headOf(loaded, seen),
     needs: needsOf(loaded, seen),
+    inboxUnread: loaded.inbox.read === "failed",
     runs: runsOf(loaded, seen),
     live: loaded.live.items.filter((view) => !isQuiet(view, seen)).length,
     quiet: loaded.live.items.filter((view) => isQuiet(view, seen)).length,
@@ -76,7 +86,7 @@ export function pageOf(loaded: Loaded, seen: Seen): CockpitPage {
 }
 
 /** Whether nothing has run on the installation and no account is known (D49): the load holds no
- * narrowing, no live run, no run that ended today and no account, and the list of the runs that
+ * narrowing, no live run, no run that ended today, no account and no item of the inbox, and the list of the runs that
  * ended with no time, which the load asked then, holds none either. The runs of today alone say
  * nothing of the days before them. */
 export function nothingOf(loaded: Loaded): boolean {
@@ -88,7 +98,7 @@ export function nothingOf(loaded: Loaded): boolean {
  * holds, whenever they started. */
 export function moreOf(loaded: Loaded): More {
   return {
-    needs: loaded.needs.next != null,
+    needs: loaded.needs.next != null || (loaded.inbox.read === "whole" && loaded.inbox.page.next != null),
     live: loaded.live.next != null,
     ended: loaded.ended.next != null,
   };
@@ -144,23 +154,144 @@ export function headOf(loaded: Loaded, seen: Seen): HeadRow {
   };
 }
 
-/** Needs you, in the order of the API: newest first until the inbox (B33) orders it by what
- * waiting costs. */
+/** Needs you. Where the inbox was read: its items, in its order, by what waiting costs, and after
+ * them each session that waits and that no open item names, so no wait is lost and none stands twice.
+ * Else the sessions that wait, in the order of the API, newest first: numbered by their places where
+ * the inbox is not served, and with no number where it was not read, since the numbers are then
+ * those of items that the page does not hold. */
 export function needsOf(loaded: Loaded, seen: Seen): NeedRow[] {
-  return loaded.needs.items.map((session, at) => {
-    const agent = agentOf(loaded, session.run, session.session.agent);
-    const cache = session.cache ?? null;
-    return {
-      id: session.session.id,
-      number: at + 1,
-      agent: agent?.agent.name ?? session.session.id,
-      run: runPath(loaded, session.run, session.project),
-      what: session.state === "waiting" ? "waiting" : "idle for you",
-      since: since(Date.parse(session.since), seen.now),
-      cache: cache === null ? null : cacheWords(cache, seen.now, ""),
-      coldStart: cache === null ? null : money(cache.cold_start),
-    };
-  });
+  if (loaded.inbox.read !== "whole") {
+    const served = loaded.inbox.read === "failed";
+    return loaded.needs.items.map((session, at) => waitingOf(loaded, session, served ? null : at + 1, seen));
+  }
+  const { items, next } = loaded.inbox.page;
+  // An item that a rule took stands until the person may no longer overturn it, and its session may
+  // wait again meanwhile, so only an open item names a session.
+  const named = new Set(items.filter((item) => item.state === "open").map((item) => item.session));
+  const others = loaded.needs.items.filter((session) => !named.has(session.session.id));
+  return [
+    ...items.map((item) => itemOf(loaded, item, seen)),
+    // Past a cut of the inbox an item may name the session, so nothing is said of its answer.
+    ...others.map((session) => ({ ...waitingOf(loaded, session, null, seen), elsewhere: next == null })),
+  ];
+}
+
+/** A session that waits, as a row with no item. */
+function waitingOf(loaded: Loaded, session: SessionView, number: number | null, seen: Seen): NeedRow {
+  const cache = session.cache ?? null;
+  return {
+    id: session.session.id,
+    item: null,
+    session: session.session.id,
+    number,
+    agent: agentOf(loaded, session.run, session.session.agent)?.agent.name ?? session.session.id,
+    run: runPath(loaded, session.run, session.project),
+    what: session.state === "waiting" ? "waiting" : "idle for you",
+    since: since(Date.parse(session.since), seen.now),
+    cache: cache === null ? null : cacheWords(cache, seen.now, ""),
+    coldStart: cache === null ? null : money(cache.cold_start),
+    notes: [],
+    said: null,
+    unseen: [],
+    elsewhere: false,
+  };
+}
+
+/** The kind of an item in words, as the page of the inbox names it (`docs/concepts/needs-you.md`). A
+ * kind of a later revision says that it needs the person, and no more. */
+const KINDS: Record<NeedsYouKind["kind"], string> = {
+  permission: "permission",
+  question: "question",
+  plan: "plan",
+  gate: "gate",
+  done: "done, awaiting you",
+  limit: "limit",
+  budget: "budget",
+  failure: "failure",
+  review: "review",
+  secret: "secret",
+  firing: "firing",
+  handle: "handle",
+};
+
+/** An item of the inbox. */
+function itemOf(loaded: Loaded, item: InboxItemView, seen: Seen): NeedRow {
+  const run = item.run ?? null;
+  const agent = item.agent ?? null;
+  const name = run === null || agent === null ? undefined : agentOf(loaded, run, agent)?.agent.name;
+  const cold = item.cold_at == null ? null : (countdown(seen.now, Date.parse(item.cold_at)) ?? "cold");
+  const notes: string[] = [];
+  const aside = item.aside_until == null ? null : Date.parse(item.aside_until);
+  if (aside !== null && aside > seen.now) notes.push(`put aside until ${when(aside, seen)}`);
+  if (item.state === "taken" && item.answer?.by.kind === "rule") notes.push(`answered by the rule ${item.answer.by.rule}, and open to be overturned`);
+  if (item.rule_takes != null) {
+    const left = countdown(seen.now, Date.parse(item.rule_takes.at));
+    notes.push(`the rule ${item.rule_takes.rule} takes the recommendation ${left === null ? "now" : `in ${left}`}`);
+  }
+  if (item.deadline != null) {
+    const left = countdown(seen.now, Date.parse(item.deadline));
+    notes.push(left === null ? "past its deadline" : `expires in ${left}`);
+  }
+  if (item.blocked > 0) notes.push(`${item.blocked} blocked`);
+  if (item.late_costs != null) {
+    notes.push(`a late answer costs ${item.unpriced ? "at least " : ""}${money({ money: item.late_costs, unpriced: 0 })}`);
+  }
+  return {
+    id: item.item,
+    item: item.item,
+    session: item.session ?? null,
+    number: item.number,
+    agent: name ?? item.session ?? agent ?? "Hive",
+    run: run !== null && item.project != null ? runPath(loaded, run, item.project) : (run ?? (item.project == null ? "" : projectPath(loaded, item.project))),
+    what: KINDS[item.kind.kind] ?? "needs you",
+    since: since(Date.parse(item.raised_at), seen.now),
+    cache: cold,
+    coldStart: null,
+    notes,
+    said: saidOf(item),
+    unseen: unseenOf(item),
+    elsewhere: item.way.kind === "attach",
+  };
+}
+
+/** What a character of an agent's words may not do: act as a control character, turn the direction
+ * of the text around it, or stand unseen, as the fillers that are drawn as a blank do. */
+const UNSEEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u115f\u1160\u2800\u3164\uffa0]/gu;
+
+/** The text of `words` with every such character but a new line and a tab written as its escape, as
+ * `\u{1b}`, as the terminal writes it. */
+export function plain(words: Words): string {
+  return words.text.replace(/\r\n/g, "\n").replace(UNSEEN, (one) => (one === "\n" || one === "\t" ? one : `\\u{${one.codePointAt(0)!.toString(16)}}`));
+}
+
+/** The words of an item. An API that gives none leaves every one out, and the options keep their
+ * numbers, which are their places in the item. */
+function saidOf(item: InboxItemView): SaidRow {
+  const words = (one: Words | null | undefined): Text | null => (one == null ? null : { words: plain(one), cut: one.cut });
+  return {
+    question: words(item.said?.question),
+    options: item.options.map((_, place) => {
+      const option = item.said?.options[place];
+      return { number: place + 1, recommended: item.recommended === place, text: words(option?.text), then: words(option?.then) };
+    }),
+    answer: words(item.said?.answer),
+  };
+}
+
+/** What Hive says before the way to answer: that the question, or what an option says or does, is
+ * missing, or was cut by the API, and where the whole is read. */
+export function unseenOf(item: InboxItemView): string[] {
+  const texts = [item.said?.question, ...item.options.flatMap((_, place) => [item.said?.options[place]?.text, item.said?.options[place]?.then])];
+  const said: string[] = [];
+  if (texts.some((words) => words == null)) said.push(MISSING);
+  if (texts.some((words) => words?.cut === true)) said.push(PARTIAL);
+  if (said.length > 0) said.push(item.session == null ? READ_FIRST : READ_IN_SESSION);
+  return said;
+}
+
+/** A time to come: the time of day, with the day before it where it is another one. */
+function when(at: number, seen: Seen): string {
+  return dayOf(at, seen.zone) === dayOf(seen.now, seen.zone) ? timeOfDay(at, seen.zone) : head(at, seen.zone);
 }
 
 /** Whether an agent's time runs to now: it started, and it has not ended. */

@@ -76,6 +76,18 @@
    }
   },
   {
+   "asked": "/v1/inbox?project=01b90730-8d80-7056-9dfd-638744ca5ff7",
+   "answer": {
+    "cursor": "m1-bb731fe2f236a276.0",
+    "at": "2030-01-09T15:00:00.000Z",
+    "narrowed": [
+     "01b90730-8d80-7056-9dfd-638744ca5ff7"
+    ],
+    "items": [],
+    "next": null
+   }
+  },
+  {
    "asked": "/v1/runs?project=01b90730-8d80-7056-9dfd-638744ca5ff7&ended=false",
    "answer": {
     "cursor": "m1-bb731fe2f236a276.0",

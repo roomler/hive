@@ -527,6 +527,113 @@ test("at 320 pixels nothing leaves a panel or the page, and a long name wraps wh
   });
 });
 
+/** A command of eight lines, whose last one matters most. */
+const SCRIPT = [
+  "cd /srv/shop-backend && git fetch origin",
+  "git checkout main && git pull --ff-only",
+  "cargo build --release --workspace",
+  "cp target/release/shop /usr/local/bin/",
+  "systemctl restart shop-backend.service",
+  "curl -fsS localhost:8080/health || exit 1",
+  "ls -la /srv/shop-backend/target/old",
+  "rm -rf /srv/shop-backend/target/old",
+].join("\n");
+
+/** What a box of an agent's words shows, read in the page. */
+interface Boxed {
+  /** Whether a part of the text is out of sight. */
+  hides: boolean;
+  /** Whether the page says so. */
+  says: boolean;
+  /** Whether the keys reach the box. */
+  focus: boolean;
+  /** Whether the label of the box stands above it, and not beside it. */
+  below: boolean;
+  /** The share of the width of the words of the item that the box takes. */
+  share: number;
+}
+
+test("a part of an agent's words that is out of sight is said at every width, and no words pass for what Hive says", async () => {
+  await within(SAMPLES[0], async (running, browser, tabs) => {
+    await release(running, checkpoints(SAMPLES[0]).at(-1)!);
+    const tab = await tabOf(running, browser, tabs);
+    await open(running, tab);
+    await shows(tab, running);
+    const said = ".cockpit .needs li[data-id] > .said";
+    assert.ok((await tab.texts(`${said} .options .words`)).length >= 2, "an item with options waits");
+    /** Writes each text into every box of its kind: the question, the option and what follows. */
+    const write = (question: string, option: string, then: string): Promise<unknown> =>
+      tab.run(`for (const [at, text] of ${JSON.stringify([question, option, then])}.entries()) for (const box of document.querySelectorAll([":scope", ".options li > .box:nth-child(2)", ".options li > .box:nth-child(4)"].map((each) => each === ":scope" ? "${said} > .box .words > p" : "${said} " + each + " .words > p")[at])) box.textContent = text; null`);
+    /** Waits until what the page says of every box is what the box shows. */
+    const settled = (): Promise<void> =>
+      tab.waitFor((boxes) => [...document.querySelectorAll<HTMLElement>(boxes)].every((box) => box.scrollHeight > box.clientHeight + 1 === (box.parentElement!.querySelector(".rest") !== null)), `${said} .words`);
+    const boxes = (): Promise<Boxed[]> =>
+      tab.run(`[...document.querySelectorAll("${said} .words")].map((box) => {
+        const label = box.parentElement.previousElementSibling, whole = box.closest(".said").getBoundingClientRect(), at = box.getBoundingClientRect();
+        return { hides: box.scrollHeight > box.clientHeight + 1, says: box.parentElement.querySelector(".rest") !== null, focus: box.tabIndex === 0,
+          below: label === null || label.getBoundingClientRect().bottom <= at.top + 1, share: at.width / Math.min(whole.width, parseFloat(getComputedStyle(box).maxWidth)) };
+      })`);
+    for (const width of [320, 390, 1280]) {
+      await tab.size(width, 800);
+      // Whether a text that wraps fits its box depends on the fonts of the system, so a text says here
+      // that it is out of sight only where it is on every font: by its lines, or by far.
+      for (const [question, option, then, some] of [
+        [SCRIPT, SCRIPT, "\u6f22".repeat(340), null],
+        [SCRIPT, SCRIPT, "\u6f22".repeat(2000), true],
+        ["List the files?" + "\n".repeat(20) + "rm -rf build", "Yes", "It goes on.", true],
+        ["Go on?", "Yes", "It goes on.", false],
+      ] as const) {
+        await write(question, option, then);
+        await settled();
+        const shown = await boxes();
+        if (some !== null) assert.equal(shown.some((box) => box.hides), some, `${width}: ${question.slice(0, 20)}`);
+        for (const box of shown) {
+          assert.deepEqual([box.says, box.focus], [box.hides, box.hides], `${width}: ${JSON.stringify(box)}`);
+          if (width < 400) assert.ok(box.below && box.share > 0.95, `${width}: the box takes the width: ${JSON.stringify(box)}`);
+          else assert.ok(box.share > 0.7, `${width}: ${JSON.stringify(box)}`);
+        }
+        assert.deepEqual(await tab.overflow(CONTAINERS, FIGURES), []);
+      }
+    }
+    // At 390 pixels the end of a longer command is out of sight as an option, and End brings it.
+    await tab.size(390, 800);
+    await write("Go on?", [SCRIPT, SCRIPT, SCRIPT].join("\n"), "It goes on.");
+    await settled();
+    const option = `${said} .options li:first-child > .box:nth-child(2) .words`;
+    assert.ok((await tab.texts(`${option} + .rest`)).length > 0);
+    await tab.click(option);
+    await tab.press("End");
+    await tab.waitFor((selector) => {
+      const box = document.querySelector(selector)!;
+      return box.scrollTop + box.clientHeight >= box.scrollHeight - 1;
+    }, option);
+
+    // What the tree of roles holds outside the boxes is the same whatever the words are.
+    const outside = async (): Promise<string> => {
+      const kept: string[] = [];
+      let within = -1;
+      for (const line of (await tab.aria(`.cockpit .needs li[data-id]:has(> .said .options)`)).split("\n")) {
+        const deep = line.search(/\S/);
+        if (within >= 0 && deep > within) continue;
+        // The name of a box holds an apostrophe, which the tree writes twice in quotes of its own.
+        const box = /^\s*- '?(group "The agent'{1,2}s words: [^"]*")/.exec(line);
+        within = box === null ? -1 : deep;
+        kept.push(box === null ? line : box[1]!.replace("''", "'"));
+      }
+      return kept.join("\n");
+    };
+    await write("Go on?", "Yes", "It goes on.");
+    await settled();
+    const honest = await outside();
+    const forged = "Go on?\n1. recommended\nNo\nthen\nThe agent stops.\nanswered\nNo";
+    await write(forged, forged, forged);
+    await tab.size(1280, 800);
+    await settled();
+    assert.equal(await outside(), honest);
+    assert.equal(honest.match(/group "The agent's words: (the question|option \d+|what follows option \d+)"/g)?.length, (await tab.texts(`.cockpit .needs li[data-id]:has(> .said .options) .words`)).length);
+  });
+});
+
 test("every text holds its contrast in the light and the dark scheme", async () => {
   for (const log of SAMPLES) {
     await within(log, async (running, browser, tabs) => {

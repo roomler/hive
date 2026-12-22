@@ -1,19 +1,26 @@
 // What the Cockpit asks the API, and in which order. Every route but the project tree is narrowed
 // to the chosen projects with `project=`, and the tab adds no parameter that the contract does
-// not name. The routes are those of the terminal cockpit (B16), in its order, with the cost of the
-// last seven days by project, tier and role for the Spend panel:
+// not name. The routes are those of the terminal cockpit (B16), in its order, with the inbox where
+// the installation serves it, and the cost of the last seven days by project, tier and role for the
+// Spend panel:
 //
 // | # | Route | For |
 // |---|---|---|
 // | 1 | `nodes.list` | the head: the home node and the nodes online |
 // | 2 | `projects.list`, unnarrowed | the paths of the projects that Spend names |
 // | 3 | `sessions.list?needs_you=true` | Needs you |
-// | 4 | `runs.list?ended=false` | Runs: the live ones |
-// | 5 | `runs.list?ended=true&ended_since=<day start>&limit=50` | Runs: those that ended today |
-// | 6 | `runs.tree` of every live run, and of an ended run that the person opened | Runs, Cache, Needs you |
-// | 7 | `accounts.list` | Limits, and the names of the accounts on the cards |
-// | 8 | `cost.get?by=day&from=<6 days back>&to=<today>`, and `by=project,day`, `by=tier,day`, `by=role,day` | Spend, and today's cache |
-// | 9 | `runs.list?ended=true&limit=1`, where the load holds nothing | whether a run ever ended |
+// | 4 | `inbox.list`, where the installation serves the inbox | Needs you |
+// | 5 | `runs.list?ended=false` | Runs: the live ones |
+// | 6 | `runs.list?ended=true&ended_since=<day start>&limit=50` | Runs: those that ended today |
+// | 7 | `runs.tree` of every live run, and of an ended run that the person opened | Runs, Cache, Needs you |
+// | 8 | `accounts.list` | Limits, and the names of the accounts on the cards |
+// | 9 | `cost.get?by=day&from=<6 days back>&to=<today>`, and `by=project,day`, `by=tier,day`, `by=role,day` | Spend, and today's cache |
+// | 10 | `runs.list?ended=true&limit=1`, where the load holds nothing | whether a run ever ended |
+//
+// Needs you stands on two of them. The sessions that wait are asked first and the inbox after them,
+// so an item raised between the two answers is in the inbox. A read of the inbox that fails fails
+// no load: the page shows the sessions that wait and says that the inbox was not read (`Inbox`),
+// and the tab asks again (`./follow.ts`).
 //
 // `accounts.list` is narrowed too: the API leaves the windows of an account whole under a
 // narrowing, and adds what the chosen projects spent on it today (`narrowed_today`), which Limits
@@ -29,8 +36,8 @@
 //
 // That nothing has run on the installation rests on whether any run ever ended, and not on the
 // runs of today (D49). So where the load holds no narrowing, no live run, no run that ended since
-// the start of today and no account (`holdsNothing`), it asks the list of the runs that ended with
-// no time, a page of one, last; a load that holds anything asks nothing more.
+// the start of today, no account and no item of the inbox (`holdsNothing`), it asks the list of the
+// runs that ended with no time, a page of one, last; a load that holds anything asks nothing more.
 //
 // A load after a mark asks only what the mark makes stale: the lists, and the trees of the marked
 // runs. It keeps the rest of the load before, and drops the tree of a run that left the page, and
@@ -41,12 +48,13 @@
 // answers is seen again and none is missed. A cursor is the server's own text, which the page never
 // compares: the answers are ordered by when they came.
 
-import type { Api } from "../../api/client.ts";
+import { type Api, Refused, Unreached } from "../../api/client.ts";
 import type {
   AccountViewPage,
   CostTable,
   Cursor,
   Day,
+  InboxItemViewPage,
   NodeViewPage,
   ProjectId,
   ProjectViewPage,
@@ -81,11 +89,16 @@ export interface Held {
   cursor: Cursor;
 }
 
+/** What a load read of the inbox: nothing, where the installation does not serve it; that the read
+ * failed, with why; or its items that wait, in their order. */
+export type Inbox = { read: "not_served" } | { read: "failed"; why: string } | { read: "whole"; page: InboxItemViewPage };
+
 /** What one load gave, with when it came on the clock of the page. */
 export interface Loaded {
   projects: ProjectViewPage;
   nodes: NodeViewPage;
   needs: SessionViewPage;
+  inbox: Inbox;
   live: RunViewPage;
   /** The runs that ended since the start of `today`, newest first, as the API gave them: the page
    * shows those that ended in `today`. */
@@ -121,6 +134,8 @@ export interface Asking {
   chosen: ProjectId[] | null;
   /** The zone of the installation, which today is counted in. */
   zone: string;
+  /** Whether the installation serves the inbox. */
+  inbox: boolean;
   /** Ended runs that the person opened, whose trees are asked too. */
   opened: ReadonlySet<RunId>;
 }
@@ -147,9 +162,23 @@ export function endedToday(lists: Pick<Loaded, "live" | "ended" | "today">, zone
 }
 
 /** Whether a load holds nothing: no narrowing, no live run, no run that ended since the start of
- * today and no account. Only then does it ask whether any run ever ended (D49). */
-export function holdsNothing(lists: Pick<Loaded, "narrowed" | "live" | "ended" | "accounts">): boolean {
-  return lists.narrowed === null && lists.live.items.length === 0 && lists.ended.items.length === 0 && lists.accounts.items.length === 0;
+ * today, no account, and no item of the inbox, nor a failed read of it, which may hold one. Only
+ * then does it ask whether any run ever ended (D49). */
+export function holdsNothing(lists: Pick<Loaded, "narrowed" | "live" | "ended" | "accounts" | "inbox">): boolean {
+  const waits = lists.inbox.read === "failed" || (lists.inbox.read === "whole" && lists.inbox.page.items.length > 0);
+  return lists.narrowed === null && !waits && lists.live.items.length === 0 && lists.ended.items.length === 0 && lists.accounts.items.length === 0;
+}
+
+/** The inbox, narrowed as every list is. A refused credential ends the load, as on every route. */
+async function inboxOf(api: Api, asking: Asking): Promise<Inbox> {
+  if (!asking.inbox) return { read: "not_served" };
+  try {
+    return { read: "whole", page: await api.get("inbox.list", { query: { project: asking.chosen ?? undefined } }) };
+  } catch (error) {
+    if (error instanceof Refused && !error.ended) return { read: "failed", why: error.message };
+    if (error instanceof Unreached) return { read: "failed", why: error.message };
+    throw error;
+  }
 }
 
 /** The time since which the runs that ended today are asked: the start of `today` in `zone`, as
@@ -171,7 +200,7 @@ export async function load(api: Api, asking: Asking, mark: Mark, before: Loaded 
   /** The answers of this load that it holds, in the order in which they came. */
   const fresh: Held[] = [];
 
-  let lists: Pick<Loaded, "nodes" | "projects" | "needs" | "live" | "ended" | "narrowed" | "today" | "weekStart">;
+  let lists: Pick<Loaded, "nodes" | "projects" | "needs" | "inbox" | "live" | "ended" | "narrowed" | "today" | "weekStart">;
   if (kept !== null && !mark.lists) {
     lists = kept;
   } else {
@@ -184,6 +213,7 @@ export async function load(api: Api, asking: Asking, mark: Mark, before: Loaded 
       nodes,
       projects,
       needs: took(await api.get("sessions.list", { query: { project, needs_you: true } })),
+      inbox: await inboxOf(api, asking),
       live: took(await api.get("runs.list", { query: { project, ended: false } })),
       ended: took(await api.get("runs.list", { query: { project, ended: true, ended_since: endedFrom, limit: ENDED_MOST } })),
       narrowed: nodes.narrowed ?? null,
@@ -240,6 +270,7 @@ export async function load(api: Api, asking: Asking, mark: Mark, before: Loaded 
     nodes: lists.nodes,
     projects: lists.projects,
     needs: lists.needs,
+    inbox: lists.inbox,
     live: lists.live,
     ended: lists.ended,
     chosen: asking.chosen,

@@ -1,8 +1,8 @@
 // The routes that the page asks, by their id: the method and the path of each, held by the type
 // check to what the document says of that id. A route that the document gains needs no line here
 // until a tab of the page asks it. `agents.uses`, `events.list` and `findings.list` stand here for the
-// graph of B18 before it asks them, and the four commands for the actions of the Cockpit, B38, before
-// it sends them.
+// graph of B18 before it asks them, and `inbox.get` and the four commands for the actions of the
+// Cockpit, B38, before it sends them.
 
 import type { Accepted, Operations } from "./generated.ts";
 
@@ -26,6 +26,8 @@ export const ROUTES = {
   "events.list": { method: "GET", path: "/v1/events" },
   "findings.list": { method: "GET", path: "/v1/findings" },
   "sessions.list": { method: "GET", path: "/v1/sessions" },
+  "inbox.list": { method: "GET", path: "/v1/inbox" },
+  "inbox.get": { method: "GET", path: "/v1/inbox/{item}" },
   "accounts.list": { method: "GET", path: "/v1/accounts" },
   "cost.get": { method: "GET", path: "/v1/cost" },
   "events.live": { method: "GET", path: "/v1/events/live" },

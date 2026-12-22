@@ -28,7 +28,7 @@ async function loaded(log: string, after: number, narrowed = false, opened = tru
   const runs = new Set(opened ? (ended?.items ?? []).map((view) => view.run.id) : []);
   return load(
     new Api(replay(recorded, narrowed), { token: () => "a-credential-of-the-test" }),
-    { chosen: narrowed ? chosen(log, after) : null, zone: ZONE, opened: runs },
+    { chosen: narrowed ? chosen(log, after) : null, zone: ZONE, inbox: true, opened: runs },
     all(),
     null,
     () => 0,
@@ -60,14 +60,27 @@ test("export-214 at its last checkpoint: every panel shows the figures of the an
   assert.deepEqual(page.head, { node: "laptop", online: "1 node online", projects: "projects: all", time: "Fri 4 Jan  22:14" });
   assert.deepEqual(page.needs, [
     {
-      id: "01b8eec3-8040-74d5-907d-13a4b93e5f9f",
+      id: "01b8eef3-1bc0-70d5-85e9-7d3ce5fec033",
+      item: "01b8eef3-1bc0-70d5-85e9-7d3ce5fec033",
+      session: "01b8eec3-8040-74d5-907d-13a4b93e5f9f",
       number: 1,
       agent: "reviewer",
       run: "shop-backend/export-214",
-      what: "waiting",
+      what: "question",
       since: "12m",
       cache: null,
       coldStart: null,
+      notes: ["1 blocked"],
+      said: {
+        question: { words: "Which way shall the agent go?", cut: false },
+        options: [
+          { number: 1, recommended: false, text: { words: "Option 1", cut: false }, then: { words: "The agent takes option 1.", cut: false } },
+          { number: 2, recommended: false, text: { words: "Option 2", cut: false }, then: { words: "The agent takes option 2.", cut: false } },
+        ],
+        answer: null,
+      },
+      unseen: [],
+      elsewhere: false,
     },
   ]);
   const [run] = page.runs;
@@ -251,7 +264,7 @@ test("the runs that ended today are asked since the start of the day, so a run t
     return run(`yesterday-${n + 1}`, started, started + 5 * MINUTE);
   });
   const asked: string[] = [];
-  const whole = await load(endedOver([nightly, long, ...before], asked), { chosen: null, zone: ZONE, opened: new Set() }, all(), null, () => 0);
+  const whole = await load(endedOver([nightly, long, ...before], asked), { chosen: null, zone: ZONE, inbox: true, opened: new Set() }, all(), null, () => 0);
   assert.ok(asked.includes("/v1/runs?ended=true&ended_since=2030-01-08T00%3A00%3A00.000Z&limit=50"), asked.join("\n"));
   const page = pageOf(whole, at(whole));
   assert.deepEqual(
@@ -269,7 +282,7 @@ test("the runs that ended today are asked since the start of the day, so a run t
     const started = Date.parse("2030-01-08T00:00:00.000Z") + n * MINUTE;
     return run(`today-${n + 1}`, started, started + MINUTE);
   });
-  const cut = await load(endedOver(today, []), { chosen: null, zone: ZONE, opened: new Set() }, all(), null, () => 0);
+  const cut = await load(endedOver(today, []), { chosen: null, zone: ZONE, inbox: true, opened: new Set() }, all(), null, () => 0);
   const cutPage = pageOf(cut, at(cut));
   assert.equal(cutPage.runs.length, ENDED_MOST);
   assert.equal(cutPage.more.ended, true);
@@ -282,7 +295,7 @@ test("that nothing has run rests on whether any run ever ended, and not on the r
   // The answers of nightly-import after 127 at 09:00 of the next day: no run is live, none ended
   // that day, no account is known, and the run of the log ended at 02:04 of the day before.
   const asked: string[] = [];
-  const nextDay = await load(endedOver([nightly], asked, "2030-01-09T09:00:00.000Z"), { chosen: null, zone: ZONE, opened: new Set() }, all(), null, () => 0);
+  const nextDay = await load(endedOver([nightly], asked, "2030-01-09T09:00:00.000Z"), { chosen: null, zone: ZONE, inbox: true, opened: new Set() }, all(), null, () => 0);
   const page = pageOf(nextDay, at(nextDay));
   assert.equal(page.nothing, false, "a run ended on the day before, so the page shows its panels and no sentence in their place");
   assert.deepEqual(page.runs, []);
@@ -297,11 +310,11 @@ test("that nothing has run rests on whether any run ever ended, and not on the r
   assert.ok(asked.includes("/v1/cost?by=day&from=2030-01-03&to=2030-01-09"), asked.join("\n"));
   assert.equal(asked.at(-1), "/v1/runs?ended=true&limit=1", asked.join("\n"));
   // Where no run ever ended either, that page is empty too, and the page says its one sentence.
-  const never = await load(endedOver([], [], "2030-01-09T09:00:00.000Z"), { chosen: null, zone: ZONE, opened: new Set() }, all(), null, () => 0);
+  const never = await load(endedOver([], [], "2030-01-09T09:00:00.000Z"), { chosen: null, zone: ZONE, inbox: true, opened: new Set() }, all(), null, () => 0);
   assert.equal(pageOf(never, at(never)).nothing, true);
   // On the day of the run, the load holds it and asks nothing more.
   const sameDay: string[] = [];
-  const today = await load(endedOver([nightly], sameDay), { chosen: null, zone: ZONE, opened: new Set() }, all(), null, () => 0);
+  const today = await load(endedOver([nightly], sameDay), { chosen: null, zone: ZONE, inbox: true, opened: new Set() }, all(), null, () => 0);
   assert.equal(pageOf(today, at(today)).nothing, false);
   assert.ok(!sameDay.includes("/v1/runs?ended=true&limit=1"), sameDay.join("\n"));
 });
@@ -491,6 +504,7 @@ test("a card says nothing of a cache where its session has no clock of one (B16,
   sessions[developer] = cached(sessions[developer]!, false, "2030-01-04T22:01:00.000Z", 300_000);
   sessions[reviewer] = cached(sessions[reviewer]!, true, "2030-01-04T22:23:00.000Z", 300_000);
   load.needs.items[0] = cached(load.needs.items[0]!, true, "2030-01-04T22:23:00.000Z", 300_000);
+  load.inbox = { read: "not_served" };
   const page = pageOf(load, at(load));
   assert.deepEqual(
     page.runs[0]?.agents?.map((agent) => [agent.name, agent.cache]),
@@ -516,8 +530,9 @@ test("a card says nothing of a cache where its session has no clock of one (B16,
   assert.equal(later.needs[0]?.cache, "cold");
 });
 
-test("needs you keeps the order of the API, numbered from 1, and says a turn done for the person apart (D11)", async () => {
+test("the sessions that wait keep the order of the API, numbered from 1 where no inbox is served, and a turn done for the person is said apart (D11)", async () => {
   const load = structuredClone(await loaded("export-214", 4332));
+  load.inbox = { read: "not_served" };
   const [waiting] = load.needs.items;
   const idle: SessionView = { ...waiting!, session: { ...waiting!.session, id: "a-session-done-for-you" }, state: "idle", idle_for: "person", since: "2030-01-04T22:13:00.000Z" };
   load.needs.items = [idle, waiting!];

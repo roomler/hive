@@ -54,7 +54,7 @@ async function loaded(log: string, after: number, narrowed: boolean, opened = tr
     | undefined;
   return load(
     new Api(replay(recorded, narrowed), { token: () => "a-credential-of-the-test" }),
-    { chosen: narrowed ? chosen(log, after) : null, zone: ZONE, opened: new Set(opened ? (ended?.items ?? []).map((view) => view.run.id) : []) },
+    { chosen: narrowed ? chosen(log, after) : null, zone: ZONE, inbox: true, opened: new Set(opened ? (ended?.items ?? []).map((view) => view.run.id) : []) },
     all(),
     null,
     () => 0,

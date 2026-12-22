@@ -138,6 +138,18 @@
    }
   },
   {
+   "asked": "/v1/inbox?project=01b9061d-e500-701e-a78f-aa015dc5616f",
+   "answer": {
+    "cursor": "m1-d933a0f14d53638e.14",
+    "at": "2030-01-09T10:10:00.000Z",
+    "narrowed": [
+     "01b9061d-e500-701e-a78f-aa015dc5616f"
+    ],
+    "items": [],
+    "next": null
+   }
+  },
+  {
    "asked": "/v1/runs?project=01b9061d-e500-701e-a78f-aa015dc5616f&ended=false",
    "answer": {
     "cursor": "m1-d933a0f14d53638e.14",

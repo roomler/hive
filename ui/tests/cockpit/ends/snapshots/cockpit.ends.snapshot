@@ -514,7 +514,7 @@ ep-7 after 8217
   - region "Needs you (1)":
     - heading "Needs you (1)" [level=2]
     - list:
-      - listitem: coordinator media/ep-7 idle for you 10m
+      - listitem: coordinator media/ep-7 idle for you 10m cannot be answered here
   - region "Runs (1 live)":
     - heading "Runs (1 live)" [level=2]
     - article:
@@ -3567,9 +3567,28 @@ ep-8-plan after 6
 - main:
   - heading "Cockpit" [level=1]
   - paragraph: "laptop 0 nodes online projects: all Wed 9 Jan 15:09"
-  - region "Needs you (0)":
-    - heading "Needs you (0)" [level=2]
-    - paragraph: Nothing needs you.
+  - region "Needs you (1)":
+    - heading "Needs you (1)" [level=2]
+    - list:
+      - listitem:
+        - text: Hive media/ep-8 plan 9m
+        - 'group "The agent''s words: the question"':
+          - paragraph: Shall the plan start?
+        - list:
+          - listitem:
+            - paragraph: 1. recommended
+            - 'group "The agent''s words: option 1"':
+              - paragraph: Option 1
+            - paragraph: then
+            - 'group "The agent''s words: what follows option 1"':
+              - paragraph: The agent takes option 1.
+          - listitem:
+            - paragraph: "2."
+            - 'group "The agent''s words: option 2"':
+              - paragraph: Option 2
+            - paragraph: then
+            - 'group "The agent''s words: what follows option 2"':
+              - paragraph: The agent takes option 2.
   - region "Runs (1 live)":
     - heading "Runs (1 live)" [level=2]
     - article:
@@ -4420,7 +4439,25 @@ export-214 after 3820
   - region "Needs you (1)":
     - heading "Needs you (1)" [level=2]
     - list:
-      - listitem: reviewer shop-backend/export-214 waiting <1m
+      - listitem:
+        - text: reviewer shop-backend/export-214 question <1m 1 blocked
+        - 'group "The agent''s words: the question"':
+          - paragraph: Which way shall the agent go?
+        - list:
+          - listitem:
+            - paragraph: "1."
+            - 'group "The agent''s words: option 1"':
+              - paragraph: Option 1
+            - paragraph: then
+            - 'group "The agent''s words: what follows option 1"':
+              - paragraph: The agent takes option 1.
+          - listitem:
+            - paragraph: "2."
+            - 'group "The agent''s words: option 2"':
+              - paragraph: Option 2
+            - paragraph: then
+            - 'group "The agent''s words: what follows option 2"':
+              - paragraph: The agent takes option 2.
   - region "Runs (1 live)":
     - heading "Runs (1 live)" [level=2]
     - article:
@@ -4588,7 +4625,25 @@ export-214 after 4332
   - region "Needs you (1)":
     - heading "Needs you (1)" [level=2]
     - list:
-      - listitem: reviewer shop-backend/export-214 waiting 12m
+      - listitem:
+        - text: reviewer shop-backend/export-214 question 12m 1 blocked
+        - 'group "The agent''s words: the question"':
+          - paragraph: Which way shall the agent go?
+        - list:
+          - listitem:
+            - paragraph: "1."
+            - 'group "The agent''s words: option 1"':
+              - paragraph: Option 1
+            - paragraph: then
+            - 'group "The agent''s words: what follows option 1"':
+              - paragraph: The agent takes option 1.
+          - listitem:
+            - paragraph: "2."
+            - 'group "The agent''s words: option 2"':
+              - paragraph: Option 2
+            - paragraph: then
+            - 'group "The agent''s words: what follows option 2"':
+              - paragraph: The agent takes option 2.
   - region "Runs (1 live)":
     - heading "Runs (1 live)" [level=2]
     - article:

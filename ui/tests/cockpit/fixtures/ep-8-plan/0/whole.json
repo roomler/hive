@@ -70,6 +70,16 @@
    }
   },
   {
+   "asked": "/v1/inbox",
+   "answer": {
+    "cursor": "m1-bb731fe2f236a276.0",
+    "at": "2030-01-09T15:00:00.000Z",
+    "narrowed": null,
+    "items": [],
+    "next": null
+   }
+  },
+  {
    "asked": "/v1/runs?ended=false",
    "answer": {
     "cursor": "m1-bb731fe2f236a276.0",

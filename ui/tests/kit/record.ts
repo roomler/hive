@@ -346,7 +346,7 @@ async function record(mock: Mock, log: string, after: number, narrowed: boolean)
   if (project === undefined) throw new Error(`${log} at ${after} has no project`);
   const chosen = narrowed ? [project] : null;
   const opened = new Set(ended.items.map((view) => view.run.id));
-  await load(api, { chosen, zone: installation.zone, opened }, all(), null, () => 0);
+  await load(api, { chosen, zone: installation.zone, inbox: installation.serves.includes("inbox"), opened }, all(), null, () => 0);
   return { log, after, chosen, answers };
 }
 

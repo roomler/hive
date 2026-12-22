@@ -132,6 +132,16 @@
    }
   },
   {
+   "asked": "/v1/inbox",
+   "answer": {
+    "cursor": "m1-d933a0f14d53638e.14",
+    "at": "2030-01-09T10:10:00.000Z",
+    "narrowed": null,
+    "items": [],
+    "next": null
+   }
+  },
+  {
    "asked": "/v1/runs?ended=false",
    "answer": {
     "cursor": "m1-d933a0f14d53638e.14",

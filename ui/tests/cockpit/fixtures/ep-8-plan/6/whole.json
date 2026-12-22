@@ -70,6 +70,82 @@
    }
   },
   {
+   "asked": "/v1/inbox",
+   "answer": {
+    "cursor": "m1-bb731fe2f236a276.6",
+    "at": "2030-01-09T15:09:00.000Z",
+    "narrowed": null,
+    "items": [
+     {
+      "item": "01b90730-8d80-7ad9-8c94-e22ec8479e4b",
+      "number": 1,
+      "kind": {
+       "kind": "plan"
+      },
+      "question": "sha256:01b907308d807f4ca208588f907b409801b907308d807f4ca208588f907b4098",
+      "options": [
+       {
+        "text": "sha256:01b907308d807920801d200f89c0691c01b907308d807920801d200f89c0691c",
+        "then": "sha256:01b907308d8070a08e433be01df4591101b907308d8070a08e433be01df45911"
+       },
+       {
+        "text": "sha256:01b907308d8077dda253fbfa84de446e01b907308d8077dda253fbfa84de446e",
+        "then": "sha256:01b907308d80781e87eb34c1d6b6c98701b907308d80781e87eb34c1d6b6c987"
+       }
+      ],
+      "recommended": 0,
+      "deadline": null,
+      "raised_at": "2030-01-09T15:00:00.000Z",
+      "project": "01b90730-8d80-7056-9dfd-638744ca5ff7",
+      "run": "01b90730-8d80-7442-b394-edb5d62b5b5f",
+      "agent": null,
+      "session": null,
+      "state": "open",
+      "answer": null,
+      "aside_until": null,
+      "blocked": 0,
+      "cold_at": null,
+      "late_costs": null,
+      "unpriced": false,
+      "way": {
+       "kind": "hive"
+      },
+      "rule_takes": null,
+      "said": {
+       "question": {
+        "text": "Shall the plan start?",
+        "cut": false
+       },
+       "options": [
+        {
+         "text": {
+          "text": "Option 1",
+          "cut": false
+         },
+         "then": {
+          "text": "The agent takes option 1.",
+          "cut": false
+         }
+        },
+        {
+         "text": {
+          "text": "Option 2",
+          "cut": false
+         },
+         "then": {
+          "text": "The agent takes option 2.",
+          "cut": false
+         }
+        }
+       ],
+       "answer": null
+      }
+     }
+    ],
+    "next": null
+   }
+  },
+  {
    "asked": "/v1/runs?ended=false",
    "answer": {
     "cursor": "m1-bb731fe2f236a276.6",
