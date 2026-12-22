@@ -1063,11 +1063,12 @@ fn a_command_without_its_store_names_what_the_store_keeps_and_both_ways_on() {
     );
     assert_eq!(ran(&filed, 1).0, Code::Done);
     let new_in_the_file = ["add", "vault:acme/new", "--backend", "file", "--everywhere"];
-    let commands: [&[&str]; 4] = [
+    let commands: [&[&str]; 5] = [
         &["check"],
         &["add", "vault:acme/new", "--everywhere"],
         &new_in_the_file,
         &["rotated", "vault:acme/filed"],
+        &["rotated", "vault:acme/kept"],
     ];
 
     for (stores, why, back, steps) in [
@@ -1095,7 +1096,7 @@ fn a_command_without_its_store_names_what_the_store_keeps_and_both_ways_on() {
                 "{words:?} names no way on: {errors}"
             );
             assert!(
-                errors.contains("the store of the system keeps vault:acme/kept:")
+                errors.contains("the store of the system, which keeps vault:acme/kept:")
                     && !errors.contains("acme/filed"),
                 "{words:?} names another handle than the one that the store keeps: {errors}"
             );
@@ -1107,18 +1108,35 @@ fn a_command_without_its_store_names_what_the_store_keeps_and_both_ways_on() {
 
     // The way out of a store that is gone, as the words give it.
     test.store.set(Stores::NamedNone);
-    ran(&["remove", "vault:acme/kept"], 2);
+    let (code, output, errors) = ran(&["remove", "vault:acme/kept"], 2);
+    assert_eq!(code, Code::Done, "a step of the way out fails: {errors}");
+    assert!(
+        errors.is_empty()
+            && output.starts_with(
+                "Removed vault:acme/kept. Nothing removed the value from the store of the system"
+            )
+            && output.contains("remove the entry hive/")
+            && !output.contains("left its store")
+            && !output.contains("the matcher"),
+        "{output}"
+    );
     test.store.set(Stores::Away);
     let (code, _, errors) = ran(&["check"], 2);
     assert_eq!(code, Code::Failed, "{errors}");
     assert!(
-        errors.contains("so the store of the system may hold it")
+        errors.contains("the key of the matcher may be in the store of the system: ")
             && errors.contains(
                 "write system = \"none\" to vault.toml of the home, then run hive secrets check"
             ),
         "{errors}"
     );
     test.store.set(Stores::NamedNone);
+    let (code, _, errors) = ran(&["add", "vault:acme/kept", "--everywhere"], 0);
+    assert_eq!(code, Code::Failed, "{errors}");
+    assert!(
+        errors.contains("is gone for good, run hive secrets check") && !errors.contains("missing"),
+        "an add names another way on than the check: {errors}"
+    );
     for (words, n) in [
         (&["check"][..], 2),
         (&["add", "vault:acme/kept", "--everywhere"][..], 0),
@@ -1128,6 +1146,36 @@ fn a_command_without_its_store_names_what_the_store_keeps_and_both_ways_on() {
         assert_eq!(code, Code::Done, "{words:?}: {output}{errors}");
     }
     test.joined.no_value_anywhere(&[("what is said", &said)]);
+}
+
+/// A removal whose store does not remove the entry says so in the words that fit it: the change is
+/// done, the value is not said to have left its store, and the entry that stays is named. It ends
+/// with 1, as the person has that entry to remove.
+#[test]
+fn a_removal_whose_store_keeps_the_entry_does_not_say_that_the_value_left() {
+    for (word, stores, why) in [
+        ("secrets-stays", Stores::RemovesNothing, "removes nothing"),
+        ("secrets-stays-away", Stores::Away, "no session bus answers"),
+    ] {
+        let test = Test::new(word, Does::Hub);
+        let (code, _, errors) =
+            test.run(&["add", "vault:acme/kept", "--everywhere"], &test.value(0));
+        assert_eq!(code, Code::Done, "{errors}");
+        test.store.set(stores);
+        let (code, output, errors) = test.run(&["remove", "vault:acme/kept"], b"");
+        let output = String::from_utf8(output).unwrap();
+        assert_eq!(code, Code::Failed, "{stores:?}: {output}{errors}");
+        assert!(
+            output.starts_with("Removed vault:acme/kept.") && !output.contains("left its store"),
+            "{stores:?}: {output}"
+        );
+        assert!(
+            errors.contains("the store did not remove the entry hive/")
+                && errors.contains(why)
+                && errors.contains("store's own tool"),
+            "{stores:?}: {errors}"
+        );
+    }
 }
 
 #[test]

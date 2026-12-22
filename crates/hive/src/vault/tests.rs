@@ -23,7 +23,7 @@ use hive_testkit::runner::home::Home as TestHome;
 use hive_vault::backends::{Backend, BackendError, MOST, Secret};
 use hive_vault::folder::Files;
 use hive_vault::handles::EntryName;
-use hive_vault::vault::{Add, Vault};
+use hive_vault::vault::{Add, Vault, VaultError};
 
 use super::files::HomeFiles;
 use super::serve::{Held, Opened};
@@ -586,6 +586,38 @@ fn a_home_that_names_no_store_says_that_the_node_has_none() {
     assert_eq!(
         answer(super::By::Book),
         Some(BackendError::Unavailable(super::READS_NONE.to_owned()))
+    );
+}
+
+/// A store that is away keeps as many values as the person gave it: the words name eight of their
+/// handles and count the rest.
+#[test]
+fn the_words_of_a_store_that_is_away_name_eight_handles_and_count_the_rest() {
+    let said_of = |handles: usize| {
+        super::said(&VaultError::Away {
+            why: BackendError::Unavailable("no session bus answers".to_owned()),
+            kept: (1..=handles)
+                .map(|n| handle(&format!("acme/kept-{n:02}")))
+                .collect(),
+        })
+    };
+    let eight = (1..=8)
+        .map(|n| format!("vault:acme/kept-{n:02}"))
+        .collect::<Vec<String>>()
+        .join(", ");
+    for (handles, names) in [
+        (1, "which keeps vault:acme/kept-01: ".to_owned()),
+        (8, format!("which keeps {eight}: ")),
+        (9, format!("which keeps {eight}, 1 more: ")),
+        (20, format!("which keeps {eight}, 12 more: ")),
+    ] {
+        let said = said_of(handles);
+        assert!(said.contains(&names), "{handles} handles: {said}");
+    }
+    let said = said_of(0);
+    assert!(
+        said.contains("may be in the store of the system: run this") && !said.contains("remove"),
+        "{said}"
     );
 }
 

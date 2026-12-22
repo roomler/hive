@@ -190,20 +190,20 @@ fn store_of(home: &Path, by: By) -> Result<Result<Box<dyn Backend>, BackendError
 /// The most handles that the words of [`away`] name.
 const NAMED: usize = 8;
 
-/// The words of a key of the matcher that a store which does not answer, `why`, may hold: what is
-/// kept there, the values of `kept`, and the two ways on, the store reached again or given up. A
-/// handle is no secret, and no value is in them.
+/// The words of a store that does not answer, `why`, to a command that needs it: what may be out of
+/// reach there, the key of the matcher and the values of `kept`, and the two ways on, the store
+/// reached again or given up. A handle is no secret, and no value is in them.
 fn away(why: &BackendError, kept: &[Handle]) -> String {
     let none = matches!(why, BackendError::NoStore(_));
-    let holds = if kept.is_empty() {
-        "so the store of the system may hold it".to_owned()
+    let keeps = if kept.is_empty() {
+        String::new()
     } else {
         let mut names: Vec<&str> = kept.iter().take(NAMED).map(Handle::as_str).collect();
         let more = format!("{} more", kept.len().saturating_sub(NAMED));
         if kept.len() > NAMED {
             names.push(&more);
         }
-        format!("and the store of the system keeps {}", names.join(", "))
+        format!(", which keeps {}", names.join(", "))
     };
     let back = if none {
         format!("take that line out of {SETTINGS} and run this where the store answers")
@@ -222,7 +222,7 @@ fn away(why: &BackendError, kept: &[Handle]) -> String {
         steps.push("add them again".to_owned());
     }
     format!(
-        "{why}; the key of the matcher is not in the encrypted file, {holds}: {back}, or, where \
+        "{why}; the key of the matcher may be in the store of the system{keeps}: {back}, or, where \
          that store is gone for good, {}",
         steps.join(", then ")
     )

@@ -3,7 +3,8 @@
 //! system, that store keeps the identity, as it keeps a value, in the entry
 //! [`EntryName::file_key`] named by the id of the key, which no handle names
 //! ([`FileStore::keeping_its_key_in`]). Where the opening says that no store of the system answers
-//! ([`BackendError::Unavailable`]), the identity is the file `key.txt` of the folder. A store that
+//! ([`BackendError::Unavailable`]), or that the person says that the node has none
+//! ([`BackendError::NoStore`]), the identity is the file `key.txt` of the folder. A store that
 //! refused at the opening is still the store of the node: its refusal is the answer of every read
 //! of the key, and no key file is made in its place.
 //!

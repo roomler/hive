@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hive_core::actor::Actor;
@@ -2145,8 +2145,217 @@ fn a_print_that_the_vault_keeps_holds_its_key_while_no_store_answers() {
     assert_eq!(found(&kit.vault, &text), [value, filed.clone()]);
 
     let gone = away_from(&kit, named_none());
+    let another = Secret::new(values[2].clone());
+    assert_eq!(
+        gone.add(adding(&handle("acme/another")), another).err(),
+        Some(out_of_reach(named_none(), &[])),
+        "an add says that a key in the store that the settings give up is missing"
+    );
+    assert!(written_files(&folder) == before, "the vault is changed");
     assert_eq!(gone.check().unwrap().len(), 1);
     assert_eq!(found(&gone, &text), [filed]);
+}
+
+/// A rotation of a value in the store that does not answer is out of reach as well, also of one too
+/// short to be guarded: it names every handle whose value is in that store, the short one among
+/// them, as a check does, since each is lost where the store is, and it changes nothing.
+#[test]
+fn a_rotation_of_a_value_in_a_store_that_does_not_answer_names_all_that_the_store_keeps() {
+    let kit = kit("rotate-no-store");
+    let kept = kit.add("acme/kept", Delivery::Environment, everything(), 0);
+    let short = handle("acme/short");
+    let brokered = Add {
+        delivery: Some(Delivery::Brokered),
+        ..adding(&short)
+    };
+    kit.vault
+        .add(brokered, Secret::new(b"short".to_vec()))
+        .unwrap();
+    let folder = kit.scratch.folder();
+    let before = written_files(&folder);
+    for why in [no_bus(), named_none()] {
+        let away = away_from(&kit, why.clone());
+        let refused = out_of_reach(why, &[&kept, &short]);
+        for handle in [&kept, &short] {
+            let value = Secret::new(kit.canary.values()[1].clone());
+            assert_eq!(
+                away.rotate(handle, value).err().as_ref(),
+                Some(&refused),
+                "a rotation gives no way on: Vault::rotate"
+            );
+        }
+        assert_eq!(away.check().err(), Some(refused));
+        assert!(written_files(&folder) == before, "the vault is changed");
+    }
+    // Once the guarded value is out of the book, the short one holds no check back.
+    let gone = away_from(&kit, named_none());
+    let removed = gone.remove(&kept).unwrap();
+    assert!(gone.finish(removed).is_err(), "the store keeps the entry");
+    assert_eq!(gone.check(), Ok(Vec::new()));
+}
+
+/// A store of the system over `kept` that opened, and answers nothing any more once `quiet` is set,
+/// as the keychain of a user whose file was taken away.
+struct Quits {
+    kept: Arc<Kept>,
+    quiet: Arc<AtomicBool>,
+}
+
+impl Quits {
+    fn answers(&self) -> Result<Shared, BackendError> {
+        if self.quiet.load(Ordering::SeqCst) {
+            Err(no_bus())
+        } else {
+            Ok(Shared(Arc::clone(&self.kept)))
+        }
+    }
+}
+
+impl Backend for Quits {
+    fn kind(&self) -> BackendKind {
+        BackendKind::System
+    }
+
+    fn most(&self) -> usize {
+        MOST
+    }
+
+    fn put(&self, entry: &EntryName, value: &Secret) -> Result<(), BackendError> {
+        self.answers()?.put(entry, value)
+    }
+
+    fn get(&self, entry: &EntryName) -> Result<Secret, BackendError> {
+        self.answers()?.get(entry)
+    }
+
+    fn remove(&self, entry: &EntryName) -> Result<(), BackendError> {
+        self.answers()?.remove(entry)
+    }
+}
+
+/// A store that opened and then stops answering gives the same answer as one that did not open: a
+/// check, an add and a rotation name what the store keeps, and change nothing.
+#[test]
+fn a_store_that_stops_answering_after_its_opening_is_away_as_one_that_did_not_open() {
+    let kit = kit("store-quits");
+    let kept = kit.add("acme/kept", Delivery::Environment, everything(), 0);
+    let folder = kit.scratch.folder();
+    let values = kit.canary.values();
+    let quiet = Arc::new(AtomicBool::new(false));
+    let store = Quits {
+        kept: Arc::clone(&kit.kept),
+        quiet: Arc::clone(&quiet),
+    };
+    let vault = opened(folder.root(), Box::new(store), Arc::new(PlainFiles), 12);
+    assert_eq!(vault.check().unwrap().len(), 1);
+    let before = written_files(&folder);
+    quiet.store(true, Ordering::SeqCst);
+
+    let refused = out_of_reach(no_bus(), &[&kept]);
+    assert_eq!(
+        vault.check().err().as_ref(),
+        Some(&refused),
+        "a check gives the bare words of the store: Vault::match_key"
+    );
+    assert_eq!(vault.matcher().err().as_ref(), Some(&refused));
+    let value = || Secret::new(values[1].clone());
+    for answer in [
+        vault.add(adding(&handle("acme/another")), value()).err(),
+        vault.rotate(&kept, value()).err(),
+    ] {
+        // The store does not say either whether it removed what it may have written.
+        assert!(
+            matches!(answer, Some(VaultError::Left { error, .. }) if *error == refused),
+            "a write gives the bare words of the store"
+        );
+    }
+    assert!(written_files(&folder) == before, "the vault is changed");
+    quiet.store(false, Ordering::SeqCst);
+    assert_eq!(found(&vault, &text_of(&values[0])), [kept]);
+}
+
+/// Plain files that run `meanwhile` after the first read of the book, as another command that
+/// changes the vault between two reads of a check does.
+struct AfterTheBook {
+    book: PathBuf,
+    meanwhile: Mutex<Option<Meanwhile>>,
+}
+
+impl Files for AfterTheBook {
+    fn folder(&self, path: &Path) -> std::io::Result<()> {
+        PlainFiles.folder(path)
+    }
+
+    fn write(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        PlainFiles.write(path, bytes)
+    }
+
+    fn create(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        PlainFiles.create(path, bytes)
+    }
+
+    fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        let bytes = PlainFiles.read(path);
+        if path == self.book {
+            let meanwhile = self.meanwhile.lock().unwrap().take();
+            if let Some(meanwhile) = meanwhile {
+                meanwhile();
+            }
+        }
+        bytes
+    }
+
+    fn remove(&self, path: &Path) -> std::io::Result<()> {
+        PlainFiles.remove(path)
+    }
+
+    fn list(&self, folder: &Path) -> std::io::Result<Vec<PathBuf>> {
+        PlainFiles.list(folder)
+    }
+}
+
+/// An add of a command that opened the store before the person said that the node has none may land
+/// between the check's read of the book and its read of the prints. The check then reads prints
+/// without a guarded value in the store, which would let it make another key: it finds the new
+/// record under the lock, writes nothing and says that the vault is busy, and the key that it made
+/// is gone.
+#[test]
+fn a_check_drops_no_print_of_a_value_that_was_added_after_it_read_the_book() {
+    let kit = kit("check-late-add");
+    let kept = handle("acme/kept");
+    let value = kit.canary.values()[0].clone();
+    let folder = kit.scratch.folder();
+    let meanwhile: Meanwhile = {
+        let (root, store) = (folder.root().to_path_buf(), Arc::clone(&kit.kept));
+        let (kept, value) = (kept.clone(), value.clone());
+        Box::new(move || {
+            let other = opened(&root, Box::new(Shared(store)), Arc::new(PlainFiles), 6);
+            other.add(adding(&kept), Secret::new(value)).unwrap();
+        })
+    };
+    let files = AfterTheBook {
+        book: folder.book(),
+        meanwhile: Mutex::new(Some(meanwhile)),
+    };
+    let gone = opened_over(folder.root(), Err(named_none()), Arc::new(files), 11);
+    assert_eq!(
+        gone.check().err(),
+        Some(VaultError::Busy),
+        "a check drops the prints of a value that it did not read: Vault::check"
+    );
+    assert_eq!(
+        found(&kit.vault, &text_of(&value)),
+        std::slice::from_ref(&kept)
+    );
+    assert_eq!(
+        PlainFiles.list(&folder.files()).unwrap(),
+        Vec::<PathBuf>::new(),
+        "the key that the check made stays"
+    );
+    assert_eq!(
+        gone.check().err(),
+        Some(out_of_reach(named_none(), &[&kept]))
+    );
 }
 
 /// A key of the encrypted file that is not the one recorded, as in the entry without an id of a
@@ -2219,16 +2428,18 @@ fn a_vault_without_prints_makes_no_key_while_the_store_of_a_value_does_not_answe
 
 /// A value in the store that no print is taken of, as it is too short, and one of another node say
 /// nothing of the key of this node: with no store, an add of a vault without prints makes the key in
-/// the encrypted file, and so does a check where the person says that the node has no store.
+/// the encrypted file, and so does a check where the person says that the node has no store. Where a
+/// guarded value of this node holds a check back, the short one is named beside it.
 #[test]
 fn a_value_whose_prints_this_node_does_not_take_from_the_store_holds_nothing_back() {
     let kit = kit("no-store-needed");
-    let short = Add {
+    let short = handle("acme/short");
+    let brokered = Add {
         delivery: Some(Delivery::Brokered),
-        ..adding(&handle("acme/short"))
+        ..adding(&short)
     };
     kit.vault
-        .add(short, Secret::new(b"short".to_vec()))
+        .add(brokered, Secret::new(b"short".to_vec()))
         .unwrap();
     let values = kit.canary.values();
     let folder = kit.scratch.folder();
@@ -2244,8 +2455,8 @@ fn a_value_whose_prints_this_node_does_not_take_from_the_store_holds_nothing_bac
     }
     assert_eq!(
         away_from(&kit, named_none()).check().err(),
-        Some(out_of_reach(named_none(), &[&kept])),
-        "the value of this node"
+        Some(out_of_reach(named_none(), &[&kept, &short])),
+        "the values of this node"
     );
     let of_another_node = Vault::open(Opening {
         folder: folder.root().to_path_buf(),

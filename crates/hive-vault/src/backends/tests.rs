@@ -1317,16 +1317,25 @@ fn the_encrypted_file_that_keeps_its_key_in_the_store_keeps_the_contract() {
 }
 
 #[test]
-fn the_key_is_a_key_file_only_where_no_store_of_the_system_answers() {
-    let scratch = Scratch::new("key-unavailable");
-    let store = file_store(&scratch, Arc::new(PlainFiles)).keeping_its_key_in(
-        Err(BackendError::Unavailable("no session bus".to_owned())),
-        &vault(),
-    );
-    let entry = entry("vault:client/unavailable");
-    store.put(&entry, &invented(21)).unwrap();
-    assert!(scratch.folder().file_key().exists());
-    assert_eq!(bytes(&store.get(&entry).unwrap()), bytes(&invented(21)));
+fn the_key_is_a_key_file_only_where_no_store_of_the_system_answers_or_the_node_has_none() {
+    for (name, why) in [
+        (
+            "key-unavailable",
+            BackendError::Unavailable("no session bus".to_owned()),
+        ),
+        (
+            "key-no-store",
+            BackendError::NoStore("the settings name none".to_owned()),
+        ),
+    ] {
+        let scratch = Scratch::new(name);
+        let store = file_store(&scratch, Arc::new(PlainFiles))
+            .keeping_its_key_in(Err(why.clone()), &vault());
+        let entry = entry("vault:client/unavailable");
+        assert_eq!(store.put(&entry, &invented(21)), Ok(()), "{why:?}");
+        assert!(scratch.folder().file_key().exists(), "{why:?}");
+        assert_eq!(bytes(&store.get(&entry).unwrap()), bytes(&invented(21)));
+    }
 }
 
 #[test]
