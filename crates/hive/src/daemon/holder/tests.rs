@@ -1283,7 +1283,6 @@ mod system {
     /// `harnesses`. Each of [`lines`] takes its command out of the tree of its shell, where a process
     /// between the two ends right after it started the next, and on a machine at full load a test may
     /// ask before that.
-    #[cfg(windows)]
     fn out_of_the_tree(held: Connection, harnesses: &[(SessionId, Held)]) -> Whose {
         let harnesses = harnesses.to_vec();
         within(
@@ -1401,9 +1400,8 @@ mod system {
             assert_eq!(harnesses.len(), 1, "{name}: the harness counts");
             let connection = own_end(&stream);
             assert_eq!(held_by(connection.connection), Some(vec![client]), "{name}");
-            let mut tree = WithNoEnvironment(OfTheSystem::default());
-            let climb = climbed(&holders(connection.connection), &harnesses, &mut tree);
             if cfg!(windows) || name == "the background" {
+                let climb = out_of_the_tree(connection.connection, &harnesses);
                 assert!(
                     matches!(climb, Whose::NoSession | Whose::Unplaced(..)),
                     "{name}: the tree alone says {climb:?}"

@@ -240,7 +240,7 @@ use super::holder::Whose;
 use super::hook_key::{self, Ask as KeyAsk, Judged, Keys, NotGiven, gone_on};
 use super::inbox::refused::{self, Settled};
 use super::inbox::sender::{self, Persons};
-use super::inbox::{self as items, Unwritten};
+use super::inbox::{self as items, InForce, Unwritten};
 use super::keep::{Busy, Keeper};
 use super::live::{Ending, Growth, OwnReader, Place, Places, Watch};
 use super::open::{Opens, Outstanding, opens};
@@ -452,6 +452,9 @@ pub struct Hub<S: Store> {
     /// The most that the job of a hook waits for the answer of the list in force: [`ASK_MOST`],
     /// but in a test, whose asker answers in its own time on a loaded machine.
     asks_within: core::time::Duration,
+    /// The standing rules of the inbox in force, as the registry gave them last, and since when they
+    /// stand (`inbox.rs`, The standing rules).
+    standing: items::Standing,
     /// The fold of the projections into the answer rows, where the store keeps them
     /// ([`Hub::folding`], `fold.rs`), or `None`: the projections then hold the whole log.
     fold: Option<Fold<S>>,
@@ -534,6 +537,8 @@ pub struct Given {
     /// hook states counts (`ruled.rs`), or `None` where it knows none: no version then counts, and
     /// no rule answers a session.
     pub launches: Option<Arc<dyn Launches>>,
+    /// The standing rules of the inbox in force (block B11, `defined.rs`); by default none.
+    pub standing: Arc<InForce>,
 }
 
 /// Where the hub writes (the module doc).
@@ -1215,22 +1220,39 @@ fn not_taken(not: NotTaken) -> StoreError {
     }
 }
 
+/// What a job of the writer is given for the inbox where the setting steer is on ([`Hub::inbox`]):
+/// the sanitizer of the words of its items, the standing rules in force as the job was handed off,
+/// and the clock of the daemon, which says what time it is for a deadline and for the wait of a
+/// rule. The job of a hook has another beside it, which says the time that the hook states.
+struct Switched {
+    sanitizer: Arc<dyn Sanitizer>,
+    standing: items::Standing,
+    clock: Arc<dyn Clock>,
+}
+
 /// What the inbox writes after the events of a job, where its setting is on (`inbox.rs`): the
-/// items that the writer's own copy of the inbox raises now, and then what falls due at the time
-/// of `around`, both through the ingest, each catching the writer's views up after it, so that
-/// what falls due reads the items just raised. It gives what it appended, which is nothing where
-/// the setting is off.
+/// items that the writer's own copy of the inbox raises now, at the time of `around`, then what
+/// falls due, and then what the standing rules take, both at the time of the clock of the daemon,
+/// whatever time the hook of the job states. Each goes through the ingest and catches the writer's
+/// views up after it, so that what falls due reads the items just raised and no rule takes an item
+/// that just expired. It gives what it appended, which is nothing where the setting is off.
 fn inboxed<S: Store>(
-    sanitizer: Option<&Arc<dyn Sanitizer>>,
+    switched: Option<&Switched>,
     viewed: &mut Viewed,
     writer: &mut S,
     view: Viewing<S>,
     (ingest, node): (Ingest, NodeId),
     around: &Around<'_>,
 ) -> Result<Vec<Appended>, StoreError> {
-    let Some(sanitizer) = sanitizer else {
+    let Some(Switched {
+        sanitizer,
+        standing,
+        clock,
+    }) = switched
+    else {
         return Ok(Vec::new());
     };
+    let now = clock.now();
     let words = items::Around {
         node,
         clock: around.clock,
@@ -1249,22 +1271,40 @@ fn inboxed<S: Store>(
     })?;
     let raised =
         items::raises(&viewed.inbox, &viewed.settled, writer, &words).map_err(unwritten)?;
-    // The inbox hands the ingest no harness, here and for what falls due below: what it writes
+    // The inbox hands the ingest no harness, here and for what it writes below: what it writes
     // names sessions and runs that the log already holds, so its batches open no run and meet no
     // session (`session.met`), and no adapter or receiver read them.
     if !raised.is_empty() {
+        let new: Vec<_> = raised
+            .iter()
+            .filter_map(|event| match &event.data {
+                Data::NeedsYouRaised(item) => Some(item.id),
+                _ => None,
+            })
+            .collect();
         appended.extend(
             ingest
                 .take_given(raised.into(), &viewed.tree, writer, around)
                 .map_err(not_taken)?,
         );
         viewed.catch_up(writer, view)?;
+        standing.raised(&new, &viewed.inbox, now);
     }
-    let due = items::falls_due(&viewed.inbox, around.clock.now(), &words).map_err(unwritten)?;
+    let due = items::falls_due(&viewed.inbox, now, &words).map_err(unwritten)?;
     if !due.is_empty() {
         appended.extend(
             ingest
                 .take_given(due.into(), &viewed.tree, writer, around)
+                .map_err(not_taken)?,
+        );
+        viewed.catch_up(writer, view)?;
+    }
+    let taken = items::rule_takes(&viewed.inbox, (standing, &viewed.tree), now, &words)
+        .map_err(unwritten)?;
+    if !taken.is_empty() {
+        appended.extend(
+            ingest
+                .take_given(taken.into(), &viewed.tree, writer, around)
                 .map_err(not_taken)?,
         );
         viewed.catch_up(writer, view)?;
@@ -1576,6 +1616,7 @@ where
         let followers = followed(&parts.installation.zone, Some(priced.clone()));
         let taken = Arc::new(Mutex::new(Taken::in_memory(parts.clock.now())));
         let watch = Watched::default().saying(&parts.diagnostics);
+        let started = parts.clock.now();
         let mut hub = Self {
             writes: Writes::Own(parts.store),
             flight: Arc::default(),
@@ -1633,6 +1674,7 @@ where
             rules: given.rules,
             launches: given.launches,
             asks_within: ASK_MOST,
+            standing: items::Standing::new(given.standing, started),
             fold: None,
             starting: given.starting,
         };
@@ -1655,6 +1697,8 @@ where
             hub.fold = Some(fold);
         }
         hub.catch_up();
+        // Nobody saw an item while the log was read, so the rules stand from here on.
+        hub.standing = items::Standing::new(Arc::clone(hub.standing.rules()), hub.clock.now());
         // The writer sees what the projections read, before the first job (the module doc).
         let seed = hub.fold.as_ref().map(|fold| fold.seed.clone());
         let seeded = Viewed::of(&hub.projections(), seed);
@@ -1729,11 +1773,15 @@ where
         &self.door
     }
 
-    /// The sanitizer of the inbox where the installation's setting steer is on ([`Door::steer`]),
-    /// which switches on what the daemon does for the needs-you items of phase 2 (`inbox.rs`), and
-    /// `None` where it is off, as no daemon of this build turns it on.
-    fn inbox(&self) -> Option<Arc<dyn Sanitizer>> {
-        self.door.steer.then(|| Arc::clone(&self.sanitizer))
+    /// What a job of the writer needs for the inbox where the installation's setting steer is on
+    /// ([`Door::steer`]), which switches on what the daemon does for the needs-you items of phase 2
+    /// (`inbox.rs`), and `None` where it is off, as no daemon of this build turns it on.
+    fn inbox(&self) -> Option<Switched> {
+        self.door.steer.then(|| Switched {
+            sanitizer: Arc::clone(&self.sanitizer),
+            standing: self.standing.clone(),
+            clock: Arc::clone(&self.clock),
+        })
     }
 
     /// Asks `processes` what runs, in place of the system, for the watch of the harnesses.
@@ -2193,6 +2241,20 @@ where
             writing.shadow.forget();
         }
         self.want_shadow();
+    }
+
+    /// The standing rules of the inbox in force from now on, as the registry gives them after a
+    /// scan that changed a definition (`inbox.rs`, The standing rules). A job handed off before
+    /// keeps the rules that stood when it was. Where they are not those that stood, none takes a
+    /// recommendation at once.
+    pub fn define_standing(&mut self, standing: Arc<InForce>) {
+        self.standing.define(standing, self.clock.now());
+    }
+
+    /// The standing rules of the inbox in force.
+    #[cfg(test)]
+    pub(crate) fn standing(&self) -> Arc<InForce> {
+        Arc::clone(self.standing.rules())
     }
 
     /// Whether a pass of the writer of shadow mode is asked for and not handed over yet: once a job
@@ -2753,6 +2815,7 @@ where
         let checkouts = self.checkouts.clone();
         let (node, person) = (self.installation.node, self.installation.person);
         let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
+        let inbox = self.inbox();
         let gave: Gave = Arc::default();
         let giving = Arc::clone(&gave);
         let back = self.back();
@@ -2833,6 +2896,17 @@ where
                     &around,
                 )
                 .map_err(not_taken)?;
+            // What the inbox raises and what falls due, after the events of the input
+            // (`inbox.rs`), as in the job of a hook: a part that hands an input in which a session
+            // asks for a permission has its item raised in the same job.
+            inboxed(
+                inbox.as_ref(),
+                &mut viewed,
+                writer,
+                view,
+                (ingest, node),
+                &around,
+            )?;
             *lock(&giving) = Some(observed);
             Ok(Took::Written)
         };
@@ -4333,17 +4407,24 @@ where
 
     /// Writes what falls due in the inbox at the time of the clock of the daemon, where its setting
     /// is on (`inbox.rs`): the expiry of an item whose deadline passed with no answer, at its
-    /// deadline, and the withdrawal of an item whose cause went away, at the time of that cause.
-    /// The socket asks for it on the tick of the ends (`listen.rs`), so the tick bounds only how
-    /// late it is written; the job of each hook writes what falls due after its events. It is
+    /// deadline, the withdrawal of an item whose cause went away, at the time of that cause, and
+    /// the answer of a standing rule that takes the recommendation of an item after its wait. The
+    /// socket asks for it on the tick of the ends (`listen.rs`), so the tick bounds only how late
+    /// it is written; the job of each hook writes what falls due after its events. It is
     /// `None` where the setting is off, where the projections hold nothing due, or where the keeper
     /// takes no job now, and the next tick looks again; otherwise it is the wait for the job, which
     /// reads the inbox as the writer sees it, and which the caller hands back to [`Hub::fell_due`].
     pub fn fall_due(&mut self) -> Option<Waiting> {
         let inbox = self.inbox()?;
         let now = self.clock.now();
-        if hive_orch::inbox::due::due(one_of::<Inbox>(&self.projections()), now).is_empty() {
-            return None;
+        {
+            let followers = self.projections();
+            let items = one_of::<Inbox>(&followers);
+            if hive_orch::inbox::due::due(items, now).is_empty()
+                && (inbox.standing.takes(items, tree_of(&followers), now)).is_empty()
+            {
+                return None;
+            }
         }
         let taking = Taking::of(None, &self.clock, &self.entropy);
         let declarations = Arc::clone(&self.declarations);
