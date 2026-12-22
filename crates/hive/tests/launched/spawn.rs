@@ -34,7 +34,7 @@ use hive_testkit::fake::orphan::{Orphans, kill, runs};
 use hive_testkit::runner::home::Home;
 use hive_testkit::runner::process::Deadline;
 
-use super::keeper::{HELPER, ROLE, waiting};
+use super::keeper::{HELPER, HELPER_MOST, ONE_THREAD, ROLE, end_the_line_of_the_harness, waiting};
 use super::tree::{SESSION, WAIT, gone, gone_within, installed, the_orphan};
 
 /// The lines that a spawn gives, each with its byte, as the test hears them. The channel closes
@@ -64,7 +64,12 @@ fn heard() -> (Arc<dyn Lines>, Hears) {
 fn spawn() -> KeeperSpawn {
     KeeperSpawn::new(
         std::env::current_exe().expect("the path of the test executable"),
-        vec![HELPER.into(), "--exact".into(), "--ignored".into()],
+        vec![
+            HELPER.into(),
+            "--exact".into(),
+            "--ignored".into(),
+            ONE_THREAD.into(),
+        ],
         Arc::new(SystemClock),
         Diagnostics::new().0,
     )
@@ -107,8 +112,8 @@ const FAKE_HELPER: &str = "spawn::fake_keeper";
 
 /// A program of the tests below that plays a keeper: it reads its spec to the end and writes its
 /// id into the file that [`FAKE_ID`] names; then, as `closed`, it tells a reach whose port refuses
-/// each connection, and as `silent` it tells none. It never ends: it waits on a channel whose
-/// sender it holds. Without its variable it passes at once.
+/// each connection, and as `silent` it tells none. It does not end by itself while its
+/// test runs: it waits on a channel whose sender it holds. Without its variable it passes at once.
 #[test]
 #[ignore = "a helper program that the tests of this file start; it does nothing without its variable"]
 fn fake_keeper() {
@@ -120,6 +125,7 @@ fn fake_keeper() {
         std::fs::write(file, std::process::id().to_string()).expect("the id is written");
     }
     if role == "closed" {
+        end_the_line_of_the_harness();
         // A port of this process that it closes at once, so that it refuses each connection.
         let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .and_then(|listener| listener.local_addr())
@@ -140,7 +146,7 @@ fn fake_keeper() {
             .expect("the reach is told");
     }
     let (_held, wait) = mpsc::channel::<()>();
-    let _ = wait.recv();
+    let _ = wait.recv_timeout(HELPER_MOST);
 }
 
 /// A spawn whose keepers are the fake keeper of this file as `role`, which writes its id into
@@ -148,7 +154,12 @@ fn fake_keeper() {
 fn fake_spawn(role: &str, id: &Path) -> KeeperSpawn {
     KeeperSpawn::new(
         std::env::current_exe().expect("the path of the test executable"),
-        vec![FAKE_HELPER.into(), "--exact".into(), "--ignored".into()],
+        vec![
+            FAKE_HELPER.into(),
+            "--exact".into(),
+            "--ignored".into(),
+            ONE_THREAD.into(),
+        ],
         Arc::new(SystemClock),
         Diagnostics::new().0,
     )
@@ -1097,4 +1108,45 @@ fn a_follower_paces_its_asks_again_by_the_daemons_clock_and_counts_them() {
         5,
         "the follower asked again past its count"
     );
+}
+
+/// A keeper that proves itself, reads the ask and closes the connection without an answer, as one
+/// that ends as it is asked, leaves the ask unanswered: the part asks it again.
+#[test]
+fn an_ask_that_the_keeper_heard_and_closed_without_an_answer_is_unanswered() {
+    let home = Home::new("launched-spawn-heard").expect("a folder");
+    let folder = home.folder().join("sessions").join("one");
+    std::fs::create_dir_all(&folder).expect("the session's folder");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+    let key = ProofKey::from_bytes([0x47; 32]);
+    let reach = Reach {
+        port: listener.local_addr().expect("the port's address").port(),
+        token: "d4".repeat(32),
+        proof: key.clone(),
+        keeper: 41,
+        since: Timestamp::MIN,
+    };
+    std::fs::write(
+        folder.join(REACH),
+        serde_json::to_vec(&reach).expect("the reach as JSON"),
+    )
+    .expect("the reach is written");
+    let keeper = std::thread::spawn(move || {
+        for stream in listener.incoming().take(2).flatten() {
+            let _ = stream.set_read_timeout(Some(WAIT));
+            assert!(ask_heard(&stream, &key).is_some(), "no ask came");
+        }
+    });
+    let process = folder.to_str().expect("a folder of UTF-8");
+    for answer in [
+        spawn().send(process, &follow_up("Count them.")),
+        spawn().end(process),
+    ] {
+        assert_eq!(
+            answer.expect_err("nothing was answered").kind(),
+            ErrorKind::ConnectionAborted,
+            "look at answered in crates/hive/src/daemon/launched/spawn.rs"
+        );
+    }
+    keeper.join().expect("both asks were heard");
 }

@@ -43,6 +43,24 @@ const ONE: &str = "one";
 /// The name of [`keeper`] among the tests of the executable.
 pub(crate) const HELPER: &str = "keeper::keeper";
 
+/// The word by which the harness of the tests runs a helper program on one thread, and so says
+/// nothing of one that runs for more than a minute: the spawn closes the output of a keeper once it
+/// read its reach, and the harness ends the program whose output takes no word.
+pub(crate) const ONE_THREAD: &str = "--test-threads=1";
+
+/// How long a helper keeper runs at the most: longer than any test, so that one whose failed test
+/// could not end it, since it had put another port in the place of the keeper's, does not run on
+/// for ever with the harness that it holds.
+pub(crate) const HELPER_MOST: Duration = Duration::from_secs(20 * 60);
+
+/// Ends the line on the standard output that the harness of the tests began with the name of the
+/// helper, as it does on one thread ([`ONE_THREAD`]): the reach that a keeper tells is a line of its
+/// own.
+pub(crate) fn end_the_line_of_the_harness() {
+    let mut output = std::io::stdout().lock();
+    let _ = output.write_all(b"\n").and_then(|()| output.flush());
+}
+
 /// The variable that makes [`noisy`] play a harness that writes a line of megabytes.
 const NOISY_ROLE: &str = "HIVE_LAUNCHED_NOISY";
 
@@ -67,6 +85,12 @@ fn keeper() {
     if std::env::var(ROLE).as_deref() == Ok(ONE) {
         on_one_processor();
     }
+    end_the_line_of_the_harness();
+    std::thread::spawn(|| {
+        let (_held, wait) = mpsc::channel::<()>();
+        let _ = wait.recv_timeout(HELPER_MOST);
+        std::process::exit(1);
+    });
     // The end of the tree waits on the clock of the system, as the daemon's keeper does: a grace
     // of two seconds, then twenty.
     let millis = |millis| hive_core::time::Duration::from_millis(millis).expect("a duration");
@@ -176,7 +200,7 @@ impl Started {
         let mut command =
             Command::new(std::env::current_exe().expect("the path of the test executable"));
         command
-            .args([HELPER, "--exact", "--ignored"])
+            .args([HELPER, "--exact", "--ignored", ONE_THREAD])
             .env(ROLE, role)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())

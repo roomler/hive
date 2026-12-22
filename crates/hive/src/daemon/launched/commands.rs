@@ -50,7 +50,7 @@ use hive_store::contract::{Appended, StoreError};
 
 use hive_claude::launch::control::{Definitions, Logins};
 
-use super::part::{Act, Kept, Shared, What};
+use super::part::{Act, Kept, Pending, Shared, What, keep_pending};
 use crate::daemon::parts::Serve;
 use crate::daemon::served::{Command, Decided, Reply, Serving, Writing};
 
@@ -198,6 +198,9 @@ pub struct Recording {
     /// The text of a prompt, kept as a body in the job.
     text: Option<String>,
     what: What,
+    /// The folder in which a prompt or a stop of the session is kept until it is done; `None` for
+    /// a launch, which has none yet.
+    pending: Option<PathBuf>,
 }
 
 impl Commands {
@@ -268,6 +271,7 @@ impl Commands {
                 fields: fields(id, kept.run, kept.agent, kept.session, data),
                 text: None,
                 what: What::Launch(Box::new(launch), kept),
+                pending: None,
             });
         }
         let Some(session) = asked.session else {
@@ -336,6 +340,7 @@ impl Commands {
             fields: fields(id, kept.run, kept.agent, kept.session, data),
             text,
             what,
+            pending: Some(holding.pending()),
         })
     }
 }
@@ -368,6 +373,7 @@ impl Recording {
             mut fields,
             text,
             what,
+            pending: folder,
         } = self;
         if let (Some(text), What::Prompt(_, _, prompt)) = (text, &what) {
             let bodies = shared
@@ -389,10 +395,42 @@ impl Recording {
         let id = event.id;
         let text = serde_json::to_string(&event)
             .map_err(|error| StoreError::new(format!("the record does not write: {error}")))?;
-        let appended = writing.writer().append(vec![text])?;
-        let at = match appended.first() {
-            Some(Appended::New(at) | Appended::Replaced { position: at, .. }) => *at,
-            _ => return Err(StoreError::new("the store kept the record out")),
+        // A prompt and a stop are kept for the next start of the part before their record is
+        // written, so that a daemon killed, or a part stopped, before the act loses neither.
+        let pending = match &what {
+            What::Prompt(_, text, prompt) => Some(Pending::Prompt {
+                event: id,
+                text: text.clone(),
+                prompt: prompt.clone(),
+            }),
+            What::Stop(_) => Some(Pending::Stop { event: id }),
+            What::Launch(..) | What::Interrupt(_) => None,
+        };
+        let pending = folder
+            .zip(pending)
+            .map(|(folder, pending)| keep_pending(&folder, &pending))
+            .transpose()
+            .map_err(|error| {
+                StoreError::new(format!(
+                    "the command is not kept for the next start of the part: {error}"
+                ))
+            })?;
+        let appended = writing.writer().append(vec![text]);
+        let at = match appended.as_deref() {
+            Ok(
+                [
+                    Appended::New(at) | Appended::Replaced { position: at, .. },
+                    ..,
+                ],
+            ) => *at,
+            _ => {
+                // A command whose record is not written does nothing, at the next start too.
+                if let Some(pending) = &pending {
+                    let _ = std::fs::remove_file(pending);
+                }
+                appended?;
+                return Err(StoreError::new("the store kept the record out"));
+            }
         };
         if let Some(running) = shared
             .running
@@ -403,6 +441,7 @@ impl Recording {
             running.hand(Act {
                 record: Recorded { event: id },
                 what,
+                pending,
             });
         }
         Ok(Decided::Recorded { event: id, at })

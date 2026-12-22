@@ -47,22 +47,68 @@
 //! what came before it, and does the act only where the log then holds that event. A command whose
 //! record the store did not keep does nothing.
 //!
+//! The commands of one session are done in the order in which they were recorded. Where the
+//! writer does not tell yet whether a record is kept, or the keeper of the session does not answer,
+//! the command is tried again after a pause that grows from [`AGAIN_FIRST`] to [`AGAIN_LONGEST`], and
+//! the later commands of that session wait, while those of the other sessions go on. A keeper that
+//! does not answer is asked for [`ACT_MOST`] at the most: a prompt is then given up, and a stop is
+//! left to the next start of the part. What a running part does not do of a command whose record is
+//! kept, it says in the daemon's log, and so does a start of a prompt or a stop that an earlier
+//! daemon kept. Of two commands that a kill cut nothing is said, since nothing is kept of them: an
+//! interrupt, and a launch that was recorded and had not begun, whose record `session.launched` then
+//! stands in the log with no session. Two commands do not wait:
+//!
+//! - A stop of the person goes ahead of what was not done yet. Those prompts are said as not sent.
+//!   A stop names its session by Hive's id, and the folder of that session refuses any other
+//!   launch, so a stop tried again reaches the session that it was given for and no other. Where the
+//!   person prompts the session after a stop that has not ended it, the prompt wins: the kept stop
+//!   is taken away before the prompt is sent, and that is said, so that no start of the part ends a
+//!   session that the person used since.
+//! - An interrupt is tried once. Where a command before it waits, it goes ahead of it, since a late
+//!   one would cut a later turn.
+//!
+//! A session is let go after a stop only once its stream was given to its end: the lines of the turn
+//! that it wrote while no daemon ran, or as it was stopped, reach the intake first, and a daemon
+//! killed before that takes the stream and the stop up again at its next start. A line counts as
+//! given only where the intake says that it is kept ([`Intake::take`]). One that it does not keep is
+//! given again after a pause that grows as that of a command, before the lines after it, and until
+//! each is kept the part removes nothing that it keeps of the session.
+//!
 //! A part that stops, or that the daemon drops as a killed daemon would, takes nothing more of the
 //! streams that it followed: the sessions run on in their keepers, and the next start of the part
 //! takes them up again. The followers of a part that stops while its process goes on run on until
-//! their sessions end or their keepers go, each holding a place of its keeper. A command whose
-//! record is kept and which the part did not do before the daemon was killed is not done after the
-//! restart: the log holds the command, and the session did not take it.
+//! their sessions end or their keepers go, each holding a place of its keeper.
+//!
+//! A prompt and a stop are kept in the session's folder ([`PENDING`]) before their record is
+//! written, and removed once the part did them or said that it does not, so that a daemon killed, or
+//! a part stopped, between the record and the act does not lose the command: the part that starts
+//! next takes up each command so kept whose record the log holds, once, in the order in which they
+//! were recorded, and removes one whose record the log does not hold, which does nothing. A prompt
+//! still kept in the folder of a session that the part let go is said and removed. A prompt that the
+//! session took before the kill, as its stream says, is not said as not sent. A prompt that
+//! reached its session before the kill is not given to the harness twice: its keeper writes each id
+//! of a prompt once and refuses the line of an id that it wrote ([`super::keeper`]). The keeper of an
+//! earlier build, whose session runs on across an update, does not refuse it: such a session may
+//! take the prompt a second time, where the daemon was killed between the send and the removal of
+//! the file. A stop of a session that its keeper ended
+//! already ends nothing more. An interrupt is never kept, and never done after a restart, since a
+//! late one would cut a later turn. What is kept survives the kill of the daemon's process, which
+//! leaves what the process wrote to the system; a loss of the system's power before the system
+//! wrote it out is not held.
+//!
+//! On a full disk neither can be kept nor recorded, so both are refused, and a stop is not done
+//! unrecorded. The session is then ended by hand, by the end of its keeper's process, whose id
+//! [`REACH`] holds, and the next start of the part ends what is left of its tree.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::JoinHandle;
+use std::thread::{JoinHandle, ThreadId};
 
 use serde::{Deserialize, Serialize};
 
@@ -81,8 +127,8 @@ use hive_core::spine::EndCause;
 use super::commands::{Commands, LaunchSeams, Recorded};
 #[cfg(target_os = "linux")]
 use super::keeper::boot;
-use super::keeper::{REACH, Record, STREAM, TREE};
-use super::spawn::{AGAIN_MOST, AGAIN_PACE, KeeperSpawn};
+use super::keeper::{REACH, Record, STREAM, TREE, prompt_id};
+use super::spawn::{AGAIN_MOST, AGAIN_PACE, Given as Gave, KeeperSpawn};
 use crate::daemon::diagnostics::Diagnostics;
 use crate::daemon::parts::{Part, With};
 use crate::daemon::served::Write;
@@ -97,6 +143,46 @@ pub const KEPT: &str = "launched.json";
 /// The folder of the home that holds the launched sessions' own folders.
 pub const SESSIONS: &str = "sessions";
 
+/// The folder in a session's folder that holds each prompt and stop of the session from before its
+/// record is written until the part did it ([`Pending`]): one file each, named by its place in the
+/// order of the session's commands and its event.
+pub const PENDING: &str = "pending";
+
+/// How the name of a file ends that a write of a command left before the file had its place
+/// (`home::write_own_file`).
+const CUT: &str = ".json.new";
+
+/// A command of a session that the part is to do, kept in [`PENDING`] from before its record is
+/// written until the part did it, so that a daemon killed between the two leaves it to its next
+/// start.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(tag = "act", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Pending {
+    /// A prompt: its text and the id that Hive gave it.
+    Prompt {
+        /// The event that records it.
+        event: EventId,
+        /// The text.
+        text: String,
+        /// The id of the prompt.
+        prompt: ExternalId,
+    },
+    /// A stop.
+    Stop {
+        /// The event that records it.
+        event: EventId,
+    },
+}
+
+impl Pending {
+    /// The event that records the command.
+    pub fn event(&self) -> EventId {
+        match self {
+            Self::Prompt { event, .. } | Self::Stop { event } => *event,
+        }
+    }
+}
+
 /// The first pause, in milliseconds by the daemon's clock, before the part asks again to take up a
 /// session whose keeper did not answer. Each pause after it is twice as long, up to
 /// [`AGAIN_LONGEST`].
@@ -105,6 +191,15 @@ pub const AGAIN_FIRST: u64 = 1_000;
 /// The longest pause, in milliseconds by the daemon's clock, before the part asks again to take up
 /// a session whose keeper did not answer.
 pub const AGAIN_LONGEST: u64 = 60_000;
+
+/// How long, in milliseconds by the daemon's clock, the part tries a command of a session whose
+/// keeper does not answer: ten minutes.
+pub const ACT_MOST: u64 = 600_000;
+
+/// The first pause, in milliseconds by the daemon's clock, before the part looks again whether the
+/// stream of a session that it stopped was given to its end. Each pause after it is twice as long,
+/// up to [`AGAIN_FIRST`].
+const LOOK_FIRST: u64 = 20;
 
 /// The longest pause, in milliseconds by the daemon's clock, before the part asks again for the end
 /// of the tree of a session whose keeper is gone, where a process of the tree may run that the part
@@ -141,6 +236,9 @@ pub struct Keeper {
     /// How long, in milliseconds by the daemon's clock, a follower asks again a keeper that closes
     /// its asks unanswered: [`AGAIN_MOST`] unless a test makes it shorter.
     pub again_most: u64,
+    /// How long, in milliseconds by the daemon's clock, the part tries a command of a session whose
+    /// keeper does not answer: [`ACT_MOST`] unless a test makes it shorter.
+    pub act_most: u64,
 }
 
 impl Keeper {
@@ -155,6 +253,7 @@ impl Keeper {
             words: vec![KEEP.into()],
             vars: Vec::new(),
             again_most: AGAIN_MOST,
+            act_most: ACT_MOST,
         })
     }
 }
@@ -163,8 +262,12 @@ impl Keeper {
 /// takes each observation once its batch is kept.
 pub trait Intake: Send + Sync {
     /// Takes what the control made of one line of the session `session`, in the order of its
-    /// lines.
-    fn take(&self, session: SessionId, observed: Observed);
+    /// lines, and returns once it is kept.
+    ///
+    /// # Errors
+    ///
+    /// Why it is not kept. The part gives it again.
+    fn take(&self, session: SessionId, observed: Observed) -> io::Result<()>;
 }
 
 /// What the part is given besides what the daemon gives every part ([`With`]): the keeper, the
@@ -194,6 +297,9 @@ pub struct Launched {
 pub(super) struct Shared {
     pub(super) given: Given,
     pub(super) running: Mutex<Option<Running>>,
+    /// The sessions of which a reading of the stream left a line that the intake did not keep, and
+    /// no reading since gave each line: none of them is let go.
+    short: Mutex<BTreeSet<SessionId>>,
 }
 
 /// The part while it runs.
@@ -230,6 +336,8 @@ pub(super) struct Act {
     pub(super) record: Recorded,
     /// What it asks.
     pub(super) what: What,
+    /// Where it is kept until it is done, where it is kept ([`PENDING`]).
+    pub(super) pending: Option<PathBuf>,
 }
 
 /// What a command asks.
@@ -251,6 +359,7 @@ impl Launched {
             shared: Arc::new(Shared {
                 given,
                 running: Mutex::new(None),
+                short: Mutex::default(),
             }),
         }
     }
@@ -323,17 +432,108 @@ impl Definitions for NotGiven {
     }
 }
 
-/// The sink of one session: the intake, while the part runs.
+/// The sink of one reading of the stream of one session: the intake, while the part runs. A line
+/// that the intake does not keep is given again, before those after it. The follower of a stream
+/// waits for that on its own thread. A thread of the part that reads a stream itself does not wait,
+/// since other sessions wait for it: it gives the intake nothing after such a line, and reads the
+/// stream again later ([`SessionSink::whole`]).
 struct SessionSink {
     session: SessionId,
-    intake: Arc<dyn Intake>,
+    shared: Arc<Shared>,
     open: Arc<AtomicBool>,
+    clock: Arc<dyn Clock>,
+    diagnostics: Diagnostics,
+    /// The thread that asked for the reading.
+    asker: ThreadId,
+    /// Why the intake did not keep a line that this thread gave.
+    short: Mutex<Option<String>>,
+}
+
+impl SessionSink {
+    /// The sink of a reading for which this thread asks.
+    fn new(
+        session: SessionId,
+        shared: &Arc<Shared>,
+        open: &Arc<AtomicBool>,
+        clock: &Arc<dyn Clock>,
+        diagnostics: &Diagnostics,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            session,
+            shared: Arc::clone(shared),
+            open: Arc::clone(open),
+            clock: Arc::clone(clock),
+            diagnostics: diagnostics.clone(),
+            asker: std::thread::current().id(),
+            short: Mutex::default(),
+        })
+    }
+
+    /// Whether the intake kept each line of a reading that this thread did to its end.
+    ///
+    /// # Errors
+    ///
+    /// Why it did not keep one.
+    fn whole(&self) -> Result<(), String> {
+        if let Some(why) = &*self.short.lock().unwrap_or_else(PoisonError::into_inner) {
+            return Err(why.clone());
+        }
+        self.shared
+            .short
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.session);
+        Ok(())
+    }
 }
 
 impl Sink for SessionSink {
     fn take(&self, observed: Observed) {
-        if self.open.load(Ordering::SeqCst) {
-            self.intake.take(self.session, observed);
+        let asker = std::thread::current().id() == self.asker;
+        if asker
+            && self
+                .short
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
+        {
+            return;
+        }
+        let (_awake, pauses) = mpsc::channel();
+        let mut again = Again::default();
+        let mut said = false;
+        while self.open.load(Ordering::SeqCst) {
+            let Err(error) = self
+                .shared
+                .given
+                .intake
+                .take(self.session, observed.clone())
+            else {
+                return;
+            };
+            if asker {
+                // Marked before the reading ends, so that no thread takes the stream for given.
+                self.shared
+                    .short
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(self.session);
+                *self.short.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Some(error.to_string());
+                return;
+            }
+            if !said {
+                self.diagnostics.say(format!(
+                    "launched: a line of the session {} is not kept ({error}); it is given again, and the lines after it wait",
+                    self.session
+                ));
+                said = true;
+            }
+            let pause = again.pause;
+            again.after(0, AGAIN_LONGEST);
+            if !paused(&*self.clock, pause, &pauses, &self.open) {
+                return;
+            }
         }
     }
 }
@@ -464,6 +664,15 @@ impl Part for Launched {
         }
         let kept: Vec<SessionId> = held.keys().copied().collect();
         let (acts, taken) = mpsc::channel();
+        // What the commands kept and the part did not do before the daemon went, done first.
+        let before: BTreeMap<SessionId, Queue> = held
+            .iter()
+            .map(|(session, holding)| {
+                let acts = pending_in(&holding.folder, *session, with.diagnostics);
+                (*session, Queue::of(acts))
+            })
+            .collect();
+        let_go_with(&sessions, with.diagnostics);
         let worker = Worker {
             shared: Arc::clone(&self.shared),
             control: Arc::clone(&control),
@@ -471,6 +680,7 @@ impl Part for Launched {
             sessions,
             writer: Arc::clone(with.writer),
             reader: with.log.reader()?,
+            clock: Arc::clone(with.clock),
             diagnostics: with.diagnostics.clone(),
             open: Arc::clone(&open),
         };
@@ -490,7 +700,7 @@ impl Part for Launched {
             .unwrap_or_else(PoisonError::into_inner);
         let worker = std::thread::Builder::new()
             .name("hive-launched".into())
-            .spawn(move || worker.run(&taken))?;
+            .spawn(move || worker.run(before, &taken))?;
         *running = Some(Running {
             held,
             acts,
@@ -519,6 +729,126 @@ impl Running {
     /// Hands `act` to the thread of the part.
     pub(super) fn hand(&self, act: Act) {
         let _ = self.acts.send(act);
+    }
+}
+
+impl Holding {
+    /// The folder in which the session's commands are kept ([`PENDING`]).
+    pub(super) fn pending(&self) -> PathBuf {
+        self.folder.join(PENDING)
+    }
+}
+
+/// Keeps `pending` in `folder` ([`Holding::pending`]), before its record is written, as the last
+/// of the session's commands kept there, and gives the path of its file. The jobs of the store's
+/// writer call it, one at a time and outside the lock of the part, for which each command's check
+/// waits: a write of a file waits for the disk. It asks nothing of the part, so that a command
+/// recorded once the part shut is kept for its next start too.
+pub(super) fn keep_pending(folder: &Path, pending: &Pending) -> io::Result<PathBuf> {
+    let place = places_in(folder).last().map_or(1, |(place, _)| place + 1);
+    let name = format!(
+        "{place:020}-{}.json",
+        uuid::Uuid::from_bytes(*pending.event().as_bytes())
+    );
+    let bytes = serde_json::to_vec(pending).map_err(io::Error::other)?;
+    crate::daemon::home::write_own_file(folder, &name, &bytes)
+}
+
+/// The files of the commands kept in `folder` ([`PENDING`]), each with its place, in the order of
+/// their places. A file whose name names no place is no such file.
+fn places_in(folder: &Path) -> Vec<(u64, PathBuf)> {
+    let mut places: Vec<(u64, PathBuf)> = fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let (place, rest) = name.to_str()?.split_once('-')?;
+            let place = place.parse().ok()?;
+            rest.ends_with(".json").then(|| (place, entry.path()))
+        })
+        .collect();
+    places.sort();
+    places
+}
+
+/// The command kept in the file `path`.
+///
+/// # Errors
+///
+/// Why it does not read.
+fn pending_at(path: &Path) -> Result<Pending, String> {
+    let bytes = fs::read(path).map_err(|error| error.to_string())?;
+    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+}
+
+/// The commands kept in the folder of the session `session` that the part is to do, in the order in
+/// which they were recorded. A file that does not read, as one that another build wrote, is said in
+/// the log and left where it is.
+fn pending_in(folder: &Path, session: SessionId, diagnostics: &Diagnostics) -> Vec<Act> {
+    let mut acts = Vec::new();
+    for (_, path) in places_in(&folder.join(PENDING)) {
+        let pending = match pending_at(&path) {
+            Ok(pending) => pending,
+            Err(error) => {
+                diagnostics.say(format!(
+                    "launched: a command of the session {session} kept in {} does not read ({error}); it is not done",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        let event = pending.event();
+        let what = match pending {
+            Pending::Prompt { text, prompt, .. } => What::Prompt(session, text, prompt),
+            Pending::Stop { .. } => What::Stop(session),
+        };
+        acts.push(Act {
+            record: Recorded { event },
+            what,
+            pending: Some(path),
+        });
+    }
+    acts
+}
+
+/// Says and removes each prompt still kept in the folder of a session that the part let go, as a
+/// daemon killed between the two leaves it, and removes a stop, which is done, and a prompt that the
+/// session took. In the folder of every session it removes what a daemon killed as it wrote a
+/// command left of the write, which holds the text of a prompt and is no command: its record was not
+/// written.
+fn let_go_with(sessions: &Path, diagnostics: &Diagnostics) {
+    for entry in fs::read_dir(sessions).into_iter().flatten().flatten() {
+        let folder = entry.path();
+        for cut in fs::read_dir(folder.join(PENDING))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if cut
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.ends_with(CUT))
+            {
+                let _ = fs::remove_file(cut.path());
+            }
+        }
+        if !absent(&folder.join(KEPT)) {
+            continue;
+        }
+        for (_, path) in places_in(&folder.join(PENDING)) {
+            match pending_at(&path).ok() {
+                Some(Pending::Prompt { prompt, .. }) if took(&folder, &prompt) => {}
+                Some(Pending::Prompt { prompt, .. }) => diagnostics.say(format!(
+                    "launched: the prompt {prompt} kept in {} is not sent: its session is no longer held",
+                    folder.display()
+                )),
+                Some(Pending::Stop { .. }) => {}
+                // One that does not read is left, as in the folder of a session that is held.
+                None => continue,
+            }
+            let _ = fs::remove_file(&path);
+        }
     }
 }
 
@@ -947,49 +1277,400 @@ struct Worker {
     sessions: PathBuf,
     writer: Arc<dyn Write>,
     reader: Box<dyn hive_store::contract::Reader>,
+    clock: Arc<dyn Clock>,
     diagnostics: Diagnostics,
     open: Arc<AtomicBool>,
 }
 
+/// The commands of one session that the part has not done, in the order in which they were
+/// recorded.
+#[derive(Default)]
+struct Queue {
+    acts: VecDeque<Act>,
+    /// When the first of them is tried.
+    again: Again,
+    /// When its keeper did not answer it for the first time, by the milliseconds that the thread of
+    /// the part counted.
+    since: Option<u64>,
+    /// What the part last said of it, which it does not say again.
+    said: Option<String>,
+    /// Whether the session was stopped, and only its stream is still taken.
+    ended: bool,
+}
+
+impl Queue {
+    /// The queue of these acts, tried at once.
+    fn of(acts: Vec<Act>) -> Self {
+        Self {
+            acts: acts.into(),
+            ..Self::default()
+        }
+    }
+
+    /// The place of the last stop of the queue and that of the first prompt that was recorded after
+    /// it, where the session is not stopped yet.
+    fn prompted_since(&self) -> Option<(usize, usize)> {
+        let stop = self
+            .acts
+            .iter()
+            .rposition(|act| matches!(act.what, What::Stop(_)))?;
+        let since = self
+            .acts
+            .iter()
+            .skip(stop)
+            .position(|act| matches!(act.what, What::Prompt(..)))?;
+        (!self.ended).then_some((stop, stop + since))
+    }
+
+    /// The first act is done or given up, or another goes ahead of it: what is first now is tried
+    /// at `now`, and nothing is counted of it yet.
+    fn next(&mut self, now: u64) {
+        *self = Self {
+            acts: std::mem::take(&mut self.acts),
+            again: Again {
+                at: now,
+                ..Again::default()
+            },
+            ..Self::default()
+        };
+    }
+}
+
+/// The milliseconds by which the daemon's clock moved on since the thread of the part began, so
+/// that a clock set back lengthens no pause.
+struct Counted<'a> {
+    clock: &'a dyn Clock,
+    last: hive_core::time::Timestamp,
+    count: u64,
+}
+
+impl<'a> Counted<'a> {
+    fn new(clock: &'a dyn Clock) -> Self {
+        Self {
+            clock,
+            last: clock.now(),
+            count: 0,
+        }
+    }
+
+    /// The count now.
+    fn now(&mut self) -> u64 {
+        let read = self.clock.now();
+        let moved = read.since(self.last).map_or(0, |moved| moved.as_millis());
+        self.count = self.count.saturating_add(moved);
+        self.last = read;
+        self.count
+    }
+}
+
+/// What a try of an act came to.
+enum Tried {
+    /// It is done.
+    Done,
+    /// It is not done, and never will be, for the reason that these words say.
+    GivenUp(String),
+    /// Nothing answered, as these words say: it is tried again, up to a bound.
+    Unanswered(String),
+    /// It goes on, and is looked at again after a pause of at most this many milliseconds.
+    Goes(u64),
+}
+
 impl Worker {
-    /// Does each act handed, until the part shuts.
-    fn run(&self, taken: &Receiver<Act>) {
-        while let Ok(act) = taken.recv() {
+    /// Does each act of `queues` and each act handed, until the part shuts: those of one session in
+    /// their order, each once the one before it is done or given up (the module doc).
+    fn run(&self, mut queues: BTreeMap<SessionId, Queue>, taken: &Receiver<Act>) {
+        let mut counted = Counted::new(&*self.clock);
+        loop {
+            let now = counted.now();
+            // Everything handed so far joins before the next try, so that a stop is seen before a
+            // prompt that it goes ahead of is sent.
+            loop {
+                match taken.try_recv() {
+                    Ok(act) => join(&mut queues, act, now),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return,
+                }
+            }
             if !self.open.load(Ordering::SeqCst) {
                 return;
             }
-            if !self.kept(act.record.event) {
+            queues.retain(|_, queue| !queue.acts.is_empty());
+            // The one that waits longest first, so that no session holds back another.
+            let next = queues
+                .iter()
+                .min_by_key(|(_, queue)| queue.again.at)
+                .map(|(session, queue)| (*session, queue.again.at));
+            match next {
+                None => {
+                    let Ok(act) = taken.recv() else { return };
+                    join(&mut queues, act, counted.now());
+                }
+                Some((session, at)) if at <= now => {
+                    if let Some(queue) = queues.get_mut(&session) {
+                        self.step(session, queue, &mut counted);
+                    }
+                }
+                Some((_, at)) => {
+                    let slice = std::time::Duration::from_millis(AGAIN_PACE.min(at - now));
+                    match taken.recv_timeout(slice) {
+                        Ok(act) => join(&mut queues, act, counted.now()),
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+            }
+        }
+    }
+
+    /// Tries what is next of the commands of the session `session`: a stop where there is one and
+    /// the person did not prompt the session after it, and the first of them otherwise. What it
+    /// waits for next is counted from the end of the try, however long its keeper took to answer:
+    /// else the pause would be over at once, and the commands of the other sessions would wait.
+    fn step(&self, session: SessionId, queue: &mut Queue, counted: &mut Counted<'_>) {
+        if let Some((stop, later)) = queue.prompted_since() {
+            match queue.acts.get(later).map(|act| self.kept(act.record.event)) {
+                // The later will of the person: the prompt goes first, and takes the kept stop away
+                // before it is sent.
+                Some(Some(true)) => {
+                    for act in queue.acts.drain(..=stop).collect::<Vec<_>>() {
+                        if !matches!(act.what, What::Stop(_)) {
+                            self.not_done(session, &act, "the person stopped the session after it");
+                        }
+                    }
+                    return queue.next(counted.now());
+                }
+                Some(None) => {
+                    self.say_once(
+                        queue,
+                        format!(
+                            "launched: whether a prompt after the stop of the session {session} is kept is not known yet; it is asked again, and the stop waits"
+                        ),
+                    );
+                    return queue.again.after(counted.now(), AGAIN_LONGEST);
+                }
+                Some(Some(false)) | None => {}
+            }
+        }
+        let stop = queue
+            .acts
+            .iter()
+            .position(|act| matches!(act.what, What::Stop(_)));
+        let place = stop.unwrap_or_default();
+        let Some(act) = queue.acts.remove(place) else {
+            return;
+        };
+        match self.kept(act.record.event) {
+            Some(true) => {}
+            Some(false) => {
                 self.diagnostics.say(format!(
                     "launched: the record {} of a command was not kept; the command does nothing",
                     act.record.event
                 ));
+                self.unkept(&act);
+                return queue.next(counted.now());
+            }
+            // Neither done nor dropped: the log is asked again, and the commands after it wait.
+            None => {
+                let words = format!(
+                    "launched: whether the record {} of a command is kept is not known yet; it is asked again, and the later commands of the session {session} wait",
+                    act.record.event
+                );
+                queue.acts.insert(place, act);
+                self.say_once(queue, words);
+                self.interrupt_ahead(session, queue);
+                return queue.again.after(counted.now(), AGAIN_LONGEST);
+            }
+        }
+        if stop.is_some() {
+            // The stop goes ahead of what was not done before it, and of what came since.
+            queue.acts.retain(|other| {
+                if matches!(other.what, What::Stop(_)) {
+                    return true;
+                }
+                self.not_done(session, other, "the session is stopped first");
+                false
+            });
+        }
+        if let What::Launch(launch, kept) = act.what {
+            self.launch(*launch, kept);
+            return queue.next(counted.now());
+        }
+        let began = counted.now();
+        let tried = match &act.what {
+            What::Prompt(_, text, prompt) => match self.stops_given_up(session, &act) {
+                Ok(()) => self.steer(
+                    session,
+                    Steer::Prompt {
+                        text: text.clone(),
+                        prompt: prompt.clone(),
+                    },
+                    "prompt",
+                ),
+                Err(error) => Tried::Unanswered(format!(
+                    "launched: the prompt of the session {session} is not sent yet: a stop kept before it is not removed: {error}"
+                )),
+            },
+            What::Interrupt(_) => self.interrupt(session),
+            What::Stop(_) => {
+                let before = queue.ended;
+                let tried = self.stop(session, &mut queue.ended);
+                if queue.ended && !before {
+                    // Only the stream is waited for from now on.
+                    queue.again.pause = LOOK_FIRST;
+                }
+                tried
+            }
+            What::Launch(..) => Tried::Done,
+        };
+        let now = counted.now();
+        match tried {
+            Tried::Done => {
+                self.unkept(&act);
+                if stop.is_some() {
+                    // Each other stop of the session asked for what is done.
+                    for other in std::mem::take(&mut queue.acts) {
+                        self.unkept(&other);
+                    }
+                }
+                queue.next(now);
+            }
+            Tried::GivenUp(words) => {
+                if !sent_before(&act) {
+                    self.diagnostics.say(words);
+                }
+                self.unkept(&act);
+                queue.next(now);
+            }
+            Tried::Goes(longest) => {
+                queue.acts.push_front(act);
+                queue.since = None;
+                queue.again.after(now, longest);
+            }
+            Tried::Unanswered(words) => {
+                let since = *queue.since.get_or_insert(began);
+                let tried = now.saturating_sub(since);
+                if tried < self.shared.given.keeper.act_most {
+                    queue.acts.push_front(act);
+                    self.say_once(queue, format!("{words}; it is tried again"));
+                    self.interrupt_ahead(session, queue);
+                    return queue.again.after(counted.now(), AGAIN_LONGEST);
+                }
+                let tried = tried / 1000;
+                if stop.is_some() {
+                    self.diagnostics.say(format!(
+                        "{words}; it was tried for {tried} s, and is left to the next start of the daemon"
+                    ));
+                    queue.acts.clear();
+                } else {
+                    if !sent_before(&act) {
+                        self.diagnostics.say(format!(
+                            "{words}; it was tried for {tried} s, and is given up"
+                        ));
+                    }
+                    self.unkept(&act);
+                }
+                queue.next(now);
+            }
+        }
+    }
+
+    /// Tries each interrupt of `queue`, whose first command waits, once and ahead of it.
+    fn interrupt_ahead(&self, session: SessionId, queue: &mut Queue) {
+        let stopped = queue
+            .acts
+            .iter()
+            .any(|act| matches!(act.what, What::Stop(_)));
+        queue.acts.retain(|act| {
+            if !matches!(act.what, What::Interrupt(_)) {
+                return true;
+            }
+            if stopped {
+                self.not_done(session, act, "the session is stopped first");
+            } else if self.kept(act.record.event) != Some(true) {
+                self.not_done(session, act, "its record is not known to be kept");
+            } else if let Tried::GivenUp(words) = self.interrupt(session) {
+                self.diagnostics.say(words);
+            }
+            false
+        });
+    }
+
+    /// Says that the command `act` of the session `session` is not done, for this reason, and keeps
+    /// it no longer. Of a prompt that the session took before the daemon went it says nothing.
+    fn not_done(&self, session: SessionId, act: &Act, why: &str) {
+        if sent_before(act) {
+            return self.unkept(act);
+        }
+        let what = match &act.what {
+            What::Prompt(_, _, prompt) => format!("the prompt {prompt}"),
+            What::Interrupt(_) => "the interrupt".into(),
+            What::Stop(_) => "the stop".into(),
+            What::Launch(..) => "the launch".into(),
+        };
+        self.diagnostics.say(format!(
+            "launched: {what} of the session {session} is not sent: {why}"
+        ));
+        self.unkept(act);
+    }
+
+    /// Takes away each stop of the session `session` that is kept from before the prompt `act`, as
+    /// one left at its bound is, so that no start of the part ends a session that the person used
+    /// since, and says so.
+    fn stops_given_up(&self, session: SessionId, act: &Act) -> io::Result<()> {
+        let Some((pending, folder)) = act
+            .pending
+            .as_ref()
+            .and_then(|pending| Some((pending, pending.parent()?)))
+        else {
+            return Ok(());
+        };
+        let before = places_in(folder)
+            .into_iter()
+            .map(|(_, path)| path)
+            .take_while(|path| path != pending);
+        for path in before {
+            if !matches!(pending_at(&path), Ok(Pending::Stop { .. })) {
                 continue;
             }
-            self.act(act.what);
-        }
-    }
-
-    /// Whether the log holds `event` once the writer kept what came before this call.
-    fn kept(&self, event: EventId) -> bool {
-        if self.writer.write(Box::new(|_| Ok(()))).is_err() {
-            return false;
-        }
-        matches!(
-            self.reader.get(uuid::Uuid::from_bytes(*event.as_bytes())),
-            Ok(Some(_))
-        )
-    }
-
-    /// Does what a command asks.
-    fn act(&self, what: What) {
-        match what {
-            What::Launch(launch, kept) => self.launch(*launch, kept),
-            What::Prompt(session, text, prompt) => {
-                self.steer(session, Steer::Prompt { text, prompt }, "prompt");
+            match fs::remove_file(&path) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => self.diagnostics.say(format!(
+                    "launched: the stop of the session {session} is given up: the person prompted the session after it"
+                )),
             }
-            What::Interrupt(session) => self.steer(session, Steer::Interrupt, "interrupt"),
-            What::Stop(session) => self.stop(session),
         }
+        Ok(())
+    }
+
+    /// Says `words` of the first command of `queue`, where they are not what was last said of it.
+    fn say_once(&self, queue: &mut Queue, words: String) {
+        if queue.said.as_ref() != Some(&words) {
+            self.diagnostics.say(words.clone());
+            queue.said = Some(words);
+        }
+    }
+
+    /// Removes the file in which `act` was kept, where it was.
+    fn unkept(&self, act: &Act) {
+        if let Some(pending) = &act.pending
+            && let Err(error) = fs::remove_file(pending)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            self.diagnostics.say(format!(
+                "launched: a command done is still kept in {} ({error}), and the next start does it again",
+                pending.display()
+            ));
+        }
+    }
+
+    /// Whether the log holds `event` once the writer kept what came before this call, and `None`
+    /// where the writer or the log does not tell.
+    fn kept(&self, event: EventId) -> Option<bool> {
+        self.writer.write(Box::new(|_| Ok(()))).ok()?;
+        self.reader
+            .get(uuid::Uuid::from_bytes(*event.as_bytes()))
+            .ok()
+            .map(|stored| stored.is_some())
     }
 
     /// Launches a session and holds it. What reaches the session is known before its keeper
@@ -1043,11 +1724,13 @@ impl Worker {
             tested: Some(tested.clone()),
         };
         self.hold(session, Some(holding.clone()));
-        let sink = Arc::new(SessionSink {
+        let sink = SessionSink::new(
             session,
-            intake: Arc::clone(&self.shared.given.intake),
-            open: Arc::clone(&self.open),
-        });
+            &self.shared,
+            &self.open,
+            &self.clock,
+            &self.diagnostics,
+        );
         match self.control.launch(launch, &tested, sink) {
             Ok(launched) if launched.reach.as_str() != holding.kept.reach => {
                 launched.reach.as_str().clone_into(&mut holding.kept.reach);
@@ -1097,54 +1780,195 @@ impl Worker {
         }
     }
 
-    /// Steers the session `session`.
-    fn steer(&self, session: SessionId, steer: Steer, what: &str) {
+    /// Steers the session `session`. A keeper that is there and did not answer is asked again. The
+    /// keeper that says that it wrote the id of the prompt before got it at an earlier try.
+    fn steer(&self, session: SessionId, steer: Steer, what: &str) -> Tried {
+        let not_sent = |why: &str| {
+            Tried::GivenUp(format!(
+                "launched: the {what} of the session {session} is not sent: {why}"
+            ))
+        };
         let Some(holding) = holding(&self.shared, session) else {
-            return;
+            return not_sent("the session ended");
         };
         let Some(tested) = &holding.tested else {
-            self.diagnostics.say(format!(
-                "launched: the {what} of the session {session} is not sent: its version is not tested"
-            ));
-            return;
+            return not_sent("its version is not tested");
         };
-        if let Err(error) =
-            self.control
-                .steer(&Reach::new(holding.kept.reach.clone()), steer, tested)
-        {
-            self.diagnostics.say(format!(
-                "launched: the {what} of the session {session} failed: {error}"
-            ));
+        let reach = Reach::new(holding.kept.reach.clone());
+        match self.control.steer(&reach, steer, tested) {
+            Ok(()) => Tried::Done,
+            Err(ControlError::Gone) if absent(&holding.folder.join(REACH)) => {
+                not_sent("the session no longer runs")
+            }
+            Err(error) => match kind_of(&error) {
+                Some(io::ErrorKind::AlreadyExists) => Tried::Done,
+                Some(io::ErrorKind::Other) => Tried::GivenUp(format!(
+                    "launched: the {what} of the session {session} failed: {error}"
+                )),
+                Some(_) => Tried::Unanswered(format!(
+                    "launched: the {what} of the session {session} is not sent yet: {error}"
+                )),
+                None if matches!(error, ControlError::Gone) => Tried::Unanswered(format!(
+                    "launched: the {what} of the session {session} is not sent yet: its keeper closed the connection"
+                )),
+                None => Tried::GivenUp(format!(
+                    "launched: the {what} of the session {session} failed: {error}"
+                )),
+            },
         }
     }
 
-    /// Stops the session `session`, and holds it no more. A session whose version the declaration
-    /// does not test, as after an update of the harness, is ended through the spawn: its keeper
-    /// ends its tree whatever the harness's version.
-    fn stop(&self, session: SessionId) {
+    /// Interrupts the session `session`, which is asked once.
+    fn interrupt(&self, session: SessionId) -> Tried {
+        match self.steer(session, Steer::Interrupt, "interrupt") {
+            Tried::Unanswered(words) => Tried::GivenUp(format!(
+                "{words}; it is not tried again, since a late one would cut a later turn"
+            )),
+            tried => tried,
+        }
+    }
+
+    /// Stops the session `session`, takes its stream to its end, and holds it no more. `ended` says
+    /// whether an earlier try stopped it. A session whose version the declaration does not test, as
+    /// after an update of the harness, is ended through the spawn: its keeper ends its tree whatever
+    /// the harness's version. A session that the part no longer holds was given to its end and
+    /// forgotten, and nothing of it is left to stop.
+    fn stop(&self, session: SessionId, ended: &mut bool) -> Tried {
         let Some(holding) = holding(&self.shared, session) else {
-            return;
+            return Tried::Done;
+        };
+        let Ok(held) = serde_json::from_str::<Held>(&holding.kept.reach) else {
+            return Tried::GivenUp(format!(
+                "launched: the stop of the session {session} failed: its reach does not read"
+            ));
         };
         let reach = Reach::new(holding.kept.reach.clone());
-        let stopped = match &holding.tested {
-            Some(tested) => self.control.stop(&reach, tested),
-            None => serde_json::from_str::<Held>(&holding.kept.reach)
-                .map_err(|error| ControlError::Harness(Box::new(error)))
-                .and_then(|held| {
-                    self.spawn
-                        .end(&held.process)
-                        .map_err(|error| ControlError::Harness(Box::new(error)))
-                }),
-        };
-        if let Err(error) = stopped {
-            self.diagnostics.say(format!(
-                "launched: the stop of the session {session} failed: {error}"
-            ));
-            return;
+        if !*ended {
+            let stopped = match &holding.tested {
+                Some(tested) => self.control.stop(&reach, tested),
+                None => self
+                    .spawn
+                    .end(&held.process)
+                    .map_err(|error| ControlError::Harness(Box::new(error))),
+            };
+            if let Err(error) = stopped {
+                return Tried::Unanswered(format!(
+                    "launched: the stop of the session {session} is not done yet: {error}"
+                ));
+            }
+            *ended = true;
+        }
+        // The stream is given to its end before the session is let go. A session that never had one
+        // was stopped before its first line.
+        if !absent(&holding.folder.join(STREAM)) {
+            let short = self
+                .shared
+                .short
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(&session);
+            match self.spawn.given(&held.process) {
+                Some(Gave::Whole) if !short => {}
+                Some(Gave::Following) => return Tried::Goes(AGAIN_FIRST),
+                // No follower gives it, or a line of it was not kept: it is taken here, from its
+                // first byte.
+                None | Some(Gave::Broken | Gave::Whole) => {
+                    let sink = SessionSink::new(
+                        session,
+                        &self.shared,
+                        &self.open,
+                        &self.clock,
+                        &self.diagnostics,
+                    );
+                    let read = self
+                        .control
+                        .reattach(&reach, Arc::clone(&sink) as Arc<dyn Sink>);
+                    match read {
+                        Err(ControlError::Gone) => {
+                            if let Err(why) = sink.whole() {
+                                return Tried::Unanswered(format!(
+                                    "launched: the session {session} is stopped, and a line of its stream is not kept yet: {why}"
+                                ));
+                            }
+                        }
+                        Ok(()) => return Tried::Goes(AGAIN_FIRST),
+                        Err(error) => {
+                            return Tried::Unanswered(format!(
+                                "launched: the session {session} is stopped, and its stream is not taken to its end yet: {error}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let mut running = self
+            .shared
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // A part that shut took none of the lines given since: the next start takes them.
+        if !self.open.load(Ordering::SeqCst) {
+            return Tried::Goes(AGAIN_FIRST);
         }
         let _ = fs::remove_file(holding.folder.join(KEPT));
-        self.hold(session, None);
+        if let Some(running) = running.as_mut() {
+            running.held.remove(&session);
+        }
+        Tried::Done
     }
+}
+
+/// Whether `act` is a prompt that its session took already, as one that an earlier daemon sent before
+/// it was killed: the harness gives each prompt back on its stream under its id.
+fn sent_before(act: &Act) -> bool {
+    let What::Prompt(_, _, prompt) = &act.what else {
+        return false;
+    };
+    act.pending
+        .as_deref()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .is_some_and(|folder| took(folder, prompt))
+}
+
+/// Whether the stream of the session in `folder` holds the prompt of the id `prompt`.
+fn took(folder: &Path, prompt: &ExternalId) -> bool {
+    let Ok(stream) = fs::File::open(folder.join(STREAM)) else {
+        return false;
+    };
+    let prompt = prompt.reported();
+    io::BufRead::split(io::BufReader::new(stream), b'\n')
+        .map_while(Result::ok)
+        .filter_map(|line| String::from_utf8(line).ok())
+        .any(|line| line.contains(&*prompt) && prompt_id(&line).as_deref() == Some(&*prompt))
+}
+
+/// Puts `act` behind the other commands of its session. A stop and an interrupt are seen to at once,
+/// whatever waits, and so is a prompt behind a stop, which it goes ahead of.
+fn join(queues: &mut BTreeMap<SessionId, Queue>, act: Act, now: u64) {
+    let session = match &act.what {
+        What::Launch(_, kept) => kept.session,
+        What::Prompt(session, ..) | What::Interrupt(session) | What::Stop(session) => *session,
+    };
+    let queue = queues.entry(session).or_default();
+    let stops = |act: &Act| matches!(act.what, What::Stop(_));
+    if queue.acts.is_empty() || (stops(&act) && !queue.acts.iter().any(stops)) {
+        queue.next(now);
+    } else if matches!(act.what, What::Stop(_) | What::Interrupt(_)) && !queue.ended {
+        queue.again.at = now;
+    }
+    queue.acts.push_back(act);
+    if queue.prompted_since().is_some() {
+        queue.again.at = queue.again.at.min(now);
+    }
+}
+
+/// The kind of the error of the system that the control met, where it met one.
+fn kind_of(error: &ControlError) -> Option<io::ErrorKind> {
+    let ControlError::Harness(error) = error else {
+        return None;
+    };
+    error.downcast_ref::<io::Error>().map(io::Error::kind)
 }
 
 /// The thread of the part that takes up again the sessions that it kept, at its start.
@@ -1222,7 +2046,7 @@ impl Attacher {
             let Some(next) = pending.values().map(|again| again.at).min() else {
                 return;
             };
-            if !paused(&*self.clock, next.saturating_sub(now), pauses) {
+            if !paused(&*self.clock, next.saturating_sub(now), pauses, &self.open) {
                 return;
             }
             now = next;
@@ -1254,11 +2078,13 @@ impl Attacher {
             given.insert(session, None);
             return kept_for_its_tree(given);
         }
-        let sink = Arc::new(SessionSink {
+        let sink = SessionSink::new(
             session,
-            intake: Arc::clone(&self.shared.given.intake),
-            open: Arc::clone(&self.open),
-        });
+            &self.shared,
+            &self.open,
+            &self.clock,
+            &self.diagnostics,
+        );
         let reach = Reach::new(holding.kept.reach.clone());
         let mut attached = self
             .control
@@ -1270,7 +2096,9 @@ impl Attacher {
                 "launched: the process that holds the id of the keeper of the session {session} was created at another time than the keeper recorded of itself, so it is not the keeper; the session is taken up as one whose keeper no longer runs"
             ));
             let _ = fs::remove_file(holding.folder.join(REACH));
-            attached = self.control.reattach(&reach, sink);
+            attached = self
+                .control
+                .reattach(&reach, Arc::clone(&sink) as Arc<dyn Sink>);
         }
         match attached {
             Ok(()) => {
@@ -1282,6 +2110,13 @@ impl Attacher {
                 None
             }
             Err(ControlError::Gone) => {
+                if let Err(why) = sink.whole() {
+                    self.diagnostics.say(format!(
+                        "launched: a line of the session {session}, whose keeper no longer runs, is not kept ({why}); the session is kept, and its stream is read again in {} s",
+                        pause.min(AGAIN_LONGEST) / 1000
+                    ));
+                    return Some(AGAIN_LONGEST);
+                }
                 given.insert(session, None);
                 kept_for_its_tree(given)
             }
@@ -1344,13 +2179,15 @@ impl Attacher {
 
 /// Waits `millis` by `clock`, in slices of real time of at most [`AGAIN_PACE`], counting only the
 /// time by which the clock moves on, so that a clock set back does not lengthen the pause. False
-/// where `pauses` ends first, as it does once the part shuts.
-fn paused(clock: &dyn Clock, millis: u64, pauses: &Receiver<()>) -> bool {
+/// where `pauses` ends first or the part shuts, which `open` says.
+fn paused(clock: &dyn Clock, millis: u64, pauses: &Receiver<()>, open: &AtomicBool) -> bool {
     let mut last = clock.now();
     let mut passed = 0_u64;
     while passed < millis {
         let slice = std::time::Duration::from_millis(AGAIN_PACE.min(millis - passed));
-        if !matches!(pauses.recv_timeout(slice), Err(RecvTimeoutError::Timeout)) {
+        if !matches!(pauses.recv_timeout(slice), Err(RecvTimeoutError::Timeout))
+            || !open.load(Ordering::SeqCst)
+        {
             return false;
         }
         let now = clock.now();

@@ -5,14 +5,15 @@
 //! The script line of B32: the daemon is killed while three launched sessions run; after its
 //! restart all three are attached and none lost a turn.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, BufRead as _, BufReader};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::ThreadId;
 use std::time::Duration;
 
 use hive::daemon::diagnostics::Diagnostics;
@@ -21,7 +22,9 @@ use hive::daemon::launched::commands::{
     Asked, Bodies, Commands, LaunchSeams, Placed, Placing, Profiles, Recording, Workspaces,
 };
 use hive::daemon::launched::keeper::{REACH, Reach, Record, STREAM, TREE, start_of};
-use hive::daemon::launched::part::{Given, Intake, KEPT, Keeper, Launched, SESSIONS};
+use hive::daemon::launched::part::{
+    ACT_MOST, Given, Intake, KEPT, Keeper, Launched, PENDING, Pending, SESSIONS,
+};
 use hive::daemon::launched::spawn::{AGAIN_MOST, KeeperSpawn};
 use hive::daemon::live::{Growth, Watch};
 use hive::daemon::parts::{Known, Log, Part, With};
@@ -41,6 +44,7 @@ use hive_claude::setup::{Entries, Form, STATUS_WORDS};
 use hive_core::actor::Actor;
 use hive_core::body::BodyRef;
 use hive_core::clock::{Clock, SeededEntropy, SimulatedClock};
+use hive_core::event::EventId;
 use hive_core::id::{
     AgentId, ExternalId, NodeId, PersonId, ProjectId, RANDOM_BYTES, RunId, SessionId, WorkspaceId,
 };
@@ -55,7 +59,7 @@ use hive_testkit::fake::script::{Awaited, SCRIPT, Script, Step, Timed};
 use hive_testkit::runner::home::Home;
 use hive_testkit::runner::process::Deadline;
 
-use super::keeper::{HELPER, ROLE};
+use super::keeper::{HELPER, ONE_THREAD, ROLE};
 use super::tree::{WAIT, gone_within, the_orphan};
 
 /// The version of the fake harness, which the declaration tests.
@@ -215,18 +219,20 @@ impl Log for MemoryLog {
     }
 }
 
-/// What the intake took, by Hive's id of each session.
+/// What the intake took, by Hive's id of each session, each with the thread that gave it: a stream
+/// that two readers read is given twice, each time by a thread of its own.
 #[derive(Default)]
-struct Taken(Mutex<BTreeMap<SessionId, Vec<Observed>>>);
+struct Taken(Mutex<BTreeMap<SessionId, Vec<(ThreadId, Observed)>>>);
 
 impl Intake for Taken {
-    fn take(&self, session: SessionId, observed: Observed) {
+    fn take(&self, session: SessionId, observed: Observed) -> io::Result<()> {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .entry(session)
             .or_default()
-            .push(observed);
+            .push((std::thread::current().id(), observed));
+        Ok(())
     }
 }
 
@@ -239,9 +245,26 @@ impl Taken {
             .get(&session)
             .into_iter()
             .flatten()
-            .flat_map(|observed| observed.events.iter())
+            .flat_map(|(_, observed)| observed.events.iter())
             .map(|event| (event.run, event.agent))
             .collect()
+    }
+
+    /// The most observations of `session` that one reader gave: as many as its stream holds lines
+    /// once one reader gave it whole, whatever another gave.
+    fn by_one(&self, session: SessionId) -> usize {
+        let mut readers = HashMap::<ThreadId, usize>::new();
+        for (reader, _) in self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&session)
+            .into_iter()
+            .flatten()
+        {
+            *readers.entry(*reader).or_default() += 1;
+        }
+        readers.into_values().max().unwrap_or_default()
     }
 
     /// How many observations the intake took of `session`.
@@ -442,24 +465,36 @@ fn part(seams: LaunchSeams, kit: &Path, taken: &Arc<Taken>) -> Launched {
 /// The part of [`part`], whose followers ask again a keeper that closes their asks unanswered for
 /// `again_most` milliseconds.
 fn part_asking(seams: LaunchSeams, kit: &Path, taken: &Arc<Taken>, again_most: u64) -> Launched {
-    part_kept_by(
-        seams,
-        taken,
-        Keeper {
-            program: std::env::current_exe().expect("the path of the test executable"),
-            words: vec![HELPER.into(), "--exact".into(), "--ignored".into()],
-            vars: vec![
-                (ROLE.into(), "keep".into()),
-                (hive_testkit::fake::args::HOME.into(), kit.into()),
-                (hive_testkit::fake::args::DIALECT.into(), HARNESS.into()),
-            ],
-            again_most,
-        },
-    )
+    part_kept_by(seams, taken, helper(kit, again_most))
+}
+
+/// The keeper that is the helper of this executable, with the fake harness installed in `kit`.
+fn helper(kit: &Path, again_most: u64) -> Keeper {
+    Keeper {
+        program: std::env::current_exe().expect("the path of the test executable"),
+        words: vec![
+            HELPER.into(),
+            "--exact".into(),
+            "--ignored".into(),
+            ONE_THREAD.into(),
+        ],
+        vars: vec![
+            (ROLE.into(), "keep".into()),
+            (hive_testkit::fake::args::HOME.into(), kit.into()),
+            (hive_testkit::fake::args::DIALECT.into(), HARNESS.into()),
+        ],
+        again_most,
+        act_most: ACT_MOST,
+    }
 }
 
 /// The part over `seams`, whose keepers are `keeper`, and whose intake is `taken`.
 fn part_kept_by(seams: LaunchSeams, taken: &Arc<Taken>, keeper: Keeper) -> Launched {
+    part_with(seams, Arc::clone(taken) as Arc<dyn Intake>, keeper)
+}
+
+/// The part over `seams`, whose keepers are `keeper`, and whose intake is `intake`.
+fn part_with(seams: LaunchSeams, intake: Arc<dyn Intake>, keeper: Keeper) -> Launched {
     let mut declared = declaration();
     for capability in [Capability::FollowUp, Capability::Interrupt] {
         declared
@@ -470,7 +505,7 @@ fn part_kept_by(seams: LaunchSeams, taken: &Arc<Taken>, keeper: Keeper) -> Launc
         keeper,
         declaration: declared,
         observing: Arc::new(Standing),
-        intake: Arc::clone(taken) as Arc<dyn Intake>,
+        intake,
         entropy: Arc::new(SeededEntropy::new(SEED.fetch_add(1, Ordering::SeqCst))),
         seams,
     })
@@ -485,7 +520,12 @@ impl Drop for Ends {
     fn drop(&mut self) {
         let spawn = KeeperSpawn::new(
             std::env::current_exe().unwrap_or_default(),
-            vec![HELPER.into(), "--exact".into(), "--ignored".into()],
+            vec![
+                HELPER.into(),
+                "--exact".into(),
+                "--ignored".into(),
+                ONE_THREAD.into(),
+            ],
             Arc::new(SystemClock),
             Diagnostics::new().0,
         );
@@ -794,8 +834,8 @@ fn the_daemon_is_killed_while_three_launched_sessions_run_and_after_its_restart_
     }
     // The daemon is killed once each prompt is sent: the part takes nothing more, and its sessions
     // run on in their keepers, where the prompt's turn goes on without it. (A command whose record
-    // is kept and which the part did not do before a kill is not done after the restart: the
-    // module doc of the part.)
+    // is kept and which the part did not do before a kill is done after the restart: the tests of
+    // the kept commands below hold it.)
     for folder in folders.values() {
         daemon.within("the prompt reaches its session before the kill", || {
             replayed(folder, "Count the baskets.")
@@ -1511,10 +1551,9 @@ fn a_session_kept_by_a_launch_cut_before_its_keeper_started_is_forgotten_at_the_
         "the part forgets a session whose keeper never started",
         || launched.held().is_empty() && !folder.join(KEPT).exists(),
     );
-    assert!(
-        daemon.diagnosed().contains("cut before its keeper started"),
-        "the part does not say why it forgets the session"
-    );
+    daemon.within("the part says why it forgets the session", || {
+        daemon.diagnosed().contains("cut before its keeper started")
+    });
 }
 
 #[test]
@@ -1627,7 +1666,12 @@ fn a_launch_that_fails_once_its_keeper_wrote_its_reach_or_its_tree_keeps_its_ses
             &taken,
             Keeper {
                 program: std::env::current_exe().expect("the path of the test executable"),
-                words: vec![CUT.into(), "--exact".into(), "--ignored".into()],
+                words: vec![
+                    CUT.into(),
+                    "--exact".into(),
+                    "--ignored".into(),
+                    ONE_THREAD.into(),
+                ],
                 // The variables of the fake harness, whose version the launch asks for with them.
                 vars: vec![
                     (CUT_ROLE.into(), left.into()),
@@ -1635,6 +1679,7 @@ fn a_launch_that_fails_once_its_keeper_wrote_its_reach_or_its_tree_keeps_its_ses
                     (hive_testkit::fake::args::DIALECT.into(), HARNESS.into()),
                 ],
                 again_most: AGAIN_MOST,
+                act_most: ACT_MOST,
             },
         );
         daemon.start(&mut launched);
@@ -1668,10 +1713,9 @@ fn a_launch_that_fails_once_its_keeper_wrote_its_reach_or_its_tree_keeps_its_ses
             folder.join(left).exists(),
             "the file that the keeper wrote is gone"
         );
-        assert!(
-            daemon.diagnosed().contains("whose launch failed is kept"),
-            "the part does not say why it keeps the session"
-        );
+        daemon.within("the part says why it keeps the session", || {
+            daemon.diagnosed().contains("whose launch failed is kept")
+        });
     }
 }
 
@@ -1969,7 +2013,7 @@ fn waiting() -> Waiting {
     use std::process::{Command, Stdio};
     Waiting(
         Command::new(std::env::current_exe().expect("the path of the test executable"))
-            .args([HELPER, "--exact", "--ignored"])
+            .args([HELPER, "--exact", "--ignored", ONE_THREAD])
             .env(ROLE, "keep")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -2056,12 +2100,11 @@ fn a_process_under_the_id_of_the_harness_created_at_another_time_than_the_harnes
         matches!(other.0.try_wait(), Ok(None)),
         "a process under the harness's id that is not the harness by its start was ended: look at end_left_tree in crates/hive/src/daemon/launched/part.rs"
     );
-    assert!(
+    daemon.within("the part says why it ends nothing", || {
         daemon
             .diagnosed()
-            .contains("created at another time than the harness"),
-        "the part does not say why it ends nothing"
-    );
+            .contains("created at another time than the harness")
+    });
 }
 
 /// A clock of the daemon that moves an hour on at each reading, so that each pause of the part
@@ -2181,5 +2224,1745 @@ fn a_session_kept_for_a_tree_that_may_run_is_given_once_and_said_once_until_what
         taken.count(session),
         1,
         "the lines of a session whose tree is not yet ended are given again: look at Attacher in crates/hive/src/daemon/launched/part.rs"
+    );
+}
+
+/// The variable that makes [`stalled_daemon`] run: the home of the daemon.
+const STALLED_ROLE: &str = "HIVE_LAUNCHED_STALLED";
+
+/// The variable that names the installed fake harness to [`stalled_daemon`].
+const STALLED_KIT: &str = "HIVE_LAUNCHED_STALLED_KIT";
+
+/// The name of [`stalled_daemon`] among the tests of the executable.
+const STALLED: &str = "part::stalled_daemon";
+
+/// The file of the home in which [`stalled_daemon`] writes the records of its commands, one text of
+/// an event a line, once each is written.
+const RECORDED: &str = "recorded.jsonl";
+
+/// The texts of the prompts of [`stalled_daemon`] and of the turn after the restart.
+const COUNT: &str = "Count the baskets.";
+const CARRY: &str = "Carry them in.";
+
+/// A writer of the daemon whose jobs never return: the part's thread, which waits for the writer
+/// to keep what came before a command, waits there, and does no command.
+struct Stalled;
+
+impl Write for Stalled {
+    fn write(&self, _: PartJob) -> Result<(), NotWritten> {
+        loop {
+            std::thread::park();
+        }
+    }
+
+    fn hand(&self, _: Handing) -> Result<Observed, NotWritten> {
+        Err(NotWritten::Lost)
+    }
+
+    fn ask_shadow(&self) {}
+
+    fn flight(&self) -> Arc<Flight> {
+        Arc::new(Flight::default())
+    }
+}
+
+/// A program of the test below: a daemon that takes up the four sessions of its home, records a
+/// prompt for the first three, an interrupt for the first and a stop for the fourth, and does none
+/// of them, as its writer never keeps what came before a command ([`Stalled`]); it writes the
+/// records in [`RECORDED`] and waits to be killed. Without its variable it passes at once.
+#[test]
+#[ignore = "a helper program that the tests of this file start; it does nothing without its variable"]
+fn stalled_daemon() {
+    let (Some(home), Some(kit)) = (
+        std::env::var_os(STALLED_ROLE),
+        std::env::var_os(STALLED_KIT),
+    ) else {
+        return;
+    };
+    let (home, kit) = (PathBuf::from(home), PathBuf::from(kit));
+    let mut daemon = Daemon::new(&home);
+    daemon.writer = Arc::new(Stalled);
+    let taken = Arc::new(Taken::default());
+    let mut part = part(every_seam(&home), &kit, &taken);
+    daemon.start(&mut part);
+    let sessions = part.held();
+    assert_eq!(sessions.len(), 4, "the daemon holds the four sessions");
+    for session in &sessions[..3] {
+        daemon
+            .ask(
+                &part,
+                "sessions.prompt",
+                Some(*session),
+                &serde_json::json!({ "text": COUNT }),
+            )
+            .unwrap_or_else(|answer| panic!("the prompt is refused: {}", answer.status));
+    }
+    for (route, session) in [
+        ("sessions.interrupt", sessions[0]),
+        ("sessions.stop", sessions[3]),
+    ] {
+        daemon
+            .ask(&part, route, Some(session), &serde_json::json!({}))
+            .unwrap_or_else(|answer| panic!("{route} is refused: {}", answer.status));
+    }
+    let texts = events(
+        &daemon
+            .memory
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .written
+            .reader(),
+    );
+    let mut lines = texts.join("\n");
+    lines.push('\n');
+    std::fs::write(home.join("recorded.part"), lines).expect("the records");
+    std::fs::rename(home.join("recorded.part"), home.join(RECORDED)).expect("the records");
+    loop {
+        std::thread::park();
+    }
+}
+
+/// How many times the stream of the session in `folder` replayed the prompt `text`: once for each
+/// time it reached the harness.
+fn replays(folder: &Path, text: &str) -> usize {
+    stream_lines(folder)
+        .iter()
+        .filter(|line| {
+            serde_json::from_str::<serde_json::Value>(line).is_ok_and(|value| {
+                value["type"].as_str() == Some("user")
+                    && value["message"]["content"].as_str() == Some(text)
+            })
+        })
+        .count()
+}
+
+/// The script line of B32 in the window that a drop of the part cannot reach: the daemon, a
+/// process of its own, is killed after it recorded a prompt for each of three launched sessions,
+/// an interrupt for the first and a stop for a fourth, and before it did any of them. After its
+/// restart each prompt reaches its session once and its turn goes on, the stop ends the fourth,
+/// and the interrupt, which would cut a later turn, is not sent. The keeper of a session refuses a
+/// prompt whose id it wrote, so that a prompt sent again after a restart reaches the harness once.
+#[test]
+fn the_commands_that_a_killed_daemon_recorded_and_did_not_do_are_done_once_after_its_restart_but_an_interrupt()
+ {
+    let home = Home::new("launched-part-taken-up").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let daemon = Daemon::new(home.folder()).with_kit(&kit, turns(2));
+    let first_taken = Arc::new(Taken::default());
+    let mut first = part(every_seam(home.folder()), &kit, &first_taken);
+    daemon.start(&mut first);
+    for brief in [
+        "Pick the apples.",
+        "Pick the pears.",
+        "Pick the plums.",
+        "Pick the quinces.",
+    ] {
+        daemon
+            .ask(&first, "sessions.launch", None, &launch_body(brief))
+            .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status));
+    }
+    daemon.within("the four sessions are launched", || first.held().len() == 4);
+    let sessions = first.held();
+    let folders = kept_folders(home.folder());
+    for (session, folder) in &folders {
+        daemon.within("each session takes its brief", || {
+            first_taken.count(*session) > 0 && stream_lines(folder).len() >= 2
+        });
+    }
+    drop(first);
+    let folder = |at: usize| folders[&sessions[at]].clone();
+
+    // The daemon that records the commands, killed as a process before it did any.
+    let mut stalled = std::process::Command::new(
+        std::env::current_exe().expect("the path of the test executable"),
+    )
+    .args([STALLED, "--exact", "--ignored", "--nocapture"])
+    .env(STALLED_ROLE, home.folder())
+    .env(STALLED_KIT, &kit)
+    .stdin(std::process::Stdio::null())
+    .spawn()
+    .expect("the daemon starts");
+    daemon.within("the daemon records its commands", || {
+        let ended = stalled.try_wait().ok().flatten();
+        assert!(ended.is_none(), "the daemon ended by itself: {ended:?}");
+        home.folder().join(RECORDED).exists()
+    });
+    stalled.kill().expect("the daemon is killed");
+    let _ = stalled.wait();
+    let recorded: Vec<String> = std::fs::read_to_string(home.folder().join(RECORDED))
+        .expect("the records")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    for at in 0..3 {
+        assert_eq!(
+            replays(&folder(at), COUNT),
+            0,
+            "a prompt reached its session before the kill, so the test holds nothing of the window between the record and the send"
+        );
+        let kept = std::fs::read_dir(folder(at).join(PENDING))
+            .map(Iterator::count)
+            .unwrap_or(0);
+        assert_eq!(
+            kept, 1,
+            "the prompt is not kept for the next start before its record is written: look at record in crates/hive/src/daemon/launched/commands.rs"
+        );
+    }
+    assert!(
+        folder(3).join(REACH).exists(),
+        "the fourth session ended before the restart"
+    );
+
+    // A command kept whose record the log does not hold, as one whose daemon was killed before
+    // its record was written: it does nothing at the restart.
+    let unrecorded = Pending::Prompt {
+        event: EventId::new(at(), [3; RANDOM_BYTES]),
+        text: "Drop the ladder.".into(),
+        prompt: ExternalId::from_reported("0d6b4ff2-7c1e-4b3a-9f0e-5a2c8d7e1b64").expect("an id"),
+    };
+    let unrecorded_file = folder(1)
+        .join(PENDING)
+        .join("00000000000000000000-unrecorded.json");
+    std::fs::write(
+        &unrecorded_file,
+        serde_json::to_vec(&unrecorded).expect("a command kept"),
+    )
+    .expect("the command kept");
+
+    // The restart, over the log that holds what the killed daemon recorded.
+    daemon
+        .memory
+        .run(|writing| writing.writer().append(recorded.clone()))
+        .expect("the records are kept");
+    let taken = Arc::new(Taken::default());
+    let mut again = part(every_seam(home.folder()), &kit, &taken);
+    daemon.start(&mut again);
+    for at in 0..3 {
+        daemon.within(
+            "each prompt that the killed daemon recorded reaches its session",
+            || replays(&folder(at), COUNT) == 1,
+        );
+    }
+    daemon.within(
+        "the stop that the killed daemon recorded ends its session",
+        || !folder(3).join(REACH).exists() && !again.held().contains(&sessions[3]),
+    );
+    for at in 0..4 {
+        daemon.within(
+            "a command done, or whose record the log does not hold, is no longer kept",
+            || {
+                std::fs::read_dir(folder(at).join(PENDING))
+                    .map_or(true, |mut read| read.next().is_none())
+            },
+        );
+    }
+
+    // The keeper refuses the prompt of an id that it wrote.
+    let prompted: serde_json::Value = recorded
+        .iter()
+        .filter_map(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .find(|value| {
+            value["kind"].as_str() == Some("session.prompted")
+                && value["session"].as_str() == Some(&sessions[0].to_string())
+        })
+        .expect("the record of the first session's prompt");
+    let id = ExternalId::from_reported(prompted["data"]["prompt"].as_str().expect("its id"))
+        .expect("an id");
+    let spawn = KeeperSpawn::new(
+        std::env::current_exe().expect("the path of the test executable"),
+        vec![
+            HELPER.into(),
+            "--exact".into(),
+            "--ignored".into(),
+            ONE_THREAD.into(),
+        ],
+        Arc::new(SystemClock),
+        Diagnostics::new().0,
+    );
+    let again_sent = spawn.send(
+        folder(0).to_str().expect("a folder of text"),
+        &hive_claude::steer::prompt(COUNT, Some(&id)),
+    );
+    assert!(
+        again_sent.is_err(),
+        "the keeper wrote a prompt whose id it wrote before: look at send in crates/hive/src/daemon/launched/keeper.rs"
+    );
+
+    for session in &sessions[..3] {
+        daemon
+            .ask(
+                &again,
+                "sessions.prompt",
+                Some(*session),
+                &serde_json::json!({ "text": CARRY }),
+            )
+            .unwrap_or_else(|answer| {
+                panic!("the prompt after the restart is refused: {}", answer.status)
+            });
+    }
+    for at in 0..3 {
+        let folder = folder(at);
+        daemon.within("each session goes on to its end", || {
+            !folder.join(REACH).exists()
+        });
+        assert_eq!(
+            (replays(&folder, COUNT), replays(&folder, CARRY)),
+            (1, 1),
+            "a session did not take each prompt once"
+        );
+    }
+    assert_eq!(
+        replays(&folder(1), "Drop the ladder."),
+        0,
+        "a command kept whose record the log does not hold was done"
+    );
+    assert!(
+        !answered_interrupt(&folder(0)),
+        "the interrupt that the killed daemon recorded was sent after the restart, where it would cut a later turn"
+    );
+}
+
+/// A daemon that stops in order stops the part first and lets the writer end its jobs, so the
+/// record of a prompt may be written once the part is stopped: the prompt is done after the
+/// restart, as one that a killed daemon recorded.
+#[test]
+fn a_prompt_recorded_once_the_part_stopped_reaches_its_session_after_the_restart() {
+    let home = Home::new("launched-part-stopped").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, folder) = one_session(&home, &kit, turns(1));
+    let prompt = recording(
+        &launched,
+        "sessions.prompt",
+        Some(session),
+        &serde_json::json!({ "text": COUNT }),
+    )
+    .unwrap_or_else(|answer| panic!("the prompt is refused: {}", answer.status));
+    drop(launched);
+    daemon
+        .memory
+        .run(|writing| prompt.record(writing))
+        .expect("the record is written");
+    assert_eq!(
+        replays(&folder, COUNT),
+        0,
+        "a part that stopped sent a prompt"
+    );
+    let taken = Arc::new(Taken::default());
+    let mut again = part(every_seam(home.folder()), &kit, &taken);
+    daemon.start(&mut again);
+    daemon.within("the session takes the prompt and ends", || {
+        !folder.join(REACH).exists()
+    });
+    assert_eq!(
+        replays(&folder, COUNT),
+        1,
+        "the session did not take the prompt once: look at record in crates/hive/src/daemon/launched/commands.rs"
+    );
+}
+
+/// The intake, which takes nothing of the session `closed` until the test opens it: a store that is
+/// slow to keep what the session wrote.
+struct Gated {
+    taken: Arc<Taken>,
+    closed: SessionId,
+    open: AtomicBool,
+    /// How many lines were handed so far, those that wait among them.
+    handed: AtomicUsize,
+}
+
+impl Intake for Gated {
+    fn take(&self, session: SessionId, observed: Observed) -> io::Result<()> {
+        self.handed.fetch_add(1, Ordering::SeqCst);
+        let (_open, pause) = mpsc::channel::<()>();
+        while session == self.closed && !self.open.load(Ordering::SeqCst) {
+            let _ = pause.recv_timeout(Duration::from_millis(10));
+        }
+        self.taken.take(session, observed)
+    }
+}
+
+/// The part over the seams of the home, whose intake is `intake`, and which tries a command of a
+/// keeper that does not answer for `act_most` milliseconds.
+fn part_into(home: &Path, kit: &Path, intake: Arc<dyn Intake>, act_most: u64) -> Launched {
+    part_with(
+        every_seam(home),
+        intake,
+        Keeper {
+            act_most,
+            ..helper(kit, 600)
+        },
+    )
+}
+
+/// The daemon's spawn as the tests ask a keeper past the part.
+fn past_the_part() -> KeeperSpawn {
+    KeeperSpawn::new(
+        std::env::current_exe().expect("the path of the test executable"),
+        vec![
+            HELPER.into(),
+            "--exact".into(),
+            "--ignored".into(),
+            ONE_THREAD.into(),
+        ],
+        Arc::new(SystemClock),
+        Diagnostics::new().0,
+    )
+}
+
+/// Keeps a command of `route` for the session `session` as a daemon does that is killed between its
+/// record and its act: checked while the part `before` ran, and recorded once it is gone.
+fn left_kept(daemon: &Daemon, before: Launched, asked: &[(&str, SessionId, serde_json::Value)]) {
+    let recordings: Vec<Recording> = asked
+        .iter()
+        .map(|(route, session, body)| {
+            recording(&before, route, Some(*session), body)
+                .unwrap_or_else(|answer| panic!("{route} is refused: {}", answer.status))
+        })
+        .collect();
+    drop(before);
+    for recording in recordings {
+        daemon
+            .memory
+            .run(|writing| recording.record(writing))
+            .expect("the record is written");
+    }
+}
+
+/// How many commands are kept in `folder`.
+fn left_pending(folder: &Path) -> usize {
+    std::fs::read_dir(folder.join(PENDING)).map_or(0, Iterator::count)
+}
+
+/// The prompts that the session in `folder` took, in the order in which it took them.
+fn prompts_taken(folder: &Path) -> Vec<String> {
+    stream_lines(folder)
+        .iter()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|value| value["type"].as_str() == Some("user"))
+        .filter_map(|value| value["message"]["content"].as_str().map(str::to_owned))
+        .collect()
+}
+
+fn text(text: &str) -> serde_json::Value {
+    serde_json::json!({ "text": text })
+}
+
+/// A session that is stopped is held, and kept for the next start, until the intake took each line
+/// of its stream: that of a stop kept before a kill, whose session ended or took a turn while no
+/// daemon ran, and that of a stop of the running part.
+#[test]
+fn a_stopped_session_is_let_go_only_once_each_line_of_its_stream_is_taken() {
+    for (ends, kept_before) in [(true, true), (false, true), (false, false)] {
+        let home = Home::new("launched-part-stop-whole").expect("a folder");
+        let _ends = Ends(home.folder().to_owned());
+        let kit = installed(home.folder());
+        let (daemon, launched, session, folder) =
+            one_session(&home, &kit, turns(if ends { 1 } else { 3 }));
+        let stop = ("sessions.stop", session, serde_json::json!({}));
+        if kept_before {
+            left_kept(&daemon, launched, std::slice::from_ref(&stop));
+        } else {
+            drop(launched);
+        }
+        // The turn that no daemon takes.
+        past_the_part()
+            .send(
+                folder.to_str().expect("a folder of text"),
+                &hive_claude::steer::prompt(CARRY, None),
+            )
+            .expect("the session takes a turn");
+        daemon.within("the session takes the turn", || replayed(&folder, CARRY));
+        if ends {
+            daemon.within("the session ends", || !folder.join(REACH).exists());
+        }
+        let taken = Arc::new(Taken::default());
+        let intake = Arc::new(Gated {
+            taken: Arc::clone(&taken),
+            closed: session,
+            open: AtomicBool::new(false),
+            handed: AtomicUsize::new(0),
+        });
+        let mut again = part_into(
+            home.folder(),
+            &kit,
+            Arc::clone(&intake) as Arc<dyn Intake>,
+            60_000,
+        );
+        daemon.start(&mut again);
+        if !kept_before {
+            daemon
+                .ask(&again, stop.0, Some(session), &stop.2)
+                .unwrap_or_else(|answer| panic!("the stop is refused: {}", answer.status));
+        }
+        daemon.within("the session is stopped", || !folder.join(REACH).exists());
+        // Longer than a stop that waits for nothing takes to let the session go.
+        let (_open, pause) = mpsc::channel::<()>();
+        let _ = pause.recv_timeout(Duration::from_millis(1_500));
+        assert!(
+            again.held() == [session] && folder.join(KEPT).exists() && left_pending(&folder) == 1,
+            "the session is let go with lines of its stream untaken: look at stop in crates/hive/src/daemon/launched/part.rs"
+        );
+        intake.open.store(true, Ordering::SeqCst);
+        daemon.within("the session is let go", || again.held().is_empty());
+        // A line may be taken twice: the stop reads the stream itself where the part has not taken
+        // the session up again yet, and the take-up then reads it too. The store takes each once.
+        assert_eq!(
+            taken.by_one(session),
+            stream_lines(&folder).len(),
+            "no reader gave each line of the stream: look at stop in crates/hive/src/daemon/launched/part.rs"
+        );
+        daemon.within("the stop is kept no more", || {
+            left_pending(&folder) == 0 && !folder.join(KEPT).exists()
+        });
+    }
+}
+
+/// Two prompts kept for one session reach it in the order in which they were recorded, and so do as
+/// many as take more than one digit to count.
+#[test]
+fn the_commands_kept_for_one_session_are_done_in_their_order() {
+    let home = Home::new("launched-part-order").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, folder) = one_session(&home, &kit, turns(12));
+    let rows: Vec<String> = (0..11).map(|row| format!("Row {row}.")).collect();
+    let asked: Vec<_> = rows
+        .iter()
+        .map(|row| ("sessions.prompt", session, text(row)))
+        .collect();
+    left_kept(&daemon, launched, &asked);
+    let taken = Arc::new(Taken::default());
+    let mut again = part(every_seam(home.folder()), &kit, &taken);
+    daemon.start(&mut again);
+    daemon.within("each prompt reaches the session", || {
+        prompts_taken(&folder).len() > rows.len()
+    });
+    assert_eq!(
+        prompts_taken(&folder)[1..],
+        rows,
+        "the prompts reached the session in another order: look at Worker::step and pending_in in crates/hive/src/daemon/launched/part.rs"
+    );
+}
+
+/// The writer of the store, which tells nothing while its queue is full.
+struct Full {
+    memory: Arc<Memory>,
+    full: AtomicBool,
+}
+
+impl Write for Full {
+    fn write(&self, job: PartJob) -> Result<(), NotWritten> {
+        if self.full.load(Ordering::SeqCst) {
+            return Err(NotWritten::Busy(hive::daemon::keep::Busy::Full));
+        }
+        self.memory.write(job)
+    }
+
+    fn hand(&self, _: Handing) -> Result<Observed, NotWritten> {
+        Err(NotWritten::Lost)
+    }
+
+    fn ask_shadow(&self) {}
+
+    fn flight(&self) -> Arc<Flight> {
+        Arc::new(Flight::default())
+    }
+}
+
+/// While the writer does not tell whether a record is kept, its command and those after it wait, and
+/// stay kept for the next start; then they are done in their order.
+#[test]
+fn the_commands_of_a_session_wait_in_their_order_while_the_writer_is_full() {
+    let home = Home::new("launched-part-full").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (mut daemon, launched, session, folder) = one_session(&home, &kit, turns(4));
+    drop(launched);
+    let full = Arc::new(Full {
+        memory: Arc::clone(&daemon.memory),
+        full: AtomicBool::new(true),
+    });
+    daemon.writer = Arc::clone(&full) as Arc<dyn Write>;
+    let taken = Arc::new(Taken::default());
+    let start = || {
+        let mut part = part(every_seam(home.folder()), &kit, &taken);
+        daemon.start(&mut part);
+        part
+    };
+    let again = start();
+    for row in ["First.", "Second.", "Third."] {
+        daemon
+            .ask(&again, "sessions.prompt", Some(session), &text(row))
+            .unwrap_or_else(|answer| panic!("the prompt is refused: {}", answer.status));
+    }
+    daemon.within("the part says that it waits", || {
+        daemon.diagnosed().contains("is not known yet")
+    });
+    drop(again);
+    assert_eq!(
+        (left_pending(&folder), prompts_taken(&folder).len()),
+        (3, 1),
+        "a command whose record is not known to be kept was sent or dropped: look at Worker::step in crates/hive/src/daemon/launched/part.rs"
+    );
+    let _again = start();
+    daemon.within("the part asks again", || {
+        daemon.diagnosed().matches("is not known yet").count() >= 2
+    });
+    full.full.store(false, Ordering::SeqCst);
+    daemon.within("each prompt reaches the session", || {
+        prompts_taken(&folder).len() == 4
+    });
+    assert_eq!(prompts_taken(&folder)[1..], ["First.", "Second.", "Third."]);
+    daemon.within("no command is kept any more", || left_pending(&folder) == 0);
+}
+
+/// A stop goes ahead of the prompts of its session that are not sent, which are said and kept no
+/// more, and reaches the session that it was given for: the other session runs on and takes its
+/// prompt.
+#[test]
+fn a_stop_goes_ahead_of_the_prompts_not_yet_sent_and_ends_its_own_session_alone() {
+    let home = Home::new("launched-part-stop-ahead").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, folder) = one_session(&home, &kit, turns(3));
+    let other = daemon
+        .ask(
+            &launched,
+            "sessions.launch",
+            None,
+            &launch_body("Pick the pears."),
+        )
+        .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status))
+        .expect("a launch names its session");
+    daemon.within("the other session is launched", || {
+        launched.held().len() == 2
+    });
+    let other_folder = kept_folders(home.folder())
+        .remove(&other)
+        .expect("the other session is kept");
+    daemon.within("the other session takes its brief", || {
+        stream_lines(&other_folder).len() >= 2
+    });
+    left_kept(
+        &daemon,
+        launched,
+        &[
+            ("sessions.prompt", session, text(COUNT)),
+            ("sessions.prompt", other, text(COUNT)),
+            ("sessions.stop", session, serde_json::json!({})),
+        ],
+    );
+    let taken = Arc::new(Taken::default());
+    let mut again = part(every_seam(home.folder()), &kit, &taken);
+    daemon.start(&mut again);
+    daemon.within("the session is stopped", || again.held() == [other]);
+    daemon.within("the other session takes its prompt", || {
+        replayed(&other_folder, COUNT)
+    });
+    assert!(
+        other_folder.join(REACH).exists(),
+        "the stop ended another session"
+    );
+    assert!(
+        !replayed(&folder, COUNT),
+        "a prompt was sent ahead of the stop: look at Worker::step in crates/hive/src/daemon/launched/part.rs"
+    );
+    daemon.within("the prompt is said as not sent, and kept no more", || {
+        daemon.diagnosed().contains("the session is stopped first") && left_pending(&folder) == 0
+    });
+}
+
+/// A prompt kept for a session that ended while no daemon ran is said as not sent and kept no more,
+/// whether the part forgot the session first or an earlier daemon let it go.
+#[test]
+fn a_prompt_kept_for_a_session_that_ended_is_said_as_not_sent() {
+    for let_go in [false, true] {
+        let home = Home::new("launched-part-prompt-ended").expect("a folder");
+        let _ends = Ends(home.folder().to_owned());
+        let kit = installed(home.folder());
+        let (daemon, launched, session, folder) = one_session(&home, &kit, turns(1));
+        left_kept(
+            &daemon,
+            launched,
+            &[("sessions.prompt", session, text(COUNT))],
+        );
+        past_the_part()
+            .send(
+                folder.to_str().expect("a folder of text"),
+                &hive_claude::steer::prompt(CARRY, None),
+            )
+            .expect("the session takes its last turn");
+        daemon.within("the session ends", || !folder.join(REACH).exists());
+        if let_go {
+            std::fs::remove_file(folder.join(KEPT)).expect("an earlier daemon let it go");
+        }
+        let taken = Arc::new(Taken::default());
+        let mut again = part(every_seam(home.folder()), &kit, &taken);
+        daemon.start(&mut again);
+        daemon.within("the prompt is kept no more", || left_pending(&folder) == 0);
+        daemon.within("the prompt is said as not sent", || {
+            daemon.diagnosed().contains("is not sent: ")
+        });
+    }
+}
+
+/// Puts a port that closes each connection unanswered, as a keeper whose places are all taken, in
+/// the place of the keeper of the session in `folder`, and gives the bytes of the keeper's own
+/// reach.
+fn busy_keeper(folder: &Path) -> Vec<u8> {
+    let own = std::fs::read(folder.join(REACH)).expect("the reach");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+    let mut reach: serde_json::Value = serde_json::from_slice(&own).expect("the reach reads");
+    reach["port"] = serde_json::json!(listener.local_addr().expect("the port's address").port());
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let _ = stream.set_read_timeout(Some(WAIT));
+            let _ = BufReader::new(&stream).read_line(&mut String::new());
+        }
+    });
+    std::fs::write(folder.join(REACH), reach.to_string()).expect("the reach");
+    own
+}
+
+/// A command of a session whose keeper does not answer is tried again until it does: the prompt
+/// reaches the session, and the stop ends it. The commands of another session do not wait for it.
+#[test]
+fn a_command_that_the_keeper_does_not_answer_is_tried_again_until_it_does() {
+    for route in ["sessions.prompt", "sessions.stop"] {
+        let home = Home::new("launched-part-busy").expect("a folder");
+        let _ends = Ends(home.folder().to_owned());
+        let kit = installed(home.folder());
+        let (daemon, launched, session, folder) = one_session(&home, &kit, turns(3));
+        let body = if route == "sessions.prompt" {
+            text(COUNT)
+        } else {
+            serde_json::json!({})
+        };
+        left_kept(&daemon, launched, &[(route, session, body)]);
+        let own = busy_keeper(&folder);
+        let taken = Arc::new(Taken::default());
+        let mut again = part_into(home.folder(), &kit, taken, 60_000);
+        daemon.start(&mut again);
+        daemon.within("the part says that the command is not done yet", || {
+            daemon.diagnosed().contains("; it is tried again")
+        });
+        assert_eq!(
+            left_pending(&folder),
+            1,
+            "a command that nothing answered is dropped: look at Worker::step in crates/hive/src/daemon/launched/part.rs"
+        );
+        std::fs::write(folder.join(REACH), own).expect("the keeper answers again");
+        daemon.within("the command is done", || {
+            if route == "sessions.prompt" {
+                replays(&folder, COUNT) == 1
+            } else {
+                again.held().is_empty() && !folder.join(REACH).exists()
+            }
+        });
+        daemon.within("the command is kept no more", || left_pending(&folder) == 0);
+    }
+}
+
+/// A keeper that never answers is asked up to the bound: the prompt is then given up with words and
+/// kept no more, and the stop is said and left to the next start.
+#[test]
+fn a_command_that_no_keeper_answers_within_the_bound_is_given_up_with_words() {
+    for (route, words, left) in [
+        ("sessions.prompt", "is given up", 0),
+        ("sessions.stop", "is left to the next start", 1),
+    ] {
+        let home = Home::new("launched-part-bound").expect("a folder");
+        let _ends = Ends(home.folder().to_owned());
+        let kit = installed(home.folder());
+        let (daemon, launched, session, folder) = one_session(&home, &kit, turns(3));
+        let body = if left == 0 {
+            text(COUNT)
+        } else {
+            serde_json::json!({})
+        };
+        left_kept(&daemon, launched, &[(route, session, body)]);
+        let own = busy_keeper(&folder);
+        let taken = Arc::new(Taken::default());
+        let mut again = part_into(home.folder(), &kit, taken, 1_500);
+        daemon.start(&mut again);
+        daemon.within("the command is given up with words", || {
+            daemon.diagnosed().contains(words)
+        });
+        daemon.within("a prompt given up is kept no more", || {
+            left_pending(&folder) == left
+        });
+        assert_eq!(again.held(), [session], "a session that runs is let go");
+        // The keeper's own reach, by which the end of the test ends its session.
+        std::fs::write(folder.join(REACH), own).expect("the reach");
+    }
+}
+
+/// A command kept that does not read, as one that another build wrote, is said, and its file is left.
+#[test]
+fn a_kept_command_that_does_not_read_is_said_and_left() {
+    let home = Home::new("launched-part-unread").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, folder) = one_session(&home, &kit, turns(2));
+    left_kept(
+        &daemon,
+        launched,
+        &[("sessions.prompt", session, text(COUNT))],
+    );
+    let unread = folder
+        .join(PENDING)
+        .join("00000000000000000000-another-build.json");
+    std::fs::write(&unread, b"{\"act\":\"dance\"}").expect("the file");
+    let taken = Arc::new(Taken::default());
+    let mut again = part(every_seam(home.folder()), &kit, &taken);
+    daemon.start(&mut again);
+    daemon.within("the prompt after it reaches the session", || {
+        replayed(&folder, COUNT) && left_pending(&folder) == 1
+    });
+    assert!(
+        unread.exists(),
+        "a command that does not read is removed: look at pending_in in crates/hive/src/daemon/launched/part.rs"
+    );
+    daemon.within("the part says that the command does not read", || {
+        daemon.diagnosed().contains("does not read")
+    });
+}
+
+/// The writer of a store that keeps nothing.
+struct Refusing(MemoryStore);
+
+impl Writer for Refusing {
+    fn store(&self) -> StoreId {
+        self.0.store()
+    }
+
+    fn append(
+        &mut self,
+        _: Vec<String>,
+    ) -> Result<Vec<hive_store::contract::Appended>, hive_store::contract::StoreError> {
+        Err(hive_store::contract::StoreError::new("the disk is full"))
+    }
+
+    fn claim(
+        &mut self,
+        _: ProjectId,
+        _: &hive_core::name::RunName,
+        _: RunId,
+    ) -> Result<hive_store::contract::Claim, hive_store::contract::StoreError> {
+        Err(hive_store::contract::StoreError::new("the disk is full"))
+    }
+}
+
+impl Writing for Refusing {
+    fn view(&self, read: &mut dyn FnMut(&dyn Reader)) {
+        read(&self.0.reader());
+    }
+
+    fn writer(&mut self) -> &mut dyn Writer {
+        self
+    }
+}
+
+/// A command whose record the store did not write is kept no more, so that no start does it.
+#[test]
+fn a_command_whose_record_is_not_written_is_not_kept() {
+    let home = Home::new("launched-part-unwritten").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (_daemon, launched, session, folder) = one_session(&home, &kit, turns(2));
+    let prompt = recording(&launched, "sessions.prompt", Some(session), &text(COUNT))
+        .unwrap_or_else(|answer| panic!("the prompt is refused: {}", answer.status));
+    let mut refusing = Refusing(MemoryStore::new(StoreId::new(
+        hive_core::clock::Draw::given(at(), [21; RANDOM_BYTES]),
+    )));
+    assert!(prompt.record(&mut refusing).is_err());
+    assert_eq!(
+        left_pending(&folder),
+        0,
+        "a command whose record is not written is kept: look at record in crates/hive/src/daemon/launched/commands.rs"
+    );
+}
+
+/// Starts a part over a home whose session was stopped and ended with a turn that no daemon took,
+/// and shuts it while its readers wait in the intake: what they were not given since is taken at the
+/// next start, since the part that shut lets nothing go.
+#[test]
+fn a_part_shut_while_a_stop_takes_the_stream_leaves_the_session_to_the_next_start() {
+    let home = Home::new("launched-part-stop-shut").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, folder) = one_session(&home, &kit, turns(1));
+    left_kept(
+        &daemon,
+        launched,
+        &[("sessions.stop", session, serde_json::json!({}))],
+    );
+    last_turn(&daemon, &folder);
+    let intake = Arc::new(Gated {
+        taken: Arc::new(Taken::default()),
+        closed: session,
+        open: AtomicBool::new(false),
+        handed: AtomicUsize::new(0),
+    });
+    let mut again = part_into(
+        home.folder(),
+        &kit,
+        Arc::clone(&intake) as Arc<dyn Intake>,
+        60_000,
+    );
+    daemon.start(&mut again);
+    daemon.within("the stop and the take-up both read the stream", || {
+        intake.handed.load(Ordering::SeqCst) == 2
+    });
+    let commands = again.commands();
+    let stopping = std::thread::spawn(move || drop(again));
+    daemon.within("the part is shut", || {
+        asked_of(
+            &commands,
+            "sessions.stop",
+            Some(session),
+            &serde_json::json!({}),
+        )
+        .is_err()
+    });
+    intake.open.store(true, Ordering::SeqCst);
+    stopping.join().expect("the part stops");
+    assert!(
+        folder.join(KEPT).exists() && left_pending(&folder) == 1,
+        "a part that shut let the session go with lines untaken: look at stop in crates/hive/src/daemon/launched/part.rs"
+    );
+    let taken = Arc::new(Taken::default());
+    let mut last = part(every_seam(home.folder()), &kit, &taken);
+    daemon.start(&mut last);
+    daemon.within("the session is let go", || {
+        last.held().is_empty() && left_pending(&folder) == 0
+    });
+    assert_eq!(taken.by_one(session), stream_lines(&folder).len());
+}
+
+/// Gives the session in `folder` its last turn while no daemon runs, and waits until it ended.
+fn last_turn(daemon: &Daemon, folder: &Path) {
+    past_the_part()
+        .send(
+            folder.to_str().expect("a folder of text"),
+            &hive_claude::steer::prompt(CARRY, None),
+        )
+        .expect("the session takes its last turn");
+    daemon.within("the session ends", || !folder.join(REACH).exists());
+}
+
+/// A port in the place of a keeper's, which passes each connection on to the keeper until the test
+/// cuts it, and then closes those that it holds and each new one unanswered.
+struct Relay {
+    /// The keeper's own reach.
+    own: Vec<u8>,
+    cut: Arc<AtomicBool>,
+    held: Arc<Mutex<Vec<Arc<TcpStream>>>>,
+}
+
+impl Relay {
+    fn before(folder: &Path) -> Self {
+        let (listener, own) = in_the_place_of(folder);
+        let reach: Reach = serde_json::from_slice(&own).expect("the reach reads");
+        let cut = Arc::new(AtomicBool::new(false));
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let (cuts, holds) = (Arc::clone(&cut), Arc::clone(&held));
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let _ = stream.set_read_timeout(Some(WAIT));
+                if cuts.load(Ordering::SeqCst) {
+                    let _ = BufReader::new(&stream).read_line(&mut String::new());
+                    continue;
+                }
+                let _ = stream.set_read_timeout(None);
+                let stream = Arc::new(stream);
+                let keeper = Arc::new(
+                    TcpStream::connect((Ipv4Addr::LOCALHOST, reach.port))
+                        .expect("the keeper's port"),
+                );
+                for (from, to) in [(&stream, &keeper), (&keeper, &stream)] {
+                    let (from, to) = (Arc::clone(from), Arc::clone(to));
+                    std::thread::spawn(move || {
+                        let _ = io::copy(&mut &*from, &mut &*to);
+                        let _ = to.shutdown(Shutdown::Both);
+                    });
+                }
+                holds
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend([stream, keeper]);
+            }
+        });
+        Self { own, cut, held }
+    }
+
+    fn cut(&self) {
+        self.cut.store(true, Ordering::SeqCst);
+        for stream in &*self.held.lock().unwrap_or_else(PoisonError::into_inner) {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+/// Puts a port of the test in the place of the keeper's of the session in `folder`, and gives it
+/// with the bytes of the keeper's own reach.
+fn in_the_place_of(folder: &Path) -> (TcpListener, Vec<u8>) {
+    let own = std::fs::read(folder.join(REACH)).expect("the reach");
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+    let mut reach: serde_json::Value = serde_json::from_slice(&own).expect("the reach reads");
+    reach["port"] = serde_json::json!(listener.local_addr().expect("the port's address").port());
+    std::fs::write(folder.join(REACH), reach.to_string()).expect("the reach");
+    (listener, own)
+}
+
+/// A follower that gave a stream up before its end did not give it whole: a stop reads the stream
+/// itself before it lets the session go, with the turn that the follower missed.
+#[test]
+fn a_stop_reads_the_stream_that_its_follower_gave_up() {
+    let home = Home::new("launched-part-given-up").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, folder) = one_session(&home, &kit, turns(3));
+    drop(launched);
+    let relay = Relay::before(&folder);
+    let taken = Arc::new(Taken::default());
+    let mut again = part_into(
+        home.folder(),
+        &kit,
+        Arc::clone(&taken) as Arc<dyn Intake>,
+        60_000,
+    );
+    daemon.start(&mut again);
+    daemon.within("the stream is followed", || {
+        taken.count(session) == stream_lines(&folder).len()
+    });
+    relay.cut();
+    daemon.within("the follower gives up", || {
+        daemon.diagnosed().contains("follows the launched session")
+    });
+    std::fs::write(folder.join(REACH), &relay.own).expect("the reach");
+    past_the_part()
+        .send(
+            folder.to_str().expect("a folder of text"),
+            &hive_claude::steer::prompt(CARRY, None),
+        )
+        .expect("the session takes a turn");
+    daemon.within("the session takes the turn", || replayed(&folder, CARRY));
+    daemon
+        .ask(
+            &again,
+            "sessions.stop",
+            Some(session),
+            &serde_json::json!({}),
+        )
+        .unwrap_or_else(|answer| panic!("the stop is refused: {}", answer.status));
+    daemon.within("the session is let go", || again.held().is_empty());
+    assert_eq!(
+        taken.by_one(session),
+        stream_lines(&folder).len(),
+        "the turn that the follower missed is lost: look at stop in crates/hive/src/daemon/launched/part.rs"
+    );
+}
+
+/// The prompt whose file `path` holds it: its id.
+fn prompt_in(path: &Path) -> ExternalId {
+    match serde_json::from_slice(&std::fs::read(path).expect("the file")).expect("it reads") {
+        Pending::Prompt { prompt, .. } => prompt,
+        Pending::Stop { .. } => panic!("a stop in the place of a prompt"),
+    }
+}
+
+/// The files of the commands kept in `folder`, in their order.
+fn pending_files(folder: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(folder.join(PENDING))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    files.sort();
+    files
+}
+
+/// A prompt that a killed daemon sent and still kept counts as sent once the keeper says that it
+/// wrote its id: it reaches the harness once, and the prompt after it does not wait.
+#[test]
+fn a_prompt_sent_before_the_kill_is_done_and_holds_back_none_after_it() {
+    let home = Home::new("launched-part-sent").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, folder) = one_session(&home, &kit, turns(3));
+    left_kept(
+        &daemon,
+        launched,
+        &[
+            ("sessions.prompt", session, text(COUNT)),
+            ("sessions.prompt", session, text(CARRY)),
+        ],
+    );
+    let first = prompt_in(&pending_files(&folder)[0]);
+    past_the_part()
+        .send(
+            folder.to_str().expect("a folder of text"),
+            &hive_claude::steer::prompt(COUNT, Some(&first)),
+        )
+        .expect("the prompt is sent before the kill");
+    let taken = Arc::new(Taken::default());
+    let mut again = part(every_seam(home.folder()), &kit, &taken);
+    daemon.start(&mut again);
+    daemon.within("the prompt after it reaches the session", || {
+        replays(&folder, CARRY) == 1 && left_pending(&folder) == 0
+    });
+    assert_eq!(replays(&folder, COUNT), 1);
+}
+
+/// An interrupt goes ahead of a prompt that waits for its keeper, is tried once and is said, and is
+/// not sent once the keeper answers again.
+#[test]
+fn an_interrupt_goes_ahead_of_a_prompt_that_waits_and_is_tried_once() {
+    let home = Home::new("launched-part-interrupt-ahead").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, folder) = one_session(&home, &kit, turns(3));
+    left_kept(
+        &daemon,
+        launched,
+        &[("sessions.prompt", session, text(COUNT))],
+    );
+    let own = busy_keeper(&folder);
+    let mut again = part_into(home.folder(), &kit, Arc::new(Taken::default()), 60_000);
+    daemon.start(&mut again);
+    daemon.within("the prompt waits", || {
+        daemon.diagnosed().contains("; it is tried again")
+    });
+    daemon
+        .ask(
+            &again,
+            "sessions.interrupt",
+            Some(session),
+            &serde_json::json!({}),
+        )
+        .unwrap_or_else(|answer| panic!("the interrupt is refused: {}", answer.status));
+    daemon.within("the interrupt is tried and said", || {
+        daemon.diagnosed().contains("it is not tried again")
+    });
+    assert_eq!(left_pending(&folder), 1, "the prompt waits no more");
+    std::fs::write(folder.join(REACH), own).expect("the keeper answers again");
+    daemon.within("the prompt reaches the session", || {
+        replays(&folder, COUNT) == 1
+    });
+    daemon
+        .ask(&again, "sessions.prompt", Some(session), &text(CARRY))
+        .unwrap_or_else(|answer| panic!("the prompt is refused: {}", answer.status));
+    daemon.within("so does the one after it", || replays(&folder, CARRY) == 1);
+    assert!(
+        !answered_interrupt(&folder),
+        "a late interrupt reached the session"
+    );
+}
+
+/// While the keeper of one session is slow to answer, the commands of the other sessions go on: the
+/// pause before the next try is counted from the end of the last one, by the daemon's clock, and
+/// grows with each try, and what is said of the command is said once.
+#[test]
+fn a_slow_keeper_is_asked_after_a_growing_pause_in_which_another_session_goes_on() {
+    let home = Home::new("launched-part-slow").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (mut daemon, launched, _, _) = one_session(&home, &kit, turns(6));
+    daemon
+        .ask(
+            &launched,
+            "sessions.launch",
+            None,
+            &launch_body("Pick the pears."),
+        )
+        .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status));
+    daemon.within("the other session is launched", || {
+        launched.held().len() == 2
+    });
+    // The slow one is the first in the order of the ids, in which nothing else would decide.
+    let folders: Vec<(SessionId, PathBuf)> = kept_folders(home.folder()).into_iter().collect();
+    for (_, folder) in &folders {
+        daemon.within("each session takes its brief", || {
+            stream_lines(folder).len() >= 2
+        });
+    }
+    drop(launched);
+    let clock = SimulatedClock::new(at());
+    daemon.clock = Arc::new(clock.clone());
+    let taken = Arc::new(Taken::default());
+    let mut again = part(every_seam(home.folder()), &kit, &taken);
+    daemon.start(&mut again);
+    for (session, folder) in &folders {
+        daemon.within("each stream is followed", || {
+            taken.count(*session) == stream_lines(folder).len()
+        });
+    }
+    let [(slow, slow_folder), (other, other_folder)] = &folders[..] else {
+        panic!("two sessions are kept");
+    };
+    let (listener, own) = in_the_place_of(slow_folder);
+    listener.set_nonblocking(true).expect("the port");
+    let asks = |session: SessionId, row: &str| {
+        daemon
+            .ask(&again, "sessions.prompt", Some(session), &text(row))
+            .unwrap_or_else(|answer| panic!("the prompt is refused: {}", answer.status));
+    };
+    // The next ask of the slow keeper, which the test holds open once it read its first line.
+    let asked = || {
+        let mut held = None;
+        daemon.within("the slow keeper is asked", || {
+            held = listener.accept().ok().map(|(stream, _)| stream);
+            held.is_some()
+        });
+        let stream = held.expect("a connection");
+        stream.set_nonblocking(false).expect("the connection");
+        stream.set_read_timeout(Some(WAIT)).expect("its wait");
+        BufReader::new(&stream)
+            .read_line(&mut String::new())
+            .expect("the ask begins");
+        stream
+    };
+    // The part's thread does the prompt of the other session once the try of the slow one ended.
+    let goes_on = |row: &str| {
+        daemon.within("the other session takes its prompt", || {
+            replays(other_folder, row) == 1
+        });
+        assert!(
+            listener.accept().is_err(),
+            "the slow keeper is asked again before its pause is over: look at step in crates/hive/src/daemon/launched/part.rs"
+        );
+    };
+    let second = |count: u64| {
+        clock.advance(hive_core::time::Duration::from_millis(count * 1_000).expect("a time"));
+    };
+    asks(*slow, COUNT);
+    let first = asked();
+    asks(*other, "One.");
+    second(5);
+    drop(first);
+    goes_on("One.");
+    second(1);
+    drop(asked());
+    asks(*other, "Two.");
+    goes_on("Two.");
+    // The second pause is of two seconds.
+    second(1);
+    asks(*other, "Three.");
+    goes_on("Three.");
+    second(1);
+    drop(asked());
+    asks(*other, "Four.");
+    goes_on("Four.");
+    assert_eq!(
+        daemon.diagnosed().matches("; it is tried again").count(),
+        1,
+        "the same words are said again"
+    );
+    std::fs::write(slow_folder.join(REACH), own).expect("the reach");
+    second(4);
+    daemon.within("the slow session takes its prompt", || {
+        replays(slow_folder, COUNT) == 1
+    });
+}
+
+/// A prompt or a stop that cannot be kept for the next start is refused, and leaves no record.
+#[test]
+fn a_command_that_cannot_be_kept_is_refused_and_not_recorded() {
+    let home = Home::new("launched-part-unkept").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, folder) = one_session(&home, &kit, turns(2));
+    // A file in the place of the folder that would hold it.
+    let _ = std::fs::remove_dir_all(folder.join(PENDING));
+    std::fs::write(folder.join(PENDING), b"").expect("the file");
+    let before = daemon.memory.kinds();
+    for (route, body) in [
+        ("sessions.prompt", text(COUNT)),
+        ("sessions.stop", serde_json::json!({})),
+    ] {
+        let asked = recording(&launched, route, Some(session), &body)
+            .unwrap_or_else(|answer| panic!("{route} is refused: {}", answer.status));
+        assert!(
+            daemon.memory.run(|writing| asked.record(writing)).is_err(),
+            "{route} is recorded and not kept: look at record in crates/hive/src/daemon/launched/commands.rs"
+        );
+    }
+    assert_eq!(daemon.memory.kinds(), before);
+    assert!(folder.join(REACH).exists() && !replayed(&folder, COUNT));
+}
+
+/// The stop of a session that is let go already is kept no more.
+#[test]
+fn a_stop_kept_for_a_session_let_go_is_removed() {
+    let home = Home::new("launched-part-stop-old").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, folder) = one_session(&home, &kit, turns(1));
+    left_kept(
+        &daemon,
+        launched,
+        &[("sessions.stop", session, serde_json::json!({}))],
+    );
+    last_turn(&daemon, &folder);
+    std::fs::remove_file(folder.join(KEPT)).expect("an earlier daemon let it go");
+    let mut again = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
+    daemon.start(&mut again);
+    assert_eq!(left_pending(&folder), 0);
+}
+
+/// The intake of a store that keeps no line while it is full, and says so.
+struct Short {
+    taken: Arc<Taken>,
+    full: AtomicBool,
+    refused: AtomicUsize,
+}
+
+impl Intake for Short {
+    fn take(&self, session: SessionId, observed: Observed) -> io::Result<()> {
+        if self.full.load(Ordering::SeqCst) {
+            self.refused.fetch_add(1, Ordering::SeqCst);
+            return Err(io::Error::other("the queue of the store is full"));
+        }
+        self.taken.take(session, observed)
+    }
+}
+
+/// A line that the intake does not keep is given again within the run, with those after it, by the
+/// follower of a session that runs and by the reading of one that ended; and until each is kept, a
+/// session that ended is held and kept, and so is its stop.
+#[test]
+fn a_line_that_the_intake_does_not_keep_is_given_again_before_anything_is_let_go() {
+    for (stop, ends) in [(true, true), (false, true), (true, false), (false, false)] {
+        let home = Home::new("launched-part-short").expect("a folder");
+        let _ends = Ends(home.folder().to_owned());
+        let kit = installed(home.folder());
+        let (daemon, launched, session, folder) =
+            one_session(&home, &kit, turns(if ends { 1 } else { 3 }));
+        if stop {
+            left_kept(
+                &daemon,
+                launched,
+                &[("sessions.stop", session, serde_json::json!({}))],
+            );
+        } else {
+            drop(launched);
+        }
+        if ends {
+            last_turn(&daemon, &folder);
+        }
+        let intake = Arc::new(Short {
+            taken: Arc::new(Taken::default()),
+            full: AtomicBool::new(true),
+            refused: AtomicUsize::new(0),
+        });
+        let mut again = part_into(
+            home.folder(),
+            &kit,
+            Arc::clone(&intake) as Arc<dyn Intake>,
+            60_000,
+        );
+        daemon.start(&mut again);
+        daemon.within("the line is given again, and that is said", || {
+            intake.refused.load(Ordering::SeqCst) >= 3
+                && daemon
+                    .diagnosed()
+                    .contains("the queue of the store is full")
+        });
+        assert!(
+            again.held() == [session]
+                && folder.join(KEPT).exists()
+                && left_pending(&folder) == usize::from(stop),
+            "a session is let go with a line not kept: look at SessionSink in crates/hive/src/daemon/launched/part.rs"
+        );
+        intake.full.store(false, Ordering::SeqCst);
+        if stop || ends {
+            daemon.within("the session is let go", || {
+                again.held().is_empty() && left_pending(&folder) == 0
+            });
+        }
+        daemon.within("each line is kept", || {
+            intake.taken.by_one(session) == stream_lines(&folder).len()
+        });
+    }
+}
+
+/// Where the person prompts a session after a stop that was left at its bound, the prompt wins: the
+/// stop is taken away before the prompt is sent, and no later start ends the session.
+#[test]
+fn a_prompt_after_a_stop_left_at_its_bound_wins_over_it() {
+    let home = Home::new("launched-part-later-will").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, folder) = one_session(&home, &kit, turns(4));
+    left_kept(
+        &daemon,
+        launched,
+        &[("sessions.stop", session, serde_json::json!({}))],
+    );
+    let own = busy_keeper(&folder);
+    let mut again = part_into(home.folder(), &kit, Arc::new(Taken::default()), 1_500);
+    daemon.start(&mut again);
+    daemon.within("the stop is left", || {
+        daemon.diagnosed().contains("is left to the next start")
+    });
+    assert_eq!(left_pending(&folder), 1);
+    std::fs::write(folder.join(REACH), own).expect("the keeper answers again");
+    daemon
+        .ask(&again, "sessions.prompt", Some(session), &text(COUNT))
+        .unwrap_or_else(|answer| panic!("the prompt is refused: {}", answer.status));
+    daemon.within("the prompt reaches the session, and the stop goes", || {
+        replays(&folder, COUNT) == 1
+            && left_pending(&folder) == 0
+            && daemon
+                .diagnosed()
+                .contains("is given up: the person prompted the session after it")
+    });
+    drop(again);
+    let mut last = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
+    daemon.start(&mut last);
+    daemon
+        .ask(&last, "sessions.prompt", Some(session), &text(CARRY))
+        .unwrap_or_else(|answer| panic!("the prompt is refused: {}", answer.status));
+    daemon.within("the session goes on after the next start", || {
+        replays(&folder, CARRY) == 1
+    });
+    assert_eq!(last.held(), [session]);
+}
+
+/// Of the commands that a killed daemon left, the last will of the person counts: a prompt after
+/// every stop takes them away, and the prompt before them is not sent; a stop after the prompt ends
+/// the session, and each file goes.
+#[test]
+fn the_last_of_a_stop_and_a_prompt_kept_for_the_next_start_wins() {
+    for prompt_last in [true, false] {
+        let home = Home::new("launched-part-last-will").expect("a folder");
+        let _ends = Ends(home.folder().to_owned());
+        let kit = installed(home.folder());
+        let (daemon, launched, session, folder) = one_session(&home, &kit, turns(4));
+        let stop = ("sessions.stop", session, serde_json::json!({}));
+        let prompt = |row| ("sessions.prompt", session, text(row));
+        let asked = if prompt_last {
+            [prompt(COUNT), stop.clone(), stop, prompt(CARRY)]
+        } else {
+            [prompt(COUNT), stop.clone(), prompt(CARRY), stop]
+        };
+        left_kept(&daemon, launched, &asked);
+        let mut again = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
+        daemon.start(&mut again);
+        daemon.within("each command is seen to", || left_pending(&folder) == 0);
+        daemon.within("the last will is done", || {
+            if prompt_last {
+                replays(&folder, CARRY) == 1
+            } else {
+                again.held().is_empty() && !folder.join(REACH).exists()
+            }
+        });
+        assert_eq!(replays(&folder, COUNT), 0, "a prompt before a stop is sent");
+        assert_eq!(
+            replays(&folder, CARRY),
+            usize::from(prompt_last),
+            "look at prompted_since in crates/hive/src/daemon/launched/part.rs"
+        );
+        assert_eq!(folder.join(REACH).exists(), prompt_last);
+        if prompt_last {
+            daemon.within("the prompt before the stops is said as not sent", || {
+                daemon
+                    .diagnosed()
+                    .contains("is not sent: the person stopped the session after it")
+            });
+        }
+    }
+}
+
+/// What a daemon killed as it wrote a command left of the write holds the text of a prompt: the next
+/// start removes it, in the folder of a session that is held and of one that is let go.
+#[test]
+fn what_a_cut_write_of_a_command_left_is_removed_at_the_start() {
+    let home = Home::new("launched-part-cut-write").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, _, folder) = one_session(&home, &kit, turns(2));
+    drop(launched);
+    let let_go = home.folder().join(SESSIONS).join("let-go");
+    let left = [&folder, &let_go].map(|folder| {
+        let pending = folder.join(PENDING);
+        std::fs::create_dir_all(&pending).expect("the folder");
+        let left = pending.join("00000000000000000003-cut.json.new");
+        std::fs::write(&left, b"{\"act\":\"prompt\",\"text\":\"Pi").expect("the file");
+        left
+    });
+    let mut again = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
+    daemon.start(&mut again);
+    assert_eq!(left.map(|left| left.exists()), [false, false]);
+}
+
+/// A prompt that the session took before the kill, as its stream says, is not said as not sent, and
+/// one that it did not take is.
+#[test]
+fn a_prompt_that_the_session_took_before_the_kill_is_not_said_as_not_sent() {
+    for (stop, let_go) in [(false, false), (false, true), (true, false)] {
+        let home = Home::new("launched-part-took").expect("a folder");
+        let _ends = Ends(home.folder().to_owned());
+        let kit = installed(home.folder());
+        let (daemon, launched, session, folder) = one_session(&home, &kit, turns(1));
+        let mut asked = vec![
+            ("sessions.prompt", session, text(COUNT)),
+            ("sessions.prompt", session, text(COUNT)),
+        ];
+        if stop {
+            asked.push(("sessions.stop", session, serde_json::json!({})));
+        }
+        left_kept(&daemon, launched, &asked);
+        let files = pending_files(&folder);
+        let (took, not) = (prompt_in(&files[0]), prompt_in(&files[1]));
+        last_turn(&daemon, &folder);
+        // The harness gives a prompt back under its id; the fake one draws another.
+        let line = serde_json::json!({
+            "type": "user",
+            "uuid": took.reported(),
+            "message": { "role": "user", "content": COUNT },
+        });
+        let mut stream = std::fs::read_to_string(folder.join(STREAM)).expect("the stream");
+        stream.push_str(&format!("{line}\n"));
+        std::fs::write(folder.join(STREAM), stream).expect("the stream");
+        if let_go {
+            std::fs::remove_file(folder.join(KEPT)).expect("an earlier daemon let it go");
+        }
+        let mut again = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
+        daemon.start(&mut again);
+        daemon.within("the prompts are kept no more", || {
+            left_pending(&folder) == 0
+        });
+        let said = |prompt: &ExternalId| daemon.diagnosed().contains(&*prompt.reported());
+        if stop || let_go {
+            daemon.within("the prompt that the session did not take is said", || {
+                said(&not)
+            });
+        } else {
+            daemon.within("the prompt that the session did not take is said", || {
+                daemon.diagnosed().contains("is not sent: ")
+            });
+            assert_eq!(daemon.diagnosed().matches("is not sent: ").count(), 1);
+        }
+        assert!(
+            !said(&took),
+            "a prompt that the session took is said as not sent: look at took in crates/hive/src/daemon/launched/part.rs"
+        );
+    }
+}
+
+/// A prompt asked once a stop ended its session, while the session is still held for the lines of its
+/// stream, takes nothing away of the stop: it is said as not sent, and the session is let go.
+#[test]
+fn a_prompt_after_a_stop_that_ended_the_session_does_not_take_the_stop_away() {
+    let home = Home::new("launched-part-after-end").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, folder) = one_session(&home, &kit, turns(3));
+    drop(launched);
+    let intake = Arc::new(Gated {
+        taken: Arc::new(Taken::default()),
+        closed: session,
+        open: AtomicBool::new(false),
+        handed: AtomicUsize::new(0),
+    });
+    let mut again = part_into(
+        home.folder(),
+        &kit,
+        Arc::clone(&intake) as Arc<dyn Intake>,
+        60_000,
+    );
+    daemon.start(&mut again);
+    daemon.within("the stream is followed", || {
+        intake.handed.load(Ordering::SeqCst) > 0
+    });
+    daemon
+        .ask(
+            &again,
+            "sessions.stop",
+            Some(session),
+            &serde_json::json!({}),
+        )
+        .unwrap_or_else(|answer| panic!("the stop is refused: {}", answer.status));
+    daemon.within("the stop ends the session", || !folder.join(REACH).exists());
+    daemon
+        .ask(&again, "sessions.prompt", Some(session), &text(COUNT))
+        .unwrap_or_else(|answer| panic!("the prompt is refused: {}", answer.status));
+    intake.open.store(true, Ordering::SeqCst);
+    daemon.within("the session is let go", || {
+        again.held().is_empty() && left_pending(&folder) == 0
+    });
+    daemon.within("the prompt is said as not sent", || {
+        let said = daemon.diagnosed();
+        said.lines()
+            .any(|line| line.contains("the prompt ") && line.contains("is not sent: "))
+    });
+    assert_eq!(
+        intake.taken.by_one(session),
+        stream_lines(&folder).len(),
+        "a line of the stopped session is lost: look at prompted_since in crates/hive/src/daemon/launched/part.rs"
+    );
+}
+
+/// A prompt kept behind a stop, whose record the log does not hold since its daemon was killed before
+/// it wrote it, takes nothing away of the stop, which ends the session at the next start.
+#[test]
+fn a_prompt_that_was_not_recorded_does_not_take_a_stop_away() {
+    let home = Home::new("launched-part-unrecorded").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, folder) = one_session(&home, &kit, turns(3));
+    left_kept(
+        &daemon,
+        launched,
+        &[("sessions.stop", session, serde_json::json!({}))],
+    );
+    let prompt = Pending::Prompt {
+        event: EventId::new(at(), [77; RANDOM_BYTES]),
+        text: COUNT.into(),
+        prompt: ExternalId::from_reported("0d6b4ff2-7c1e-4b3a-9f0e-5a2c8d7e1b64").expect("an id"),
+    };
+    std::fs::write(
+        folder
+            .join(PENDING)
+            .join("00000000000000000009-unrecorded.json"),
+        serde_json::to_vec(&prompt).expect("JSON"),
+    )
+    .expect("the file");
+    let mut again = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
+    daemon.start(&mut again);
+    daemon.within(
+        "the stop ends the session: look at step in crates/hive/src/daemon/launched/part.rs",
+        || again.held().is_empty() && left_pending(&folder) == 0 && !folder.join(REACH).exists(),
+    );
+    assert_eq!(replays(&folder, COUNT), 0, "an unrecorded prompt is sent");
+}
+
+/// A command is kept behind the last one kept, and not at the place that their number gives: the
+/// first of them may be done and gone by then.
+#[test]
+fn a_command_kept_after_an_earlier_one_was_done_stands_last() {
+    let home = Home::new("launched-part-place").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, folder) = one_session(&home, &kit, turns(5));
+    let mut asked: Vec<Recording> = ["One.", "Two.", "Three.", "Four."]
+        .iter()
+        .map(|row| {
+            recording(&launched, "sessions.prompt", Some(session), &text(row))
+                .unwrap_or_else(|answer| panic!("the prompt is refused: {}", answer.status))
+        })
+        .collect();
+    let last = asked.pop().expect("four prompts");
+    drop(launched);
+    let record = |recording: Recording| {
+        daemon
+            .memory
+            .run(|writing| recording.record(writing))
+            .expect("the record is written");
+    };
+    asked.into_iter().for_each(record);
+    std::fs::remove_file(&pending_files(&folder)[0]).expect("the first is done");
+    record(last);
+    let places: Vec<u64> = pending_files(&folder)
+        .iter()
+        .filter_map(|file| file.file_name()?.to_str()?.split('-').next()?.parse().ok())
+        .collect();
+    assert_eq!(
+        places,
+        [2, 3, 4],
+        "two commands share a place: look at keep_pending in crates/hive/src/daemon/launched/part.rs"
+    );
+    let mut again = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
+    daemon.start(&mut again);
+    daemon.within("each prompt reaches the session", || {
+        prompts_taken(&folder).len() == 4
+    });
+    assert_eq!(prompts_taken(&folder)[1..], ["Two.", "Three.", "Four."]);
+}
+
+/// An interrupt asked while a prompt waits in its pause is tried at once, and not at the end of the
+/// pause: the clock of the daemon stands.
+#[test]
+fn an_interrupt_does_not_wait_for_the_pause_of_a_prompt() {
+    let home = Home::new("launched-part-wake").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (mut daemon, launched, session, folder) = one_session(&home, &kit, turns(4));
+    drop(launched);
+    daemon.clock = Arc::new(SimulatedClock::new(at()));
+    let taken = Arc::new(Taken::default());
+    let mut again = part(every_seam(home.folder()), &kit, &taken);
+    daemon.start(&mut again);
+    daemon.within("the stream is followed", || {
+        taken.count(session) == stream_lines(&folder).len()
+    });
+    let own = busy_keeper(&folder);
+    daemon
+        .ask(&again, "sessions.prompt", Some(session), &text(COUNT))
+        .unwrap_or_else(|answer| panic!("the prompt is refused: {}", answer.status));
+    daemon.within("the prompt waits", || {
+        daemon.diagnosed().contains("; it is tried again")
+    });
+    daemon
+        .ask(
+            &again,
+            "sessions.interrupt",
+            Some(session),
+            &serde_json::json!({}),
+        )
+        .unwrap_or_else(|answer| panic!("the interrupt is refused: {}", answer.status));
+    daemon.within(
+        "the interrupt is tried while the clock stands: look at join in crates/hive/src/daemon/launched/part.rs",
+        || daemon.diagnosed().contains("it is not tried again"),
+    );
+    std::fs::write(folder.join(REACH), own).expect("the reach");
+}
+
+/// An interrupt whose record is not known to be kept is not sent, and is said: a later try would cut
+/// a later turn.
+#[test]
+fn an_interrupt_whose_record_is_not_known_to_be_kept_is_said_and_not_sent() {
+    let home = Home::new("launched-part-interrupt-unknown").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (mut daemon, launched, session, folder) = one_session(&home, &kit, turns(3));
+    drop(launched);
+    let full = Arc::new(Full {
+        memory: Arc::clone(&daemon.memory),
+        full: AtomicBool::new(true),
+    });
+    daemon.writer = Arc::clone(&full) as Arc<dyn Write>;
+    let mut again = part(every_seam(home.folder()), &kit, &Arc::new(Taken::default()));
+    daemon.start(&mut again);
+    for (route, body) in [
+        ("sessions.prompt", text(COUNT)),
+        ("sessions.interrupt", serde_json::json!({})),
+    ] {
+        daemon
+            .ask(&again, route, Some(session), &body)
+            .unwrap_or_else(|answer| panic!("{route} is refused: {}", answer.status));
+    }
+    daemon.within("the interrupt is said as not sent", || {
+        daemon
+            .diagnosed()
+            .contains("is not sent: its record is not known to be kept")
+    });
+    full.full.store(false, Ordering::SeqCst);
+    daemon.within("the prompt reaches the session", || {
+        replays(&folder, COUNT) == 1
+    });
+    daemon
+        .ask(&again, "sessions.prompt", Some(session), &text(CARRY))
+        .unwrap_or_else(|answer| panic!("the prompt is refused: {}", answer.status));
+    daemon.within("so does the one after it", || replays(&folder, CARRY) == 1);
+    assert!(
+        !answered_interrupt(&folder),
+        "an interrupt whose record was not known to be kept is sent: look at interrupt_ahead in crates/hive/src/daemon/launched/part.rs"
     );
 }
