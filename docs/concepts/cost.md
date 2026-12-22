@@ -17,6 +17,8 @@ Money lets a run on a subscription be compared with one on an API key. Limit sha
 
 A **budget** is a cap the person sets. It can sit on a run, an agent, a swarm, a project, a day or an account. A soft budget raises a [needs-you item](needs-you.md). A hard budget stops new spawns and new turns, and lets a running step finish. That a budget was reached is an event of a kind that the block of budgets adds.
 
+A budget of a run holds the runs started inside it as well, and a budget of a project the projects below it. Where a request of its place has an unknown cost, what was spent is said as "at least" so much, with the count of those requests. Such a request refuses no work, since nobody knows what it cost: an item for the person names the models and the count. Nothing is reserved for work that runs and has not spent yet, so pieces of work that start at the same time may each pass, and a place may spend more than its cap, by at most what the work that runs already and the work that was placed before the cap was reached may still spend, and what its requests of unknown cost cost.
+
 ## Where money goes: one measured day
 
 A real run on 2026-12-04, measured from its transcripts while it was still going: one coordinator and 34 worker sessions over 12 hours 25 minutes, producing a cartoon episode. Prices are list prices for the API. The work ran on a subscription and was not billed this way.

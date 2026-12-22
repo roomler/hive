@@ -1,1 +1,788 @@
-//! Not built yet. `plan/owners.toml` names the block that fills this module in.
+//! Budgets: a cap that the person sets on the money that work may spend, per run, per project and
+//! day, and per API account and day (`docs/concepts/cost.md`, What it is, and ticket #36, step 4).
+//!
+//! A budget holds a piece of work where its place is the work's: the run of the work or a run above
+//! it, the project of the work or a project above it on the day of the decision, or an API account
+//! of the work on that day. A run started inside another, by an agent or by a step, spends of the
+//! budget of the run above it, so work does not leave a budget by a run of its own. A day is a
+//! calendar day in the zone of the installation, as a day of cost is
+//! (`hive_store::projections::cost::day`).
+//!
+//! What a place spent is the API-equivalent money of its requests of known cost, and beside it the
+//! count of its requests of unknown cost ([`Spent`]). An unknown cost is never counted as nothing:
+//! where the count is not 0 the money is the least that was spent, and whoever shows it says "at
+//! least". A budget refuses nothing on account of the count, since nobody knows what those requests
+//! cost. The enforcement raises one item for the person per place and day, or per run, that names
+//! their models and their count.
+//!
+//! What is left of a budget is its cap less what its place spent, and nothing once the spend has
+//! reached the cap ([`Standing::left`]). The least that is left of the budgets that hold a piece of
+//! work is what the router weighs as the budget of its state ([`left`], `State::budget`). A dial
+//! costs what one million output tokens of its model cost, in the same micro-dollars, so a tier
+//! fits where that much is left, the router lowers a tier that does not fit, and where no tier fits
+//! it places nothing (`NoPlacement::OverBudget`). The budget that leaves the least is then the one
+//! that refused the work ([`binding`]), and the event of a reached budget names its place, its cap
+//! and what was spent.
+//!
+//! A budget refuses new work only. A session that runs is never stopped by it, so a worker in the
+//! middle of a step finishes the step, and work that asks once the budget is reached is refused.
+//! Nothing is reserved for work that was placed and has not spent yet: pieces of work that start at
+//! the same time are weighed against the same spend, and each passes where one does. So a place may
+//! spend more than its cap, by at most what the work that runs already and the work that was placed
+//! before the cap was reached may still spend, and what its requests of unknown cost cost. One start
+//! alone can pass the cap too, since a dial is the price of one million output tokens and no cap on
+//! what the work spends. A reservation at the placement would narrow that, and is not built.
+//!
+//! **The account comes last.** The router chooses the account of a launch, and may choose another
+//! for a rotation, so its budget cannot be weighed before the router is asked. The caller, which is
+//! the enforcement, goes this way:
+//!
+//! 1. it asks with the accounts that are known, in [`Work::accounts`]: a worker's is its parent's,
+//!    a rotation's the one of the session before, and a launch has none;
+//! 2. where the account of the decision is not among them, it adds that account and asks again with
+//!    what is left then;
+//! 3. it applies a decision only where its account was weighed, or is not known.
+//!
+//! It never takes an account out again. A rotation whose tier is lowered for the budget of the
+//! account that it kept loses its cache and may land on another, whose budget gives the tier back,
+//! and with it the first account: with both weighed, the least of both holds and the asking ends,
+//! after one more question for each account at most. [`Holding::account`] says where no account's
+//! budget was weighed though one stands.
+//!
+//! Nothing here reads a clock, a file or a store: the time of the decision, the zone and what each
+//! place spent are handed in.
+
+use hive_core::cost::{Count, Money};
+use hive_core::id::{AccountId, ProjectId, RunId};
+use hive_core::time::Timestamp;
+use hive_store::projections::cost::day::{Day, Zone};
+
+/// Where a budget stands.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Place {
+    /// A run and every run below it, over its whole life.
+    Run(RunId),
+    /// A project and every project below it, each day.
+    Project(ProjectId),
+    /// An API account, each day.
+    Account(AccountId),
+}
+
+/// A budget that the person set: its place and its cap.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Budget {
+    /// Where it stands.
+    pub place: Place,
+    /// The most that its place may spend: over the run, or on each day.
+    pub cap: Money,
+}
+
+/// What a piece of work counts against.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Work<'a> {
+    /// Its run, then each run above it up to the first, nearest first, as [`line`] gives them: the
+    /// run that an agent or a step of another started, and that one. Empty where it has no run.
+    pub runs: &'a [RunId],
+    /// Whether `runs` holds every run above. It is `false` where a run above is not known, and the
+    /// budget of a run that is missing then does not hold the work ([`Holding::runs`]).
+    pub runs_whole: bool,
+    /// Its project, then each project above it up to the root, nearest first.
+    pub projects: &'a [ProjectId],
+    /// The API accounts to weigh for it: a worker's is its parent's, a rotation's the one of the
+    /// session before and each that the router chose since, and a launch's the one that the router
+    /// chose, once it did (the module doc, the account comes last). Empty where none is known.
+    pub accounts: &'a [AccountId],
+    /// The time of the decision, whose day in the zone is the day that it counts on.
+    pub at: Timestamp,
+}
+
+/// What the start of a run says of the run above it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Above {
+    /// The run that started it.
+    Run(RunId),
+    /// No run started it: it is a first run.
+    First,
+    /// Its start is not known, so nobody knows what stands above it.
+    Unknown,
+}
+
+/// The run `run` and each run above it, nearest first, for [`Work::runs`], and whether they are
+/// all of them, for [`Work::runs_whole`]. `above` says what the start of a run says.
+///
+/// Each run stands in the line once. Where runs name each other as parents in a ring, which no check
+/// of one start refuses, the walk ends at the run that it would meet again. The line is whole then,
+/// since each run above is in it.
+pub fn line(run: RunId, above: &dyn Fn(RunId) -> Above) -> (Vec<RunId>, bool) {
+    let mut runs = vec![run];
+    let mut at = run;
+    loop {
+        match above(at) {
+            Above::Run(next) if !runs.contains(&next) => {
+                runs.push(next);
+                at = next;
+            }
+            Above::Run(_) | Above::First => return (runs, true),
+            Above::Unknown => return (runs, false),
+        }
+    }
+}
+
+/// What a place has spent: the money of its requests of known cost, and how many of its requests
+/// have none.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Spent {
+    /// The sum of the requests whose cost is known.
+    pub money: Money,
+    /// The requests whose cost is not known, 0 where each has a price.
+    pub unpriced: Count,
+}
+
+impl Spent {
+    /// Nothing spent, and no request of unknown cost.
+    pub const NONE: Self = Self {
+        money: Money::ZERO,
+        unpriced: Count::ZERO,
+    };
+
+    /// Whether the money is all that was spent. Where it is not, it is the least that was.
+    pub fn is_whole(&self) -> bool {
+        self.unpriced == Count::ZERO
+    }
+}
+
+/// What each place has spent. A place counts each of its requests once, by whatever way the run or
+/// the project of the request stands below it.
+pub trait Spending {
+    /// What a run and every run below it have spent over their lives, each request counted once.
+    fn run(&self, run: RunId) -> Spent;
+    /// What a project and every project below it spent on a day.
+    fn project(&self, project: ProjectId, day: Day) -> Spent;
+    /// What an account spent on a day.
+    fn account(&self, account: AccountId, day: Day) -> Spent;
+}
+
+/// A budget that holds a piece of work, with the day that the work counts on where it is a budget
+/// of a day, and what its place has spent.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Standing {
+    /// The budget.
+    pub budget: Budget,
+    /// The day of the work, for a budget of a project or an account, and `None` for a run's.
+    pub day: Option<Day>,
+    /// What its place has spent, over the run or on the day, with its requests of unknown cost.
+    pub spent: Spent,
+}
+
+impl Standing {
+    /// What is left of the budget, in micro-dollars: its cap less the money known to be spent, and
+    /// nothing once that has reached the cap. Where the spend is not whole ([`Spent::is_whole`]),
+    /// it is the most that may be left.
+    pub fn left(&self) -> u64 {
+        self.budget
+            .cap
+            .micros()
+            .saturating_sub(self.spent.money.micros())
+    }
+
+    /// Whether the money known to be spent has reached the cap. The requests of unknown cost never
+    /// reach it by themselves.
+    pub fn reached(&self) -> bool {
+        self.spent.money >= self.budget.cap
+    }
+}
+
+/// Whether a budget of an account holds a piece of work.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OfAccount {
+    /// At least one does.
+    Held,
+    /// None does: no budget stands on an account of the work, or on any account at all.
+    Free,
+    /// Nobody knows yet: a budget stands on an account, and the work names none. The caller asks
+    /// again with the account that the router chose. Where that is not known either, as for a
+    /// worker whose parent's session knows none, the budgets of the accounts do not hold the work,
+    /// and the caller says so.
+    Unknown,
+}
+
+/// Whether every budget of a run that may hold a piece of work was weighed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OfRuns {
+    /// Each was: every run above the work is known, or no budget stands on another run than those
+    /// that are.
+    Weighed,
+    /// Nobody knows: a run above the work is not known, and a budget stands on a run that is none of
+    /// those that are, so it may be the budget of a run above. It does not hold the work, and the
+    /// caller says so.
+    Unknown,
+}
+
+/// What holds a piece of work.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Holding {
+    /// The budgets that hold it, in the order of [`holding`].
+    pub standing: Vec<Standing>,
+    /// Whether the budget of a run above it may be missing among them.
+    pub runs: OfRuns,
+    /// Whether a budget of an account is among them.
+    pub account: OfAccount,
+}
+
+/// The budgets that hold a piece of work, each with what its place has spent: the runs' from the
+/// work's own up, then the projects' from the work's own up, then the accounts' in the order of the
+/// work. Where `budgets` holds more than one of a place, each holds the work, in its order there.
+pub fn holding(
+    budgets: &[Budget],
+    work: &Work<'_>,
+    zone: &Zone,
+    spending: &dyn Spending,
+) -> Holding {
+    let today = zone.day(work.at);
+    let mut standing = Vec::new();
+    let mut hold = |place: Place, day: Option<Day>, spent: &dyn Fn() -> Spent| {
+        let before = standing.len();
+        for budget in budgets.iter().filter(|budget| budget.place == place) {
+            standing.push(Standing {
+                budget: *budget,
+                day,
+                spent: spent(),
+            });
+        }
+        standing.len() > before
+    };
+    for run in work.runs {
+        hold(Place::Run(*run), None, &|| spending.run(*run));
+    }
+    for project in work.projects {
+        hold(Place::Project(*project), Some(today), &|| {
+            spending.project(*project, today)
+        });
+    }
+    let mut held = false;
+    for account in work.accounts {
+        held |= hold(Place::Account(*account), Some(today), &|| {
+            spending.account(*account, today)
+        });
+    }
+    let other_run = |budget: &Budget| match budget.place {
+        Place::Run(run) => !work.runs.contains(&run),
+        Place::Project(_) | Place::Account(_) => false,
+    };
+    let runs = if !work.runs_whole && budgets.iter().any(other_run) {
+        OfRuns::Unknown
+    } else {
+        OfRuns::Weighed
+    };
+    let stands = budgets
+        .iter()
+        .any(|budget| matches!(budget.place, Place::Account(_)));
+    let account = if held {
+        OfAccount::Held
+    } else if stands && work.accounts.is_empty() {
+        OfAccount::Unknown
+    } else {
+        OfAccount::Free
+    };
+    Holding {
+        standing,
+        runs,
+        account,
+    }
+}
+
+/// The least that is left of the budgets that hold a piece of work, in micro-dollars: the budget
+/// of the router's state. `None` where no budget holds it.
+///
+/// It does not refuse by itself where nothing is left: a dial that costs nothing still fits the
+/// router's budget of 0. So the enforcement asks [`Standing::reached`] of the budget that binds
+/// ([`binding`]) before it asks the router, and refuses the work where it says so.
+pub fn left(standing: &[Standing]) -> Option<u64> {
+    standing.iter().map(Standing::left).min()
+}
+
+/// The budget that leaves the least, the first of those that leave the same: the one that refuses
+/// the work where the router places nothing within it. `None` where no budget holds the work.
+pub fn binding(standing: &[Standing]) -> Option<&Standing> {
+    standing.iter().reduce(|least, next| {
+        if next.left() < least.left() {
+            next
+        } else {
+            least
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use hive_core::id::RANDOM_BYTES;
+
+    use super::*;
+
+    /// 2026-12-21T23:30:00Z.
+    const LATE: i64 = 1_797_895_800_000;
+
+    fn at(millis: i64) -> Timestamp {
+        Timestamp::from_unix_millis(millis).unwrap_or_else(|error| panic!("{millis}: {error}"))
+    }
+
+    fn dollars(text: &str) -> Money {
+        Money::from_dollars(text).unwrap_or_else(|error| panic!("{text}: {error:?}"))
+    }
+
+    fn run(seed: u8) -> RunId {
+        RunId::new(at(LATE), [seed; RANDOM_BYTES])
+    }
+
+    fn project(seed: u8) -> ProjectId {
+        ProjectId::new(at(LATE), [seed; RANDOM_BYTES])
+    }
+
+    fn account(seed: u8) -> AccountId {
+        AccountId::new(at(LATE), [seed; RANDOM_BYTES])
+    }
+
+    fn zone(name: &str) -> Zone {
+        Zone::named(name).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// What was spent, with no request of unknown cost.
+    fn spent(text: &str) -> Spent {
+        Spent {
+            money: dollars(text),
+            unpriced: Count::ZERO,
+        }
+    }
+
+    /// What each place spent, by its place and its day; nothing where it is not written.
+    #[derive(Default)]
+    struct Book {
+        runs: BTreeMap<RunId, Spent>,
+        days: BTreeMap<(Place, Day), Spent>,
+    }
+
+    impl Spending for Book {
+        fn run(&self, run: RunId) -> Spent {
+            self.runs.get(&run).copied().unwrap_or(Spent::NONE)
+        }
+
+        fn project(&self, project: ProjectId, day: Day) -> Spent {
+            let place = Place::Project(project);
+            self.days.get(&(place, day)).copied().unwrap_or(Spent::NONE)
+        }
+
+        fn account(&self, account: AccountId, day: Day) -> Spent {
+            let place = Place::Account(account);
+            self.days.get(&(place, day)).copied().unwrap_or(Spent::NONE)
+        }
+    }
+
+    fn budget(place: Place, cap: &str) -> Budget {
+        Budget {
+            place,
+            cap: dollars(cap),
+        }
+    }
+
+    #[test]
+    fn a_budget_of_a_run_holds_the_work_of_that_run_over_its_life() {
+        let mut book = Book::default();
+        book.runs.insert(run(1), spent("229"));
+        book.runs.insert(run(2), spent("1000"));
+        let budgets = [budget(Place::Run(run(1)), "250")];
+        let work = Work {
+            runs: &[run(1)],
+            runs_whole: true,
+            projects: &[project(1)],
+            accounts: &[],
+            at: at(LATE),
+        };
+        let standing = holding(&budgets, &work, &Zone::utc(), &book).standing;
+        assert_eq!(standing.len(), 1);
+        assert_eq!(standing[0].day, None, "a run's budget has no day");
+        assert_eq!(standing[0].spent, spent("229"));
+        assert_eq!(
+            standing[0].left(),
+            21_000_000,
+            "21 dollars in micro-dollars"
+        );
+        assert!(!standing[0].reached());
+        assert_eq!(left(&standing), Some(21_000_000));
+        let other = Work {
+            runs: &[run(2)],
+            ..work
+        };
+        assert!(
+            holding(&budgets, &other, &Zone::utc(), &book)
+                .standing
+                .is_empty(),
+            "the budget of one run holds no other"
+        );
+    }
+
+    #[test]
+    fn a_budget_of_a_project_holds_its_work_and_the_work_below_it_on_the_day_of_the_zone() {
+        // 23:30 in UTC is already the next day in Vienna, an hour ahead in winter.
+        let vienna = zone("Europe/Vienna");
+        let today = vienna.day(at(LATE));
+        assert_eq!(today.to_string(), "2026-12-22");
+        let mut book = Book::default();
+        let parent = Place::Project(project(1));
+        book.days.insert((parent, today), spent("40"));
+        book.days
+            .insert((parent, Zone::utc().day(at(LATE))), spent("99"));
+        let budgets = [budget(parent, "50")];
+        let below = Work {
+            runs: &[run(1)],
+            runs_whole: true,
+            projects: &[project(2), project(1)],
+            accounts: &[],
+            at: at(LATE),
+        };
+        let standing = holding(&budgets, &below, &vienna, &book).standing;
+        assert_eq!(
+            standing.len(),
+            1,
+            "a project's budget holds the work below it"
+        );
+        assert_eq!(standing[0].day, Some(today));
+        assert_eq!(
+            standing[0].spent,
+            spent("40"),
+            "the spend of the day of the zone"
+        );
+        assert_eq!(standing[0].left(), 10_000_000);
+        let elsewhere = Work {
+            projects: &[project(3)],
+            ..below
+        };
+        assert!(
+            holding(&budgets, &elsewhere, &vienna, &book)
+                .standing
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_budget_of_an_account_holds_the_work_on_that_account_each_day() {
+        let mut book = Book::default();
+        let place = Place::Account(account(1));
+        let day = Zone::utc().day(at(LATE));
+        book.days.insert((place, day), spent("12.5"));
+        let budgets = [budget(place, "10")];
+        let work = Work {
+            runs: &[],
+            runs_whole: true,
+            projects: &[project(1)],
+            accounts: &[account(1)],
+            at: at(LATE),
+        };
+        let standing = holding(&budgets, &work, &Zone::utc(), &book).standing;
+        assert_eq!(standing.len(), 1);
+        assert!(standing[0].reached(), "12.50 spent of 10");
+        assert_eq!(standing[0].left(), 0, "nothing is left past the cap");
+        let unknown = Work {
+            accounts: &[],
+            ..work
+        };
+        assert!(
+            holding(&budgets, &unknown, &Zone::utc(), &book)
+                .standing
+                .is_empty(),
+            "work whose account is not known is held by no account's budget"
+        );
+        let next_day = Work {
+            at: at(LATE + 86_400_000),
+            ..work
+        };
+        let tomorrow = holding(&budgets, &next_day, &Zone::utc(), &book).standing;
+        assert_eq!(
+            tomorrow[0].spent,
+            Spent::NONE,
+            "a new day starts from nothing"
+        );
+        assert_eq!(tomorrow[0].left(), 10_000_000);
+    }
+
+    #[test]
+    fn a_budget_is_reached_once_its_place_spent_the_whole_cap() {
+        let budgets = [budget(Place::Run(run(1)), "250")];
+        let work = Work {
+            runs: &[run(1)],
+            runs_whole: true,
+            projects: &[],
+            accounts: &[],
+            at: at(LATE),
+        };
+        let standing = |spend: &str| {
+            let mut book = Book::default();
+            book.runs.insert(run(1), spent(spend));
+            holding(&budgets, &work, &Zone::utc(), &book).standing
+        };
+        let below = standing("249.999999");
+        assert_eq!((below[0].reached(), below[0].left()), (false, 1));
+        let at_the_cap = standing("250");
+        assert_eq!((at_the_cap[0].reached(), at_the_cap[0].left()), (true, 0));
+        let past_it = standing("251");
+        assert_eq!((past_it[0].reached(), past_it[0].left()), (true, 0));
+    }
+
+    #[test]
+    fn the_least_that_is_left_binds_and_the_first_of_a_tie() {
+        let mut book = Book::default();
+        let day = Zone::utc().day(at(LATE));
+        book.runs.insert(run(1), spent("229"));
+        book.days
+            .insert((Place::Project(project(1)), day), spent("95"));
+        book.days
+            .insert((Place::Account(account(1)), day), spent("80"));
+        let budgets = [
+            budget(Place::Account(account(1)), "101"),
+            budget(Place::Project(project(1)), "116"),
+            budget(Place::Run(run(1)), "250"),
+        ];
+        let work = Work {
+            runs: &[run(1)],
+            runs_whole: true,
+            projects: &[project(1)],
+            accounts: &[account(1)],
+            at: at(LATE),
+        };
+        let standing = holding(&budgets, &work, &Zone::utc(), &book).standing;
+        let places: Vec<Place> = standing.iter().map(|held| held.budget.place).collect();
+        assert_eq!(
+            places,
+            vec![
+                Place::Run(run(1)),
+                Place::Project(project(1)),
+                Place::Account(account(1)),
+            ],
+            "the run's, then the projects', then the account's"
+        );
+        // 21 dollars are left of each: the run's budget is the first of the tie.
+        assert_eq!(left(&standing), Some(21_000_000));
+        let bound = binding(&standing).unwrap_or_else(|| panic!("a budget binds"));
+        assert_eq!(bound.budget.place, Place::Run(run(1)));
+        book.days
+            .insert((Place::Account(account(1)), day), spent("81"));
+        let standing = holding(&budgets, &work, &Zone::utc(), &book).standing;
+        assert_eq!(left(&standing), Some(20_000_000));
+        let bound = binding(&standing).unwrap_or_else(|| panic!("a budget binds"));
+        assert_eq!(bound.budget.place, Place::Account(account(1)), "the least");
+    }
+
+    #[test]
+    fn work_that_no_budget_holds_has_no_budget() {
+        let work = Work {
+            runs: &[run(1)],
+            runs_whole: true,
+            projects: &[project(1)],
+            accounts: &[account(1)],
+            at: at(LATE),
+        };
+        let standing = holding(&[], &work, &Zone::utc(), &Book::default()).standing;
+        assert!(standing.is_empty());
+        assert_eq!(left(&standing), None);
+        assert_eq!(binding(&standing), None);
+    }
+
+    #[test]
+    fn work_in_a_run_below_spends_of_the_budget_of_the_run_above() {
+        // Run 2 was started inside run 1, whose budget is spent, and run 3 inside run 2.
+        let mut book = Book::default();
+        book.runs.insert(run(1), spent("300"));
+        book.runs.insert(run(2), spent("40"));
+        let budgets = [
+            budget(Place::Run(run(2)), "100"),
+            budget(Place::Run(run(1)), "250"),
+        ];
+        let below = Work {
+            runs: &[run(3), run(2), run(1)],
+            runs_whole: true,
+            projects: &[],
+            accounts: &[],
+            at: at(LATE),
+        };
+        let standing = holding(&budgets, &below, &Zone::utc(), &book).standing;
+        let places: Vec<Place> = standing.iter().map(|held| held.budget.place).collect();
+        assert_eq!(
+            places,
+            vec![Place::Run(run(2)), Place::Run(run(1))],
+            "the nearest first"
+        );
+        assert_eq!(left(&standing), Some(0), "the run above has nothing left");
+        let bound = binding(&standing).unwrap_or_else(|| panic!("a budget binds"));
+        assert_eq!(bound.budget.place, Place::Run(run(1)));
+        assert!(bound.reached());
+    }
+
+    #[test]
+    fn a_budget_that_may_stand_on_an_unknown_run_above_is_said() {
+        // Run 3 was started inside run 2, whose start is not known.
+        let (runs, runs_whole) = line(run(3), &|at| {
+            if at == run(3) {
+                Above::Run(run(2))
+            } else {
+                Above::Unknown
+            }
+        });
+        assert_eq!((&runs, runs_whole), (&vec![run(3), run(2)], false));
+        let of = |place: Place, runs_whole: bool| {
+            let work = Work {
+                runs: &runs,
+                runs_whole,
+                projects: &[],
+                accounts: &[],
+                at: at(LATE),
+            };
+            let budgets = [budget(place, "10")];
+            let holding = holding(&budgets, &work, &Zone::utc(), &Book::default());
+            (holding.standing.len(), holding.runs)
+        };
+        let above = Place::Run(run(1));
+        assert_eq!(of(above, false), (0, OfRuns::Unknown));
+        assert_eq!(of(above, true), (0, OfRuns::Weighed), "another run's");
+        assert_eq!(of(Place::Run(run(2)), false), (1, OfRuns::Weighed));
+        assert_eq!(
+            of(Place::Project(project(1)), false),
+            (0, OfRuns::Weighed),
+            "no budget stands on a run"
+        );
+    }
+
+    #[test]
+    fn the_line_of_a_run_ends_at_the_first_run_and_in_a_ring() {
+        let of = |starts: &[(u8, u8)]| {
+            line(run(3), &|at| {
+                starts
+                    .iter()
+                    .find(|(below, _)| run(*below) == at)
+                    .map_or(Above::First, |(_, above)| Above::Run(run(*above)))
+            })
+        };
+        assert_eq!(of(&[]), (vec![run(3)], true));
+        assert_eq!(
+            of(&[(3, 2), (2, 1)]),
+            (vec![run(3), run(2), run(1)], true),
+            "the nearest first"
+        );
+        assert_eq!(
+            of(&[(3, 2), (2, 1), (1, 2)]),
+            (vec![run(3), run(2), run(1)], true),
+            "each run of a ring once"
+        );
+        assert_eq!(of(&[(3, 3)]), (vec![run(3)], true), "a run above itself");
+    }
+
+    #[test]
+    fn requests_of_unknown_cost_are_counted_and_refuse_nothing() {
+        let of = |unpriced: u64| {
+            let mut book = Book::default();
+            let count = Count::new(unpriced).unwrap_or_else(|error| panic!("{error:?}"));
+            book.runs.insert(
+                run(1),
+                Spent {
+                    money: dollars("10"),
+                    unpriced: count,
+                },
+            );
+            let budgets = [budget(Place::Run(run(1)), "250")];
+            let work = Work {
+                runs: &[run(1)],
+                runs_whole: true,
+                projects: &[],
+                accounts: &[],
+                at: at(LATE),
+            };
+            holding(&budgets, &work, &Zone::utc(), &book).standing[0]
+        };
+        let (known, some) = (of(0), of(4_000));
+        assert!(known.spent.is_whole());
+        assert_eq!(some.spent.unpriced.get(), 4_000);
+        assert!(!some.spent.is_whole(), "10 dollars are the least spent");
+        assert_eq!((some.left(), some.reached()), (240_000_000, false));
+        assert_eq!(some.left(), known.left());
+    }
+
+    #[test]
+    fn two_budgets_of_one_place_both_hold_and_the_least_binds() {
+        let mut book = Book::default();
+        let day = Zone::utc().day(at(LATE));
+        book.runs.insert(run(1), spent("5"));
+        for place in [Place::Project(project(1)), Place::Account(account(1))] {
+            book.days.insert((place, day), spent("5"));
+        }
+        for (of, place) in [
+            ("a run", Place::Run(run(1))),
+            ("a project", Place::Project(project(1))),
+            ("an account", Place::Account(account(1))),
+        ] {
+            let budgets = [budget(place, "50"), budget(place, "20")];
+            let work = Work {
+                runs: &[run(1)],
+                runs_whole: true,
+                projects: &[project(1)],
+                accounts: &[account(1)],
+                at: at(LATE),
+            };
+            let standing = holding(&budgets, &work, &Zone::utc(), &book).standing;
+            let caps: Vec<Money> = standing.iter().map(|held| held.budget.cap).collect();
+            assert_eq!(caps, vec![dollars("50"), dollars("20")], "{of}");
+            assert_eq!(left(&standing), Some(15_000_000), "{of}");
+        }
+    }
+
+    #[test]
+    fn a_budget_of_an_account_that_no_account_was_weighed_for_is_said() {
+        let of_account = [budget(Place::Account(account(1)), "10")];
+        let of_run = [budget(Place::Run(run(1)), "10")];
+        let held = |budgets: &[Budget], accounts: &[AccountId]| {
+            let work = Work {
+                runs: &[run(1)],
+                runs_whole: true,
+                projects: &[],
+                accounts,
+                at: at(LATE),
+            };
+            holding(budgets, &work, &Zone::utc(), &Book::default()).account
+        };
+        assert_eq!(held(&of_account, &[]), OfAccount::Unknown);
+        assert_eq!(held(&of_account, &[account(1)]), OfAccount::Held);
+        assert_eq!(held(&of_account, &[account(2)]), OfAccount::Free);
+        assert_eq!(
+            held(&of_run, &[]),
+            OfAccount::Free,
+            "no account has a budget"
+        );
+    }
+
+    #[test]
+    fn each_account_that_was_weighed_holds_the_work() {
+        // A rotation that the budget of its account 1 lowered may land on account 2, whose budget
+        // is weighed beside the first.
+        let mut book = Book::default();
+        let day = Zone::utc().day(at(LATE));
+        book.days
+            .insert((Place::Account(account(1)), day), spent("9"));
+        book.days
+            .insert((Place::Account(account(2)), day), spent("3"));
+        let budgets = [
+            budget(Place::Account(account(1)), "10"),
+            budget(Place::Account(account(2)), "10"),
+        ];
+        let of = |accounts: &[AccountId]| {
+            let work = Work {
+                runs: &[],
+                runs_whole: true,
+                projects: &[],
+                accounts,
+                at: at(LATE),
+            };
+            left(&holding(&budgets, &work, &Zone::utc(), &book).standing)
+        };
+        assert_eq!(of(&[account(2)]), Some(7_000_000));
+        assert_eq!(of(&[account(1), account(2)]), Some(1_000_000));
+    }
+}
