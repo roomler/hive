@@ -207,6 +207,28 @@ test("a command whose answer did not come is sent once more under its id, and tw
   assert.equal(sent.length, 2);
 });
 
+test("a command that the page gave up while its first send hung is sent no second time, and a late answer of it still comes", async () => {
+  for (const [end, sends] of [["broke", 1], ["cut", 1], ["taken", 1], ["broke and not given up", 2]] as const) {
+    const sent: Sent[] = [];
+    let ends = (): void => {};
+    const send: Send = (target, init) => {
+      sent.push({ target, init });
+      if (sent.length > 1) return Promise.resolve(answer(202, TAKEN));
+      return new Promise((done, breaks) => {
+        ends = () => (end === "taken" ? done(answer(202, TAKEN)) : end === "cut" ? done(new Response("{", { status: 202 })) : breaks(new TypeError("network")));
+      });
+    };
+    const press = new Press("a control of a test");
+    const came = new Api(send, { token: () => "t1" }).command(press, "sessions.stop", { session: "s1" }).catch((caught: unknown) => caught);
+    if (sends === 1) press.giveUp();
+    assert.equal(sent.length, 1, "it is not broken off");
+    ends();
+    if (end === "broke" || end === "cut") assert.ok((await came) instanceof Unreached, end);
+    else assert.deepEqual(await came, TAKEN, end);
+    assert.equal(sent.length, sends, end);
+  }
+});
+
 test("the id of a command is a UUID of version 7 of its time and its random bytes", () => {
   assert.equal(commandId(0x019af4638f9b, new Uint8Array(10).fill(0xff)), "019af463-8f9b-7fff-bfff-ffffffffffff");
   assert.equal(commandId(1, new Uint8Array(10)), "00000000-0001-7000-8000-000000000000");

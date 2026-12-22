@@ -12,7 +12,9 @@
 // ([`./press.ts`]): a `POST` with the header `Hive-Command`, an id that the client makes once for
 // the command ([`./command.ts`]). Where the connection broke before the whole of an answer came, the
 // daemon may have taken the command, so the client sends it once more under the same id: the daemon
-// keeps the answer of each id, and the command is done once.
+// keeps the answer of each id, and the command is done once. It does so only while the page waits for
+// the command: one that the page gave up (`Press.giveUp`) is sent no second time, since the person may
+// have asked for something else by then.
 //
 // Every request names no cookie (`credentials: "omit"`), takes no answer from a cache
 // (`cache: "no-store"`), follows no redirect (`redirect: "error"`) and names no page that it came
@@ -110,7 +112,8 @@ export class Api {
    * gives what the daemon took, or throws `Refused`, as for
    * `409 command_conflict` and `422 command_refused`, or `Unreached`, where neither of two sends
    * under one id brought an answer: the daemon may have taken the command all the same, as it may
-   * where the second one was `Refused` (`again`). */
+   * where the second one was `Refused` (`again`). A command that the page gave up before its first send
+   * broke is `Unreached` after that one alone. */
   async command<K extends Command>(press: Press, id: K, values: Operations[K]["values"], ...[sent]: BodyOf<K>): Promise<Accepted> {
     press.use();
     const headers: Record<string, string> = { [COMMAND]: this.#newId() };
@@ -126,7 +129,7 @@ export class Api {
     try {
       return await once();
     } catch (error) {
-      if (!(error instanceof Unreached)) throw error;
+      if (!(error instanceof Unreached) || press.givenUp) throw error;
       return once().catch((second: unknown) => {
         throw second instanceof Refused ? new Refused(second.status, second.problem, true) : second;
       });
