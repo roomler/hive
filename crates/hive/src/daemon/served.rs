@@ -1,7 +1,7 @@
 //! What a crate that serves a resource beside the server of phase 1 is given, and how it writes:
-//! the state of the daemon and the actor of the request ([`Serving`]), and a command that runs on
-//! the writer of the store ([`Command`]). A part of the daemon writes through the same writer
-//! ([`Write`]).
+//! the state of the daemon and the actor of the request ([`Serving`]), a command that runs on the
+//! writer of the store ([`Command`]), and work beside the lock of the hub ([`Aside`]). A part of the
+//! daemon writes through the same writer ([`Write`]).
 //!
 //! # A command
 //!
@@ -30,6 +30,29 @@
 //! from another, the SHA-256 of its path and body ([`Sent`]), which the hub takes of the request
 //! in place, with no copy of the body: a body may hold a secret, as the token of a grant that a use
 //! of a secret sends, and no copy of it stays in memory for the hours of the ledger.
+//!
+//! # Work beside the lock
+//!
+//! A route whose answer reads files does not read them where it answers, since a [`Serve`] answers
+//! under the lock of the hub. It copies what it needs of the views and gives the work for the rest
+//! ([`Reply::Aside`]), which the socket runs once the lock is free, on a thread that may block and is
+//! never the writer's (`live.rs`, Beside the lock). The work gives an answer whole, or a live stream
+//! of the resource's own frames ([`Beside`]). What it copied may be old by then, as the work waits for
+//! its time, so what has to hold at the answer, as the time that a page states, the work takes itself.
+//!
+//! A stream is asked for its next frame when its client takes more, and never ahead of it, on a
+//! thread that may block as well ([`Frames::next`]). Where it has none, it is asked again once its
+//! watch moved. The daemon adds the comment after a silence, cuts off a client that takes nothing,
+//! and ends the stream at its stop, as it does for the stream of events. Everything else that the
+//! client reads, its `retry` among it, is a frame of the resource.
+//!
+//! At most [`ASIDE_MOST`](super::live::ASIDE_MOST) of these calls run at once in a daemon, the work of
+//! an answer and each call for a frame alike, and the others wait in the order in which they came. So
+//! each of them is short: it reads one page or one part and returns, and it waits for nothing. A
+//! request whose time does not come soon, or that finds too many waiting, is `503 busy`, and
+//! the daemon says a call that does not come back (`live.rs`, Beside the lock).
+//!
+//! [`Serve`]: super::parts::Serve
 //!
 //! # A part that writes
 //!
@@ -115,6 +138,64 @@ pub enum Reply {
     Whole(Answer),
     /// A command, which runs on the writer of the store and is answered `202` once it is kept.
     Command(Command),
+    /// Work that reads files, which runs once the lock of the hub is free.
+    Aside(Aside),
+}
+
+/// Work that the daemon runs on a thread that may block, once the lock of the hub is free (the
+/// module doc, Work beside the lock). It holds what it needs of the views, copied.
+pub struct Aside(Box<dyn FnOnce() -> Beside + Send>);
+
+impl Aside {
+    /// The work `work`.
+    pub fn new(work: impl FnOnce() -> Beside + Send + 'static) -> Self {
+        Self(Box::new(work))
+    }
+
+    /// Does the work, on the thread that calls it.
+    pub(crate) fn work(self) -> Beside {
+        (self.0)()
+    }
+}
+
+impl core::fmt::Debug for Aside {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Aside").finish_non_exhaustive()
+    }
+}
+
+/// What the work of a resource gives ([`Aside`]).
+pub enum Beside {
+    /// An answer whole.
+    Whole(Answer),
+    /// A live stream of the resource's own frames, which is answered `503 busy` where every place of
+    /// these streams is held.
+    Stream(Box<dyn Frames>),
+}
+
+/// The frames of a live stream of a resource (the module doc, Work beside the lock). It is dropped
+/// once its client went or its stream ended, on whichever thread that is seen, so its drop does not
+/// block.
+pub trait Frames: Send + 'static {
+    /// What the stream does next. It is called on a thread that may block, once the client took what
+    /// came before. A call that panics ends the stream.
+    fn next(&mut self) -> Next;
+
+    /// A watch that moves where a stream that waits may have more. It is asked for once, before the
+    /// first frame. A stream that waits ends where the sender of its watch is gone.
+    fn watch(&self) -> watch::Receiver<u64>;
+}
+
+/// What a live stream of a resource does next ([`Frames::next`]). It has no `Debug`, since a frame may
+/// hold the words of a conversation, which reach no log.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Next {
+    /// Sends this text, a whole frame with the empty line that ends it.
+    Frame(String),
+    /// Has nothing to send until its watch moves.
+    Wait,
+    /// Ends. Its client connects again after the `retry` that it was sent.
+    End,
 }
 
 /// The writer of the store, as a job of a command or of a part holds it.

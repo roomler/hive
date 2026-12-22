@@ -204,7 +204,7 @@ use hive_api::contract::findings::FindingView;
 use hive_api::contract::live::{CONTENT_TYPE, Frame};
 use hive_api::contract::resource::Resource;
 use hive_api::contract::router::RouterSessionView;
-use hive_api::contract::routes::{Method, ROUTES, Takes, path_value};
+use hive_api::contract::routes::{Method, ROUTES, Route, Takes, path_value};
 use hive_api::server::events::Listing;
 use hive_api::server::read::{Made, Projected, Rows, Views, World};
 use hive_api::server::rows::Named;
@@ -257,7 +257,7 @@ use super::inbox::refused::{self, Settled};
 use super::inbox::sender::{self, Persons};
 use super::inbox::{self as items, InForce, Unwritten};
 use super::keep::{Busy, Keeper};
-use super::live::{Ending, Growth, OwnReader, Place, Places, Watch};
+use super::live::{Ending, Growth, OwnReader, Place, Places, Room, Watch};
 use super::open::{Opens, Outstanding, opens};
 use super::opened::Used;
 use super::parts::Serve;
@@ -266,7 +266,8 @@ use super::quiet::{Due, Look, Quiet, Spent};
 use super::router::{NoPolicies, Policies, Routed, Routing, Writing, decisions};
 use super::ruled::{self, Answers, ByTheShim, Launches, NotReached, Ruled, Since, Unasked};
 use super::served::{
-    Command, Decided, Flight, Found, Handing, Ledger, On, PartJob, Reply, Sent, Serving, Viewing,
+    self, Aside, Command, Decided, Flight, Found, Handing, Ledger, On, PartJob, Reply, Sent,
+    Serving, Viewing,
 };
 use super::spool::Note;
 use super::stamp::{SEED_BYTES, STAMP, Sources, Stamp, StampClock, StampEntropy};
@@ -405,6 +406,8 @@ pub struct Hub<S: Store> {
     places: Places,
     /// The newest position of the log, which wakes the live streams, and their end at the stop.
     growth: Growth,
+    /// Where the work of the served resources beside the lock of the hub runs (`live.rs`).
+    room: Room,
     /// The process of the harness of each session that a hook named (`watch.rs`), which the jobs
     /// of the hooks and of the tick change on the thread of the keeper, in their order.
     watch: Arc<Mutex<Watched>>,
@@ -1515,6 +1518,9 @@ pub enum Served {
     /// The list of the events, whose page the daemon reads on the reader apart of the hub with no
     /// lock held, the views lent under the lock for each judgement alone ([`Hub::reader_apart`]).
     List(Listing),
+    /// Work of a served resource, which the daemon runs in the room with no lock held (`live.rs`,
+    /// Beside the lock).
+    Aside(Aside, Room),
     /// The answer to `POST /daemon/stop`, after which the daemon stops.
     Stop(Answer),
     /// The answer to a hook or to a body of telemetry, once its job on the writer of the store is
@@ -1647,6 +1653,8 @@ where
         let taken = Arc::new(Mutex::new(Taken::in_memory(parts.clock.now())));
         let watch = Watched::default().saying(&parts.diagnostics);
         let started = parts.clock.now();
+        let growth = Growth::new(None);
+        let room = Room::new(growth.ending(), parts.diagnostics.clone());
         let mut hub = Self {
             writes: Writes::Own(parts.store),
             flight: Arc::default(),
@@ -1682,7 +1690,8 @@ where
             receivers: parts::receivers(),
             assets: ui::ASSETS,
             places: Places::new(),
-            growth: Growth::new(None),
+            room,
+            growth,
             watch: Arc::new(Mutex::new(watch)),
             quiet: Quiet::default(),
             unseen: Unseen::default(),
@@ -2101,7 +2110,8 @@ where
 
     /// Answers one request whole, as a test without a socket reads it. It waits for the job of a
     /// hook or of telemetry under the lock of the hub, which the socket and the drain of the spool
-    /// do not, and reads the page of a list under it, which the socket does not.
+    /// do not, and reads the page of a list and does the work of a served resource under it, which
+    /// the socket does not. Of a stream it gives the frames up to its first wait.
     pub fn handle(&mut self, request: &Request<'_>) -> Answer {
         match self.serve(request) {
             Served::Whole(answer) | Served::Stop(answer) => answer,
@@ -2114,6 +2124,16 @@ where
             Served::List(listing) => listing.answer(self.apart.as_ref(), &|judge| {
                 self.with_views(|views| judge(views))
             }),
+            Served::Aside(aside, _) => match aside.work() {
+                served::Beside::Whole(answer) => answer,
+                served::Beside::Stream(mut frames) => {
+                    let mut body = String::new();
+                    while let served::Next::Frame(frame) = frames.next() {
+                        body.push_str(&frame);
+                    }
+                    of_a_stream(body)
+                }
+            },
             Served::Waits(waiting) => {
                 let kept = waiting.kept_now();
                 self.answer_kept(kept)
@@ -2471,6 +2491,12 @@ where
         self.places.take()
     }
 
+    /// The room in which the work of the served resources runs, for a test that counts its places.
+    #[cfg(test)]
+    pub(crate) fn room(&self) -> Room {
+        self.room.clone()
+    }
+
     /// A watch of the growth of the log and of the end of the streams, for one live stream.
     pub fn watch(&self) -> Watch {
         self.growth.watch()
@@ -2525,13 +2551,7 @@ where
                 Err(_) => return refused(ErrorCode::Internal, "The log could not be read."),
             }
         }
-        let mut headers = headers(200, &[]);
-        headers.push(("Content-Type", CONTENT_TYPE.to_owned()));
-        Answer {
-            status: 200,
-            headers,
-            body: body.into_bytes(),
-        }
+        of_a_stream(body)
     }
 
     /// Answers one request: every request passes the door first, whatever its path.
@@ -2657,20 +2677,7 @@ where
             headers: request.headers,
             body: request.body,
         };
-        // A route of a resource that the server of phase 1 does not serve, or that a test handed
-        // to a `Serve`, is answered by the `Serve` that names it, where one does (`served.rs`).
-        let served_by = match &reached {
-            Reached::Credential { route, .. } | Reached::Code { route, .. }
-                if !server::SERVES.contains(&route.resource)
-                    || self.handed.contains(&route.resource) =>
-            {
-                self.serves
-                    .iter()
-                    .find(|serve| serve.resources().contains(&route.resource))
-            }
-            _ => None,
-        };
-        if let Some(serve) = served_by {
+        if let Some((serve, route)) = self.served_by(&reached) {
             let actor = match &reached {
                 Reached::Credential { actor, .. } => Some(actor),
                 _ => None,
@@ -2686,6 +2693,7 @@ where
             return match reply {
                 Reply::Whole(answer) => Served::Whole(answer),
                 Reply::Command(command) => self.command(request, command),
+                Reply::Aside(aside) => Served::Aside(aside, self.room.of(route.id)),
             };
         }
         match server::answer(asking, &state, &mut self.door, &mut draw) {
@@ -2699,6 +2707,33 @@ where
             Answered::Stream(stream) => Served::Stream(stream),
             Answered::List(listing) => Served::List(listing),
         }
+    }
+
+    /// The `Serve` that answers what `reached` reaches (`served.rs`), and its route: the one that names
+    /// its resource, where the server of phase 1 does not serve that resource or a test handed it to a
+    /// `Serve`. `None` for any other route, and where no `Serve` names it.
+    fn served_by(&self, reached: &Reached<'_>) -> Option<(&dyn Serve, &'static Route)> {
+        let (Reached::Credential { route, .. } | Reached::Code { route, .. }) = reached else {
+            return None;
+        };
+        let resource = &route.resource;
+        if server::SERVES.contains(resource) && !self.handed.contains(resource) {
+            return None;
+        }
+        self.serves
+            .iter()
+            .find(|serve| serve.resources().contains(resource))
+            .map(|serve| (serve.as_ref(), *route))
+    }
+
+    /// Whether `reached` is a route that no process of a session may read, by the word of the
+    /// `Serve` that answers it (`parts.rs`, `Serve::the_persons`). The socket asks this at the door
+    /// of each request, so that it asks no other read whose it is.
+    pub fn is_the_persons(&self, reached: &Reached<'_>) -> bool {
+        matches!(reached, Reached::Credential { .. })
+            && self
+                .served_by(reached)
+                .is_some_and(|(serve, route)| serve.the_persons(route.id))
     }
 
     /// `GET /v1/installation`, once the server answered it `200`, names beside the resources of
@@ -2983,10 +3018,10 @@ where
     }
 
     /// The harnesses against which the system is asked whose a request with the body `body` is, where
-    /// the request is for what only the person does and does not carry the credential of a page, or
-    /// `None` for any other request (`inbox/sender.rs`), and for one that hands in a code that does
-    /// not wait to be used, which its route refuses. The socket asks the system outside the lock of
-    /// the hub, and hands what it said to [`Hub::not_the_persons`].
+    /// the request is for what only the person does or reads and does not carry the credential of a
+    /// page, or `None` for any other request (`inbox/sender.rs`), and for one that hands in a code
+    /// that does not wait to be used, which its route refuses. The socket asks the system outside the
+    /// lock of the hub, and hands what it said to [`Hub::not_the_persons`].
     pub fn asks_whose(&self, asked: &Asked<'_>, body: &[u8]) -> Option<Vec<(SessionId, Held)>> {
         let persons = self.persons(asked)?;
         match persons {
@@ -2999,6 +3034,7 @@ where
                 let mut waiting = self.door.codes.clone();
                 waiting.redeem(&given.code, self.clock.now()).ok()?;
             }
+            Persons::Conversation => self.token_of_api_json(asked.headers).ok()?,
         }
         let about = self.about(persons);
         let mut watch = lock(&self.watch);
@@ -3035,18 +3071,22 @@ where
         let session = match persons {
             Persons::Item(item) => one_of::<Inbox>(&followers).entry(item)?.session?,
             Persons::Prompt(session) => session,
-            Persons::Code | Persons::Page => return None,
+            Persons::Code | Persons::Page | Persons::Conversation => return None,
         };
         (!done(tree_of(&followers), session)).then_some(session)
     }
 
-    /// What of that which only the person does a request asks, where the door passes it while the
-    /// setting steer is on, or `None` for any other request.
+    /// What of that which only the person does a request asks, where the door passes it, or `None`
+    /// for any other request. While the setting steer is off, the reading of a conversation alone.
     fn persons(&self, asked: &Asked<'_>) -> Option<Persons> {
+        let reached = admit(&self.door, asked).ok()?.reach();
+        if self.is_the_persons(&reached) {
+            return Some(Persons::Conversation);
+        }
         if !self.door.steer {
             return None;
         }
-        match admit(&self.door, asked).ok()?.reach() {
+        match reached {
             Reached::Credential { route, params, .. } => match route.id {
                 "inbox.answer" | "inbox.defer" => {
                     path_value(&params, "item").ok().map(Persons::Item)
@@ -5140,6 +5180,17 @@ fn token_of_api_json(
             };
             admit(door, &asked).map(|_| ())
         }
+    }
+}
+
+/// The answer `200` of a stream whose frames are `body`, as a test without a socket reads it.
+fn of_a_stream(body: String) -> Answer {
+    let mut headers = headers(200, &[]);
+    headers.push(("Content-Type", CONTENT_TYPE.to_owned()));
+    Answer {
+        status: 200,
+        headers,
+        body: body.into_bytes(),
     }
 }
 

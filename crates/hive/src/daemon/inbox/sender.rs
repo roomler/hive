@@ -45,6 +45,19 @@
 //! page is for every session, and to refuse it while one of them is not known would lock the person
 //! out of all.
 //!
+//! # A conversation
+//!
+//! A route that gives the conversation of a session, which its `Serve` names
+//! (`parts::Serve::the_persons`), is the person's to read. A conversation is text that no sanitizer
+//! saw on its way to another model, it may hold words that steer an agent, and a session has its
+//! own already. So the question stands before such a route too, with the setting steer and without
+//! it, for a request with the token of `api.json`, and is judged as that of a step on the way to a
+//! page is: the request is refused, `403 origin_refused`, where it comes from the processes of a
+//! session, whichever conversation it asks for, or may come from those of one with more rights than
+//! the daemon, and nowhere else. The door of the socket knows such a route by its `Serve`
+//! (`Hub::is_the_persons`), so no other read is asked about. The person who types the command in the
+//! shell of a session sends it from a process of that session, so the refusal says where to type it.
+//!
 //! # The person is not locked out
 //!
 //! A process whose climb broke off and whose environment leads to no session (`Whose::Unplaced`) is
@@ -88,6 +101,8 @@ pub enum Persons {
     Code,
     /// The use of one, the second step.
     Page,
+    /// The reading of the conversation of a session.
+    Conversation,
 }
 
 /// Why a request for what only the person does is not taken as the person's.
@@ -97,6 +112,11 @@ pub enum NotThePersons {
     OfASession(SessionId, u32),
     /// It asks for a page, and comes from the processes of such a session.
     PageOfASession(SessionId, u32),
+    /// It asks for a conversation, and comes from the processes of such a session.
+    ConversationOfASession(SessionId, u32),
+    /// It asks for a conversation, and may come from the processes of a session whose harness runs as
+    /// the process of this id with more rights than the daemon.
+    ConversationMayBeOfASession(SessionId, u32),
     /// The system names no process that sent it.
     Untold,
     /// The watch knows no process of this live session, which asked the item.
@@ -126,6 +146,18 @@ impl NotThePersons {
                 ErrorCode::OriginRefused,
                 format!(
                     "The request for a page comes from a process of a session, and a page answers for the person: it belongs to the process {process}, which runs the session {session}. Run hive open in a terminal that no session started, with a browser that no session started, to which you can give the address that hive open --print prints, or end that session."
+                ),
+            ),
+            Self::ConversationOfASession(session, process) => (
+                ErrorCode::OriginRefused,
+                format!(
+                    "Only the person reads a conversation, and this request comes from a process of a session: it belongs to the process {process}, which runs the session {session}. If you typed the command in the shell of that session yourself, run it in a terminal that no session started, or open the conversation in the web UI, which hive open opens there."
+                ),
+            ),
+            Self::ConversationMayBeOfASession(session, process) => (
+                ErrorCode::OriginRefused,
+                format!(
+                    "Only the person reads a conversation, and the system does not say what started the program that asks for it. It may be the session {session}, which runs as the process {process} with more rights than the daemon. Type the same command by itself in a terminal that no session started, with no other program around it, or open the conversation in the web UI, which hive open opens there, or end that session."
                 ),
             ),
             Self::OfASession(session, process) => (
@@ -203,6 +235,11 @@ pub fn not_the_persons(
         (Persons::Code | Persons::Page, _) => {
             closed.map(|(session, process)| NotThePersons::PageMayBeOfASession(session, process))
         }
+        (Persons::Conversation, Whose::Session(session, process)) => {
+            Some(NotThePersons::ConversationOfASession(session, process))
+        }
+        (Persons::Conversation, _) => closed
+            .map(|(session, process)| NotThePersons::ConversationMayBeOfASession(session, process)),
         (Persons::Item(_), Whose::Session(session, process)) => {
             Some(NotThePersons::OfASession(session, process))
         }
@@ -235,7 +272,7 @@ pub fn not_placed(whose: Whose, asked: Persons) -> Option<String> {
     let what = match asked {
         Persons::Item(item) => format!("a command on the item {item}"),
         Persons::Prompt(session) => format!("a prompt into the session {session}"),
-        Persons::Code | Persons::Page => return None,
+        Persons::Code | Persons::Page | Persons::Conversation => return None,
     };
     let why = match why {
         Untold::Gone => "a process above it ended",
@@ -319,6 +356,31 @@ mod tests {
                 &[
                     "Type hive open by itself in a terminal that no session started and that was not opened as administrator, with no other program around it",
                     "hive open --print",
+                    "or end that session",
+                    "the process 41 with more rights than the daemon",
+                    session(1).to_string().as_str(),
+                ],
+                None,
+            ),
+            (
+                NotThePersons::ConversationOfASession(session(1), 41),
+                ErrorCode::OriginRefused,
+                &[
+                    "If you typed the command in the shell of that session yourself",
+                    "run it in a terminal that no session started",
+                    "in the web UI, which hive open opens there",
+                    "the process 41, which runs the session ",
+                    session(1).to_string().as_str(),
+                ],
+                None,
+            ),
+            (
+                NotThePersons::ConversationMayBeOfASession(session(1), 41),
+                ErrorCode::OriginRefused,
+                &[
+                    "Type the same command by itself in a terminal that no session started",
+                    "no other program around it",
+                    "in the web UI, which hive open opens there",
                     "or end that session",
                     "the process 41 with more rights than the daemon",
                     session(1).to_string().as_str(),
@@ -457,6 +519,10 @@ mod tests {
                 Persons::Page,
                 NotThePersons::PageMayBeOfASession(session(1), 41),
             ),
+            (
+                Persons::Conversation,
+                NotThePersons::ConversationMayBeOfASession(session(1), 41),
+            ),
         ] {
             for why in WHYS {
                 for around in arounds {
@@ -495,12 +561,18 @@ mod tests {
     }
 
     #[test]
-    fn a_page_is_refused_to_a_session_alone() {
-        for step in [Persons::Code, Persons::Page] {
+    fn a_page_and_a_conversation_are_refused_to_a_session_alone() {
+        let of_a_page = NotThePersons::PageOfASession(session(1), 41);
+        let of_a_conversation = NotThePersons::ConversationOfASession(session(1), 41);
+        for (step, refused) in [
+            (Persons::Code, of_a_page),
+            (Persons::Page, of_a_page),
+            (Persons::Conversation, of_a_conversation),
+        ] {
             let judged = |whose| not_the_persons(whose, step, None, None);
             assert_eq!(
                 judged(Whose::Session(session(1), 41)),
-                Some(NotThePersons::PageOfASession(session(1), 41)),
+                Some(refused),
                 "{step:?}"
             );
             assert_eq!(judged(Whose::NoSession), None, "{step:?}");
@@ -537,6 +609,7 @@ mod tests {
             );
             assert!(said.contains(says), "{said}");
             assert_eq!(not_placed(unplaced, Persons::Page), None);
+            assert_eq!(not_placed(unplaced, Persons::Conversation), None);
         }
         for whose in [
             Whose::NoSession,
