@@ -1,7 +1,16 @@
-// Usage: node tools/ci/cover.mjs <shard> <of> <--workspace | -p crate [-p crate ...]>
+// Usage: node tools/ci/cover.mjs <shard> <of> <--workspace | -p crate [-p crate ...]> [--tests <none | -p crate [-p crate ...]>]
 //
 // Runs the tests of one shard under nextest with line coverage measured, and writes the report to
-// target/lcov.info. `just cover` calls it, and CI calls that.
+// target/lcov.info. `just cover` calls it, and CI calls that. Once the tests passed, it writes to
+// target/tested.json which slice of the tests of which crates it ran, for the merge of the reports,
+// which holds that no chosen crate was left out (tools/ci/coverage.mjs).
+//
+// After `--tests` stand the crates whose tests are built and run, where they are not all of the
+// crates before it. CI divides the crates among its shards so (tools/ci/crates.mjs), and the report
+// is still one of every chosen crate: the tests of one crate run the lines of another. The word
+// `none` after `--tests` says that the shard has no test of this change: nothing is built, and the
+// report is written empty. Nothing after `--tests` is refused, since a list that was lost on its way
+// looks like that, and so is `none` beside `--workspace`, of which every part has crates.
 //
 // It is two steps, so that each has an answer of its own. The first runs the tests, and its code
 // is the answer of the tests. The second writes the report.
@@ -26,15 +35,37 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { NONE } from "./crates.mjs";
 import { isMain } from "./main.mjs";
 
 export const REPORT = "target/lcov.info";
+export const TESTED = "target/tested.json";
+
+// The words of the command line, read: `tested` is empty for the word `none` alone. Null where the
+// script was called wrongly.
+export function read(argv) {
+  const [shard, of, ...words] = argv;
+  const at = words.indexOf("--tests");
+  const packages = at < 0 ? words : words.slice(0, at);
+  const tests = at < 0 ? packages : words.slice(at + 1);
+  const whole = /^[1-9]\d*$/;
+  const crates = /^-p [A-Za-z0-9_-]+( -p [A-Za-z0-9_-]+)*$/;
+  if (!whole.test(shard || "") || !whole.test(of || "") || Number(shard) > Number(of)) return null;
+  const all = packages.join(" ") === "--workspace";
+  if (!all && !crates.test(packages.join(" "))) return null;
+  const none = at >= 0 && !all && tests.join(" ") === NONE;
+  if (at >= 0 && !none && !crates.test(tests.join(" "))) return null;
+  return { shard, of, packages, tested: none ? [] : tests };
+}
+
+// What a shard says that it tested: its slice, of how many, and the crates, `all` or their names.
+export const testedOf = (shard, of, tested) => ({ slice: Number(shard), slices: Number(of), crates: tested[0] === "--workspace" ? "all" : tested.filter((word) => word !== "-p") });
 
 // The two commands of cargo. `packages` are the words that choose the crates. The report takes no
 // word for the whole workspace, which is what it writes without one.
-export function commands(shard, of, packages) {
+export function commands(shard, of, packages, tested = packages) {
   return {
-    tests: ["llvm-cov", "nextest", "--locked", "--no-tests=pass", "--partition", `slice:${shard}/${of}`, "--no-report", ...packages],
+    tests: ["llvm-cov", "nextest", "--locked", "--no-tests=pass", "--partition", `slice:${shard}/${of}`, "--no-report", ...tested],
     report: ["llvm-cov", "report", "--lcov", "--output-path", REPORT, "--failure-mode", "all", ...packages.filter((word) => word !== "--workspace")],
   };
 }
@@ -50,8 +81,9 @@ export const warnings = (stderr) => stderr.split(/\r?\n/).filter((line) => line.
 // also what it wrote to `stderr`, which is then not shown. Returns the code to end with, `empty`
 // where the report is to be written empty, `stderr` where the report failed for good, and
 // `warned` where a report that passed warned.
-export function cover(shard, of, packages, run) {
-  const { tests, report } = commands(shard, of, packages);
+export function cover(shard, of, packages, run, tested = packages) {
+  if (!tested.length) return { code: 0, empty: true };
+  const { tests, report } = commands(shard, of, packages, tested);
   const ran = run(tests, false);
   if (ran.status !== 0) return { code: ran.status ?? 1 };
   const wrote = run(report, true);
@@ -81,12 +113,13 @@ export function annotation(warned) {
 }
 
 if (isMain(import.meta.url)) {
-  const [shard, of, ...packages] = process.argv.slice(2);
-  const whole = /^[1-9]\d*$/;
-  if (!whole.test(shard || "") || !whole.test(of || "") || Number(shard) > Number(of) || !/^(--workspace|-p [A-Za-z0-9_-]+( -p [A-Za-z0-9_-]+)*)$/.test(packages.join(" "))) {
-    console.error("Usage: node tools/ci/cover.mjs <shard> <of> <--workspace | -p crate [-p crate ...]>");
+  const asked = read(process.argv.slice(2));
+  if (!asked) {
+    console.error("Usage: node tools/ci/cover.mjs <shard> <of> <--workspace | -p crate [-p crate ...]> [--tests <none | -p crate [-p crate ...]>]");
     process.exit(2);
   }
+  const { shard, of, packages, tested } = asked;
+  fs.rmSync(TESTED, { force: true });
   const run = (argv, quiet) => {
     const done = spawnSync("cargo", argv, { stdio: ["ignore", "inherit", quiet ? "pipe" : "inherit"], encoding: "utf8" });
     if (done.error) {
@@ -95,7 +128,7 @@ if (isMain(import.meta.url)) {
     }
     return done;
   };
-  const { code, empty, stderr, warned } = cover(shard, of, packages, run);
+  const { code, empty, stderr, warned } = cover(shard, of, packages, run, tested);
   if (stderr) process.stderr.write(stderr);
   if (warned) {
     for (const line of told(warned)) console.log(line);
@@ -104,7 +137,11 @@ if (isMain(import.meta.url)) {
   if (empty) {
     fs.mkdirSync(path.dirname(REPORT), { recursive: true });
     fs.writeFileSync(REPORT, "");
-    console.log(`The chosen crates hold no code to measure on this system. ${REPORT} is written empty.`);
+    console.log(`${tested.length ? "The chosen crates hold no code to measure on this system." : "No chosen crate has its tests in this shard."} ${REPORT} is written empty.`);
+  }
+  if (code === 0) {
+    fs.mkdirSync(path.dirname(TESTED), { recursive: true });
+    fs.writeFileSync(TESTED, `${JSON.stringify(testedOf(shard, of, tested))}\n`);
   }
   process.exit(code);
 }

@@ -11,9 +11,9 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { scopeOf, decide, outputOf, macosOf, foundOnMacos, askQueue, pagesRead, sourcesIn, main as scopeMain, CI_WORKFLOW, MACOS_BUILDS, MACOS_UI, MACOS_PLAN, RESTORED_WHOLE, FORGE_LIMIT_MS } from "./scope.mjs";
 import { KEPT, profilesOf, prefixOf } from "./kept.mjs";
-import { affected, flagsOf, docFlagsOf, misplaced, PROGRAMS } from "./crates.mjs";
-import { commands, nothingToMeasure, warnings, cover, told, annotation } from "./cover.mjs";
-import { parseLcov, writeLcov, relative, byCrate, parseFloors, hold } from "./coverage.mjs";
+import { affected, flagsOf, docFlagsOf, misplaced, PROGRAMS, PARTS, HIVE_PART, partOf, NONE } from "./crates.mjs";
+import { commands, nothingToMeasure, warnings, cover, told, annotation, read, testedOf } from "./cover.mjs";
+import { parseLcov, writeLcov, relative, byCrate, parseFloors, hold, outOfScope, untested } from "./coverage.mjs";
 import { APPROVED, MOVED, GONE, WRITERS, PERSON, FETCH_TRIES, NETWORK, namesOf, textOf, ticketFits, authorToAsk, fromHere, runOf, judgedLine, statusOf, onNetwork, fetchTried, unfetched } from "./gate.mjs";
 import { LEDGER, GOLDEN, SCHEMA, DOCUMENT, FORMATS } from "./frozen.mjs";
 import { CHECK, WORKFLOW, EVENT, ESCAPES, ENQUEUE, QUEUE, USAGE, newest, judgedIn, verdict, genuine, askers, main as genuineMain } from "./genuine.mjs";
@@ -841,33 +841,41 @@ test("the workflow has macOS where the scope says so and nowhere else, and the m
   assert.deepEqual(planWith, [...planWithout, { system: "macos", runner: "macos-26" }]);
   const tests = job("test");
   const [testWith, testWithout] = lists(tests, macos);
-  const axis = (name) => tests.match(new RegExp(`^ {8}${name}: \\[(.+)\\]$`, "m"))[1].split(", ");
-  // The shards of each system, as the matrix of GitHub makes them: a line of the list that names no
-  // shard gives its runner and its number of shards to the shards of the axis, and a line that names
-  // one that the axis lacks, or a system that it lacks, is a job of its own.
-  const shardsOf = (list) => {
-    const jobs = axis("system").flatMap((system) => axis("shard").map((shard) => ({ system, shard: Number(shard) })));
-    for (const { shard, ...line } of list) {
-      if (shard === undefined) for (const at of jobs) at.system === line.system && Object.assign(at, line);
-      else jobs.push({ shard, ...line });
-    }
-    return jobs;
-  };
-  const [shardsWith, shardsWithout] = [testWith, testWithout].map(shardsOf);
-  assert.deepEqual(testWithout.filter((entry) => entry.shard === undefined).map((entry) => entry.system), axis("system"), "each system of the matrix has its runner");
-  for (const shards of [shardsWith, shardsWithout]) {
+  // The shards of a system hold each part of the crates once, cut in slices that hold every test of
+  // the part once, so that no test is left out and none runs twice.
+  for (const shards of [testWith, testWithout]) {
     for (const system of new Set(shards.map((entry) => entry.system))) {
       const own = shards.filter((entry) => entry.system === system);
-      assert.deepEqual(own.map((entry) => entry.shard).sort(), own.map((_, at) => at + 1), `${system}: each shard once, from 1 on`);
-      for (const entry of own) assert.equal(entry.shards, own.length, `${system}, shard ${entry.shard}: the number of shards is that of its jobs, so that no test is left out`);
+      assert.deepEqual(own.map((entry) => entry.shard), own.map((_, at) => at + 1), `${system}: each shard once, from 1 on`);
+      assert.deepEqual([...new Set(own.map((entry) => entry.part))].sort(), [...PARTS].sort(), `${system}: each part of the crates`);
+      for (const part of PARTS) {
+        const slices = own.filter((entry) => entry.part === part);
+        assert.deepEqual(slices.map((entry) => [entry.slice, entry.slices]), slices.map((_, at) => [at + 1, slices.length]), `${system}, the part ${part}: each slice once`);
+      }
       assert.equal(new Set(own.map((entry) => entry.runner)).size, 1, `${system} has one runner`);
+      // The first shard keeps the build of the dependencies. The part `hive` builds each of them with
+      // the features that the whole workspace asks for, and the part `others` does not.
+      assert.equal(own[0].part, "hive", `${system}: the shard that keeps a build is one of the part hive`);
     }
   }
-  const mac = shardsWith.filter((entry) => !axis("system").includes(entry.system));
-  assert.deepEqual(testWith, [...testWithout, ...testWith.slice(testWithout.length)], "the two lists differ in macOS alone");
-  assert.equal(mac.length, testWith.length - testWithout.length);
+  const mac = testWith.slice(testWithout.length);
+  assert.deepEqual(testWith, [...testWithout, ...mac], "the two lists differ in macOS alone");
+  assert.ok(mac.length > 0);
   for (const entry of mac) assert.deepEqual([entry.system, entry.runner], ["macos-arm64", "macos-26"]);
-  assert.match(tests, /^ {10}SHARD: \$\{\{ matrix\.shard \}\}\n {10}SHARDS: \$\{\{ matrix\.shards \}\}$/m);
+  // The shard hands its part to the script that chooses the crates, and its slice to the tests, with
+  // every chosen crate for the report and those of its part for the tests.
+  assert.match(tests, /^ {10}PART: \$\{\{ matrix\.part \}\}\n {8}run: node tools\/ci\/crates\.mjs "\$RUST" "\$PART"$/m);
+  assert.match(tests, new RegExp([
+    "^ {8}env:",
+    " {10}SLICE: \\$\\{\\{ matrix\\.slice \\}\\}",
+    " {10}SLICES: \\$\\{\\{ matrix\\.slices \\}\\}",
+    " {10}FLAGS: \\$\\{\\{ steps\\.crates\\.outputs\\.flags \\}\\}",
+    " {10}TESTS: \\$\\{\\{ steps\\.crates\\.outputs\\.tests \\}\\}",
+    " {8}run: \\|",
+    ' {10}read -r -a flags <<<"\\$FLAGS"',
+    ' {10}read -r -a tests <<<"\\$TESTS"',
+    ' {10}just cover "\\$SLICE" "\\$SLICES" "\\$\\{flags\\[@\\]\\}" --tests "\\$\\{tests\\[@\\]\\}"$',
+  ].join("\\n"), "m"));
   assert.match(tests, /^ {4}if: needs\.scope\.outputs\.rust != 'none'$/m);
 
   // A runner is named in the two lists of each of four jobs, and nowhere else, whatever it is
@@ -878,8 +886,8 @@ test("the workflow has macOS where the scope says so and nowhere else, and the m
   const doctest = job("doctest");
   const [docWith, docWithout] = lists(doctest, macos);
   const systems = (shards) => [...new Map(shards.map(({ system, runner }) => [system, { system, runner }])).values()];
-  assert.deepEqual(docWith, systems(shardsWith), "the examples run on each system of the tests, on the same runner");
-  assert.deepEqual(docWithout, systems(shardsWithout));
+  assert.deepEqual(docWith, systems(testWith), "the examples run on each system of the tests, on the same runner");
+  assert.deepEqual(docWithout, systems(testWithout));
   const ui = job("ui");
   const [uiWith, uiWithout] = lists(ui, macos);
   assert.deepEqual(uiWithout.map((entry) => entry.system), ["linux", "windows"]);
@@ -898,12 +906,12 @@ test("the workflow has macOS where the scope says so and nowhere else, and the m
   // where the change needs Rust, in the job `doctest` alone. A test shard runs its tests and not the
   // examples, which took it past its limit, and no other step runs them.
   const examples = '        env:\n          FLAGS: \\$\\{\\{ steps\\.crates\\.outputs\\.doc \\}\\}\n        run: \\|\n          read -r -a flags <<<"\\$FLAGS"\n          just doctest "\\$\\{flags\\[@\\]\\}"\n';
-  const chosen = '      - name: Choose the crates, those the change touches and those that depend on them\n        id: crates\n        env:\n          RUST: \\$\\{\\{ needs\\.scope\\.outputs\\.rust \\}\\}\n        run: node tools/ci/crates\\.mjs "\\$RUST"\n';
+  const chosen = '      - name: Choose the crates, those the change touches and those that depend on them\n        id: crates\n        env:\n          RUST: \\$\\{\\{ needs\\.scope\\.outputs\\.rust \\}\\}\n(?:          PART: .+\n)?        run: node tools/ci/crates\\.mjs "\\$RUST"';
   for (const [name, body] of [["doctest", doctest], ["test", tests]]) {
     assert.match(body, /^ {4}needs: scope\n {4}if: needs\.scope\.outputs\.rust != 'none'$/m, `ci.yml, the job \`${name}\` runs where the change needs Rust, and is left out where it needs none`);
-    assert.match(body, new RegExp(`^${chosen}`, "m"), `ci.yml, the job \`${name}\` chooses the crates of the change`);
+    assert.match(body, new RegExp(`^${chosen}(?: "\\$PART")?$`, "m"), `ci.yml, the job \`${name}\` chooses the crates of the change`);
   }
-  assert.match(doctest, new RegExp(`^ {8}if: steps\\.crates\\.outputs\\.doc != ''\\n${examples}`, "m"));
+  assert.match(doctest, new RegExp(`^ {8}if: steps\\.crates\\.outputs\\.doc != 'none'\\n${examples}`, "m"));
   assert.equal(code.filter((line) => /\bjust doctest\b/.test(line)).length, 1, "no other step runs the examples");
   assert.match(doctest, /^ {4}timeout-minutes: \d+$/m, "the job of the examples has a limit of its own");
   // The plan and the docs are checked in their job alone, and so is the web UI, whose flows run in
@@ -956,8 +964,10 @@ test("the workflow has macOS where the scope says so and nowhere else, and the m
   const coverage = job("coverage");
   const parts = coverage.match(/^ {10}PARTS: \$\{\{ needs\.scope\.outputs\.macos == 'true' && (\d+) \|\| (\d+) \}\}$/m);
   assert.ok(parts, "the number of reports follows the answer of the scope");
-  assert.deepEqual([Number(parts[1]), Number(parts[2])], [shardsWith.length, shardsWithout.length]);
-  assert.match(coverage, /--expect "\$PARTS" /);
+  assert.deepEqual([Number(parts[1]), Number(parts[2])], [testWith.length, testWithout.length]);
+  assert.match(coverage, /^ {10}RUST: \$\{\{ needs\.scope\.outputs\.rust \}\}$/m);
+  assert.match(coverage, /--expect "\$PARTS" --scope "\$RUST" /);
+  assert.match(job("test"), /^ {10}cp target\/tested\.json coverage\/tested\.json$/m);
 
   // The required check holds the jobs that macOS is part of, and fails in the merge queue where
   // the run left macOS out.
@@ -966,9 +976,43 @@ test("the workflow has macOS where the scope says so and nowhere else, and the m
   assert.match(gate, /^ {4}if: always\(\)$/m);
   assert.match(gate, /^ {4}needs: \[scope, lint, plan, test, doctest, coverage, ui\]$/m);
   assert.match(gate, /^ {10}EVENT: \$\{\{ github\.event_name \}\}$/m);
-  assert.match(gate, /\.plan\.result == "success"\n +and all\(\.\[\]; \.result == "success" or \.result == "skipped"\)/);
+  assert.match(gate, /\.plan\.result == "success"\n +and all\(\.\[\]; \.result == "success" or \.result == "skipped"\)\n/);
+  // A job that was passed over counts only where the scope says that the change does not need it.
+  // An answer of the scope that is missing is not that answer.
+  assert.match(gate, /\n +and \(\.scope\.outputs\.rust == "none" or all\(\.test, \.doctest, \.coverage; \.result == "success"\)\)\n +and \(\.scope\.outputs\.ui == "false" or \.ui\.result == "success"\)' <<<"\$RESULTS" > \/dev\/null\n/);
   assert.match(gate, /^ {10}macos=\$\(jq -r '\.scope\.outputs\.macos' <<<"\$RESULTS"\)$/m);
   assert.match(gate, /^ {10}if \[ "\$EVENT" = merge_group \] && \[ "\$macos" != true \]; then\n(?: {12}.*\n)*? {12}exit 1\n {10}fi$/m);
+});
+
+// The program of the job `checks` as the workflow holds it, run on what each kind of change can
+// leave of the jobs. The hosted runners have jq; the test above holds the text of the program where
+// a machine has none.
+test("the required check refuses each job that failed, and each that was passed over where the change needs it", (t) => {
+  if (spawnSync("jq", ["--version"], { encoding: "utf8" }).status !== 0) return t.skip("jq is not installed on this machine");
+  const text = fs.readFileSync(path.join(root, ".github", "workflows", CI_WORKFLOW), "utf8").replace(/\r\n/g, "\n");
+  const program = text.match(/^ {10}jq -e '([^']+)' <<<"\$RESULTS" > \/dev\/null$/m)?.[1];
+  assert.ok(program, "the job `checks` judges the results with one program of jq");
+  const NEEDED = { lint: true, plan: true };
+  const passes = (outputs, results) => {
+    const jobs = Object.fromEntries(["lint", "plan", "test", "doctest", "coverage", "ui"].map((job) => [job, { result: results[job] ?? "success", outputs: {} }]));
+    const run = spawnSync("jq", ["-e", program], { input: JSON.stringify({ scope: { result: results.scope ?? "success", outputs }, ...jobs }), encoding: "utf8" });
+    assert.ok(run.status === 0 || run.status === 1, `jq ended with ${run.status}: ${run.stderr}`);
+    return run.status === 0;
+  };
+  const rust = { test: true, doctest: true, coverage: true };
+  for (const [change, outputs, needs] of [
+    ["the whole workspace", { rust: "all", ui: "true" }, { ...NEEDED, ...rust, ui: true }],
+    ["a crate", { rust: "hive-core", ui: "false" }, { ...NEEDED, ...rust }],
+    ["the web UI alone", { rust: "none", ui: "true" }, { ...NEEDED, ui: true }],
+    ["a light change", { rust: "none", ui: "false" }, NEEDED],
+    ["a run without an answer of the scope", {}, { ...NEEDED, ...rust, ui: true }],
+  ]) {
+    const left = Object.fromEntries(["test", "doctest", "coverage", "ui"].filter((job) => !needs[job]).map((job) => [job, "skipped"]));
+    assert.equal(passes(outputs, left), true, `${change}: every job that it needs passed`);
+    for (const job of Object.keys(needs)) for (const result of ["skipped", "failure", "cancelled"]) assert.equal(passes(outputs, { ...left, [job]: result }), false, `${change}: the job \`${job}\` ended with ${result}`);
+    for (const job of Object.keys(left)) assert.equal(passes(outputs, { ...left, [job]: "failure" }), false, `${change}: the job \`${job}\`, which it does not need, failed`);
+    assert.equal(passes(outputs, { ...left, scope: "failure" }), false, `${change}: the scope failed`);
+  }
 });
 
 // ---- the start at logon
@@ -1262,6 +1306,45 @@ test("the deny config leaves out RUSTSEC-2026-0620 only while the build runs on 
 
 // ---- crates
 
+test("each output of crates.mjs that the workflow reads is written, and a list of crates is never empty", (t) => {
+  const dir = scratch(t);
+  if (spawnSync("cargo", ["--version"], { cwd: dir, encoding: "utf8" }).status !== 0) return t.skip("cargo is not installed on this machine");
+  const crates = { hive: ["hive-core"], "hive-core": [], "hive-kb": [], "hive-testkit": [] };
+  write(dir, "Cargo.toml", `[workspace]\nresolver = "2"\nmembers = [${Object.keys(crates).map((c) => `"crates/${c}"`).join(", ")}]\n`);
+  for (const [name, uses] of Object.entries(crates)) {
+    write(dir, `crates/${name}/Cargo.toml`, `[package]\nname = "${name}"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\n${uses.map((u) => `${u} = { path = "../${u}" }\n`).join("")}`);
+    write(dir, `crates/${name}/src/${name === "hive" ? "main" : "lib"}.rs`, name === "hive" ? "fn main() {}\n" : "");
+  }
+  const outputs = (...argv) => {
+    write(dir, "output.txt", "");
+    const ran = spawnSync(process.execPath, [path.join(here, "crates.mjs"), ...argv], { cwd: dir, encoding: "utf8", env: { ...process.env, GITHUB_OUTPUT: path.join(dir, "output.txt") } });
+    assert.equal(ran.status, 0, ran.stdout + ran.stderr);
+    return Object.fromEntries(fs.readFileSync(path.join(dir, "output.txt"), "utf8").trimEnd().split("\n").map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
+  };
+  assert.deepEqual(outputs("all", "hive"), { flags: "--workspace", doc: "--workspace", crates: "all", tests: "-p hive -p hive-testkit" });
+  assert.deepEqual(outputs("all", "others"), { flags: "--workspace", doc: "--workspace", crates: "all", tests: "-p hive-core -p hive-kb" });
+  assert.deepEqual(outputs("hive-kb", "hive"), { flags: "-p hive-kb", doc: "-p hive-kb", crates: "hive-kb", tests: "none" });
+  assert.deepEqual(outputs("hive-kb", "others"), { flags: "-p hive-kb", doc: "-p hive-kb", crates: "hive-kb", tests: "-p hive-kb" });
+  const some = outputs("hive-core", "hive");
+  assert.deepEqual([some.crates, some.tests, outputs("hive-core", "others").tests], ["hive,hive-core,hive-testkit", "-p hive -p hive-testkit", "-p hive-core"]);
+  assert.deepEqual(Object.keys(outputs("all")).sort(), ["crates", "doc", "flags"]);
+  // Every output that a step of the workflow reads is one that the script writes there.
+  const workflow = fs.readFileSync(path.join(root, ".github", "workflows", "ci.yml"), "utf8");
+  const used = [...workflow.matchAll(/steps\.crates\.outputs\.([\w-]+)/g)].map((m) => m[1]);
+  assert.deepEqual([...new Set(used)].sort(), Object.keys(some).sort());
+  assert.match(workflow, /^ {8}if: steps\.crates\.outputs\.doc != 'none'$/m, "only the word passes over the examples");
+  // What the script writes, the shards take, and what they then say they ran is every chosen crate.
+  for (const [scope, names] of [["all", Object.keys(crates)], ["hive-kb", ["hive-kb"]], ["hive-core", some.crates.split(",")]]) {
+    const parts = PARTS.map((part) => {
+      const { flags, tests } = outputs(scope, part);
+      const asked = read(["1", "1", ...flags.split(" "), "--tests", ...tests.split(" ")]);
+      assert.ok(asked, `${scope}, ${part}: ${flags} --tests ${tests}`);
+      return { system: "linux", ...testedOf(asked.shard, asked.of, asked.tested) };
+    });
+    assert.deepEqual(untested(parts, names), [], scope);
+  }
+});
+
 const pkg = (name, ...deps) => ({ name, targets: [{ kind: [name === "hive-cli" ? "bin" : "lib"], doctest: name !== "hive-cli" }], dependencies: deps.map((d) => (typeof d === "string" ? { name: d, source: null } : d)) });
 const WORKSPACE = { packages: [pkg("hive-core", { name: "serde", source: "registry+https://github.com/rust-lang/crates.io-index" }), pkg("hive-store", "hive-core"), pkg("hive-api", "hive-store"), pkg("hive-cli", "hive-api", "hive-core"), pkg("hive-testkit")] };
 
@@ -1295,12 +1378,119 @@ test("a crate whose tests run a program of another crate is chosen with that cra
   assert.deepEqual(affected(workspace, ["hive-testkit"]), ["hive", "hive-testkit", "hive-tui"]);
 });
 
-test("the whole workspace is meant where every crate is touched, and where a crate is gone", () => {
-  assert.equal(affected(WORKSPACE, ["hive-core", "hive-testkit"]), null);
-  assert.equal(affected(WORKSPACE, ["hive-gone"]), null, "nobody can say what depended on a crate that is no longer there");
-  assert.equal(flagsOf(null), "--workspace");
-  const bad = spawnSync(process.execPath, [path.join(here, "crates.mjs"), "hive-core; rm -rf ."], { encoding: "utf8" });
-  assert.equal(bad.status, 2);
+test("the two parts of the crates hold every crate once, and a crate that no list names is of the others", () => {
+  const names = manifestsUnder(root).packages.map((p) => p.name);
+  assert.deepEqual(HIVE_PART.filter((name) => !names.includes(name)), [], "a crate that the list names is one of the workspace");
+  assert.deepEqual(PARTS.flatMap((part) => partOf(names, part)).sort(), [...names].sort());
+  assert.deepEqual(partOf(["hive", "hive-core", "hive-new", "hive-testkit"], "hive"), ["hive", "hive-testkit"]);
+  assert.deepEqual(partOf(["hive", "hive-core", "hive-new", "hive-testkit"], "others"), ["hive-core", "hive-new"]);
+  assert.deepEqual(partOf(["hive-core"], "hive"), []);
+  for (const argv of [["all", "hive", "others"], ["all", "hive-core"], ["all", ""]]) assert.equal(spawnSync(process.execPath, [path.join(here, "crates.mjs"), ...argv], { encoding: "utf8" }).status, 2, argv.join(" "));
+});
+
+// What ties a crate to the part `hive`, held against the crates of this repository.
+test("a crate whose tests run the fake harness is in the part hive, and so is one that only that part turns a feature on for", () => {
+  // The program of the harness is built with the tests of the kit, which the part `hive` holds. A
+  // test of the part `others` that ran it would build it itself, which takes minutes.
+  const crates = manifestsUnder(root).packages;
+  const calls = new Set();
+  const walk = (name, dir) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (e.isDirectory()) walk(name, path.join(dir, e.name));
+      else if (e.name.endsWith(".rs") && runsHarness(fs.readFileSync(path.join(dir, e.name), "utf8"))) calls.add(name);
+    }
+  };
+  for (const { name, manifest_path } of crates) for (const folder of ["src", "tests"]) if (fs.existsSync(path.join(path.dirname(manifest_path), folder))) walk(name, path.join(path.dirname(manifest_path), folder));
+  for (const text of ["hive_testkit::fake::args::program()", "use hive_testkit::fake::args::{DIALECT, program};", "use hive_testkit::fake::args::*;\nlet it = program().unwrap();", "hive_testkit::suite::launches!(fixture);", "use hive_testkit::{\n    runner,\n    suite::Fixture,\n};"]) assert.ok(runsHarness(text), text);
+  for (const text of ["use hive_testkit::runner::home::Home;", "use hive_adapter::suite::StandIn;", "fn program() {}\nprogram();"]) assert.ok(!runsHarness(text), text);
+  assert.ok(calls.has("hive-claude"), "the test finds the crates that ask the kit for the program");
+  assert.deepEqual(partOf([...calls], "others"), [], "the tests of these crates run the fake harness: name them in HIVE_PART of tools/ci/crates.mjs");
+  // The features of the crates of Hive that each manifest turns on, with those that they bring:
+  // cargo turns a feature on for every crate of one build, and builds only what a part asks for.
+  const manifests = new Map(crates.map(({ name, manifest_path }) => [name, featuresOf(fs.readFileSync(manifest_path, "utf8"))]));
+  const on = (names) => {
+    const found = new Set();
+    const seen = new Set(names);
+    const queue = [...names].map((name) => [name, true]);
+    while (queue.length) {
+      const [name, tested] = queue.pop();
+      for (const { crate, features, dev } of manifests.get(name).uses) {
+        if (dev && !tested) continue;
+        for (const feature of features) {
+          found.add(`${crate}/${feature}`);
+          for (const more of manifests.get(crate).features.get(feature) ?? []) if (/^hive[\w-]*\//.test(more)) found.add(more);
+        }
+        if (!seen.has(crate)) (seen.add(crate), queue.push([crate, false]));
+      }
+    }
+    return found;
+  };
+  const names = crates.map((p) => p.name);
+  const others = on(partOf(names, "others"));
+  const missing = [...on(partOf(names, "hive"))].filter((feature) => partOf([feature.split("/")[0]], "others").length && !others.has(feature));
+  assert.deepEqual(missing, [], "the part hive alone turns these features on, so the tests of their crates would run without them: name the crates in HIVE_PART of tools/ci/crates.mjs");
+  assert.ok(on(["hive"]).has("hive-vault/testing"), "the test reads the features that a manifest turns on");
+});
+
+// Does a file of Rust run the fake harness of the kit? It asks the kit for the program, by its path
+// or by the bare name, or it uses the suite of the kit, whose tests launch the harness.
+function runsHarness(text) {
+  return /\bargs::program\b|\bargs::\{[^}]*\bprogram\b|\bhive_testkit::(\{[^;]*\b)?suite\b/.test(text) || (/\bhive_testkit\b/.test(text) && /\bprogram\(\)/.test(text));
+}
+
+// What a manifest says of features: the crates of Hive that it uses, each with the features that it
+// turns on and whether its tests alone use it, and its own features with what they bring. A crate
+// stands on a line of its own or as a table, and a list may go over several lines. A form that is
+// not read here fails, so that no feature is passed over unseen.
+function featuresOf(manifest) {
+  const uses = [];
+  const features = new Map();
+  const words = (text) => [...(text ?? "").matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+  // The lines without their comments, a value that goes over several of them as one.
+  const lines = [];
+  let open = "";
+  for (const raw of manifest.split(/\r?\n/)) {
+    const line = `${open} ${raw.replace(/^((?:[^"#]|"[^"]*")*)#.*$/, "$1")}`.trim();
+    const bare = line.replace(/"[^"]*"/g, "");
+    open = (bare.match(/[[{]/g) ?? []).length > (bare.match(/[\]}]/g) ?? []).length ? line : "";
+    if (!open && line) lines.push(line);
+  }
+  assert.equal(open, "", "a list or a table of the manifest is not closed");
+  let table = "";
+  let use = null;
+  for (const line of lines) {
+    if (line.startsWith("[")) {
+      table = line.replace(/^\[+|\]+$/g, "").trim();
+      const own = table.match(/(?:^|\.)((?:dev-|build-)?dependencies)\.(.+)$/);
+      use = own && /^hive[\w-]*$/.test(own[2]) ? { crate: own[2], features: [], dev: own[1] === "dev-dependencies" } : null;
+      if (use) uses.push(use);
+      continue;
+    }
+    if (use) {
+      if (/^features\s*=/.test(line)) use.features = words(line);
+      continue;
+    }
+    if (/(^|\.)(dev-|build-)?dependencies$/.test(table)) {
+      const one = line.match(/^(hive[\w-]*)\s*=\s*\{(.*)\}$/);
+      if (one) uses.push({ crate: one[1], features: words(one[2].match(/(?:^|[\s,])features\s*=\s*\[([^\]]*)\]/)?.[1]), dev: /dev-dependencies$/.test(table) });
+      else assert.ok(!/^"?hive|"hive[\w-]*"/.test(line), `the test cannot read this line of a manifest: ${line}`);
+      if (one) assert.ok(!/\bpackage\s*=/.test(one[2]), `the test cannot read this line of a manifest: ${line}`);
+      continue;
+    }
+    if (table === "features") {
+      const own = line.match(/^"?([\w-]+)"?\s*=\s*\[(.*)\]$/);
+      assert.ok(own, `the test cannot read this line of a manifest: ${line}`);
+      features.set(own[1], words(own[2]));
+    }
+  }
+  return { uses, features };
+}
+
+test("the features of a manifest are read as tables and over several lines, and another form fails", () => {
+  const read = featuresOf('[package]\nname = "x" # a [name\n\n[features]\nsuite = [\n  "hive-core/testing", # why\n  "dep:serde",\n]\n\n[dependencies]\nhive-core = { path = "../hive-core", features = [\n  "a",\n  "b",\n] }\nserde = "1"\n\n[dev-dependencies.hive-store]\npath = "../hive-store"\nfeatures = ["suite"]\n\n[target.\'cfg(target_os = "linux")\'.dependencies]\nhive-vault = { path = "../hive-vault", features = ["testing"] }\n');
+  assert.deepEqual([...read.features], [["suite", ["hive-core/testing", "dep:serde"]]]);
+  assert.deepEqual(read.uses, [{ crate: "hive-core", features: ["a", "b"], dev: false }, { crate: "hive-store", features: ["suite"], dev: true }, { crate: "hive-vault", features: ["testing"], dev: false }]);
+  for (const text of ['[dependencies]\nhive-core.features = ["a"]\n', '[dependencies]\ncore = { package = "hive-core", path = "../hive-core" }\n', '[dependencies]\nhive-core = { path = "../hive-core"\n', "[features]\nsuite = other\n"]) assert.throws(() => featuresOf(text), assert.AssertionError, text);
 });
 
 // ---- the tests under coverage
@@ -1312,12 +1502,23 @@ test("the tests and the report are two commands of cargo, each for the chosen cr
   });
   assert.deepEqual(commands("1", "1", ["--workspace"]).tests.slice(-2), ["--no-report", "--workspace"]);
   assert.deepEqual(commands("1", "1", ["--workspace"]).report, ["llvm-cov", "report", "--lcov", "--output-path", "target/lcov.info", "--failure-mode", "all"]);
+  // The crates whose tests run, where they are not all of the chosen ones: the report is one of all.
+  assert.deepEqual(commands("1", "2", ["--workspace"], ["-p", "hive"]).tests.slice(-3), ["--no-report", "-p", "hive"]);
+  assert.deepEqual(commands("1", "2", ["--workspace"], ["-p", "hive"]).report, commands("1", "2", ["--workspace"]).report);
+  assert.deepEqual(commands("1", "2", ["-p", "hive", "-p", "hive-core"], ["-p", "hive"]).report.slice(-4), ["-p", "hive", "-p", "hive-core"]);
   // A wrong call is refused before cargo is started.
-  for (const argv of [[], ["0", "2", "--workspace"], ["3", "2", "--workspace"], ["1", "2"], ["1", "2", "--workspace", "--no-fail-fast"], ["1", "2", "-p"], ["1", "2", "-p", "a b"]]) {
+  for (const argv of [["1", "2", "--workspace", "--tests"], ["1", "2", "-p", "hive", "--tests"], ["1", "2", "-p", "hive", "--tests", ""], ["1", "2", "--workspace", "--tests", "none"], ["1", "2", "none"], ["1", "2", "-p", "hive", "--tests", "none", "-p", "hive"], ["1", "2", "--tests"], ["1", "2", "--tests", "-p", "hive"], ["1", "2", "--workspace", "--tests", "--workspace"], ["1", "2", "--workspace", "--tests", "hive"], ["1", "2", "--workspace", "--tests", "-p", "hive", "--tests"], [], ["0", "2", "--workspace"], ["3", "2", "--workspace"], ["1", "2"], ["1", "2", "--workspace", "--no-fail-fast"], ["1", "2", "-p"], ["1", "2", "-p", "a b"]]) {
     const called = spawnSync(process.execPath, [path.join(here, "cover.mjs"), ...argv], { encoding: "utf8" });
     assert.equal(called.status, 2, argv.join(" "));
     assert.match(called.stderr, /^Usage: /);
   }
+  // The word `none` is the one way to say that a shard has no test, and a shard says what it ran.
+  assert.deepEqual(read(["1", "2", "-p", "hive-core", "--tests", NONE]), { shard: "1", of: "2", packages: ["-p", "hive-core"], tested: [] });
+  assert.deepEqual(read(["1", "2", "--workspace", "--tests", "-p", "hive"]).tested, ["-p", "hive"]);
+  assert.deepEqual(read(["1", "1", "--workspace"]).tested, ["--workspace"]);
+  assert.deepEqual(testedOf("1", "2", ["-p", "hive", "-p", "hive-vault"]), { slice: 1, slices: 2, crates: ["hive", "hive-vault"] });
+  assert.deepEqual(testedOf("1", "1", []), { slice: 1, slices: 1, crates: [] });
+  assert.deepEqual(testedOf("1", "1", ["--workspace"]), { slice: 1, slices: 1, crates: "all" });
 });
 
 test("a failing test fails the run, and a report with nothing to measure does not", () => {
@@ -1340,6 +1541,10 @@ test("a failing test fails the run, and a report with nothing to measure does no
   assert.deepEqual(cover("1", "2", ["-p", "hive-core"], cargo({ status: 0 }, { status: 1, stderr: NOTHING }).run), { code: 0, empty: true });
   const broken = "error: failed to load coverage: malformed instrumentation profile data\n";
   assert.deepEqual(cover("1", "2", ["-p", "hive-core"], cargo({ status: 0 }, { status: 1, stderr: broken }).run), { code: 1, stderr: broken });
+  // A shard whose part holds no chosen crate starts no cargo, and sends an empty report.
+  const none = cargo();
+  assert.deepEqual(cover("1", "2", ["-p", "hive-core"], none.run, []), { code: 0, empty: true });
+  assert.deepEqual(none.asked, []);
   // A step that a signal ended has no code, and that is a failure too.
   assert.deepEqual(cover("1", "2", ["--workspace"], cargo({ status: null }).run), { code: 1 });
   assert.equal(cover("1", "2", ["--workspace"], cargo({ status: 0 }, { status: null, stderr: "" }).run).code, 1);
@@ -1424,38 +1629,79 @@ test("a measured crate is held to its floor, and a crate with too few lines to m
   assert.deepEqual(hold({ hive: { found: 1, hit: 0 } }, { default: 80, smallest: 0, crates: {} }, "all").under.map((r) => r.name), ["hive"]);
 });
 
+test("the merge asks each system for every slice of the tests of each crate, and for what the scope chose", () => {
+  const part = (system, slice, slices, ...crates) => ({ system, slice, slices, crates });
+  const whole = [part("linux", 1, 1, "hive"), part("linux", 1, 1, "hive-core"), part("windows", 1, 2, "hive"), part("windows", 2, 2, "hive"), part("windows", 1, 1, "hive-core")];
+  const names = ["hive", "hive-core"];
+  assert.deepEqual(untested(whole, names), []);
+  assert.deepEqual(untested([{ system: "linux", slice: 1, slices: 1, crates: "all" }], names), []);
+  // Each part left out, and each run twice, is found on its own system.
+  whole.forEach((p, i) => {
+    for (const parts of [whole.filter((_, j) => j !== i).concat(part(p.system, 1, 1)), [...whole, p]]) {
+      const found = untested(parts, names);
+      assert.equal(found.length, 1, JSON.stringify(parts));
+      assert.ok(found[0].startsWith(`${p.crates[0]} on ${p.system}: `), found[0]);
+    }
+  });
+  assert.deepEqual(untested(whole, ["hive"]), ["hive-core on linux: its tests ran, and it is no crate that was measured", "hive-core on windows: its tests ran, and it is no crate that was measured"]);
+  assert.equal(outOfScope("all", "all", names), null);
+  assert.equal(outOfScope(["hive"], names, names), null, "a crate that depends on the change is measured too");
+  assert.equal(outOfScope(["removed"], "all", names), null);
+  for (const [scope, measured, crates] of [["all", [], names], ["all", ["hive"], names], [["hive"], [], names], [["hive"], ["hive-core"], names], [["removed"], ["hive"], names], ["all", "all", []]]) assert.equal(typeof outOfScope(scope, measured, crates), "string", JSON.stringify([scope, measured]));
+});
+
 test("the merge fails where a crate is under its floor, where a part is missing and where the parts disagree", (t) => {
   const dir = scratch(t);
-  const part = (name, report, crates) => (write(dir, `parts/${name}/lcov.info`, report), write(dir, `parts/${name}/crates.txt`, `${crates}\n`));
+  const part = (name, report, crates) => (write(dir, `parts/${name}/lcov.info`, report), write(dir, `parts/${name}/crates.txt`, `${crates}\n`), tested(name, 1, 1, ["hive-core"]));
+  const tested = (name, slice, slices, crates) => write(dir, `parts/${name}/tested.json`, JSON.stringify({ slice, slices, crates }));
+  write(dir, "crates/hive-core/Cargo.toml", "");
   const covered = (hits) => ["SF:crates/hive-core/src/lib.rs", ...hits.map((h, i) => `DA:${i + 1},${h}`), "end_of_record", ""].join("\n");
   write(dir, "coverage.toml", "default = 60\nsmallest = 4\n");
   const run = (...argv) => spawnSync(process.execPath, [path.join(here, "coverage.mjs"), ...argv], { cwd: dir, encoding: "utf8", env: { ...process.env, GITHUB_STEP_SUMMARY: "" } });
   part("linux-1", covered([1, 0, 0, 0]), "hive-core");
   part("windows-1", covered([0, 1, 0, 0]), "hive-core");
-  const under = run("merge", "parts", "--expect", "2");
+  const under = run("merge", "parts", "--scope", "hive-core", "--expect", "2");
   assert.equal(under.status, 1, under.stdout + under.stderr);
   assert.match(under.stdout, /^Line coverage, merged from 2 parts\. One crate is under the floor: hive-core at 50\.0 %, floor 60 %\.\n/);
   assert.match(under.stdout, /\| `hive-core` \| 4 \| 2 \| \*\*50\.0 %\*\* \| 60 % \|/);
   // The same crate is not judged where the floor file asks for more lines than the crate has.
   write(dir, "small.toml", "default = 60\nsmallest = 5\n");
-  const small = run("merge", "parts", "--expect", "2", "--floors", "small.toml");
+  const small = run("merge", "parts", "--scope", "hive-core", "--expect", "2", "--floors", "small.toml");
   assert.equal(small.status, 0, small.stdout + small.stderr);
   assert.match(small.stdout, /^Line coverage, merged from 2 parts\. No measured crate has enough lines to be judged\.\n/);
   assert.match(small.stdout, /\| `hive-core` \| 4 \| 2 \| 50\.0 % \| not judged \|\n\nA crate with fewer than 5 lines to measure is not judged: coverage\.toml\.\n/);
   part("macos-1", covered([0, 0, 1, 0]), "hive-core");
-  const fine = run("merge", "parts", "--expect", "3", "--out", "merged/lcov.info");
+  const fine = run("merge", "parts", "--scope", "hive-core", "--expect", "3", "--out", "merged/lcov.info");
   assert.equal(fine.status, 0, fine.stdout + fine.stderr);
   assert.match(fine.stdout, /Every judged crate is at or above its floor\./);
   assert.ok(!fine.stdout.includes("not judged"), fine.stdout);
   assert.match(fs.readFileSync(path.join(dir, "merged", "lcov.info"), "utf8"), /^SF:crates\/hive-core\/src\/lib\.rs\n.*DA:1,1\nDA:2,1\nDA:3,1\nDA:4,0\nLF:4\nLH:3\n/s);
-  const missing = run("merge", "parts", "--expect", "8");
+  const missing = run("merge", "parts", "--scope", "hive-core", "--expect", "8");
   assert.equal(missing.status, 2);
   assert.match(missing.stderr, /^8 parts were expected and 3 are there: linux-1, macos-1, windows-1\. A test job did not send its report\.\n/);
+  // A list of tests that was lost on its way is no run that passed.
+  const stopped = (says, scope = "hive-core") => {
+    const r = run("merge", "parts", "--expect", "3", "--scope", scope);
+    assert.equal(r.status, 2, r.stdout + r.stderr);
+    assert.match(r.stderr, says);
+  };
+  tested("macos-1", 1, 1, []);
+  stopped(/^The parts did not run the tests of every measured crate once on each system:\n {2}hive-core on macos: no part ran its tests\n$/);
+  tested("macos-1", 1, 2, ["hive-core"]);
+  stopped(/hive-core on macos: the parts ran slice 1 of 2 of its tests, and not each slice once/);
+  write(dir, "parts/macos-1/tested.json", "");
+  stopped(/^macos-1 does not say which tests it ran: tested\.json is missing or cannot be read\.\n/);
+  tested("macos-1", 1, 1, ["hive-core"]);
+  for (const scope of ["", "none"]) stopped(/^--scope is what the scope of the run chose/, scope);
+  stopped(/^The scope of the run chose every crate, and the parts measured hive-core alone\.\n/, "all");
+  for (const name of ["linux-1", "windows-1", "macos-1"]) part(name, "", "");
+  stopped(/^No crate was measured, though the scope of the run chose some\.\n/);
+  for (const name of ["linux-1", "windows-1"]) part(name, covered([1, 1, 1, 0]), "hive-core");
   part("macos-1", covered([0, 0, 1, 0]), "all");
-  const split = run("merge", "parts", "--expect", "3");
+  const split = run("merge", "parts", "--scope", "hive-core", "--expect", "3");
   assert.equal(split.status, 2);
   assert.match(split.stderr, /^The parts do not agree on the crates they measured/);
-  assert.equal(run("merge", "nowhere", "--expect", "1").status, 2);
+  assert.equal(run("merge", "nowhere", "--scope", "hive-core", "--expect", "1").status, 2);
   assert.equal(run("nonsense").status, 2);
 });
 
