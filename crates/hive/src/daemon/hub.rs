@@ -2394,6 +2394,16 @@ where
         }
     }
 
+    /// The door of the hooks, which the socket of the daemon takes at the start of the serving and
+    /// asks without the lock of the hub (`listen.rs`, The serving).
+    pub fn door_of_the_hooks(&self) -> DoorOfHooks {
+        DoorOfHooks {
+            door: self.door.clone(),
+            keys: Arc::clone(&self.hook_keys),
+            clock: Arc::clone(&self.clock),
+        }
+    }
+
     /// The frames of a stream up to its `caught_up`, as a test without a socket reads them: the
     /// answer `200` of a stream, whose body ends there.
     fn caught_up(&self, mut stream: Stream) -> Answer {
@@ -2982,9 +2992,10 @@ where
     }
 
     /// A hook that the key of the hooks admitted (`hook_key.rs`, A hook that the key admitted):
-    /// it names no stamp and no process of its harness, its stamp is drawn as it comes, and an
-    /// input that does not read, one over the bound and one that the ingest refuses are answered
-    /// `200` with an empty body and counted.
+    /// it names no stamp and no process of its harness, its stamp is drawn at the time at which its
+    /// request came, by which the time of an answer of the rules counts as well, and an input that
+    /// does not read, one over the bound and one that the ingest refuses are answered `200` with an
+    /// empty body and counted.
     fn hook_by_key(&mut self, harness: &str, request: &Request<'_>, origin: Origin<'_>) -> Served {
         let named = request.headers.iter().any(|(name, _)| {
             name.eq_ignore_ascii_case(STAMP) || name.eq_ignore_ascii_case(HARNESS_PROCESS)
@@ -3003,9 +3014,15 @@ where
             self.hook_keys.count(harness, Dropped::Unread);
             return Served::Whole(gone_on());
         }
+        // The socket gives the time at which the hook came whole, however long it then waited for
+        // the hub (`listen.rs`, The serving).
+        let at = match origin {
+            Origin::Posted(since) => since.at,
+            Origin::Spooled(_) => self.clock.now(),
+        };
         let stamp = draw_32(self.entropy.as_ref()).and_then(|bytes| {
             Some(Stamp {
-                at: self.clock.now(),
+                at,
                 seed: bytes[..SEED_BYTES].try_into().ok()?,
             })
         });
@@ -4979,6 +4996,37 @@ impl StopDoor {
         let passed = admit(&self.door, &asked).ok()?;
         token_of_api_json(&self.own, &self.door, request.headers).ok()?;
         Some(stop(passed.method(), request.query))
+    }
+}
+
+/// The door of the hooks of the key: the door of the hub as it stood at the start of the serving, and
+/// the key of the hooks, which the socket asks without the lock of the hub, so that a call that holds
+/// that lock keeps no hook of the form `http` at the door (`listen.rs`, The serving). It admits a
+/// hook with the key that stands, or with the previous key within the time of its grace. The hub
+/// judges an admitted hook again, and whether a session of the previous key stands. Every other
+/// request is left to the hub, a hook with the token of `api.json` among them.
+#[derive(Clone)]
+pub struct DoorOfHooks {
+    door: Door,
+    keys: Arc<Keys>,
+    clock: Arc<dyn Clock>,
+}
+
+impl DoorOfHooks {
+    /// Whether `asked` is a hook that passes the door with a key of the hooks. It waits for nothing.
+    pub fn admits(&self, asked: &Asked<'_>) -> bool {
+        asked.method == "POST"
+            && matches!(Own::of(asked.path), Some(Own::Hook { .. }))
+            && matches!(admit(&self.door, asked), Err(ErrorCode::TokenRefused))
+            && matches!(
+                (self.keys).judge(asked.headers, self.clock.now(), |_| true),
+                Judged::Key | Judged::Previous
+            )
+    }
+
+    /// The time at which a hook came whole now.
+    pub fn now(&self) -> Timestamp {
+        self.clock.now()
     }
 }
 
