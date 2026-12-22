@@ -15,8 +15,9 @@
 //!   as the vault asks ([`hive_vault::folder::Files::read`]): `key.txt` holds the key of every
 //!   value of the encrypted file, and a file under `files` a value under that key (decision
 //!   T179). On the systems that have file modes no bit of its group or of others may be set, and
-//!   on macOS, where an access list beside the mode may let others read a file of mode `0600`, no
-//!   entry of that list may allow a read of its data. On Windows no ACE of its DACL that applies
+//!   on macOS, where an access list beside the mode may let others into a file of mode `0600`, no
+//!   entry of that list may allow a read of its data, a write to it, or a change of its rights or
+//!   its owner. On Windows no ACE of its DACL that applies
 //!   to the file may let a SID other than its owner, the user of this process and SYSTEM read its
 //!   data, which is judged before it is opened to read; the read then takes the judgement of the
 //!   home's readers (`daemon/home.rs`, The readers), which refuses a file whose rights let another
@@ -176,10 +177,10 @@ fn read_private(path: &Path) -> io::Result<Vec<u8>> {
         )));
     }
     #[cfg(target_os = "macos")]
-    if access_list::lets_read(&file)? {
+    if access_list::lets_in(&file)? {
         return Err(refused(format!(
-            "another user may read {}, a file of the vault, as an entry of its access list allows \
-             it: make it its owner's alone, as with chmod -N \"{}\"",
+            "another user may read or change {}, a file of the vault, as an entry of its access \
+             list allows it: make it its owner's alone, as with chmod -N \"{}\"",
             path.display(),
             path.display()
         )));
@@ -230,7 +231,8 @@ mod user {
     }
 }
 
-/// The access list of a file on macOS, which may let others read a file whatever its mode.
+/// The access list of a file on macOS, which may let others read or change a file whatever its
+/// mode.
 #[cfg(target_os = "macos")]
 #[allow(
     unsafe_code,
@@ -250,8 +252,11 @@ mod access_list {
     const NEXT: c_int = -1;
     /// `ACL_EXTENDED_ALLOW`, the tag of an entry that allows.
     const ALLOW: c_int = 1;
-    /// `ACL_READ_DATA`, the right to read what a file holds.
-    const READ_DATA: c_int = 1 << 1;
+    /// The rights that let another into a file of the vault: to read what it holds
+    /// (`ACL_READ_DATA`), to change it (`ACL_WRITE_DATA`, `ACL_APPEND_DATA`), to take it away
+    /// (`ACL_DELETE`), and to give itself those rights (`ACL_WRITE_SECURITY`,
+    /// `ACL_CHANGE_OWNER`).
+    const LETS_IN: [c_int; 6] = [1 << 1, 1 << 2, 1 << 5, 1 << 4, 1 << 12, 1 << 13];
 
     unsafe extern "C" {
         fn acl_get_fd_np(fd: c_int, kind: c_int) -> *mut c_void;
@@ -273,11 +278,11 @@ mod access_list {
         }
     }
 
-    /// Whether an entry of the access list of `file` allows a read of its data, to anyone. An
+    /// Whether an entry of the access list of `file` allows a right of [`LETS_IN`], to anyone. An
     /// entry that denies is passed over. An entry for the owner alone counts as well, since the
     /// list names its principal by an id that is not the owner's number, and the mode already
-    /// gives the owner the read.
-    pub(super) fn lets_read(file: &File) -> io::Result<bool> {
+    /// gives the owner the read and the write.
+    pub(super) fn lets_in(file: &File) -> io::Result<bool> {
         // SAFETY: the descriptor is open while `file` lives.
         let acl = unsafe { acl_get_fd_np(file.as_raw_fd(), EXTENDED) };
         if acl.is_null() {
@@ -295,7 +300,13 @@ mod access_list {
             // SAFETY: the list is whole, and the call points `entry` at one of its entries, which
             // lives as long as the list.
             if unsafe { acl_get_entry(acl.0, which, &raw mut entry) } != 0 {
-                return Ok(false);
+                let error = io::Error::last_os_error();
+                // Past the last entry the call answers EINVAL. Any other error leaves entries
+                // unread, so the file is not judged.
+                return match error.raw_os_error() {
+                    Some(libc::EINVAL) => Ok(false),
+                    _ => Err(error),
+                };
             }
             which = NEXT;
             let mut tag: c_int = 0;
@@ -312,11 +323,13 @@ mod access_list {
             if unsafe { acl_get_permset(entry, &raw mut permset) } != 0 {
                 return Err(io::Error::last_os_error());
             }
-            // SAFETY: the rights are those of an entry of the list.
-            match unsafe { acl_get_perm_np(permset, READ_DATA) } {
-                0 => {}
-                1 => return Ok(true),
-                _ => return Err(io::Error::last_os_error()),
+            for right in LETS_IN {
+                // SAFETY: the rights are those of an entry of the list.
+                match unsafe { acl_get_perm_np(permset, right) } {
+                    0 => {}
+                    1 => return Ok(true),
+                    _ => return Err(io::Error::last_os_error()),
+                }
             }
         }
     }
