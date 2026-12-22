@@ -3,7 +3,7 @@
 //!
 //! Windows tells a process that the session of its user ends in two ways. A console hears the
 //! logoff and the shutdown, but only in a process that has a console and that Windows takes for a
-//! program of the console: a daemon that runs detached let go of its console at its start
+//! program of the console: a daemon that runs detached has none, or let go of it at its start
 //! (`listen.rs`), and a process that loads `user32.dll`, as one that makes a window does, hears
 //! neither (the doc of `SetConsoleCtrlHandler`). Every top-level window receives
 //! `WM_QUERYENDSESSION` and then `WM_ENDSESSION`, and once its procedure returns from the second,
