@@ -65,6 +65,10 @@
 //! sends the same command once more, under the same id and within the same deadline: the daemon
 //! keeps the answer of each id, so the command is done once and the second answer is that of the
 //! first. A request whose time is gone, or a port where nothing listens, is not sent again.
+//!
+//! An answer to the second send that is not `202` says nothing of the first, which the daemon may
+//! have read and done. So such an answer is the error [`Unsure`], with what the daemon said, and a
+//! caller says that nothing was done only of an answer to a first send.
 
 use std::io::{self, Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -132,6 +136,49 @@ pub enum Commanded {
     /// Any other answer, as it came: `501 not_built` where the daemon does not serve the
     /// resource, a refused token, or a body that did not read.
     Other(Answered),
+}
+
+impl Commanded {
+    /// What the daemon said, in one line: the message of its problem, or its status.
+    fn words(&self) -> String {
+        match self {
+            Self::Accepted(_) => "it took the command".to_owned(),
+            Self::Conflict(problem) | Self::Refused(problem) => problem.message.clone(),
+            Self::Other(answered) => serde_json::from_slice::<Problem>(&answered.body).map_or_else(
+                |_| format!("status {}", answered.status),
+                |problem| problem.message,
+            ),
+        }
+    }
+}
+
+/// The error of a command that was sent twice, since the first send brought no answer, and whose
+/// second send the daemon answered with anything but `202`: whether it did the command at the first
+/// send is not known.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Unsure {
+    /// What the daemon answered to the second send.
+    pub said: Commanded,
+}
+
+impl core::fmt::Display for Unsure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "whether the daemon did the command is not known: it was sent and brought no answer, \
+             and when it was sent again the daemon said: {}",
+            self.said.words()
+        )
+    }
+}
+
+impl std::error::Error for Unsure {}
+
+impl Unsure {
+    /// The one that `error` carries, where it is one.
+    pub fn of(error: &io::Error) -> Option<&Self> {
+        error.get_ref()?.downcast_ref::<Self>()
+    }
 }
 
 /// Whether a request ended because its connection broke before an answer: the daemon may have
@@ -396,8 +443,9 @@ impl Client {
     /// Sends the command `body` to `target` (the module doc, A command): a `POST` under an id
     /// that it draws once, and once more under the same id where the connection broke before an
     /// answer, the whole within `wait` from now by the clock of the system. An answer of the daemon
-    /// is never an error: a `202` whose body does not read as [`Accepted`] is given as
-    /// [`Commanded::Other`]. The errors are those of [`Client::ask`], and that of a system that
+    /// to the first send is never an error, and a `202` to either is none: one whose body does not
+    /// read as [`Accepted`] is given as [`Commanded::Other`]. The errors are those of
+    /// [`Client::ask`], [`Unsure`] of another answer to the second send, and that of a system that
     /// gives no randomness.
     pub fn command(&self, target: &str, body: &[u8], wait: Duration) -> io::Result<Commanded> {
         self.command_by(&SystemClock, &SystemEntropy, target, body, wait)
@@ -426,12 +474,13 @@ impl Client {
                 Some(&id),
             )
         };
-        let answered = match ask() {
-            Err(error) if broke(&error) => ask()?,
-            answered => answered?,
+        let (answered, again) = match ask() {
+            Err(error) if broke(&error) => (ask()?, true),
+            answered => (answered?, false),
         };
         let problem = || serde_json::from_slice::<Problem>(&answered.body).ok();
-        Ok(match answered.status {
+        let status = answered.status;
+        let commanded = match status {
             202 => serde_json::from_slice::<Accepted>(&answered.body)
                 .ok()
                 .map(Commanded::Accepted),
@@ -439,7 +488,11 @@ impl Client {
             422 => problem().map(Commanded::Refused),
             _ => None,
         }
-        .unwrap_or(Commanded::Other(answered)))
+        .unwrap_or(Commanded::Other(answered));
+        if again && status != 202 {
+            return Err(io::Error::other(Unsure { said: commanded }));
+        }
+        Ok(commanded)
     }
 
     /// [`Client::ask`] within `deadline`, with the header [`COMMAND`] where `command` names an
@@ -1751,6 +1804,27 @@ mod tests {
             hears.recv_timeout(GIVES_UP_WITHIN).is_err(),
             "a third send reached the daemon"
         );
+    }
+
+    #[test]
+    fn an_answer_to_a_second_send_that_took_nothing_leaves_the_command_not_known() {
+        for (seed, status) in [(9, 409), (10, 422), (11, 501), (12, 404)] {
+            let (listener, port) = bound();
+            let _hears = serve_commands(listener, 8, vec![None, Some(status)]);
+            let error = command(port, seed).expect_err("the first send may have been done");
+            let unsure = Unsure::of(&error).expect("the error says that it is not known");
+            match (&unsure.said, status) {
+                (Commanded::Conflict(problem), 409) | (Commanded::Refused(problem), 422) => {
+                    assert_eq!(problem.message, "No.");
+                }
+                (Commanded::Other(answered), 404 | 501) => assert_eq!(answered.status, status),
+                (said, _) => panic!("{status} reads as {said:?}"),
+            }
+            let words = error.to_string();
+            assert!(words.contains("is not known"), "{words}");
+            assert!(words.ends_with("the daemon said: No."), "{words}");
+            assert!(!broke(&error), "nothing sends it a third time: {error:?}");
+        }
     }
 
     #[test]
