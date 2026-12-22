@@ -249,5 +249,7 @@ fn event(
     .map_err(Unwritten::Event)
 }
 
+pub mod sender;
+
 #[cfg(test)]
 pub(crate) mod tests;

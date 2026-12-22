@@ -83,6 +83,7 @@ pub mod diagnostics;
 pub mod ends;
 pub mod export;
 pub mod findings;
+pub mod harness;
 pub mod holder;
 pub mod home;
 pub mod hook_key;

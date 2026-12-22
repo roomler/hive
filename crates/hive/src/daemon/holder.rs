@@ -67,8 +67,11 @@
 //! From each holder the daemon climbs the tree of processes ([`climbed`]): the process, then its
 //! parent, then the parent of that, each as the system names it now ([`Named`]): whether it runs,
 //! the time at which the system made it, in the unit of `sources::Process`, and the id of its
-//! parent. Windows names the parent from one snapshot of its processes for the whole climb
-//! (`CreateToolhelp32Snapshot`), Linux from `/proc/<id>/stat`, and macOS from `proc_pidinfo`.
+//! parent. Windows names both of every process in one snapshot for the whole climb
+//! (`NtQuerySystemInformation` with `SystemProcessInformation`), Linux in `/proc/<id>/stat`, and
+//! macOS by `proc_pidinfo`. None of the three opens a process, so the climb goes past one that this
+//! user may not open, as the service of Windows that starts the browser and the terminal of a
+//! person.
 //!
 //! - A process that the watch holds as the harness of a session (`watch.rs`, `Held::Under`), the
 //!   same id and the same time of making, makes the connection that session's
@@ -78,35 +81,71 @@
 //!   session: every process above it was made earlier still, so none of them is a harness. The
 //!   second keeps the climb away from the processes of the system that a user may not ask about,
 //!   as the protected processes of Windows.
-//! - A parent made after its child is a later process under the id of a parent that ended, and so
-//!   is a holder made after the client's end, where the system says when it made the end
-//!   (Windows): the process that made the end was made no later. A parent that is gone, or such a
-//!   later process, ends the climb untold ([`Untold::Gone`]). Windows keeps the id of a parent
-//!   that ended, so this is where the climb from an orphan ends there. Linux and macOS hand an
-//!   orphan to another parent, the first process or the nearest above it that takes up orphans,
-//!   and the climb goes on from that one.
-//! - A process that the system refuses to name ends the climb untold ([`Untold::Refused`]), and so
-//!   does one whose question fails ([`Untold::Unanswered`]). macOS names the parent of a process
-//!   of another user but not its time of making, and the climb goes on from it: it is no harness,
-//!   since the daemon answered of each harness that it holds, but where its id is that of a
-//!   harness the climb that ends without a session ends untold, refused. The same holds of a
-//!   process whose id the watch holds as the harness of a session whose question failed
-//!   (`Held::Unanswered`): unanswered.
-//! - A climb that meets a process twice, or passes [`CLIMB_MOST`] processes, is untold,
+//! - The holder itself has to be one that the system names. Where it is gone, where the system
+//!   refuses it or the question fails, or where it was made after the client's end, so that it is a
+//!   later process under the id of the one that made the end (Windows says when it made the end),
+//!   the system named nobody, and the connection is untold ([`Whose::Untold`]).
+//! - Above the holder the climb can break off, and the connection is then not placed
+//!   ([`Whose::Unplaced`]): no session's harness was met, and what stood further up is not known.
+//!   So it is at a parent that is gone, and at one made after its child, which is a later process
+//!   under the id of a parent that ended ([`Untold::Gone`]). Windows keeps the id of a parent that
+//!   ended, so this is where the climb from an orphan ends there, as that of a browser or a
+//!   terminal whose starter ended, which many a person's are. Linux and macOS hand an orphan to
+//!   another parent, the first process or the nearest above it that takes up orphans, and the climb
+//!   goes on from that one. A parent that the system refuses to name breaks the climb off
+//!   ([`Untold::Refused`]), and so does one whose question fails ([`Untold::Unanswered`]).
+//! - macOS names the parent of a process of another user but not its time of making, and the climb
+//!   goes on from it: it is no harness, since the daemon answered of each harness that it holds. But
+//!   where its id is that of a harness, a climb that meets no session is not placed, refused.
+//! - A process whose id the watch holds as the harness of a session whose question failed
+//!   (`Held::Unanswered`) is taken for that harness where it runs the program of one
+//!   (`harness.rs`) and the climb meets no other.
+//! - A climb that meets a process twice, or passes [`CLIMB_MOST`] processes, is not placed,
 //!   unanswered: the answers of the system do not form a tree.
 //!
 //! A connection is a session's where the climb from any of its holders meets that session's
-//! harness. Otherwise the climb of the first holder, by its id, that ends untold makes it untold,
-//! and a connection whose holders the system did not tell is untold for that reason.
+//! harness, or an environment on that climb leads to one (The environment). Otherwise the first
+//! holder, by its id, that is untold makes it untold, and where none is, the first that is not
+//! placed makes it so. A connection whose holders the system did not tell is untold for that
+//! reason.
+//!
+//! # The environment
+//!
+//! A program that starts another in its own place, or that ends once it started it, takes the
+//! command out of the tree of its session. That is no trick: Git Bash on Windows does so for
+//! everything that `timeout`, `env`, `nohup`, `xargs` or a further `bash -c` starts, and so does a
+//! shell that puts a command into the background and ends, on every system. So where a climb met no
+//! harness, the daemon asks each process that it passed, from the holder on, for the variable by
+//! which a harness names itself to what it starts (`harness.rs`, `sources::variable`). The process
+//! that it names, made no later than the one that names it, is climbed from as a holder is: where
+//! that climb meets the harness of a session, the connection is that session's. The processes that
+//! it passes are asked in turn, for a harness that was started below another. A number says nothing
+//! of itself: the system gives the id of a harness that ended to any later process, which may stand
+//! below another session. So the process of the number has to be one that the watch holds, or one
+//! that runs the program of a harness.
+//!
+//! A process that was made before the harness of every session was started below none, and is not
+//! asked. An environment that does not read, and one that names no such process, change nothing: the
+//! connection is what the climb made of it, and one that is not placed says what the environment of
+//! its holder was ([`Whose::Unplaced`]), which holds what everything above it handed down. So a
+//! failed read makes nothing a session's. The system refuses the environment of a process with more
+//! rights than the daemon, and so of everything that a session with more rights starts. What a
+//! sender that does not read counts for while such a session runs is decided where the answer is
+//! judged (`inbox/sender.rs`).
 //!
 //! # The limits
 //!
-//! The tree is the system's record of who started whom, and no more. A process that leaves the
-//! tree of its session is no longer seen as the session's: on Linux and macOS by a double fork, as
-//! the shell's `( cmd & )` makes one, and on Windows by a start through a service of the system,
-//! through WMI, or under a parent that its starter names in its own place (a spoofed parent).
-//! Ticket #130 names this, and the presence of block B29 covers the short list of answers that need
-//! more.
+//! The tree is the system's record of who started whom, and an environment is what a process was
+//! given and may have changed. A process that leaves the tree of its session and carries no variable
+//! of its harness is no longer seen as the session's: one that a service of the system starts, or
+//! WMI, or `cron`, whose environment is that of the service, and one that left the tree after its
+//! starter took the variable away. macOS shows no environment of the programs that it protects, its
+//! own among them. Ticket #130 names this, and the presence of block B29 covers the short list of
+//! answers that need more.
+//!
+//! The variable goes with everything that a session starts, so a terminal or a browser that a
+//! session opened is that session's for as long as its harness runs, and what the person sends from
+//! it is refused. The refusal names the session (`inbox/sender.rs`).
 //!
 //! The holders are the processes that hold the client's end when the daemon asks, which need not be
 //! the one that wrote the request: on Linux and macOS a process that hands its end on to another
@@ -118,28 +157,40 @@
 //! and macOS keep the time of a process, and Windows that of a socket, from the clock of the node,
 //! so where that clock was set back between the start of a parent and that of its child, or
 //! between the start of a process and the making of its socket, the climb takes the one for a later
-//! process and ends untold, or takes the child for one made before every harness and ends with no
-//! session.
+//! process and breaks off there, or takes the child for one made before every harness and ends with
+//! no session.
 //!
-//! A question walks every process of the node, and on Linux and macOS every descriptor of each,
-//! and caches nothing. Block B33 calls [`whose`] off the workers of the runtime, through
-//! `tokio::task::spawn_blocking`, one question at a time, and outside the lock of the hub.
+//! # One look for all that wait
+//!
+//! A look walks every process of the node, and on Linux and macOS every descriptor of each. So one
+//! look is made at a time, and it answers every question that waited as it began ([`Looks`]): the
+//! holders of all their connections from one walk, and each process asked once for all the climbs. A
+//! question that comes during a look waits for the end of it and is answered by the next. So a
+//! question waits for two looks at the most, however many come beside it: one that takes what only
+//! the person does is not held up behind a flood of others. The daemon serves a bounded count of
+//! connections (`listen::CONNECTIONS_MOST`), and each of them asks one question at a time, so that
+//! many wait at the most and no more. Nothing is kept from one look to the next.
+//!
+//! [`whose`] is called off the workers of the runtime, through `tokio::task::spawn_blocking`, and
+//! outside the lock of the hub.
 
 #![warn(
     clippy::undocumented_unsafe_blocks,
     reason = "every call of the system here says why it is sound, in a comment that begins SAFETY"
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use hive_core::id::SessionId;
 
-use super::sources::Process;
+use super::harness::{self, Around, Role};
+use super::sources::{self, Process};
 use super::watch::Held;
 
-/// The most processes that a climb passes before it ends untold: more than the depth of any tree of
-/// processes that a system holds.
+/// The most processes that a climb passes before it breaks off and places nothing: more than the
+/// depth of any tree of processes that a system holds.
 pub const CLIMB_MOST: usize = 1024;
 
 /// A connection to the daemon, by its two ends as its socket names them.
@@ -221,7 +272,7 @@ pub enum Holders {
     Unanswered,
 }
 
-/// Why the daemon cannot tell whose a connection is (the module doc, The climb).
+/// Why the daemon cannot tell, or not to the end, whose a connection is (the module doc, The climb).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Untold {
     /// No process holds the connection, the daemon's end of it stands no more, or a process on the
@@ -236,12 +287,18 @@ pub enum Untold {
 /// Whose a connection is (the module doc, The climb).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Whose {
-    /// The session's: the process of its harness holds the connection, or a child of it does, at
-    /// any depth.
-    Session(SessionId),
+    /// The session's, by the harness that runs as the process of this id: that process holds the
+    /// connection, or a child of it does, at any depth, or one that was started below it as its
+    /// environment says.
+    Session(SessionId, u32),
     /// No session's: the climb from every holder ended without the harness of a session.
     NoSession,
-    /// The daemon cannot tell, for this reason.
+    /// A process that the system names holds it, and its climb met no harness and broke off before
+    /// its end, for this reason: whether a session stood further up is not known. The environments
+    /// that were asked lead to no session. That of the holder says this, or where it names no
+    /// harness, that of a process above it does.
+    Unplaced(Untold, Around),
+    /// The system names no process that holds it, for this reason.
     Untold(Untold),
 }
 
@@ -264,10 +321,16 @@ pub enum Named {
     Unanswered,
 }
 
-/// The questions of a climb: what the system says of the process of an id.
+/// The questions of a climb: what the system says of a process.
 pub trait Tree {
     /// What the system says of the process of the id `id`.
     fn named(&mut self, id: u32) -> Named;
+
+    /// What the environment of `process` says of the harness below which it was started.
+    fn around(&mut self, process: Process) -> Around;
+
+    /// Whether `process` can be the harness of a session.
+    fn role(&mut self, process: Process) -> Role;
 }
 
 /// The system's own tree of processes. On Windows it holds the snapshot of the processes that its
@@ -279,35 +342,196 @@ impl Tree for OfTheSystem {
     fn named(&mut self, id: u32) -> Named {
         self.0.named(id)
     }
+
+    fn around(&mut self, process: Process) -> Around {
+        harness::named_in(|name| sources::variable(process, name))
+    }
+
+    fn role(&mut self, process: Process) -> Role {
+        harness::of_the_system(process)
+    }
+}
+
+/// A tree that is asked once of each process, and gives every later question its first answer: that
+/// of one look, for all the questions that it answers.
+struct Once<T> {
+    tree: T,
+    named: HashMap<u32, Named>,
+    around: HashMap<Process, Around>,
+    roles: HashMap<Process, Role>,
+}
+
+impl<T: Tree> Once<T> {
+    fn new(tree: T) -> Self {
+        Self {
+            tree,
+            named: HashMap::new(),
+            around: HashMap::new(),
+            roles: HashMap::new(),
+        }
+    }
+}
+
+impl<T: Tree> Tree for Once<T> {
+    fn named(&mut self, id: u32) -> Named {
+        let tree = &mut self.tree;
+        *(self.named.entry(id)).or_insert_with(|| tree.named(id))
+    }
+
+    fn around(&mut self, process: Process) -> Around {
+        let tree = &mut self.tree;
+        *(self.around.entry(process)).or_insert_with(|| tree.around(process))
+    }
+
+    fn role(&mut self, process: Process) -> Role {
+        let tree = &mut self.tree;
+        *(self.roles.entry(process)).or_insert_with(|| tree.role(process))
+    }
 }
 
 /// The processes that hold the client's end of `connection` (the module doc, The holders).
+#[cfg(test)]
 pub fn holders(connection: Connection) -> Holders {
-    system::holders(connection)
+    let mut found = system::holders(&[connection]);
+    found.pop().expect("an answer for the connection")
 }
 
 /// Whose the connection of `own` is, of the sessions whose harnesses `harnesses` names, as the
-/// watch holds them (`Watched::harnesses`). It asks the system of every process, so it is called
-/// off the workers of the runtime, one question at a time, and outside the lock of the hub (the
-/// module doc, The limits).
-pub fn whose(own: &dyn OwnEnd, harnesses: &[(SessionId, Held)]) -> Whose {
-    told(own, harnesses, holders, &mut OfTheSystem::default())
+/// watch holds them (`Watched::harnesses`). It asks the system of every process, in one look for all
+/// the questions that wait, so it is called off the workers of the runtime and outside the lock of
+/// the hub (the module doc, One look for all that wait).
+pub fn whose(own: &dyn OwnEnd, harnesses: Vec<(SessionId, Held)>) -> Whose {
+    LOOKS.whose(own, harnesses, |questions| {
+        look(
+            questions,
+            system::holders,
+            &mut Once::new(OfTheSystem::default()),
+        );
+    })
 }
 
-/// Whose the connection of `own` is: the holders that `lookup` finds of its two ends, where the
-/// daemon's end still stands after the lookup, and the climb through `tree` from each (the module
-/// doc, The daemon's own end).
-fn told(
-    own: &dyn OwnEnd,
-    harnesses: &[(SessionId, Held)],
-    lookup: impl FnOnce(Connection) -> Holders,
-    tree: &mut dyn Tree,
-) -> Whose {
-    let found = lookup(own.connection());
-    if !own.stands() {
-        return Whose::Untold(Untold::Gone);
+/// The looks of the daemon.
+static LOOKS: Looks = Looks::new();
+
+/// The questions of [`whose`] that wait, and the look that is made now (the module doc, One look for
+/// all that wait).
+struct Looks {
+    waiting: Mutex<Waiting>,
+    /// A look ended, and the questions that it took have their answers.
+    ended: Condvar,
+}
+
+/// What waits for a look.
+struct Waiting {
+    questions: Vec<Question>,
+    /// Whether a look is made now, by the thread of one of the questions that it took.
+    looking: bool,
+}
+
+/// A question that waits for a look: the connection, and the harnesses against which it is asked.
+struct Question {
+    connection: Connection,
+    harnesses: Vec<(SessionId, Held)>,
+    answer: Arc<Mutex<Option<Whose>>>,
+}
+
+impl Question {
+    /// Gives it its answer, the first that it is given.
+    fn answers(&self, whose: Whose) {
+        locked(&self.answer).get_or_insert(whose);
     }
-    climbed(&found, harnesses, tree)
+}
+
+impl Drop for Question {
+    /// A look that ended without an answer, as by a panic, answered nothing.
+    fn drop(&mut self) {
+        self.answers(Whose::Untold(Untold::Unanswered));
+    }
+}
+
+/// The value of `mutex`, also after a panic of another thread: no step here leaves it half made.
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Looks {
+    const fn new() -> Self {
+        Self {
+            waiting: Mutex::new(Waiting {
+                questions: Vec::new(),
+                looking: false,
+            }),
+            ended: Condvar::new(),
+        }
+    }
+
+    /// Whose the connection of `own` is, as `look` answers it: the thread of a question that finds
+    /// no look being made makes one, for every question that waits then, and the others wait for it.
+    /// After the look the daemon's own end still has to stand, or the holders that the system named
+    /// may be those of a later connection (the module doc, The daemon's own end).
+    fn whose(
+        &self,
+        own: &dyn OwnEnd,
+        harnesses: Vec<(SessionId, Held)>,
+        look: impl FnOnce(&[Question]),
+    ) -> Whose {
+        /// The end of a look, also by a panic.
+        struct Ends<'looks>(&'looks Looks);
+
+        impl Drop for Ends<'_> {
+            fn drop(&mut self) {
+                locked(&self.0.waiting).looking = false;
+                self.0.ended.notify_all();
+            }
+        }
+
+        let answer = Arc::new(Mutex::new(None));
+        let mut waiting = locked(&self.waiting);
+        waiting.questions.push(Question {
+            connection: own.connection(),
+            harnesses,
+            answer: Arc::clone(&answer),
+        });
+        while waiting.looking {
+            waiting = (self.ended.wait(waiting)).unwrap_or_else(PoisonError::into_inner);
+            if locked(&answer).is_some() {
+                break;
+            }
+        }
+        if locked(&answer).is_none() {
+            waiting.looking = true;
+            let questions = std::mem::take(&mut waiting.questions);
+            drop(waiting);
+            // The questions go before the end is said, so each has its answer by then.
+            let _ends = Ends(self);
+            let questions = questions;
+            look(&questions);
+        } else {
+            drop(waiting);
+        }
+        let told = (*locked(&answer)).unwrap_or(Whose::Untold(Untold::Unanswered));
+        if own.stands() {
+            told
+        } else {
+            Whose::Untold(Untold::Gone)
+        }
+    }
+}
+
+/// Answers each of `questions` by one look: the holders that `lookup` finds of all their
+/// connections, in their order, and the climbs through `tree` from each.
+fn look(
+    questions: &[Question],
+    lookup: impl FnOnce(&[Connection]) -> Vec<Holders>,
+    tree: &mut dyn Tree,
+) {
+    let connections: Vec<Connection> = questions
+        .iter()
+        .map(|question| question.connection)
+        .collect();
+    for (question, found) in questions.iter().zip(lookup(&connections)) {
+        question.answers(climbed(&found, &question.harnesses, tree));
+    }
 }
 
 /// Whose a connection with the holders `holders` is, of the sessions whose harnesses `harnesses`
@@ -322,19 +546,90 @@ pub fn climbed(holders: &Holders, harnesses: &[(SessionId, Held)], tree: &mut dy
     if held.is_empty() {
         return Whose::Untold(Untold::Gone);
     }
-    let mut untold = None;
+    let (mut untold, mut unplaced) = (None, None);
     for holder in held {
-        match climb(*holder, harnesses, tree) {
-            Whose::Session(session) => return Whose::Session(session),
-            Whose::Untold(why) => untold = untold.or(Some(why)),
+        match placed(*holder, harnesses, tree) {
+            told @ Whose::Session(..) => return told,
+            told @ Whose::Untold(_) => untold = untold.or(Some(told)),
+            told @ Whose::Unplaced(..) => unplaced = unplaced.or(Some(told)),
             Whose::NoSession => {}
         }
     }
-    untold.map_or(Whose::NoSession, Whose::Untold)
+    untold.or(unplaced).unwrap_or(Whose::NoSession)
 }
 
-/// The climb from the process `holder` (the module doc, The climb).
-fn climb(holder: Holder, harnesses: &[(SessionId, Held)], tree: &mut dyn Tree) -> Whose {
+/// Whose the process `holder` is: by the climb from it, and where that met no harness, by the
+/// environments of the processes that it passed (the module doc, The environment).
+fn placed(holder: Holder, harnesses: &[(SessionId, Held)], tree: &mut dyn Tree) -> Whose {
+    let mut passed = Vec::new();
+    let end = climb(holder, harnesses, tree, &mut passed);
+    if matches!(end, Whose::Session(..) | Whose::Untold(_)) {
+        return end;
+    }
+    // A holder of which the system does not say when it was made is not asked: it does not read.
+    let mut said = Around::Unread;
+    let mut next = 0;
+    // The climb from a process that an environment names passes further ones, each once.
+    while let Some(process) = passed.get(next).copied() {
+        next += 1;
+        let around = tree.around(process);
+        if process.id == holder.id {
+            said = around;
+        }
+        let Around::Names(id) = around else {
+            continue;
+        };
+        if said == Around::Silent {
+            said = around;
+        }
+        if is_a_harness(id, process, harnesses, tree) {
+            let named = Holder {
+                id,
+                end_made: Some(process.made),
+            };
+            if let theirs @ Whose::Session(..) = climb(named, harnesses, tree, &mut passed) {
+                return theirs;
+            }
+        }
+    }
+    match end {
+        Whose::Unplaced(why, _) => Whose::Unplaced(why, said),
+        end => end,
+    }
+}
+
+/// Whether the process of the id `id`, which the environment of `by` names as the harness below which
+/// it was started, was made no later than `by` and is a harness: one that `harnesses` holds, or one
+/// that runs the program of one (the module doc, The environment).
+fn is_a_harness(
+    id: u32,
+    by: Process,
+    harnesses: &[(SessionId, Held)],
+    tree: &mut dyn Tree,
+) -> bool {
+    let Named::Runs {
+        made: Some(made), ..
+    } = tree.named(id)
+    else {
+        return false;
+    };
+    let process = Process { id, made };
+    made <= by.made
+        && (harnesses
+            .iter()
+            .any(|(_, held)| *held == Held::Under(process))
+            || tree.role(process) == Role::Harness)
+}
+
+/// The climb from the process `holder` (the module doc, The climb). It adds to `passed` each process
+/// that it met and that may have been started below a harness: not one made before every harness,
+/// and none whose time the system does not say.
+fn climb(
+    holder: Holder,
+    harnesses: &[(SessionId, Held)],
+    tree: &mut dyn Tree,
+    passed: &mut Vec<Process>,
+) -> Whose {
     let earliest = harnesses
         .iter()
         .filter_map(|(_, held)| match held {
@@ -353,31 +648,41 @@ fn climb(holder: Holder, harnesses: &[(SessionId, Held)], tree: &mut dyn Tree) -
     // The time of making of the nearest process below that the system said it of, and before the
     // first step that of the client's end, where the system says it.
     let mut below: Option<u64> = holder.end_made;
-    // Why the climb ends untold where it meets no harness.
-    let mut doubt: Option<Untold> = None;
-    while met.len() < CLIMB_MOST {
-        if !met.insert(id) {
-            return Whose::Untold(Untold::Unanswered);
+    // What a process that it went past makes of a climb that meets no harness.
+    let mut doubt: Option<Whose> = None;
+    let end = loop {
+        if met.len() >= CLIMB_MOST || !met.insert(id) {
+            break Whose::Unplaced(Untold::Unanswered, Around::Silent);
         }
+        // The system has to name the holder itself, and may break off further up.
+        let breaks_off: fn(Untold) -> Whose = if met.len() == 1 {
+            Whose::Untold
+        } else {
+            |why| Whose::Unplaced(why, Around::Silent)
+        };
         let (made, parent) = match tree.named(id) {
             Named::Runs { made, parent } => (made, parent),
-            Named::Gone => return Whose::Untold(Untold::Gone),
-            Named::Refused => return Whose::Untold(Untold::Refused),
-            Named::Unanswered => return Whose::Untold(Untold::Unanswered),
+            Named::Gone => break breaks_off(Untold::Gone),
+            Named::Refused => break breaks_off(Untold::Refused),
+            Named::Unanswered => break breaks_off(Untold::Unanswered),
         };
         if made.zip(below).is_some_and(|(made, below)| made > below) {
-            return Whose::Untold(Untold::Gone);
+            break breaks_off(Untold::Gone);
         }
         for (session, held) in harnesses {
             match (*held, made) {
                 (Held::Under(harness), Some(made)) if harness == (Process { id, made }) => {
-                    return Whose::Session(*session);
+                    return Whose::Session(*session, id);
                 }
                 (Held::Under(harness), None) if harness.id == id => {
-                    doubt = doubt.or(Some(Untold::Refused));
+                    doubt = doubt.or(Some(Whose::Unplaced(Untold::Refused, Around::Silent)));
                 }
-                (Held::Unanswered(harness), _) if harness == id => {
-                    doubt = doubt.or(Some(Untold::Unanswered));
+                (Held::Unanswered(harness), Some(made))
+                    if harness == id
+                        && !matches!(doubt, Some(Whose::Session(..)))
+                        && tree.role(Process { id, made }) == Role::Harness =>
+                {
+                    doubt = Some(Whose::Session(*session, id));
                 }
                 _ => {}
             }
@@ -386,15 +691,20 @@ fn climb(holder: Holder, harnesses: &[(SessionId, Held)], tree: &mut dyn Tree) -
             && made
                 .zip(earliest)
                 .is_some_and(|(made, earliest)| made < earliest);
+        if let Some(made) = made.filter(|_| !before_every)
+            && !passed.contains(&Process { id, made })
+        {
+            passed.push(Process { id, made });
+        }
         match parent {
             Some(parent) if !before_every => {
                 id = parent;
                 below = made.or(below);
             }
-            _ => return doubt.map_or(Whose::NoSession, Whose::Untold),
+            _ => break Whose::NoSession,
         }
-    }
-    Whose::Untold(Untold::Unanswered)
+    };
+    doubt.unwrap_or(end)
 }
 
 /// The parent `parent` that the system names of the process `id`: `None` at the root, where it is
@@ -416,24 +726,24 @@ fn held(ids: BTreeSet<u32>) -> Holders {
 }
 
 /// What Windows says: its table of the connections of TCP with the process that made each and the
-/// time at which it made it, one snapshot of its processes with their parents, and the state of a
-/// socket of the daemon.
+/// time at which it made it, one snapshot of its processes with their parents and their times, and
+/// the state of a socket of the daemon.
 #[cfg(windows)]
 #[allow(
     unsafe_code,
-    reason = "the calls of Windows that read its table of the connections of TCP with the process of each, a snapshot of its processes with their parents, and the state of a socket, which the standard library does not give"
+    reason = "the calls of Windows that read its table of the connections of TCP with the process of each, a snapshot of its processes with their parents and times, and the state of a socket, which the standard library does not give"
 )]
 mod system {
     use std::collections::{BTreeMap, HashMap};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-    use std::os::windows::io::{
-        AsRawHandle as _, AsRawSocket as _, FromRawHandle as _, OwnedHandle,
-    };
+    use std::os::windows::io::AsRawSocket as _;
     use std::ptr;
 
+    use windows_sys::Wdk::System::SystemInformation::{
+        NtQuerySystemInformation, SystemProcessInformation,
+    };
     use windows_sys::Win32::Foundation::{
-        ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_FILES, GetLastError, INVALID_HANDLE_VALUE,
-        NO_ERROR,
+        ERROR_INSUFFICIENT_BUFFER, NO_ERROR, STATUS_INFO_LENGTH_MISMATCH, STATUS_SUCCESS,
     };
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, MIB_TCP_STATE_CLOSE_WAIT, MIB_TCP_STATE_ESTAB,
@@ -444,13 +754,9 @@ mod system {
         AF_INET, AF_INET6, SIO_TCP_INFO, TCP_INFO_v0, TCPSTATE_CLOSE_WAIT, TCPSTATE_ESTABLISHED,
         WSAIoctl,
     };
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-        TH32CS_SNAPPROCESS,
-    };
+    use windows_sys::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
 
     use super::{Connection, Holder, Holders, Named, parent_of};
-    use crate::daemon::sources::{self, Seen};
 
     /// How many times the table is read again where it grew between the question of its size
     /// and the read.
@@ -622,30 +928,35 @@ mod system {
         )
     }
 
-    pub(super) fn holders(connection: Connection) -> Holders {
+    pub(super) fn holders(connections: &[Connection]) -> Vec<Holders> {
         of_tables(
-            connection,
+            connections,
             table::<MIB_TCPROW_OWNER_MODULE>(),
             table::<MIB_TCP6ROW_OWNER_MODULE>(),
         )
     }
 
-    /// The holders of the client's end of `connection` that the table of IPv4, `four`, and that of
-    /// IPv6, `six`, name, each `None` where its read failed: none without the first, and the
+    /// The holders of the client's end of each of `connections` that the table of IPv4, `four`, and
+    /// that of IPv6, `six`, name, each `None` where its read failed: none without the first, and the
     /// second is taken as empty, as Linux takes a system without IPv6.
     pub(super) fn of_tables(
-        connection: Connection,
+        connections: &[Connection],
         four: Option<Vec<MIB_TCPROW_OWNER_MODULE>>,
         six: Option<Vec<MIB_TCP6ROW_OWNER_MODULE>>,
-    ) -> Holders {
+    ) -> Vec<Holders> {
         let Some(four) = four else {
-            return Holders::Unanswered;
+            return vec![Holders::Unanswered; connections.len()];
         };
         let six = six.unwrap_or_default();
-        found(
-            connection,
-            four.iter().map(Row::read).chain(six.iter().map(Row::read)),
-        )
+        let entries: Vec<Entry> = four
+            .iter()
+            .map(Row::read)
+            .chain(six.iter().map(Row::read))
+            .collect();
+        connections
+            .iter()
+            .map(|connection| found(*connection, entries.iter().copied()))
+            .collect()
     }
 
     /// The holders of the client's end of `connection` among `entries`: the process of each entry
@@ -727,57 +1038,108 @@ mod system {
             )
     }
 
-    /// The tree of Windows: the parent of each process as one snapshot names it, taken at the
-    /// first question, and its time as `sources` reads it.
+    /// What the snapshot says of a process: its parent, and the time at which Windows made it, in
+    /// hundreds of nanoseconds since 1601, as `sources` reads it.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) struct Listed {
+        /// The id of its parent, which Windows keeps after the parent ended.
+        pub(super) parent: u32,
+        /// The time at which Windows made it.
+        pub(super) made: u64,
+    }
+
+    /// The tree of Windows: the parent and the time of each process as one snapshot names them,
+    /// taken at the first question.
     #[derive(Default)]
-    pub(super) struct Asked(Option<Option<HashMap<u32, u32>>>);
+    pub(super) struct Asked(pub(super) Option<Option<HashMap<u32, Listed>>>);
 
     impl Asked {
         pub(super) fn named(&mut self, id: u32) -> Named {
-            let Some(parents) = self.0.get_or_insert_with(snapshot) else {
+            let Some(listed) = self.0.get_or_insert_with(snapshot) else {
                 return Named::Unanswered;
             };
             // A process that the snapshot does not name ended before it, and one made after it
             // under the id is a later process.
-            let Some(&parent) = parents.get(&id) else {
-                return Named::Gone;
-            };
-            match sources::seen(id) {
-                Seen::Runs(process) => Named::Runs {
-                    made: Some(process.made),
-                    parent: parent_of(id, parent),
-                },
-                Seen::Gone => Named::Gone,
-                Seen::Refused => Named::Refused,
-                Seen::Unanswered => Named::Unanswered,
-            }
+            listed.get(&id).map_or(Named::Gone, |of| Named::Runs {
+                made: (of.made != 0).then_some(of.made),
+                parent: parent_of(id, of.parent),
+            })
         }
     }
 
-    /// The parent of every process, by its id, as one snapshot of Windows names them.
-    fn snapshot() -> Option<HashMap<u32, u32>> {
-        // SAFETY: the call takes plain values and gives a handle or `INVALID_HANDLE_VALUE`.
-        let handle = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-            return None;
+    /// The bytes that the first question of the snapshot has room for, and the room that a later
+    /// one has past what Windows said it needs, since processes start in between.
+    const ROOM: usize = 512 * 1024;
+
+    /// Every process of Windows by its id, as one snapshot names them. It opens none, so it names
+    /// those as well that this user may not open.
+    fn snapshot() -> Option<HashMap<u32, Listed>> {
+        let mut bytes = ROOM;
+        for _ in 0..TRIES {
+            // Words, so that the first record lies aligned, and zeroed, so that every byte that is
+            // read was written, by the zeroing or by the call.
+            let mut buffer = vec![0_u64; bytes.div_ceil(WORD)];
+            let room = u32::try_from(size_of_val(buffer.as_slice())).ok()?;
+            let mut needed = 0_u32;
+            // SAFETY: the buffer is `room` bytes long and lives through the call, which writes no
+            // more than `room` bytes to it, and the size that it wrote or needs to `needed`, a
+            // place of its own.
+            let status = unsafe {
+                NtQuerySystemInformation(
+                    SystemProcessInformation,
+                    buffer.as_mut_ptr().cast(),
+                    room,
+                    &raw mut needed,
+                )
+            };
+            match status {
+                STATUS_SUCCESS => return listed(&buffer),
+                STATUS_INFO_LENGTH_MISMATCH => {
+                    bytes = bytes.max(usize::try_from(needed).ok()?).checked_add(ROOM)?;
+                }
+                _ => return None,
+            }
         }
-        // SAFETY: the handle is open and nothing else owns it, so it is closed once.
-        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-        let mut entry = PROCESSENTRY32W {
-            dwSize: u32::try_from(size_of::<PROCESSENTRY32W>()).ok()?,
-            ..PROCESSENTRY32W::default()
+        None
+    }
+
+    // Where the record of a process of the snapshot holds its id, that of its parent and the time
+    // at which Windows made it: the parent follows the id, and the time comes after the private
+    // size of the working set, two counts and the cycles, twenty-four bytes in what the record of
+    // the crate reserves.
+    pub(super) const ID: usize = core::mem::offset_of!(SYSTEM_PROCESS_INFORMATION, UniqueProcessId);
+    pub(super) const PARENT: usize = core::mem::offset_of!(SYSTEM_PROCESS_INFORMATION, Reserved2);
+    pub(super) const MADE: usize =
+        core::mem::offset_of!(SYSTEM_PROCESS_INFORMATION, Reserved1) + 24;
+
+    /// The processes of the records that Windows wrote to `buffer`, each of which gives in its
+    /// first word of four bytes how far the next one lies, and the last one 0. `None` where a
+    /// record does not lie in the buffer.
+    pub(super) fn listed(buffer: &[u64]) -> Option<HashMap<u32, Listed>> {
+        // The word of four bytes at the byte `at`, which every field that is read is aligned to.
+        let four = |at: usize| -> Option<u32> {
+            let bytes = buffer.get(at / WORD)?.to_ne_bytes();
+            let start = at % WORD;
+            let word = bytes.get(start..start + size_of::<u32>())?;
+            Some(u32::from_ne_bytes(word.try_into().ok()?))
         };
-        let mut parents = HashMap::new();
-        // SAFETY: the handle is the snapshot's, and the entry is a place of its own of the size
-        // that its first field gives, which the call fills.
-        let mut more = unsafe { Process32FirstW(handle.as_raw_handle(), &raw mut entry) } != 0;
-        while more {
-            parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
-            // SAFETY: as for the first.
-            more = unsafe { Process32NextW(handle.as_raw_handle(), &raw mut entry) } != 0;
+        let mut listed = HashMap::new();
+        let mut at = 0_usize;
+        loop {
+            // Windows lays the low half of a word of eight bytes first. An id fits its low half.
+            let (low, high) = (four(at + MADE)?, four(at + MADE + size_of::<u32>())?);
+            listed.insert(
+                four(at + ID)?,
+                Listed {
+                    parent: four(at + PARENT)?,
+                    made: u64::from(high) << u32::BITS | u64::from(low),
+                },
+            );
+            match four(at)? {
+                0 => return Some(listed),
+                next => at = at.checked_add(usize::try_from(next).ok()?)?,
+            }
         }
-        // SAFETY: the call reads the last error of this thread, which the last walk set.
-        (unsafe { GetLastError() } == ERROR_NO_MORE_FILES).then_some(parents)
     }
 }
 
@@ -789,7 +1151,7 @@ mod system {
     reason = "the call of the system that names the user of this process, which the standard library does not give"
 )]
 mod system {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::io;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -798,9 +1160,11 @@ mod system {
     /// The tables of the sockets of TCP, of IPv4 and of IPv6.
     const TABLES: [&str; 2] = ["/proc/net/tcp", "/proc/net/tcp6"];
 
-    /// The user and the inode of the socket of the client's end of `connection` in the tables, the
-    /// inode 0 where no process holds it, and `None` where no row is the client's.
-    fn row(connection: Connection) -> io::Result<Option<(u32, u64)>> {
+    /// The user and the inode of the socket of the client's end of each of `connections` in the
+    /// tables, in their order, the inode 0 where no process holds it, and `None` where no row is the
+    /// client's.
+    fn row_of_each(connections: &[Connection]) -> io::Result<Vec<Option<(u32, u64)>>> {
+        let mut found = vec![None; connections.len()];
         for table in TABLES {
             let text = match std::fs::read_to_string(table) {
                 Ok(text) => text,
@@ -808,24 +1172,43 @@ mod system {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
-            if let Some(found) = text.lines().skip(1).find_map(|line| read(line, connection)) {
-                return Ok(Some(found));
+            for row in text.lines().skip(1).filter_map(Row::read) {
+                for (connection, found) in connections.iter().zip(&mut found) {
+                    if found.is_none() && connection.is_clients(row.local, row.remote) {
+                        *found = Some((row.user, row.inode));
+                    }
+                }
             }
         }
-        Ok(None)
+        Ok(found)
     }
 
-    /// The user and the inode of a row of a table, where its local end is the client's and its
-    /// remote end the daemon's: the second and third fields are the two ends, the eighth the user
-    /// and the tenth the inode.
-    pub(super) fn read(line: &str, connection: Connection) -> Option<(u32, u64)> {
-        let fields: Vec<&str> = line.split_ascii_whitespace().collect();
-        let local = address(fields.get(1)?)?;
-        let remote = address(fields.get(2)?)?;
-        if !connection.is_clients(local, remote) {
-            return None;
+    /// The row of [`row_of_each`] for one connection.
+    fn row(connection: Connection) -> io::Result<Option<(u32, u64)>> {
+        Ok(row_of_each(&[connection])?.pop().flatten())
+    }
+
+    /// What a row of a table says of a socket: its two ends, its user and its inode.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) struct Row {
+        pub(super) local: SocketAddr,
+        pub(super) remote: SocketAddr,
+        pub(super) user: u32,
+        pub(super) inode: u64,
+    }
+
+    impl Row {
+        /// The row of the line `line` of a table: the second and third fields are the two ends, the
+        /// eighth the user and the tenth the inode.
+        pub(super) fn read(line: &str) -> Option<Self> {
+            let fields: Vec<&str> = line.split_ascii_whitespace().collect();
+            Some(Self {
+                local: address(fields.get(1)?)?,
+                remote: address(fields.get(2)?)?,
+                user: fields.get(7)?.parse().ok()?,
+                inode: fields.get(9)?.parse().ok()?,
+            })
         }
-        Some((fields.get(7)?.parse().ok()?, fields.get(9)?.parse().ok()?))
     }
 
     /// An end of a table: the address in hexadecimal, as words of memory, a colon, and the port in
@@ -860,26 +1243,41 @@ mod system {
         (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(text)
     }
 
-    pub(super) fn holders(connection: Connection) -> Holders {
-        let (user, inode) = match row(connection) {
-            Ok(Some(found)) => found,
-            Ok(None) => return Holders::Gone,
-            Err(_) => return Holders::Unanswered,
+    pub(super) fn holders(connections: &[Connection]) -> Vec<Holders> {
+        let Ok(rows) = row_of_each(connections) else {
+            return vec![Holders::Unanswered; connections.len()];
         };
-        if inode == 0 {
-            return Holders::Gone;
-        }
-        let Ok(walked) = walked(inode) else {
-            return Holders::Unanswered;
+        let inodes: BTreeSet<u64> = rows
+            .iter()
+            .flatten()
+            .map(|(_, inode)| *inode)
+            .filter(|inode| *inode != 0)
+            .collect();
+        let walked = if inodes.is_empty() {
+            Ok(BTreeMap::new())
+        } else {
+            walked(&inodes)
         };
         // SAFETY: the call takes nothing, reads the effective user of this process, and cannot
         // fail.
         let own = unsafe { libc::geteuid() };
-        decided(user, own, &walked, || row(connection))
+        connections
+            .iter()
+            .zip(rows)
+            .map(|(connection, row_of_it)| {
+                let Some((user, inode)) = row_of_it.filter(|(_, inode)| *inode != 0) else {
+                    return Holders::Gone;
+                };
+                match walked.as_ref().map(|walked| walked.get(&inode)) {
+                    Ok(Some(walked)) => decided(user, own, walked, || row(*connection)),
+                    Ok(None) | Err(_) => Holders::Unanswered,
+                }
+            })
+            .collect()
     }
 
     /// What a walk of the descriptors of every process found of a socket.
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     pub(super) struct Walked {
         /// The processes that hold it.
         pub(super) held: BTreeSet<u32>,
@@ -889,10 +1287,11 @@ mod system {
         pub(super) failed: bool,
     }
 
-    /// The walk of the descriptors of every process for the socket of the inode `inode`, an error
-    /// where `/proc` does not list its processes.
-    fn walked(inode: u64) -> io::Result<Walked> {
-        let link = format!("socket:[{inode}]");
+    /// The walk of the descriptors of every process for the sockets of `inodes`, each with what the
+    /// walk found of it, an error where `/proc` does not list its processes.
+    fn walked(inodes: &BTreeSet<u64>) -> io::Result<BTreeMap<u64, Walked>> {
+        let mut held: BTreeMap<u64, BTreeSet<u32>> = BTreeMap::new();
+        // What the walk found of every socket alike.
         let mut walked = Walked::default();
         for process in std::fs::read_dir("/proc")? {
             let Ok(process) = process else {
@@ -925,15 +1324,33 @@ mod system {
                     break;
                 };
                 // A descriptor closed since the list names nothing.
-                if std::fs::read_link(descriptor.path())
-                    .is_ok_and(|target| target.as_os_str() == link.as_str())
-                {
-                    walked.held.insert(id);
-                    break;
+                let inode = std::fs::read_link(descriptor.path())
+                    .ok()
+                    .and_then(|target| socket(target.to_str()?));
+                if let Some(inode) = inode.filter(|inode| inodes.contains(inode)) {
+                    held.entry(inode).or_default().insert(id);
                 }
             }
         }
-        Ok(walked)
+        Ok(inodes
+            .iter()
+            .map(|inode| {
+                let held = held.remove(inode).unwrap_or_default();
+                (
+                    *inode,
+                    Walked {
+                        held,
+                        ..walked.clone()
+                    },
+                )
+            })
+            .collect())
+    }
+
+    /// The inode of the socket that a descriptor names, where its link `link` names one.
+    pub(super) fn socket(link: &str) -> Option<u64> {
+        let inode = link.strip_prefix("socket:[")?.strip_suffix(']')?;
+        inode.parse().ok()
     }
 
     /// The holders of the client's end of a connection, from the user that the table names as the
@@ -1329,31 +1746,47 @@ mod system {
         Some(SocketAddr::new(ip, port))
     }
 
-    pub(super) fn holders(connection: Connection) -> Holders {
+    pub(super) fn holders(connections: &[Connection]) -> Vec<Holders> {
         let Some(processes) = processes() else {
-            return Holders::Unanswered;
+            return vec![Holders::Unanswered; connections.len()];
         };
-        let (mut ids, mut refused) = (BTreeSet::new(), false);
+        let (mut ids, mut refused) = (vec![BTreeSet::new(); connections.len()], false);
         for id in processes {
             match sockets(id) {
                 Ok(sockets) => {
-                    if let Ok(id) = u32::try_from(id)
-                        && sockets
+                    let Ok(id) = u32::try_from(id) else {
+                        continue;
+                    };
+                    for (connection, ids) in connections.iter().zip(&mut ids) {
+                        if sockets
                             .iter()
                             .any(|socket| connection.is_clients(socket.local, socket.remote))
-                    {
-                        ids.insert(id);
+                        {
+                            ids.insert(id);
+                        }
                     }
                 }
                 Err(Unread::Gone | Unread::Failed) => {}
                 Err(Unread::Refused) => refused = true,
             }
         }
-        if !ids.is_empty() {
-            return held(ids);
-        }
-        // The daemon's own end says whether the client's end stands: where the client closed it,
-        // the daemon's end stands no more.
+        connections
+            .iter()
+            .zip(ids)
+            .map(|(connection, ids)| {
+                if ids.is_empty() {
+                    held_by_none(*connection, refused)
+                } else {
+                    held(ids)
+                }
+            })
+            .collect()
+    }
+
+    /// What it means that no process that showed its descriptors holds the client's end of
+    /// `connection`, where one refused to show them as `refused` says. The daemon's own end says
+    /// whether the client's end stands: where the client closed it, the daemon's end stands no more.
+    fn held_by_none(connection: Connection, refused: bool) -> Holders {
         let Ok(own) = c_int::try_from(std::process::id()) else {
             return Holders::Unanswered;
         };
@@ -1461,8 +1894,8 @@ mod system {
 mod system {
     use super::{Connection, Holders, Named};
 
-    pub(super) fn holders(_connection: Connection) -> Holders {
-        Holders::Unanswered
+    pub(super) fn holders(connections: &[Connection]) -> Vec<Holders> {
+        vec![Holders::Unanswered; connections.len()]
     }
 
     /// Nothing.

@@ -20,8 +20,9 @@ use serde_json::Value;
 use super::closer::Closer;
 use super::testing::{Hubbed, hub_with};
 use super::{Given, Hub};
+use crate::daemon::harness::Role;
 use crate::daemon::inbox::{WITHHELD, asked};
-use crate::daemon::sources::{Process, Seen};
+use crate::daemon::sources::{Process, Seen, Shown};
 use crate::daemon::stamp::STAMP;
 use crate::daemon::watch::{HARNESS_PROCESS, Processes};
 use hive_orch::inbox::source::{PERMISSION_OPTIONS, Question};
@@ -78,16 +79,86 @@ fn post_by(hubbed: &mut Hubbed, ms: u64, seed: u8, point: &str, more: &str, proc
 
 /// The start of the session, and a call of `Bash` whose permission it asks.
 fn asks(hubbed: &mut Hubbed) {
-    post(hubbed, 0, 1, "SessionStart", r#","source":"startup""#);
+    asks_by(hubbed, None);
+}
+
+/// The hooks of [`asks`], each naming the process of its harness `process` where given.
+fn asks_by(hubbed: &mut Hubbed, process: Option<&str>) {
+    let mut post = |ms, seed, point, more| post_by(hubbed, ms, seed, point, more, process);
+    post(0, 1, "SessionStart", r#","source":"startup""#);
     let call = r#","tool_name":"Bash","tool_use_id":"toolu_01","tool_input":{}"#;
-    post(hubbed, 10, 2, "PreToolUse", call);
+    post(10, 2, "PreToolUse", call);
     post(
-        hubbed,
         20,
         3,
         "PermissionRequest",
         r#","tool_name":"Bash","tool_input":{}"#,
     );
+}
+
+/// The processes of a hub for the tests of the socket, each of which runs the program of a harness:
+/// this process as the system names it, and every other one until the case says it is gone.
+struct OnASocket(Harness);
+
+impl OnASocket {
+    fn where_the_others_are(gone: bool) -> Arc<dyn Processes> {
+        Arc::new(Self(Harness(AtomicBool::new(gone))))
+    }
+}
+
+impl Processes for OnASocket {
+    fn process(&self, id: u32) -> Seen {
+        if id == std::process::id() {
+            crate::daemon::sources::seen(id)
+        } else {
+            self.0.process(id)
+        }
+    }
+
+    fn role(&self, process: Process) -> Role {
+        self.0.role(process)
+    }
+
+    fn shown(&self, process: Process) -> Shown {
+        self.0.shown(process)
+    }
+}
+
+/// A hub with the setting on where a session asked for a permission, for the tests of the socket:
+/// its hooks name the process `process` where given, which the system says is gone where `gone`.
+/// With it the item. Where the session `ended`, the hub took its end as well.
+pub(crate) fn asked_on_a_socket(
+    process: Option<&str>,
+    gone: bool,
+    ended: bool,
+) -> (Hubbed, NeedsYouId) {
+    let (mut hubbed, _) = hubbed(true, None);
+    hubbed.hub.watch_with(OnASocket::where_the_others_are(gone));
+    asks_by(&mut hubbed, process);
+    let raised = of_kind(&hubbed, "needs_you.raised");
+    let item = serde_json::from_value(raised[0]["data"]["id"].clone()).expect("the id of an item");
+    if ended {
+        post_by(
+            &mut hubbed,
+            30,
+            4,
+            "SessionEnd",
+            r#","reason":"other""#,
+            process,
+        );
+    }
+    (hubbed, item)
+}
+
+/// A hub with the setting off, where the hooks of a session name the process `process`, for the
+/// tests of the socket.
+pub(crate) fn off_on_a_socket(process: &str) -> Hubbed {
+    let (mut hubbed, _) = hubbed(false, None);
+    hubbed
+        .hub
+        .watch_with(OnASocket::where_the_others_are(false));
+    asks_by(&mut hubbed, Some(process));
+    hubbed
 }
 
 /// The events of the log of the kind `kind`, as JSON.
@@ -436,6 +507,164 @@ impl Processes for Harness {
             Seen::Runs(Process { id, made: 1 })
         }
     }
+
+    fn role(&self, _: Process) -> Role {
+        Role::Harness
+    }
+
+    fn shown(&self, _: Process) -> Shown {
+        Shown::Open
+    }
+}
+
+/// The process of a harness that runs with more rights than the daemon, until the case says that it
+/// is gone.
+struct WithMoreRights(Harness);
+
+impl Processes for WithMoreRights {
+    fn process(&self, id: u32) -> Seen {
+        self.0.process(id)
+    }
+
+    fn role(&self, process: Process) -> Role {
+        self.0.role(process)
+    }
+
+    fn shown(&self, _: Process) -> Shown {
+        Shown::Closed
+    }
+}
+
+/// While a session runs whose environment the system refuses the daemon, a sender that was not
+/// placed and that does not read either is refused an answer and both steps on the way to a page,
+/// with the session named. One that reads, and one whose climb ended below no session, are taken.
+/// Once that session runs no more, a sender that does not read is taken as before.
+#[test]
+fn a_sender_that_does_not_read_is_refused_while_a_session_with_more_rights_runs() {
+    use crate::daemon::harness::Around;
+    use crate::daemon::holder::{Untold, Whose};
+    use hive_api::contract::door::Asked;
+
+    let (mut hubbed, _) = hubbed(true, None);
+    let harness = Arc::new(WithMoreRights(Harness(AtomicBool::new(false))));
+    (hubbed.hub).watch_with(Arc::clone(&harness) as Arc<dyn Processes>);
+    asks_by(&mut hubbed, Some("41"));
+    let raised = of_kind(&hubbed, "needs_you.raised");
+    let item = raised[0]["data"]["id"].as_str().expect("an id");
+    let session = raised[0]["session"].as_str().expect("the session");
+    let answers = format!("/v1/inbox/{item}/answer");
+    let host = format!("127.0.0.1:{}", super::testing::PORT);
+    let headers = [
+        ("Host", host.as_str()),
+        ("Authorization", hubbed.token.as_str()),
+        ("Hive-Command", "019af463-8f9b-7000-8000-0000000000a1"),
+    ];
+    let unread = Whose::Unplaced(Untold::Gone, Around::Unread);
+    for (runs, whose, refused) in [
+        (true, unread, true),
+        (true, Whose::Unplaced(Untold::Gone, Around::Silent), false),
+        (true, Whose::NoSession, false),
+        (false, unread, false),
+    ] {
+        if !runs {
+            harness.0.0.store(true, Ordering::SeqCst);
+            let _ = hubbed.hub.watched().look(|_| false);
+        }
+        for (path, status) in [
+            (answers.as_str(), 422),
+            ("/v1/codes", 403),
+            ("/v1/open", 403),
+        ] {
+            let asked = Asked {
+                method: "POST",
+                path,
+                headers: &headers,
+            };
+            let case = format!("{path} of {whose:?}, where the session runs: {runs}");
+            // The session that asked holds no process once its harness is gone, so its own item is
+            // refused for that, and the way to a page alone shows what is left.
+            if !runs && status == 422 {
+                continue;
+            }
+            let Some(answer) = hubbed.hub.not_the_persons(&asked, whose) else {
+                assert!(!refused, "{case}");
+                continue;
+            };
+            let words = String::from_utf8_lossy(&answer.body).into_owned();
+            assert!(refused, "{case}: {words}");
+            assert_eq!(answer.status, status, "{case}: {words}");
+            let named = format!("the session {session}, which runs as the process 41 with more");
+            assert!(words.contains(&named), "{case}: {words}");
+        }
+    }
+}
+
+/// A command from a process that the climb did not place is taken, and the diagnostics say so. A
+/// refused one and one that was placed are not said.
+#[test]
+fn a_command_of_a_sender_that_was_not_placed_is_taken_and_said() {
+    use crate::daemon::diagnostics::Diagnostics;
+    use crate::daemon::harness::Around;
+    use crate::daemon::holder::{Untold, Whose};
+    use hive_api::contract::door::Asked;
+
+    let (diagnostics, said) = Diagnostics::new();
+    let mut hubbed = hub_with(7, move |mut parts, token| {
+        parts.adapters = vec![Arc::new(Closer::new())];
+        parts.door.steer = true;
+        parts.diagnostics = diagnostics;
+        Hub::with(
+            parts,
+            Given {
+                token: Some(token),
+                ..Given::default()
+            },
+        )
+    });
+    let harness = Arc::new(Harness(AtomicBool::new(false)));
+    hubbed.hub.watch_with(harness as Arc<dyn Processes>);
+    asks_by(&mut hubbed, Some("41"));
+    let raised = of_kind(&hubbed, "needs_you.raised");
+    let item = raised[0]["data"]["id"].as_str().expect("an id").to_owned();
+    let host = format!("127.0.0.1:{}", super::testing::PORT);
+    let headers = [
+        ("Host", host.as_str()),
+        ("Authorization", hubbed.token.as_str()),
+        ("Hive-Command", "019af463-8f9b-7000-8000-0000000000a1"),
+    ];
+    let path = format!("/v1/inbox/{item}/answer");
+    let asked = Asked {
+        method: "POST",
+        path: &path,
+        headers: &headers,
+    };
+    let _ = said.taken();
+    for (whose, status, line) in [
+        (
+            Whose::Unplaced(Untold::Gone, Around::Unread),
+            None,
+            item.as_str(),
+        ),
+        (Whose::NoSession, None, ""),
+        (Whose::Untold(Untold::Gone), Some(422), ""),
+    ] {
+        let refused = hubbed.hub.not_the_persons(&asked, whose);
+        assert_eq!(refused.map(|answer| answer.status), status, "{whose:?}");
+        let said = said.taken();
+        assert!(said.contains(line), "{whose:?}: {said}");
+        assert_eq!(said.is_empty(), line.is_empty(), "{whose:?}: {said}");
+    }
+    // A command that is refused for another reason was not taken, and the line would say that it was.
+    let (asker, _) = hubbed.hub.watched().harnesses()[0];
+    hubbed.hub.watched().let_go(asker);
+    let refused =
+        (hubbed.hub).not_the_persons(&asked, Whose::Unplaced(Untold::Gone, Around::Silent));
+    assert_eq!(refused.map(|answer| answer.status), Some(422));
+    assert_eq!(
+        said.taken(),
+        "",
+        "a refused command is not said to be taken"
+    );
 }
 
 #[test]

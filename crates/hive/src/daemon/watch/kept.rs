@@ -72,9 +72,11 @@
 //!
 //! - One that runs as it was made is held, as before the restart.
 //! - One of which the system says that it is gone, that its id names a process made at another time,
-//!   or that its id is one that this user may not ask about, is not held. The daemon ends nothing
-//!   for it: the session ends as any session does that no process holds (`quiet.rs`, `unseen.rs`),
-//!   and so not before the first whole look of each importer that runs.
+//!   or that its id is one that this user may not ask about, is not held. Nor is one that can be no
+//!   harness, as an earlier build of Hive took one at the word of a hook (`watch.rs`, Which process
+//!   can be named). The daemon ends nothing for it: the session ends as any session does that no
+//!   process holds (`quiet.rs`, `unseen.rs`), and so not before the first whole look of each
+//!   importer that runs.
 //! - One whose question fails is held under its process as unanswered and never as gone, and each
 //!   tick asks again, once, and finds nothing gone before the system has answered. Once the system
 //!   says that it is gone, the watch lets go of the session as the start would have, and ends
@@ -111,8 +113,10 @@
 //! process runs, and nothing says that it is the harness of the session but the file. So a file
 //! that another process of the same user wrote on purpose, while no daemon ran:
 //!
-//! - may make an ordinary process of the person count as the harness of a session. What the person
-//!   asks from it, or from a process below it, is then refused as a session's;
+//! - may make another process that runs the program of a harness count as the harness of a session.
+//!   What comes from it, or from a process below it, is then refused as that session's. A process
+//!   that runs any other program, as a terminal of the person, counts as none (`watch.rs`, Which
+//!   process can be named);
 //! - may leave a session out. The real harness then counts as no session's, and the watch does not
 //!   hold the session, as in a home with no file;
 //! - may name for a session another process that runs than its own. The real harness then counts as
@@ -127,8 +131,10 @@
 //! never where it would let one through: there the session is one whose process is not known, as in
 //! a home with no file. A file can so only add refusals. The first hook of the session after the
 //! start that names its process takes the session back from whatever process the file named, since a
-//! time of the file that lies after the start counts as the start. Where the process that the file
-//! named ends before that, the session ends `lost`, and its next event takes that back.
+//! time of the file that lies after the start counts as the start; what comes from the process that
+//! the file named is refused as the session's still, for as long as that process runs (`watch.rs`,
+//! Every process that was named). Where the process that the file named ends before that hook, the
+//! session ends `lost`, and its next event takes that back.
 //!
 //! A hook names its process by a header, which another process of the user may send as well, with a
 //! process of its own choice: this file adds no way to pass for the person that a hook does not
@@ -148,11 +154,12 @@ use hive_core::time::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{Held, Hold, OfTheSystem, Processes, Watched};
+use super::{AskedOnce, Held, Hold, OfTheSystem, Processes, Watched};
 use crate::daemon::diagnostics::Diagnostics;
+use crate::daemon::harness::Role;
 use crate::daemon::home::{NotOwn, create_own, held_by_none, read_own};
 use crate::daemon::launched::keeper;
-use crate::daemon::sources::{Process, Seen};
+use crate::daemon::sources::{Process, Seen, Shown};
 
 /// The name of the file in the home that keeps the watch.
 pub const WATCH_FILE: &str = "watch.json";
@@ -278,7 +285,7 @@ impl Watched {
         said: &Diagnostics,
     ) -> Self {
         let now = clock.now();
-        let mut watched = Self::new(processes);
+        let mut watched = Self::new(processes).saying(said);
         watched.keeping = Some(Keeping {
             path: home.join(WATCH_FILE),
             boot,
@@ -290,14 +297,17 @@ impl Watched {
         });
         watched.take_up();
         let until = now.unix_millis().saturating_add(ASK_FOR_MS);
-        watched.ask_of_the_untold(|| clock.now().unix_millis() < until);
+        watched.ask_of_the_untold(&mut AskedOnce::default(), || {
+            clock.now().unix_millis() < until
+        });
         watched
     }
 
     /// Reads the file that the daemon before left, where no read has passed yet, and holds each
     /// session that it names and that the watch does not hold, as one of which the system has not
-    /// told ([`Watched::ask_of_the_untold`]). A read that the system refuses is said once, and the
-    /// next call tries again (the module doc, The start).
+    /// told ([`Watched::ask_of_the_untold`]). It keeps each process that the file names beside, also
+    /// where a hook named another one since (`watch.rs`, Every process that was named). A read that
+    /// the system refuses is said once, and the next call tries again (the module doc, The start).
     pub(super) fn take_up(&mut self) {
         let Some(keeping) = (self.keeping.as_mut()).filter(|keeping| keeping.read != Reading::Done)
         else {
@@ -332,36 +342,62 @@ impl Watched {
         keeping.read = Reading::Done;
         let started = keeping.started;
         for kept in held {
+            (self.named)
+                .entry((kept.session, kept.process, kept.made))
+                .or_insert(Shown::Unsaid);
             (self.sessions.entry(kept.session)).or_insert_with(|| kept.hold(started));
         }
     }
 
     /// Asks the system of each process that the file named and of which it has not answered since
-    /// the start, while `more` says so, and lets go of each session whose process is gone, which
-    /// ends nothing (the module doc, The start). A session whose question failed, or that it did
-    /// not come to, stays as it is.
-    pub(super) fn ask_of_the_untold(&mut self, more: impl Fn() -> bool) {
+    /// the start, while `more` says so, and lets go of each session whose process is gone or can be no
+    /// harness, which ends nothing (the module doc, The start). A session whose question failed, or
+    /// that it did not come to, stays as it is.
+    pub(super) fn ask_of_the_untold(&mut self, asked: &mut AskedOnce, more: impl Fn() -> bool) {
         let Self {
             processes,
             sessions,
+            named,
             keeping,
             ..
         } = self;
-        sessions.retain(|_, hold| {
+        let mut misnamed = Vec::new();
+        sessions.retain(|session, hold| {
             let Some(process) = hold.held.process().filter(|_| hold.untold && more()) else {
                 return true;
             };
-            let holds = match processes.process(process.id) {
+            let holds = match asked.of(&**processes, process.id) {
                 Seen::Unanswered => return true,
-                Seen::Runs(runs) => runs == process,
-                Seen::Gone | Seen::Refused => false,
+                Seen::Runs(runs) if runs == process => match asked.role(&**processes, process) {
+                    Role::Untold => return true,
+                    Role::Harness => {
+                        let key = (*session, process.id, process.made);
+                        if let Some(shown) = named.get_mut(&key)
+                            && *shown == Shown::Unsaid
+                        {
+                            *shown = asked.shown(&**processes, process);
+                        }
+                        true
+                    }
+                    Role::Other => {
+                        misnamed.push((*session, process));
+                        false
+                    }
+                },
+                Seen::Runs(_) | Seen::Gone | Seen::Refused => false,
             };
             hold.untold = false;
-            if let Some(keeping) = keeping.as_mut().filter(|_| !holds) {
-                keeping.behind = true;
+            if !holds {
+                named.remove(&(*session, process.id, process.made));
+                if let Some(keeping) = keeping {
+                    keeping.behind = true;
+                }
             }
             holds
         });
+        for (session, process) in misnamed {
+            self.is_misnamed(session, process);
+        }
     }
 
     /// Says that the process of a session changed, or that it let go of one: the file lags behind

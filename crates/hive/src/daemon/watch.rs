@@ -167,6 +167,44 @@
 //! read to its end and the line lies an hour before the clock of the daemon. Each end is at the
 //! last line that the log holds then, and the watch ends the session by a gone record once at most.
 //!
+//! # Every process that was named
+//!
+//! What the watch follows of a session is one process, and a hook moves it: any program of this user
+//! can send a hook, and one that names another process, or that reports the end of the session,
+//! moves the watch away from the process that runs it. Whose a connection is (`holder.rs`) is judged
+//! by more than that. Beside the session it follows, the watch keeps every process that a hook, a
+//! record or the file of the home (Over a restart) ever named as the harness of a session, with that
+//! session, for as long as the process runs (`Watched::named`). A later hook adds a process and
+//! takes none away, whatever the order of the two, and so does the end of the session. A record adds
+//! the process that it names also where the session ended or where Hive launched it, which the watch
+//! follows by no record. Each look of the tick drops the processes that no longer run, by their ids
+//! and their times, and keeps one whose question failed. So [`Watched::harnesses`] is what the watch
+//! follows with what it keeps. The file of the home holds what the watch follows alone, so a restart
+//! forgets the rest.
+//!
+//! # Which process can be named
+//!
+//! A hook, a record and the file of the home name a process that can be a harness (`harness.rs`), or
+//! they name none. One that runs another program, as the terminal of the person or the first process
+//! of the system, would make everything below it a session's. So the hook is taken for its events,
+//! and the watch stays as it is, as after a hook that names no process: a session of which nothing
+//! else named a process has no known one ([`Watched::knows`]). The diagnostics say so once for each
+//! process and session, for as long as the process runs. An entry of the file that names such a
+//! process, as an earlier build of Hive wrote one, is let go of at the start and leaves the file.
+//! Where the system says that the process runs and not which program it runs, the question of it was
+//! not answered, and the session is held as unanswered: its process is not known either.
+//!
+//! # A session with more rights than the daemon
+//!
+//! The person may run a harness with more rights than the daemon has, as in the terminal of an
+//! administrator. The system then says when the process was made and which program it runs, and
+//! refuses the daemon its environment, and that of everything that it starts (`sources::shown`). So
+//! a sender that the climb does not place, and whose environment does not read, may be that
+//! session's. The watch asks this of each process as it is named, once, and keeps the answer beside
+//! it (`Watched::named`); one whose question failed is asked again at each tick. While a process
+//! runs that is refused, [`Watched::closed`] names it with its session, and `inbox/sender.rs` judges
+//! the sender by it.
+//!
 //! # Over a restart
 //!
 //! The watch lives in the memory of the daemon, and the home keeps the process of each session that
@@ -186,7 +224,9 @@ use hive_claude::sessions::Record;
 use hive_core::id::SessionId;
 use hive_core::time::Timestamp;
 
-use super::sources::{self, Process, Seen};
+use super::diagnostics::Diagnostics;
+use super::harness::{self, Role};
+use super::sources::{self, Process, Seen, Shown};
 
 mod kept;
 
@@ -236,6 +276,13 @@ pub fn harness_process(headers: &[(&str, &str)]) -> Result<Option<u32>, BadProce
 pub trait Processes: Send + Sync {
     /// What the system says of the process of the id `id` (`sources::seen`).
     fn process(&self, id: u32) -> Seen;
+
+    /// Whether `process`, which runs, can be the harness of a session (`harness.rs`).
+    fn role(&self, process: Process) -> Role;
+
+    /// Whether the system shows the daemon the environment of `process`, which runs
+    /// (`sources::shown`).
+    fn shown(&self, process: Process) -> Shown;
 }
 
 /// The system's own processes.
@@ -245,6 +292,14 @@ pub struct OfTheSystem;
 impl Processes for OfTheSystem {
     fn process(&self, id: u32) -> Seen {
         sources::seen(id)
+    }
+
+    fn role(&self, process: Process) -> Role {
+        harness::of_the_system(process)
+    }
+
+    fn shown(&self, process: Process) -> Shown {
+        sources::shown(process)
     }
 }
 
@@ -352,8 +407,44 @@ pub struct Watched {
     sessions: BTreeMap<SessionId, Hold>,
     /// The processes under which it ended each session, whose records hold it no more.
     spent: BTreeMap<SessionId, BTreeSet<Spent>>,
+    /// Every process that a hook, a record or the file of the home named as the harness of a session
+    /// and that still runs, each as the session, the id and the time at which the system made it
+    /// (the module doc, Every process that was named), with whether the system shows the daemon its
+    /// environment (the module doc, A session with more rights than the daemon).
+    named: BTreeMap<(SessionId, u32, u64), Shown>,
+    /// Every process that was named so, that runs and that can be no harness, as it was said to the
+    /// diagnostics once (the module doc, Which process can be named).
+    misnamed: BTreeSet<(SessionId, u32, u64)>,
     /// Where the home keeps it (`watch/kept.rs`), or `None` for a watch in memory alone.
     keeping: Option<kept::Keeping>,
+    /// To which it says what it has to say.
+    said: Option<Diagnostics>,
+}
+
+/// What the system said of each process within one look, so that the look asks once of each and
+/// takes one answer for it everywhere.
+#[derive(Default)]
+struct AskedOnce {
+    seen: BTreeMap<u32, Seen>,
+    roles: BTreeMap<u32, Role>,
+    shown: BTreeMap<u32, Shown>,
+}
+
+impl AskedOnce {
+    /// What the system says of the process `id`, asked where this look has not asked yet.
+    fn of(&mut self, processes: &dyn Processes, id: u32) -> Seen {
+        *(self.seen.entry(id)).or_insert_with(|| processes.process(id))
+    }
+
+    /// The role of `process`, which this look found running.
+    fn role(&mut self, processes: &dyn Processes, process: Process) -> Role {
+        *(self.roles.entry(process.id)).or_insert_with(|| processes.role(process))
+    }
+
+    /// Whether the system shows the environment of `process`, which this look found running.
+    fn shown(&mut self, processes: &dyn Processes, process: Process) -> Shown {
+        *(self.shown.entry(process.id)).or_insert_with(|| processes.shown(process))
+    }
 }
 
 impl Default for Watched {
@@ -369,8 +460,17 @@ impl Watched {
             processes,
             sessions: BTreeMap::new(),
             spent: BTreeMap::new(),
+            named: BTreeMap::new(),
+            misnamed: BTreeSet::new(),
             keeping: None,
+            said: None,
         }
+    }
+
+    /// This watch, which says what it has to say to `said`.
+    pub fn saying(mut self, said: &Diagnostics) -> Self {
+        self.said = Some(said.clone());
+        self
     }
 
     /// Watches the process `id` for each of `sessions`, as a hook fired at `fired` named it, and as
@@ -380,12 +480,46 @@ impl Watched {
     /// watch holds under another id is watched no more and one that it does not hold is not
     /// watched, and where the question fails, the session is held under `id` as unanswered. A hook
     /// that comes before the hook that named what the watch holds of a session changes nothing of
-    /// it (`Watched::follows`). Where the process of a session changed, the home keeps it before
-    /// the call ends (`watch/kept.rs`).
+    /// it (`Watched::follows`), and so does one that names a process that can be no harness (the
+    /// module doc, Which process can be named). Where the process of a session changed, the home
+    /// keeps it before the call ends (`watch/kept.rs`).
     pub fn watch(&mut self, sessions: &[SessionId], id: u32, fired: Timestamp) {
         let seen = self.processes.process(id);
-        if self.hold(sessions, (id, None), seen, fired) {
+        if let Some(seen) = self.as_a_harness(sessions, seen)
+            && self.hold(sessions, (id, None), seen, fired)
+        {
             self.keep();
+        }
+    }
+
+    /// What `seen`, what the system says of a process that was named as the harness of each of
+    /// `sessions`, says of a harness: the same where the process can be one, no answer where the
+    /// system does not say its program, and `None` where it can be none, which is said once for each
+    /// process and session (the module doc, Which process can be named).
+    fn as_a_harness(&mut self, sessions: &[SessionId], seen: Seen) -> Option<Seen> {
+        let Seen::Runs(process) = seen else {
+            return Some(seen);
+        };
+        match self.processes.role(process) {
+            Role::Harness => Some(seen),
+            Role::Untold => Some(Seen::Unanswered),
+            Role::Other => {
+                for session in sessions {
+                    self.is_misnamed(*session, process);
+                }
+                None
+            }
+        }
+    }
+
+    /// Says once that `process`, which runs, was named as the harness of `session` and can be none.
+    fn is_misnamed(&mut self, session: SessionId, process: Process) {
+        let first = (self.misnamed).insert((session, process.id, process.made));
+        if let Some(said) = self.said.as_ref().filter(|_| first) {
+            said.say(format!(
+                "hive daemon: the process {} was named as the harness of the session {session} and runs no program of a harness, so it does not count as one",
+                process.id
+            ));
         }
     }
 
@@ -405,16 +539,52 @@ impl Watched {
         if spent {
             return;
         }
-        let seen = match self.processes.process(record.pid) {
+        let seen = self.seen_of(record);
+        if let Some(seen) = self.as_a_harness(&[session], seen) {
+            self.hold(
+                &[session],
+                (record.pid, Some(record.proc_start)),
+                seen,
+                fired,
+            );
+        }
+    }
+
+    /// What the system says of the process of `record`: gone, where a process of its id runs that the
+    /// system made at another time than the record names.
+    fn seen_of(&self, record: &Record) -> Seen {
+        match self.processes.process(record.pid) {
             Seen::Runs(process) if !record.made_at(process.made) => Seen::Gone,
             seen => seen,
+        }
+    }
+
+    /// Keeps the process of `record` as one that runs `session`, which the watch does not follow by
+    /// it: a session that ended, or one that Hive launched (the module doc, Every process that was
+    /// named).
+    pub fn name_record(&mut self, session: SessionId, record: &Record) {
+        let seen = self.seen_of(record);
+        if let Some(seen) = self.as_a_harness(&[session], seen) {
+            self.name(&[session], seen);
+        }
+    }
+
+    /// Keeps the process that the system says `seen` of as a harness of each of `sessions`, where it
+    /// runs (the module doc, Every process that was named). It asks whether the system shows its
+    /// environment where that is not kept yet.
+    fn name(&mut self, sessions: &[SessionId], seen: Seen) {
+        let Seen::Runs(process) = seen else {
+            return;
         };
-        self.hold(
-            &[session],
-            (record.pid, Some(record.proc_start)),
-            seen,
-            fired,
-        );
+        let mut asked = AskedOnce::default();
+        for session in sessions {
+            let shown = (self.named)
+                .entry((*session, process.id, process.made))
+                .or_insert(Shown::Unsaid);
+            if *shown == Shown::Unsaid {
+                *shown = asked.shown(&*self.processes, process);
+            }
+        }
     }
 
     /// Lets go of each session that it holds by a record under the process of `record` but
@@ -475,6 +645,7 @@ impl Watched {
         seen: Seen,
         fired: Timestamp,
     ) -> bool {
+        self.name(sessions, seen);
         let mut changed = false;
         for session in sessions {
             // Whatever its time, it names the very process that the file named.
@@ -562,15 +733,41 @@ impl Watched {
     /// a later one under its id, or whose question the system refuses, which it answered when the
     /// watch took the harness. It marks the harness of each session as found gone or not, for the
     /// next tick: a session whose question failed is not found gone, and the next tick asks again,
-    /// and one held as unanswered is never found gone. It lets go of nothing: the job of the tick
+    /// and one held as unanswered is never found gone. It lets go of no session: the job of the tick
     /// does (the module doc). Before it looks, it reads the file of the home where no read has passed
     /// yet, asks again of each process that the daemon before kept and that the system has not
     /// answered of since the start, and lets go of those gone; and it has the home keep what changed
-    /// and is not kept yet (`watch/kept.rs`).
+    /// and is not kept yet (`watch/kept.rs`). Of the processes that it keeps beside, it drops those
+    /// that no longer run and those that can be no harness (the module doc, Every process that was
+    /// named). It asks the system once of each process, for however many sessions it was named.
     pub fn look(&mut self, done: impl Fn(SessionId) -> bool) -> Looked {
         self.take_up();
-        self.ask_of_the_untold(|| true);
+        let mut asked = AskedOnce::default();
+        self.ask_of_the_untold(&mut asked, || true);
         self.keep();
+        let processes = &*self.processes;
+        self.misnamed
+            .retain(|&(_, id, made)| asked.of(processes, id) == Seen::Runs(Process { id, made }));
+        let mut misnamed = Vec::new();
+        self.named.retain(
+            |&(session, id, made), shown| match asked.of(processes, id) {
+                Seen::Runs(process) if process.made == made => {
+                    let harness = asked.role(processes, process) != Role::Other;
+                    if !harness {
+                        misnamed.push((session, process));
+                    } else if *shown == Shown::Unsaid {
+                        *shown = asked.shown(processes, process);
+                    }
+                    harness
+                }
+                Seen::Runs(_) | Seen::Gone | Seen::Refused => false,
+                Seen::Unanswered => true,
+            },
+        );
+        for (session, process) in misnamed {
+            self.is_misnamed(session, process);
+        }
+        let processes = &*self.processes;
         let mut looked = Looked::default();
         for (session, hold) in &mut self.sessions {
             if done(*session) {
@@ -582,7 +779,7 @@ impl Watched {
                 Held::Unanswered(_) => false,
                 // Asked just now, with no answer.
                 Held::Under(_) if hold.untold => false,
-                Held::Under(process) => match self.processes.process(process.id) {
+                Held::Under(process) => match asked.of(processes, process.id) {
                     Seen::Runs(running) => running != process,
                     Seen::Gone | Seen::Refused => true,
                     Seen::Unanswered => false,
@@ -624,6 +821,27 @@ impl Watched {
             .is_some_and(|hold| hold.by_the_file)
     }
 
+    /// Whether it knows a process that runs `session`, by a hook or a record of the harness: then the
+    /// processes of that session are told from the person's (`inbox/sender.rs`). A session that it
+    /// holds by the file of the home alone is not known ([`Watched::by_the_file_alone`]), nor is one
+    /// that it holds as gone or as unanswered, whose last word named a process that did not run or of
+    /// which the system did not tell.
+    pub fn knows(&self, session: SessionId) -> bool {
+        self.sessions
+            .get(&session)
+            .is_some_and(|hold| !hold.by_the_file && matches!(hold.held, Held::Under(_)))
+    }
+
+    /// A process that was named as the harness of a session, that runs, and whose environment the
+    /// system refuses the daemon, with that session: the first, where there are several. `None` where
+    /// there is none (the module doc, A session with more rights than the daemon).
+    pub fn closed(&self) -> Option<(SessionId, u32)> {
+        self.named
+            .iter()
+            .find(|(_, shown)| **shown == Shown::Closed)
+            .map(|(&(session, id, _), _)| (session, id))
+    }
+
     /// Lets go of `session`.
     pub fn let_go(&mut self, session: SessionId) {
         if self.sessions.remove(&session).is_some() {
@@ -631,13 +849,25 @@ impl Watched {
         }
     }
 
-    /// The harness of each session that it watches, in the order of the sessions: what a climb of
-    /// `holder.rs` looks for, to tell whether a connection is a session's.
+    /// The harness of each session that it watches, in the order of the sessions, and after them
+    /// every other process that was named as the harness of a session and that still runs: what a
+    /// climb of `holder.rs` looks for, to tell whether a connection is a session's (the module doc,
+    /// Every process that was named).
     pub fn harnesses(&self) -> Vec<(SessionId, Held)> {
-        self.sessions
+        let watched = self
+            .sessions
             .iter()
-            .map(|(session, hold)| (*session, hold.held))
-            .collect()
+            .map(|(session, hold)| (*session, hold.held));
+        let named = self
+            .named
+            .keys()
+            .map(|&(session, id, made)| (session, Held::Under(Process { id, made })))
+            .filter(|(session, held)| {
+                self.sessions
+                    .get(session)
+                    .is_none_or(|hold| hold.held != *held)
+            });
+        watched.chain(named).collect()
     }
 
     /// How many sessions it watches.
@@ -667,14 +897,21 @@ mod tests {
     use super::*;
 
     /// Processes of a test, which run as the test says. An id that the test names nowhere names
-    /// no process.
+    /// no process. Each that runs is a harness, where the test does not give it another role.
+    /// The system shows the environment of each, where the test does not say otherwise.
     #[derive(Default)]
-    pub(super) struct Told(Mutex<BTreeMap<u32, Seen>>);
+    pub(super) struct Told {
+        seen: Mutex<BTreeMap<u32, Seen>>,
+        roles: Mutex<BTreeMap<u32, Role>>,
+        shown: Mutex<BTreeMap<u32, Shown>>,
+        /// The processes whose environments were asked for, in their order.
+        asked_shown: Mutex<Vec<u32>>,
+    }
 
     impl Told {
         /// Says `seen` of the process `id`.
         pub(super) fn says(&self, id: u32, seen: Seen) {
-            self.0
+            self.seen
                 .lock()
                 .expect("the processes of the test")
                 .insert(id, seen);
@@ -683,6 +920,27 @@ mod tests {
         /// The process `id` runs, made at `made`.
         pub(super) fn runs(&self, id: u32, made: u64) {
             self.says(id, Seen::Runs(Process { id, made }));
+        }
+
+        /// The process `id` has the role `role`.
+        pub(super) fn plays(&self, id: u32, role: Role) {
+            self.roles
+                .lock()
+                .expect("the roles of the test")
+                .insert(id, role);
+        }
+
+        /// The system says `shown` of the environment of the process `id`.
+        pub(super) fn shows(&self, id: u32, shown: Shown) {
+            self.shown
+                .lock()
+                .expect("the environments of the test")
+                .insert(id, shown);
+        }
+
+        /// The processes whose environments were asked for since the last call.
+        pub(super) fn asked_shown(&self) -> Vec<u32> {
+            std::mem::take(&mut *self.asked_shown.lock().expect("what was asked"))
         }
 
         /// The process `id` runs no more.
@@ -701,14 +959,52 @@ mod tests {
         }
     }
 
+    /// The system's own processes, each of which counts as a harness, whatever program it runs.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    struct AnyProgram;
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    impl Processes for AnyProgram {
+        fn process(&self, id: u32) -> Seen {
+            OfTheSystem.process(id)
+        }
+
+        fn role(&self, _: Process) -> Role {
+            Role::Harness
+        }
+
+        fn shown(&self, process: Process) -> Shown {
+            OfTheSystem.shown(process)
+        }
+    }
+
     impl Processes for Told {
         fn process(&self, id: u32) -> Seen {
-            self.0
+            self.seen
                 .lock()
                 .expect("the processes of the test")
                 .get(&id)
                 .copied()
                 .unwrap_or(Seen::Gone)
+        }
+
+        fn role(&self, process: Process) -> Role {
+            self.roles
+                .lock()
+                .expect("the roles of the test")
+                .get(&process.id)
+                .copied()
+                .unwrap_or(Role::Harness)
+        }
+
+        fn shown(&self, process: Process) -> Shown {
+            (self.asked_shown.lock().expect("what was asked")).push(process.id);
+            self.shown
+                .lock()
+                .expect("the environments of the test")
+                .get(&process.id)
+                .copied()
+                .unwrap_or(Shown::Open)
         }
     }
 
@@ -1075,6 +1371,216 @@ mod tests {
             "a session that ended is not lost"
         );
         assert!(hubbed.hub.watched().is_empty());
+    }
+
+    /// What a climb looks for of the sessions of `watched`: each process that runs one, once.
+    fn processes_of(watched: &Watched) -> Vec<(u32, u64)> {
+        let mut processes: Vec<(u32, u64)> = watched
+            .harnesses()
+            .into_iter()
+            .filter_map(|(_, held)| match held {
+                Held::Under(process) => Some((process.id, process.made)),
+                Held::Gone(_) | Held::Unanswered(_) => None,
+            })
+            .collect();
+        processes.sort_unstable();
+        processes
+    }
+
+    /// Any program of the user can send a hook. One that names another process moves what the watch
+    /// follows, and an end that no harness reported lets go of it, and neither takes away the process
+    /// that was named before while that process runs.
+    #[test]
+    fn a_later_hook_and_a_reported_end_take_no_named_process_away_while_it_runs() {
+        let told = Arc::new(Told::default());
+        told.runs(41, 1);
+        told.runs(77, 3);
+        let mut hubbed = hub(&told);
+        let post = |hubbed: &mut Hubbed, point: &str, process| {
+            assert_eq!(post(hubbed, &hook(point, "one"), Some(process)), 200);
+        };
+        post(&mut hubbed, "SessionStart", "41");
+        assert_eq!(processes_of(&hubbed.hub.watched()), [(41, 1)]);
+        post(&mut hubbed, "PreToolUse", "77");
+        assert_eq!(
+            processes_of(&hubbed.hub.watched()),
+            [(41, 1), (77, 3)],
+            "the hook adds the process that it names"
+        );
+        post(&mut hubbed, "SessionEnd", "77");
+        for _ in 0..3 {
+            tick(&mut hubbed);
+        }
+        assert!(hubbed.hub.watched().is_empty(), "the session is let go");
+        assert_eq!(
+            processes_of(&hubbed.hub.watched()),
+            [(41, 1), (77, 3)],
+            "both processes run, and each is a session's still"
+        );
+        // A question that fails is no answer that the process is gone; its end is one, and so is a
+        // later process under its id.
+        told.fails(41);
+        told.runs(77, 9);
+        tick(&mut hubbed);
+        assert_eq!(processes_of(&hubbed.hub.watched()), [(41, 1)]);
+        told.ended(41);
+        tick(&mut hubbed);
+        assert_eq!(processes_of(&hubbed.hub.watched()), []);
+    }
+
+    /// A process that runs no program of a harness is none, whoever names it: the hook is taken for
+    /// its events, and the watch stays as it was, so a session that nothing else named a process of
+    /// has no known one. It is said once for each process and session, while the process runs.
+    #[test]
+    fn a_process_that_can_be_no_harness_counts_for_no_session_and_is_said_once() {
+        let told = Arc::new(Told::default());
+        let (said, lines) = Diagnostics::new();
+        let mut watched = Watched::new(Arc::clone(&told) as Arc<dyn Processes>).saying(&said);
+        let (one, two) = (draw_session(1), draw_session(2));
+        // The terminal of the person, and a harness.
+        told.runs(77, 3);
+        told.plays(77, Role::Other);
+        told.runs(41, 7);
+        watched.watch(&[one, two], 77, minute(0));
+        assert_eq!(watched.harnesses(), []);
+        assert!(!watched.knows(one) && !watched.holds(one));
+        let line = |session: SessionId| {
+            format!("the process 77 was named as the harness of the session {session} and runs no")
+        };
+        let words = lines.taken();
+        assert_eq!(words.lines().count(), 2, "{words}");
+        assert!(
+            words.contains(&line(one)) && words.contains(&line(two)),
+            "{words}"
+        );
+        watched.watch(&[one], 41, minute(1));
+        assert!(watched.knows(one));
+        // Neither a later hook nor a record of it takes the session away, and neither is said again.
+        watched.watch(&[one], 77, minute(2));
+        watched.watch_record(one, &record(77, 3, "one", minute(3)), minute(3));
+        watched.name_record(one, &record(77, 3, "one", minute(3)));
+        assert_eq!(processes_of(&watched), [(41, 7)]);
+        assert_eq!(gone(&mut watched), []);
+        watched.watch(&[one], 77, minute(4));
+        assert_eq!(lines.taken(), "", "it was said");
+        // Another process of its id is another one.
+        told.runs(77, 4);
+        assert_eq!(gone(&mut watched), []);
+        watched.watch(&[one], 77, minute(5));
+        assert!(lines.taken().contains(&line(one)));
+        // The hub says it, and takes the hook all the same.
+        let mut hubbed = hub(&told);
+        assert_eq!(
+            post(&mut hubbed, &hook("SessionStart", "one"), Some("77")),
+            200
+        );
+        assert!(hubbed.hub.watched().is_empty());
+        assert!(kinds(&hubbed).contains(&"session.started".to_owned()));
+    }
+
+    /// A process whose program the system does not say is one whose question was not answered: the
+    /// session is held so, and is not known to run in it once it is found to be none.
+    #[test]
+    fn a_process_whose_program_the_system_does_not_say_is_held_as_unanswered() {
+        let told = Arc::new(Told::default());
+        let mut watched = Watched::new(Arc::clone(&told) as Arc<dyn Processes>);
+        let session = draw_session(1);
+        told.runs(41, 7);
+        told.plays(41, Role::Untold);
+        watched.watch(&[session], 41, minute(0));
+        assert_eq!(watched.harnesses(), [(session, Held::Unanswered(41))]);
+        assert!(
+            watched.holds(session) && !watched.knows(session),
+            "no climb is sure to find it, so its process is not known"
+        );
+        told.plays(41, Role::Harness);
+        watched.watch(&[session], 41, minute(1));
+        assert_eq!(processes_of(&watched), [(41, 7)]);
+        assert!(watched.knows(session));
+        // Neither is one of whose process the system says nothing at all.
+        let other = draw_session(2);
+        told.fails(42);
+        watched.watch(&[other], 42, minute(1));
+        assert!(watched.holds(other) && !watched.knows(other));
+    }
+
+    /// Whether the system shows the environment of a harness is asked once, as a hook names it, and
+    /// kept with the process: a later hook and the end of the session take it away no more than the
+    /// process, which counts until it runs no more. Where the system did not say it, each tick
+    /// asks again, once for all the sessions of the process.
+    #[test]
+    fn a_harness_with_more_rights_is_told_once_and_for_as_long_as_it_runs() {
+        let told = Arc::new(Told::default());
+        let mut watched = Watched::new(Arc::clone(&told) as Arc<dyn Processes>);
+        let [one, two] = [1, 2].map(draw_session);
+        told.runs(41, 7);
+        told.runs(42, 7);
+        told.shows(42, Shown::Closed);
+        watched.watch(&[one], 41, minute(0));
+        assert_eq!(watched.closed(), None);
+        watched.watch(&[two], 42, minute(0));
+        assert_eq!(watched.closed(), Some((two, 42)));
+        assert_eq!(told.asked_shown(), [41, 42]);
+        watched.watch(&[two], 42, minute(1));
+        assert_eq!(watched.look(|_| false), Looked::default());
+        assert_eq!(told.asked_shown(), Vec::<u32>::new(), "it is kept");
+        watched.watch(&[two], 41, minute(2));
+        watched.let_go(two);
+        assert_eq!(watched.closed(), Some((two, 42)), "it still runs");
+        told.ended(42);
+        watched.look(|_| false);
+        assert_eq!(watched.closed(), None, "it runs no more");
+        // A process of which the system did not say it.
+        told.asked_shown();
+        told.runs(43, 7);
+        told.shows(43, Shown::Unsaid);
+        watched.watch(&[one, two], 43, minute(3));
+        assert_eq!((watched.closed(), told.asked_shown()), (None, vec![43]));
+        watched.look(|_| false);
+        assert_eq!((watched.closed(), told.asked_shown()), (None, vec![43]));
+        told.shows(43, Shown::Closed);
+        watched.look(|_| false);
+        assert!(watched.closed().is_some_and(|(_, id)| id == 43));
+        assert_eq!(told.asked_shown(), [43]);
+    }
+
+    /// A session whose last word named a process that did not run is one of which no process is
+    /// known, so its answers are told from the person's by nothing.
+    #[test]
+    fn a_session_held_as_gone_is_one_of_which_no_process_is_known() {
+        let told = Arc::new(Told::default());
+        let mut watched = Watched::new(Arc::clone(&told) as Arc<dyn Processes>);
+        let session = draw_session(1);
+        watched.watch(&[session], 41, minute(0));
+        assert!(watched.holds(session) && !watched.knows(session));
+        told.runs(42, 7);
+        watched.watch(&[session], 42, minute(1));
+        assert!(watched.knows(session));
+    }
+
+    /// The process of a record is a session's as well where the watch does not follow the session by
+    /// it, as one that ended, and only where it is the process that the record names.
+    #[test]
+    fn a_record_names_the_process_of_a_session_that_the_watch_does_not_follow() {
+        let told = Arc::new(Told::default());
+        told.runs(41, 7);
+        let mut watched = Watched::new(Arc::clone(&told) as Arc<dyn Processes>);
+        let session = draw_session(1);
+        watched.name_record(session, &record(41, 8, "one", minute(0)));
+        assert_eq!(processes_of(&watched), [], "a later process of its id");
+        watched.name_record(session, &record(41, 7, "one", minute(0)));
+        assert_eq!(processes_of(&watched), [(41, 7)]);
+        assert!(!watched.holds(session), "the watch follows it no more");
+        // The hub names it so on the tick, for a session that a hook reported as ended.
+        let mut hubbed = hub(&told);
+        for point in ["SessionStart", "SessionEnd"] {
+            assert_eq!(post(&mut hubbed, &hook(point, "one"), None), 200);
+        }
+        let live = record(41, 7, "one", minute(0));
+        hubbed.hub.looked(look_at(0, &["one"], vec![live]));
+        tick(&mut hubbed);
+        assert!(hubbed.hub.watched().is_empty());
+        assert_eq!(processes_of(&hubbed.hub.watched()), [(41, 7)]);
     }
 
     #[test]
@@ -2636,7 +3142,7 @@ mod tests {
             .stderr(std::process::Stdio::null())
             .spawn()
             .expect("the system's sort starts");
-        let mut watched = Watched::new(Arc::new(OfTheSystem));
+        let mut watched = Watched::new(Arc::new(AnyProgram));
         watched.watch(&[session], child.id(), at);
         assert_eq!(gone(&mut watched), Vec::new(), "a child that runs");
         assert_eq!(watched.len(), 1, "the child is watched");
@@ -2825,7 +3331,7 @@ mod tests {
             .stderr(std::process::Stdio::null())
             .spawn()
             .expect("the system's sort starts");
-        let mut watched = Watched::new(Arc::new(OfTheSystem));
+        let mut watched = Watched::new(Arc::new(AnyProgram));
         {
             let _asking = WithoutDebugging::ask();
             watched.watch(&[session], child.id(), at);
