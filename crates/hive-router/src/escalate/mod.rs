@@ -43,6 +43,8 @@ pub enum Raise {
     },
     /// The budget lowered the step to a tier that no ladder climbs from, and it failed there. The
     /// tier that the rules gave it was never tried, so what holds the work back is the budget.
+    /// A route that is gone since is told so too: the router says of it what it says of a ladder
+    /// that is climbed.
     Lowered {
         /// The tier that the source gave, which the budget did not leave it.
         from: Tier,

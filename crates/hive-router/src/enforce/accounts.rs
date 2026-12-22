@@ -27,7 +27,7 @@ pub enum Line<'a> {
     /// and that one holds.
     Read(&'a [Step]),
     /// The file of one of them does not read, and no definition of it is kept. What it lists, what
-    /// it seals and what stands above it are not known, and neither are its budgets.
+    /// it seals and its budgets are not known, and so it is not known whether a list above it holds.
     Unread {
         /// The projects of the line below that file, whose files read, nearest first.
         steps: &'a [Step],
@@ -45,7 +45,8 @@ impl Line<'_> {
     }
 }
 
-/// One project of the line of a piece of work.
+/// One project of the line of a piece of work, by one file of it: a project whose checkouts restrict
+/// its accounts each in a file has a step for each ([`super::files::Limited::steps`]).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Step {
     /// The project.
@@ -64,18 +65,23 @@ pub struct Step {
     pub accounts: Option<Vec<AccountSelector>>,
 }
 
+/// Whether a list names an account, which it never does for one that no list of the person holds.
+pub(super) fn names(allowed: &[AccountSelector], account: Option<&Account>) -> bool {
+    account.is_some_and(|account| {
+        allowed.iter().any(|selector| match selector {
+            AccountSelector::Tag(tag) => account.tags.contains(tag),
+            AccountSelector::Name(name) => account.name == *name,
+        })
+    })
+}
+
 /// Whether a project may use an account: `account` as the person's list holds it, or `None` for
 /// one that no list holds, which no selector names. `line` is the project and the projects above
 /// it, nearest first.
 pub fn through(account: Option<&Account>, line: &[Step]) -> bool {
     for step in line {
         let lets = match &step.accounts {
-            Some(allowed) => account.is_some_and(|account| {
-                allowed.iter().any(|selector| match selector {
-                    AccountSelector::Tag(tag) => account.tags.contains(tag),
-                    AccountSelector::Name(name) => account.name == *name,
-                })
-            }),
+            Some(allowed) => names(allowed, account),
             None => !step.sealed,
         };
         if !lets {

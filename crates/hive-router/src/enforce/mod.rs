@@ -83,6 +83,7 @@ use crate::rules::order::Levels;
 use crate::tiers::UNPRICED;
 
 pub mod accounts;
+pub mod files;
 
 use accounts::{Line, through};
 
@@ -114,7 +115,7 @@ pub fn pins(levels: &Levels) -> Vec<Pin> {
 pub struct Limits<'a> {
     /// The pins in force ([`pins`]).
     pub pins: &'a [Pin],
-    /// What the files of the project of the work and of the projects above it say.
+    /// What the files of the project of the work and of the projects above it say ([`files::limited`]).
     pub line: Line<'a>,
     /// The person's accounts, with their tags, in any order.
     pub accounts: &'a [Account],
@@ -303,7 +304,7 @@ pub enum Refused {
         /// The budget. Where it is an account's, no other account is left to take the work, and
         /// this is the budget of the first that was left out. Where it is a run's or a project's it
         /// takes the work on no account, or the cache of the session before is lost for it alone and
-        /// no other account is left.
+        /// no other account is left. Where a project file gives it, [`files::of_cap`] names the file.
         bound: Box<Bound>,
         /// The tier that the rules gave the work.
         tier: Tier,
@@ -335,7 +336,7 @@ pub enum Refused {
     /// No account that the project may use can take it: the person has listed accounts and the
     /// project may use none of them, no account is known and a list or a seal restricts what the
     /// project may use, or the session that hosts the worker runs on one that the project may not
-    /// use.
+    /// use. [`files::of_list`] names the file that rules an account out.
     NoAccount {
         /// The account of the session that hosts the worker.
         parent: Option<AccountRef>,
