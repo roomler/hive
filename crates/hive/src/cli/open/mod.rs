@@ -20,8 +20,10 @@
 //! The command never ends in silence. Where the program did not start, or ended with a failure, it
 //! says so, names `--print` and ends with a failure. Otherwise it prints one line that names the
 //! file that the browser was given and `--print`, and never the code: a browser that cannot read
-//! the file shows no page, as a browser of a snap on Linux that reads no hidden folder of the home,
-//! and the person then knows what to run.
+//! the file shows no page, and the person then knows what to run.
+//!
+//! A browser of a snap on Linux reads no hidden folder of the user's, so it is given a page in the
+//! folder of its own ([`snap`]), which goes once its code is dead.
 //!
 //! The command does not wait for the browser, and it holds no socket while it starts it: the
 //! connection that made the code is closed before the browser starts. It reads the status of the
@@ -57,6 +59,11 @@ use hive_core::id::ProjectId;
 
 use super::client::{Client, NotTheDaemon};
 use crate::daemon::home::{NotOwn, read_api_file};
+use crate::daemon::sources::pause;
+
+pub mod snap;
+
+use snap::Snap;
 
 /// The file in the home that sends the browser on to the address of the page.
 pub const PAGE_FILE: &str = "open.html";
@@ -166,6 +173,14 @@ pub trait Opener {
     /// where the program that starts the browser did not start, or where it ended with a failure
     /// ([`Failed`]).
     fn open(&mut self, file: &Path) -> io::Result<()>;
+
+    /// The snap that the default browser is, where it is one, and the user's folder.
+    fn snap(&mut self) -> Option<(Snap, PathBuf)> {
+        None
+    }
+
+    /// Has the page of a snap taken away once its code is dead, and does not wait for that.
+    fn take_away(&mut self, _snap: &Snap) {}
 }
 
 /// The browser of the system, started by the program that each system starts a file with.
@@ -234,6 +249,19 @@ impl Opener for SystemOpener {
             drop(child);
             Ok(())
         }
+    }
+
+    fn snap(&mut self) -> Option<(Snap, PathBuf)> {
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        let snap = snap::default_browser(snap::settings(), snap::ASK_MOST)?;
+        Some((snap, std::env::home_dir()?))
+    }
+
+    fn take_away(&mut self, snap: &Snap) {
+        // Where it does not start, the page holds a dead code until the next one takes its place.
+        let _ = snap::start_take_away(snap);
     }
 }
 
@@ -315,11 +343,48 @@ pub fn open(
     if words.print {
         return writeln!(output, "{address}").map_err(NotOpened::File);
     }
-    let file = write_page(home, &page(&address)).map_err(NotOpened::File)?;
-    opener.open(&file).map_err(NotOpened::Browser)?;
+    let page = page(&address);
+    let snap = opener.snap();
+    // A folder that is not there, or takes no file, leaves the page in the home.
+    let beside = snap.as_ref().and_then(|(snap, user)| {
+        let folder = snap.folder(user);
+        let file = snap::is_folder(&folder)
+            .then(|| write_file(&folder, snap::PAGE_FILE, &page).ok())
+            .flatten()?;
+        Some((file, snap))
+    });
+    let (file, says) = match (&beside, &snap) {
+        (Some((file, _)), _) => (file.clone(), given(file)),
+        (None, Some((snap, user))) => {
+            let file = write_page(home, &page).map_err(NotOpened::File)?;
+            let says = given_to_a_snap(&file, snap, user);
+            (file, says)
+        }
+        (None, None) => {
+            let file = write_page(home, &page).map_err(NotOpened::File)?;
+            let says = given(&file);
+            (file, says)
+        }
+    };
+    let opened = opener.open(&file);
+    if let Some((_, snap)) = beside {
+        opener.take_away(snap);
+    }
+    opened.map_err(NotOpened::Browser)?;
     // The browser has the file: a line that cannot be written does not take that back.
-    let _ = writeln!(output, "{}", given(&file));
+    let _ = writeln!(output, "{says}");
     Ok(())
+}
+
+/// The line that the command prints where the browser is a snap that has no folder yet, or whose
+/// folder took no page: why it may show none, and what to run. It holds no code.
+fn given_to_a_snap(file: &Path, snap: &Snap, user: &Path) -> String {
+    format!(
+        "The browser was given {}. The default browser is the snap {}, which reads no hidden folder, and no page can be written into {} yet: where it shows no page, run `hive open` again now that it has started, or `hive open --print` prints the address.",
+        file.display(),
+        snap.name(),
+        snap.folder(user).display()
+    )
 }
 
 /// The line that the command prints where it gave the browser `file`: the file, and `--print`,
@@ -335,8 +400,13 @@ pub fn given(file: &Path) -> String {
 /// (the module doc, The file), and gives its path. At the join with the daemon (B14) this is
 /// `home::write_own_file(home, PAGE_FILE, text.as_bytes())`.
 pub fn write_page(home: &Path, text: &str) -> io::Result<PathBuf> {
-    let beside = home.join(format!("{PAGE_FILE}.new"));
-    let place = home.join(PAGE_FILE);
+    write_file(home, PAGE_FILE, text)
+}
+
+/// Writes the page `name` into `folder`, as [`write_page`] says.
+fn write_file(folder: &Path, name: &str, text: &str) -> io::Result<PathBuf> {
+    let beside = folder.join(format!("{name}.new"));
+    let place = folder.join(name);
     // A file that an earlier write left beside keeps the rights it has, so it goes first, and the
     // file is created where none is.
     match fs::remove_file(&beside) {
@@ -405,6 +475,15 @@ fn run_with(
     output: &mut dyn Write,
     errors: &mut dyn Write,
 ) -> ExitCode {
+    if let [snap::TAKE_AWAY, name] = rest {
+        // The step of the process that the command starts (the module doc of `snap`).
+        return match (Snap::named(name), std::env::home_dir()) {
+            (Some(snap), Some(user)) if snap::take_away(&user, &snap, &pause).is_ok() => {
+                ExitCode::SUCCESS
+            }
+            _ => ExitCode::FAILURE,
+        };
+    }
     let words = match words(rest) {
         Ok(words) => words,
         Err(why) => {
@@ -713,6 +792,104 @@ mod tests {
             self.opened.push((file.to_owned(), text, closed));
             self.fails.take().map_or(Ok(()), Err)
         }
+    }
+
+    /// An opener of a test whose browser is a snap, under the user's folder `user`.
+    struct SnapOpener {
+        user: PathBuf,
+        opened: Vec<(PathBuf, String)>,
+        taken_away: Vec<String>,
+    }
+
+    impl Opener for SnapOpener {
+        fn open(&mut self, file: &Path) -> io::Result<()> {
+            let text = fs::read_to_string(file).unwrap_or_default();
+            self.opened.push((file.to_owned(), text));
+            Ok(())
+        }
+
+        fn snap(&mut self) -> Option<(Snap, PathBuf)> {
+            Some((Snap::named("firefox")?, self.user.clone()))
+        }
+
+        fn take_away(&mut self, snap: &Snap) {
+            assert!(!self.opened.is_empty(), "the browser has the page first");
+            self.taken_away.push(snap.name().to_owned());
+        }
+    }
+
+    /// A browser that is a snap reads no hidden folder, so it is given a page in the folder of its
+    /// own, for the user alone, which is taken away later. The home gets no page.
+    #[test]
+    fn a_browser_that_is_a_snap_is_given_a_page_in_its_own_folder() {
+        let test = Home::new("open-snap").expect("a folder of the test");
+        let home = test.folder().join(".hive");
+        let folder = test.folder().join("snap").join("firefox").join("common");
+        fs::create_dir(&home).expect("the home of the test");
+        fs::create_dir_all(&folder).expect("the folder of the snap");
+        let (port, _heard) = daemon(&home, created(), made("a+b"));
+        let mut opener = SnapOpener {
+            user: test.folder().to_owned(),
+            opened: Vec::new(),
+            taken_away: Vec::new(),
+        };
+        let (code, output, errors) = ran(&home, &[], &mut opener);
+        assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+        let file = folder.join(snap::PAGE_FILE);
+        assert_eq!(output, format!("{}\n", given(&file)));
+        assert_eq!(
+            opener.opened,
+            [(
+                file.clone(),
+                page(&format!("http://127.0.0.1:{port}/ui/cockpit#code=a%2Bb"))
+            )],
+            "the browser is given the page where a snap reads it"
+        );
+        assert_eq!(opener.taken_away, ["firefox"], "the page goes later");
+        assert!(
+            !home.join(PAGE_FILE).exists(),
+            "no page lies where the snap cannot read it"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&file).expect("the page").permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "the user alone reads the page");
+        }
+    }
+
+    /// A snap that never ran has no folder: none is made, the page lies in the home, and the line
+    /// says what to run.
+    #[test]
+    fn a_snap_without_a_folder_is_given_the_page_of_the_home_and_the_line_says_why() {
+        let test = Home::new("open-snap-new").expect("a folder of the test");
+        let home = test.folder().join(".hive");
+        fs::create_dir(&home).expect("the home of the test");
+        let (_, _heard) = daemon(&home, created(), made("secret"));
+        let mut opener = SnapOpener {
+            user: test.folder().to_owned(),
+            opened: Vec::new(),
+            taken_away: Vec::new(),
+        };
+        let (code, output, errors) = ran(&home, &[], &mut opener);
+        assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+        assert_eq!(opener.opened.len(), 1);
+        assert_eq!(opener.opened[0].0, home.join(PAGE_FILE));
+        assert!(
+            opener.taken_away.is_empty(),
+            "the page of the home is Hive's"
+        );
+        assert!(
+            output.contains("the snap firefox")
+                && output.contains("run `hive open` again")
+                && output.contains("hive open --print")
+                && !output.contains("secret"),
+            "{output}"
+        );
+        assert!(
+            !test.folder().join("snap").exists(),
+            "Hive makes no folder of a snap"
+        );
     }
 
     /// A program of the system that ends at once with `status`: the shell of each system.
