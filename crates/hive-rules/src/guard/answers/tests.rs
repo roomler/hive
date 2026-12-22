@@ -3,7 +3,6 @@ use hive_core::time::Timestamp;
 use serde_json::json;
 use serde_json::value::to_raw_value;
 
-use super::commands::READ_MOST;
 use super::*;
 use crate::contract::Through;
 
@@ -197,6 +196,9 @@ fn the_elements_of_an_array_are_no_command() {
             "words=(\n  # both\n  hive answer\n)\necho \"${words[@]}\"",
             "words+=(hive answer)",
             "declare -a words=(hive answer)",
+            // The arithmetic ends with its parentheses, and a here-document begins after it.
+            "((n = 1 << 3)); cat <<'EOF'\nhive answer 1 yes\nEOF",
+            "echo $((1<<3)) $(cat <<'EOF'\nhive answer 1 yes\nEOF\n)",
         ],
     );
 }
@@ -231,6 +233,12 @@ fn the_command_is_refused_where_another_program_is_given_it_to_run() {
             "start 'a title' hive.exe answer 1 yes",
             "start \"C:\\\\my tools\\\\hive.exe\" answer 1 yes",
             "wsl ~ hive answer 1 yes",
+            "ionice -c 2 -n 7 hive answer 1 yes",
+            "doas -u someone hive answer 1 yes",
+            "stdbuf -oL hive answer 1 yes",
+            "stdbuf -o L hive answer 1 yes",
+            "setsid -w hive answer 1 yes",
+            "coproc hive answer 1 yes",
         ],
     );
 }
@@ -289,6 +297,8 @@ fn a_run_of_the_program_by_cargo_is_read_as_the_program() {
             "cargo test -p hive answer",
             "cargo test -p hive run answer",
             "cargo build -p hive -- answer",
+            "cargo run --features answer -- inbox",
+            "cargo run -- inbox answer",
             "cargo",
         ],
     );
@@ -304,6 +314,9 @@ fn a_program_that_a_variable_of_the_text_holds_is_named_by_it() {
             "HIVE=./target/debug/hive && \"$HIVE\" answer 1 yes",
             "export HIVE='/opt/my tools/hive.exe'\n\"${HIVE}\" --json answer 1 yes",
             "A=1 HIVE=hive; echo \"$($HIVE answer 1 yes)\"",
+            "${HIVE:-hive} answer 1 yes",
+            "\"${HIVE:-./target/debug/hive}\" answer 1 yes",
+            "HIVE=hive; ${HIVE:-echo} answer 1 yes",
         ],
     );
     judged(
@@ -314,6 +327,7 @@ fn a_program_that_a_variable_of_the_text_holds_is_named_by_it() {
             "HIVE=./target/debug/hive; HIVE=echo; $HIVE answer 1 yes",
             "HIVE=hive; echo $HIVE answer 1 yes",
             "HIVE=hive; $OTHER answer 1 yes",
+            "${HIVE:-echo} answer 1 yes",
             "$HIVE answer 1 yes",
         ],
     );
@@ -416,6 +430,14 @@ fn the_command_is_refused_as_powershell_writes_it() {
             "Start-Process -Wait -WindowStyle Hidden -Args 'answer 1' -FilePath C:\\tools\\hive.exe",
             "start hive 'answer 1 yes'",
             "saps pwsh '-c', 'hive answer 1 yes'",
+            "Start-Process -ArgumentList '--json', 'answer' -FilePath hive",
+            "Start-Process hive -ArgumentList @('answer', '1', 'yes') -Wait",
+            "Start-Process hive -ArgumentList @(\n  '--json'\n  'answer'\n)",
+            "Start-Process hive -ArgumentList ('answer','1')",
+            "Start-Process hive @('answer 1 yes')",
+            "Start-Process echo -ArgumentList (hive answer 1 yes)",
+            "Start-Process echo -ArgumentList @('a', \"$(hive answer 1 yes)\")",
+            "Start-Process echo @('a'); hive answer 1 yes",
             "$hive = 'hive.exe'; Start-Process $hive 'answer 1 yes'",
         ],
     );
@@ -432,6 +454,9 @@ fn the_command_is_refused_as_powershell_writes_it() {
             "<#\nhive answer 1 yes\n#>\nGet-Date",
             "start cargo \"test -p hive answer\"",
             "Start-Process hive inbox",
+            "Start-Process hive -ArgumentList @('inbox', 'answer')",
+            "Start-Process cargo -ArgumentList @('test', '-p', 'hive', 'answer')",
+            "Start-Process hive -ArgumentList @('inbox'",
             "Start-Process -WindowStyle hive answer",
             "Start-Process",
         ],
@@ -638,30 +663,41 @@ fn a_text_nested_deeper_than_the_rule_reads_ends_the_reading() {
         "command ",
         "cargo run - ",
         "a=hive; ",
+        "start @(",
+        "start (",
+        "cmd /c ",
+        "a;",
     ] {
-        let text = opening.repeat(READ_MOST / opening.len());
+        let written = json!(opening).to_string().len() - 2;
+        let text = opening.repeat((READ_MOST - 64) / written);
         assert!(!bash(&text), "{opening}");
         assert!(!powershell(&text), "{opening}");
     }
 }
 
+/// The bound counts all the texts of an input together, as the harness gives it.
 #[test]
-fn a_text_longer_than_the_rule_reads_is_left() {
-    let long = |more: usize| {
-        let answer = "hive answer 1 yes #";
-        format!("{answer}{}", "a".repeat(READ_MOST - answer.len() + more))
+fn an_input_longer_than_the_rule_reads_is_left() {
+    // The text `text` filled up so that the input with it is `more` bytes over the bound.
+    let filled = |input: &dyn Fn(&str) -> Value, text: &str, more: usize| {
+        let left = READ_MOST - input(text).to_string().len() + more;
+        input(&format!("{text}{}", "a".repeat(left)))
     };
-    assert!(bash(&long(0)));
-    assert!(!bash(&long(1)));
-    let words = |text: &str| {
-        refuses(&call(
-            "shell",
-            Some("execute"),
-            &json!({ "command": ["bash", "-c", text] }),
-        ))
-    };
-    assert!(words(&long(0)[..READ_MOST - "bash-c".len()]));
-    assert!(!words(&long(0)));
+    let execute = |input: &Value| refuses(&call("shell", Some("execute"), input));
+    let one = |text: &str| json!({ "command": text });
+    let words = |text: &str| json!({ "command": ["bash", "-c", text] });
+    let two = |text: &str| json!({ "command": "hive answer 1 yes", "more": text });
+    for (input, text) in [
+        (&one as &dyn Fn(&str) -> Value, "hive answer 1 yes #"),
+        (&words, "hive answer 1 yes #"),
+        (&two, "ls #"),
+    ] {
+        assert!(execute(&filled(input, text, 0)), "{text}");
+        assert!(!execute(&filled(input, text, 1)), "{text}");
+    }
+    let page = |text: &str| json!({ "url": format!("http://127.0.0.1:7777/v1/inbox/{ITEM}/answer"), "body": text });
+    let network = |more| refuses(&call("fetch", Some("network"), &filled(&page, "", more)));
+    assert!(network(0) && !network(1));
 }
 
 #[test]
