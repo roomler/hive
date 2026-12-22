@@ -13,7 +13,7 @@ use super::Broken;
 /// The most bytes of a head.
 pub const HEAD_MOST: usize = 16 * 1024;
 
-/// The most bytes of one frame of the stream. An event of the daemon is far smaller.
+/// The most bytes of one frame of the stream of events. An event of the daemon is far smaller.
 pub const FRAME_MOST: usize = 4 * 1024 * 1024;
 
 /// The most bytes of the line of a chunk's size, with its extensions.

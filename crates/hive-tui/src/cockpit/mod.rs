@@ -2873,8 +2873,10 @@ mod tests {
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Note: {words}\r\n\r\n"
             ),
         ] {
-            let mut reader =
-                crate::live::Reader::new(Nonce::from_bytes([1; 16]), ProofKey::from_bytes([8; 32]));
+            let mut reader = crate::live::Reader::<crate::live::Got>::new(
+                Nonce::from_bytes([1; 16]),
+                ProofKey::from_bytes([8; 32]),
+            );
             let broken = reader.feed(answer.as_bytes()).expect_err("refused");
             let (mut cockpit, _) = opened();
             cockpit.on(end_on(1, Ended::Broken(broken)), at(10));
