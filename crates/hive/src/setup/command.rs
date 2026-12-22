@@ -9,7 +9,7 @@
 //! | Code | When |
 //! |---|---|
 //! | 0 | every step ran, or `--dry-run` printed them |
-//! | 1 | a step failed, the home's database is newer than this build ([`super::guard`]), or the process is elevated ([`super::session`]) |
+//! | 1 | a step failed, an entry of the start at logon that this user may not change is left ([`State::Left`](super::steps::State::Left)), the home's database is newer than this build ([`super::guard`]), or the process is elevated ([`super::session`]) |
 //! | 2 | the words are wrong |
 //!
 //! Without `--json` each step is said on the standard output as it ends, and what the children
@@ -534,7 +534,9 @@ fn dry_run(
 }
 
 /// The end of a run: the outcome as JSON, or, once, the step at which a failed run stopped and why,
-/// that the daemon was not started again where that failed too, and what to run next.
+/// that the daemon was not started again where that failed too, and what to run next. A run that
+/// went to its end and left an entry of the start at logon that this user may not change says that
+/// alone, with what is left to do.
 fn ended(
     outcome: &Outcome,
     options: &Options,
@@ -549,6 +551,25 @@ fn ended(
     };
     if outcome.done() {
         return code;
+    }
+    let mut stopped = false;
+    for ran in &outcome.steps {
+        stopped |= ran.state == State::Failed;
+        if ran.state == State::Left {
+            let _ = writeln!(errors, "hive setup: {}", ran.says);
+        }
+    }
+    if !stopped {
+        let _ = writeln!(
+            errors,
+            "{}",
+            if options.undo {
+                "All else is taken back, and that entry stays"
+            } else {
+                "All else is set up. While that entry stands, this home has no start at logon of its own, and hive setup adds one once it is gone"
+            }
+        );
+        return ExitCode::FAILURE;
     }
     let mut failed = outcome
         .steps
@@ -687,6 +708,51 @@ mod tests {
         let said = says(&undo, vec![ran("logon", State::Failed, "no stop")]);
         assert!(
             said.contains("hive setup --undo again") && !said.contains("--no-logon"),
+            "{said}"
+        );
+        // An entry that is left is said with the way out, and no word sends the person to a second
+        // run that would fail alike.
+        for (options, all) in [
+            (&setup, "All else is set up"),
+            (&undo, "All else is taken back"),
+        ] {
+            let said = says(
+                options,
+                vec![
+                    ran("logon", State::Left, "the way out"),
+                    ran("record", State::Done, "the record"),
+                ],
+            );
+            assert_eq!(said.matches("the way out").count(), 1, "{said}");
+            assert!(
+                said.contains(all) && !said.contains("goes on from there"),
+                "{said}"
+            );
+        }
+        // One of another user: it says whose it is, and no word sends the person to remove it.
+        let another = crate::daemon::install::Locked::Another {
+            name: "hive-daemon".to_owned(),
+            user: Some("S-1-5-21-1-2-3-1002".to_owned()),
+        }
+        .to_string();
+        for options in [&setup, &undo] {
+            let said = says(options, vec![ran("logon", State::Left, &another)]);
+            assert_eq!(said.matches("S-1-5-21-1-2-3-1002").count(), 1, "{said}");
+            for word in ["command", "administrator", "schtasks"] {
+                assert!(!said.contains(word), "{said}");
+            }
+        }
+        let said = says(
+            &undo,
+            vec![
+                ran("logon", State::Left, "the way out"),
+                ran("remove_binary", State::Failed, "it is held"),
+            ],
+        );
+        assert!(
+            said.contains("the way out")
+                && said.contains("stopped: the step remove_binary failed: it is held")
+                && said.contains("goes on from there"),
             "{said}"
         );
     }
