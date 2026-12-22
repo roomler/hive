@@ -51,9 +51,13 @@
 //! taken for the person's: a terminal or a browser whose starter ended is the ordinary case of it.
 //! So is one of whose environment the system says nothing, but while a session with more rights than
 //! the daemon runs. A failed read alone refuses nobody. Even then the person has two ways: a command
-//! that is typed by itself in a terminal, whose climb ends below no session, and the web UI. Where
-//! such a process sent a command of the inbox that is taken, the diagnostics of the daemon say that
-//! it was not placed. And each refusal names a way that works from where the person stands.
+//! that is typed by itself in a terminal that was not opened as administrator, whose environment the
+//! daemon reads, and the web UI, which `hive open` opens from there. A terminal that the person
+//! opened as administrator is no such way: what started it has mostly ended, so the climb breaks off
+//! there too, and the system refuses the daemon its environment, so nothing tells it from what that
+//! session starts. Where a process that was not placed sent a command of the inbox that is taken, the
+//! diagnostics of the daemon say so. And each refusal names a way that works from where the person
+//! stands.
 //!
 //! # What it is
 //!
@@ -143,13 +147,13 @@ impl NotThePersons {
             Self::MayBeOfASession(session, process) => (
                 ErrorCode::CommandRefused,
                 format!(
-                    "The system does not say what started the program that sent the answer. It may be the session {session}, which runs as the process {process} with more rights than the daemon. Type the same command by itself in a terminal that no session started, with no other program around it, or answer it in the web UI, which hive open opens there."
+                    "The system does not say what started the program that sent the answer. It may be the session {session}, which runs as the process {process} with more rights than the daemon. Type the same command by itself in a terminal that no session started and that was not opened as administrator, with no other program around it, or answer it in the web UI, which hive open opens there."
                 ),
             ),
             Self::PageMayBeOfASession(session, process) => (
                 ErrorCode::OriginRefused,
                 format!(
-                    "The system does not say what started the program that asks for a page, and a page answers for the person. It may be the session {session}, which runs as the process {process} with more rights than the daemon. Type hive open by itself in a terminal that no session started, with no other program around it, or give the address that hive open --print prints there to a browser that is open already, or end that session."
+                    "The system does not say what started the program that asks for a page, and a page answers for the person. It may be the session {session}, which runs as the process {process} with more rights than the daemon. Type hive open by itself in a terminal that no session started and that was not opened as administrator, with no other program around it, or give the address that hive open --print prints there to a browser that is open already, or end that session."
                 ),
             ),
             Self::PromptOfASession(session, process) => (
@@ -171,7 +175,7 @@ impl NotThePersons {
             Self::PromptMayBeOfASession(session, process) => (
                 ErrorCode::CommandRefused,
                 format!(
-                    "The system does not say what started the program that sent the prompt. It may be the session {session}, which runs as the process {process} with more rights than the daemon. Type the same command by itself in a terminal that no session started, with no other program around it, or send it in the web UI, which hive open opens there."
+                    "The system does not say what started the program that sent the prompt. It may be the session {session}, which runs as the process {process} with more rights than the daemon. Type the same command by itself in a terminal that no session started and that was not opened as administrator, with no other program around it, or send it in the web UI, which hive open opens there."
                 ),
             ),
         };
@@ -302,8 +306,7 @@ mod tests {
                 NotThePersons::MayBeOfASession(session(1), 41),
                 ErrorCode::CommandRefused,
                 &[
-                    "Type the same command by itself in a terminal that no session started",
-                    "no other program around it",
+                    "Type the same command by itself in a terminal that no session started and that was not opened as administrator, with no other program around it",
                     "in the web UI, which hive open opens",
                     "the process 41 with more rights than the daemon",
                     session(1).to_string().as_str(),
@@ -314,8 +317,7 @@ mod tests {
                 NotThePersons::PageMayBeOfASession(session(1), 41),
                 ErrorCode::OriginRefused,
                 &[
-                    "Type hive open by itself in a terminal that no session started",
-                    "no other program around it",
+                    "Type hive open by itself in a terminal that no session started and that was not opened as administrator, with no other program around it",
                     "hive open --print",
                     "or end that session",
                     "the process 41 with more rights than the daemon",
@@ -362,8 +364,7 @@ mod tests {
                 ErrorCode::CommandRefused,
                 &[
                     "the prompt",
-                    "Type the same command by itself in a terminal that no session started",
-                    "no other program around it",
+                    "Type the same command by itself in a terminal that no session started and that was not opened as administrator, with no other program around it",
                     "in the web UI, which hive open opens",
                     "the process 41 with more rights than the daemon",
                     session(1).to_string().as_str(),
