@@ -29,7 +29,7 @@ use hive_testkit::mock_api::{self, MockApi};
 use hive_testkit::runner::home::Home;
 use hive_tui::cockpit::inputs::{self as channel, Gone, Post};
 use hive_tui::cockpit::{Connection, Ended, Input, RELOAD_GAP_MS};
-use hive_tui::draw::{Screen, Shown, TextScreen};
+use hive_tui::draw::{Drawn, Screen, Shown, TextScreen};
 use hive_tui::live::Got;
 use hive_tui::load::{self, Stale};
 use hive_tui::page::Page;
@@ -65,10 +65,10 @@ impl Screen for Tap {
         self.screen.size()
     }
 
-    fn draw(&mut self, shown: &Shown<'_>) -> std::io::Result<()> {
-        self.screen.draw(shown)?;
+    fn draw(&mut self, shown: &Shown<'_>) -> std::io::Result<Drawn> {
+        let drawn = self.screen.draw(shown)?;
         let _ = self.frames.send(self.screen.last().to_owned());
-        Ok(())
+        Ok(drawn)
     }
 }
 
@@ -78,7 +78,7 @@ pub(crate) struct Open {
     keys: Post,
     pub(crate) frames: Receiver<String>,
     last: Option<String>,
-    ended: Receiver<Result<(), Failed>>,
+    ended: Receiver<Result<wires::Left, Failed>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -147,12 +147,15 @@ impl Open {
 
     /// Quits with `q`, and waits for the cockpit to end.
     pub(crate) fn quit(mut self) {
-        let _ = self.keys.send(Input::Key(Key::Char('q')));
+        let _ = self.keys.send(Input::Key(Key::Char('q'), self.clock.now()));
         let ended = self
             .ended
             .recv_timeout(ENDS_WITHIN)
             .unwrap_or_else(|_| panic!("the cockpit did not end within {ENDS_WITHIN:?} of q"));
-        assert!(ended.is_ok(), "the cockpit ended with {ended:?}");
+        assert!(
+            matches!(&ended, Ok(left) if left.ended.is_ok()),
+            "the cockpit ended with {ended:?}"
+        );
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -162,7 +165,7 @@ impl Open {
 impl Drop for Open {
     /// Ends the cockpit of a test that failed, with `q` as the person ends it.
     fn drop(&mut self) {
-        let _ = self.keys.send(Input::Key(Key::Char('q')));
+        let _ = self.keys.send(Input::Key(Key::Char('q'), self.clock.now()));
     }
 }
 
@@ -198,6 +201,7 @@ fn snapshot(home: &Path) -> String {
         page: Some(&page),
         view: &view,
         trouble: None,
+        outcome: None,
         extensions: hive_tui::EXTENSIONS,
     };
     hive_tui::draw::text(&shown, WIDTH, HEIGHT)

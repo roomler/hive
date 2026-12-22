@@ -1,8 +1,10 @@
 //! What the person looks at on the page: the selected row, which subtrees are open, and what is
 //! open over the page.
 //!
-//! The view holds no figures: it names rows by their ids, so a new page keeps the selection on the
-//! same item, or on the nearest row above it where the item left the page ([`View::keep`]). It
+//! The view holds no figures: it names rows by their ids, so a new page keeps the mark on the same
+//! item, on the page and in the inbox. Where the item left, nothing is marked until the person moves
+//! the mark, which goes on from the place where the item stood ([`View::keep`]): a mark that moved
+//! to another item by itself would have a key act on what the person did not look at. The view
 //! keeps where each scrolled list starts on the screen ([`Scroll`]), so that moving the mark inside
 //! a list moves the mark, and the list scrolls only where the mark would leave it. A live
 //! run's subtree is open and an ended run's is closed until the person opens it. The inbox is a
@@ -27,7 +29,7 @@ use hive_core::id::{AgentId, ProjectId, RunId, SessionId};
 use crate::draw::layout::NEEDS_MOST;
 use crate::extend::{Ask, Extension, Panel, PanelStep, Reply};
 use crate::load::Stale;
-use crate::page::{Page, RunBlock};
+use crate::page::{NeedsRow, Page, RunBlock};
 use keys::{Command, Key};
 
 /// How many rows a key of a page moves the selection.
@@ -54,13 +56,22 @@ impl Selected {
     }
 }
 
+/// The mark of the inbox.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Marked {
+    /// The item under it, or `None` where the item left, or where the inbox was empty.
+    pub item: Option<Selected>,
+    /// The place of the item in the list, or the place where it stood when it left.
+    pub at: usize,
+}
+
 /// What is open over the page.
 pub enum Overlay {
     /// The details of a card: its time split into model, tools and waiting, its requests, its
     /// tokens by class, and what it used (`agents.uses`).
     Details(RunId, AgentId),
-    /// The inbox, with the selected item.
-    Inbox(usize),
+    /// The inbox, with its mark.
+    Inbox(Marked),
     /// The picker of projects.
     Projects(Picker),
     /// Every key and what it does.
@@ -111,6 +122,11 @@ pub enum Step {
     Narrow(ProjectSet),
     /// An extension asks the API ([`crate::extend::Ask`]).
     Ask(Ask),
+    /// Draw the screen again, and pass the keys over until they rest: the open panel asks another
+    /// question.
+    Settle,
+    /// An extension does nothing, and says why.
+    Say(String),
     /// Leave.
     Quit,
 }
@@ -152,6 +168,9 @@ impl Scroll {
 pub struct View {
     /// The selected row.
     pub selected: Option<Selected>,
+    /// Where the selected row stood among the rows when its item left the page, from which the mark
+    /// goes on.
+    place: usize,
     /// The subtrees that the person opened or closed, where that differs from the rule: live runs
     /// open, ended runs closed, cards open.
     pub folds: BTreeMap<Selected, bool>,
@@ -210,26 +229,38 @@ impl View {
         rows
     }
 
-    /// Keeps the selection on the same item after a new page, or moves it to the nearest row above
-    /// where the item left the page.
+    /// Keeps the mark on the same item after a new page, on the page and in the inbox. Where the
+    /// item left, nothing is marked, and the place where it stood is kept for the next move.
     pub fn keep(&mut self, before: &Page, page: &Page) {
-        if let Some(selected) = self.selected {
-            let now = self.rows(page);
-            if !now.contains(&selected) {
-                let then = self.rows(before);
-                let above = then
-                    .iter()
-                    .position(|row| *row == selected)
-                    .and_then(|at| then[..at].iter().rev().find(|row| now.contains(row)));
-                self.selected = above.or_else(|| now.first()).copied();
-            }
+        if let Some(selected) = self.selected
+            && !self.rows(page).contains(&selected)
+        {
+            let then = self.rows(before);
+            self.place = then.iter().position(|row| *row == selected).unwrap_or(0);
+            self.selected = None;
         }
         // A fold of a run that left the page is of no more use.
         let runs: BTreeSet<RunId> = page.runs.iter().map(|block| block.run).collect();
         self.folds
             .retain(|row, _| row.run().is_none_or(|run| runs.contains(&run)));
-        if let Some(Overlay::Inbox(at)) = &mut self.overlay {
-            *at = (*at).min(page.needs_you.len().saturating_sub(1));
+        if let Some(Overlay::Inbox(mark)) = &mut self.overlay {
+            let at = inbox(page).position(|item| Some(item) == mark.item);
+            if at.is_none() {
+                mark.item = None;
+            }
+            mark.at = at.unwrap_or(mark.at.min(page.needs_you.len()));
+        }
+    }
+
+    /// A pasted text. It is no key: a panel of an extension takes it as text where it has a field
+    /// for it, and nothing else does anything with it.
+    pub fn on_paste(&mut self, text: &str) -> Step {
+        match &mut self.overlay {
+            Some(Overlay::Panel(panel)) => {
+                panel.on_paste(text);
+                Step::Redraw
+            }
+            _ => Step::Nothing,
         }
     }
 
@@ -262,7 +293,7 @@ impl View {
         match self.overlay.take() {
             Some(Overlay::Panel(panel)) => self.on_panel(panel, key),
             Some(Overlay::Projects(picker)) => self.on_picker(picker, key),
-            Some(Overlay::Inbox(at)) => self.on_inbox(at, key, page, extensions),
+            Some(Overlay::Inbox(mark)) => self.on_inbox(mark, key, page, extensions),
             Some(Overlay::Keys) => match keys::command(key, false) {
                 Some(Command::Quit) => Step::Quit,
                 Some(Command::Back | Command::Keys) => Step::Redraw,
@@ -296,14 +327,17 @@ impl View {
         let at = self
             .selected
             .and_then(|selected| rows.iter().position(|row| *row == selected));
+        // Where no row is marked, the mark goes on from the place where its item stood, the first
+        // at the start: down to the row that stands there now, and up to the one before it.
+        let (up, down) = (at.unwrap_or(self.place), at.map_or(self.place, |at| at + 1));
         match command {
             Command::Quit => Step::Quit,
-            Command::Up => self.select(&rows, at.map_or(0, |at| at.saturating_sub(1))),
-            Command::Down => self.select(&rows, at.map_or(0, |at| at + 1)),
+            Command::Up => self.select(&rows, up.saturating_sub(1)),
+            Command::Down => self.select(&rows, down),
             Command::Top => self.select(&rows, 0),
             Command::Bottom => self.select(&rows, rows.len().saturating_sub(1)),
-            Command::PageUp => self.select(&rows, at.map_or(0, |at| at.saturating_sub(PAGE_ROWS))),
-            Command::PageDown => self.select(&rows, at.map_or(0, |at| at + PAGE_ROWS)),
+            Command::PageUp => self.select(&rows, up.saturating_sub(PAGE_ROWS)),
+            Command::PageDown => self.select(&rows, down + PAGE_ROWS - 1),
             Command::Open => match self.selected {
                 Some(Selected::NeedsYou(session)) => self.go_to_card(session, page),
                 Some(row) => self.open(row, &rows, at, page),
@@ -326,7 +360,10 @@ impl View {
                 None => Step::Nothing,
             },
             Command::Inbox => {
-                self.overlay = Some(Overlay::Inbox(0));
+                self.overlay = Some(Overlay::Inbox(Marked {
+                    item: inbox(page).next(),
+                    at: 0,
+                }));
                 Step::Redraw
             }
             Command::Projects => {
@@ -434,48 +471,55 @@ impl View {
     /// A key in the inbox: it moves over every item, and Enter goes to the item's card.
     fn on_inbox(
         &mut self,
-        at: usize,
+        mark: Marked,
         key: Key,
         page: &Page,
         extensions: &[&dyn Extension],
     ) -> Step {
         let last = page.needs_you.len().saturating_sub(1);
         let go = |to: usize, view: &mut Self| {
-            let to = to.min(last);
+            let to = Marked {
+                item: inbox(page).nth(to.min(last)),
+                at: to.min(last),
+            };
             view.overlay = Some(Overlay::Inbox(to));
-            if to == at {
+            if to == mark {
                 Step::Nothing
             } else {
                 Step::Redraw
             }
         };
+        // As on the page: where nothing is marked, the mark goes on from the place it had.
+        let up = mark.at;
+        let down = mark.at + usize::from(mark.item.is_some());
         match keys::command(key, false) {
             Some(Command::Quit) => Step::Quit,
             Some(Command::Back | Command::Inbox) => Step::Redraw,
-            Some(Command::Up) => go(at.saturating_sub(1), self),
-            Some(Command::Down) => go(at + 1, self),
+            Some(Command::Up) => go(up.saturating_sub(1), self),
+            Some(Command::Down) => go(down, self),
             Some(Command::Top) => go(0, self),
             Some(Command::Bottom) => go(last, self),
-            Some(Command::PageUp) => go(at.saturating_sub(PAGE_ROWS), self),
-            Some(Command::PageDown) => go(at + PAGE_ROWS, self),
-            Some(Command::Details | Command::Open) => match page.needs_you.get(at) {
+            Some(Command::PageUp) => go(up.saturating_sub(PAGE_ROWS), self),
+            Some(Command::PageDown) => go(down + PAGE_ROWS - 1, self),
+            Some(Command::Details | Command::Open) => match marked(page, mark) {
                 Some(item) => match self.go_to_card(item.session, page) {
                     Step::Nothing => Step::Redraw,
                     step => step,
                 },
-                None => Step::Redraw,
+                // An empty inbox closes; in one whose mark lost its item Enter goes nowhere.
+                None if page.needs_you.is_empty() => Step::Redraw,
+                None => {
+                    self.overlay = Some(Overlay::Inbox(mark));
+                    Step::Nothing
+                }
             },
             Some(_) => {
-                self.overlay = Some(Overlay::Inbox(at));
+                self.overlay = Some(Overlay::Inbox(mark));
                 Step::Nothing
             }
             None => {
-                self.overlay = Some(Overlay::Inbox(at));
-                let item = page
-                    .needs_you
-                    .get(at)
-                    .map(|item| Selected::NeedsYou(item.session));
-                self.extend(key, item, page, extensions)
+                self.overlay = Some(Overlay::Inbox(mark));
+                self.extend(key, mark.item, page, extensions)
             }
         }
     }
@@ -535,6 +579,10 @@ impl View {
                     self.overlay = Some(Overlay::Panel(panel));
                     Step::Redraw
                 }
+                PanelStep::Settle => {
+                    self.overlay = Some(Overlay::Panel(panel));
+                    Step::Settle
+                }
                 PanelStep::Close => Step::Redraw,
                 PanelStep::Ask(ask) => Step::Ask(ask),
             },
@@ -556,11 +604,25 @@ impl View {
                     self.overlay = Some(Overlay::Panel(panel));
                     return Step::Redraw;
                 }
+                Some(Reply::Say(why)) => return Step::Say(why),
                 None => {}
             }
         }
         Step::Nothing
     }
+}
+
+/// The items of the inbox, as rows that can be marked, in its order.
+fn inbox(page: &Page) -> impl Iterator<Item = Selected> {
+    page.needs_you
+        .iter()
+        .map(|item| Selected::NeedsYou(item.session))
+}
+
+/// The item of the inbox under its mark.
+fn marked(page: &Page, mark: Marked) -> Option<&NeedsRow> {
+    let at = inbox(page).position(|item| Some(item) == mark.item)?;
+    page.needs_you.get(at)
 }
 
 /// Moves the selected row of a list to `to`.

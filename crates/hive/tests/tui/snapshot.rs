@@ -102,6 +102,7 @@ fn frame(loaded: &Loaded, width: u16) -> String {
         page: Some(&page),
         view: &view,
         trouble: None,
+        outcome: None,
         extensions: &[],
     };
     text(&shown, width, HEIGHT)

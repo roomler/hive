@@ -12,6 +12,15 @@
 //! `POST` goes as one ([`Client::command`]): under an id of its own in the header
 //! `Hive-Command`, and sent once more under the same id where the connection broke before an
 //! answer.
+//!
+//! A call that acts ([`Asker::call`]) is said not to be sent only where that is sure: where no
+//! client was found, or where nothing took a connection before the call and no daemon held the lock
+//! of the home. From then on the daemon may have read the call, also where a later connection finds
+//! no daemon any more, as one that read it and ended: each such end is [`Asked::Broken`], which the
+//! cockpit says as not known. So is an answer of `5xx`: a daemon that failed may have taken the call
+//! before. A refusal is an answer of `4xx` alone. The client sends a command once more by itself
+//! after a first send that broke, and does not say so yet, so a refusal of that second send still
+//! reads as a refusal here.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -19,11 +28,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hive_api::contract::error::Problem;
+use hive_tui::cockpit::why;
 use hive_tui::extend::Ask;
 use hive_tui::load::{Api, Asked};
 
 use crate::cli::client::{Answered, CONNECT_MOST, Client, Commanded, NotTheDaemon};
 use crate::daemon::home::{NotOwn, read_api_file};
+use crate::daemon::lock::HomeLock;
 
 /// How long a request waits for its answer.
 pub const WAIT: Duration = Duration::from_secs(10);
@@ -47,13 +58,32 @@ impl Asker {
     }
 
     /// Makes a call that an extension asked for: a `POST` as a command, and a call of another
-    /// method as a plain request.
+    /// method as a plain request. A failure of another kind than [`Asked::Refused`] and
+    /// [`Asked::Broken`] says that nothing of it was sent (the module doc).
     pub fn call(&mut self, ask: &Ask) -> Result<(), Asked> {
-        if ask.method == "POST" {
+        if self.client.is_none() {
+            self.client = Some(Client::find(&self.home).map_err(|error| not_found(&error))?);
+        }
+        // The lock is looked at only where nothing listens, since the look takes it for a moment.
+        if !listens(&self.home) && !HomeLock::probe(&self.home).unwrap_or(false) {
+            self.client = None;
+            return Err(Asked::NoDaemon);
+        }
+        let answered = if ask.method == "POST" {
             self.command(&ask.target, &ask.body)
         } else {
             self.ask(ask.method, &ask.target, &ask.body).map(|_| ())
-        }
+        };
+        answered.map_err(|asked| match asked {
+            Asked::Broken(_) => asked,
+            // A daemon that started again after it read the call refuses the token of before, and one
+            // that failed may have taken the call before it did.
+            Asked::Refused { status, .. } if status != 401 && status < 500 => asked,
+            Asked::Refused { status, title } if status >= 500 => {
+                Asked::Broken(format!("the daemon answered {status}: {title}"))
+            }
+            asked => Asked::Broken(why(&asked)),
+        })
     }
 
     /// Sends the command `body` to `target`, which is done where the daemon took it (`202`). A
@@ -231,7 +261,8 @@ mod tests {
     /// A daemon of a test on a port of its own, which the `api.json` of `home` names: it reads one
     /// request whole for each of `answers`, sends its first line, its header [`COMMAND`] and its
     /// body, and answers it with that status and body and the proof of its nonce. `{command}` in a
-    /// body stands for the id of the command that it read.
+    /// body stands for the id of the command that it read. A connection that sends nothing is no
+    /// request, as the look before a call makes one.
     fn answers(
         home: &Path,
         answers: Vec<(u16, &'static str)>,
@@ -241,16 +272,9 @@ mod tests {
         let (heard, hears) = mpsc::channel();
         std::thread::spawn(move || {
             for (status, body) in answers {
-                let Ok((mut stream, _)) = listener.accept() else {
+                let Some((mut stream, head)) = request(&listener) else {
                     break;
                 };
-                let _ = stream.set_read_timeout(Some(WAIT));
-                let mut head = Vec::new();
-                let mut byte = [0; 1];
-                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
-                    head.push(byte[0]);
-                }
-                let head = String::from_utf8_lossy(&head).into_owned();
                 let field = |name: &str| {
                     head.split("\r\n")
                         .filter_map(|line| line.split_once(": "))
@@ -283,6 +307,22 @@ mod tests {
         hears
     }
 
+    /// The next connection that sends the head of a request, and that head.
+    fn request(listener: &TcpListener) -> Option<(TcpStream, String)> {
+        loop {
+            let (mut stream, _) = listener.accept().ok()?;
+            let _ = stream.set_read_timeout(Some(WAIT));
+            let mut head = Vec::new();
+            let mut byte = [0; 1];
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
+                head.push(byte[0]);
+            }
+            if !head.is_empty() {
+                return Some((stream, String::from_utf8_lossy(&head).into_owned()));
+            }
+        }
+    }
+
     /// The body of a `202` of [`answers`].
     const TAKEN: &str = r#"{"command":"{command}","event":"019af463-8f9b-7007-8203-040506070809","cursor":"m1.ab.9"}"#;
 
@@ -292,6 +332,7 @@ mod tests {
     /// A call of an extension.
     fn an_ask(method: &'static str) -> Ask {
         Ask {
+            what: "stop of reviewer".to_owned(),
             method,
             target: "/v1/invented/one/stop".to_owned(),
             body: b"{}".to_vec(),
@@ -324,18 +365,14 @@ mod tests {
             vec![
                 (409, NO),
                 (422, NO),
-                (501, NO),
                 (404, "none"),
+                (501, NO),
+                (500, "none"),
                 (202, "none"),
             ],
         );
         let mut asker = Asker::new(home.folder());
-        for (status, title) in [
-            (409, "No"),
-            (422, "No"),
-            (501, "No"),
-            (404, "an answer of 404"),
-        ] {
+        for (status, title) in [(409, "No"), (422, "No"), (404, "an answer of 404")] {
             assert_eq!(
                 asker.call(&an_ask("POST")),
                 Err(Asked::Refused {
@@ -345,12 +382,90 @@ mod tests {
             );
             assert!(asker.client.is_some(), "{status} keeps the client");
         }
+        // A daemon that failed may have taken the call before it did.
+        for said in ["501: No", "500: an answer of 500"] {
+            assert_eq!(
+                asker.call(&an_ask("POST")),
+                Err(Asked::Broken(format!("the daemon answered {said}")))
+            );
+        }
         let unread = asker
             .call(&an_ask("POST"))
             .expect_err("a 202 of no command");
         assert_eq!(
             sentence(&unread, home.folder()),
             "The daemon did not answer: its answer of 202 to a command does not read."
+        );
+    }
+
+    #[test]
+    fn a_call_that_the_daemon_may_have_read_is_not_known_and_never_said_not_to_be_sent() {
+        for method in ["POST", "PUT"] {
+            let home = Home::new("tui-api-read-and-died").expect("a home");
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+            names(
+                home.folder(),
+                listener.local_addr().expect("an address").port(),
+            );
+            // A daemon that reads the call and ends before it answers.
+            let (heard, hears) = mpsc::channel();
+            std::thread::spawn(move || {
+                let read = request(&listener);
+                drop(listener);
+                let _ = heard.send(read.is_some());
+            });
+            let mut asker = Asker::new(home.folder());
+            let answer = asker.call(&an_ask(method));
+            assert_eq!(hears.recv_timeout(WAIT), Ok(true), "the daemon read it");
+            assert!(
+                matches!(answer, Err(Asked::Broken(_))),
+                "{method}: {answer:?}"
+            );
+            // The next call finds nothing that listens, and none of it goes out.
+            assert_eq!(asker.call(&an_ask(method)), Err(Asked::NoDaemon));
+        }
+        // A daemon that holds the lock of the home and does not listen yet may read the call later.
+        let home = Home::new("tui-api-starts").expect("a home");
+        let port = {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+            listener.local_addr().expect("an address").port()
+        };
+        names(home.folder(), port);
+        let lock = HomeLock::take(home.folder()).expect("the lock of the home");
+        let mut asker = Asker::new(home.folder());
+        asker.wait = Duration::from_millis(300);
+        let answer = asker.call(&an_ask("POST"));
+        assert!(matches!(answer, Err(Asked::Broken(_))), "{answer:?}");
+        drop(lock);
+        // No `api.json` at all: nothing was sent either.
+        let home = Home::new("tui-api-no-file").expect("a home");
+        let answer = Asker::new(home.folder()).call(&an_ask("POST"));
+        assert_eq!(answer, Err(Asked::NoDaemon));
+    }
+
+    #[test]
+    fn a_call_that_a_server_of_no_proof_took_or_a_token_of_before_is_not_known() {
+        let home = Home::new("tui-api-other").expect("a home");
+        let _hears = answers(home.folder(), vec![(401, NO)]);
+        let answer = Asker::new(home.folder()).call(&an_ask("POST"));
+        assert!(
+            matches!(&answer, Err(Asked::Broken(why)) if why.contains("401")),
+            "{answer:?}"
+        );
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+        names(
+            home.folder(),
+            listener.local_addr().expect("an address").port(),
+        );
+        std::thread::spawn(move || {
+            while let Some((mut stream, _)) = request(&listener) {
+                let _ = stream.write_all(b"HTTP/1.1 202 X\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+        let answer = Asker::new(home.folder()).call(&an_ask("POST"));
+        assert!(
+            matches!(&answer, Err(Asked::Broken(why)) if why.contains("not the daemon")),
+            "{answer:?}"
         );
     }
 

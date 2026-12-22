@@ -104,12 +104,28 @@ pub struct NeedsRow {
     pub who: String,
     /// `<project path>/<run name>`.
     pub run_path: String,
+    /// The node of the session, by its name or its id, where the installation has more than one.
+    pub on: Option<String>,
     /// `waiting`, or `idle for you`.
     pub what: &'static str,
     /// How long it has waited.
     pub since: String,
     /// The countdown of its cache, where it is warm.
     pub cold_in: Option<String>,
+}
+
+/// The session that a key on a row acts on ([`Page::session_of`]), with the names that the page
+/// gives it, by which a question tells it from another of the same name.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Held {
+    /// The session.
+    pub session: SessionId,
+    /// The name of its agent, or its id where the tree of its run does not name one.
+    pub who: String,
+    /// The path of its project and the name of its run: `<project path>/<run name>`.
+    pub run_path: String,
+    /// Its node, by its name or its id, where the installation has more than one.
+    pub node: Option<String>,
 }
 
 /// A run and its tree.
@@ -205,6 +221,8 @@ pub struct CardRow {
     pub account: String,
     /// The node of its current session.
     pub node: String,
+    /// The same node, by its name or its id, where the installation has more than one.
+    pub on: Option<String>,
     /// `in-session` for a worker inside its parent's session, else the harness.
     pub harness: String,
     /// `g2`: how many sessions it had. Empty for an agent in its parent's session.
@@ -400,23 +418,33 @@ impl Page {
         }
     }
 
-    /// The session that a key on the row `selected` acts on, with the name that the page gives its
-    /// agent: that of an item of NEEDS YOU, or the live one of a card. `None` for the row of a run,
+    /// The session that a key on the row `selected` acts on, with the names that the page gives
+    /// it: that of an item of NEEDS YOU, or the live one of a card. `None` for the row of a run,
     /// for a card with no live session, and for a row that the page does not hold.
-    pub fn session_of(&self, selected: &Selected) -> Option<(SessionId, &str)> {
+    pub fn session_of(&self, selected: &Selected) -> Option<Held> {
         match selected {
             Selected::NeedsYou(session) => self
                 .needs_you
                 .iter()
                 .find(|row| row.session == *session)
-                .map(|row| (row.session, row.who.as_str())),
+                .map(|row| Held {
+                    session: row.session,
+                    who: row.who.clone(),
+                    run_path: row.run_path.clone(),
+                    node: row.on.clone(),
+                }),
             Selected::Card(run, agent) => {
                 let block = self.runs.iter().find(|block| block.run == *run)?;
                 let card = block
                     .cards
                     .iter()
                     .find(|card| card.branch.agent == *agent)?;
-                Some((card.session?, card.name.as_str()))
+                Some(Held {
+                    session: card.session?,
+                    who: card.name.clone(),
+                    run_path: format!("{}/{}", block.row.project, block.row.name),
+                    node: card.on.clone(),
+                })
             }
             Selected::Run(_) => None,
         }
@@ -458,6 +486,19 @@ impl Names<'_> {
             .and_then(|view| view.name.as_ref())
             .map(|name| name.as_str().to_owned())
             .unwrap_or_default()
+    }
+
+    /// The node `node` by its name, or its id where it has none, and nothing where the installation
+    /// has no other.
+    fn on(&self, node: NodeId) -> Option<String> {
+        let name = self.node(node);
+        (self.loaded.nodes.len() > 1).then(|| {
+            if name.is_empty() {
+                node.to_string()
+            } else {
+                name
+            }
+        })
     }
 
     /// The path of a project, or its id where the list does not hold it.
@@ -538,6 +579,13 @@ fn chosen(loaded: &Loaded) -> String {
     }
 }
 
+/// The node that a session was placed on.
+fn node_of(placement: &PlacementFields) -> NodeId {
+    match placement {
+        PlacementFields::Chosen { node, .. } | PlacementFields::Observed { node, .. } => *node,
+    }
+}
+
 /// The row of a session that needs the person.
 fn needs_row(at: usize, session: &SessionView, names: &Names<'_>, now: Timestamp) -> NeedsRow {
     let agent = names.agent(session.run, session.session.agent);
@@ -555,6 +603,7 @@ fn needs_row(at: usize, session: &SessionView, names: &Names<'_>, now: Timestamp
             |view| view.agent.name.as_str().to_owned(),
         ),
         run_path,
+        on: names.on(node_of(&session.session.placement)),
         what: if session.state == SessionState::Waiting {
             "waiting"
         } else {
@@ -740,6 +789,7 @@ fn card_row(
             .map(|account| names.account(account))
             .unwrap_or_default(),
         node: node.map(|node| names.node(node)).unwrap_or_default(),
+        on: node.and_then(|node| names.on(node)),
         harness: if own {
             harness.to_owned()
         } else {
@@ -895,6 +945,7 @@ mod tests {
                 page: Some(page),
                 view: &view,
                 trouble: None,
+                outcome: None,
                 extensions: &[],
             },
             width,
@@ -945,6 +996,7 @@ mod tests {
                     page: Some(&page_open),
                     view: &view,
                     trouble: None,
+                    outcome: None,
                     extensions: &[],
                 },
                 width,
@@ -1769,15 +1821,41 @@ mod tests {
         };
         let of = |selected: Selected| {
             page.session_of(&selected)
-                .map(|(session, who)| (session.to_string(), who.to_owned()))
+                .map(|held| (held.session.to_string(), held.who, held.run_path))
         };
-        let held = |n: u16, who: &str| Some((id(n), who.to_owned()));
+        let row = &page.runs[0].row;
+        let run_path = format!("{}/{}", row.project, row.name);
+        let held = |n: u16, who: &str| Some((id(n), who.to_owned(), run_path.clone()));
         assert_eq!(of(Selected::NeedsYou(id_of(953))), held(953, "reviewer"));
         assert_eq!(of(card("developer-2")), held(952, "developer-2"));
         assert_eq!(of(card("developer-1")), None, "its session ended");
         assert_eq!(of(Selected::Run(run)), None);
         assert_eq!(of(Selected::NeedsYou(ended)), None, "it left the page");
         assert_eq!(of(Selected::Card(run, id_of(999))), None);
+    }
+
+    #[test]
+    fn a_session_is_held_with_its_node_where_the_installation_has_more_than_one() {
+        let on = |loaded: &Loaded| {
+            let page = page_at(loaded, 0);
+            let of = |selected| page.session_of(&selected).expect("a live session").node;
+            let block = &page.runs[0];
+            let card = block.cards.iter().find(|card| card.name == "reviewer");
+            let card = card.expect("the reviewer").branch.agent;
+            let row = of(Selected::NeedsYou(id_of(953)));
+            assert_eq!(of(Selected::Card(block.run, card)), row, "one session");
+            row
+        };
+        let mut loaded = sample::loaded();
+        let node = node_of(&loaded.needs_you[0].session.placement);
+        let at = loaded.nodes.iter().position(|view| view.node == node);
+        let at = at.expect("the node of the session");
+        loaded.nodes[at].name = None;
+        assert_eq!(on(&loaded), Some(node.to_string()), "it has no name");
+        loaded.nodes[at].name = Some("w9".parse().expect("a name"));
+        assert_eq!(on(&loaded), Some("w9".to_owned()));
+        loaded.nodes.retain(|view| view.node == node);
+        assert_eq!(on(&loaded), None, "there is no other");
     }
 
     /// The sample with the session of `developer-2` of `export` in this state, which has not
@@ -1818,6 +1896,7 @@ mod tests {
                 page: Some(&page),
                 view: &view,
                 trouble: None,
+                outcome: None,
                 extensions: &[],
             };
             for width in [80, 120, 200] {

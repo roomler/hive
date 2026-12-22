@@ -282,6 +282,41 @@ pub fn cut(text: &str, width: u16) -> String {
     format!("{}~", start_of(text, room))
 }
 
+/// The words of `text` in lines of at most `room` columns. A line breaks at a blank, and a word that
+/// is wider than the room breaks inside itself. Every control character and every end of a line
+/// reads as a blank, so a text that came over the wire moves nothing on the screen.
+pub fn wrap(text: &str, room: u16) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in text.split(|c: char| c.is_whitespace() || c.is_control()) {
+        let mut rest = word;
+        while !rest.is_empty() {
+            let gap = u16::from(!line.is_empty());
+            let left = room.saturating_sub(width_of(&line) + gap);
+            if width_of(rest) <= left {
+                if gap == 1 {
+                    line.push(' ');
+                }
+                line.push_str(rest);
+                break;
+            }
+            if !line.is_empty() {
+                lines.push(core::mem::take(&mut line));
+                continue;
+            }
+            // A word wider than a line, of which at least one character goes on each.
+            let first = rest.chars().next().map_or(rest.len(), char::len_utf8);
+            let (start, end) = rest.split_at(start_of(rest, room).len().max(first));
+            lines.push(start.to_owned());
+            rest = end;
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
 /// A path cut to `width` columns from its middle, so that its last name stands: as much of its
 /// start as fits ([`start_of`]), the mark, and the last name with the `/` before it, as
 /// `client-projects~/payments-service`. A text with no `/`, and a last name that does not fit
@@ -1043,6 +1078,23 @@ mod tests {
                 prop_assert_eq!(&cut_text, "");
             }
         }
+    }
+
+    #[test]
+    fn words_wrap_at_blanks_and_a_long_word_inside_itself() {
+        assert_eq!(
+            wrap("the setting steer is off", 11),
+            ["the setting", "steer is", "off"]
+        );
+        assert_eq!(wrap("a\tb\r\n  c\u{7}d", 20), ["a b c d"]);
+        assert_eq!(wrap("to abcdefgh", 4), ["to", "abcd", "efgh"]);
+        // A wide character takes two columns, and none is lost where not even one fits.
+        assert_eq!(
+            wrap("\u{4e2d}\u{4e2d}\u{4e2d}", 5),
+            ["\u{4e2d}\u{4e2d}", "\u{4e2d}"]
+        );
+        assert_eq!(wrap("\u{4e2d}a", 1), ["\u{4e2d}", "a"]);
+        assert_eq!(wrap(" \n ", 10), Vec::<String>::new());
     }
 
     #[test]

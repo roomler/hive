@@ -6,12 +6,14 @@
 //! person started it without a console, from a shortcut or the Run box, it opens one of its own
 //! (`console.rs`). Otherwise it narrows and loads the first page before it takes the terminal, so
 //! that Ctrl+C ends the command while a load waits, then takes the terminal ([`hive_tui::term`]) and
-//! at once runs the cockpit ([`hive_tui::cockpit::drive`]) on four threads:
+//! at once runs the cockpit ([`hive_tui::cockpit::drive`]) on five threads:
 //!
 //! - this one, which waits on one channel for what comes, and draws;
 //! - the keys, which reads the terminal's events and sends keys and sizes;
 //! - the loader, which asks the API through the client of the command line ([`api`]), one load at
 //!   a time, keeps the last answers and merges the new ones into them;
+//! - the caller, which makes the calls of the extensions, one at a time, so that a stop or an answer
+//!   never waits behind a load;
 //! - the stream, which holds one connection of the live stream ([`stream`]) and posts its frames
 //!   folded, so that a burst wakes this thread once and `: alive` not at all, a new thread for
 //!   each connection.
@@ -35,10 +37,13 @@ use std::io::{self, IsTerminal as _, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
 use hive_api::contract::query::ProjectSet;
 use hive_api::contract::views::ProjectView;
+use hive_tui::cockpit::Input;
+use hive_tui::cockpit::inputs::Post;
 use hive_tui::draw::colour::depth;
 use hive_tui::load::Asked;
 use hive_tui::narrow::NotAProject;
@@ -155,20 +160,43 @@ fn go_on(
     let ran = own
         .unwrap_or(Ok(()))
         .map_err(Failed::Terminal)
-        .and_then(|()| on_terminal(home, options));
+        .and_then(|()| on_terminal(home, options, waits));
+    said(ran, waits.then_some(hold), home, errors)
+}
+
+/// Writes what is left to say once the cockpit was left: the failure that ended it, and each call that
+/// had no answer then, also where the terminal failed. In a console of its own, which goes with the process, it is held with `hold` until
+/// it is read.
+fn said(
+    ran: Result<wires::Left, Failed>,
+    hold: Option<fn(&mut dyn Write)>,
+    home: &Path,
+    errors: &mut dyn Write,
+) -> ExitCode {
     // The terminal is restored before a failure is written, so the sentence stands on the
     // terminal as it was found.
-    match ran {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(failed) => {
-            let _ = writeln!(errors, "hive tui: {}", sentence(&failed, home));
-            if waits {
-                hold(errors);
-            }
-            ExitCode::FAILURE
-        }
+    let (unanswered, failed) = match ran {
+        Ok(wires::Left { unanswered, ended }) => (unanswered, ended.err().map(Failed::Terminal)),
+        Err(failed) => (Vec::new(), Some(failed)),
+    };
+    if let Some(failed) = &failed {
+        let _ = writeln!(errors, "hive tui: {}", sentence(failed, home));
+    }
+    for what in &unanswered {
+        let _ = writeln!(errors, "hive tui: {what}: {LEFT}");
+    }
+    if let Some(hold) = hold.filter(|_| failed.is_some() || !unanswered.is_empty()) {
+        hold(errors);
+    }
+    if failed.is_some() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
     }
 }
+
+/// What is said of a call that had no answer as the person left the cockpit all the same.
+pub const LEFT: &str = "no answer had come when the cockpit was left, so it is not known whether the daemon took it. Look at it before you ask again.";
 
 /// Starts the cockpit, then takes the terminal and runs the cockpit on it with the keys' thread
 /// beside it, and restores the terminal at every way out: a return, a failure, and a panic.
@@ -176,7 +204,12 @@ fn go_on(
 /// The start (the narrowing and the first load) waits on the daemon before the terminal is taken:
 /// Ctrl+C is then the terminal's own, and ends the command. Once the terminal is taken, Ctrl+C is a
 /// key, and the keys' thread reads it from the start of the loop, which waits on no load.
-fn on_terminal(home: &Path, options: &Options) -> Result<(), Failed> {
+///
+/// In a console of its own (`own`) the keys' thread has ended before this returns, so that the first
+/// Enter there is the one that closes the window, and no thread of the cockpit takes it.
+///
+/// Gives what the cockpit leaves behind.
+fn on_terminal(home: &Path, options: &Options, own: bool) -> Result<wires::Left, Failed> {
     let depth = depth(
         std::env::var("NO_COLOR").ok().as_deref(),
         std::env::var("TERM").ok().as_deref(),
@@ -187,24 +220,49 @@ fn on_terminal(home: &Path, options: &Options) -> Result<(), Failed> {
     let guard = Guard::enter().map_err(Failed::Terminal)?;
     let mut screen = Terminal::new(depth).map_err(Failed::Terminal)?;
     let keys = inputs;
-    // The keys' thread waits on the terminal's input. It ends when the cockpit is gone, or with
-    // the process: a read of the terminal cannot be woken.
-    thread::Builder::new()
+    // The keys' thread waits on the terminal's input. It ends with the first event after the cockpit
+    // is gone, or with the process.
+    let gone = Arc::new(AtomicBool::new(false));
+    let left = Arc::clone(&gone);
+    let reader = thread::Builder::new()
         .name("hive-tui-keys".to_owned())
-        .spawn(move || {
-            while let Ok(came) = term::read() {
-                if let Some(input) = came
-                    && keys.send(input).is_err()
-                {
-                    break;
-                }
-            }
-        })
+        .spawn(move || read_keys(|| term::read(&SystemClock), &keys, &left))
         .map_err(Failed::Terminal)?;
     let ran = started.run(&mut screen, &received);
+    if own {
+        end_keys(reader, &gone, console::wake);
+    }
     drop(screen);
     drop(guard);
-    ran
+    Ok(ran)
+}
+
+/// Sends what `read` gives to the cockpit until that is `gone`, or until nothing can be read.
+fn read_keys(mut read: impl FnMut() -> io::Result<Option<Input>>, keys: &Post, gone: &AtomicBool) {
+    while let Ok(came) = read() {
+        if gone.load(Ordering::SeqCst) {
+            break;
+        }
+        if let Some(input) = came
+            && keys.send(input).is_err()
+        {
+            break;
+        }
+    }
+}
+
+/// Ends the keys' thread `reader`: says that the cockpit is `gone`, puts an event before the thread
+/// with `wake`, and waits until it ended. Where no event can be put there it goes on, and takes the
+/// next key.
+fn end_keys(
+    reader: thread::JoinHandle<()>,
+    gone: &AtomicBool,
+    wake: impl FnOnce() -> io::Result<()>,
+) {
+    gone.store(true, Ordering::SeqCst);
+    if wake().is_ok() {
+        let _ = reader.join();
+    }
 }
 
 /// The sentence of a failure, for standard error.
@@ -223,6 +281,7 @@ pub fn sentence(failed: &Failed, home: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::sync::atomic::AtomicUsize;
 
     use hive_core::id::ProjectId;
     use hive_core::spine::{Project, ProjectFields};
@@ -329,5 +388,89 @@ mod tests {
         remember::write(home.folder(), &ProjectSet(BTreeSet::from([id(2), gone]))).unwrap();
         let set = narrowing(home.folder(), &options(&[]), &projects()).unwrap();
         assert_eq!(set, ProjectSet(BTreeSet::from([id(2)])));
+    }
+
+    /// A key that comes after the cockpit is gone is for the line that closes the window: the thread
+    /// of the keys took none of it, and ended before that line waits.
+    #[test]
+    fn the_thread_of_the_keys_ends_before_the_end_line_waits_and_takes_no_key_of_it() {
+        let (types, typed) = std::sync::mpsc::channel::<Option<Input>>();
+        let typed = Arc::new(std::sync::Mutex::new(typed));
+        let (post, inputs) = hive_tui::cockpit::inputs::channel();
+        let gone = Arc::new(AtomicBool::new(false));
+        let (reads, left) = (Arc::clone(&typed), Arc::clone(&gone));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let reader = thread::spawn(move || {
+            let read = || {
+                // A thread that goes on once the cockpit is gone ends here, so that it fails the test
+                // and does not hold it.
+                if count.fetch_add(1, Ordering::SeqCst) >= 2 {
+                    return Err(io::Error::other("no third read"));
+                }
+                let typed = reads.lock().unwrap();
+                typed.recv().map_err(io::Error::other)
+            };
+            read_keys(read, &post, &left);
+        });
+        let size = || {
+            Some(Input::Resize {
+                width: 80,
+                height: 24,
+            })
+        };
+        types.send(size()).unwrap();
+        assert!(inputs.recv().is_ok(), "the cockpit is told what is typed");
+        let woken = types.clone();
+        end_keys(reader, &gone, move || {
+            woken.send(size()).map_err(io::Error::other)
+        });
+        assert!(
+            inputs.recv().is_err(),
+            "nothing more comes, and the thread has ended"
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "the wake is its last read");
+        // What the person types now is there for the end line.
+        types.send(size()).unwrap();
+        assert!(typed.lock().unwrap().try_recv().is_ok());
+    }
+
+    /// The words of a call with no answer stand in a console of its own until they are read, as a
+    /// failure does, and a quit with nothing to say closes it at once.
+    #[test]
+    fn a_call_with_no_answer_is_said_and_held_in_a_console_of_its_own_alone() {
+        let home = Home::new("tui-left").unwrap();
+        let hold: fn(&mut dyn Write) = |errors| {
+            let _ = write!(errors, "held");
+        };
+        let ends = |calls: &[&str], ended, hold: Option<fn(&mut dyn Write)>| {
+            let left = wires::Left {
+                unanswered: calls.iter().map(|call| (*call).to_owned()).collect(),
+                ended,
+            };
+            let mut errors = Vec::new();
+            let code = said(Ok(left), hold, home.folder(), &mut errors);
+            (code, String::from_utf8(errors).unwrap())
+        };
+        let said = |calls: &[&str], hold| {
+            let (code, said) = ends(calls, Ok(()), hold);
+            assert_eq!(code, ExitCode::SUCCESS);
+            said
+        };
+        let line = format!("hive tui: stop of reviewer: {LEFT}\n");
+        assert_eq!(said(&["stop of reviewer"], None), line);
+        assert_eq!(
+            said(&["stop of reviewer"], Some(hold)),
+            format!("{line}held")
+        );
+        assert_eq!(said(&[], Some(hold)), "");
+        // Where the terminal failed, the call is said all the same.
+        let failed = Err(io::Error::other("no output"));
+        let (code, said) = ends(&["stop of reviewer"], failed, Some(hold));
+        assert_eq!(code, ExitCode::FAILURE);
+        assert_eq!(
+            said,
+            format!("hive tui: the terminal failed: no output.\n{line}held")
+        );
     }
 }

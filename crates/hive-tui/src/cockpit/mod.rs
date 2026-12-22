@@ -48,6 +48,24 @@
 //!   said, in the cockpit's own words with the time since the lists of the page were answered
 //!   ([`SILENT`]), and renewed each minute: a tree or the uses that load later do not make the
 //!   page new. So a page that cannot be made new never looks live.
+//! - **What became of a call.** A call of an extension has a place of its own on the screen, under
+//!   the words that name it: that it waits ([`WAITING`]), that it is on its way ([`GOING`]), then
+//!   what the daemon said to it, whole. It stands until the next key of the person, whatever is
+//!   loaded meanwhile, and the trouble of a load has the head. Of more than one, that which the
+//!   person has to see to stands first, the frame says how many more there are, and a key takes
+//!   away the one that stood alone, so that no answer takes the words of another from the screen.
+//!   While a question is open they wait behind it, so that no answer covers what the person is
+//!   about to answer. A call that the daemon may have read
+//!   and that got no answer is unknown, and never said to have failed or not to be sent
+//!   ([`UNKNOWN`]). A person who quits while a call has no answer is told so: the cockpit leaves
+//!   once the daemon took it, and a second quit leaves at once ([`LEAVING`]). It does not leave with
+//!   words that the person has to see to and has not seen.
+//! - **A question is read before it is answered.** A panel of an extension takes no key that was read
+//!   sooner than [`SETTLE_MS`] after the end of the frame that first showed its question, or that
+//!   followed the last key that it passed over, but the two that leave it. A key carries the time at
+//!   which it was read from the terminal, so a frame that takes long makes no early key a late one.
+//!   A window too small for the page shows no question, so the wait begins once it is large enough,
+//!   and it begins again with every new size.
 //! - **The narrowing.** A new choice makes everything stale, connects the stream again after the
 //!   load of the new choice, and is remembered by the binary for the next start. A load that was
 //!   under way for the choice before is passed over.
@@ -63,7 +81,7 @@ use hive_api::contract::query::ProjectSet;
 use hive_core::clock::{Clock, Timers};
 use hive_core::time::Timestamp;
 
-use crate::draw::{Screen, Shown};
+use crate::draw::{Drawn, Screen, Shown};
 use crate::extend::{Ask, Extension};
 use crate::live::{Broken, News, Position};
 use crate::load::{Asked, Loaded, Stale};
@@ -94,6 +112,14 @@ pub const FRAME_BUDGET_MS: u64 = 10;
 /// the same figure, `SLEEP_MS` of its clock (B17), so that both cockpits tell a sleep alike.
 pub const SLEEP_MS: u64 = 5_000;
 
+/// How long no key may come after a panel of an extension was drawn before it takes one: a key before
+/// that is passed over, and the wait starts again with a new frame after it. Esc and Ctrl+C leave at once. It is longer
+/// than the letters of a paste stand apart, and those of a person who types, and about as long as a
+/// person takes to read a question. So neither a paste that a terminal gives as keys nor a word typed
+/// into the wrong window, whose letter opened the question, answers it with what comes after that
+/// letter, however long it is.
+pub const SETTLE_MS: u64 = 500;
+
 /// The longest that [`drive`] waits for a timer before it asks the cockpit again what is due, a
 /// minute. So the cockpit is given a time at least once a minute, and a time earlier than the
 /// latest that it was given by more than this is a wall clock set back, whether it comes with an
@@ -103,8 +129,10 @@ pub const WAIT_MOST_MS: u64 = 60_000;
 
 /// What comes to the cockpit.
 pub enum Input {
-    /// A key, pressed or repeated.
-    Key(Key),
+    /// A key, pressed or repeated, and when it was read from the terminal.
+    Key(Key, Timestamp),
+    /// A pasted text, which is no key.
+    Paste(String),
     /// The terminal has this many columns and rows now.
     Resize {
         /// The columns.
@@ -117,8 +145,18 @@ pub enum Input {
     /// What came on a connection of the stream since its last news, folded, and how it ended
     /// where it did.
     Stream(Connection, News),
+    /// A call that an extension asked for goes to the daemon now. Until then none of it was sent.
+    Going {
+        /// What the call does, as the extension named it ([`Ask::what`]).
+        what: String,
+    },
     /// The API answered a call that an extension asked for.
-    Answered(Result<(), Asked>),
+    Answered {
+        /// What the call does, as the extension named it ([`Ask::what`]).
+        what: String,
+        /// That the daemon took it, or why not.
+        answer: Result<(), Asked>,
+    },
 }
 
 /// The number of a connection of the stream, which the cockpit gives as it asks for it, one more
@@ -166,7 +204,8 @@ pub enum Effect {
     },
     /// Remember this choice of projects for the next start.
     Remember(ProjectSet),
-    /// Make a call of the API that an extension asked for, and hand back [`Input::Answered`].
+    /// Make a call of the API that an extension asked for, and hand back [`Input::Going`] as it goes
+    /// and [`Input::Answered`]. It waits behind no load.
     Ask(Ask),
     /// Leave, restoring the terminal.
     Quit,
@@ -203,10 +242,51 @@ enum Link {
     Waiting,
 }
 
+/// What became of the last call of an extension, or why a key did nothing.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Outcome {
+    /// What the call does, or nothing for a key that did nothing.
+    pub what: String,
+    /// What is said of it.
+    pub said: String,
+    /// Whether the person has to see to it: it was refused, or it is not known.
+    pub bad: bool,
+    /// How many more ends of calls stand behind it, each of which a key brings up.
+    pub more: usize,
+}
+
+impl Outcome {
+    /// Words with none behind them.
+    fn of(what: &str, said: &str, bad: bool) -> Self {
+        Self {
+            what: what.to_owned(),
+            said: said.to_owned(),
+            bad,
+            more: 0,
+        }
+    }
+
+    /// Whether the call has no answer yet.
+    fn pends(&self) -> bool {
+        self.said == WAITING || self.said == GOING
+    }
+}
+
+/// How far the keys rested since a panel of an extension asked its question.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Rest {
+    /// No such panel is open.
+    NotAsked,
+    /// The question, or the panel after a key that it passed over, is on no frame yet.
+    Undrawn,
+    /// The frame that shows it was drawn by this time.
+    Since(Timestamp),
+}
+
 /// What is wrong, by where it came from. The head says the first of them.
 #[derive(Default)]
 struct Troubles {
-    /// The last load or call got no answer.
+    /// The last load got no answer.
     load: Option<String>,
     /// The stream cannot connect, or gives nothing.
     stream: Option<StreamTrouble>,
@@ -273,6 +353,24 @@ pub struct Cockpit {
     timers: Timers<Timer>,
     troubles: Troubles,
     trouble: Option<String>,
+    /// What the frame says of a key or of a call: `note`, else the first of `outcomes` that the
+    /// person has to see to, else the last of them.
+    outcome: Option<Outcome>,
+    /// What a key has to say of itself: why it did nothing, or that a call has no answer yet.
+    note: Option<Outcome>,
+    /// What became of the calls, each until a key takes it away, in the order in which it came.
+    outcomes: Vec<Outcome>,
+    /// When the first of the frames was drawn on which the words of `outcome` stand, until they
+    /// change or a frame does not hold them.
+    stood: Option<Timestamp>,
+    /// How far the keys rested since the panel of an extension that is open asked its question.
+    rest: Rest,
+    /// The calls that got no answer yet, by their names, the first asked for first.
+    unanswered: Vec<String>,
+    /// Whether the last key was one that quits while a call had no answer.
+    leaving: bool,
+    /// The extensions that a key reaches.
+    extensions: &'static [&'static dyn Extension],
 }
 
 impl Cockpit {
@@ -299,6 +397,14 @@ impl Cockpit {
             timers: Timers::new(),
             troubles: Troubles::default(),
             trouble: None,
+            outcome: None,
+            note: None,
+            outcomes: Vec::new(),
+            stood: None,
+            rest: Rest::NotAsked,
+            unanswered: Vec::new(),
+            leaving: false,
+            extensions: crate::EXTENSIONS,
         };
         let first = Effect::Load {
             stale: Stale::all(),
@@ -312,23 +418,154 @@ impl Cockpit {
         let mut effects = Vec::new();
         let back = self.set_back(now);
         match input {
-            Input::Key(key) => self.key(key, now, &mut effects),
-            Input::Resize { .. } => draw(&mut effects),
+            Input::Key(key, read) => self.key(key, read, now, &mut effects),
+            Input::Paste(text) => {
+                if self.view.on_paste(&text) == Step::Redraw {
+                    draw(&mut effects);
+                }
+            }
+            Input::Resize { .. } => {
+                if self.rest != Rest::NotAsked {
+                    self.rest = Rest::Undrawn;
+                }
+                draw(&mut effects);
+            }
             Input::Loaded(answer) => self.loaded(*answer, now, &mut effects),
             Input::Stream(connection, news) => self.stream(connection, news, now, &mut effects),
-            Input::Answered(Ok(())) => {
-                self.stale.lists = true;
-                self.load(now, &mut effects);
+            Input::Going { what } => {
+                let waits =
+                    |outcome: &&mut Outcome| outcome.what == what && outcome.said == WAITING;
+                if let Some(outcome) = self.outcomes.iter_mut().find(waits) {
+                    outcome.said = GOING.to_owned();
+                    self.says(&mut effects);
+                }
             }
-            Input::Answered(Err(asked)) => {
-                self.troubles.load = Some(why(&asked));
-                self.said(now, &mut effects);
+            Input::Answered { what, answer } => {
+                self.answered(what, &answer, now, &mut effects);
             }
         }
         if back {
             self.load(now, &mut effects);
         }
         effects
+    }
+
+    /// The answer of a call, or why it has none. A person who waits to leave is let go once the
+    /// daemon took every call, and stays with one that it did not take.
+    fn answered(
+        &mut self,
+        what: String,
+        answer: &Result<(), Asked>,
+        now: Timestamp,
+        effects: &mut Vec<Effect>,
+    ) {
+        if let Some(at) = self.unanswered.iter().position(|call| *call == what) {
+            self.unanswered.remove(at);
+        }
+        let pending = |outcome: &Outcome| outcome.what == what && outcome.pends();
+        if let Some(at) = self.outcomes.iter().position(pending) {
+            self.outcomes.remove(at);
+        }
+        if self.leaving && answer.is_ok() {
+            self.note = self
+                .unanswered
+                .first()
+                .map(|call| Outcome::of(call, LEAVING, true));
+            if self.note.is_none() && !self.unseen() {
+                effects.push(Effect::Quit);
+                return;
+            }
+            self.says(effects);
+            return;
+        }
+        if core::mem::take(&mut self.leaving) {
+            self.note = None;
+        }
+        let said = match answer {
+            Ok(()) => TAKEN.to_owned(),
+            Err(Asked::Refused { title, .. }) => format!("Refused. {title}"),
+            Err(Asked::Broken(why)) => format!("{UNKNOWN} {why}"),
+            Err(asked) => format!("Not sent: {}.", why(asked)),
+        };
+        self.outcomes
+            .push(Outcome::of(&what, &said, answer.is_err()));
+        self.says(effects);
+        if answer.is_ok() {
+            self.stale.lists = true;
+            self.load(now, effects);
+        }
+    }
+
+    /// Whether some words of a call that the person has to see to wait for their turn.
+    fn unseen(&self) -> bool {
+        self.outcomes.iter().any(|outcome| outcome.bad)
+    }
+
+    /// The place of the words of a call that stand on the frame, where no note does.
+    fn first(&self) -> Option<usize> {
+        let bad = self.outcomes.iter().position(|outcome| outcome.bad);
+        bad.or_else(|| self.outcomes.len().checked_sub(1))
+    }
+
+    /// Says what the frame is to say of a key or of the calls now, and draws where that changed.
+    fn says(&mut self, effects: &mut Vec<Effect>) {
+        let first = self.first();
+        let call = first.and_then(|at| self.outcomes.get(at));
+        let ends = |(at, outcome): &(usize, &Outcome)| {
+            !outcome.pends() && (self.note.is_some() || Some(*at) != first)
+        };
+        let more = self.outcomes.iter().enumerate().filter(ends).count();
+        let outcome = (self.note.as_ref().or(call)).map(|outcome| Outcome {
+            more,
+            ..outcome.clone()
+        });
+        if outcome != self.outcome {
+            self.outcome = outcome;
+            self.stood = None;
+            draw(effects);
+        }
+    }
+
+    /// The frame that was asked for is on the screen since `now`, and holds `drawn` of it. A question
+    /// may be read from the first frame on that shows the whole of it, and from the next such frame
+    /// again after one that does not. What became of a call may be taken away by a key from the first
+    /// frame on that shows it.
+    pub fn drawn(&mut self, now: Timestamp, drawn: Drawn) {
+        self.rest = match self.rest {
+            Rest::NotAsked => Rest::NotAsked,
+            _ if !drawn.open => Rest::Undrawn,
+            Rest::Undrawn => Rest::Since(now),
+            since => since,
+        };
+        let stands = drawn.page && self.outcome.is_some() && !self.asks();
+        self.stood = stands.then(|| self.stood.unwrap_or(now));
+    }
+
+    /// The calls that got no answer yet, by their names. Of a cockpit that was left, the daemon may
+    /// have taken each of them.
+    pub fn unanswered(&self) -> &[String] {
+        &self.unanswered
+    }
+
+    /// Whether the panel that is open passes over a key that was read at `read`, since its question
+    /// was not shown for long enough. The rest begins again with a new frame after such a key. A key
+    /// that was read before the frame was drawn, and waited while it was, begins nothing again.
+    fn passes(&mut self, read: Timestamp, now: Timestamp, effects: &mut Vec<Effect>) -> bool {
+        let waited = match self.rest {
+            Rest::NotAsked => return false,
+            Rest::Undrawn => false,
+            Rest::Since(shown) => match read.since(shown) {
+                Some(rest) if rest.as_millis() >= SETTLE_MS => return false,
+                Some(_) => false,
+                // Read before the frame was drawn, or by a clock that was set back since.
+                None => now.since(shown).is_some(),
+            },
+        };
+        if !waited {
+            self.rest = Rest::Undrawn;
+            draw(effects);
+        }
+        true
     }
 
     /// What the cockpit does with the timers that are due at `now`, and with a wall clock set
@@ -408,26 +645,59 @@ impl Cockpit {
             page: self.page.as_ref(),
             view: &self.view,
             trouble: self.trouble.as_deref(),
+            // No answer covers an open question: it stands once the question is closed.
+            outcome: (self.outcome.as_ref()).filter(|_| !self.asks()),
             extensions,
         }
     }
 
+    /// Whether a panel of an extension is open.
+    fn asks(&self) -> bool {
+        matches!(self.view.overlay, Some(Overlay::Panel(_)))
+    }
+
     /// A key: the view says what it does. Before the first page only quitting does anything.
-    fn key(&mut self, key: Key, now: Timestamp, effects: &mut Vec<Effect>) {
-        let Some(page) = &self.page else {
+    fn key(&mut self, key: Key, read: Timestamp, now: Timestamp, effects: &mut Vec<Effect>) {
+        if self.page.is_none() {
             if keys::command(key, self.view.picking()) == Some(Command::Quit) {
                 effects.push(Effect::Quit);
             }
             return;
-        };
+        }
+        if !matches!(key, Key::Esc | Key::Ctrl('c')) && self.passes(read, now, effects) {
+            return;
+        }
+        let leaving = core::mem::take(&mut self.leaving);
+        // The words that stood on a frame before the key was read were read, and no others. A key of
+        // a clock that was set back since comes after the frame too.
+        let stood = self
+            .stood
+            .is_some_and(|stood| read.since(stood).is_some() || now.since(stood).is_none());
+        if stood
+            && self.note.take().is_none()
+            && let Some(at) = self.first()
+        {
+            self.outcomes.remove(at);
+        }
+        let Some(page) = &self.page else { return };
         let projects = self
             .loaded
             .as_ref()
             .map(|loaded| loaded.projects.as_slice())
             .unwrap_or_default();
-        match self.view.on_key(key, page, projects, crate::EXTENSIONS) {
+        let step = self.view.on_key(key, page, projects, self.extensions);
+        self.rest = match (&self.view.overlay, self.rest) {
+            (Some(Overlay::Panel(_)), Rest::NotAsked) => Rest::Undrawn,
+            (Some(Overlay::Panel(_)), rest) => rest,
+            _ => Rest::NotAsked,
+        };
+        match step {
             Step::Nothing => {}
             Step::Redraw => draw(effects),
+            Step::Settle => {
+                self.rest = Rest::Undrawn;
+                draw(effects);
+            }
             Step::Load(stale) => {
                 draw(effects);
                 merge(&mut self.stale, stale);
@@ -435,11 +705,24 @@ impl Cockpit {
             }
             Step::Narrow(set) => self.narrow(set, now, effects),
             Step::Ask(ask) => {
+                self.outcomes.push(Outcome::of(&ask.what, WAITING, false));
+                self.unanswered.push(ask.what.clone());
                 draw(effects);
                 effects.push(Effect::Ask(ask));
             }
+            Step::Say(said) => {
+                self.note = Some(Outcome::of("", &said, false));
+            }
+            Step::Quit if !leaving && (!self.unanswered.is_empty() || self.unseen()) => {
+                self.leaving = true;
+                let call = self.unanswered.first();
+                self.note = call.map(|call| Outcome::of(call, LEAVING, true));
+                // The view closed what was open, so what is said stands where that stood.
+                draw(effects);
+            }
             Step::Quit => effects.push(Effect::Quit),
         }
+        self.says(effects);
     }
 
     /// A new choice of projects.
@@ -665,6 +948,22 @@ fn after_ms(at: Timestamp, ms: u64) -> Timestamp {
         .unwrap_or(at)
 }
 
+/// What is said of a call of which nothing went to the daemon yet.
+pub const WAITING: &str = "It waits to be sent.";
+
+/// What is said of a call that goes to the daemon, until it is answered.
+pub const GOING: &str = "It is on its way to the daemon. No answer came yet.";
+
+/// What is said to a person who quits while a call has no answer.
+pub const LEAVING: &str = "No answer came yet. Hive leaves once the daemon took it. The same key once more leaves now, and what became of it is then not known.";
+
+/// What is said of a call that the daemon took.
+pub const TAKEN: &str = "The daemon took it.";
+
+/// The first words where a call got no answer that reads after the daemon may have read it: it may
+/// have taken it, so the cockpit never says that it failed or that it was not sent.
+pub const UNKNOWN: &str = "Not known, so look at it before you ask again: no answer came, and the daemon may have taken it all the same:";
+
 /// What the head says where the API gave no answer: short, since it stands beside the page.
 pub fn why(asked: &Asked) -> String {
     match asked {
@@ -704,7 +1003,7 @@ pub trait Doer {
 /// Runs the cockpit until it quits, or until every sender of `inputs` is gone: it waits on
 /// `inputs` until the next timer is due, or a minute at most ([`wait_for`]), hands the cockpit
 /// what came or asks it what is due, draws on `screen` and has `doer` do the rest. `clock` is
-/// read for the time and never waited on.
+/// read for the time and never waited on. A key reaches `extensions`, and the key line names theirs.
 pub fn drive(
     cockpit: &mut Cockpit,
     first: Vec<Effect>,
@@ -712,13 +1011,17 @@ pub fn drive(
     clock: &dyn Clock,
     screen: &mut dyn Screen,
     doer: &mut dyn Doer,
-    extensions: &[&dyn Extension],
+    extensions: &'static [&'static dyn Extension],
 ) -> io::Result<()> {
+    cockpit.extensions = extensions;
     let mut effects = first;
     loop {
         for effect in effects.drain(..) {
             match effect {
-                Effect::Draw => screen.draw(&cockpit.shown(extensions))?,
+                Effect::Draw => {
+                    let drawn = screen.draw(&cockpit.shown(extensions))?;
+                    cockpit.drawn(clock.now(), drawn);
+                }
                 Effect::Quit => return Ok(()),
                 other => doer.act(other),
             }
@@ -772,6 +1075,10 @@ mod tests {
     use hive_core::time::Duration;
 
     use super::*;
+    use crate::draw::{LOWEST, NARROWEST, TextScreen};
+    use crate::extend::{Panel, PanelStep, Reply};
+    use crate::view::Selected;
+    use crate::view::keys::Binding;
 
     /// The time of the first answers: a whole minute of the day of the seed log.
     fn start() -> Timestamp {
@@ -937,6 +1244,648 @@ mod tests {
         let more = cockpit.on(news_on(1, Frame::Retry), start());
         assert!(more.is_empty(), "a retry moves nothing: {more:?}");
         (cockpit, effects)
+    }
+
+    /// An extension whose `z` opens a question, which Enter answers and which any other key closes.
+    /// Its `w` says a sentence.
+    struct Asks;
+
+    /// The call of [`Asks`].
+    fn pause() -> Ask {
+        Ask {
+            what: "pause of reviewer, 01b8eec3".to_owned(),
+            method: "POST",
+            target: "/v1/sessions/s/interrupt".to_owned(),
+            body: Vec::new(),
+        }
+    }
+
+    impl Extension for Asks {
+        fn bindings(&self) -> &'static [Binding] {
+            &[]
+        }
+
+        fn on_key(&self, key: Key, _: Option<&Selected>, _: &Page) -> Option<Reply> {
+            match key {
+                Key::Char('z') => Some(Reply::Open(Box::new(Question(String::new())))),
+                Key::Char('w') => Some(Reply::Say("Choose a row first.".to_owned())),
+                _ => None,
+            }
+        }
+    }
+
+    /// The question of [`Asks`], with what was pasted into it.
+    struct Question(String);
+
+    impl Panel for Question {
+        fn title(&self) -> String {
+            format!("pause? {}", self.0)
+        }
+
+        fn lines(&self, _: u16) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn on_key(&mut self, key: Key) -> PanelStep {
+            match key {
+                Key::Enter => PanelStep::Ask(pause()),
+                Key::Char('w') => PanelStep::Settle,
+                _ => PanelStep::Close,
+            }
+        }
+
+        fn on_paste(&mut self, text: &str) {
+            self.0.push_str(text);
+        }
+    }
+
+    /// A key that is read at `at` and taken at once, and the frame that it asks for, drawn at once.
+    fn typed(cockpit: &mut Cockpit, key: Key, at: Timestamp) -> Vec<Effect> {
+        let effects = cockpit.on(Input::Key(key, at), at);
+        frame(cockpit, &effects, at, WHOLE);
+        effects
+    }
+
+    /// A frame that holds the page and all of what is open over it.
+    const WHOLE: Drawn = Drawn {
+        page: true,
+        open: true,
+    };
+
+    /// A frame of a window that is too small for the page.
+    const SMALL: Drawn = Drawn {
+        page: false,
+        open: false,
+    };
+
+    /// The frame that `effects` ask for, drawn at `at` as `drawn` says.
+    fn frame(cockpit: &mut Cockpit, effects: &[Effect], at: Timestamp, drawn: Drawn) {
+        if effects.contains(&Effect::Draw) {
+            cockpit.drawn(at, drawn);
+        }
+    }
+
+    /// The answer of a call that is named so, taken at `at`, and the frame that it asks for.
+    fn answers(
+        cockpit: &mut Cockpit,
+        what: &str,
+        answer: Result<(), Asked>,
+        at: Timestamp,
+    ) -> Vec<Effect> {
+        let what = what.to_owned();
+        let effects = cockpit.on(Input::Answered { what, answer }, at);
+        frame(cockpit, &effects, at, WHOLE);
+        effects
+    }
+
+    /// Two calls, `stop of a` and `stop of b`, of which neither is answered yet.
+    fn two_calls() -> Cockpit {
+        let mut cockpit = asking();
+        for what in ["stop of a", "stop of b"] {
+            cockpit.unanswered.push(what.to_owned());
+            cockpit.outcomes.push(Outcome::of(what, GOING, false));
+        }
+        cockpit.says(&mut Vec::new());
+        cockpit
+    }
+
+    #[test]
+    fn an_answer_takes_the_words_of_another_call_from_the_screen_only_after_a_key() {
+        let broken = || Err(Asked::Broken("the connection broke".to_owned()));
+        let unknown = format!("{UNKNOWN} the connection broke");
+        for bad_first in [true, false] {
+            let mut cockpit = two_calls();
+            let (a, b) = if bad_first {
+                (broken(), Ok(()))
+            } else {
+                (Ok(()), broken())
+            };
+            let (bad, good) = if bad_first {
+                ("stop of a", "stop of b")
+            } else {
+                ("stop of b", "stop of a")
+            };
+            answers(&mut cockpit, "stop of a", a, at(1_000));
+            answers(&mut cockpit, "stop of b", b, at(1_020));
+            // What the person has to see to stands first, and the frame counts the other.
+            assert_eq!(outcome(&cockpit), Some((bad, unknown.as_str(), true)));
+            assert_eq!(
+                cockpit.shown(&[]).outcome.map(|outcome| outcome.more),
+                Some(1)
+            );
+            typed(&mut cockpit, Key::Char('v'), at(2_000));
+            assert_eq!(outcome(&cockpit), Some((good, TAKEN, false)));
+            assert_eq!(
+                cockpit.shown(&[]).outcome.map(|outcome| outcome.more),
+                Some(0)
+            );
+            // A key that was read before these words stood there takes them not away.
+            cockpit.on(Input::Key(Key::Char('v'), at(1_990)), at(2_010));
+            assert_eq!(outcome(&cockpit), Some((good, TAKEN, false)));
+            typed(&mut cockpit, Key::Char('v'), at(3_000));
+            assert_eq!(outcome(&cockpit), None);
+        }
+        // Why a key did nothing stands before both, and takes neither away.
+        let mut cockpit = two_calls();
+        answers(&mut cockpit, "stop of a", broken(), at(1_000));
+        typed(&mut cockpit, Key::Char('v'), at(1_500));
+        answers(&mut cockpit, "stop of b", broken(), at(2_000));
+        cockpit.note = Some(Outcome::of("", "Choose a row first.", false));
+        cockpit.says(&mut Vec::new());
+        cockpit.drawn(at(2_100), WHOLE);
+        assert_eq!(
+            cockpit.shown(&[]).outcome.map(|outcome| outcome.more),
+            Some(1)
+        );
+        typed(&mut cockpit, Key::Char('v'), at(3_000));
+        assert_eq!(
+            outcome(&cockpit),
+            Some(("stop of b", unknown.as_str(), true))
+        );
+    }
+
+    #[test]
+    fn an_answer_that_comes_while_a_question_is_open_waits_behind_it() {
+        let mut cockpit = asking();
+        cockpit.unanswered.push("stop of a".to_owned());
+        typed(&mut cockpit, Key::Char('z'), at(0));
+        answers(&mut cockpit, "stop of a", Err(Asked::NoDaemon), at(900));
+        assert_eq!(outcome(&cockpit), None, "nothing covers the question");
+        // The key that answers the question takes no words away that were not on the screen.
+        assert!(asks(&typed(&mut cockpit, Key::Enter, at(1_000))));
+        let said = "Not sent: no daemon runs in this home.";
+        assert_eq!(outcome(&cockpit), Some(("stop of a", said, true)));
+    }
+
+    #[test]
+    fn a_quit_names_the_call_that_has_no_answer_and_leaves_no_words_unseen() {
+        let mut cockpit = two_calls();
+        typed(&mut cockpit, Key::Char('q'), at(1_000));
+        assert_eq!(outcome(&cockpit), Some(("stop of a", LEAVING, true)));
+        assert_eq!(
+            answers(&mut cockpit, "stop of a", Ok(()), at(1_100)),
+            [Effect::Draw]
+        );
+        assert_eq!(
+            outcome(&cockpit),
+            Some(("stop of b", LEAVING, true)),
+            "and not of the one that was taken"
+        );
+        assert!(answers(&mut cockpit, "stop of b", Ok(()), at(1_200)).contains(&Effect::Quit));
+
+        // The answer to the later call leaves the earlier one without one.
+        let mut cockpit = two_calls();
+        answers(&mut cockpit, "stop of b", Ok(()), at(1_000));
+        assert_eq!(cockpit.unanswered(), ["stop of a"]);
+
+        // Two calls that failed: the first quit takes away the one that stood, and shows the other.
+        let mut cockpit = two_calls();
+        for what in ["stop of a", "stop of b"] {
+            answers(&mut cockpit, what, Err(Asked::NoDaemon), at(1_000));
+        }
+        assert_eq!(
+            typed(&mut cockpit, Key::Char('q'), at(2_000)),
+            [Effect::Draw]
+        );
+        assert_eq!(outcome(&cockpit).map(|(what, ..)| what), Some("stop of b"));
+        assert!(typed(&mut cockpit, Key::Char('q'), at(3_000)).contains(&Effect::Quit));
+
+        // A quit from a question says so in the place of the question.
+        let mut cockpit = two_calls();
+        typed(&mut cockpit, Key::Char('z'), at(1_000));
+        assert_eq!(
+            typed(&mut cockpit, Key::Ctrl('c'), at(1_100)),
+            [Effect::Draw]
+        );
+        assert_eq!(outcome(&cockpit), Some(("stop of a", LEAVING, true)));
+        assert!(typed(&mut cockpit, Key::Ctrl('c'), at(1_200)).contains(&Effect::Quit));
+
+        // So do words that waited behind the question.
+        let mut cockpit = asking();
+        cockpit.unanswered.push("stop of a".to_owned());
+        typed(&mut cockpit, Key::Char('z'), at(0));
+        answers(&mut cockpit, "stop of a", Err(Asked::NoDaemon), at(900));
+        assert_eq!(
+            typed(&mut cockpit, Key::Ctrl('c'), at(1_000)),
+            [Effect::Draw]
+        );
+        assert_eq!(outcome(&cockpit).map(|(what, ..)| what), Some("stop of a"));
+        assert!(typed(&mut cockpit, Key::Ctrl('c'), at(2_000)).contains(&Effect::Quit));
+    }
+
+    #[test]
+    fn a_window_too_small_for_the_page_shows_no_question_and_takes_no_answer_to_it() {
+        let size = |width, height| Input::Resize { width, height };
+        let mut cockpit = asking();
+        cockpit.on(Input::Key(Key::Char('z'), at(0)), at(0));
+        cockpit.drawn(at(0), SMALL);
+        let effects = cockpit.on(Input::Key(Key::Enter, at(9_000)), at(9_000));
+        assert!(!asks(&effects), "the question is on no frame");
+        cockpit.drawn(at(9_000), SMALL);
+        // It is read from the first frame that holds it, and again from that of each new size.
+        for from in [10_000, 20_000] {
+            cockpit.on(size(80, 20), at(from));
+            cockpit.drawn(at(from), WHOLE);
+            let effects = cockpit.on(Input::Key(Key::Enter, at(from + 400)), at(from + 400));
+            assert!(!asks(&effects), "{from}");
+            cockpit.drawn(at(from + 400), WHOLE);
+        }
+        assert!(asks(&typed(&mut cockpit, Key::Enter, at(30_000))));
+
+        // Nor does a key there take away words that no frame showed.
+        let mut cockpit = two_calls();
+        let failed = Input::Answered {
+            what: "stop of a".to_owned(),
+            answer: Err(Asked::NoDaemon),
+        };
+        cockpit.on(failed, at(1_000));
+        cockpit.drawn(at(1_000), SMALL);
+        cockpit.on(Input::Key(Key::Char('v'), at(2_000)), at(2_000));
+        assert_eq!(outcome(&cockpit).map(|(what, ..)| what), Some("stop of a"));
+        // Nor one that was read before the frame that shows them was drawn, and waited meanwhile.
+        cockpit.drawn(at(5_000), WHOLE);
+        cockpit.on(Input::Key(Key::Char('v'), at(4_999)), at(5_001));
+        assert_eq!(outcome(&cockpit).map(|(what, ..)| what), Some("stop of a"));
+        cockpit.on(Input::Key(Key::Char('v'), at(5_002)), at(5_002));
+        assert_ne!(outcome(&cockpit).map(|(what, ..)| what), Some("stop of a"));
+    }
+
+    #[test]
+    fn a_question_of_which_a_line_was_left_out_begins_its_rest_with_the_frame_that_shows_it_all() {
+        let part = Drawn {
+            page: true,
+            open: false,
+        };
+        let mut cockpit = asking();
+        typed(&mut cockpit, Key::Char('z'), at(0));
+        // It stood whole for a while, and then a line found no room.
+        cockpit.drawn(at(300), part);
+        let read = |cockpit: &mut Cockpit, ms| cockpit.on(Input::Key(Key::Enter, at(ms)), at(ms));
+        assert!(!asks(&read(&mut cockpit, 2_000)));
+        cockpit.drawn(at(2_000), part);
+        cockpit.drawn(at(3_000), WHOLE);
+        assert!(!asks(&read(&mut cockpit, 3_000 + SETTLE_MS - 1)));
+        cockpit.drawn(at(4_000), WHOLE);
+        // A frame that shows it whole again begins nothing anew.
+        cockpit.drawn(at(4_100), WHOLE);
+        assert!(asks(&read(&mut cockpit, 4_000 + SETTLE_MS)));
+    }
+
+    #[test]
+    fn a_call_that_goes_out_changes_the_words_of_no_other_call_of_its_name() {
+        let mut cockpit = asking();
+        let going = || Input::Going {
+            what: "stop of a".to_owned(),
+        };
+        for (said, bad) in [("Refused. No", true), (WAITING, false)] {
+            cockpit.outcomes.push(Outcome::of("stop of a", said, bad));
+        }
+        cockpit.on(going(), at(0));
+        let said: Vec<&str> = (cockpit.outcomes.iter())
+            .map(|outcome| outcome.said.as_str())
+            .collect();
+        assert_eq!(said, ["Refused. No", GOING]);
+    }
+
+    /// Whether some of the effects is a call of the API.
+    fn asks(effects: &[Effect]) -> bool {
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Ask(_)))
+    }
+
+    /// [`opened`], with [`Asks`] as its one extension.
+    fn asking() -> Cockpit {
+        let (mut cockpit, _) = opened();
+        cockpit.extensions = &[&Asks];
+        cockpit
+    }
+
+    /// What the frame says of the last call: its name, its words, and whether it is bad.
+    fn outcome(cockpit: &Cockpit) -> Option<(&str, &str, bool)> {
+        cockpit
+            .shown(&[])
+            .outcome
+            .map(|outcome| (outcome.what.as_str(), outcome.said.as_str(), outcome.bad))
+    }
+
+    #[test]
+    fn neither_a_paste_that_comes_as_keys_nor_a_typed_word_answers_what_its_letter_opened() {
+        // A word typed with 200 ms between its letters, its Enter right after the `z`.
+        let mut cockpit = asking();
+        for (after, key) in [Key::Char('z'), Key::Enter, Key::Enter]
+            .into_iter()
+            .enumerate()
+        {
+            let effects = typed(&mut cockpit, key, after_ms(start(), 200 * after as u64));
+            assert!(
+                !effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::Ask(_))),
+                "the word asks nothing: {effects:?}"
+            );
+        }
+
+        let mut cockpit = asking();
+        let at = start();
+        // Each letter a millisecond after the one before, as a console of Windows gives a paste.
+        for (after, key) in [Key::Char('z'), Key::Enter, Key::Char('n'), Key::Enter]
+            .into_iter()
+            .enumerate()
+        {
+            let effects = typed(&mut cockpit, key, after_ms(at, after as u64));
+            assert!(
+                !effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::Ask(_))),
+                "the paste asks nothing: {effects:?}"
+            );
+        }
+        assert!(matches!(cockpit.view.overlay, Some(Overlay::Panel(_))));
+        // The last letter came at 3, and a key short of the wait after it starts the wait again.
+        let again = 3 + SETTLE_MS - 1;
+        typed(&mut cockpit, Key::Enter, after_ms(at, again));
+        typed(&mut cockpit, Key::Enter, after_ms(at, again + 1));
+        assert!(matches!(cockpit.view.overlay, Some(Overlay::Panel(_))));
+        // The person read the question, and answers it.
+        let answered = after_ms(at, again + 1 + SETTLE_MS);
+        let effects = typed(&mut cockpit, Key::Enter, answered);
+        assert!(effects.contains(&Effect::Ask(pause())), "{effects:?}");
+        assert!(cockpit.view.overlay.is_none());
+
+        // A panel that asks another question waits for the keys to rest again.
+        let asked = after_ms(at, 20_000);
+        typed(&mut cockpit, Key::Char('z'), asked);
+        let asked = after_ms(asked, 1_000);
+        typed(&mut cockpit, Key::Char('w'), asked);
+        let effects = typed(&mut cockpit, Key::Enter, after_ms(asked, 1));
+        assert_eq!(effects, [Effect::Draw], "the rest of a paste");
+        let effects = typed(&mut cockpit, Key::Enter, after_ms(asked, 1 + SETTLE_MS));
+        assert!(effects.contains(&Effect::Ask(pause())), "{effects:?}");
+
+        // Esc and Ctrl+C leave at once.
+        let mut cockpit = asking();
+        let later = after_ms(at, 30_000);
+        typed(&mut cockpit, Key::Char('z'), later);
+        typed(&mut cockpit, Key::Esc, later);
+        assert!(cockpit.view.overlay.is_none());
+        typed(&mut cockpit, Key::Char('z'), later);
+        assert_eq!(typed(&mut cockpit, Key::Ctrl('c'), later), [Effect::Quit]);
+    }
+
+    /// A screen of this size that takes this long for a frame, by the clock of the cockpit.
+    struct Slow {
+        clock: SimulatedClock,
+        takes: u64,
+        size: (u16, u16),
+    }
+
+    impl Screen for Slow {
+        fn size(&mut self) -> io::Result<(u16, u16)> {
+            Ok(self.size)
+        }
+
+        fn draw(&mut self, shown: &Shown<'_>) -> io::Result<Drawn> {
+            self.clock
+                .advance(Duration::from_millis(self.takes).expect("a span"));
+            TextScreen::new(self.size.0, self.size.1).draw(shown)
+        }
+    }
+
+    /// What [`drive`] asked to be done.
+    #[derive(Default)]
+    struct Done(Vec<Effect>);
+
+    impl Doer for Done {
+        fn act(&mut self, effect: Effect) {
+            self.0.push(effect);
+        }
+    }
+
+    /// Whether the keys that were read at these times ask something, on a screen of this size that takes
+    /// so long for a frame. They wait while the frame of the question is drawn.
+    fn asks_on(size: (u16, u16), takes: u64, keys: &[(Key, u64)]) -> bool {
+        let mut cockpit = asking();
+        let clock = SimulatedClock::new(start());
+        let (post, inputs) = inputs::channel();
+        for (key, read) in keys {
+            post.send(Input::Key(*key, at(*read))).expect("taken");
+        }
+        drop(post);
+        let mut screen = Slow {
+            clock: clock.clone(),
+            takes,
+            size,
+        };
+        let mut done = Done::default();
+        drive(
+            &mut cockpit,
+            Vec::new(),
+            &inputs,
+            &clock,
+            &mut screen,
+            &mut done,
+            &[&Asks],
+        )
+        .expect("the cockpit runs");
+        asks(&done.0)
+    }
+
+    #[test]
+    fn only_a_screen_that_holds_the_page_shows_a_question() {
+        let keys = [(Key::Char('z'), 0), (Key::Enter, 9_000)];
+        assert!(asks_on((NARROWEST, LOWEST), 1, &keys));
+        assert!(!asks_on((NARROWEST - 1, LOWEST), 1, &keys));
+        assert!(!asks_on((NARROWEST, LOWEST - 1), 1, &keys));
+    }
+
+    #[test]
+    fn a_frame_that_takes_long_makes_no_early_key_a_late_one() {
+        let ends = |takes, keys: &[(Key, u64)]| asks_on((80, 24), takes, keys);
+        let (z, enter) = (Key::Char('z'), Key::Enter);
+        for takes in [0, 1, 600, 5_000] {
+            assert!(!ends(takes, &[(z, 0), (enter, 1)]), "{takes} ms a frame");
+            // Read while the frame was drawn, or right after it.
+            assert!(!ends(takes, &[(z, 0), (enter, takes)]), "{takes} ms");
+            assert!(
+                !ends(takes, &[(z, 0), (enter, takes + SETTLE_MS - 1)]),
+                "{takes} ms"
+            );
+            assert!(
+                ends(takes, &[(z, 0), (enter, takes + SETTLE_MS)]),
+                "{takes} ms a frame: the question was read"
+            );
+        }
+    }
+
+    #[test]
+    fn a_clock_that_is_set_back_does_not_end_the_wait_of_a_question() {
+        for back in [1, 400, 3_600_000] {
+            let mut cockpit = asking();
+            let shown = at(3_700_000);
+            typed(&mut cockpit, Key::Char('z'), shown);
+            let earlier = at(3_700_000 - back);
+            let effects = typed(&mut cockpit, Key::Enter, earlier);
+            assert!(!asks(&effects), "{back} ms back");
+            // The wait counts from the frame after that key, by the clock as it stands now.
+            let effects = typed(&mut cockpit, Key::Enter, after_ms(earlier, SETTLE_MS - 1));
+            assert!(!asks(&effects), "{back} ms back");
+            let read = after_ms(earlier, 2 * SETTLE_MS - 1);
+            assert!(asks(&typed(&mut cockpit, Key::Enter, read)), "{back} ms");
+        }
+    }
+
+    #[test]
+    fn a_question_that_is_on_no_frame_yet_takes_no_key() {
+        let mut cockpit = asking();
+        cockpit.on(Input::Key(Key::Char('z'), at(0)), at(0));
+        let effects = cockpit.on(Input::Key(Key::Enter, at(9_000)), at(9_000));
+        assert_eq!(effects, [Effect::Draw]);
+    }
+
+    #[test]
+    fn a_call_is_said_to_wait_until_it_goes_and_then_to_be_on_its_way() {
+        let what = "pause of reviewer, 01b8eec3";
+        let going = || Input::Going {
+            what: what.to_owned(),
+        };
+        let mut cockpit = asking();
+        typed(&mut cockpit, Key::Char('z'), at(0));
+        typed(&mut cockpit, Key::Enter, at(1_000));
+        assert_eq!(outcome(&cockpit), Some((what, WAITING, false)));
+        assert_eq!(cockpit.on(going(), at(1_010)), [Effect::Draw]);
+        assert_eq!(outcome(&cockpit), Some((what, GOING, false)));
+        cockpit.drawn(at(1_010), WHOLE);
+        // A key took the words away: that the call goes brings none back, and its answer does.
+        typed(&mut cockpit, Key::Char('v'), at(1_020));
+        assert_eq!(cockpit.on(going(), at(1_030)), []);
+        assert_eq!(outcome(&cockpit), None);
+    }
+
+    #[test]
+    fn a_person_who_quits_before_a_call_is_answered_is_told_and_leaves_once_it_was_taken() {
+        let what = "pause of reviewer, 01b8eec3";
+        let answered = |answer| Input::Answered {
+            what: what.to_owned(),
+            answer,
+        };
+        let quits = || {
+            let mut cockpit = asking();
+            typed(&mut cockpit, Key::Char('z'), at(0));
+            typed(&mut cockpit, Key::Enter, at(1_000));
+            let effects = typed(&mut cockpit, Key::Char('q'), at(1_100));
+            assert_eq!(effects, [Effect::Draw], "it does not leave in silence");
+            assert_eq!(outcome(&cockpit), Some((what, LEAVING, true)));
+            cockpit
+        };
+        // The daemon took it: the cockpit leaves.
+        let mut cockpit = quits();
+        assert_eq!(cockpit.on(answered(Ok(())), at(1_200)), [Effect::Quit]);
+        assert!(cockpit.unanswered().is_empty());
+        // The daemon did not: the person stays, and reads why.
+        let mut cockpit = quits();
+        let refused = Asked::Refused {
+            status: 422,
+            title: "No.".to_owned(),
+        };
+        let effects = cockpit.on(answered(Err(refused)), at(1_200));
+        assert_eq!(effects, [Effect::Draw]);
+        cockpit.drawn(at(1_200), WHOLE);
+        assert_eq!(outcome(&cockpit), Some((what, "Refused. No.", true)));
+        let effects = typed(&mut cockpit, Key::Char('q'), at(1_300));
+        assert!(effects.contains(&Effect::Quit), "nothing waits any more");
+        // The second quit leaves at once, and the binary is told which call had no answer.
+        for key in [Key::Char('q'), Key::Ctrl('c')] {
+            let mut cockpit = quits();
+            let effects = typed(&mut cockpit, key, at(1_200));
+            assert!(effects.contains(&Effect::Quit));
+            assert_eq!(cockpit.unanswered(), [what]);
+        }
+        // Another key stays, and the next quit tells it again.
+        let mut cockpit = quits();
+        typed(&mut cockpit, Key::Char('v'), at(1_200));
+        let effects = typed(&mut cockpit, Key::Char('q'), at(1_300));
+        assert_eq!(effects, [Effect::Draw]);
+        assert_eq!(outcome(&cockpit), Some((what, LEAVING, true)));
+    }
+
+    #[test]
+    fn a_paste_is_no_key_and_reaches_an_open_panel_as_text() {
+        let mut cockpit = asking();
+        // On the page a paste does nothing: its `q` does not quit and its `z` opens nothing.
+        let effects = cockpit.on(Input::Paste("qz\r".to_owned()), start());
+        assert_eq!(effects, []);
+        assert!(cockpit.view.overlay.is_none());
+        typed(&mut cockpit, Key::Char('z'), start());
+        let effects = cockpit.on(Input::Paste("y\r".to_owned()), after_ms(start(), 5_000));
+        assert_eq!(effects, [Effect::Draw]);
+        let Some(Overlay::Panel(panel)) = &cockpit.view.overlay else {
+            panic!("a paste closes no question");
+        };
+        assert_eq!(panel.title(), "pause? y\r");
+    }
+
+    #[test]
+    fn what_became_of_a_call_stands_until_the_next_key_whatever_loads_meanwhile() {
+        let title = "The setting steer of the installation is off.";
+        let refused = || Asked::Refused {
+            status: 422,
+            title: title.to_owned(),
+        };
+        let broken = || Asked::Broken("the connection broke".to_owned());
+        let unknown = format!("{UNKNOWN} the connection broke");
+        let what = "pause of reviewer, 01b8eec3";
+        for (answer, said, bad) in [
+            (Ok(()), TAKEN.to_owned(), false),
+            (Err(refused()), format!("Refused. {title}"), true),
+            (Err(broken()), unknown, true),
+            (
+                Err(Asked::NoDaemon),
+                "Not sent: no daemon runs in this home.".to_owned(),
+                true,
+            ),
+        ] {
+            let mut cockpit = asking();
+            let at = start();
+            typed(&mut cockpit, Key::Char('z'), at);
+            typed(&mut cockpit, Key::Enter, after_ms(at, 1_000));
+            assert_eq!(outcome(&cockpit), Some((what, WAITING, false)));
+            let trouble = cockpit.shown(&[]).trouble.map(str::to_owned);
+            cockpit.on(
+                Input::Answered {
+                    what: what.to_owned(),
+                    answer,
+                },
+                after_ms(at, 1_040),
+            );
+            assert_eq!(outcome(&cockpit), Some((what, said.as_str(), bad)));
+            assert_eq!(
+                cockpit.shown(&[]).trouble.map(str::to_owned),
+                trouble,
+                "the head is of the loads"
+            );
+            // A load, a load that fails, and a minute: it stands.
+            let answers = Box::new(Ok(loaded(2, after_ms(at, 1_080))));
+            cockpit.on(Input::Loaded(answers), after_ms(at, 1_080));
+            cockpit.on(Input::Loaded(Box::new(Err(broken()))), after_ms(at, 2_000));
+            cockpit.due(after_ms(at, 70_000));
+            cockpit.drawn(after_ms(at, 70_000), WHOLE);
+            assert_eq!(outcome(&cockpit), Some((what, said.as_str(), bad)));
+            // The next key takes it away, whatever else it does.
+            let effects = typed(&mut cockpit, Key::Char('v'), after_ms(at, 80_000));
+            assert_eq!(outcome(&cockpit), None);
+            assert!(effects.contains(&Effect::Draw), "{effects:?}");
+        }
+    }
+
+    #[test]
+    fn a_key_that_does_nothing_says_why_until_the_next_key() {
+        let mut cockpit = asking();
+        let effects = typed(&mut cockpit, Key::Char('w'), start());
+        assert_eq!(effects, [Effect::Draw]);
+        assert_eq!(outcome(&cockpit), Some(("", "Choose a row first.", false)));
+        typed(&mut cockpit, Key::Char('v'), start());
+        assert_eq!(outcome(&cockpit), None);
     }
 
     #[test]
@@ -1463,7 +2412,7 @@ mod tests {
         let mut cockpit = loaded_again();
         let latest = at(10_100);
         let effects = cockpit.on(
-            Input::Key(Key::Char('k')),
+            Input::Key(Key::Char('k'), latest),
             "2026-12-06T09:59:10.100Z".parse().expect("a time"),
         );
         assert!(
@@ -1471,7 +2420,7 @@ mod tests {
             "a minute before {latest}: {effects:?}"
         );
         let effects = cockpit.on(
-            Input::Key(Key::Char('j')),
+            Input::Key(Key::Char('j'), latest),
             "2026-12-06T09:59:10.099Z".parse().expect("a time"),
         );
         assert_eq!(
@@ -1529,7 +2478,12 @@ mod tests {
     #[test]
     fn a_wall_clock_set_back_while_an_input_comes_every_half_minute_leaves_the_page_right_within_a_minute()
      {
-        let key = |n: u32| Input::Key(Key::Char(if n.is_multiple_of(2) { 'j' } else { 'k' }));
+        let key = |n: u32| {
+            Input::Key(
+                Key::Char(if n.is_multiple_of(2) { 'j' } else { 'k' }),
+                start(),
+            )
+        };
         let news = |n: u32| news_on(1, event(n).0);
         for back in ["2026-12-06T09:00:30.000Z", "2026-12-05T10:00:30.000Z"] {
             let back: Timestamp = back.parse().expect("a time");
@@ -1900,7 +2854,7 @@ mod tests {
         };
         let first = made(&cockpit, &mut narrow);
         assert!(first > 0, "the first frame cuts the columns of its page");
-        cockpit.on(Input::Key(Key::Char('j')), at);
+        typed(&mut cockpit, Key::Char('j'), at);
         assert_eq!(
             made(&cockpit, &mut narrow),
             first,

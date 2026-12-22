@@ -123,9 +123,10 @@ fn a_frame_of_forty_cards_is_drawn_within_its_budget() {
                 page: Some(&page),
                 view: &view,
                 trouble: None,
+                outcome: None,
                 extensions: &[],
             };
-            let frame = screen.draw(&shown).map(|()| screen.last().to_owned());
+            let frame = screen.draw(&shown).map(|_| screen.last().to_owned());
             if done.send((cards, frame)).is_err() {
                 return;
             }
@@ -199,7 +200,7 @@ fn a_frame_of_a_thousand_cards_with_long_shared_names_is_drawn_within_the_live_f
         for step in gone {
             match step {
                 Step::First => cockpit.on(Input::Loaded(Box::new(Ok(loaded.clone()))), at),
-                Step::Key => cockpit.on(Input::Key(Key::Char('j')), at),
+                Step::Key => cockpit.on(Input::Key(Key::Char('j'), at), at),
                 Step::Live(minutes) => {
                     let mut answers = loaded.clone();
                     answers.at = later(minutes);
@@ -209,7 +210,7 @@ fn a_frame_of_a_thousand_cards_with_long_shared_names_is_drawn_within_the_live_f
             };
             let frame = screen
                 .draw(&cockpit.shown(&[]))
-                .map(|()| screen.last().to_owned());
+                .map(|_| screen.last().to_owned());
             let page = cockpit.page().map(|page| {
                 let cards: usize = page.runs.iter().map(|run| run.cards.len()).sum();
                 (cards, page.cuts.made())

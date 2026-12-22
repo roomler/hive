@@ -28,6 +28,7 @@ use ratatui::layout::Rect;
 
 use colour::Depth;
 
+use crate::cockpit::Outcome;
 use crate::extend::Extension;
 use crate::page::Page;
 use crate::view::View;
@@ -47,6 +48,8 @@ pub struct Shown<'a> {
     /// What is wrong, where the daemon gave no answer: the head says it, and the page keeps its
     /// last figures.
     pub trouble: Option<&'a str>,
+    /// What became of the last call of an extension, until the next key.
+    pub outcome: Option<&'a Outcome>,
     /// The extensions, whose keys the key line adds.
     pub extensions: &'a [&'a dyn Extension],
 }
@@ -56,16 +59,30 @@ pub trait Screen {
     /// Its size, in columns and rows.
     fn size(&mut self) -> io::Result<(u16, u16)>;
 
-    /// Draws a frame, writing only what changed since the last.
-    fn draw(&mut self, shown: &Shown<'_>) -> io::Result<()>;
+    /// Draws a frame, writing only what changed since the last, and says what of it is on the screen.
+    fn draw(&mut self, shown: &Shown<'_>) -> io::Result<Drawn>;
+}
+
+/// What a frame holds of what it was asked to show.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Drawn {
+    /// Whether the screen is large enough for the page, so that it holds what became of a call.
+    pub page: bool,
+    /// Whether every line of what is open over the page stands on it whole.
+    pub open: bool,
 }
 
 /// The frame at this size as text: one line for each row, with its end trimmed, each ending with
 /// LF. This is what a snapshot holds.
 pub fn text(shown: &Shown<'_>, width: u16, height: u16) -> String {
+    text_drawn(shown, width, height).0
+}
+
+/// The frame as [`text`] gives it, and what it holds.
+fn text_drawn(shown: &Shown<'_>, width: u16, height: u16) -> (String, Drawn) {
     let area = Rect::new(0, 0, width, height);
     let mut buffer = Buffer::empty(area);
-    cells(&mut buffer, shown, Depth::Plain);
+    let drawn = cells(&mut buffer, shown, Depth::Plain);
     let mut text = String::new();
     for y in 0..height {
         let mut line = String::new();
@@ -80,7 +97,7 @@ pub fn text(shown: &Shown<'_>, width: u16, height: u16) -> String {
         text.push_str(line.trim_end());
         text.push('\n');
     }
-    text
+    (text, drawn)
 }
 
 /// Draws a frame in the sixteen colours: the drawing of the cockpit, on any ratatui backend.
@@ -88,14 +105,14 @@ pub fn frame(frame: &mut ratatui::Frame<'_>, shown: &Shown<'_>) {
     frame_in(frame, shown, Depth::Sixteen);
 }
 
-/// Draws a frame at a depth of colour.
-pub fn frame_in(frame: &mut ratatui::Frame<'_>, shown: &Shown<'_>, depth: Depth) {
-    cells(frame.buffer_mut(), shown, depth);
+/// Draws a frame at a depth of colour, and says what it holds.
+pub fn frame_in(frame: &mut ratatui::Frame<'_>, shown: &Shown<'_>, depth: Depth) -> Drawn {
+    cells(frame.buffer_mut(), shown, depth)
 }
 
-/// Draws what is shown into the cells of a buffer, from its top left corner.
-pub fn cells(buffer: &mut Buffer, shown: &Shown<'_>, depth: Depth) {
-    panels::draw(buffer, shown, depth);
+/// Draws what is shown into the cells of a buffer, from its top left corner, and says what they hold.
+pub fn cells(buffer: &mut Buffer, shown: &Shown<'_>, depth: Depth) -> Drawn {
+    panels::draw(buffer, shown, depth)
 }
 
 /// A screen of text, for the tests: it keeps the last frame drawn on it.
@@ -134,10 +151,11 @@ impl Screen for TextScreen {
         Ok((self.width, self.height))
     }
 
-    fn draw(&mut self, shown: &Shown<'_>) -> io::Result<()> {
-        self.last = text(shown, self.width, self.height);
+    fn draw(&mut self, shown: &Shown<'_>) -> io::Result<Drawn> {
+        let (last, drawn) = text_drawn(shown, self.width, self.height);
+        self.last = last;
         self.frames += 1;
-        Ok(())
+        Ok(drawn)
     }
 }
 
@@ -162,6 +180,7 @@ pub(crate) mod tests {
             page: Some(&page),
             view: &view,
             trouble: None,
+            outcome: None,
             extensions: &[],
         };
         text(&shown, width, height)
@@ -198,6 +217,7 @@ pub(crate) mod tests {
             page: Some(&page),
             view: &view,
             trouble: None,
+            outcome: None,
             extensions: &[],
         };
         let mut wide = TextScreen::new(120, 30);
@@ -241,6 +261,7 @@ pub(crate) mod tests {
             page: Some(&page),
             view: &view,
             trouble: None,
+            outcome: None,
             extensions: &[],
         };
         let coloured = |depth: Depth| {
@@ -268,6 +289,7 @@ pub(crate) mod tests {
             page: Some(&page),
             view: &view,
             trouble: None,
+            outcome: None,
             extensions: &[],
         };
         let (width, height) = (200, 30);

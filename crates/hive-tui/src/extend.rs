@@ -7,6 +7,14 @@
 //! takes keys until it closes or asks. The cockpit makes the call through the client of the
 //! binary, and loads again when it is answered. A panel draws as lines of text, so an extension
 //! needs no type of the library that draws.
+//!
+//! A key acts on what the person marked and on nothing else. The row that an extension is given is
+//! the one under the mark, which stays with its item while the page changes, and none where the
+//! item left ([`crate::view::View::keep`]): the extension then says that a row is to be chosen
+//! ([`Reply::Say`]). A panel takes no key until the keys rest for a moment after it opened
+//! ([`crate::cockpit::SETTLE_MS`]), and a paste reaches it as text alone ([`Panel::on_paste`]), so
+//! neither the rest of a paste nor a key pressed too often answers its question. What became of a
+//! call stands on the screen under the words that name it ([`Ask::what`]), until the next key.
 
 use crate::page::Page;
 use crate::view::Selected;
@@ -27,6 +35,8 @@ pub enum Reply {
     Ask(Ask),
     /// It opens a panel over the page.
     Open(Box<dyn Panel>),
+    /// It does nothing, and says why in a sentence, as that a row is to be chosen first.
+    Say(String),
 }
 
 /// A panel of an extension over the page, as a question with its options, or the exact command
@@ -35,26 +45,41 @@ pub trait Panel: Send {
     /// The title of its frame.
     fn title(&self) -> String;
 
-    /// Its lines at this width. A line longer than the width is cut.
+    /// Its lines at this width. A line longer than the width is cut, and lines that find no room are
+    /// left out and counted. A panel takes no key but Esc and Ctrl+C while a line of it is cut or
+    /// left out, so it wraps what may be long.
     fn lines(&self, width: u16) -> Vec<String>;
 
     /// What a key does. Esc closes every panel before it reaches this.
     fn on_key(&mut self, key: Key) -> PanelStep;
+
+    /// Takes a pasted text, where the panel has a field that the person types into. A paste is no
+    /// key: it neither answers nor closes a panel, and a panel with no such field passes it over.
+    fn on_paste(&mut self, text: &str) {
+        let _ = text;
+    }
 }
 
 /// What a key does in a panel.
 pub enum PanelStep {
     /// The panel stays, and is drawn again.
     Stay,
+    /// The panel stays with another question, and takes no key until the keys rest, as after it
+    /// opened: what a paste holds after the key that asked it does not answer it.
+    Settle,
     /// The panel closes.
     Close,
     /// The panel closes, and the cockpit calls the API.
     Ask(Ask),
 }
 
-/// A call of the API that an extension asks for: its method, its target, and its body.
+/// A call of the API that an extension asks for: what it does, its method, its target, and its
+/// body.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Ask {
+    /// What it does and to what, in a few words, such as `pause of reviewer, 01b8eec3`. What became
+    /// of the call is said under them.
+    pub what: String,
     /// The method: `POST`, `PUT`, `PATCH` or `DELETE`.
     pub method: &'static str,
     /// The path with its query.
@@ -79,6 +104,7 @@ mod tests {
     /// A call that stops the run of the selected row.
     fn stop(run: &str) -> Ask {
         Ask {
+            what: "stop of the run".to_owned(),
             method: "POST",
             target: format!("/v1/runs/{run}/stop"),
             body: b"{}".to_vec(),
@@ -117,6 +143,7 @@ mod tests {
 
         fn on_key(&self, key: Key, _: Option<&Selected>, _: &Page) -> Option<Reply> {
             Some(Reply::Ask(Ask {
+                what: "greedy".to_owned(),
                 method: "POST",
                 target: format!("/v1/greedy/{key:?}"),
                 body: Vec::new(),
@@ -124,7 +151,7 @@ mod tests {
         }
     }
 
-    /// A panel that asks on `1`, and stays on every other key.
+    /// A panel that asks on `1`, and stays on every other key. It keeps what was pasted.
     struct Question;
 
     impl Panel for Question {

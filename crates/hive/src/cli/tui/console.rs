@@ -40,6 +40,19 @@ pub(super) fn open() -> Option<io::Result<()>> {
     None
 }
 
+/// Puts an event into the input of the console that says its size again, which wakes the thread that
+/// reads the keys and stands for nothing that the person did.
+#[cfg(windows)]
+pub(super) fn wake() -> io::Result<()> {
+    windows::size_again()
+}
+
+/// On the other systems the cockpit has no console of its own to wait in.
+#[cfg(not(windows))]
+pub(super) fn wake() -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// Keeps the window of a console that [`open`] made until the person presses Enter.
 pub(super) fn hold(errors: &mut dyn Write) {
     let _ = writeln!(errors, "{CLOSES}");
@@ -59,8 +72,9 @@ mod windows {
 
     use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
     use windows_sys::Win32::System::Console::{
-        AllocConsole, GetConsoleProcessList, GetStdHandle, STD_ERROR_HANDLE, STD_HANDLE,
-        STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+        AllocConsole, COORD, GetConsoleProcessList, GetStdHandle, INPUT_RECORD, INPUT_RECORD_0,
+        STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+        WINDOW_BUFFER_SIZE_EVENT, WINDOW_BUFFER_SIZE_RECORD, WriteConsoleInputW,
     };
     use windows_sys::Win32::System::StationsAndDesktops::{
         GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS,
@@ -110,6 +124,33 @@ mod windows {
         // SAFETY: the call writes what the process was started with into `startup`.
         unsafe { GetStartupInfoW(&raw mut startup) };
         startup.dwFlags & STARTF_USESHOWWINDOW != 0 && i32::from(startup.wShowWindow) == SW_HIDE
+    }
+
+    /// Puts one record of a size into the input of the console.
+    pub(super) fn size_again() -> io::Result<()> {
+        let record = INPUT_RECORD {
+            EventType: WINDOW_BUFFER_SIZE_EVENT as u16,
+            Event: INPUT_RECORD_0 {
+                WindowBufferSizeEvent: WINDOW_BUFFER_SIZE_RECORD {
+                    dwSize: COORD { X: 80, Y: 25 },
+                },
+            },
+        };
+        let mut put = 0_u32;
+        // SAFETY: the list holds one record, as the call is told, and the handle is that of the
+        // standard input of the process, which is not closed.
+        let done = unsafe {
+            WriteConsoleInputW(
+                GetStdHandle(STD_INPUT_HANDLE),
+                &raw const record,
+                1,
+                &raw mut put,
+            )
+        };
+        if done == 0 || put != 1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     /// Makes the console, and says whether it did.
