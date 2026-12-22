@@ -7,6 +7,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use hive_adapter::Adapter;
+use hive_claude::adapter::ClaudeCode;
 use hive_core::body::BodyRef;
 use hive_core::clock::{Clock, SimulatedClock};
 use hive_core::event::{Data, Event, EventFields, EventId, Source};
@@ -17,15 +19,21 @@ use hive_store::blobs::clean::Clean;
 use hive_store::contract::{Blobs, Sanitizer};
 use serde_json::Value;
 
+use super::asked::{Launched, WITHIN, one_rule};
 use super::closer::Closer;
 use super::testing::{Hubbed, hub_with};
 use super::{Given, Hub};
+use crate::cli::hook::HARNESS_VERSION;
 use crate::daemon::harness::Role;
+use crate::daemon::inbox::refused::Settled;
 use crate::daemon::inbox::{WITHHELD, asked};
 use crate::daemon::sources::{Process, Seen, Shown};
 use crate::daemon::stamp::STAMP;
 use crate::daemon::watch::{HARNESS_PROCESS, Processes};
 use hive_orch::inbox::source::{PERMISSION_OPTIONS, Question};
+use hive_rules::contract::Point;
+use hive_rules::list::defined::Act;
+use hive_testkit::runner::home::Home;
 
 /// The time of the start of a case, in milliseconds since the epoch: the clock of `hub_with`.
 const T0: u64 = 1_893_484_800_000;
@@ -33,11 +41,20 @@ const T0: u64 = 1_893_484_800_000;
 /// A hub of the adapter that closes, with the setting steer as `on`, the sanitizer `sanitizer`,
 /// and the clock that the case moves.
 fn hubbed(on: bool, sanitizer: Option<Arc<dyn Sanitizer>>) -> (Hubbed, Arc<SimulatedClock>) {
+    hubbed_of(Arc::new(Closer::new()), on, sanitizer)
+}
+
+/// A hub as [`hubbed`] makes one, of the adapter `adapter`.
+fn hubbed_of(
+    adapter: Arc<dyn Adapter>,
+    on: bool,
+    sanitizer: Option<Arc<dyn Sanitizer>>,
+) -> (Hubbed, Arc<SimulatedClock>) {
     let at = Timestamp::from_unix_millis(i64::try_from(T0).expect("a time")).expect("a time");
     let clock = Arc::new(SimulatedClock::new(at));
     let moved = Arc::clone(&clock);
     let hubbed = hub_with(7, move |mut parts, token| {
-        parts.adapters = vec![Arc::new(Closer::new())];
+        parts.adapters = vec![adapter];
         parts.clock = moved;
         parts.door.steer = on;
         Hub::with(
@@ -713,4 +730,74 @@ fn the_end_of_a_session_whose_harness_is_gone_withdraws_its_item_in_the_job_of_t
         "at the time of its cause"
     );
     assert!(hubbed.hub.fall_due().is_none(), "written once");
+}
+
+/// A request for a permission that a rule refuses raises no item: not in the job of its hook, not
+/// in that of a hook after it, and not after a start of the daemon, which knows it from the log.
+/// The harness has its answer and asks nobody. One that a rule holds, and one that no rule matches,
+/// raise their item as before.
+#[test]
+fn a_request_that_a_rule_refuses_raises_no_item() {
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    let deny = Act::Deny {
+        reason: "no command runs in the test".to_owned(),
+    };
+    let hold = Act::Hold {
+        reason: "the person says".to_owned(),
+    };
+    for (case, tool, act, raises) in [
+        ("refused", "Bash", deny.clone(), 0),
+        ("held", "Bash", hold, 1),
+        ("of another tool", "Read", deny, 1),
+    ] {
+        let home = Home::new("inbox-refused").expect("a home of the test");
+        let (mut hubbed, _) = hubbed_of(Arc::new(ClaudeCode::observing()), true, None);
+        let rules = one_rule(&home, "ruled", Point::PermissionRequested, Some(tool), act);
+        hubbed.hub.ruled_by(rules, WITHIN);
+        hubbed.hub.launched_by(Launched::with("s1", tested));
+        for (ms, seed, point, more) in [
+            (0, 1, "SessionStart", r#","source":"startup""#),
+            (
+                10,
+                2,
+                "PreToolUse",
+                r#","tool_name":"Bash","tool_use_id":"toolu_01","tool_input":{}"#,
+            ),
+            (
+                20,
+                3,
+                "PermissionRequest",
+                r#","tool_name":"Bash","tool_input":{}"#,
+            ),
+            (
+                30,
+                4,
+                "PreToolUse",
+                r#","tool_name":"Glob","tool_use_id":"toolu_02","tool_input":{}"#,
+            ),
+        ] {
+            post_stating(&mut hubbed, ms, seed, point, more, tested);
+        }
+        let raised = |hubbed: &Hubbed| of_kind(hubbed, "needs_you.raised").len();
+        assert_eq!(of_kind(&hubbed, "permission.requested").len(), 1, "{case}");
+        assert_eq!(raised(&hubbed), raises, "{case}");
+        // A start of the daemon knows nothing beside the log.
+        super::lock(&hubbed.hub.viewed).settled = Settled::default();
+        let more = r#","tool_name":"Glob","tool_use_id":"toolu_03","tool_input":{}"#;
+        post_stating(&mut hubbed, 40, 5, "PreToolUse", more, tested);
+        assert_eq!(raised(&hubbed), raises, "{case}, after a start");
+    }
+}
+
+/// Posts the hook as [`post`] does, stating the version `version` of its harness.
+fn post_stating(hubbed: &mut Hubbed, ms: u64, seed: u8, point: &str, more: &str, version: &str) {
+    let input = format!(
+        r#"{{"hook_event_name":"{point}","session_id":"s1","prompt_id":"p1","cwd":"/work/shop"{more}}}"#
+    );
+    let stamp = format!("{}.{}", T0 + ms, format!("{seed:02x}").repeat(16));
+    let token = hubbed.token.clone();
+    let headers = [(STAMP, stamp.as_str()), (HARNESS_VERSION, version)];
+    let path = "/hooks/claude-code";
+    let answer = hubbed.ask("POST", path, &token, &headers, input.as_bytes());
+    assert_eq!(answer.status, 200, "{input}");
 }

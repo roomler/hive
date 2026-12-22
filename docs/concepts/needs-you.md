@@ -96,6 +96,8 @@ An item answered by rule is still recorded, with the rule that answered it. The 
 | the [sanitizer](sanitizer.md) | secret | the prompt sent again with a handle in place of the value, or the handle marked as rotated |
 | a harness with no way to answer from outside | any | "attach to this terminal", with the exact command |
 
+A permission that a [rule](interceptor.md) refuses raises no item: the harness has its answer and asks nobody. One that a rule holds is left to the person, so its item stands. Where the refusal came after the hook had stopped waiting for it, the harness asks in its own terminal, and the inbox does not show it.
+
 Items are answered from the terminal (`hive inbox` lists them, `hive answer` answers one), the terminal UI, the browser, and later from a phone through a push or chat connector.
 
 ### Answered on the command line

@@ -7,6 +7,9 @@
 //! ([`Door::steer`]) and which no daemon of this build turns on. While it is off, nothing is raised
 //! and nothing falls due. The projection follows the log all the same, as it decides nothing.
 //!
+//! A request for a permission that a rule refused raises nothing: the harness has its answer
+//! ([`refused`]).
+//!
 //! # Words
 //!
 //! The question of an item and its options are words, which a record never carries: each is a
@@ -33,12 +36,16 @@ use hive_core::clock::{Clock, Entropy, NoEntropy, draw};
 use hive_core::event::needs::{Expired, Withdrawn};
 use hive_core::event::{Data, Event, EventError, EventFields, EventId, Source};
 use hive_core::id::NodeId;
-use hive_core::needs::{NeedsError, NeedsYouId, NeedsYouOption, RaisedItem, RaisedItemFields};
+use hive_core::needs::{
+    NeedsError, NeedsYouId, NeedsYouKind, NeedsYouOption, RaisedItem, RaisedItemFields,
+};
 use hive_core::time::Timestamp;
 use hive_orch::inbox::due::{Due, cause, due};
 use hive_orch::inbox::record::Inbox;
 use hive_orch::inbox::source::{Id, Question, Raise, permissions};
 use hive_store::contract::{BlobError, Blobs, Passed, Sanitizer};
+
+pub mod refused;
 
 /// The scheme of a reference to words that the sanitizer did not pass, which the store never
 /// held: it names no content.
@@ -140,15 +147,20 @@ pub fn asked(question: &Question) -> String {
 }
 
 /// The events `needs_you.raised` of what the inbox raises now: an item for each request for a
-/// permission that waits and has none, in the order of the requests. Each body is put in
-/// `blobs` where the sanitizer passed it.
+/// permission that waits and has none, in the order of the requests, but for one that a rule
+/// refused by `settled`. Each body is put in `blobs` where the sanitizer passed it.
 pub fn raises(
     inbox: &Inbox,
+    settled: &refused::Settled,
     blobs: &mut dyn Blobs,
     around: &Around<'_>,
 ) -> Result<Vec<Event>, Unwritten> {
     permissions(inbox)
         .into_iter()
+        .filter(|raise| match raise.kind {
+            NeedsYouKind::Permission { request } => !settled.is_refused(request),
+            _ => true,
+        })
         .map(|raise| raised(raise, blobs, around))
         .collect()
 }
