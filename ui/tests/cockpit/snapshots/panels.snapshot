@@ -49,30 +49,30 @@ exports[`an unknown cost, the windows of D16 and the caches of D19 read as they 
 <div class="said">
 <div class="box">
 <div class="words" role="group" aria-label="The agent&#39;s words: the question" tabindex="0">
-<p dir="auto">Which way shall the agent go?</p></div>
+<p dir="auto"><i class="line"></i>Which way shall the agent go?</p></div>
 <p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
 <ol class="options">
 <li>
 <p class="label">1.</p>
 <div class="box">
 <div class="words" role="group" aria-label="The agent&#39;s words: option 1" tabindex="0">
-<p dir="auto">Option 1</p></div>
+<p dir="auto"><i class="line"></i>Option 1</p></div>
 <p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
 <p class="label">then</p>
 <div class="box">
 <div class="words" role="group" aria-label="The agent&#39;s words: what follows option 1" tabindex="0">
-<p dir="auto">The agent takes option 1.</p></div>
+<p dir="auto"><i class="line"></i>The agent takes option 1.</p></div>
 <p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></li>
 <li>
 <p class="label">2.</p>
 <div class="box">
 <div class="words" role="group" aria-label="The agent&#39;s words: option 2" tabindex="0">
-<p dir="auto">Option 2</p></div>
+<p dir="auto"><i class="line"></i>Option 2</p></div>
 <p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
 <p class="label">then</p>
 <div class="box">
 <div class="words" role="group" aria-label="The agent&#39;s words: what follows option 2" tabindex="0">
-<p dir="auto">The agent takes option 2.</p></div>
+<p dir="auto"><i class="line"></i>The agent takes option 2.</p></div>
 <p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></li></ol></div></li></ol></section>
 <section aria-labelledby="runs-title" class="panel runs">
 <h2 id="runs-title">Runs (1 live)</h2>
@@ -1130,30 +1130,30 @@ exports[`ep-8-plan after 6 events 1`] = `
 <div class="said">
 <div class="box">
 <div class="words" role="group" aria-label="The agent&#39;s words: the question" tabindex="0">
-<p dir="auto">Shall the plan start?</p></div>
+<p dir="auto"><i class="line"></i>Shall the plan start?</p></div>
 <p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
 <ol class="options">
 <li>
 <p class="label">1. recommended</p>
 <div class="box">
 <div class="words" role="group" aria-label="The agent&#39;s words: option 1" tabindex="0">
-<p dir="auto">Option 1</p></div>
+<p dir="auto"><i class="line"></i>Option 1</p></div>
 <p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
 <p class="label">then</p>
 <div class="box">
 <div class="words" role="group" aria-label="The agent&#39;s words: what follows option 1" tabindex="0">
-<p dir="auto">The agent takes option 1.</p></div>
+<p dir="auto"><i class="line"></i>The agent takes option 1.</p></div>
 <p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></li>
 <li>
 <p class="label">2.</p>
 <div class="box">
 <div class="words" role="group" aria-label="The agent&#39;s words: option 2" tabindex="0">
-<p dir="auto">Option 2</p></div>
+<p dir="auto"><i class="line"></i>Option 2</p></div>
 <p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
 <p class="label">then</p>
 <div class="box">
 <div class="words" role="group" aria-label="The agent&#39;s words: what follows option 2" tabindex="0">
-<p dir="auto">The agent takes option 2.</p></div>
+<p dir="auto"><i class="line"></i>The agent takes option 2.</p></div>
 <p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></li></ol></div></li></ol></section>
 <section aria-labelledby="runs-title" class="panel runs">
 <h2 id="runs-title">Runs (1 live)</h2>
@@ -1198,30 +1198,30 @@ exports[`ep-8-plan after 6 events, narrowed to its project 1`] = `
 <div class="said">
 <div class="box">
 <div class="words" role="group" aria-label="The agent&#39;s words: the question" tabindex="0">
-<p dir="auto">Shall the plan start?</p></div>
+<p dir="auto"><i class="line"></i>Shall the plan start?</p></div>
 <p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
 <ol class="options">
 <li>
 <p class="label">1. recommended</p>
 <div class="box">
 <div class="words" role="group" aria-label="The agent&#39;s words: option 1" tabindex="0">
-<p dir="auto">Option 1</p></div>
+<p dir="auto"><i class="line"></i>Option 1</p></div>
 <p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
 <p class="label">then</p>
 <div class="box">
 <div class="words" role="group" aria-label="The agent&#39;s words: what follows option 1" tabindex="0">
-<p dir="auto">The agent takes option 1.</p></div>
+<p dir="auto"><i class="line"></i>The agent takes option 1.</p></div>
 <p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></li>
 <li>
 <p class="label">2.</p>
 <div class="box">
 <div class="words" role="group" aria-label="The agent&#39;s words: option 2" tabindex="0">
-<p dir="auto">Option 2</p></div>
+<p dir="auto"><i class="line"></i>Option 2</p></div>
 <p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
 <p class="label">then</p>
 <div class="box">
 <div class="words" role="group" aria-label="The agent&#39;s words: what follows option 2" tabindex="0">
-<p dir="auto">The agent takes option 2.</p></div>
+<p dir="auto"><i class="line"></i>The agent takes option 2.</p></div>
 <p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></li></ol></div></li></ol></section>
 <section aria-labelledby="runs-title" class="panel runs">
 <h2 id="runs-title">Runs (1 live)</h2>
@@ -1386,30 +1386,30 @@ exports[`export-214 after 4332 events 1`] = `
 <div class="said">
 <div class="box">
 <div class="words" role="group" aria-label="The agent&#39;s words: the question" tabindex="0">
-<p dir="auto">Which way shall the agent go?</p></div>
+<p dir="auto"><i class="line"></i>Which way shall the agent go?</p></div>
 <p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
 <ol class="options">
 <li>
 <p class="label">1.</p>
 <div class="box">
 <div class="words" role="group" aria-label="The agent&#39;s words: option 1" tabindex="0">
-<p dir="auto">Option 1</p></div>
+<p dir="auto"><i class="line"></i>Option 1</p></div>
 <p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
 <p class="label">then</p>
 <div class="box">
 <div class="words" role="group" aria-label="The agent&#39;s words: what follows option 1" tabindex="0">
-<p dir="auto">The agent takes option 1.</p></div>
+<p dir="auto"><i class="line"></i>The agent takes option 1.</p></div>
 <p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></li>
 <li>
 <p class="label">2.</p>
 <div class="box">
 <div class="words" role="group" aria-label="The agent&#39;s words: option 2" tabindex="0">
-<p dir="auto">Option 2</p></div>
+<p dir="auto"><i class="line"></i>Option 2</p></div>
 <p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
 <p class="label">then</p>
 <div class="box">
 <div class="words" role="group" aria-label="The agent&#39;s words: what follows option 2" tabindex="0">
-<p dir="auto">The agent takes option 2.</p></div>
+<p dir="auto"><i class="line"></i>The agent takes option 2.</p></div>
 <p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></li></ol></div></li></ol></section>
 <section aria-labelledby="runs-title" class="panel runs">
 <h2 id="runs-title">Runs (1 live)</h2>
@@ -1482,30 +1482,30 @@ exports[`export-214 after 4332 events, narrowed to its project 1`] = `
 <div class="said">
 <div class="box">
 <div class="words" role="group" aria-label="The agent&#39;s words: the question" tabindex="0">
-<p dir="auto">Which way shall the agent go?</p></div>
+<p dir="auto"><i class="line"></i>Which way shall the agent go?</p></div>
 <p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
 <ol class="options">
 <li>
 <p class="label">1.</p>
 <div class="box">
 <div class="words" role="group" aria-label="The agent&#39;s words: option 1" tabindex="0">
-<p dir="auto">Option 1</p></div>
+<p dir="auto"><i class="line"></i>Option 1</p></div>
 <p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
 <p class="label">then</p>
 <div class="box">
 <div class="words" role="group" aria-label="The agent&#39;s words: what follows option 1" tabindex="0">
-<p dir="auto">The agent takes option 1.</p></div>
+<p dir="auto"><i class="line"></i>The agent takes option 1.</p></div>
 <p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></li>
 <li>
 <p class="label">2.</p>
 <div class="box">
 <div class="words" role="group" aria-label="The agent&#39;s words: option 2" tabindex="0">
-<p dir="auto">Option 2</p></div>
+<p dir="auto"><i class="line"></i>Option 2</p></div>
 <p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
 <p class="label">then</p>
 <div class="box">
 <div class="words" role="group" aria-label="The agent&#39;s words: what follows option 2" tabindex="0">
-<p dir="auto">The agent takes option 2.</p></div>
+<p dir="auto"><i class="line"></i>The agent takes option 2.</p></div>
 <p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></li></ol></div></li></ol></section>
 <section aria-labelledby="runs-title" class="panel runs">
 <h2 id="runs-title">Runs (1 live)</h2>

@@ -3,19 +3,19 @@ exports[`the panel draws the items with their numbers, and a session that no ite
 <h2 id="needs-title">Needs you (3)</h2>
 <ol>
 <li data-id="01b8eef3-1bc0-70d5-85e9-000000000007" value="7" class=""><span class="who">Hive</span> <span class="alarm">plan 4m</span> <span class="note">2 blocked</span><div class="said"><div class="box"><div class="words" role="group" aria-label="The agent&#39;s words: the question" tabindex="0">
-<p dir="auto">Shall it start?</p></div>
+<p dir="auto"><i class="line"></i>Shall it start?</p></div>
 <p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
 <ol class="options">
 <li>
 <p class="label">1.</p><div class="box"><div class="words" role="group" aria-label="The agent&#39;s words: option 1" tabindex="0">
-<p dir="auto">Yes</p></div>
+<p dir="auto"><i class="line"></i>Yes</p></div>
 <p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
 <p class="label">then</p><div class="box"><div class="words" role="group" aria-label="The agent&#39;s words: what follows option 1" tabindex="0">
-<p dir="auto">The run starts.</p></div>
+<p dir="auto"><i class="line"></i>The run starts.</p></div>
 <p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></li>
 <li>
 <p class="label">2. recommended</p><div class="box"><div class="words" role="group" aria-label="The agent&#39;s words: option 2" tabindex="0">
-<p dir="auto">No</p></div>
+<p dir="auto"><i class="line"></i>No</p></div>
 <p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
 <p class="label">then</p>
 <p class="missing">what the agent then does is missing</p></li></ol></div>

@@ -55,8 +55,12 @@ const of = (panel: PanelName): CockpitPart[] => props.parts.filter((part) => par
 .cockpit li.unnumbered { list-style: none; }
 .cockpit li .elsewhere { color: var(--muted); }
 .cockpit .said { container-type: inline-size; }
-.cockpit .said .words { max-width: 72ch; max-height: 16em; overflow: auto; border-left: 3px solid var(--line); padding-left: 0.5em; }
-.cockpit .said .words p { white-space: pre-wrap; tab-size: 4; overflow-wrap: anywhere; margin: 0; }
+.cockpit .said .words { max-width: 72ch; max-height: 16em; overflow: auto; border-left: 3px solid var(--line); background: var(--raised); }
+.cockpit .said .words p { position: relative; padding-left: 1.25em; background: inherit; white-space: pre-wrap; tab-size: 4; overflow-wrap: anywhere; margin: 0; }
+/* The gutter lies over the text, so nothing of an agent's words is drawn in it, and the marks over it. */
+.cockpit .said .words p::before { content: ""; position: absolute; z-index: 1; inset: 0 auto 0 0; width: 1em; background: inherit; }
+.cockpit .said .words .line::before { content: "|"; content: "|" / "new line"; position: absolute; z-index: 2; left: 0.4em; color: var(--muted); font-style: normal; }
+.cockpit .said .words .line:first-child::before { content: "|"; content: "|" / ""; }
 .cockpit .said .box { min-width: 0; margin: 0.25em 0; }
 .cockpit .said .options { list-style: none; padding: 0; }
 .cockpit .said .options li { display: grid; grid-template-columns: minmax(3em, max-content) minmax(0, 1fr); gap: 0 0.5em; margin: 0.5em 0; }

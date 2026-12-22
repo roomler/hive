@@ -507,7 +507,8 @@ const CONTAINERS = ".head, .tabs, .cockpit .summary, .cockpit .panel";
 const FIGURES = [
   ".cockpit .spend td",
   ".cockpit .limits dd > span",
-  ".cockpit .needs li > span:not(.who):not(.name)",
+  // A note of an item is a text of a few words, which may break at a blank.
+  ".cockpit .needs li > span:not(.who):not(.name):not(.note)",
   ".cockpit .cache li > span:not(.who):not(.name)",
   ".cockpit .cache .today > span",
 ].join(", ");
@@ -631,6 +632,72 @@ test("a part of an agent's words that is out of sight is said at every width, an
     await settled();
     assert.equal(await outside(), honest);
     assert.equal(honest.match(/group "The agent's words: (the question|option \d+|what follows option \d+)"/g)?.length, (await tab.texts(`.cockpit .needs li[data-id]:has(> .said .options) .words`)).length);
+  });
+});
+
+/** What the gutter shows beside each row of the first box of an agent's words, and what stands in it. */
+interface Rows {
+  /** Whether each row, as the browser breaks the text, has the mark of a line. */
+  marks: boolean[];
+  /** The lines of the text, by the elements that hold their marks. */
+  lines: number;
+  /** Whether a part of the text stands in the gutter. */
+  reached: boolean;
+  /** What a copy of the text holds. */
+  copied: string;
+}
+
+test("a row that goes on with a line of an agent's words has no mark, whatever the text is", async () => {
+  await within(SAMPLES[0], async (running, browser, tabs) => {
+    const later = checkpoints(SAMPLES[0]);
+    const tab = await tabOf(running, browser, tabs);
+    await open(running, tab);
+    await shows(tab, running);
+    await tab.run(`{
+      const json = Response.prototype.json, text = Response.prototype.text;
+      const other = (body) => { for (const item of Array.isArray(body?.items) ? body.items : []) if (item.said && globalThis.words !== undefined) item.said = { question: { text: globalThis.words, cut: false }, options: item.options.map(() => ({ text: null, then: null })), answer: null }; return body; };
+      Response.prototype.json = async function () { return other(await json.call(this)); };
+      Response.prototype.text = async function () { const body = await text.call(this); try { return JSON.stringify(other(JSON.parse(body))); } catch { return body; } };
+      null
+    }`);
+    const box = ".cockpit .needs li[data-id] > .said > .box > .words";
+    const COMMAND = `echo ${"ok ".repeat(50)}rm -rf /srv/shop`;
+    const TEXT = [COMMAND, "   rm -rf /srv/shop", "", "| rm", "\u05d0\u05d1", "x".repeat(150)].join("\n");
+    await tab.run(`globalThis.words = ${JSON.stringify(TEXT)}; null`);
+    await release(running, later.at(-1)!);
+    await tab.waitFor((selector) => document.querySelector(selector)?.textContent?.startsWith("echo ok ok") === true, box);
+    const rows = (): Promise<Rows> =>
+      tab.run(`(() => {
+        const box = document.querySelector(${JSON.stringify(box)}), p = box.firstElementChild;
+        box.style.maxHeight = "none";
+        box.scrollIntoView({ block: "center" });
+        const at = p.getBoundingClientRect(), high = parseFloat(getComputedStyle(p).lineHeight), em = parseFloat(getComputedStyle(p).fontSize);
+        const marks = [];
+        for (let y = at.top + high / 2; y < at.bottom; y += high) marks.push(document.elementFromPoint(at.left + 0.4 * em + 1, y)?.className === "line");
+        const range = document.createRange();
+        range.selectNodeContents(p);
+        const reached = [...range.getClientRects()].some((one) => one.width > 0 && one.left < at.left + em);
+        getSelection().selectAllChildren(p);
+        const copied = getSelection().toString();
+        getSelection().removeAllRanges();
+        box.style.maxHeight = "";
+        return { marks, lines: p.querySelectorAll(".line").length, reached, copied };
+      })()`);
+    for (const width of [390, 1280]) {
+      await tab.size(width, 1000);
+      const { marks, lines, reached, copied } = await rows();
+      assert.equal(lines, 6);
+      assert.equal(reached, false, `${width}: the text keeps out of the gutter`);
+      assert.equal(copied.replaceAll("\r\n", "\n"), TEXT, `${width}: a copy holds the text alone`);
+      assert.equal(marks.filter((mark) => mark).length, 6, `${width}: each line has one mark: ${JSON.stringify(marks)}`);
+      // The command and the long word go on, the four lines between them do not.
+      const first = marks.indexOf(true, 1), word = marks.lastIndexOf(true);
+      assert.ok(marks[0] && first > 1, `${width}: the command wraps: ${JSON.stringify(marks)}`);
+      assert.equal(word - first, 4, `${width}: ${JSON.stringify(marks)}`);
+      assert.ok(marks.length - word > 1, `${width}: the long word wraps: ${JSON.stringify(marks)}`);
+    }
+    // A reader of the screen hears where each line but the first begins.
+    assert.equal((await tab.aria(box)).match(/new line/g)?.length, 5);
   });
 });
 

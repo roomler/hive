@@ -192,10 +192,13 @@ test("the words of an item stand apart from what Hive says of them, and options 
 
 /** The HTML of a panel without the boxes of an agent's words, which is what Hive says, and the texts
  * in the boxes. */
+/** The mark of a line of an agent's words, which the style draws. */
+const LINE = '<i class="line"></i>';
+
 async function apart(row: NeedRow, parts: CockpitPart[] = []): Promise<{ hive: string; boxes: string[] }> {
   const html = await draw([row], false, parts);
-  const box = /(<div class="words"[^>]*>\s*<p dir="auto">)([^<]*)<\/p>/g;
-  return { hive: html.replace(box, "$1</p>"), boxes: [...html.matchAll(box)].map((one) => one[2]!) };
+  const box = /(<div class="words"[^>]*>\s*<p dir="auto">)(.*?)<\/p>/gs;
+  return { hive: html.replace(box, "$1</p>"), boxes: [...html.matchAll(box)].map((one) => one[2]!.replaceAll(LINE, "")) };
 }
 
 test("an agent's words that read as options, as a mark or as an answer stay in their box", async () => {
@@ -322,10 +325,19 @@ test("white space stands as it was asked, and a box that was not measured says t
   const loaded = await holding({ read: "not_served" });
   loaded.inbox = page(loaded, [asking(loaded, { question: words("rm -rf  build\n\tindented    text"), options: [], answer: null })]);
   const html = await draw(needsOf(loaded, seen(loaded)), false);
-  assert.ok(html.includes(">rm -rf  build\n\tindented    text<"), html);
+  assert.ok(html.includes('><i class="line"></i>rm -rf  build\n<i class="line"></i>\tindented    text<'), html);
   // No browser draws this page, so nothing is measured. The flows of `ends/` hold what is.
   assert.match(html, /<div class="words"[^>]* tabindex="0">/);
   assert.ok(html.includes(MAY_GO_ON));
+});
+
+test("each line of the words has its mark, an empty one too, and the marks are no part of the text", async () => {
+  const loaded = await holding({ read: "not_served" });
+  for (const text of ["ls", "ls\n\n  rm -rf build\n", ""]) {
+    loaded.inbox = page(loaded, [asking(loaded, { question: words(text), options: [], answer: null })]);
+    const drawn = /<p dir="auto">(.*?)<\/p>/s.exec(await draw(needsOf(loaded, seen(loaded)), false))![1];
+    assert.equal(drawn, text.split("\n").map((line) => LINE + line).join("\n"), JSON.stringify(text));
+  }
 });
 
 test("the style keeps the words in their box and lets a long note break", () => {
@@ -333,8 +345,18 @@ test("the style keeps the words in their box and lets a long note break", () => 
   const rule = (selector: string): string => style.split("\n").find((line) => line.startsWith(`${selector} {`)) ?? "";
   for (const want of ["max-height: 16em", "overflow: auto", "border-left: 3px"]) assert.ok(rule(".cockpit .said .words").includes(want), want);
   for (const want of ["white-space: pre-wrap", "overflow-wrap: anywhere"]) assert.ok(rule(".cockpit .said .words p").includes(want), want);
+  // What a letter hangs over its left edge is painted over, and the marks stand over that. The flows
+  // of `ends/` hold where the marks stand.
+  for (const [selector, level] of [["p::before", 1], [".line::before", 2]] as const) assert.ok(rule(`.cockpit .said .words ${selector}`).includes(`position: absolute; z-index: ${level};`), selector);
+  for (const selector of ["p", "p::before"]) assert.ok(rule(`.cockpit .said .words ${selector}`).includes("background: inherit"), selector);
   const nowrap = style.split("\n").find((line) => line.startsWith(".cockpit li > span") && line.includes("nowrap"));
   assert.ok(nowrap?.includes(":not(.note)"), "a note breaks");
+});
+
+test("a character that no browser shows is written as its escape", async () => {
+  const loaded = await holding({ read: "not_served" });
+  loaded.inbox = page(loaded, [asking(loaded, { question: words("a\ufe0fb\u034fc\u{e0100}d\u115fe\u17b4f\u180bg"), options: [], answer: null })]);
+  assert.equal(needsOf(loaded, seen(loaded))[0]!.said?.question?.words, "a\\u{fe0f}b\\u{34f}c\\u{e0100}d\\u{115f}e\\u{17b4}f\\u{180b}g");
 });
 
 test("neither markup nor a control character in the words of an item is acted on", async () => {

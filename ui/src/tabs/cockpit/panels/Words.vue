@@ -3,6 +3,11 @@ line outside it, and nothing of Hive's is written in it. For a reader of the scr
 that Hive names, by what the text is. White space stands as it was written. The box has a bounded
 height and clips what is drawn over its edge.
 
+Each line of the text has a mark in a gutter beside it, and a row that goes on with the line above it,
+as the browser breaks it, has none, so that a long command never looks like two. The style draws the
+mark and the gutter over the text, which reaches neither. The mark is no part of the text: a copy of
+it holds none, and a reader of the screen hears `new line` in its place, but for the first line.
+
 What Hive says of the text stands under the box: that the API cut it, and that a part of it is out of
 sight, where the box then takes the focus, so that the keys scroll it. Whether one is out of sight is
 measured on the box and the text themselves, whose sizes change with the window, the fonts and the
@@ -37,7 +42,7 @@ onBeforeUnmount(() => observer?.disconnect());
 
 <template>
   <div class="box">
-    <div ref="box" class="words" role="group" :aria-label="`The agent's words: ${of}`" :tabindex="hides === false ? undefined : 0"><p ref="inner" dir="auto">{{ text.words }}</p></div>
+    <div ref="box" class="words" role="group" :aria-label="`The agent's words: ${of}`" :tabindex="hides === false ? undefined : 0"><p ref="inner" dir="auto"><template v-for="(line, at) in text.words.split('\n')" :key="at">{{ at > 0 ? "\n" : "" }}<i class="line" />{{ line }}</template></p></div>
     <p v-if="text.cut" class="cut">{{ cutHere(of) }}</p>
     <p v-if="hides !== false" class="rest">{{ hides ? GOES_ON : MAY_GO_ON }}</p>
   </div>
