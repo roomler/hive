@@ -5,7 +5,8 @@
 //! ```
 //!
 //! It starts the program in a pseudo-terminal of `--columns` by `--rows` cells, 80 by 24 where
-//! they are not given, in the folder `--cwd`, or in its own, with its own environment. It passes
+//! they are not given, in the folder `--cwd`, or in its own, with the environment of its own
+//! process and nothing beside it, as [The environment](#the-environment) says. It passes
 //! every byte of its standard input to the terminal, as the keys that a person types, and writes
 //! every byte that the terminal shows to its standard output as it comes: the sequences of the
 //! terminal stay in it, and a reader takes them out. It writes nothing else there, and says what
@@ -20,6 +21,19 @@
 //! ([`AT_THE_FIRST_CELL`]), as a terminal whose screen is empty does, and passes the request on to
 //! its standard output as it came. It answers nothing more, and nothing on macOS and Linux, where
 //! a request on the screen is the program's own, for the reader of the screen to answer.
+//!
+//! # The environment
+//!
+//! The program gets each variable of the process of `hive-pty`, with the value that it has there,
+//! and no other: a variable that the caller left out stays out, `SystemRoot` and `PATH` of Windows
+//! too, and the program is looked for in the `PATH` of the process. [`command`] makes such a
+//! command, and a test that starts a program in a pseudo-terminal of its own takes it as well. By
+//! itself the crate `portable-pty` gives another environment on Windows: it lays the variables that
+//! the registry keeps for the machine and for the user over those of the process, so that a
+//! variable which the user keeps, such as `HIVE_HOME`, wins over the one that the caller gave.
+//!
+//! One variable comes beside them, on macOS and Linux alone: where the process has no `SHELL`, the
+//! crate gives the program the shell of the user as it starts it, and has no way to leave it out.
 //!
 //! # The end
 //!
@@ -55,7 +69,7 @@
 //! - 127 where the terminal did not open, the tree could not be held, or the program did not
 //!   start.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -161,6 +175,34 @@ impl Args {
             args: args.collect(),
         })
     }
+}
+
+/// The command of `program` for a pseudo-terminal, with the environment of this process and
+/// nothing beside it (the module doc, The environment). A caller adds its arguments, its folder and
+/// the variables of its own, and removes what the program is not to have.
+///
+/// Every test that starts a program in a pseudo-terminal makes its command here and not with
+/// `CommandBuilder::new`, which on Windows lays the variables of the registry over those of the
+/// process.
+pub fn command(program: impl AsRef<OsStr>) -> CommandBuilder {
+    command_with(program.as_ref(), std::env::vars_os())
+}
+
+/// [`command`], with the variables given in the place of those of this process. Of two that the
+/// system takes for one name, as two that differ in case alone are on Windows, the first counts,
+/// as it does for a process that reads the name.
+fn command_with(
+    program: &OsStr,
+    variables: impl IntoIterator<Item = (OsString, OsString)>,
+) -> CommandBuilder {
+    let mut command = CommandBuilder::new(program);
+    command.env_clear();
+    for (name, value) in variables {
+        if command.get_env(&name).is_none() {
+            command.env(name, value);
+        }
+    }
+    command
 }
 
 /// Makes a panic of any thread of the process end it at once with [`PANICKED`], once the hook
@@ -372,7 +414,7 @@ fn drive(
         eprintln!("hive-pty: {what}: {error}");
         NOT_STARTED
     };
-    let mut command = CommandBuilder::new(&args.program);
+    let mut command = command(&args.program);
     command.args(&args.args);
     command.cwd(folder);
     let mut child = match pair.slave.spawn_command(command) {
@@ -647,6 +689,48 @@ mod tests {
                 program: OsString::from("node"),
                 args: Vec::new(),
             })
+        );
+    }
+
+    /// The variables of a command, by their names.
+    fn variables(command: &CommandBuilder) -> Vec<(&str, &str)> {
+        let mut variables: Vec<_> = command.iter_full_env_as_str().collect();
+        variables.sort_unstable();
+        variables
+    }
+
+    /// The command that [`command_with`] makes of the variables.
+    fn given(variables: &[(&str, &str)]) -> CommandBuilder {
+        command_with(
+            OsStr::new("node"),
+            variables
+                .iter()
+                .map(|(name, value)| (OsString::from(name), OsString::from(value))),
+        )
+    }
+
+    #[test]
+    fn a_command_has_the_variables_given_and_nothing_beside_them() {
+        assert!(variables(&given(&[])).is_empty(), "none given, none there");
+        // `=C:` is how Windows keeps the folder of a drive in an environment.
+        let all = [("=C:", "C:\\work"), ("EMPTY", ""), ("GIVEN", "a=b;c")];
+        // No value is said: beside those given stand only those of the machine that runs the test.
+        assert!(
+            variables(&given(&all)) == all,
+            "the command has other variables than those given"
+        );
+    }
+
+    #[test]
+    fn of_two_variables_of_one_name_the_first_counts() {
+        let twice = given(&[("Given", "first"), ("Given", "second")]);
+        assert_eq!(twice.get_env("Given"), Some(OsStr::new("first")));
+        let cases = given(&[("Given", "first"), ("GIVEN", "second")]);
+        assert_eq!(cases.get_env("Given"), Some(OsStr::new("first")));
+        assert_eq!(
+            cases.get_env("GIVEN"),
+            Some(OsStr::new(if cfg!(windows) { "first" } else { "second" })),
+            "names in another case are one name on Windows alone"
         );
     }
 

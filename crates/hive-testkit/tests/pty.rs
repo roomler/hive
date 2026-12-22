@@ -16,8 +16,14 @@
 //! of `hive-pty` runs it through `hive_testkit::pty::binary`, as the program `hive-pty` does, with
 //! a seam that panics on a word of the test once the roles have reported and names the program
 //! `hive-pty` itself as the guard of the group on a system with signals. The program `hive-pty` itself has no way to panic on purpose.
+//!
+//! The environment of the program is held with a stand-in of its own,
+//! `stands_for_a_program_that_says_its_environment`, which reports each of its variables. A failure
+//! names a variable and never says its value, since the variables are those of the machine that
+//! runs the test.
 
-use std::ffi::OsString;
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -53,6 +59,15 @@ const PANIC_AT: &str = "HIVE_PTY_TEST_PANIC_AT";
 /// The variable that has the program start the child in a process group of its own, with the
 /// terminal as its output, so that the end of the group of the program leaves it and the screen.
 const APART: &str = "HIVE_PTY_TEST_APART";
+
+/// The name of the stand-in that says its environment.
+const SAYS_ITS_ENVIRONMENT: &str = "stands_for_a_program_that_says_its_environment";
+
+/// The variable that names the address where the stand-in says its environment.
+const ENVIRONMENT_TO: &str = "HIVE_PTY_TEST_ENVIRONMENT_TO";
+
+/// A variable that a test gives to the process of `hive-pty`.
+const GIVEN: &str = "HIVE_PTY_TEST_GIVEN";
 
 /// The bound of every wait of a test.
 const WAIT: Duration = Duration::from_secs(60);
@@ -157,6 +172,27 @@ fn stands_for_a_hive_pty_that_panics() {
     };
     let code = hive_testkit::pty::binary(args.lines().map(OsString::from), Some(seam));
     std::process::exit(code);
+}
+
+/// The stand-in that says its environment: it writes the name and the value of each of its
+/// variables to the address that [`ENVIRONMENT_TO`] names, each with a zero byte after it, which
+/// neither holds, and ends. It does nothing where no address is named.
+#[test]
+#[ignore = "the program that says its environment, for the tests of hive-pty; alone it does nothing"]
+fn stands_for_a_program_that_says_its_environment() {
+    let Ok(to) = std::env::var(ENVIRONMENT_TO) else {
+        return;
+    };
+    let mut said = Vec::new();
+    for (name, value) in std::env::vars_os() {
+        for part in [name, value] {
+            said.extend_from_slice(part.as_encoded_bytes());
+            said.push(0);
+        }
+    }
+    TcpStream::connect(&to)
+        .and_then(|mut report| report.write_all(&said))
+        .expect("the stand-in says its environment to the test");
 }
 
 /// The size of the terminal of the stand-in, in columns and rows: `stty` reads it from the
@@ -764,6 +800,282 @@ fn guard_gone_before_the_end(run: &mut Run) {
             run.shown.extend(bytes);
         }
     }
+}
+
+/// An environment as a program said it: each value by its name, which on Windows is in small
+/// letters, since a name there is one in any case.
+type Said = BTreeMap<String, Vec<u8>>;
+
+/// The name of a variable as [`Said`] holds it.
+fn name_of(name: &OsStr) -> String {
+    let name = name.to_string_lossy();
+    if cfg!(windows) {
+        name.to_lowercase()
+    } else {
+        name.into_owned()
+    }
+}
+
+/// The environment that the stand-in says, started by `command`, whose own arguments stand before
+/// those of the stand-in, with the variables that `change` gives it or takes from it.
+fn said_by(mut command: Command, change: &dyn Fn(&mut Command)) -> Said {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("the test binds a port");
+    let to = listener.local_addr().expect("the port has an address");
+    change(&mut command);
+    command
+        .args([SAYS_ITS_ENVIRONMENT, "--exact", "--ignored"])
+        .env(ENVIRONMENT_TO, to.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // Its input stays open until the stand-in has said all, since its end ends the program.
+    let _started = Pty(command.spawn().expect("the program starts"));
+    let (came, report) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = came.send(listener.accept());
+    });
+    let (mut stream, _) = report
+        .recv_timeout(WAIT)
+        .unwrap_or_else(|_| panic!("the program said no environment within {WAIT:?}"))
+        .expect("the program connects");
+    stream
+        .set_read_timeout(Some(WAIT))
+        .expect("a connection takes a timeout");
+    let mut said = Vec::new();
+    stream
+        .read_to_end(&mut said)
+        .expect("the program says its environment to its end");
+    let mut parts: Vec<&[u8]> = said.split(|byte| *byte == 0).collect();
+    assert!(
+        parts.pop().is_some_and(<[u8]>::is_empty) && parts.len().is_multiple_of(2),
+        "each variable is a name and a value"
+    );
+    let mut variables = Said::new();
+    for [name, value] in parts.as_chunks::<2>().0 {
+        let mut name = String::from_utf8_lossy(name).into_owned();
+        if cfg!(windows) {
+            name = name.to_lowercase();
+        }
+        // The address of the report is another in each run.
+        if name != name_of(OsStr::new(ENVIRONMENT_TO)) {
+            variables.insert(name, value.to_vec());
+        }
+    }
+    variables
+}
+
+/// The environment of the stand-in in the terminal of `hive-pty`, whose own process `change` gives
+/// its variables.
+fn said_through_hive_pty(change: &dyn Fn(&mut Command)) -> Said {
+    let mut command = Command::new(PTY);
+    command
+        .arg("--")
+        .arg(std::env::current_exe().expect("the test knows its program"));
+    said_by(command, change)
+}
+
+/// Holds the environment of the program to that of the same program with no `hive-pty` between it
+/// and the test: the same variables with the same values, one given and one empty among them, and
+/// one removed that is not there. `SHELL` is removed for both, and macOS and Linux alone give it
+/// to the program again, as the module doc of `pty` says.
+#[test]
+fn the_program_has_the_environment_of_the_process_of_hive_pty_and_nothing_beside_it() {
+    let removed = std::env::vars_os()
+        .map(|(name, _)| name)
+        .find(|name| name.to_str().is_some_and(|name| name.starts_with("CARGO_")))
+        .expect("cargo and nextest give a test variables of cargo");
+    let empty = "HIVE_PTY_TEST_EMPTY";
+    let change = |command: &mut Command| {
+        command
+            .env(GIVEN, "a value = of; the \"test\" %PATH% $PATH")
+            .env(empty, "")
+            .env_remove(&removed)
+            .env_remove("SHELL");
+        if cfg!(windows) {
+            // How Windows keeps the folder of a drive in an environment.
+            command.env("=Q:", "Q:\\work");
+        }
+    };
+    let direct = said_by(
+        Command::new(std::env::current_exe().expect("the test knows its program")),
+        &change,
+    );
+    let through = said_through_hive_pty(&change);
+    let mut expected = vec![name_of(OsStr::new(GIVEN)), name_of(OsStr::new(empty))];
+    if cfg!(windows) {
+        expected.push("=q:".to_owned());
+    }
+    for name in &expected {
+        assert!(direct.contains_key(name), "the test gives {name}");
+        assert!(through.contains_key(name), "{name} reaches the program");
+    }
+    let removed = name_of(&removed);
+    assert!(!direct.contains_key(&removed), "the test removes {removed}");
+    assert!(
+        !through.contains_key(&removed),
+        "{removed}, which the process does not have, reaches the program"
+    );
+    let missing: Vec<_> = direct
+        .keys()
+        .filter(|name| !through.contains_key(*name))
+        .collect();
+    assert!(missing.is_empty(), "the program lacks {missing:?}");
+    let other: Vec<_> = direct
+        .iter()
+        .filter(|(name, value)| through.get(*name) != Some(value))
+        .map(|(name, _)| name)
+        .collect();
+    assert!(
+        other.is_empty(),
+        "the program has another value than the process for {other:?}"
+    );
+    let beside: Vec<_> = through
+        .keys()
+        .filter(|name| !direct.contains_key(*name))
+        .map(String::as_str)
+        .collect();
+    let shell: &[&str] = if cfg!(windows) { &[] } else { &["SHELL"] };
+    assert_eq!(beside, shell, "the program has variables beside those");
+}
+
+/// The names of the variables that the registry of Windows keeps for the environment of a user
+/// and of the machine. It reads no value, and opens each key for reading alone.
+#[cfg(windows)]
+mod registry {
+    #![allow(
+        unsafe_code,
+        reason = "the calls of Windows that read the names of the values of a key of the registry, which the standard library does not give"
+    )]
+
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt as _;
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
+    };
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumValueW,
+        RegOpenKeyExW,
+    };
+
+    /// The most characters of the name of a value of the registry, and the zero after it.
+    const NAME: usize = 16_384;
+
+    /// A key that is open, closed as it is dropped.
+    struct Key(HKEY);
+
+    impl Drop for Key {
+        fn drop(&mut self) {
+            // SAFETY: the key was opened by `names` and is closed once.
+            unsafe { RegCloseKey(self.0) };
+        }
+    }
+
+    /// The names that the user keeps.
+    pub fn of_the_user() -> Vec<OsString> {
+        names(HKEY_CURRENT_USER, "Environment")
+    }
+
+    /// The names that the machine keeps.
+    pub fn of_the_machine() -> Vec<OsString> {
+        names(
+            HKEY_LOCAL_MACHINE,
+            r"System\CurrentControlSet\Control\Session Manager\Environment",
+        )
+    }
+
+    /// The names of the values of a key, but the one with no name, or none where there is no key.
+    fn names(root: HKEY, path: &str) -> Vec<OsString> {
+        let path: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        let mut key = ptr::null_mut();
+        // SAFETY: the path ends with a zero, and both live through the call.
+        let opened = unsafe { RegOpenKeyExW(root, path.as_ptr(), 0, KEY_READ, &raw mut key) };
+        if opened == ERROR_FILE_NOT_FOUND {
+            return Vec::new();
+        }
+        assert_eq!(opened, ERROR_SUCCESS, "the key of the environment opens");
+        let key = Key(key);
+        let mut names = Vec::new();
+        let mut name = vec![0_u16; NAME];
+        for at in 0.. {
+            let mut length = u32::try_from(name.len()).expect("the length of a name");
+            // SAFETY: the key is open, the name has the length given, and no value is asked for.
+            let read = unsafe {
+                RegEnumValueW(
+                    key.0,
+                    at,
+                    name.as_mut_ptr(),
+                    &raw mut length,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            if read == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            assert_eq!(read, ERROR_SUCCESS, "the name of a value reads");
+            let length = usize::try_from(length).expect("the length of a name");
+            if length > 0 {
+                names.push(OsString::from_wide(&name[..length]));
+            }
+        }
+        names
+    }
+}
+
+/// Holds that no variable which the registry keeps for the user or for the machine reaches the
+/// program by itself: each of them reaches it with the value that the process of `hive-pty` has,
+/// and not at all where that process does not have it. Windows alone keeps an environment there.
+/// The test reads the names alone, writes nothing there, and gives every variable a value of the
+/// test's own, so that no value of the person's is in what it says. Where the registry keeps no
+/// variable, it says so and holds nothing.
+#[cfg(windows)]
+#[test]
+fn no_variable_of_the_registry_reaches_the_program_by_itself() {
+    let (user, machine) = (registry::of_the_user(), registry::of_the_machine());
+    for (whose, names) in [("user", &user), ("machine", &machine)] {
+        if names.is_empty() {
+            println!("the registry of the {whose} keeps no variable, so none is judged here");
+        } else {
+            println!("{} variables of the {whose} are judged", names.len());
+        }
+    }
+    let kept: Vec<&OsString> = user.iter().chain(&machine).collect();
+    if kept.is_empty() {
+        return;
+    }
+    let value = "the value of the process";
+    let given = said_through_hive_pty(&|command| {
+        for name in &kept {
+            command.env(name, value);
+        }
+    });
+    let other: Vec<_> = kept
+        .iter()
+        .map(|name| name_of(name))
+        .filter(|name| given.get(name).map(Vec::as_slice) != Some(value.as_bytes()))
+        .collect();
+    assert!(
+        other.is_empty(),
+        "the program has not the value of the process for {other:?}"
+    );
+    let removed = said_through_hive_pty(&|command| {
+        for name in &kept {
+            command.env_remove(name);
+        }
+    });
+    let there: Vec<_> = kept
+        .iter()
+        .map(|name| name_of(name))
+        .filter(|name| removed.contains_key(name))
+        .collect();
+    assert!(
+        there.is_empty(),
+        "the program has {there:?}, which the process does not have"
+    );
 }
 
 #[test]
