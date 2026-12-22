@@ -186,10 +186,12 @@ Cheaper first is safe only with a check behind it. A rule can name a ladder:
 
 1. run at the routed tier;
 2. verify: tests, a script, a reviewer;
-3. on failure, retry once at the next tier up, with the failure attached;
-4. on a second failure, raise a needs-you item.
+3. on failure, retry at the next rung of the ladder, with the failure attached, and so on for each failure, one rung at a time;
+4. on a failure at the last rung, raise a needs-you item.
 
-What is judged is the cost per **completed** task. A cheap attempt that fails and is redone at full price costs more than starting at full price. Hive measures the escalation rate per rule so that rules can be corrected. The [analyser](analyser.md) turns that rate into proposals for the router's file.
+The router places a retry and is told no more than the tier that failed. Whoever starts the retry, the coordinator or the step of a workflow, attaches the failure to its brief. A retry beyond the budget is not lowered: it raises the item at once, and so does a failure at a tier that the budget had lowered off the ladder, where the item names both tiers.
+
+What is judged is the cost per **completed** task. A cheap attempt that fails and is redone at full price costs more than starting at full price. Hive measures the escalation rate per rule, the retries that its ladder placed over the first tries that it placed, so that rules can be corrected. A [rotation](rotation.md) of a session is neither. The [analyser](analyser.md) turns that rate into proposals for the router's file.
 
 ## Three levels of control
 
