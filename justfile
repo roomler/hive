@@ -200,7 +200,7 @@ release-sums folder="dist":
     node tools/release/sums.mjs {{ folder }}
 
 # Check the archive of a release, a full path, on a fresh runner of the forge: setup from it, the doctor, the web UI,
-# undo, and the user as before. It changes the user's own path, start at logon and folder: never run it on a person's machine.
+# a scenario through the hooks that setup wrote, undo, and the user as before. It changes the user's own path, start at logon and folder: never run it on a person's machine.
 release-check $HIVE_RELEASE_CHECK:
     cargo build --locked -p hive-testkit --bin hive-fake-harness
     cargo test --locked -p hive --test release -- --test-threads=1
