@@ -654,6 +654,50 @@ fn a_report_missing_or_in_part_is_never_a_pass_at_code_0() {
     }
 }
 
+/// A report that says passed at code 0 fails the node where a check asked of it did not run, was
+/// refused, was skipped or is missing, and where a check that was not asked did not come out as
+/// skipped or passed. A check that was not asked and was skipped stands against nothing.
+#[test]
+fn a_check_asked_that_did_not_pass_fails_the_node_whose_report_says_passed() {
+    let judged = |check: &str, outcome: Option<&str>| {
+        let mut said: serde_json::Value =
+            serde_json::from_str(&report(false)).expect("the report is JSON");
+        let checks = said["checks"].as_array_mut().expect("the checks");
+        checks.retain(|read| read["check"] != check);
+        if let Some(outcome) = outcome {
+            checks.push(json!({ "check": check, "outcome": outcome, "took_ms": 0, "said": null }));
+        }
+        let mut stand = Stand::new(None);
+        stand.said = vec![("quillon-7", "selftest", said.to_string())];
+        let mut asked = asked(8);
+        asked.nodes = Some(vec!["quillon-7".to_owned()]);
+        let results = run(&stand, &asked, &no_pause).expect("the check runs");
+        (results[0].outcome.clone(), exit_code(&results))
+    };
+    for (check, outcome, says) in [
+        ("restart", Some("not_run"), "restart not_run"),
+        ("restart", Some("refused"), "restart refused"),
+        ("restart", Some("skipped"), "restart skipped"),
+        ("restart", None, "restart missing"),
+        ("load", Some("not_run"), "load not_run"),
+        ("load", Some("refused"), "load refused"),
+    ] {
+        let (outcome, code) = judged(check, outcome);
+        assert!(
+            matches!(&outcome, Outcome::Failed { step: "selftest", why } if why.ends_with(&format!("not passed: {says}"))),
+            "{says}: {outcome:?}"
+        );
+        assert_eq!(code, 1, "{says}");
+    }
+    for outcome in ["skipped", "passed"] {
+        assert_eq!(
+            judged("load", Some(outcome)),
+            (Outcome::Passed, 0),
+            "{outcome}"
+        );
+    }
+}
+
 /// The row of the cell of `kind` in phase 1 in the table `text`.
 fn row_of(text: &str, kind: Kind) -> String {
     let start = format!("| {} | 1 |", kind.row());
