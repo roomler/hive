@@ -65,9 +65,7 @@ test(`the page file of hive open opens the web UI in ${ENGINE}`, async () => {
     await tab.goto(file);
     await shows(tab, "the web UI", tab.wait(TABS));
     await tab.waitAddress("/ui/cockpit");
-    const { status, output, errors } = await opened.ended;
-    assert.equal(status, 0, `hive open ends well: ${errors}`);
-    assert.ok(output.includes(opened.file), `hive open names the file that it gave the browser: ${output}`);
+    assert.deepEqual(await opened.ended, { status: 0, output: "Hive is open in the browser.\n", errors: "" });
 
     // Opening an address shows it and does nothing else: the one thing that the page sends is its
     // code, and whatever else it asks is a read.
@@ -85,6 +83,20 @@ test(`the page file of hive open opens the web UI in ${ENGINE}`, async () => {
     assert.match(headers["content-security-policy"] ?? "", /frame-ancestors 'none'/, "nothing frames the page");
     assert.equal(headers["cross-origin-opener-policy"], "same-origin", "the page leaves whoever opened it");
     assert.deepEqual([tab.refused(), tab.errors(), tab.violations()], [[], [], []]);
+  });
+});
+
+test("hive open ends with a failure where no browser opened its page, and the page opens later all the same", async () => {
+  await flow(async (running, browser) => {
+    const opened = await running.open();
+    const { status, output, errors } = await opened.ended;
+    assert.deepEqual([status, output], [1, ""], errors);
+    assert.match(errors, /^hive open: No page of Hive opened within 10 seconds\. /);
+    assert.ok(errors.includes(opened.file) && errors.includes("hive open --print"), `it names the file and what to run: ${errors}`);
+    const file = pathToFileURL(opened.file).href;
+    const tab = await browser.tab(running.origin, file);
+    await tab.goto(file);
+    await shows(tab, "the web UI", tab.wait(TABS));
   });
 });
 

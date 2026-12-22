@@ -18,22 +18,39 @@
 //! lives its minute in the person's terminal.
 //!
 //! The command never ends in silence. Where the program did not start, or ended with a failure, it
-//! says so, names `--print` and ends with a failure. Otherwise it prints one line that names the
-//! file that the browser was given and `--print`, and never the code: a browser that cannot read
-//! the file shows no page, and the person then knows what to run.
+//! says so, names `--print` and ends with a failure. Otherwise it says whether the page opened (see
+//! below), and never the code.
 //!
 //! A browser of a snap on Linux reads no hidden folder of the user's, so it is given a page in the
 //! folder of its own ([`snap`]), which goes once its code is dead.
 //!
-//! The command does not wait for the browser, and it holds no socket while it starts it: the
-//! connection that made the code is closed before the browser starts. It reads the status of the
-//! program that starts the browser where that status says something ([`READS_STATUS`]): `open`
-//! and `xdg-open` hand the file on and end, with a failure where they could not, as `xdg-open`
-//! with no desktop. The command waits for that status at most [`OPENER_WAIT`], by the timeout of a
-//! channel, as the client of the command line bounds its waits by the timeout of its socket, and
-//! reads no clock. Where `xdg-open` runs the browser itself and waits for it, the wait passes, the
-//! status is not read, and the command prints its line. `explorer.exe` ends with the status 1 also
-//! where it opened the file, so on Windows the status is not read.
+//! # Whether the page opened
+//!
+//! A program that takes a file and ends well says nothing of the browser: the browser may refuse
+//! the file, or show a refusal in the place of the page. The daemon knows, since a page hands its
+//! code in before anything else. So the command asks it whether the code was used
+//! (`daemon/opened.rs`), up to [`LOOKS`] times and [`LOOK_PAUSE`] apart, some ten seconds. Once a
+//! page used it, the command says that Hive is open and ends. Where none did, it says so, names
+//! `--print` and ends with a failure. The question uses no code, so a browser that takes longer to
+//! start still opens the page within the minute of its code. A daemon of an older version does not
+//! know the question: the command then prints which file the browser was given, as it cannot say
+//! more, and ends well.
+//!
+//! A snap that starts for the first time cannot read its page ([`snap`]). Its folder is there once
+//! it started, so the command waits no longer then: it takes the page away, says to run it again,
+//! and ends with a failure.
+//!
+//! # What it starts
+//!
+//! The command holds no socket while it starts the browser: the connection that made the code is
+//! closed before. It reads the status of the program that starts the browser where that status says
+//! something ([`READS_STATUS`]): `open` and `xdg-open` hand the file on and end, with a failure
+//! where they could not, as `xdg-open` with no desktop. The command waits for that status at most
+//! [`OPENER_WAIT`], by the timeout of a channel, as the client of the command line bounds its waits
+//! by the timeout of its socket, and reads no clock. Where `xdg-open` runs the browser itself and
+//! waits for it, the wait passes, the status is not read, and the command asks for its page.
+//! `explorer.exe` ends with the status 1 also where it opened the file, so on Windows the status is
+//! not read.
 //!
 //! # The file of the page
 //!
@@ -52,13 +69,15 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use hive_api::contract::door::CodeView;
+use hive_api::contract::door::{Code, CodeView, OpenRequest};
 use hive_api::contract::error::Problem;
 use hive_api::contract::routes::route;
 use hive_core::id::ProjectId;
 
 use super::client::{Client, NotTheDaemon};
 use crate::daemon::home::{NotOwn, read_api_file};
+use crate::daemon::opened::CodeUsed;
+use crate::daemon::paths::CODE;
 use crate::daemon::sources::pause;
 
 pub mod snap;
@@ -167,6 +186,15 @@ pub fn page(address: &str) -> String {
     )
 }
 
+/// How often the command asks the daemon whether a page used the code.
+pub const LOOKS: u32 = 40;
+
+/// How long it waits between two of these questions.
+pub const LOOK_PAUSE: Duration = Duration::from_millis(250);
+
+/// The line that the command prints once a page used the code.
+pub const OPENED: &str = "Hive is open in the browser.";
+
 /// What starts the browser on a file.
 pub trait Opener {
     /// Starts the browser of the system on `file`, and does not wait for the browser. It fails
@@ -181,6 +209,11 @@ pub trait Opener {
 
     /// Has the page of a snap taken away once its code is dead, and does not wait for that.
     fn take_away(&mut self, _snap: &Snap) {}
+
+    /// Waits between two questions whether the page opened.
+    fn wait(&mut self, wait: Duration) {
+        pause(wait);
+    }
 }
 
 /// The browser of the system, started by the program that each system starts a file with.
@@ -316,6 +349,49 @@ pub enum NotOpened {
     File(io::Error),
     /// The program that starts the browser did not start, or it ended with a failure ([`Failed`]).
     Browser(io::Error),
+    /// No page used the code within the wait: the line that names the file that the browser was
+    /// given.
+    NoPage(String),
+    /// The browser is a snap that started for the first time, and could not read its page.
+    FirstStart(Snap),
+}
+
+/// What the daemon says of the page that the browser was given.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Shown {
+    /// It used the code.
+    Yes,
+    /// It did not within the wait.
+    No,
+    /// It did not, and the browser is known by now to read no page from where this one lies.
+    Never,
+    /// The daemon did not say: it does not know the question, or it answers no more.
+    Unknown,
+}
+
+/// Asks the daemon whether a page used `code`, until one did, `never` says that none will, or the
+/// wait is over (the module doc, Whether the page opened).
+fn shown(client: &Client, code: &Code, never: &dyn Fn() -> bool, opener: &mut dyn Opener) -> Shown {
+    let Ok(asked) = serde_json::to_vec(&OpenRequest { code: code.clone() }) else {
+        return Shown::Unknown;
+    };
+    for look in 0..LOOKS {
+        if look > 0 {
+            opener.wait(LOOK_PAUSE);
+        }
+        let said = client
+            .ask("POST", CODE, &asked, super::tree::WAIT)
+            .ok()
+            .filter(|answered| answered.status == 200)
+            .and_then(|answered| serde_json::from_slice::<CodeUsed>(&answered.body).ok());
+        match said {
+            Some(CodeUsed { used: true }) => return Shown::Yes,
+            Some(CodeUsed { used: false }) if never() => return Shown::Never,
+            Some(CodeUsed { used: false }) => {}
+            None => return Shown::Unknown,
+        }
+    }
+    Shown::No
 }
 
 /// Asks the daemon of `home` for a code and opens the page, or prints its address.
@@ -345,6 +421,9 @@ pub fn open(
     }
     let page = page(&address);
     let snap = opener.snap();
+    let new = snap
+        .as_ref()
+        .is_some_and(|(snap, user)| !snap::is_folder(&snap.folder(user)));
     // A folder that is not there, or takes no file, leaves the page in the home.
     let beside = snap.as_ref().and_then(|(snap, user)| {
         let folder = snap.folder(user);
@@ -371,9 +450,31 @@ pub fn open(
         opener.take_away(snap);
     }
     opened.map_err(NotOpened::Browser)?;
+    // A snap that had no folder makes it as it starts, before it reads the page.
+    let folder = snap
+        .as_ref()
+        .map(|(snap, user)| snap.folder(user))
+        .filter(|_| new);
+    let started = || folder.as_deref().is_some_and(snap::is_folder);
     // The browser has the file: a line that cannot be written does not take that back.
-    let _ = writeln!(output, "{says}");
-    Ok(())
+    match shown(&client, &made.code, &started, opener) {
+        Shown::Yes => {
+            let _ = writeln!(output, "{OPENED}");
+            Ok(())
+        }
+        Shown::Unknown => {
+            let _ = writeln!(output, "{says}");
+            Ok(())
+        }
+        Shown::No => Err(NotOpened::NoPage(says)),
+        Shown::Never => {
+            // Where it stays, it holds a code that is dead within its minute.
+            let _ = fs::remove_file(&file);
+            Err(snap.map_or(NotOpened::NoPage(says), |(snap, _)| {
+                NotOpened::FirstStart(snap)
+            }))
+        }
+    }
 }
 
 /// The line that the command prints where the browser is a snap that has no folder yet, or whose
@@ -450,6 +551,14 @@ fn says(home: &Path, why: &NotOpened) -> String {
         NotOpened::File(error) => format!(
             "The page that opens Hive was not written into {}: {error}.",
             home.display()
+        ),
+        NotOpened::NoPage(given) => format!(
+            "No page of Hive opened within {} seconds. {given}",
+            (LOOK_PAUSE * (LOOKS - 1)).as_secs_f32().round()
+        ),
+        NotOpened::FirstStart(snap) => format!(
+            "No page of Hive opened: the default browser is the snap {}, which started for the first time and could not read it. Run `hive open` again, or `hive open --print` prints the address.",
+            snap.name()
         ),
         NotOpened::Browser(error) => match Failed::of(error) {
             Some(failed) => format!(
@@ -662,7 +771,7 @@ mod own {
 #[cfg(test)]
 mod tests {
     use std::io::Read as _;
-    use std::net::{Ipv4Addr, Shutdown, TcpListener};
+    use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -745,6 +854,94 @@ mod tests {
             }
         });
         (port, heard)
+    }
+
+    /// A daemon of a test in `home` that answers one request after another, as `answers` says in
+    /// turn, each with the proof of its nonce, and tells the first line, the token and the body of
+    /// each. Past the last of them nothing listens at its port.
+    fn answering(home: &Path, answers: Vec<(u16, String)>) -> mpsc::Receiver<Asked> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("the test binds a port");
+        write_api_file(
+            home,
+            &ApiFile {
+                api: MAJOR,
+                port: listener.local_addr().expect("a bound port").port(),
+                token: Token::from_bytes([7; 32]),
+                proof: key(),
+            },
+        )
+        .expect("api.json is written");
+        let (says, heard) = mpsc::channel();
+        std::thread::spawn(move || {
+            for (status, body) in answers {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let _ = stream.set_read_timeout(Some(HEARD_WITHIN));
+                let mut head = Vec::new();
+                let mut byte = [0; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let field = |name: &str| {
+                    head.lines()
+                        .find_map(|line| line.strip_prefix(&format!("{name}: ")))
+                        .unwrap_or_default()
+                        .to_owned()
+                };
+                let mut asked = vec![0; field("Content-Length").parse().unwrap_or(0)];
+                let _ = stream.read_exact(&mut asked);
+                let nonce = Nonce::read(&field(NONCE)).expect("the request carries a nonce");
+                let _ = says.send(Asked {
+                    line: head.lines().next().unwrap_or_default().to_owned(),
+                    token: field("Authorization"),
+                    body: String::from_utf8_lossy(&asked).into_owned(),
+                });
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{PROOF}: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    key().prove(&nonce),
+                    body.len()
+                );
+                let _ = stream.shutdown(Shutdown::Write);
+                let _ = stream.read_to_end(&mut Vec::new());
+            }
+        });
+        heard
+    }
+
+    /// One request that the daemon of a test heard ([`answering`]).
+    #[derive(PartialEq, Eq, Debug)]
+    struct Asked {
+        line: String,
+        token: String,
+        body: String,
+    }
+
+    /// What the daemon says of a code: whether a page used it.
+    fn said(used: bool) -> (u16, String) {
+        let said = serde_json::to_string(&CodeUsed { used }).expect("the answer writes");
+        (200, said)
+    }
+
+    /// An opener of a test that takes the file, and records each wait between two questions, for
+    /// which it does not wait.
+    #[derive(Default)]
+    struct Patient {
+        opened: usize,
+        waited: Vec<Duration>,
+    }
+
+    impl Opener for Patient {
+        fn open(&mut self, _file: &Path) -> io::Result<()> {
+            self.opened += 1;
+            Ok(())
+        }
+
+        fn wait(&mut self, wait: Duration) {
+            self.waited.push(wait);
+        }
     }
 
     /// The status of a code that the daemon made, as the contract names it and the daemon answers.
@@ -1176,49 +1373,92 @@ mod tests {
         assert_eq!(made_status(), Some(made.answer.status()));
     }
 
+    /// The daemon of this build in the process of the test, on the simulated clock and with the
+    /// seeded entropy of the kit, as `tests/cli/daemon.rs` of block B15 starts it: no fake answers
+    /// for it.
+    struct Served {
+        port: u16,
+        stop: tokio::sync::oneshot::Sender<()>,
+        end: mpsc::Receiver<io::Result<()>>,
+    }
+
+    impl Served {
+        fn start(home: &Path) -> Self {
+            use std::sync::Arc;
+
+            use hive_core::clock::{SeededEntropy, SimulatedClock};
+
+            use crate::daemon::diagnostics::Diagnostics;
+            use crate::daemon::hub::Given;
+            use crate::daemon::listen::{Config, serve, start_given};
+
+            let started = start_given(
+                &Config {
+                    home: home.to_owned(),
+                    until_stdin_ends: false,
+                    detached: false,
+                    dev: None,
+                },
+                Arc::new(SimulatedClock::new(Timestamp::MIN)),
+                Arc::new(SeededEntropy::new(7)),
+                Diagnostics::new().0,
+                Given::default(),
+            )
+            .unwrap_or_else(|why| panic!("the daemon of the test starts: {why}"));
+            let port = started.port;
+            let (stop, stops) = tokio::sync::oneshot::channel::<()>();
+            let (ended, end) = mpsc::channel();
+            std::thread::spawn(move || {
+                let served = serve(started, async move {
+                    let _ = stops.await;
+                });
+                let _ = ended.send(served);
+            });
+            Self { port, stop, end }
+        }
+
+        fn stop(self) {
+            let _ = self.stop.send(());
+            self.end
+                .recv_timeout(HEARD_WITHIN)
+                .expect("the serving ends once it is stopped")
+                .expect("the serving ends well");
+        }
+    }
+
+    /// The status of the answer to a page of the daemon at `port` that hands `code` in.
+    fn handed_in(port: u16, code: &str) -> u16 {
+        let mut stream =
+            TcpStream::connect((Ipv4Addr::LOCALHOST, port)).expect("the daemon listens");
+        stream
+            .set_read_timeout(Some(HEARD_WITHIN))
+            .expect("the wait of the test");
+        let body = format!(r#"{{"code":"{code}"}}"#);
+        write!(
+            stream,
+            "POST /v1/open HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .expect("the page asks");
+        let mut answer = String::new();
+        stream
+            .read_to_string(&mut answer)
+            .expect("the daemon answers");
+        answer
+            .split(' ')
+            .nth(1)
+            .and_then(|status| status.parse().ok())
+            .unwrap_or_else(|| panic!("an answer with a status: {answer}"))
+    }
+
     #[test]
     fn open_with_print_takes_a_code_of_the_server_of_the_api() {
-        use std::sync::Arc;
-
-        use hive_core::clock::{SeededEntropy, SimulatedClock};
-        use tokio::sync::oneshot;
-
-        use crate::daemon::diagnostics::Diagnostics;
-        use crate::daemon::hub::Given;
-        use crate::daemon::listen::{Config, serve, start_given};
-
         let test = Home::new("open-served").expect("a home of the test");
         let home = test.folder();
-        // The daemon of this build in the process of the test, on the simulated clock and with
-        // the seeded entropy of the kit, as `tests/cli/daemon.rs` of block B15 starts it: no fake
-        // answers for it.
-        let started = start_given(
-            &Config {
-                home: home.to_owned(),
-                until_stdin_ends: false,
-                detached: false,
-                dev: None,
-            },
-            Arc::new(SimulatedClock::new(Timestamp::MIN)),
-            Arc::new(SeededEntropy::new(7)),
-            Diagnostics::new().0,
-            Given::default(),
-        )
-        .unwrap_or_else(|why| panic!("the daemon of the test starts: {why}"));
-        let port = started.port;
-        let (stop, stops) = oneshot::channel::<()>();
-        let (ended, end) = mpsc::channel();
-        std::thread::spawn(move || {
-            let served = serve(started, async move {
-                let _ = stops.await;
-            });
-            let _ = ended.send(served);
-        });
+        let served = Served::start(home);
+        let port = served.port;
         let ran = ran(home, &["--print"], &mut Never);
-        let _ = stop.send(());
-        end.recv_timeout(HEARD_WITHIN)
-            .expect("the serving ends once it is stopped")
-            .expect("the serving ends well");
+        served.stop();
         let (code, output, errors) = ran;
         assert_eq!(
             code,
@@ -1410,6 +1650,236 @@ mod tests {
             "a program that ends with a failure is a page that was not opened, and no line says that the browser was given it"
         );
         assert_eq!(opener.opened.len(), 1, "the program was started once");
+    }
+
+    /// The command asks with the token of `api.json` whether a page used the code that it was given,
+    /// until one did, and only then says that Hive is open.
+    #[test]
+    fn open_says_that_hive_is_open_once_a_page_used_the_code() {
+        let test = Home::new("open-used").expect("a home of the test");
+        let home = test.folder();
+        let heard = answering(
+            home,
+            vec![
+                (created(), made("a+b")),
+                said(false),
+                said(false),
+                said(true),
+            ],
+        );
+        let mut opener = Patient::default();
+        assert_eq!(
+            ran(home, &[], &mut opener),
+            (ExitCode::SUCCESS, format!("{OPENED}\n"), String::new())
+        );
+        assert_eq!(opener.opened, 1);
+        assert_eq!(
+            opener.waited, [LOOK_PAUSE; 2],
+            "it waits between two questions alone, and no longer than the page takes"
+        );
+        let token = format!("Bearer {}", Token::from_bytes([7; 32]).as_str());
+        let asked: Vec<Asked> = heard.iter().skip(1).collect();
+        assert_eq!(asked.len(), 3);
+        for one in asked {
+            assert_eq!(
+                one,
+                Asked {
+                    line: "POST /daemon/code HTTP/1.1".to_owned(),
+                    token: token.clone(),
+                    body: r#"{"code":"a+b"}"#.to_owned(),
+                }
+            );
+        }
+    }
+
+    /// The fault that this wait is for: the program that starts the browser took the file, and no
+    /// page of Hive came of it.
+    #[test]
+    fn open_fails_where_no_page_used_the_code_and_names_print() {
+        let test = Home::new("open-unused").expect("a home of the test");
+        let home = test.folder();
+        let looks = usize::try_from(LOOKS).expect("a count");
+        let mut answers = vec![(created(), made("secret"))];
+        answers.extend(std::iter::repeat_n(said(false), looks));
+        let heard = answering(home, answers);
+        let mut opener = Patient::default();
+        assert_eq!(
+            ran(home, &[], &mut opener),
+            (
+                ExitCode::FAILURE,
+                String::new(),
+                format!(
+                    "hive open: No page of Hive opened within 10 seconds. {}\n",
+                    given(&home.join(PAGE_FILE))
+                )
+            ),
+            "it says what it saw, which file the browser has, and what to run, and never the code"
+        );
+        assert_eq!(opener.waited, vec![LOOK_PAUSE; looks - 1]);
+        assert_eq!(heard.iter().count(), looks + 1);
+        assert!(
+            home.join(PAGE_FILE).exists(),
+            "a browser that takes longer still finds its page"
+        );
+    }
+
+    /// A daemon of an older version answers that it knows no such path, and one that ended answers
+    /// nothing. Neither says anything against the page, so the command says what it did.
+    #[test]
+    fn open_ends_well_where_the_daemon_does_not_say_whether_a_page_opened() {
+        let unknown = (
+            404,
+            r#"{"error":"not_found","message":"No such path."}"#.to_owned(),
+        );
+        for then in [vec![unknown], vec![(200, "{}".to_owned())], Vec::new()] {
+            let test = Home::new("open-older").expect("a home of the test");
+            let home = test.folder();
+            let mut answers = vec![(created(), made("secret"))];
+            answers.extend(then.clone());
+            let _heard = answering(home, answers);
+            let mut opener = Patient::default();
+            assert_eq!(
+                ran(home, &[], &mut opener),
+                (
+                    ExitCode::SUCCESS,
+                    format!("{}\n", given(&home.join(PAGE_FILE))),
+                    String::new()
+                ),
+                "{then:?}"
+            );
+            assert!(opener.waited.is_empty(), "it asks once: {then:?}");
+        }
+    }
+
+    /// The daemon of this build and the command: the question finds the code that a page handed in,
+    /// and leaves one that none did to a browser that takes longer.
+    #[test]
+    fn open_asks_the_daemon_of_this_build_and_leaves_the_code_to_a_slow_browser() {
+        /// A browser of a test: it hands in the code of its page as the page does, or is slow.
+        struct Page {
+            port: u16,
+            slow: bool,
+            code: Option<String>,
+        }
+
+        impl Opener for Page {
+            fn open(&mut self, file: &Path) -> io::Result<()> {
+                let text = fs::read_to_string(file)?;
+                let (_, code) = text.split_once("#code=").expect("the page holds the code");
+                let (code, _) = code.split_once('"').expect("the address ends");
+                self.code = Some(code.to_owned());
+                if !self.slow {
+                    assert_eq!(handed_in(self.port, code), 200);
+                }
+                Ok(())
+            }
+
+            fn wait(&mut self, _wait: Duration) {}
+        }
+
+        let test = Home::new("open-asks").expect("a home of the test");
+        let home = test.folder();
+        let served = Served::start(home);
+        let mut quick = Page {
+            port: served.port,
+            slow: false,
+            code: None,
+        };
+        let opened = ran(home, &[], &mut quick);
+        let mut slow = Page {
+            slow: true,
+            code: None,
+            ..quick
+        };
+        let (code, output, errors) = ran(home, &[], &mut slow);
+        let late = slow.code.as_deref().map(|code| handed_in(slow.port, code));
+        served.stop();
+        assert_eq!(
+            opened,
+            (ExitCode::SUCCESS, format!("{OPENED}\n"), String::new())
+        );
+        assert_eq!(code, ExitCode::FAILURE, "{output}");
+        assert!(errors.contains("No page of Hive opened"), "{errors}");
+        assert_eq!(
+            late,
+            Some(200),
+            "the code still opens the page after the command ended"
+        );
+    }
+
+    /// The first start of a snap makes the folder that it reads, too late for the page: the command
+    /// waits no longer, takes the page away and says to run it again, which then opens Hive.
+    #[test]
+    fn open_with_a_snap_that_starts_for_the_first_time_says_at_once_to_run_it_again() {
+        /// A snap that is there from its first start on, and a page that opens from its folder.
+        struct FirstStart {
+            user: PathBuf,
+            opened: Vec<PathBuf>,
+            waited: usize,
+        }
+
+        impl Opener for FirstStart {
+            fn open(&mut self, file: &Path) -> io::Result<()> {
+                self.opened.push(file.to_owned());
+                Ok(())
+            }
+
+            fn snap(&mut self) -> Option<(Snap, PathBuf)> {
+                Some((Snap::named("firefox")?, self.user.clone()))
+            }
+
+            fn wait(&mut self, _wait: Duration) {
+                self.waited += 1;
+                if self.waited == 3 {
+                    let folder = self.user.join("snap").join("firefox").join("common");
+                    fs::create_dir_all(folder).expect("the snap makes its folder");
+                }
+            }
+        }
+
+        let test = Home::new("open-snap-first").expect("a folder of the test");
+        let home = test.folder().join(".hive");
+        fs::create_dir(&home).expect("the home of the test");
+        let mut opener = FirstStart {
+            user: test.folder().to_owned(),
+            opened: Vec::new(),
+            waited: 0,
+        };
+        let mut answers = vec![(created(), made("secret"))];
+        answers.extend(std::iter::repeat_n(said(false), 4));
+        let heard = answering(&home, answers);
+        let (code, output, errors) = ran(&home, &[], &mut opener);
+        assert_eq!((code, output.as_str()), (ExitCode::FAILURE, ""), "{errors}");
+        assert!(
+            errors.contains("the snap firefox, which started for the first time")
+                && errors.contains("Run `hive open` again")
+                && errors.contains("hive open --print")
+                && !errors.contains("secret"),
+            "{errors}"
+        );
+        assert_eq!(
+            heard.iter().count(),
+            5,
+            "it asks no more once the snap started"
+        );
+        assert_eq!(opener.opened, [home.join(PAGE_FILE)]);
+        assert!(!home.join(PAGE_FILE).exists(), "nobody can read the page");
+
+        // From then on the page lies in the folder, and a page that takes a moment is waited for.
+        let _heard = answering(
+            &home,
+            vec![(created(), made("secret")), said(false), said(true)],
+        );
+        let (code, output, errors) = ran(&home, &[], &mut opener);
+        assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+        assert_eq!(output, format!("{OPENED}\n"));
+        assert_eq!(
+            opener.opened[1],
+            Snap::named("firefox")
+                .expect("a name")
+                .folder(test.folder())
+                .join(snap::PAGE_FILE)
+        );
     }
 
     #[test]
