@@ -453,10 +453,7 @@ pub(crate) fn decided(
         ..fields(
             id,
             second,
-            Data::PlacementDecided(Decided {
-                placement: chosen(tier),
-                level,
-            }),
+            Data::PlacementDecided(Decided::by_the_router(chosen(tier), level)),
         )
     })
 }
@@ -478,10 +475,7 @@ pub(crate) fn worker_decided(
         ..fields(
             id,
             second,
-            Data::PlacementDecided(Decided {
-                placement: chosen(tier),
-                level: Level::Shadow,
-            }),
+            Data::PlacementDecided(Decided::by_the_router(chosen(tier), Level::Shadow)),
         )
     })
 }
