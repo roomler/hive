@@ -16,7 +16,9 @@
 //! The sample is the whole home, its ids beside its store, and it is put in place before the
 //! release before is set up over it, as a person's home stands when they upgrade: the key of the
 //! record of the profile that setup writes is derived from the node of the home, so a home whose
-//! ids changed after setup holds no record of its profile for undo.
+//! ids changed after setup holds no record of its profile for undo. Hive itself makes the folder of
+//! that home, as it made the person's: one that the test made would take the rights of the folder
+//! above it, in which others may write on the drive of a runner, and the doctor says so.
 //!
 //! The installed daemon reads the clock of the system, on whose day no checkpoint of `ep-7` lies,
 //! so the views are read once it has stopped, from a daemon of this build on the upgraded home,
@@ -36,6 +38,7 @@ use std::time::Duration as Wait;
 
 use hive::cli::client::read_answer;
 use hive::daemon::diagnostics::Diagnostics;
+use hive::daemon::home::write_own_file;
 use hive::daemon::hub::{Given, ONLINE_AFTER_REPORT_MS};
 use hive::daemon::listen::{Config, Started, serve, start_given};
 use hive_api::contract::views::{
@@ -455,6 +458,9 @@ fn an_upgrade_keeps_the_twelve_hours_of_ep7_intact() {
     let place = Place::new("keeps");
     let before = place.unpack(&named.before, "before");
     let after = place.unpack(&named.after, "after");
+    // The home is made with its first file, for its user alone, and hands its rights to the rest.
+    write_own_file(&place.home, FILE, b"")
+        .unwrap_or_else(|why| panic!("the home {} is made: {why}", place.home.display()));
     put(&named.sample, &place.home);
     place.setup(&before);
     place.setup(&after);
