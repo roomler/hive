@@ -45,6 +45,10 @@
 //! The registry makes each rule; [`in_force`] gives the rules of a snapshot with their projects
 //! found, which the inbox of `hive-orch` decides with. A rule is taken back by taking it out of its
 //! file: the next snapshot holds it no longer.
+//!
+//! The schema for editors, `hive-inbox.schema.json`, refuses what one key alone says: a key that the
+//! file does not know, a kind whose recommendation no rule takes, a wait that is none, and a pattern
+//! that is too long or empty. The rest of the rules is the load's.
 
 use hive_core::event::tool::ToolClass;
 use hive_core::id::ProjectId;
@@ -79,6 +83,15 @@ const PATTERNS: &[FilePattern] = &[
 
 /// The kinds of item whose recommendation a `recommended` rule may take, by their names.
 pub const RECOMMENDED_KINDS: &[&str] = &["question", "failure", "firing", "limit"];
+
+/// The schema of `kinds`: one kind at least, each of [`RECOMMENDED_KINDS`].
+fn kinds_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "array",
+        "minItems": 1,
+        "items": { "type": "string", "enum": RECOMMENDED_KINDS },
+    })
+}
 
 /// The classes whose `yes` names its patterns.
 fn names_its_patterns(class: &ToolClass) -> bool {
@@ -426,6 +439,7 @@ pub struct YesFile {
     pub classes: Vec<String>,
     /// The patterns of what a call asks that it allows.
     #[serde(default)]
+    #[schemars(inner(length(min = 1, max = 256)))]
     pub patterns: Vec<String>,
     /// The consequences the person allows in words.
     #[serde(default)]
@@ -437,8 +451,10 @@ pub struct YesFile {
 #[serde(deny_unknown_fields)]
 pub struct RecommendedFile {
     /// The kinds whose recommendation it takes: `question`, `failure`, `firing` or `limit`.
+    #[schemars(schema_with = "kinds_schema")]
     pub kinds: Vec<String>,
     /// The wait from the raise: a number and `s`, `m`, `h` or `d`.
+    #[schemars(regex(pattern = r"^[0-9]*[1-9][0-9]*[smhd]$"))]
     pub after: String,
 }
 
@@ -452,6 +468,7 @@ pub struct AskFile {
     pub classes: Vec<String>,
     /// The patterns of what a call asks that it asks about, or none for every call.
     #[serde(default)]
+    #[schemars(inner(length(min = 1, max = 256)))]
     pub patterns: Vec<String>,
     /// The consequences it always asks about.
     #[serde(default)]
