@@ -278,7 +278,7 @@ function itemOf(loaded: Loaded, item: InboxItemView, seen: Seen): NeedRow {
 
 /** What a character of an agent's words may not do: act as a control character, turn the direction
  * of the text around it, or stand unseen, as the fillers that are drawn as a blank do. */
-const UNSEEN = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u115f\u1160\u2800\u3164\uffa0]/gu;
+const UNSEEN = /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}\u2800]/gu;
 
 /** The text of `words` with every such character but a new line and a tab written as its escape, as
  * `\u{1b}`, as the terminal writes it. */
