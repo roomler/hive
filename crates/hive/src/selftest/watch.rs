@@ -12,8 +12,9 @@
 //! there is held otherwise: every path it writes passes [`Prefix::hold`](super::prefix::Prefix::hold),
 //! and every child gets the prefix's home and configuration folder. On a clean hosted runner the
 //! end-to-end test, which a later part of block B25 builds, will list the whole profile of the user
-//! beside these. The entry at logon of the person's default home, `hive-daemon`, is not listed
-//! either.
+//! beside these. The entry at logon of the person's default home is not listed on Linux and macOS,
+//! where its name is `hive-daemon` alone. On Windows it is named by the path of the home as every
+//! other is, so it is listed, and an install or an uninstall of it during the run counts as a change.
 //!
 //! A link is listed as a link and never followed. A place that does not read is listed as one
 //! entry of the kind `unread`, with why where the system said it: `schtasks` is asked once more
@@ -35,7 +36,8 @@ use super::prefix::{MARKER, Prefix};
 use super::process::{self, system_program};
 use super::report::Watched;
 
-/// The start of the name of an entry at logon of a home of block B14 that is not the default one.
+/// The start of the name of an entry at logon of a home of block B14: of any home on Windows, and of
+/// one that is not the default one elsewhere.
 pub const LOGON_START: &str = "hive-daemon-";
 
 /// The deepest that a list goes below a place, so that a loop of folders ends.
