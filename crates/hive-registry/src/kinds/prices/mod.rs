@@ -1141,7 +1141,7 @@ mod tests {
                 assert!(priced.is_ok(), "{spelling} {class:?}: {priced:?}");
                 assert_eq!(cost(&normal), priced, "{spelling} {class:?}");
                 assert_eq!(cost(&Billing::NONE), priced, "{spelling} {class:?}");
-                if spelling == "claude-opus-5-5" {
+                if ["claude-opus-5-6", "claude-opus-5-5"].contains(&spelling.as_ref()) {
                     assert_ne!(cost(&fast), priced, "{spelling} {class:?}");
                 }
             }
@@ -1193,7 +1193,7 @@ mod tests {
     #[test]
     fn the_home_table_is_laid_over_the_shipped_one() {
         let snapshot = with_home(
-            "as_of = 2026-12-14\n[[model]]\nnames = [\"claude-opus-5-5\", \"opus-of-a-proxy\"]\nwindow = 500000\n\
+            "as_of = 2026-12-23\n[[model]]\nnames = [\"claude-opus-5-5\", \"opus-of-a-proxy\"]\nwindow = 500000\n\
              [[model.price]]\nfrom = 2026-12-14\ninput = 1\n",
         );
         assert_eq!(snapshot.problems(), &[]);
@@ -1233,7 +1233,7 @@ mod tests {
                 .ok(),
             Some(dollars("20"))
         );
-        assert_eq!(list.as_of(), at("2026-12-14T00:00:00.000Z"));
+        assert_eq!(list.as_of(), at("2026-12-23T00:00:00.000Z"));
         assert_eq!(
             list.window(&model("claude-opus-5-5")).map(Count::get),
             Some(500_000)
@@ -1249,7 +1249,7 @@ mod tests {
             &Memory::new(),
         ))
         .unwrap_or_else(|| panic!("the shipped table"));
-        assert_eq!(shipped.as_of(), at("2026-12-13T00:00:00.000Z"));
+        assert_eq!(shipped.as_of(), at("2026-12-22T00:00:00.000Z"));
         // And with a table of the home that does not load, too, which says why.
         let broken = with_home("as_of = 2026-12-14\n[[model]]\nnames = []\n");
         assert_eq!(said(&broken), [(3, 1, Code::WrongValue)]);
@@ -1264,7 +1264,7 @@ mod tests {
         let shipped = snapshot.all::<PricesKind>();
         assert_eq!(shipped.len(), SHIPPED.len());
         let list = &shipped[0].definition;
-        assert_eq!(list.as_of(), at("2026-12-13T00:00:00.000Z"));
+        assert_eq!(list.as_of(), at("2026-12-22T00:00:00.000Z"));
         // Each spelling of every model of the vendor's page, by which Claude Code names it, has a
         // window and a price of each class, under no condition, at any time.
         let spellings = [
@@ -1274,6 +1274,7 @@ mod tests {
             "claude-mythos-5-1",
             "claude-fable-5",
             "claude-mythos-5",
+            "claude-opus-5-6",
             "claude-opus-5-5",
             "claude-opus-5",
             "claude-opus-4-8",
@@ -1283,6 +1284,7 @@ mod tests {
             "claude-opus-4-5",
             "claude-opus-4-1-20250805",
             "claude-opus-4-20250514",
+            "claude-sonnet-5-6",
             "claude-sonnet-5-5",
             "claude-sonnet-5",
             "claude-sonnet-4-6",
@@ -1313,7 +1315,7 @@ mod tests {
         for spelling in spellings {
             assert!(list.window(&model(spelling)).is_some(), "{spelling}");
             for class in classes {
-                for when in ["1970-01-01T00:00:00.000Z", "2026-12-13T00:00:00.000Z"] {
+                for when in ["1970-01-01T00:00:00.000Z", "2026-12-22T00:00:00.000Z"] {
                     for billing in [&Billing::NONE, &neutral] {
                         let cost =
                             list.table
@@ -1336,7 +1338,7 @@ mod tests {
             let counts = TokenCounts::new(fields).unwrap_or_else(|_| panic!("counts"));
             list.table.cost(
                 &model(spelling),
-                at("2026-12-13T00:00:00.000Z"),
+                at("2026-12-22T00:00:00.000Z"),
                 &counts,
                 billing,
             )
@@ -1374,6 +1376,43 @@ mod tests {
             ),
             Ok(dollars("0.5"))
         );
+        // The models of December 2026, each class as the vendor's page prices it.
+        let hour = TokenClass::CacheWrite {
+            lifetime: lifetime(60),
+        };
+        let five = TokenClass::CacheWrite {
+            lifetime: lifetime(5),
+        };
+        for (spelling, billing, prices) in [
+            (
+                "claude-opus-5-6",
+                &Billing::NONE,
+                ["4", "20", "0.2", "5", "8"],
+            ),
+            ("claude-opus-5-6", &fast, ["8", "40", "0.4", "10", "16"]),
+            (
+                "claude-sonnet-5-6",
+                &Billing::NONE,
+                ["2", "10", "0.1", "2.5", "4"],
+            ),
+        ] {
+            let classes = [
+                TokenClass::Input {},
+                TokenClass::Output {},
+                TokenClass::CacheRead {},
+                five,
+                hour,
+            ];
+            for (class, price) in classes.into_iter().zip(prices) {
+                let cost = list.table.cost(
+                    &model(spelling),
+                    at("2026-12-22T00:00:00.000Z"),
+                    &million(class),
+                    billing,
+                );
+                assert_eq!(cost, Ok(dollars(price)), "{spelling} {class:?}");
+            }
+        }
         // Batch and inference in the United States have no rows: their cost is unknown.
         for unknown in [
             under(&[("service_tier", "batch")]),
@@ -1385,13 +1424,13 @@ mod tests {
         let unit = |text: &str| ExternalId::try_from(text.to_owned()).ok();
         let search = unit("web_search_requests").and_then(|unit| {
             list.table
-                .use_row(&unit, at("2026-12-13T00:00:00.000Z"))
+                .use_row(&unit, at("2026-12-22T00:00:00.000Z"))
                 .map(|row| row.per_million)
         });
         assert_eq!(search, Some(dollars("10000")));
         let fetch = unit("web_fetch_requests").and_then(|unit| {
             list.table
-                .use_row(&unit, at("2026-12-13T00:00:00.000Z"))
+                .use_row(&unit, at("2026-12-22T00:00:00.000Z"))
                 .map(|row| row.per_million)
         });
         assert_eq!(fetch, Some(Money::ZERO));

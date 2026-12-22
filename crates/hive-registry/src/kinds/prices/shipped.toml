@@ -15,7 +15,7 @@
 # `standard` in a transcript, and `normal` in what its telemetry writes of the same setting. So
 # `speed` lists both.
 
-as_of = 2026-12-13
+as_of = 2026-12-22
 neutral = { inference_geo = "global", service_tier = "standard", speed = ["standard", "normal"] }
 
 [[model]]
@@ -99,6 +99,27 @@ input = "10"
 output = "50"
 cache_read = "1"
 cache_write = { "5m" = "12.50", "1h" = "20" }
+
+[[model]]
+names = ["claude-opus-5-6"]
+window = 1000000
+
+[[model.price]]
+from = 1970-01-01
+input = "4"
+output = "20"
+cache_read = "0.20"
+cache_write = { "5m" = "5", "1h" = "8" }
+
+# The page prices fast mode of this model, which the vendor offers on a cloud platform that it runs
+# itself, and not yet on the Claude API.
+[[model.price]]
+from = 1970-01-01
+when = { speed = "fast" }
+input = "8"
+output = "40"
+cache_read = "0.40"
+cache_write = { "5m" = "10", "1h" = "16" }
 
 [[model]]
 names = ["claude-opus-5-5"]
@@ -203,6 +224,17 @@ input = "15"
 output = "75"
 cache_read = "1.50"
 cache_write = { "5m" = "18.75", "1h" = "30" }
+
+[[model]]
+names = ["claude-sonnet-5-6"]
+window = 1000000
+
+[[model.price]]
+from = 1970-01-01
+input = "2"
+output = "10"
+cache_read = "0.10"
+cache_write = { "5m" = "2.50", "1h" = "4" }
 
 [[model]]
 names = ["claude-sonnet-5-5"]
