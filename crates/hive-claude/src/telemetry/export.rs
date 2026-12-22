@@ -26,10 +26,10 @@
 //! minute ([`HELPER_INTERVAL_MS`]). A batch sent after a start of the daemon and before the next
 //! call of the helper is refused with `401` and dropped, and so a start of the daemon, or a
 //! session that started before it, loses at most a minute of telemetry: the requests of the main
-//! thread and of the workers stand in the transcript, but the side requests of that minute, the
-//! title, a suggestion, a search of the web and a compaction, which telemetry alone writes, are
-//! lost, and so are telemetry's reports on the others. A key that admits `/telemetry/` alone and
-//! outlives a start of the daemon (decision D2) is a later change.
+//! thread and of the workers stand in the transcript, but the side requests of that minute
+//! ([`super::record::SIDE`]), which telemetry alone writes, are lost, and so are telemetry's
+//! reports on the others. A key that admits `/telemetry/` alone and outlives a start of the daemon
+//! (decision D2) is a later change.
 //!
 //! Setup writes nothing of telemetry where the settings name any key of [`TAKEN_BY`] already, and
 //! says which: the person's own export stays as it is. Setup and its undo take a helper for Hive's

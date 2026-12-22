@@ -63,11 +63,12 @@ pub const SHAPES: &[(&str, Option<&str>, Known)] = &[
     ("agent-name", None, Known::Passed),
     ("api-request-route", None, Known::Passed),
     ("system", Some("compact_boundary"), Known::Passed),
-    // As of release 2.1.354. Each stands beside a line that says the same and that the importer
-    // reads or passes over: the start of a call beside the line of the call, a call that was
-    // declined beside its result, and the file that a call is about to write beside that call. What
-    // they alone hold is when the call started or was declined and which copy of the file the
-    // harness keeps, which no event takes from a transcript.
+    // As of release 2.1.354. Each stands beside a line that names the same call or file and that the
+    // importer reads or passes over: the start of a call beside the line of the call, a call that
+    // was declined beside its result, and the file that a call is about to write beside that call.
+    // What they alone hold is that a call started, which tells one that ran and has no result from
+    // one that waited for a permission, when it started or was declined, and which copy of the file
+    // the harness keeps. No event takes any of it from a transcript.
     ("call-started", None, Known::Passed),
     ("declined-call", None, Known::Passed),
     ("file-history-delta", None, Known::Passed),

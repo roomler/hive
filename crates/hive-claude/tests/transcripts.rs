@@ -172,12 +172,13 @@ fn every_line_of_the_recordings_has_a_shape_that_the_probe_knows() {
     }
 }
 
-/// The three kinds of line that release 2.1.354 adds are passed over, since what they say of a
-/// session stands on another line of the same transcript: the call, its tool and its input on the
+/// The three kinds of line that release 2.1.354 adds are passed over, since what an event would take
+/// from them stands on another line of the same transcript: the call, its tool and its input on the
 /// line of the call, the words of the refusal on the line of its result, and the file on the line
 /// of the call that wrote it. The keys of each kind are held whole, with those that say what no
 /// other line says: the time at which a call started or was declined, that of the person's answer,
-/// and the copy of a file that the harness keeps. A line that says more has a key that is not
+/// and the copy of a file that the harness keeps. That a call started at all is said by its
+/// `call-started` alone where it has no result, as that of the run ended from outside. A line that says more has a key that is not
 /// listed here, and fails.
 #[test]
 fn the_lines_that_2_1_354_adds_repeat_what_other_lines_say() {

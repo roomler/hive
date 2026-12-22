@@ -22,7 +22,7 @@
 
 mod telemetry_scrub;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -30,7 +30,7 @@ use hive_adapter::{Adapter, Cx, Input, Known, Observed, Tree};
 use hive_claude::adapter::ClaudeCode;
 use hive_claude::telemetry::export::{self, LOGS_PATH};
 use hive_core::clock::{SeededEntropy, SimulatedClock};
-use hive_core::event::{EventId, Source};
+use hive_core::event::{Data, EventId, Source};
 use hive_core::id::{ExternalId, NodeId, RANDOM_BYTES, SessionId};
 use hive_core::spine::EndCause;
 use hive_core::time::Timestamp;
@@ -215,6 +215,101 @@ fn the_recorded_bodies_of_every_version_give_their_expected_events() {
             release.display()
         );
     }
+}
+
+/// The three side requests that release 2.1.354 adds use no tool of a server: the cost that the
+/// harness states for each is that of its tokens alone, at the vendor's list price of its model. A
+/// use would show, as the fee of the recorded search of the web does. So each is written with its
+/// uses reported as none, and the search with uses that are not reported.
+#[test]
+fn the_side_requests_that_2_1_354_adds_cost_their_tokens_alone() {
+    /// The fee of one search of the web, in micro-dollars.
+    const SEARCH: i64 = 10_000;
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for (name, bytes) in bodies(&root().join("release-2.1.354")) {
+        let body: Value =
+            serde_json::from_slice(&bytes).unwrap_or_else(|error| panic!("{name}: {error}"));
+        let written = observed(&bytes);
+        for record in body["resourceLogs"][0]["scopeLogs"][0]["logRecords"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let value = |key: &str| -> Option<&Value> {
+                record["attributes"]
+                    .as_array()?
+                    .iter()
+                    .find(|pair| pair["key"] == key)?["value"]
+                    .as_object()?
+                    .values()
+                    .next()
+            };
+            let text = |key: &str| value(key).and_then(Value::as_str).unwrap_or_default();
+            let count = |key: &str| -> i64 {
+                value(key)
+                    .and_then(|count| count.as_i64().or_else(|| count.as_str()?.parse().ok()))
+                    .unwrap_or_else(|| panic!("{name}: no {key}"))
+            };
+            // The answer to a request names its source as well.
+            if text("event.name") != "api_request" {
+                continue;
+            }
+            let source = text("query_source");
+            let fee = match source {
+                "quota_check" | "agent_namer" | "agent_classifier" => 0,
+                "web_search_tool" => SEARCH,
+                _ => continue,
+            };
+            // The price of a token of the input, of the output and read from the cache, in
+            // hundredths of a micro-dollar.
+            let (input, output, cache_read) = match text("model") {
+                "claude-haiku-5-5" => (10, 50, 1),
+                "claude-haiku-4-5-20251001" => (100, 500, 10),
+                other => panic!("{name}: no price of {other}"),
+            };
+            assert_eq!(count("cache_creation_tokens"), 0, "{name}: {source}");
+            let tokens = count("input_tokens") * input
+                + count("output_tokens") * output
+                + count("cache_read_tokens") * cache_read;
+            assert_eq!(
+                count("cost_usd_micros"),
+                (tokens + 50) / 100 + fee,
+                "{name}: {source}"
+            );
+            let request = ExternalId::from_reported(text("request_id"))
+                .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            let unreported: Vec<bool> = written
+                .events
+                .iter()
+                .filter_map(|event| match &event.data {
+                    Data::ModelRequestCompleted(completed)
+                        if completed.harness_id.as_ref() == Some(&request) =>
+                    {
+                        Some(completed.billing.uses_unreported())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(unreported, [fee > 0], "{name}: {source}");
+            *seen.entry(source.to_owned()).or_default() += 1;
+        }
+        assert!(
+            !written
+                .skipped
+                .contains(&hive_claude::telemetry::UNKNOWN_SOURCE),
+            "{name}: a word of query_source that the table does not name"
+        );
+    }
+    assert_eq!(
+        seen,
+        BTreeMap::from([
+            ("agent_classifier".to_owned(), 1),
+            ("agent_namer".to_owned(), 1),
+            ("quota_check".to_owned(), 3),
+            ("web_search_tool".to_owned(), 1),
+        ]),
+        "the recorded requests"
+    );
 }
 
 /// The rules of the scrub of telemetry are the rules that scrubbed the recording: the rules of its
@@ -981,8 +1076,7 @@ fn recorded_runs() -> Vec<RecordedRun> {
 /// alone; and over the runs of the recording, the transcript and telemetry meet on the id of a
 /// decision, of a turn and of a request at least once each, so that their keys are the same keys
 /// on what the harness really wrote; and no request is written by both. A request that the
-/// transcript holds no line of (the title of a session, a suggestion of a prompt, a search of the
-/// web, a compaction) is written by telemetry.
+/// transcript holds no line of (`hive_claude::telemetry::record::SIDE`) is written by telemetry.
 #[test]
 fn the_recorded_runs_get_the_same_ids_from_the_transcript_and_telemetry() {
     let runs = recorded_runs();
