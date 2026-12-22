@@ -2,8 +2,8 @@
 //!
 //! **No yes before the whole was in sight.** What stands before the question is shown at most one
 //! screen at a time. Where more follows, the command waits for an empty line, and any other line
-//! ends it. A row that a terminal goes on with in the next one counts as the rows that it takes, by
-//! the most columns that its characters can have ([`columns_of`]).
+//! ends it. A line that a terminal goes on with in the next row counts as the rows that it takes at
+//! most ([`rows_of`]).
 //!
 //! **No yes that was typed before.** What was typed and not read yet is dropped before each of the
 //! two is asked, so a line that a person, or a program that types for them, sent ahead answers
@@ -54,6 +54,13 @@ impl Not {
     }
 }
 
+/// The most rows that `line` takes on a terminal of `columns`, by the most columns that its
+/// characters can have ([`columns_of`]). A row that is as wide as the terminal counts as two: a
+/// console of Windows that is not in its mode of a terminal goes on to the next row at once.
+fn rows_of(line: &str, columns: usize) -> usize {
+    columns_of(line) / columns.max(1) + 1
+}
+
 /// The streams of the command and its terminal.
 pub struct Asking<'a> {
     /// The standard error, on which it shows and asks.
@@ -89,7 +96,7 @@ impl Asking<'_> {
 
     /// Shows `text` in screens of `size`, the last with room for `question`.
     fn screens(&mut self, text: &str, question: &str, size: Size) -> Result<(), Not> {
-        let rows = |line: &str| columns_of(line).div_ceil(size.columns).max(1);
+        let rows = |line: &str| rows_of(line, size.columns);
         // The last row of a screen is that of the question between two of them.
         let room = size.rows.saturating_sub(1).max(1);
         let mut lines = text.lines().peekable();

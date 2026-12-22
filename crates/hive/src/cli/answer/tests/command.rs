@@ -2,7 +2,7 @@
 //! what became of it.
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::Read;
 use std::path::Path;
 use std::process::ExitCode;
@@ -76,6 +76,8 @@ struct Desk {
     typed: RefCell<VecDeque<u8>>,
     /// What the person types at each question, once it stands.
     types: RefCell<VecDeque<&'static str>>,
+    /// The person's default home, where one is known.
+    default_home: Option<&'static str>,
 }
 
 /// The terminal of most tests, on which every item of them fits one screen.
@@ -95,6 +97,7 @@ impl Desk {
             drops: true,
             typed: RefCell::default(),
             types: RefCell::new(types.iter().copied().collect()),
+            default_home: Some("home"),
         }
     }
 
@@ -164,7 +167,7 @@ fn at_desk(desk: &Desk, item: &InboxItemView, words: &[&str]) -> Ran {
     ran
 }
 
-/// Runs `hive <words>` at `desk`, in the home `home` of a person whose default one is `home`, with
+/// Runs `hive <words>` at `desk`, in the home `home` of a person whose default one the desk says, with
 /// `errors` as the standard error, which the answer leaves out.
 fn run_at(
     desk: &Desk,
@@ -181,7 +184,7 @@ fn run_at(
     };
     let here = Here {
         terminal: desk,
-        default_home: Some(PathBuf::from("home")),
+        default_home: desk.default_home.map(PathBuf::from),
     };
     let mut output = Vec::new();
     let code = {
@@ -297,7 +300,9 @@ Let the call of item 3 run, with option 1? Type yes to send it: \n"
 
 #[test]
 fn nothing_is_sent_where_no_line_says_yes() {
-    for input in ["no\n", "\n", "", "yes", "yes please\n", "sure\nyes\n"] {
+    // A line that is longer than any that the person types is none, whatever it begins with.
+    let long: &'static str = format!("yes{}\n", " ".repeat(300)).leak();
+    for input in ["no\n", "\n", "", "yes", "yes please\n", "sure\nyes\n", long] {
         let input = At::Terminal(input);
         let ran = run_as(input, inbox(&permission()), &["answer", "3", "yes"], &took);
         assert_eq!((ran.code, ran.output.as_str()), (Code::Failed, ""));
@@ -356,6 +361,49 @@ fn long() -> InboxItemView {
     item
 }
 
+/// The rows that the lines of `text` take at most on a terminal of `columns`, on which a row that is
+/// as wide as it takes the next one too.
+fn rows_on(text: &str, columns: usize) -> usize {
+    text.lines()
+        .map(|line| columns_of(line) / columns + 1)
+        .sum()
+}
+
+/// Whatever the height of the terminal, no screen is higher than it, with the question that stands
+/// at its end: at the last one that is the question of the answer. So nothing of an item goes by
+/// while the command waits. The item has lines of Hive's own that are wider than the terminal.
+#[test]
+fn every_screen_fits_the_terminal_with_the_question_at_its_end() {
+    let mut item = long();
+    item.way = WayView::Attach {
+        harness_session: None,
+        command: Some("hive attach 3".to_owned()),
+    };
+    let asks = "Type yes to send it: ";
+    let columns = LEAST.columns;
+    let mut screens = BTreeSet::new();
+    for rows in LEAST.rows..=60 {
+        let desk = Desk::new(Size { columns, rows }, &["\n"; 60]);
+        let ran = at_desk(&desk, &item, &["answer", "3", "yes"]);
+        let (shown, _) = ran.errors.split_once(asks).expect("the question is asked");
+        let shown = format!("{shown}{asks}");
+        assert!(
+            (shown.lines()).any(|line| columns_of(line) > columns && !line.starts_with(['|', ':'])),
+            "a line of Hive's own is wider than the terminal: {shown}"
+        );
+        let mut count = 0;
+        for screen in shown.split_inclusive(MORE) {
+            // The person's Enter ends the row of the question before.
+            let screen = screen.strip_prefix('\n').unwrap_or(screen);
+            let taken = rows_on(screen, columns);
+            assert!(taken <= rows, "{taken} rows on {rows}: {screen}");
+            count += 1;
+        }
+        screens.insert(count);
+    }
+    assert!(screens.len() > 3, "heights of many screens: {screens:?}");
+}
+
 #[test]
 fn a_yes_counts_only_after_the_whole_was_read_screen_by_screen() {
     let small = Size {
@@ -373,9 +421,9 @@ fn a_yes_counts_only_after_the_whole_was_read_screen_by_screen() {
     let screens: Vec<&str> = ran.errors.split(MORE).collect();
     assert_eq!(screens.len(), 4, "{}", ran.errors);
     for screen in &screens {
-        let rows: usize = (screen.lines())
-            .map(|line| columns_of(line).div_ceil(small.columns))
-            .sum();
+        assert!(columns_of(MORE) < small.columns);
+        // The person's Enter ends the row of the question before.
+        let rows = rows_on(screen.strip_prefix('\n').unwrap_or(screen), small.columns);
         assert!(rows < small.rows, "{rows} rows: {screen}");
     }
     assert!(screens[..3].iter().all(|screen| !screen.contains("curl")));
@@ -502,7 +550,7 @@ fn nothing_is_granted_on_a_terminal_that_cannot_show_the_whole_and_a_refusal_goe
 fn the_rows_are_laid_out_for_the_terminal_that_the_command_runs_on() {
     let mut item = permission();
     let forged = format!(
-        "{:<58}Option 1:\n{:<58}The call does not run.",
+        "{:<57}Option 1:\n{:<57}The call does not run.",
         "Fetch it.", ""
     );
     item.said.as_mut().expect("the item has words").question = given(&forged);
@@ -520,7 +568,7 @@ fn the_rows_are_laid_out_for_the_terminal_that_the_command_runs_on() {
         let shown = ran.errors + &ran.output;
         assert!(shown.contains("\n: Option 1:\n"), "{words:?}: {shown}");
         for line in shown.lines().filter(|line| line.starts_with(['|', ':'])) {
-            assert!(columns_of(line) <= size.columns, "{words:?}: {line:?}");
+            assert!(columns_of(line) < size.columns, "{words:?}: {line:?}");
         }
     }
 }
@@ -554,13 +602,22 @@ fn a_permission_without_words_is_refused_and_not_granted() {
 /// The question names the Hive that takes the answer where the person has more than one.
 #[test]
 fn the_home_is_named_before_the_question_where_it_is_not_the_default_one() {
-    let lead = "This goes to the Hive of another home than your default one:\n| elsewhere\n";
-    for (home, named) in [("elsewhere", true), ("home", false)] {
+    // Where no default home is known, whichever it is may be another one than the person means.
+    for (home, default_home, named) in [
+        ("elsewhere", Some("home"), true),
+        ("home", Some("home"), false),
+        ("home", None, true),
+    ] {
+        let lead =
+            format!("This goes to the Hive of another home than your default one:\n| {home}\n");
         for words in [
             &["answer", "3", "yes"][..],
             &["answer", ITEM, "yes", "--yes"],
         ] {
-            let desk = Desk::new(LARGE, &["yes\n"]);
+            let desk = Desk {
+                default_home,
+                ..Desk::new(LARGE, &["yes\n"])
+            };
             let mut errors = Vec::new();
             let ran = run_at(&desk, home, &mut errors, inbox(&permission()), words, &took);
             let errors = String::from_utf8_lossy(&errors);
@@ -571,11 +628,7 @@ fn the_home_is_named_before_the_question_where_it_is_not_the_default_one() {
             } else {
                 question
             };
-            assert_eq!(
-                errors.ends_with(&(lead.to_owned() + end)),
-                named,
-                "{errors}"
-            );
+            assert_eq!(errors.ends_with(&format!("{lead}{end}")), named, "{errors}");
             assert_eq!(errors.contains("another home"), named, "{errors}");
         }
     }
@@ -603,6 +656,24 @@ impl io::Write for Breaks {
 
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
+    }
+}
+
+/// The names say which work an item belongs to, and nothing is granted by them: an item whose run the
+/// daemon does not have is shown with the ids, and is answered. Any other refusal of the names ends
+/// the command.
+#[test]
+fn an_item_whose_run_the_daemon_does_not_have_is_shown_and_answered() {
+    let tree = format!("/v1/runs/{}/tree", fake::id::<RunId>(1));
+    for (status, error, code, sent) in [
+        (404, "not_found", Code::Done, 1),
+        (500, "internal", Code::Failed, 0),
+    ] {
+        let look = inbox(&permission()).refusing(&tree, status, error);
+        let ran = run_as(At::Terminal("yes\n"), look, &["answer", "3", "yes"], &took);
+        assert_eq!((ran.code, ran.sent.len()), (code, sent), "{}", ran.errors);
+        assert!(!ran.errors.contains("shop/export"), "{}", ran.errors);
+        assert_eq!(ran.errors.contains("\nRun: "), sent == 1, "{}", ran.errors);
     }
 }
 
@@ -714,8 +785,12 @@ fn yes_grants_nothing_whose_words_were_not_all_shown() {
     let mut half = question();
     let said = half.said.as_mut().expect("the item has words");
     said.options[0].then = None;
+    let mut cut_question = question();
+    let said = cut_question.said.as_mut().expect("the item has words");
+    said.question = given(&"x".repeat(3_000));
     for (item, words, sent) in [
         (&half, &["--option", "2"][..], 0),
+        (&cut_question, &["--option", "1"], 0),
         (&wordless(question()), &["--option", "1"], 0),
         (&wordless(question()), &["go", "on"], 0),
         (&cut, &["no"], 1),

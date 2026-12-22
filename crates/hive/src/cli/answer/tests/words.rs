@@ -90,6 +90,16 @@ fn a_permission_that_is_not_shown_whole_can_be_refused_and_not_granted() {
         (cut(&|said| &mut said.question), words(None, "yes")),
         (cut(&|said| &mut said.options[0].then), words(None, "yes")),
         (cut(&|said| &mut said.options[0].text), words(Some(1), "")),
+        // The words of the option that is not chosen say what else the person could answer.
+        (
+            without(&|said| said.options[1].text = None),
+            words(None, "yes"),
+        ),
+        (
+            without(&|said| said.options[1].then = None),
+            words(Some(1), ""),
+        ),
+        (cut(&|said| &mut said.options[1].then), words(None, "yes")),
     ] {
         let refused = body(&item, &words).unwrap_err();
         assert!(
