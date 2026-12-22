@@ -39,7 +39,8 @@ pub enum Question {
 }
 
 /// The options of a permission: the words and what follows each, before they are bodies. The
-/// first lets the call run, the second refuses it.
+/// first lets the call run, the last refuses it. The order stays: where the store does not hold the
+/// words of an item, a surface that refuses the call finds the refusal by its place.
 pub const PERMISSION_OPTIONS: [(&str, &str); 2] = [
     ("allow", "The call runs."),
     ("deny", "The call does not run, and the session is told so."),

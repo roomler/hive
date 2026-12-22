@@ -96,7 +96,15 @@ An item answered by rule is still recorded, with the rule that answered it. The 
 | the [sanitizer](sanitizer.md) | secret | the prompt sent again with a handle in place of the value, or the handle marked as rotated |
 | a harness with no way to answer from outside | any | "attach to this terminal", with the exact command |
 
-Items are answered from the terminal (`hive inbox`), the terminal UI, the browser, and later from a phone through a push or chat connector.
+Items are answered from the terminal (`hive inbox` lists them, `hive answer` answers one), the terminal UI, the browser, and later from a phone through a push or chat connector.
+
+### Answered on the command line
+
+Nobody grants what they were not shown. `hive answer <item> <answer>` shows the item before it sends anything: its number, its run and its agent, where it stands and the answer in force, the question, and each option with what follows it. Then it asks once, and sends the answer only where a line says yes. The person reads the whole first: a long item stands screen by screen, laid out for the width of the terminal, and what was typed before the question answers nothing. It asks on a terminal alone. With none, and on one that does not say how large it is, it sends nothing. Where the home is not the person's default one, it names that home right before the question. `--yes` leaves the question out for an item that is named by its id, and grants nothing where words of the item were not all shown. A permission whose question or options Hive does not hold, or gives only the start of, is not granted here at all: it can be refused, and the person allows it in the session itself. `hive answer <item>` alone shows the item, with every row of its words.
+
+- **The words of an agent never look like Hive's own.** Each line of them stands behind `| `, and a row that goes on with a long line behind `: `. A line behind neither is Hive's. Words that the daemon does not hold, and words that it cut, are said to be missing or cut at their place and once more right before the question.
+- **Each word has one meaning.** `yes` and `no` alone answer a permission and nothing else, by what its option does and never by its place. `--option <n>` chooses an option of any item, with no words beside it. All other words are the person's own. No single word takes a recommendation.
+- **What is said afterwards is what is known.** An answer that the daemon took is recorded, which does not yet say that it reached the one who asked. An answer that got no reply may be recorded, and the command says how to look.
 
 ## Reused, and what Hive adds
 

@@ -103,6 +103,7 @@ pub const COMMANDS: &[Command] = &[
     jobs::COMMAND,
     secrets::COMMAND,
     steer::COMMAND,
+    answer::COMMAND,
     DAEMON,
     TUI,
     OPEN,

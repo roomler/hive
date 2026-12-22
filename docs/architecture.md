@@ -241,11 +241,13 @@ All surfaces read and write the same API.
 
 | Surface | For | Examples |
 |---|---|---|
-| **CLI** | scripts, quick looks, other agents | `hive status` · `hive inbox` · `hive answer 2 yes` · `hive tree <run>` · `hive cost --by tier` · `hive router report --by rule` · `hive plan "<goal>"` · `hive run "<goal>" --swarm feature-delivery` · `hive rotate <agent> --account B` · `hive accounts` · `hive nodes` · `hive secrets` · `hive templates` · `hive search "<question>"` |
+| **CLI** | scripts, quick looks, other agents | `hive status` · `hive inbox` · `hive tree <run>` · `hive cost --by tier` · `hive router report --by rule` · `hive plan "<goal>"` · `hive run "<goal>" --swarm feature-delivery` · `hive rotate <agent> --account B` · `hive accounts` · `hive nodes` · `hive secrets` · `hive templates` · `hive search "<question>"` |
 | **Terminal UI** | a pane beside the editor's terminal | the [cockpit](concepts/cockpit.md): inbox, runs as trees, limits, today's spend |
 | **Web UI** | the full picture | the cockpit, the interactive execution graph, the landscape, the knowledge graph with the secrets view, templates, history, cost reports, configuration views |
 | **API** | everything above, and integrations | resources for runs, agents, sessions, events, inbox, placements, the router, findings, tasks, accounts, nodes, schedules; one live stream of events |
 | **Toolbelt** | agents, in any harness | [tools over MCP](concepts/tool.md): tasks, messages, questions, search, handles, delegation |
+
+An answer to an item of the inbox is the person's alone, on every surface. `hive answer` shows the item and asks once more on a terminal, so it is no command for a script or for another agent. See [Needs you](concepts/needs-you.md#answered-on-the-command-line).
 
 Every surface can be narrowed to one or more projects: `--project a,b` on the command line, a filter that holds across the tabs of the web UI. See [Cockpit](concepts/cockpit.md#narrowing-to-projects).
 
@@ -283,7 +285,7 @@ A look asks the daemon through the API and never opens the database. It takes `-
 | `hive doctor` | 1 | B22 | yes | Checks an installation and says what to fix. |
 | `hive jobs` | 2 | B34 | yes | Hive's own jobs: what is due and what ran. |
 | `hive secrets` | 2 | B29 | yes | The vault's handles, never a value; changes wait for the daemon. |
-| `hive answer` | 2 | B33 | no | Answers an item of the inbox. |
+| `hive answer` | 2 | B33 | yes | Answers an item of the inbox. |
 | `hive proposals` | 2 | B37 | no | The proposals of the optimizer, by the saving they expect. |
 | `hive rotate` | 2 | B35 | no | Continues an agent in a new session. |
 | `hive sanitize` | 2 | B30 | no | The sanitizer, on a text. |
