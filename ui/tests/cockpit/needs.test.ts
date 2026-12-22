@@ -279,6 +279,33 @@ test("where the whole is read names the session of the item alone", async () => 
   assert.doesNotMatch(READ_FIRST, /session/);
 });
 
+test("a row names the node of its session where the installation has more than one", async () => {
+  const { loaded, first } = await twoWait();
+  const placed = first.session.placement.node;
+  const nodes = (): (string | null)[] => needsOf(loaded, seen(loaded)).map((row) => row.node);
+  loaded.inbox = page(loaded, [item(loaded, 1, { session: first.session.id }), item(loaded, 2, { kind: { kind: "plan" } })]);
+  assert.deepEqual(nodes(), [null, null, null], "no other node, so no word of it");
+  const home = loaded.nodes.items.find((view) => view.node === placed)!;
+  loaded.nodes.items.push({ ...home, node: "019af000-0000-7000-8000-000000000002", name: "w2", home: false });
+  assert.deepEqual(nodes(), ["laptop", null, "laptop"], "an item, an item of no session, and a session that no item names");
+  home.name = null;
+  assert.deepEqual(nodes(), [placed, null, placed], "a node with no name stands by its id");
+});
+
+test("an item whose session ended gives the parts no session to act on, and keeps its row", async () => {
+  const { loaded, first } = await twoWait();
+  const [tree] = loaded.trees.values();
+  const ended = tree!.item.sessions.find((view) => view.session.id !== first.session.id && !loaded.needs.items.some((one) => one.session.id === view.session.id))!;
+  const failure = item(loaded, 1, { kind: { kind: "failure", cause: { kind: "crashed" } }, session: ended.session.id });
+  loaded.inbox = page(loaded, [failure]);
+  const session = (): (string | null)[] => needsOf(loaded, seen(loaded)).map((row) => row.session);
+  ended.state = "running";
+  assert.equal(session()[0], ended.session.id);
+  ended.state = "ended";
+  assert.equal(session()[0], null);
+  assert.equal(needsOf(loaded, seen(loaded))[0]!.item, failure.item);
+});
+
 test("a session that waits again is not lost behind its item that a rule took", async () => {
   const { loaded, first, second } = await twoWait();
   const answer = { event: "e", at: later(loaded, -1), by: { kind: "rule", rule: "late-yes" }, choice: 0 } as const;

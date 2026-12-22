@@ -204,10 +204,13 @@ test("a folder gives one part or several, in the order of the names of the folde
 
 test("a part stands beside an agent with a live session of its own, given that session, and beside no other agent", async () => {
   const load = await loaded("export-214", 4332, false);
+  // Two nodes, so that a part is told on which one the session runs.
+  const [home] = load.nodes.items;
+  load.nodes.items.push({ ...home!, node: "019af000-0000-7000-8000-000000000002", name: null, home: false });
   const page = pageOf(load, { now: Date.parse(load.at), zone: ZONE, projects: "projects: all" });
   const beside = defineComponent({
-    props: { id: String, number: Number, name: String },
-    setup: (props) => () => h("button", { type: "button", "aria-label": `Stop #${props.number} ${props.name}` }, `Stop ${props.id}`),
+    props: { id: String, number: Number, name: String, run: String, node: String },
+    setup: (props) => () => h("button", { type: "button", "aria-label": `Stop #${props.number} ${props.name}`, title: `${props.run} on ${props.node}` }, `Stop ${props.id}`),
   });
   const said = (text: string): CockpitPart["component"] => defineComponent({ setup: () => () => h("i", text) });
   const html = await draw(page, [
@@ -233,6 +236,7 @@ test("a part stands beside an agent with a live session of its own, given that s
     live.map((id) => rows.find((row) => row.session === id)!).map((row) => `Stop #${row.number} ${row.name}`),
     "a part names the agent as its row does",
   );
+  assert.deepEqual(new Set([...html.matchAll(/title="([^"]*)"/g)].map((match) => match[1])), new Set(["shop-backend/export-214 on laptop"]), "and its run and its node");
   for (const cell of html.matchAll(/<td class="parts"[^>]*>(.*)<\/td>/g)) assert.doesNotMatch(cell[1]!, /beside a run|at the foot/, "a part of another place stands beside no agent");
   assert.equal(html.split("beside a run").length - 1, page.runs.length);
   assert.equal(html.split("at the foot").length - 1, 1);

@@ -75,7 +75,7 @@ const ended = computed(() => endedSaid(props.runs.length, props.more.ended));
             <td class="state">{{ agent.state }}</td>
             <td>{{ agent.requests }}</td>
             <td>{{ agent.cost }}</td>
-            <td v-if="beside.length > 0" class="parts" data-part><template v-if="agent.session !== null"><component :is="part.component" :data-part="part.name" v-for="part in beside" :id="agent.session" :key="`${agent.session} ${part.name}`" :number="agent.number" :name="agent.name" /></template></td>
+            <td v-if="beside.length > 0" class="parts" data-part><template v-if="agent.session !== null"><component :is="part.component" :data-part="part.name" v-for="part in beside" :id="agent.session" :key="`${agent.session} ${part.name}`" :number="agent.number" :name="agent.name" :run="`${run.project}/${run.name}`" :node="agent.on" /></template></td>
           </tr>
         </tbody>
       </table>

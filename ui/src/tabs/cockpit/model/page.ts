@@ -142,6 +142,25 @@ function agentOf(loaded: Loaded, run: string, agent: string): AgentView | undefi
   return loaded.trees.get(run)?.item.agents.find((view) => view.agent.id === agent);
 }
 
+/** A session that a loaded answer holds: one that waits, or one of a loaded tree. */
+function sessionOf(loaded: Loaded, id: string): SessionView | undefined {
+  const waits = loaded.needs.items.find((view) => view.session.id === id);
+  if (waits !== undefined) return waits;
+  for (const tree of loaded.trees.values()) {
+    const held = tree.item.sessions.find((view) => view.session.id === id);
+    if (held !== undefined) return held;
+  }
+  return undefined;
+}
+
+/** The node of a session by its name, or its id where it has none, and nothing where the
+ * installation has no other: what is done to a session then needs no word of where. */
+function onOf(loaded: Loaded, session: SessionView | null | undefined): string | null {
+  if (session == null || loaded.nodes.items.length < 2) return null;
+  const { node } = session.session.placement;
+  return loaded.nodes.items.find((view) => view.node === node)?.name ?? node;
+}
+
 /** The head. */
 export function headOf(loaded: Loaded, seen: Seen): HeadRow {
   const home = loaded.nodes.items.find((view) => view.home);
@@ -186,6 +205,7 @@ function waitingOf(loaded: Loaded, session: SessionView, number: number | null, 
     number,
     agent: agentOf(loaded, session.run, session.session.agent)?.agent.name ?? session.session.id,
     run: runPath(loaded, session.run, session.project),
+    node: onOf(loaded, session),
     what: session.state === "waiting" ? "waiting" : "idle for you",
     since: since(Date.parse(session.since), seen.now),
     cache: cache === null ? null : cacheWords(cache, seen.now, ""),
@@ -232,6 +252,7 @@ function itemOf(loaded: Loaded, item: InboxItemView, seen: Seen): NeedRow {
     const left = countdown(seen.now, Date.parse(item.deadline));
     notes.push(left === null ? "past its deadline" : `expires in ${left}`);
   }
+  const session = item.session == null ? undefined : sessionOf(loaded, item.session);
   if (item.blocked > 0) notes.push(`${item.blocked} blocked`);
   if (item.late_costs != null) {
     notes.push(`a late answer costs ${item.unpriced ? "at least " : ""}${money({ money: item.late_costs, unpriced: 0 })}`);
@@ -239,10 +260,11 @@ function itemOf(loaded: Loaded, item: InboxItemView, seen: Seen): NeedRow {
   return {
     id: item.item,
     item: item.item,
-    session: item.session ?? null,
+    session: session?.state === "ended" ? null : (item.session ?? null),
     number: item.number,
     agent: name ?? item.session ?? agent ?? "Hive",
     run: run !== null && item.project != null ? runPath(loaded, run, item.project) : (run ?? (item.project == null ? "" : projectPath(loaded, item.project))),
+    node: onOf(loaded, session),
     what: KINDS[item.kind.kind] ?? "needs you",
     since: since(Date.parse(item.raised_at), seen.now),
     cache: cold,
@@ -370,6 +392,7 @@ export function agentsOf(tree: RunTree, loaded: Loaded, seen: Seen, moved: numbe
       tier: placement === null ? "" : placement.kind === "chosen" ? placement.tier : (placement.model ?? ""),
       account: placement?.account == null ? "" : accountName(loaded.accounts.items, placement.account),
       node: placement === null ? "" : (loaded.nodes.items.find((node) => node.node === placement.node)?.name ?? ""),
+      on: onOf(loaded, session),
       generation: own && view.generations > 0 ? `g${view.generations}` : "",
       duration: span(view.time.total + (running(view) ? moved : 0)),
       cache,
