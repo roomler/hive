@@ -1954,7 +1954,7 @@ pub(crate) mod tests {
                 number,
                 Source::Hive,
                 id,
-                Data::PlacementDecided(Decided { placement, level }),
+                Data::PlacementDecided(Decided::by_the_router(placement, level)),
             )
         }
     }
