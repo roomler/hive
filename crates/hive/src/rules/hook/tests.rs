@@ -2,12 +2,10 @@ use std::sync::Arc;
 
 use hive_core::clock::{SeededEntropy, SimulatedClock};
 use hive_core::id::{AgentId, ExternalId, NodeId, RunId, SessionId, TurnId};
-use hive_core::name::RuleName;
 use hive_rules::contract::{
     Answered, Can, Rule, Runner, SanitizerRules, Subject, Through, Unreachable, Verdict,
 };
 use hive_rules::list::Ordered;
-use hive_rules::list::asker::Unreached;
 use hive_rules::list::defined::{Act, Defined, Definition, When};
 use serde_json::value::RawValue;
 
@@ -570,4 +568,91 @@ fn an_ask_past_its_bound_is_unreached_and_refused_by_the_rule_that_closes_its_po
         decided.decisions,
         vec![record::unreached(Point::ToolAboutToRun, name("waits"))]
     );
+}
+
+/// What the shim decided where no daemon answered is recorded as the unreached decision of the
+/// rule that closed the point, on the call that the input names. Its answer is the refusal that
+/// the asker gives for a list that it cannot reach. Its id is drawn apart from those of the
+/// decisions of a daemon that answered the same hook too late, and is the same at each drain.
+#[test]
+fn the_decision_of_the_shim_is_recorded_as_unreached_with_an_id_of_its_own() {
+    let envelope = envelope();
+    let ask = ask_of_a_call(&envelope);
+    let closes = defined(
+        "no-force-push",
+        Act::Deny {
+            reason: "a force push is not made from a session".to_owned(),
+        },
+        Unreachable::Closed,
+    );
+    let asker = asker_of(
+        vec![Arc::new(Panics(
+            name("panics"),
+            vec![Point::ToolAboutToRun],
+        ))],
+        vec![closes],
+    );
+    let clock = SimulatedClock::new(at(2_000));
+    let late = decide(&asker, ask.clone(), WITHIN, &clock);
+    let shim = by_the_shim(ask, name("no-force-push"));
+    assert_eq!(shim.asked.answer(), late.asked.answer(), "the same refusal");
+    assert_eq!(shim.decisions, late.decisions, "the rule that closed it");
+    assert_eq!(shim.took(), Duration::ZERO);
+    let seed = [3; SEED_BYTES];
+    let drained = || {
+        events(
+            &shim,
+            &observed(&envelope),
+            &StampClock(at(2_000)),
+            &RuleEntropy::of_the_shim(seed),
+        )
+        .unwrap_or_else(|error| panic!("the decision makes an event: {error}"))
+    };
+    let made = drained();
+    let [event] = &made[..] else {
+        panic!("one decision: {made:?}");
+    };
+    let data = decided_data(event);
+    assert_eq!(data.rule, name("no-force-push"));
+    assert_eq!(
+        (data.asked, data.done),
+        (rule::Asked::Deny, rule::Done::Unreached)
+    );
+    assert!(data.call.is_some(), "the call is named");
+    assert_eq!(made, drained(), "the same event at each drain");
+    assert_ne!(
+        event.id,
+        events_of(&late, &observed(&envelope))[0].id,
+        "a daemon that answered too late has an id of its own"
+    );
+}
+
+/// Where the harness lets an answer refuse nothing at the point, the shim lets it go on although a
+/// rule closes the point, and its decision is none, as the daemon records none for a list that it
+/// cannot reach there: the log says no refusal that the harness never read.
+#[test]
+fn the_shim_decides_nothing_at_a_point_that_cannot_refuse() {
+    let mut ask = ask_of_a_call(&envelope());
+    ask.can = Can::new(false, false, true, true);
+    let closes = defined(
+        "no-force-push",
+        Act::Deny {
+            reason: "not here".to_owned(),
+        },
+        Unreachable::Closed,
+    );
+    let asker = asker_of(
+        vec![Arc::new(Panics(
+            name("panics"),
+            vec![Point::ToolAboutToRun],
+        ))],
+        vec![closes],
+    );
+    let clock = SimulatedClock::new(at(2_000));
+    let daemon = decide(&asker, ask.clone(), WITHIN, &clock);
+    let shim = by_the_shim(ask, name("no-force-push"));
+    for (who, decided) in [("daemon", &daemon), ("shim", &shim)] {
+        assert_eq!(decided.asked.answer().go, Go::On, "{who}");
+        assert_eq!(decided.decisions, [], "{who}");
+    }
 }
