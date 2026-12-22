@@ -304,6 +304,21 @@ fn installed(
                     "hive daemon: the entry starts this daemon and is left as it is, but {locked}. hive daemon install then registers one that this user may change"
                 );
             }
+            Warning::Older { locked, other } => {
+                let starts = other.map_or_else(
+                    || "starts this daemon as well, which does no harm".to_owned(),
+                    |other| {
+                        format!(
+                            "starts {} at each logon, so until it is taken away either of the two programs may be the one that runs",
+                            other.display()
+                        )
+                    },
+                );
+                let _ = writeln!(
+                    output,
+                    "hive daemon: an entry of an older Hive is left, and {starts}: {locked}"
+                );
+            }
             Warning::NoLingering => {
                 let _ = writeln!(
                     output,
@@ -384,10 +399,17 @@ fn uninstalled(
     let done = match unregister(&entry) {
         Ok(done) => done,
         Err(error) => {
+            let name = entry.name();
+            let left = match Locked::of(&error) {
+                Some(left) if left.name() != name => format!(
+                    "the entry {name} is gone, and the entry {} of an older Hive",
+                    left.name()
+                ),
+                _ => format!("the entry {name}"),
+            };
             let _ = writeln!(
                 errors,
-                "hive daemon uninstall: the entry {} was not removed: {error}",
-                entry.name()
+                "hive daemon uninstall: {left} was not removed: {error}"
             );
             return not_done(&error, "uninstall", errors, |errors| {
                 stop(&entry.home, &mut || pause(LOOK_PAUSE), output, errors)
@@ -1181,6 +1203,11 @@ mod tests {
         assert!(errors.trim_end().ends_with(REST_DONE), "{errors}");
         assert!(output.contains("no daemon runs in"), "{output}");
         assert_eq!(errors.matches(remove).count(), 1, "{errors}");
+        // The home of the test is not the default one, so the entry that stays is an older one.
+        assert!(
+            errors.contains(" is gone, and the entry hive-daemon of an older Hive was not removed"),
+            "{errors}"
+        );
 
         // An install over it starts the daemon, once.
         let mut started = 0;
@@ -1243,6 +1270,34 @@ mod tests {
         assert_eq!(output.matches(remove).count(), 1, "{output}");
         assert!(output.contains("is left as it is"), "{output}");
         assert_eq!(code, ExitCode::FAILURE, "no daemon of the test answers");
+
+        // One of an older Hive beside the entry does harm only where it runs another program.
+        for (other, words) in [
+            (None, "does no harm"),
+            (Some("before.exe".into()), "starts before.exe at each logon"),
+        ] {
+            let (mut output, mut errors) = (Vec::new(), Vec::new());
+            let warning = Warning::Older {
+                locked: locked.clone(),
+                other,
+            };
+            let code = installed(
+                home.folder(),
+                &mut |_| Ok((Done::Installed, vec![warning.clone()])),
+                &mut |_, _, _| panic!("the entry starts the daemon"),
+                &mut || {},
+                &mut output,
+                &mut errors,
+            );
+            let output = String::from_utf8_lossy(&output).into_owned();
+            assert_eq!(code, ExitCode::FAILURE, "no daemon of the test answers");
+            assert_eq!(output.matches(remove).count(), 1, "{output}");
+            assert_eq!(
+                output.matches("does no harm").count(),
+                usize::from(words == "does no harm")
+            );
+            assert!(output.contains(words), "{output}");
+        }
     }
 
     /// A stop says that the hooks of the form http are lost while the daemon is down, and an
