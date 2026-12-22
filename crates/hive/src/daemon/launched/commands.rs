@@ -108,6 +108,9 @@ pub struct LaunchSeams {
     pub definitions: Option<Arc<dyn Definitions>>,
     /// The program of the harness on this node, by an absolute path, as setup finds it (B12).
     pub program: Option<PathBuf>,
+    /// Where the harness reads the settings that the administrator of the machine manages, whether
+    /// the files are there or not. Where one keeps Hive's hooks from running, a launch is refused.
+    pub managed: Vec<PathBuf>,
     /// The store of bodies, in which the text of a prompt is kept: B08 behind B30.
     pub bodies: Option<Arc<dyn Bodies>>,
 }

@@ -438,6 +438,7 @@ fn every_seam(home: &Path) -> LaunchSeams {
         logins: Some(Arc::new(OwnLogin)),
         definitions: Some(Arc::new(NoRole)),
         program: Some(hive_testkit::fake::args::program().unwrap_or_else(|why| panic!("{why:?}"))),
+        managed: Vec::new(),
         bodies: Some(Arc::new(Texts::default())),
     }
 }
@@ -1809,11 +1810,14 @@ fn a_launch_recorded_and_not_begun_at_a_kill_is_said_once_by_the_next_start() {
             "look at not_begun in crates/hive/src/daemon/launched/part.rs"
         );
     }
-    daemon.within("the daemon's log says it", || {
+    assert_eq!(
         daemon
             .diagnosed()
-            .contains("never began; its end is recorded")
-    });
+            .matches("never began; its end is recorded")
+            .count(),
+        1,
+        "the daemon's log says it once: look at not_begun in crates/hive/src/daemon/launched/part.rs"
+    );
     assert!(
         kept_folders(home.folder()).is_empty(),
         "it is launched again"

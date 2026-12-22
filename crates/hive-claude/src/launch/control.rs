@@ -93,6 +93,7 @@ use hive_core::time::Timestamp;
 use super::args::Definition;
 use super::env::{Login, anthropic_folder, make_anthropic_folder};
 use super::profile::{LOCAL, PROJECT, SETTINGS, Settings, Where};
+use super::rules::{self, Hook};
 use super::spawn::{Held, Lines, Spawn};
 use super::stream::{Waiting, Waits, limits};
 use super::{Refused, Start, native, plan, stream};
@@ -157,6 +158,11 @@ pub struct Seams {
     pub program: PathBuf,
     /// The folder of the launched sessions' own folders, under the home of the daemon.
     pub sessions: PathBuf,
+    /// What the hooks of a launched session run: Hive's program and the home of the daemon.
+    pub hook: Hook,
+    /// Where the harness reads the settings that the administrator of the machine manages, whether
+    /// the files are there or not.
+    pub managed: Vec<PathBuf>,
     /// The context in which the streams of the sessions are observed.
     pub observing: Arc<dyn Observing>,
 }
@@ -247,8 +253,11 @@ impl ClaudeControl {
             .logins
             .login(account(&launch.placement))
             .map_err(harness_error)?;
-        let settings = settings(&launch.profile, &launch.workspace).map_err(harness_error)?;
-        let plan = plan(
+        let settings = Settings {
+            managed: managed(&self.seams.managed),
+            ..settings(&launch.profile, &launch.workspace).map_err(harness_error)?
+        };
+        let mut plan = plan(
             launch,
             start,
             &definition,
@@ -276,6 +285,10 @@ impl ClaudeControl {
         if reported != *tested.version() {
             return Err(untested(reported, &self.declaration));
         }
+        rules::write(&plan.folder, &self.seams.hook).map_err(harness_error)?;
+        plan.env
+            .launched(&plan.session, &plan.folder, tested.version())
+            .map_err(harness_error)?;
         let key = plan.session.reported().into_owned();
         self.none_waits(&key);
         let lines: Arc<dyn Lines> = Arc::new(Reader {
@@ -459,7 +472,18 @@ pub fn settings(profile: &Path, workspace: &Path) -> Result<Settings, Refused> {
             Ok(_) => None,
             Err(_) => return Err(Refused::Unread(Where::RootLocal)),
         },
+        managed: Vec::new(),
     })
+}
+
+/// The bytes of each file of managed settings that is there and that the user can read. A launch
+/// asks of them only whether they keep its hooks from running, so one that cannot be read is
+/// passed over here; the doctor says it.
+fn managed(files: &[PathBuf]) -> Vec<Vec<u8>> {
+    files
+        .iter()
+        .filter_map(|file| fs::read(file).ok())
+        .collect()
 }
 
 /// The root at which Claude Code keeps the local settings of the git repository that holds this

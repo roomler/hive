@@ -24,12 +24,23 @@
 //! `CLAUDE_CODE_CLIENT_KEY_PASSPHRASE`); `MCP_CLIENT_SECRET`, `CLAUDE_CODE_MESSAGING_TOKEN` and
 //! `CLAUDE_CODE_OAUTH_SCOPES`; and the endpoints and headers of telemetry
 //! (`OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS`, `BETA_TRACING_ENDPOINT`).
+//! It states two things to the hooks of the session: the tested version of the harness
+//! ([`LAUNCHED_VERSION`]), and the session that Hive launched, with its folder and the points at
+//! which the launch gave it a hook ([`LAUNCHED_SESSION`]). A settings file that sets either refuses
+//! the launch as well.
 //! `apiKeyHelper` is a setting and no variable, so this module leaves it to the control of a
 //! launch, which is to refuse a workspace whose settings set it.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{fmt, fs, io};
+
+use hive_adapter::HarnessVersion;
+use hive_core::id::ExternalId;
+
+use super::rules;
+use crate::setup::launched::Launched;
+use crate::setup::{LAUNCHED_SESSION, LAUNCHED_VERSION};
 
 /// The variable that names the configuration folder of the harness: the profile.
 pub const CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
@@ -234,13 +245,15 @@ pub const LOGINS: &[(&str, &str)] = &[
     ),
 ];
 
-/// The name of the variable of [`OVERRIDES`] or [`LOGINS`] that this name is, in any case, as the
+/// The name of the variable of [`OVERRIDES`] or [`LOGINS`], or of one that the launch states to the
+/// hooks ([`LAUNCHED_VERSION`], [`LAUNCHED_SESSION`]), that this name is, in any case, as the
 /// environment of Windows reads a name in any case. `None` for every other name.
 pub fn overriding(name: &str) -> Option<&'static str> {
     OVERRIDES
         .iter()
         .chain(LOGINS)
         .map(|(known, _)| *known)
+        .chain([LAUNCHED_VERSION, LAUNCHED_SESSION])
         .find(|known| known.eq_ignore_ascii_case(name))
 }
 
@@ -311,6 +324,8 @@ pub enum EnvValue {
     Path(PathBuf),
     /// A key, which [`KeyValue`] keeps out of every log.
     Key(KeyValue),
+    /// A text that is no secret.
+    Text(String),
 }
 
 /// What a launch changes in the environment of its process.
@@ -327,6 +342,36 @@ pub struct EnvPlan {
 pub type Handed = (Vec<String>, Vec<(String, KeyValue)>);
 
 impl EnvPlan {
+    /// States to the hooks of the session the tested version of the harness that runs it, and what
+    /// the launch gave it: the harness's id of the session, its own `folder`, in which its keeper
+    /// records the harness that it starts, and the points at which it has a hook of the launch.
+    ///
+    /// # Errors
+    ///
+    /// Where the folder is a path that is no text, which no variable of the hooks can name.
+    pub fn launched(
+        &mut self,
+        session: &ExternalId,
+        folder: &Path,
+        version: &HarnessVersion,
+    ) -> io::Result<()> {
+        let folder = folder.to_str().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the folder of the session is a path that is no text, so no hook can be told of it",
+            )
+        })?;
+        let said = Launched::new(&session.reported(), folder, rules::points());
+        self.set.extend([
+            (
+                LAUNCHED_VERSION,
+                EnvValue::Text(version.as_str().to_owned()),
+            ),
+            (LAUNCHED_SESSION, EnvValue::Text(said.text())),
+        ]);
+        Ok(())
+    }
+
     /// The variables removed, and the variables set with each value as the process gets it, for
     /// the keeper of the daemon, which starts the process in its turn and takes them on its
     /// standard input. It is the one place that hands a key on. A path that is no text, which the
@@ -350,6 +395,7 @@ impl EnvPlan {
                 let value = match value {
                     EnvValue::Path(path) => path.to_str().unwrap_or_default().into(),
                     EnvValue::Key(key) => key.clone(),
+                    EnvValue::Text(text) => text.as_str().into(),
                 };
                 ((*name).to_owned(), value)
             })
@@ -365,8 +411,14 @@ impl EnvPlan {
             command.env_remove(name);
         }
         for (name, value) in &self.set {
-            if let EnvValue::Path(path) = value {
-                command.env(name, path);
+            match value {
+                EnvValue::Path(path) => {
+                    command.env(name, path);
+                }
+                EnvValue::Text(text) => {
+                    command.env(name, text);
+                }
+                EnvValue::Key(_) => {}
             }
         }
     }
