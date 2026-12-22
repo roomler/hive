@@ -16,7 +16,7 @@
 //!    input by it, so it takes the input once however often it comes (`daemon/stamp.rs`,
 //!    `daemon/taken.rs`).
 //! 3. It names the process of the harness, where the harness gives the hook its id: Claude Code
-//!    gives it as `CLAUDE_PID`, which the shim reads, beside the variable of a session that Hive
+//!    gives it as `CLAUDE_PID`, which the shim reads, beside the two variables of a session that Hive
 //!    launched (below), and nothing else of its environment but the home. The daemon watches that
 //!    process, and a session whose harness is gone without an end ends `lost`
 //!    (`daemon/watch.rs`).
@@ -46,6 +46,13 @@
 //! knows that the hook of the launch hands the same input over, and hands it over itself wherever it
 //! does not know: [`launched`] says when.
 //!
+//! The hook of the launch states the version of the harness to the daemon, in the header
+//! [`HARNESS_VERSION`], since the input of a hook of Claude Code names none, and in the frame of the
+//! spool where the input is kept there. It reads it of the variable of the launch
+//! `HIVE_HARNESS_VERSION` ([`stated`]). A hook of setup states none, also in a session that inherited
+//! the variable. The header is a word of the hook and proves nothing: whether the daemon goes by it is
+//! the daemon's to decide.
+//!
 //! # It never fails the harness
 //!
 //! The shim ends with the code 0 whatever came of the input, and writes nothing to the harness
@@ -68,12 +75,13 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
+use hive_adapter::HarnessVersion;
 use hive_api::contract::door::ApiFile;
 use hive_api::contract::proof::{NONCE, Nonce, PROOF};
 use hive_claude::adapter::HARNESS as CLAUDE_CODE;
 use hive_claude::hooks::point::HookPoint;
-use hive_claude::setup::TIMEOUT;
 use hive_claude::setup::launched::Launched;
+use hive_claude::setup::{LAUNCHED_VERSION, LAUNCHED_WORD, TIMEOUT};
 use hive_core::clock::Clock;
 use hive_core::time::Timestamp;
 
@@ -82,7 +90,7 @@ use super::statusline;
 use crate::daemon::home::{make_own_folder, read_api_file, read_own, write_own};
 use crate::daemon::hub::{HOOK_MOST, HOOKS};
 use crate::daemon::sources::{SystemClock, created, nonce_bytes, seed_bytes};
-use crate::daemon::spool::{self, BOUND, Bound, Kept, SPOOL};
+use crate::daemon::spool::{self, BOUND, Bound, Kept, Note, SPOOL};
 use crate::daemon::stamp::{STAMP, Stamp};
 use crate::daemon::watch::HARNESS_PROCESS;
 
@@ -125,6 +133,10 @@ fn budget(point: HookPoint) -> Duration {
 /// on the loopback address takes a connect at once, while Windows refuses a connect to a port where
 /// nothing listens only after about two seconds of tries.
 pub const CONNECT_MOST: Duration = Duration::from_millis(20);
+
+/// The header in which the hook of a launch states the version of its harness (the module doc, A
+/// session that Hive launched).
+pub const HARNESS_VERSION: &str = "Hive-Harness-Version";
 
 /// The ending of the file of the counts of the inputs that the shim dropped, beside the folder of
 /// the spool of its harness.
@@ -211,6 +223,9 @@ pub struct Around {
     /// What the launch of the session says to this hook, where Hive launched it and this is a hook
     /// that setup wrote ([`launched::said`]).
     pub launched: Option<Launched>,
+    /// The version of the harness that the launch started, where this is the hook that the launch gave
+    /// the session ([`stated`]).
+    pub stated: Option<HarnessVersion>,
 }
 
 impl Around {
@@ -225,6 +240,7 @@ impl Around {
             made: created(std::process::id()),
             bound: BOUND,
             launched: launched::said(harness, words, &|name| std::env::var_os(name)),
+            stated: stated(harness, words, &|name| std::env::var_os(name)),
         }
     }
 
@@ -291,6 +307,24 @@ pub fn harness_process(
         return None;
     }
     text.parse().ok()
+}
+
+/// The version that a hook of `harness` with the words `words` states to the daemon, from the variable
+/// of the launch [`LAUNCHED_VERSION`] as `env` reads it. `None` for a hook whose words do not hold
+/// [`LAUNCHED_WORD`], for another harness than Claude Code, and where the variable is not there or
+/// does not read as a version.
+///
+/// The launch gives the hooks with that word to the one harness that it starts. A second harness in
+/// the session inherits the variable and has none of those hooks, so it states nothing.
+pub fn stated(
+    harness: &str,
+    words: &[&str],
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<HarnessVersion> {
+    if harness != CLAUDE_CODE || !words.contains(&LAUNCHED_WORD) {
+        return None;
+    }
+    HarnessVersion::from_reported(env(LAUNCHED_VERSION)?.to_str()?).ok()
 }
 
 /// The home that the words of a hook or of the status line name after `--home`: setup names it so
@@ -380,6 +414,10 @@ fn handed(
     if let Some(process) = around.harness {
         headers.push((HARNESS_PROCESS, process.to_string()));
     }
+    let version = around.stated.as_ref().map(HarnessVersion::as_str);
+    if let Some(version) = version {
+        headers.push((HARNESS_VERSION, version.to_owned()));
+    }
     let wait = around.wait_for(harness, body, &SystemClock);
     let body: Arc<[u8]> = body.as_slice().into();
     match post(home, &format!("{HOOKS}{harness}"), &headers, &body, wait) {
@@ -393,7 +431,11 @@ fn handed(
         }
         Ok(_) | Err(_) => {}
     }
-    match spool::keep(home, harness, &stamp, &body, &around.bound) {
+    let note = Note {
+        stated: version.map(str::to_owned),
+        ..Note::default()
+    };
+    match spool::keep_noted(home, harness, &stamp, &note, &body, &around.bound) {
         Ok(Kept::File(file)) => Delivered::Spooled(file),
         Ok(Kept::Full(_)) => Delivered::Dropped(Dropped::SpoolFull),
         Err(_) => Delivered::Dropped(Dropped::Unkept),

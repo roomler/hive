@@ -73,6 +73,7 @@ pub(super) fn around(n: u8) -> Around {
         made: None,
         bound: BOUND,
         launched: None,
+        stated: None,
     }
 }
 
@@ -341,6 +342,81 @@ fn a_shim_whose_harness_names_no_process_sends_none() {
     );
     let heard = daemon.heard();
     assert!(!heard.contains(HARNESS_PROCESS), "{heard}");
+}
+
+/// The hook of a launch states the version of its harness to the daemon, once, and in the spool where
+/// no daemon answers. Every other hook states none in either.
+#[test]
+fn the_hook_of_a_launch_states_the_version_and_no_other_does() {
+    let version = HarnessVersion::from_reported("2.1.347").expect("a version");
+    for stated in [Some(version), None] {
+        let said: Vec<String> = stated
+            .iter()
+            .map(|version| format!("{HARNESS_VERSION}: {}", version.as_str()))
+            .collect();
+        let around = Around {
+            stated,
+            ..around(1)
+        };
+        let daemon = Daemon::start(Some(answer("200 OK", GO_ON)));
+        assert_eq!(
+            shim_of(daemon.home.folder(), INPUT, &around).0,
+            Delivered::Answered
+        );
+        let heard = daemon.heard();
+        let headers: Vec<&str> = heard
+            .split("\r\n")
+            .filter(|line| {
+                line.to_ascii_lowercase()
+                    .starts_with("hive-harness-version")
+            })
+            .collect();
+        assert_eq!(headers, said, "{heard}");
+
+        let nobody = Home::new("shim").expect("a home of the test");
+        assert!(matches!(
+            shim_of(nobody.folder(), INPUT, &around).0,
+            Delivered::Spooled(_)
+        ));
+        let kept = spooled_hook(nobody.folder(), 1).expect("the input is spooled");
+        assert_eq!(
+            kept.note.stated.as_deref(),
+            around.stated.as_ref().map(HarnessVersion::as_str)
+        );
+    }
+}
+
+/// A hook reads the version of the variable of the launch only where its words say that the launch
+/// gave it, for Claude Code alone, and only where the variable reads as a version.
+#[test]
+fn the_version_is_read_of_the_variable_by_the_hook_of_a_launch_alone() {
+    let read = |harness: &str, words: &[&str], value: Option<&str>| {
+        stated(harness, words, &|name| {
+            assert_eq!(name, "HIVE_HARNESS_VERSION");
+            value.map(Into::into)
+        })
+        .map(|version| version.as_str().to_owned())
+    };
+    let launch = ["--launched", "--home", "/srv/hive"];
+    assert_eq!(
+        read("claude-code", &launch, Some("2.1.347")).as_deref(),
+        Some("2.1.347")
+    );
+    for (harness, words, value) in [
+        ("claude-code", &launch[1..], Some("2.1.347")),
+        ("claude-code", &[], Some("2.1.347")),
+        ("codex", &launch[..], Some("2.1.347")),
+        ("claude-code", &launch[..], None),
+        ("claude-code", &launch[..], Some("")),
+        ("claude-code", &launch[..], Some("2.1 347")),
+        ("claude-code", &launch[..], Some("2.1.347\r\nHost: other")),
+    ] {
+        assert_eq!(
+            read(harness, words, value),
+            None,
+            "{harness} {words:?} {value:?}"
+        );
+    }
 }
 
 #[test]
@@ -1014,6 +1090,9 @@ mod taken_and_spooled {
     use std::net::TcpStream;
     use std::sync::{Mutex, PoisonError};
 
+    use hive_adapter::{Adapter, Control, Cx, Declaration, Input, ObserveError, Observed, Tested};
+    use hive_claude::adapter::ClaudeCode;
+    use hive_rules::contract::{Answer as RuleAnswer, Point};
     use hive_testkit::fake::claude::case::{Case, Fired, Order, Run, Start};
 
     use super::*;
@@ -1048,6 +1127,100 @@ mod taken_and_spooled {
                 },
             )
         })
+    }
+
+    /// Of one hook, the version that the daemon says was stated beside it, and whether the hook gave
+    /// the token of a tested one.
+    type Note = (Option<String>, bool);
+
+    /// The adapter of Claude Code, which notes each hook.
+    struct Noting {
+        adapter: ClaudeCode,
+        noted: Arc<Mutex<Vec<Note>>>,
+    }
+
+    impl Adapter for Noting {
+        fn declaration(&self) -> &Declaration {
+            self.adapter.declaration()
+        }
+
+        fn observe(&self, input: Input<'_>, cx: &Cx<'_>) -> Result<Observed, ObserveError> {
+            let stated = input.stated.map(|version| version.as_str().to_owned());
+            let observed = self.adapter.observe(input, cx)?;
+            self.noted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((stated, observed.tested.is_some()));
+            Ok(observed)
+        }
+
+        fn reply(&self, point: Point, answer: &RuleAnswer, tested: Option<&Tested>) -> Vec<u8> {
+            self.adapter.reply(point, answer, tested)
+        }
+
+        fn control(&self) -> Option<&dyn Control> {
+            self.adapter.control()
+        }
+    }
+
+    /// The header is a word that every process of the user can send. A session that Hive did not
+    /// launch gains nothing by it: the daemon tells its adapter of no version, so no token of a tested
+    /// one comes of the hook and no rule is asked for it, and the answer is that of a hook without
+    /// the header.
+    #[test]
+    fn a_session_that_hive_did_not_launch_gains_nothing_by_stating_a_tested_version() {
+        const TESTED: &str = "2.1.347";
+        let noted = Arc::new(Mutex::new(Vec::new()));
+        let notes = Arc::clone(&noted);
+        let mut hubbed = hub_with(7, move |mut parts, token| {
+            let adapter = ClaudeCode::observing();
+            let version = HarnessVersion::from_reported(TESTED).expect("a version");
+            assert!(
+                adapter.declaration().tested(&version).is_ok(),
+                "{TESTED} is no tested version"
+            );
+            parts.adapters = vec![Arc::new(Noting {
+                adapter,
+                noted: notes,
+            })];
+            Hub::with(
+                parts,
+                Given {
+                    token: Some(token),
+                    ..Given::default()
+                },
+            )
+        });
+        let token = hubbed.token.clone();
+        let mut answers = Vec::new();
+        for (n, session, stated) in [(1, "one", Some(TESTED)), (3, "two", None)] {
+            for (more, input) in [
+                format!(
+                    r#"{{"hook_event_name":"SessionStart","session_id":"{session}","cwd":"/work/shop","source":"startup"}}"#
+                ),
+                format!(
+                    r#"{{"hook_event_name":"PreToolUse","session_id":"{session}","cwd":"/work/shop","prompt_id":"p1","tool_name":"Bash","tool_input":{{"command":"ls"}},"tool_use_id":"toolu_01"}}"#
+                ),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let stamp = stamp(n + u8::try_from(more).expect("one of two")).text();
+                let mut headers = vec![(STAMP, stamp.as_str())];
+                headers.extend(stated.map(|version| (HARNESS_VERSION, version)));
+                let answer =
+                    hubbed.ask("POST", "/hooks/claude-code", &token, &headers, input.as_bytes());
+                answers.push((answer.status, answer.body.clone()));
+            }
+        }
+        let noted = noted.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(noted.len() >= 4, "each hook is observed: {noted:?}");
+        assert!(
+            noted.iter().all(|note| *note == (None, false)),
+            "the daemon believes a version that a session of no launch states: {noted:?}"
+        );
+        assert_eq!(answers[..2], answers[2..], "the answers differ");
+        assert_eq!(answers[0].0, 200);
     }
 
     /// The answer of the hub to an input with its stamp, as the daemon answers a shim or the drain.

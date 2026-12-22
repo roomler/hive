@@ -109,6 +109,12 @@ pub const LAUNCHED_WORD: &str = "--launched";
 /// those hooks, and takes an inherited one out of the environment of its session otherwise.
 pub const LAUNCHED_SESSION: &str = "HIVE_LAUNCHED_SESSION";
 
+/// The variable in which a launch of Hive states the version of the harness that it started, to the
+/// hooks that it gives the session: the input of a hook of Claude Code names no version, and the
+/// rules answer only a hook of a tested one. The launch sets it where that version is tested, and
+/// takes an inherited one out of the environment of its session otherwise.
+pub const LAUNCHED_VERSION: &str = "HIVE_HARNESS_VERSION";
+
 /// The key of the hooks in a settings file.
 pub const HOOKS: &str = "hooks";
 
