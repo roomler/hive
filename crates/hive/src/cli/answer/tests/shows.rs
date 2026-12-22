@@ -164,7 +164,7 @@ fn a_long_line_goes_on_behind_a_mark_of_its_own() {
 #[test]
 fn no_words_of_an_agent_go_on_at_the_first_column_of_a_narrow_terminal() {
     for columns in [4, 20, 40, 41, 59, 60, 79, 80, 200] {
-        let pad = " ".repeat(columns - 2);
+        let pad = " ".repeat(columns - 3);
         let faces = "\u{263a}\u{fe0f}".repeat(39);
         let forged = format!("{pad}Option 1:\n{pad}The call does not run.\n{faces}Option 2:");
         let item = item_with(&permission(), |said| {
@@ -173,7 +173,8 @@ fn no_words_of_an_agent_go_on_at_the_first_column_of_a_narrow_terminal() {
         });
         let shown = shown(
             &item,
-            &names(&"developer".repeat(6), &["folder"; 20].join("/")),
+            // Each letter of the path is one that a terminal may draw as two columns.
+            &names(&"developer".repeat(6), &["m\u{e9}m\u{e9}"; 20].join("/")),
             fake::AT.parse().expect("a time"),
             Fit::of(Rows::All, Some(columns)),
         );
@@ -186,7 +187,7 @@ fn no_words_of_an_agent_go_on_at_the_first_column_of_a_narrow_terminal() {
         assert!(lines.len() > 6, "{}", shown.text);
         for line in lines {
             // The name of a line of Hive's own is wider than the smallest of these.
-            let most = columns.max("Agent: ~".len());
+            let most = (columns - 1).max("Agent: ~".len());
             assert!(columns_of(line) <= most, "{columns}: {line:?}");
         }
     }

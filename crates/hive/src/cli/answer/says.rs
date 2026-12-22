@@ -5,23 +5,24 @@
 //!
 //! - `yes` and `no` alone answer a permission, and nothing else: they choose the option that lets
 //!   the call run or the one that refuses it. The option is found by its words, which Hive wrote
-//!   ([`PERMISSION_OPTIONS`]), and never by its place. Where the words of the options are missing,
-//!   or no single option says so, `yes` and `no` choose nothing.
+//!   ([`PERMISSION_OPTIONS`]), and by its place for a refusal alone, below. Where no single option
+//!   says so, `yes` and `no` choose nothing.
 //! - `--option <n>` chooses the option numbered `n`, from 1, as the item is shown, and takes no
 //!   words beside it.
 //! - No permission is granted that is not shown whole: where the daemon does not hold the question
-//!   or the words of the option chosen, or gave only the start of them, only an option that is known
-//!   to refuse the call is taken.
+//!   or the words of one of the options, of the one that is not chosen as well, or gave only the
+//!   start of them, only an option that is known to refuse the call is taken.
 //! - A permission can be refused whatever is missing. Where the words of its last option are, that
 //!   option is the refusal by the order in which Hive raises its options ([`PERMISSION_OPTIONS`]; an
-//!   item whose call Hive does not hold has the refusal alone). It is the one meaning that a place
-//!   gives, and `yes` never takes it: a place grants nothing.
+//!   item whose call Hive does not hold has the refusal alone), which a daemon of a later revision
+//!   keeps. It is the one meaning that a place gives, and `yes` never takes it: a place grants
+//!   nothing.
 //! - Any other words are the person's own, sent as they were typed. They answer no permission.
 //!   A number alone is refused where the item offers options, since it reads as one of them.
 //! - `--defer` takes a time in UTC, as `2026-12-06T10:30Z`, or a wait of a number and `m`, `h` or
 //!   `d`, which counts from the time at which the daemon read the item.
 
-use hive_api::contract::inbox::{AnswerRequest, InboxItemView, Words as Said};
+use hive_api::contract::inbox::{AnswerRequest, InboxItemView, OptionSaid, Words as Said};
 use hive_core::event::permission::PermissionVerdict;
 use hive_core::needs::NeedsYouKind;
 use hive_core::time::{Duration, Timestamp};
@@ -72,18 +73,18 @@ fn refuses_by_place(item: &InboxItemView, place: usize) -> bool {
 }
 
 /// Whether the option at `place`, from 0, of the permission `item` may be chosen: it refuses the call,
-/// or the daemon gave the question and the words of the option whole, so that the person sees what
-/// they let run.
+/// or the daemon gave the question and the words of every option whole, so that the person sees what
+/// they let run, and what they could choose instead.
 fn may_grant(item: &InboxItemView, place: u32) -> bool {
-    let option = usize::try_from(place)
-        .ok()
-        .and_then(|place| item.said.as_ref()?.options.get(place));
-    let question = item.said.as_ref().and_then(|said| said.question.as_ref());
     let whole = |words: Option<&Said>| words.is_some_and(|words| !words.cut);
     verdict(item, place) == Some(PermissionVerdict::Deny)
-        || (whole(question)
-            && option
-                .is_some_and(|option| whole(option.text.as_ref()) && whole(option.then.as_ref())))
+        || item.said.as_ref().is_some_and(|said| {
+            let option = |place| {
+                let of: Option<&OptionSaid> = said.options.get(place);
+                of.is_some_and(|of| whole(of.text.as_ref()) && whole(of.then.as_ref()))
+            };
+            whole(said.question.as_ref()) && (0..item.options.len()).all(option)
+        })
 }
 
 /// The body of `inbox.answer` for `item`, from the words, or the sentence that says why the words

@@ -10,7 +10,8 @@
 //! it was asked.
 //!
 //! **A row fits the terminal.** A terminal goes on with a longer line at its first column, with no
-//! mark, so the rows are laid out for the width that the terminal has ([`Fit`]). Terminals do not
+//! mark, so the rows are laid out for the width that the terminal has, less one column, since a row
+//! that fills it takes the next one as well on some ([`Fit`]). Terminals do not
 //! agree on the width of a character past ASCII, so each counts as the two columns that it takes at
 //! most ([`columns_of`]).
 //!
@@ -54,7 +55,7 @@ pub enum Rows {
 pub struct Fit {
     /// How much of each text is shown.
     pub rows: Rows,
-    /// The columns of a row: those of the terminal, and [`WIDTH`] at most.
+    /// The columns of a row: one fewer than the terminal has, and [`WIDTH`] at most.
     pub width: usize,
 }
 
@@ -64,7 +65,9 @@ impl Fit {
         let least = MARK.len() + 2;
         Self {
             rows,
-            width: columns.unwrap_or(WIDTH).clamp(least, WIDTH),
+            width: columns
+                .map_or(WIDTH, |columns| columns.saturating_sub(1))
+                .clamp(least, WIDTH),
         }
     }
 }
