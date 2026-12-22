@@ -108,11 +108,11 @@ Nobody grants what they were not shown. `hive answer <item> <answer>` shows the 
 
 ### Whose an answer is
 
-Only the person answers an item. An agent runs as the person's user and can read the token that the command line uses, so Hive asks the system which process sent an answer, and refuses it in four cases:
+Only the person answers an item, and only the person prompts a session: a prompt into a session that waits is an answer to "done, awaiting you" by another door. An agent runs as the person's user and can read the token that the command line uses, so Hive asks the system which process sent an answer or a prompt, and refuses it in four cases:
 
 - The process is one of a session, or was started below one, at any depth. A process counts as a session's from the moment a hook or a record of the harness names it as the one that runs the session, and until it ends. No later hook takes that back, and no reported end does. It has to run the program of a harness, so a hook that names the person's terminal makes it no session's. The home keeps which process runs which session, so that a daemon that starts again still knows them.
 - The system names no process that sent it.
-- The session that asked still runs, and no hook and no record has named the process of its harness since the daemon started. What the file of the home says of a process is enough to refuse an answer, and never enough to let one through.
+- The session that asked, or that the prompt goes to, still runs, and Hive does not know its process: no hook and no record has named the process of its harness since the daemon started. What the file of the home says of a process is enough to refuse an answer, and never enough to let one through. A session that Hive launched is known without a hook, as the process that keeps it wrote down which one its harness is.
 - The system does not say what started the process, refuses Hive its environment, and does the same for the process of a session that runs now. That session has more rights than the daemon of Hive, which always has the least, as one that the person started in the terminal of an administrator. What it starts has more rights as well, so the process may be that session's.
 
 A program that starts another one often ends before it, and then the system no longer says what started the other. Everything that `timeout`, `env`, `nohup` or `xargs` starts in Git Bash on Windows is left so. Where the system names no session above a process, Hive therefore looks into its environment for one variable, the one in which a harness names its own process to what it starts. If that process runs a session, the answer is that session's. The system gives an environment only as a whole, so Hive reads all of it, looks for that one variable and keeps nothing else. An environment that it cannot read refuses nobody, but in the fourth case.
@@ -128,11 +128,12 @@ This is a guard against an agent that answers in an ordinary way. It is no wall 
 - what a session leaves running after its harness ended. It is the person's from then on
 - the way to a page for a session of which Hive knows no process: one that no hook named since the daemon started, one whose harness runs as a program that Hive does not know, and one in WSL or in a container, whose processes the system of the daemon does not see. Its own items stay refused to every terminal until a hook names its harness, and are answered in the web UI. The same way is open to a session on Windows that Hive knows, where it sends the request through WSL: no process that Windows names sent it, which refuses an answer and not a page.
 - a session that names another harness than its own in the header of its hooks, from its first hook on, or a program that sends such a hook for it. A hook that comes later than an honest one gains nothing, as the process that was named first still counts
+- a session that Hive launched and that rewrites what its keeper wrote down, before a hook names its process
 - a session that changes the file of the home that says which process runs which session, and then restarts the daemon, or that names another process in a hook and restarts it then. Until the next honest hook of that session it can open a page, or answer the item of another session. Its own item stays refused until a hook names a process
 - a program of the person's that acts for the agent: a terminal multiplexer that types into another window, a browser that the agent steers and in which a page of Hive is open, an editor that runs code for the agent, or a proxy between the browser and the daemon
 - a process that reads the credential of a page out of the browser's own storage
 
-The check stands before the answers of the inbox and before the way to a page, and before nothing else. With the token, a session can still launch, prompt, interrupt and stop a session, stop the daemon, and send a hook. A prompt into a session is an answer to "done, awaiting you" by another door, so it gets the same check before steering can be turned on.
+The check stands before the answers of the inbox, before a prompt and before the way to a page, and before nothing else. With the token, a session can still launch, interrupt and stop a session, stop the daemon, and send a hook. A launch gives a brief to a new session, and no go-ahead to one that waits.
 
 ## Reused, and what Hive adds
 

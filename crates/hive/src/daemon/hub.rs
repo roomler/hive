@@ -2861,8 +2861,9 @@ where
     /// not wait to be used, which its route refuses. The socket asks the system outside the lock of
     /// the hub, and hands what it said to [`Hub::not_the_persons`].
     pub fn asks_whose(&self, asked: &Asked<'_>, body: &[u8]) -> Option<Vec<(SessionId, Held)>> {
-        match self.persons(asked)? {
-            Persons::Item(_) => self.token_of_api_json(asked.headers).ok()?,
+        let persons = self.persons(asked)?;
+        match persons {
+            Persons::Item(_) | Persons::Prompt(_) => self.token_of_api_json(asked.headers).ok()?,
             Persons::Code => {}
             Persons::Page => {
                 // Read as its route reads it, so no body is a code there and none here.
@@ -2872,7 +2873,12 @@ where
                 waiting.redeem(&given.code, self.clock.now()).ok()?;
             }
         }
-        Some(lock(&self.watch).harnesses())
+        let about = self.about(persons);
+        let mut watch = lock(&self.watch);
+        if let (Some(session), Some(home)) = (about, &self.home) {
+            watch.ask_the_keepers(session, home);
+        }
+        Some(watch.harnesses())
     }
 
     /// The refusal of a request for what only the person does that is not the person's, given
@@ -2881,21 +2887,10 @@ where
     /// does not hold as well.
     pub fn not_the_persons(&self, asked: &Asked<'_>, whose: Whose) -> Option<Answer> {
         let persons = self.persons(asked)?;
-        // The live session that asked the item, where the view holds the item and one asked it.
-        let asker: Option<SessionId> = match persons {
-            Persons::Item(item) => {
-                let followers = self.projections();
-                let entry = one_of::<Inbox>(&followers).entry(item);
-                let tree = tree_of(&followers);
-                entry
-                    .and_then(|entry| entry.session)
-                    .filter(|session| !done(tree, *session))
-            }
-            Persons::Code | Persons::Page => None,
-        };
+        let about = self.about(persons);
         let (unheld, closed) = {
             let watch = lock(&self.watch);
-            (asker.filter(|asker| !watch.knows(*asker)), watch.closed())
+            (about.filter(|about| !watch.knows(*about)), watch.closed())
         };
         let not = sender::not_the_persons(whose, persons, unheld, closed);
         if not.is_none()
@@ -2904,6 +2899,18 @@ where
             self.diagnostics.say(line);
         }
         not.map(|not| server::problem(&not.refuses(), &[]))
+    }
+
+    /// The live session that `persons` is about: the one that asked the item, where the view holds
+    /// the item and one asked it, and the one that a prompt goes to.
+    fn about(&self, persons: Persons) -> Option<SessionId> {
+        let followers = self.projections();
+        let session = match persons {
+            Persons::Item(item) => one_of::<Inbox>(&followers).entry(item)?.session?,
+            Persons::Prompt(session) => session,
+            Persons::Code | Persons::Page => return None,
+        };
+        (!done(tree_of(&followers), session)).then_some(session)
     }
 
     /// What of that which only the person does a request asks, where the door passes it while the
@@ -2917,6 +2924,7 @@ where
                 "inbox.answer" | "inbox.defer" => {
                     path_value(&params, "item").ok().map(Persons::Item)
                 }
+                "sessions.prompt" => path_value(&params, "session").ok().map(Persons::Prompt),
                 "codes.make" => Some(Persons::Code),
                 _ => None,
             },

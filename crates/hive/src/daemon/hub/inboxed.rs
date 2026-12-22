@@ -96,31 +96,38 @@ fn asks_by(hubbed: &mut Hubbed, process: Option<&str>) {
     );
 }
 
-/// The processes of a hub for the tests of the socket, each of which runs the program of a harness:
-/// this process as the system names it, and every other one until the case says it is gone.
-struct OnASocket(Harness);
+/// The processes of a hub for the tests of the socket: this process as the system names it, as one
+/// that runs the program of a harness. Every other one runs such a program too until the case says
+/// that it is gone, or, where the case gives none of this, is and runs what the system says.
+struct OnASocket(Option<Harness>);
 
 impl OnASocket {
     fn where_the_others_are(gone: bool) -> Arc<dyn Processes> {
-        Arc::new(Self(Harness(AtomicBool::new(gone))))
+        Arc::new(Self(Some(Harness(AtomicBool::new(gone)))))
     }
 }
 
 impl Processes for OnASocket {
     fn process(&self, id: u32) -> Seen {
-        if id == std::process::id() {
-            crate::daemon::sources::seen(id)
-        } else {
-            self.0.process(id)
+        match &self.0 {
+            Some(others) if id != std::process::id() => others.process(id),
+            _ => crate::daemon::sources::seen(id),
         }
     }
 
     fn role(&self, process: Process) -> Role {
-        self.0.role(process)
+        match &self.0 {
+            Some(others) => others.role(process),
+            None if process.id == std::process::id() => Role::Harness,
+            None => crate::daemon::harness::of_the_system(process),
+        }
     }
 
     fn shown(&self, process: Process) -> Shown {
-        self.0.shown(process)
+        match &self.0 {
+            Some(others) => others.shown(process),
+            None => crate::daemon::sources::shown(process),
+        }
     }
 }
 
@@ -132,8 +139,17 @@ pub(crate) fn asked_on_a_socket(
     gone: bool,
     ended: bool,
 ) -> (Hubbed, NeedsYouId) {
+    asked_among(OnASocket::where_the_others_are(gone), process, ended)
+}
+
+/// What [`asked_on_a_socket`] gives, where `processes` run on the node.
+fn asked_among(
+    processes: Arc<dyn Processes>,
+    process: Option<&str>,
+    ended: bool,
+) -> (Hubbed, NeedsYouId) {
     let (mut hubbed, _) = hubbed(true, None);
-    hubbed.hub.watch_with(OnASocket::where_the_others_are(gone));
+    hubbed.hub.watch_with(processes);
     asks_by(&mut hubbed, process);
     let raised = of_kind(&hubbed, "needs_you.raised");
     let item = serde_json::from_value(raised[0]["data"]["id"].clone()).expect("the id of an item");
@@ -148,6 +164,20 @@ pub(crate) fn asked_on_a_socket(
         );
     }
     (hubbed, item)
+}
+
+/// What [`asked_on_a_socket`] gives in the home `home`, where every process but this one is and runs
+/// what the system says, so that a record of a keeper is held against the system. With it the
+/// session that asked.
+pub(crate) fn asked_in_a_home(
+    process: Option<&str>,
+    home: &std::path::Path,
+) -> (Hubbed, hive_core::id::SessionId, NeedsYouId) {
+    let (mut hubbed, item) = asked_among(Arc::new(OnASocket(None)), process, false);
+    hubbed.hub.home = Some(home.to_path_buf());
+    let raised = of_kind(&hubbed, "needs_you.raised");
+    let session = serde_json::from_value(raised[0]["session"].clone());
+    (hubbed, session.expect("the session that asked"), item)
 }
 
 /// A hub with the setting off, where the hooks of a session name the process `process`, for the
@@ -536,9 +566,9 @@ impl Processes for WithMoreRights {
 }
 
 /// While a session runs whose environment the system refuses the daemon, a sender that was not
-/// placed and that does not read either is refused an answer and both steps on the way to a page,
-/// with the session named. One that reads, and one whose climb ended below no session, are taken.
-/// Once that session runs no more, a sender that does not read is taken as before.
+/// placed and that does not read either is refused an answer, a prompt and both steps on the way to a
+/// page, with the session named. One that reads, and one whose climb ended below no session, are
+/// taken. Once that session runs no more, a sender that does not read is taken as before.
 #[test]
 fn a_sender_that_does_not_read_is_refused_while_a_session_with_more_rights_runs() {
     use crate::daemon::harness::Around;
@@ -553,6 +583,7 @@ fn a_sender_that_does_not_read_is_refused_while_a_session_with_more_rights_runs(
     let item = raised[0]["data"]["id"].as_str().expect("an id");
     let session = raised[0]["session"].as_str().expect("the session");
     let answers = format!("/v1/inbox/{item}/answer");
+    let prompts = format!("/v1/sessions/{session}/prompt");
     let host = format!("127.0.0.1:{}", super::testing::PORT);
     let headers = [
         ("Host", host.as_str()),
@@ -572,6 +603,7 @@ fn a_sender_that_does_not_read_is_refused_while_a_session_with_more_rights_runs(
         }
         for (path, status) in [
             (answers.as_str(), 422),
+            (prompts.as_str(), 422),
             ("/v1/codes", 403),
             ("/v1/open", 403),
         ] {
@@ -581,8 +613,8 @@ fn a_sender_that_does_not_read_is_refused_while_a_session_with_more_rights_runs(
                 headers: &headers,
             };
             let case = format!("{path} of {whose:?}, where the session runs: {runs}");
-            // The session that asked holds no process once its harness is gone, so its own item is
-            // refused for that, and the way to a page alone shows what is left.
+            // The session that asked holds no process once its harness is gone, so its own item and
+            // a prompt into it are refused for that, and the way to a page alone shows what is left.
             if !runs && status == 422 {
                 continue;
             }

@@ -3341,10 +3341,13 @@ where
 /// The path below which the commands of the inbox lie.
 const ITEMS: &str = "/v1/inbox/";
 
+/// The path below which the commands of a session lie, a prompt among them.
+const OF_SESSIONS: &str = "/v1/sessions/";
+
 /// The paths of the two steps on the way to the credential of a page.
 const PAGES: [&str; 2] = ["/v1/codes", "/v1/open"];
 
-/// The refusal of a command of the inbox, or of a step on the way to a page, that does not come from
+/// The refusal of a command of the inbox, of a prompt, or of a step on the way to a page, that does not come from
 /// the person (`inbox/sender.rs`), or `None` for one that does and for any other request, given its
 /// body `body`. A connection whose ends the listener does not know is one that the system does not
 /// tell of, and so is one whose question panicked.
@@ -3359,7 +3362,10 @@ where
     S::Reader: Reader + Send + Sync,
 {
     let path = owned.path.as_str();
-    if owned.method != "POST" || !(path.starts_with(ITEMS) || PAGES.contains(&path)) {
+    let commands = [ITEMS, OF_SESSIONS];
+    if owned.method != "POST"
+        || !(commands.iter().any(|below| path.starts_with(below)) || PAGES.contains(&path))
+    {
         return None;
     }
     let (asking, given) = (Arc::clone(owned), body.to_vec());
@@ -10929,6 +10935,127 @@ mod tests {
         });
         let unanswered = holder::Whose::Untold(holder::Untold::Unanswered);
         assert_eq!(told, (holder::Whose::NoSession, unanswered));
+    }
+
+    /// A prompt into a session gets the question that an answer to its item gets: with the token it
+    /// is refused to the processes of a session, to nobody that the system names, and where the
+    /// process of the session is not known. The record of its keeper makes that known, and so
+    /// makes what comes from that process the session's. The other commands of a session are asked
+    /// about by nothing.
+    #[test]
+    fn a_prompt_and_an_answer_are_refused_to_a_session_that_the_record_of_its_keeper_names() {
+        /// The answer to a command that passes: this hub serves neither the inbox nor a launch.
+        const PASSED: u16 = 501;
+
+        let mine = std::process::id();
+        let another = crate::daemon::harness::testing::Claude::start();
+        let record = |id| {
+            let start = crate::daemon::launched::keeper::start_of(id);
+            crate::daemon::watch::record_of(id, Some(start.expect("the process runs")))
+        };
+        // The process that the hooks of the session name, the record of its keeper, whether the
+        // listener knows the ends of the connection, and what the refusal says.
+        let cases = [
+            (Some(mine), None, true, Some("a process of a session")),
+            (Some(mine), None, false, Some("names no process that sent")),
+            (None, None, true, Some("does not know which process")),
+            (
+                None,
+                Some(record(mine)),
+                true,
+                Some("a process of a session"),
+            ),
+            (None, Some(record(another.id())), true, None),
+        ]
+        .map(|(process, record, known, says)| {
+            let named = process.map(|id| id.to_string());
+            let home = TestHome::new("prompt").expect("a home of the test");
+            let (hubbed, session, item) =
+                crate::daemon::hub::inboxed::asked_in_a_home(named.as_deref(), home.folder());
+            let case = format!("{process:?}, record {}, known {known}", record.is_some());
+            if let Some(record) = record {
+                crate::daemon::watch::write_record(home.folder(), session, &record);
+            }
+            (case, hubbed, home, (session, item), known, says)
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime of the test");
+        runtime.block_on(async {
+            let mut listening = Listening {
+                listener: Some(
+                    tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                        .await
+                        .expect("a port that the system gives"),
+                ),
+                next: None,
+                bounds: Bounds::DAEMON,
+                connections: Arc::default(),
+            };
+            let address = listening.local_addr().expect("the address of the listener");
+            let ((taken, _), client) =
+                tokio::join!(listening.accept(), tokio::net::TcpStream::connect(address));
+            let client = client.expect("a connection of the test");
+            for (case, hubbed, _home, (session, item), known, says) in cases {
+                let (token, page) = (hubbed.token.clone(), hubbed.page.clone());
+                let hub = Arc::new(Mutex::new(hubbed.hub));
+                let mut sent = 0_u8;
+                let mut ask = |path: &str, bearer: &str, body: &serde_json::Value| {
+                    sent += 1;
+                    let command = format!("019af463-8f9b-7000-8000-0000000000{sent:02x}");
+                    let mut request = axum::http::Request::builder()
+                        .method("POST")
+                        .uri(path)
+                        .header("Host", format!("127.0.0.1:{PORT}"))
+                        .header("Authorization", bearer)
+                        .header("Hive-Command", command)
+                        .body(Body::from(body.to_string()))
+                        .expect("a request");
+                    if known {
+                        let ends = ConnectInfo(taken.pace.clone());
+                        request.extensions_mut().insert(ends);
+                    }
+                    let hub = Arc::clone(&hub);
+                    async move {
+                        let proof = ProofKey::from_bytes([3; 32]);
+                        let served =
+                            answer(&hub, &proof, &Stop::default(), &None, ruling(), request).await;
+                        let status = served.status().as_u16();
+                        let body = axum::body::to_bytes(served.into_body(), usize::MAX)
+                            .await
+                            .expect("the body of the answer");
+                        (status, String::from_utf8_lossy(&body).into_owned())
+                    }
+                };
+                let prompt = serde_json::json!({ "text": "Go on." });
+                let choice = serde_json::json!({ "choice": 0 });
+                let to = |command: &str| format!("/v1/sessions/{session}/{command}");
+                for (what, path, body) in [
+                    ("The prompt", to("prompt"), &prompt),
+                    ("The answer", format!("/v1/inbox/{item}/answer"), &choice),
+                ] {
+                    let (status, words) = ask(&path, &token, body).await;
+                    if let Some(says) = says {
+                        assert_eq!(status, 422, "{what}, {case}: {words}");
+                        let words = words.to_lowercase();
+                        assert!(words.contains(says), "{what}, {case}: {words}");
+                        assert!(words.contains(&what.to_lowercase()), "{case}: {words}");
+                    } else {
+                        assert_eq!(status, PASSED, "{what}, {case}: {words}");
+                    }
+                    let (status, words) = ask(&path, &page, body).await;
+                    assert_eq!(status, PASSED, "{what} of the page, {case}: {words}");
+                }
+                for command in ["interrupt", "stop"] {
+                    let (status, words) = ask(&to(command), &token, &serde_json::json!({})).await;
+                    assert_eq!(status, PASSED, "{command}, {case}: {words}");
+                }
+            }
+            drop(client);
+            drop(taken);
+        });
+        drop(another);
     }
 
     /// A command of the inbox with the token of `api.json` is refused where it comes from the

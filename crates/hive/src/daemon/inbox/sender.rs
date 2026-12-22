@@ -1,20 +1,22 @@
 //! Whose an answer to an item is: a command of the inbox is the person's, and never that of the
-//! processes of a session, and so is the way to a page, which answers for the person
-//! (`docs/concepts/needs-you.md`).
+//! processes of a session, and so are a prompt into a session, which answers "done, awaiting you" by
+//! another door, and the way to a page, which answers for the person (`docs/concepts/needs-you.md`).
 //!
 //! An agent runs as the person's user, so it can read the token of `api.json` and send an answer to
-//! its own request as the person. So the socket asks the system, for each command of the inbox that
-//! carries that token, whose the connection is (`holder.rs`), against every process that a hook or
-//! a record named as the harness of a session and that still runs (`Watched::harnesses`), and the
+//! its own request as the person. So the socket asks the system, for each command of the inbox and
+//! each prompt that carries that token, whose the connection is (`holder.rs`), against every process
+//! that was named as the harness of a session and that still runs (`Watched::harnesses`), and the
 //! hub refuses the command, `422 command_refused`, where:
 //!
 //! - the connection comes from the process of a session's harness, from below it, or from a process
 //!   that its environment says was started below it;
 //! - the system names no process that holds it;
-//! - the live session that asked the item is one of which the watch knows no process
-//!   (`Watched::knows`), as after a start of the daemon and before the next hook of that session, or
-//!   where its hooks name none that can be a harness: no climb would find that session, so nothing
-//!   tells its processes from the person's;
+//! - the live session that asked the item, or that the prompt goes to, is one of which the watch
+//!   knows no process (`Watched::knows`), as after a start of the daemon and before the next hook of
+//!   that session, or where its hooks name none that can be a harness: no climb would find that
+//!   session, so nothing tells its processes from the person's. Of a session that Hive launched, its
+//!   keeper wrote which process that is, and the watch asks that record first (`watch/keepers.rs`),
+//!   so that a restart refuses no prompt of the person;
 //! - the climb from the sender broke off, the system does not give its environment, and a session
 //!   runs whose own process the system does not show the daemon either (`Watched::closed`), as one
 //!   that the person started in the terminal of an administrator. What such a session starts has more
@@ -76,6 +78,8 @@ use crate::daemon::holder::{Untold, Whose};
 pub enum Persons {
     /// A command on an item of the inbox.
     Item(NeedsYouId),
+    /// A prompt into a session.
+    Prompt(SessionId),
     /// The making of a one-time code, the first step on the way to the credential of a page.
     Code,
     /// The use of one, the second step.
@@ -99,6 +103,15 @@ pub enum NotThePersons {
     MayBeOfASession(SessionId, u32),
     /// It asks for a page, and may come from the processes of such a session.
     PageMayBeOfASession(SessionId, u32),
+    /// It is a prompt, and comes from the processes of this session, as an answer does.
+    PromptOfASession(SessionId, u32),
+    /// It is a prompt, and the system names no process that sent it.
+    PromptUntold,
+    /// It is a prompt, and the watch knows no process of this live session, to which it goes.
+    PromptedUnheld(SessionId),
+    /// It is a prompt, and may come from the processes of a session whose harness runs as the process
+    /// of this id with more rights than the daemon.
+    PromptMayBeOfASession(SessionId, u32),
 }
 
 impl NotThePersons {
@@ -139,15 +152,38 @@ impl NotThePersons {
                     "The system does not say what started the program that asks for a page, and a page answers for the person. It may be the session {session}, which runs as the process {process} with more rights than the daemon. Type hive open by itself in a terminal that no session started, with no other program around it, or give the address that hive open --print prints there to a browser that is open already, or end that session."
                 ),
             ),
+            Self::PromptOfASession(session, process) => (
+                ErrorCode::CommandRefused,
+                format!(
+                    "The prompt comes from a process of a session, and only the person prompts a session: it belongs to the process {process}, which runs the session {session}. Send it in a terminal that no session started, or in the web UI, which hive open opens there, or end that session."
+                ),
+            ),
+            Self::PromptUntold => (
+                ErrorCode::CommandRefused,
+                "The system names no process that sent the prompt, so it may be a session's: send it in the web UI, which hive open opens.".to_owned(),
+            ),
+            Self::PromptedUnheld(session) => (
+                ErrorCode::CommandRefused,
+                format!(
+                    "The daemon does not know which process runs the session {session}, to which the prompt goes, so the prompt may be its own: send it in the web UI, which hive open opens."
+                ),
+            ),
+            Self::PromptMayBeOfASession(session, process) => (
+                ErrorCode::CommandRefused,
+                format!(
+                    "The system does not say what started the program that sent the prompt. It may be the session {session}, which runs as the process {process} with more rights than the daemon. Type the same command by itself in a terminal that no session started, with no other program around it, or send it in the web UI, which hive open opens there."
+                ),
+            ),
         };
         Problem::new(code, says)
     }
 }
 
 /// Why a request for `asked`, which only the person does, is not taken as the person's, or `None`
-/// where it is: `whose` its connection is, the live session that asked the item that it is about,
-/// where the watch knows no process of that session, `unheld`, and a session whose harness runs with
-/// more rights than the daemon, with the id of its process, where there is one, `closed`.
+/// where it is: `whose` its connection is, the live session that asked the item that it is about, or
+/// into which it is a prompt, where the watch knows no process of that session, `unheld`, and a
+/// session whose harness runs with more rights than the daemon, with the id of its process, where
+/// there is one, `closed`.
 pub fn not_the_persons(
     whose: Whose,
     asked: Persons,
@@ -173,14 +209,29 @@ pub fn not_the_persons(
                 closed.map(|(session, process)| NotThePersons::MayBeOfASession(session, process))
             })
         }
+        (Persons::Prompt(_), Whose::Session(session, process)) => {
+            Some(NotThePersons::PromptOfASession(session, process))
+        }
+        (Persons::Prompt(_), Whose::Untold(_)) => Some(NotThePersons::PromptUntold),
+        (Persons::Prompt(_), Whose::NoSession | Whose::Unplaced(..)) => (unheld
+            .map(NotThePersons::PromptedUnheld))
+        .or_else(|| {
+            closed.map(|(session, process)| NotThePersons::PromptMayBeOfASession(session, process))
+        }),
     }
 }
 
-/// What the diagnostics say of a command of the inbox that is taken as the person's and whose sender
-/// was not placed (the module doc, The person is not locked out), or `None` where it was placed.
+/// What the diagnostics say of a command of the inbox, or of a prompt, that is taken as the person's
+/// and whose sender was not placed (the module doc, The person is not locked out), or `None` where it
+/// was placed.
 pub fn not_placed(whose: Whose, asked: Persons) -> Option<String> {
-    let (Persons::Item(item), Whose::Unplaced(why, around)) = (asked, whose) else {
+    let Whose::Unplaced(why, around) = whose else {
         return None;
+    };
+    let what = match asked {
+        Persons::Item(item) => format!("a command on the item {item}"),
+        Persons::Prompt(session) => format!("a prompt into the session {session}"),
+        Persons::Code | Persons::Page => return None,
     };
     let why = match why {
         Untold::Gone => "a process above it ended",
@@ -195,13 +246,13 @@ pub fn not_placed(whose: Whose, asked: Persons) -> Option<String> {
         Around::Unread => "its environment does not read".to_owned(),
     };
     Some(format!(
-        "hive daemon: a command on the item {item} is taken as the person's from a process that was not placed, below no session as far as the system says: {why}, and {around}"
+        "hive daemon: {what} is taken as the person's from a process that was not placed, below no session as far as the system says: {why}, and {around}"
     ))
 }
 
 #[cfg(test)]
 mod tests {
-    use hive_core::id::{RANDOM_BYTES, SessionId};
+    use hive_core::id::RANDOM_BYTES;
     use hive_core::time::Timestamp;
 
     use super::*;
@@ -287,6 +338,48 @@ mod tests {
                 ],
                 Some("a terminal"),
             ),
+            (
+                NotThePersons::PromptOfASession(session(1), 41),
+                ErrorCode::CommandRefused,
+                &[
+                    "The prompt",
+                    "a terminal that no session started",
+                    "hive open",
+                    "or end that session",
+                    "the process 41, which runs the session ",
+                    session(1).to_string().as_str(),
+                ],
+                None,
+            ),
+            (
+                NotThePersons::PromptUntold,
+                ErrorCode::CommandRefused,
+                &["the prompt", "in the web UI, which hive open opens"],
+                Some("a terminal"),
+            ),
+            (
+                NotThePersons::PromptMayBeOfASession(session(1), 41),
+                ErrorCode::CommandRefused,
+                &[
+                    "the prompt",
+                    "Type the same command by itself in a terminal that no session started",
+                    "no other program around it",
+                    "in the web UI, which hive open opens",
+                    "the process 41 with more rights than the daemon",
+                    session(1).to_string().as_str(),
+                ],
+                None,
+            ),
+            (
+                NotThePersons::PromptedUnheld(session(1)),
+                ErrorCode::CommandRefused,
+                &[
+                    "the prompt",
+                    "in the web UI, which hive open opens",
+                    session(1).to_string().as_str(),
+                ],
+                Some("a terminal"),
+            ),
         ] {
             let refused = not.refuses();
             assert_eq!(refused.error, code, "{not:?}");
@@ -301,31 +394,43 @@ mod tests {
 
     #[test]
     fn a_command_is_refused_to_a_session_to_nobody_and_on_the_item_of_one_that_is_not_held() {
-        let judged = |whose, unheld| not_the_persons(whose, item(), unheld, None);
-        let of_no_session = [Whose::NoSession]
-            .into_iter()
-            .chain(WHYS.map(|why| Whose::Unplaced(why, Around::Unread)));
-        for whose in of_no_session {
-            assert_eq!(judged(whose, None), None, "{whose:?}");
-            assert_eq!(
-                judged(whose, Some(session(2))),
-                Some(NotThePersons::AskerUnheld(session(2))),
-                "{whose:?}"
-            );
-        }
-        for unheld in [None, Some(session(2))] {
-            assert_eq!(
-                judged(Whose::Session(session(1), 41), unheld),
-                Some(NotThePersons::OfASession(session(1), 41)),
-                "also on an item that another one asked, or that nobody holds"
-            );
-        }
-        for untold in WHYS {
-            assert_eq!(
-                judged(Whose::Untold(untold), None),
-                Some(NotThePersons::Untold),
-                "{untold:?}"
-            );
+        for (asked, of_a_session, untold, not_held) in [
+            (
+                item(),
+                NotThePersons::OfASession(session(1), 41),
+                NotThePersons::Untold,
+                NotThePersons::AskerUnheld(session(2)),
+            ),
+            (
+                Persons::Prompt(session(2)),
+                NotThePersons::PromptOfASession(session(1), 41),
+                NotThePersons::PromptUntold,
+                NotThePersons::PromptedUnheld(session(2)),
+            ),
+        ] {
+            let judged = |whose, unheld| not_the_persons(whose, asked, unheld, None);
+            let of_no_session = [Whose::NoSession]
+                .into_iter()
+                .chain(WHYS.map(|why| Whose::Unplaced(why, Around::Unread)));
+            for whose in of_no_session {
+                assert_eq!(judged(whose, None), None, "{asked:?}, {whose:?}");
+                assert_eq!(
+                    judged(whose, Some(session(2))),
+                    Some(not_held),
+                    "{asked:?}, {whose:?}"
+                );
+            }
+            for unheld in [None, Some(session(2))] {
+                assert_eq!(
+                    judged(Whose::Session(session(1), 41), unheld),
+                    Some(of_a_session),
+                    "{asked:?}: also about another session than its own, or about nobody's item"
+                );
+            }
+            for why in WHYS {
+                let judged = judged(Whose::Untold(why), None);
+                assert_eq!(judged, Some(untold), "{asked:?}, {why:?}");
+            }
         }
     }
 
@@ -339,6 +444,10 @@ mod tests {
         let arounds = [Around::Silent, Around::Names(7), Around::Unread];
         for (asked, may_be) in [
             (item(), NotThePersons::MayBeOfASession(session(1), 41)),
+            (
+                Persons::Prompt(session(2)),
+                NotThePersons::PromptMayBeOfASession(session(1), 41),
+            ),
             (
                 Persons::Code,
                 NotThePersons::PageMayBeOfASession(session(1), 41),
@@ -364,11 +473,19 @@ mod tests {
             assert_eq!(ended, None, "{asked:?}, typed by itself");
         }
         let unplaced = Whose::Unplaced(Untold::Gone, Around::Unread);
-        assert_eq!(
-            not_the_persons(unplaced, item(), unheld, closed),
-            Some(NotThePersons::AskerUnheld(session(2))),
-            "a terminal is no way out here"
-        );
+        for (asked, not_held) in [
+            (item(), NotThePersons::AskerUnheld(session(2))),
+            (
+                Persons::Prompt(session(2)),
+                NotThePersons::PromptedUnheld(session(2)),
+            ),
+        ] {
+            assert_eq!(
+                not_the_persons(unplaced, asked, unheld, closed),
+                Some(not_held),
+                "a terminal is no way out here"
+            );
+        }
         let below = Whose::Session(session(3), 43);
         assert_eq!(
             not_the_persons(below, item(), unheld, closed),
@@ -410,6 +527,13 @@ mod tests {
             let unplaced = Whose::Unplaced(Untold::Gone, around);
             let said = not_placed(unplaced, item()).expect("a line");
             assert!(said.contains("a process above it ended"), "{said}");
+            assert!(said.contains(says), "{said}");
+            let prompt = Persons::Prompt(session(3));
+            let said = not_placed(unplaced, prompt).expect("a line");
+            assert!(
+                said.contains(&format!("a prompt into the session {}", session(3))),
+                "{said}"
+            );
             assert!(said.contains(says), "{said}");
             assert_eq!(not_placed(unplaced, Persons::Page), None);
         }
