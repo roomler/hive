@@ -12,14 +12,15 @@
 use std::collections::BTreeSet;
 
 use hive_adapter::{
-    Adapter, AdapterLevel, Control, Cx, Declaration, IdScope, Input, ObserveError, Observed, Tested,
+    Adapter, AdapterLevel, Control, Cx, Declaration, HarnessVersion, IdScope, Input, ObserveError,
+    Observed, Tested,
 };
 use hive_core::event::Source;
 use hive_core::name::HarnessName;
 use hive_rules::contract::{Answer, Point};
 
 use crate::launch::control::{ClaudeControl, Seams};
-use crate::{hooks, statusline, telemetry, transcript, versions};
+use crate::{hooks, reply, statusline, telemetry, transcript, versions};
 
 #[cfg(test)]
 mod suite;
@@ -36,7 +37,8 @@ pub fn harness() -> HarnessName {
 
 /// What the adapter declares. The id that Claude Code gives a session is unique everywhere, so the
 /// node is no part of a derived id. The versions it was tested against, what the harness can do
-/// and which source writes the kinds that no harness id keys are [`crate::versions`]'s.
+/// and which source writes the kinds that no harness id keys are [`crate::versions`]'s. What each
+/// point lets an answer do, and what the harness can do through one, are [`crate::reply`]'s.
 pub fn declaration() -> Declaration {
     let mut declaration = Declaration::new(
         harness(),
@@ -45,6 +47,14 @@ pub fn declaration() -> Declaration {
     );
     declaration.tested = versions::tested();
     declaration.capabilities = versions::capabilities();
+    for capability in reply::capabilities() {
+        declaration
+            .capabilities
+            .entry(capability)
+            .or_default()
+            .insert(AdapterLevel::Exec);
+    }
+    declaration.points = reply::points();
     declaration.writers = versions::writers();
     declaration
 }
@@ -82,7 +92,12 @@ impl Adapter for ClaudeCode {
 
     fn observe(&self, input: Input<'_>, cx: &Cx<'_>) -> Result<Observed, ObserveError> {
         match input.source {
-            Source::Hook => Ok(hooks::observe(&self.declaration, input.bytes, cx)),
+            Source::Hook => Ok(hooks::observe_stated(
+                &self.declaration,
+                input.bytes,
+                input.stated,
+                cx,
+            )),
             Source::StatusLine => Ok(statusline::observe(&self.declaration, input.bytes, cx)),
             Source::Telemetry => Ok(telemetry::observe(&self.declaration, input.bytes, cx)),
             Source::TranscriptImport => Ok(transcript::observe(
@@ -95,8 +110,18 @@ impl Adapter for ClaudeCode {
         }
     }
 
-    fn reply(&self, point: Point, answer: &Answer, _tested: Option<&Tested>) -> Vec<u8> {
-        hooks::reply(point, answer)
+    fn reply(&self, point: Point, answer: &Answer, tested: Option<&Tested>) -> Vec<u8> {
+        // A token that the declaration does not give is none.
+        let tested = tested.filter(|tested| self.declaration.gives(tested));
+        reply::reply(point, answer, tested)
+    }
+
+    fn hooked(
+        &self,
+        bytes: &[u8],
+        stated: Option<&HarnessVersion>,
+    ) -> Option<(Point, Option<Tested>)> {
+        hooks::hooked(&self.declaration, bytes, stated)
     }
 
     fn control(&self) -> Option<&dyn Control> {

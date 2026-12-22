@@ -1,0 +1,97 @@
+//! What a hook of a tested version asks of the rule list: the subject of its point, taken from the
+//! same input as its events.
+//!
+//! | Point | Subject |
+//! |---|---|
+//! | `UserPromptSubmit` | the prompt's text; typed by nobody where it is the notice of a task ([`TASK_NOTIFICATION`](super::payload::TASK_NOTIFICATION)), and else by the person |
+//! | `PreToolUse`, `PermissionRequest` | the call: the tool, its class, and `tool_input` |
+//! | `PostToolUse` | the result: the tool, its class, and `tool_response` |
+//! | `SubagentStart` | the worker: the whole input of the hook, since the point gives no input of the spawn. Its type is a word of the harness and not a role of Hive, and it names no model |
+//! | `SubagentStop`, `Stop` | nothing more than the point |
+//!
+//! This is the one place where the reading of a hook takes what was said: a rule may match on it.
+//! It goes into the ask alone, which the daemon answers and drops, and never into an event. It is
+//! read only for an input that asks, so an input of no tested version is read as before, with no
+//! text taken.
+//!
+//! A key that is not there, or a prompt of another form than text, reads as nothing, `null` or the
+//! empty text, and the point is asked all the same: a rule that refuses a tool by its name does so
+//! whatever its input. A call that names no tool, or a name that is no id, is no call that a rule
+//! could read, and asks nothing. Nor does the stop of an agent that the harness runs for itself,
+//! which never started as a worker ([`OWN_AGENT`](super::OWN_AGENT)).
+
+use hive_core::id::ExternalId;
+use hive_rules::contract::{Subject, Typed};
+use serde::Deserialize;
+use serde_json::value::RawValue;
+
+use super::class;
+use super::payload::{Common, Payload};
+use super::point::HookPoint;
+
+/// The keys of what was said, each of any form.
+#[derive(Deserialize, Default)]
+struct Said {
+    #[serde(default)]
+    prompt: Option<Box<RawValue>>,
+    #[serde(default)]
+    tool_input: Option<Box<RawValue>>,
+    #[serde(default)]
+    tool_response: Option<Box<RawValue>>,
+}
+
+/// The subject of the ask of an input that reads as `payload` at `point`, or `None` where there is
+/// nothing to ask (the module doc).
+pub(super) fn subject(
+    point: HookPoint,
+    common: &Common,
+    payload: &Payload,
+    bytes: &[u8],
+) -> Option<Subject> {
+    let said = || serde_json::from_slice::<Said>(bytes).unwrap_or_default();
+    Some(match payload {
+        Payload::Prompt { notice } => Subject::Prompt {
+            text: said()
+                .prompt
+                .and_then(|prompt| serde_json::from_str(prompt.get()).ok())
+                .unwrap_or_default(),
+            typed: if *notice {
+                Typed::Nobody
+            } else {
+                Typed::Person
+            },
+        },
+        Payload::ToolCall {
+            tool_name, server, ..
+        }
+        | Payload::PermissionAsked { tool_name, server } => {
+            let name = tool_name.as_deref()?;
+            Subject::ToolCall {
+                tool: ExternalId::from_reported(name).ok()?,
+                class: class::class_of(name, server.as_deref()),
+                input: or_null(said().tool_input),
+            }
+        }
+        Payload::ToolDone { tool_name, .. } => {
+            let name = tool_name.as_deref()?;
+            Subject::ToolResult {
+                tool: ExternalId::from_reported(name).ok()?,
+                class: class::class_of(name, None),
+                output: or_null(said().tool_response),
+            }
+        }
+        Payload::Worker if point == HookPoint::SubagentStart => Subject::Spawn {
+            role: None,
+            model: None,
+            input: serde_json::from_slice(bytes).ok()?,
+        },
+        Payload::Worker if common.agent_type.as_deref() == Some("") => return None,
+        Payload::Worker | Payload::Stopped => Subject::Lifecycle,
+        _ => return None,
+    })
+}
+
+/// The value, or `null` where the input holds none.
+fn or_null(value: Option<Box<RawValue>>) -> Box<RawValue> {
+    value.unwrap_or_else(|| RawValue::NULL.to_owned())
+}

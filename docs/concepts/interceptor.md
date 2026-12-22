@@ -110,6 +110,15 @@ A hook never grants a permission. At the point where a permission is requested, 
 
 The yes is the answer to the needs-you item, given by the person or by a standing rule. It goes back through the adapter's command that answers a permission ([Harness](harness.md), the job steer), never through the reply of the hook. A harness that cannot answer a permission from outside shows the item as "attach to the terminal".
 
+## In which sessions a rule acts
+
+A rule acts in the sessions that Hive launches, and in no other. Two things must hold before Hive steers a session, and only a launch gives both.
+
+- **The version is known and tested.** A hook of Claude Code does not say which version of the harness runs it. Hive's launch does, beside each hook of its session. Where that version is one that the adapter was tested against, the hook asks the list. On any other version nothing is asked, since the harness might read the answer in another way.
+- **The harness waits for the answer.** The hooks that setup writes into a profile run beside the harness at every point but the ends of a turn and of a session, so that no prompt and no call of a session started by hand waits for Hive. The harness does not read the answer of a hook that it did not wait for. The launch gives its session hooks that the harness waits for, at the points where an answer can do something.
+
+A session that a person starts by hand is observed alone. Its prompts, calls, permissions and ends are in Hive as in any session, with what they cost. No rule holds a prompt there, refuses or rewrites a call, or adds context, not even a rule that fails closed, and Hive records no decision for it. What the person sees in the terminal is the harness as it is without Hive: its own questions, and its own settings of what may run. A limit that must hold for such a session belongs in the settings of the harness.
+
 ## Thin on the harness side
 
 A hook handler holds no state and makes no decisions. It forwards what it was given and returns the answer, and where the daemon does not answer in time it keeps the input in the spool of the home, which the daemon drains. The daemon takes what the spool holds before it answers a read of the API, so that a read holds the hooks that were fired before it. Everything that needs memory (cache clocks, limits, budgets, which handoff is current) lives in the daemon, once. The status line keeps one thing of its own: a hash of the last reading that the daemon took for each session, so that a refresh that changes nothing is not posted.

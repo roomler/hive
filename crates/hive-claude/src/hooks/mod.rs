@@ -39,8 +39,12 @@
 //! names its session in [`Observed::seen`], with the folder of its `cwd`.
 //!
 //! The harness states no time in a hook, so the time of an event is the clock's. Nor does it state
-//! its own version, so every input that reads is observed with [`Warning::NoVersion`]: observed,
-//! and never steered.
+//! its own version. Hive's launch states it beside the hooks of a session that it starts
+//! ([`hive_adapter::Input::stated`]), and an input with a tested version stated has its token, and
+//! asks the rule list at each point that the declaration names ([`ask`]). An input with another
+//! version stated is observed with [`Warning::Untested`], and one with none, as of a session that
+//! the person started, with [`Warning::NoVersion`]: observed, and never steered. The events are the
+//! same in each case.
 //!
 //! Some inputs give nothing, each by a rule. A start of a session whose start Hive holds
 //! ([`hive_adapter::Known::started`]) gives none again: the harness reports a start again when the
@@ -198,6 +202,7 @@
 //! (`TaskGet`, `TaskList`, `TaskOutput`) and the older `TodoWrite`, which writes the whole list
 //! with no id for an item, give nothing of a task.
 
+mod ask;
 pub mod class;
 pub mod payload;
 pub mod point;
@@ -207,7 +212,9 @@ mod tests;
 
 use std::collections::BTreeSet;
 
-use hive_adapter::{Cx, Declaration, Observed, OpenCall, Seen, Skipped, Tree, Warning};
+use hive_adapter::{
+    Cx, Declaration, HarnessVersion, Observed, OpenCall, Seen, Skipped, Tested, Tree, Warning,
+};
 use hive_core::actor::Actor;
 use hive_core::clock::draw;
 use hive_core::event::workspace::Folder;
@@ -221,7 +228,7 @@ use hive_core::placement::DialSetting;
 use hive_core::spine::{AgentOutcome, AgentRole, EndCause, Hosting, TurnEndCause};
 use hive_core::task::{TaskId, TaskStatus};
 use hive_core::time::{Duration, Timestamp};
-use hive_rules::contract::{Answer, Point};
+use hive_rules::contract::{Ask, Point, Subject, Through};
 
 use self::payload::{Common, NotRead, Payload, TaskKeys};
 use self::point::HookPoint;
@@ -296,8 +303,44 @@ pub fn status_of(word: &str) -> Option<TaskStatus> {
     }
 }
 
-/// The events of one input of a hook.
+/// The point of a rule and the token of a hook, from its body and the version stated beside it,
+/// `stated`, alone: `Some` at a point that the declaration names
+/// ([`hive_adapter::Adapter::hooked`]).
+pub fn hooked(
+    declaration: &Declaration,
+    bytes: &[u8],
+    stated: Option<&HarnessVersion>,
+) -> Option<(Point, Option<Tested>)> {
+    let (point, _, _) = payload::read(bytes).ok()?;
+    let point = point.rule_point()?;
+    declaration.points.contains_key(&point).then(|| {
+        let tested = stated.and_then(|version| declaration.tested(version).ok());
+        (point, tested)
+    })
+}
+
+/// Keeps the token of the version stated beside an input, or the warning that it has none.
+fn versioned(declaration: &Declaration, stated: Option<&HarnessVersion>, observed: &mut Observed) {
+    match stated.map(|version| declaration.tested(version)) {
+        Some(Ok(tested)) => observed.tested = Some(tested),
+        Some(Err(untested)) => observed.warnings.push(Warning::Untested(untested.version)),
+        None => observed.warnings.push(Warning::NoVersion),
+    }
+}
+
+/// The events of one input of a hook beside which no version is stated ([`observe_stated`]).
 pub fn observe(declaration: &Declaration, bytes: &[u8], cx: &Cx<'_>) -> Observed {
+    observe_stated(declaration, bytes, None, cx)
+}
+
+/// The events of one input of a hook, and what it asks of the rule list, where the version
+/// stated beside it, `stated`, is tested.
+pub fn observe_stated(
+    declaration: &Declaration,
+    bytes: &[u8],
+    stated: Option<&HarnessVersion>,
+    cx: &Cx<'_>,
+) -> Observed {
     let mut observed = Observed::default();
     let (point, common, payload) = match payload::read(bytes) {
         Ok(read) => read,
@@ -306,13 +349,12 @@ pub fn observe(declaration: &Declaration, bytes: &[u8], cx: &Cx<'_>) -> Observed
             return observed;
         }
         Err(NotRead::Point(point)) => {
-            observed.warnings.push(Warning::NoVersion);
+            versioned(declaration, stated, &mut observed);
             observed.skipped.push(not_read(&point));
             return observed;
         }
     };
-    // No input of a hook states the version of its harness (the module doc).
-    observed.warnings.push(Warning::NoVersion);
+    versioned(declaration, stated, &mut observed);
     let Ok(session) = ExternalId::from_reported(&common.session_id) else {
         observed.skipped.push(Skipped::BadId {
             what: "the harness's id of the session",
@@ -335,6 +377,12 @@ pub fn observe(declaration: &Declaration, bytes: &[u8], cx: &Cx<'_>) -> Observed
         folder,
         cx,
     };
+    if observed.tested.is_some() {
+        observed.ask = point.rule_point().and_then(|rule_point| {
+            let subject = ask::subject(point, &common, &payload, bytes)?;
+            place.ask(rule_point, &common, subject)
+        });
+    }
     place.read(point, &common, payload, &mut observed);
     let seen = Seen::new(
         place.tree.session,
@@ -344,12 +392,6 @@ pub fn observe(declaration: &Declaration, bytes: &[u8], cx: &Cx<'_>) -> Observed
             .map(|folder| (folder.clone(), folder.workspace(cx.node))),
     );
     observed.with_seen(vec![seen])
-}
-
-/// What the harness reads as the answer to a hook. The adapter answers nothing, which lets the
-/// harness go on: no hook states its version, so no hook is steered (the module doc).
-pub fn reply(_point: Point, _answer: &Answer) -> Vec<u8> {
-    Vec::new()
 }
 
 /// The session of an input, in the tree, with what the reading needs of the context.
@@ -395,6 +437,31 @@ struct Call {
 }
 
 impl Place<'_> {
+    /// The ask of an input of `subject` at `point`, where the declaration names that point. It
+    /// names the agent and the turn as far as the input names them: an id that does not read is
+    /// reported as skipped by the reading of the events, and the point is asked all the same.
+    fn ask(&self, point: Point, common: &Common, subject: Subject) -> Option<Ask> {
+        let can = *self.declaration.points.get(&point)?;
+        let at = self.cx.clock.now();
+        let mut ask = Ask::new(point, Through::Hook, at, self.cx.node, subject);
+        ask.harness = Some(self.declaration.harness.clone());
+        ask.run = Some(self.tree.run);
+        ask.agent = match common.agent_id.as_deref() {
+            None => Some(self.tree.agent),
+            Some(id) => ExternalId::from_reported(id)
+                .ok()
+                .map(|id| AgentId::worker(self.tree.session, &id)),
+        };
+        ask.session = Some(self.tree.session);
+        ask.turn = common
+            .prompt_id
+            .as_deref()
+            .and_then(|prompt| ExternalId::from_reported(prompt).ok())
+            .map(|prompt| TurnId::derived(self.tree.session, &prompt));
+        ask.can = can;
+        Some(ask)
+    }
+
     /// The events of an input of a point that the adapter reads.
     fn read(&self, point: HookPoint, common: &Common, payload: Payload, observed: &mut Observed) {
         match payload {
