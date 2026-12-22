@@ -78,10 +78,12 @@ impl Take {
 /// What a harness emitted for the session of a [`Take`].
 ///
 /// The session is one that the person started by hand. The harness reports the take's version in
-/// every input that tells a version, and names the session by the take's id in every input that
-/// names it. The session has at least one turn, passes each point that the declaration names on a
-/// hook that waits, and the harness ends it by itself, so that every rule of the suite has an
-/// event to hold, and under a tested version an ask at each of those points.
+/// every input that tells a version. Where the inputs of a source tell none, the recording may
+/// state it beside them ([`Recording::stated`]), as Hive's launch does. The harness names the
+/// session by the take's id in every input that names it. The session has at least one turn,
+/// passes each point that the declaration names on a hook that waits, and the harness ends it by
+/// itself, so that every rule of the suite has an event to hold, and under a tested version an
+/// ask at each of those points.
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub struct Recording {
@@ -94,6 +96,11 @@ pub struct Recording {
     /// folders, the hosts and the users that it names. The suite holds every resume to name none
     /// of them, and the recording of a harness that keeps a transcript names at least one.
     pub places: Vec<String>,
+    /// The version that the sender of each input of these sources stated beside it, as Hive's
+    /// launch states it beside a hook of a harness whose hooks report none ([`Input::stated`]),
+    /// or `None` where no input came with one. The suite observes each input of those sources
+    /// with that version stated, and every other input with none.
+    pub stated: Option<(HarnessVersion, Vec<Source>)>,
 }
 
 impl Recording {
@@ -104,7 +111,25 @@ impl Recording {
             inputs,
             transcript,
             places: Vec::new(),
+            stated: None,
         }
+    }
+
+    /// This recording, with `version` stated beside each of its inputs of the sources `sources`,
+    /// or, where `version` is `None`, with nothing stated: the fixture gives the take's version,
+    /// and a take of no version states none.
+    #[must_use]
+    pub fn with_stated(mut self, version: Option<HarnessVersion>, sources: Vec<Source>) -> Self {
+        self.stated = version.map(|version| (version, sources));
+        self
+    }
+
+    /// The version stated beside an input of `source`, where one is.
+    fn stated_beside(&self, source: &Source) -> Option<&HarnessVersion> {
+        self.stated
+            .as_ref()
+            .filter(|(_, sources)| sources.contains(source))
+            .map(|(version, _)| version)
     }
 
     /// This recording, with the places of a machine that its transcript holds.
@@ -1730,8 +1755,9 @@ impl Scene {
 }
 
 /// Every input of a recording observed in order, with one context, each named by its place and
-/// source. The transcript, where there is one, comes last, in one pass. An input the adapter
-/// refuses fails the case, since it is of the adapter's own recording.
+/// source, and with the version that the recording states beside an input of its source
+/// ([`Recording::stated`]). The transcript, where there is one, comes last, in one pass. An input
+/// the adapter refuses fails the case, since it is of the adapter's own recording.
 fn observe_all<A: Adapter>(
     adapter: &A,
     recording: &Recording,
@@ -1749,8 +1775,10 @@ fn observe_all<A: Adapter>(
             .enumerate()
             .map(|(at, (source, bytes))| {
                 let name = format!("{at} of the source {}", source.as_str());
+                let input =
+                    Input::new(source, bytes).with_stated(recording.stated_beside(source));
                 adapter
-                    .observe(Input::new(source, bytes), cx)
+                    .observe(input, cx)
                     .map(|observed| (name.clone(), observed))
                     .map_err(|error| {
                         TestCaseError::fail(format!(
@@ -2678,6 +2706,103 @@ mod tests {
             made.len(),
             declared.len(),
             differs.join("; ")
+        );
+    }
+
+    /// An adapter that observes nothing and keeps the version stated beside each input it is given.
+    struct Stating {
+        declaration: super::Declaration,
+        stated: std::sync::Mutex<Vec<(super::Source, Option<super::HarnessVersion>)>>,
+    }
+
+    impl super::Adapter for Stating {
+        fn declaration(&self) -> &super::Declaration {
+            &self.declaration
+        }
+
+        fn observe(
+            &self,
+            input: super::Input<'_>,
+            _: &super::Cx<'_>,
+        ) -> Result<super::Observed, crate::ObserveError> {
+            self.stated
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((input.source.clone(), input.stated.cloned()));
+            Ok(super::Observed::default())
+        }
+
+        fn reply(&self, _: super::Point, _: &super::Answer, _: Option<&super::Tested>) -> Vec<u8> {
+            Vec::new()
+        }
+
+        fn control(&self) -> Option<&dyn super::Control> {
+            None
+        }
+    }
+
+    /// The suite observes each input of a source that the recording states its version beside with
+    /// that version stated, and every other input, and every input of a recording that states
+    /// nothing, with none.
+    #[test]
+    fn a_recording_states_its_version_beside_the_inputs_of_its_sources_alone() {
+        use super::{HarnessVersion, Recording, Scene, Source, observe_all};
+
+        let version = HarnessVersion::from_reported("2.1.0")
+            .unwrap_or_else(|error| panic!("a version: {error}"));
+        let at = hive_core::time::Timestamp::from_unix_millis(1_000)
+            .unwrap_or_else(|error| panic!("{error:?}"));
+        let scene = Scene {
+            node: hive_core::id::NodeId::new(at, [7; hive_core::id::RANDOM_BYTES]),
+            at,
+            seed: 7,
+            known: super::Facts::default(),
+        };
+        let recording = Recording::new(
+            vec![
+                (Source::Hook, b"{}".to_vec()),
+                (Source::StatusLine, b"{}".to_vec()),
+                (Source::Hook, b"{}".to_vec()),
+            ],
+            None,
+        );
+        let stated = |recording: &Recording| {
+            let adapter = Stating {
+                declaration: super::Declaration::new(
+                    "a-toy".parse().unwrap_or_else(|error| panic!("{error:?}")),
+                    BTreeSet::from([crate::AdapterLevel::Exec]),
+                    super::IdScope::Everywhere,
+                ),
+                stated: std::sync::Mutex::default(),
+            };
+            observe_all(&adapter, recording, &scene)
+                .unwrap_or_else(|error| panic!("the recording is observed: {error}"));
+            adapter
+                .stated
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let beside = recording
+            .clone()
+            .with_stated(Some(version.clone()), vec![Source::Hook]);
+        assert_eq!(
+            stated(&beside),
+            vec![
+                (Source::Hook, Some(version.clone())),
+                (Source::StatusLine, None),
+                (Source::Hook, Some(version)),
+            ]
+        );
+        let none = [
+            (Source::Hook, None),
+            (Source::StatusLine, None),
+            (Source::Hook, None),
+        ];
+        assert_eq!(stated(&recording), none, "a recording that states nothing");
+        assert_eq!(
+            stated(&recording.with_stated(None, vec![Source::Hook])),
+            none,
+            "a take of no version states none"
         );
     }
 }
