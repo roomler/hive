@@ -7,3 +7,4 @@
 2.1.332 fixtures
 2.1.346 fixtures
 2.1.347 fixtures
+2.1.354 fixtures
