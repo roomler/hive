@@ -24,6 +24,9 @@
 //! record; the home, with `--remove-home` alone. Where the home holds a record, the record decides
 //! what is taken back, and a word that differs from it is said and passed over. Where it holds
 //! none, each part takes back what it finds of setup's.
+//!
+//! What stops the daemon and what undo runs is asked of the installed program first, and of this one
+//! where the system does not start that ([`Real::child_or_this`]).
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -1089,6 +1092,9 @@ impl Doer for Real {
             Step::Child { program, words } if stops(words) => {
                 self.stop(program, words, output, STOP_MOST, true)
             }
+            Step::Child { program, words } if words.iter().any(|word| word == "--undo") => {
+                self.child_or_this(program, words, output)
+            }
             Step::Child { program, words } => self.child(program, words, output),
             Step::RemovePath { folder, done } => {
                 // Without the user's folder, Hive's line is told by its form alone.
@@ -1172,9 +1178,9 @@ fn stopped(
 }
 
 impl Real {
-    /// Runs `program` with `words` that stop the daemon, as [`Real::child`] does. Windows holds
-    /// the binary until the process of the daemon has ended, which follows the stop that the child
-    /// waits for, so there it then waits at most `most` for that process too
+    /// Runs `program` with `words` that stop the daemon, as [`Real::child_or_this`] does. Windows
+    /// holds the binary until the process of the daemon has ended, which follows the stop that the
+    /// child waits for, so there it then waits at most `most` for that process too
     /// (`super::remove::daemon_of`), and a process that outlives it stops setup, or its undo where
     /// `undo` is set, before the binary is touched ([`stopped`]). The program passes
     /// [`STOP_MOST`].
@@ -1188,12 +1194,39 @@ impl Real {
     ) -> io::Result<Done> {
         #[cfg(windows)]
         let daemon = super::remove::daemon_of(&self.home, program);
-        let done = self.child(program, words, output)?;
+        let done = self.child_or_this(program, words, output)?;
         #[cfg(windows)]
         stopped(daemon, most, undo)?;
         #[cfg(not(windows))]
         let _ = (most, undo);
         Ok(done)
+    }
+
+    /// Runs the installed `program` with `words`, as [`Real::child`] does, or this program where
+    /// that one does not start, as where a policy of the node forbids it or its file is damaged.
+    /// What stops the daemon and what undo takes back are of the home and of the profile, so each
+    /// build does them. What setup starts after the program is in place is no such step: it shows
+    /// that the installed program starts.
+    fn child_or_this(
+        &self,
+        program: &Path,
+        words: &[OsString],
+        output: &mut dyn Write,
+    ) -> io::Result<Done> {
+        let ran = self.ran(program, words);
+        if program == self.this || !never_started(&ran) {
+            return ended(ran?, output);
+        }
+        let why = match ran {
+            Err(error) => error.to_string(),
+            Ok(_) => format!("the system ended {} as it started", program.display()),
+        };
+        let _ = writeln!(
+            output,
+            "hive setup: {why}; {} does this step in its place",
+            self.this.display()
+        );
+        ended(self.ran(&self.this, words)?, output)
     }
 
     /// Runs `program` with `words` and `HIVE_HOME` set to the home, and gives what it printed to
@@ -1205,7 +1238,12 @@ impl Real {
         words: &[OsString],
         output: &mut dyn Write,
     ) -> io::Result<Done> {
-        let ran = std::process::Command::new(program)
+        ended(self.ran(program, words)?, output)
+    }
+
+    /// Runs `program` to its end, with `words` and `HIVE_HOME` set to the home.
+    fn ran(&self, program: &Path, words: &[OsString]) -> io::Result<std::process::Output> {
+        std::process::Command::new(program)
             .args(words)
             .env(crate::daemon::home::HOME_VAR, &self.home)
             .stdin(std::process::Stdio::null())
@@ -1215,24 +1253,42 @@ impl Real {
                     error.kind(),
                     format!("{} did not start: {error}", program.display()),
                 )
-            })?;
-        let _ = output.write_all(&ran.stdout);
-        if ran.status.success() {
-            let _ = output.write_all(&ran.stderr);
-            return Ok(Done::Nothing);
-        }
-        let errors = String::from_utf8_lossy(&ran.stderr);
-        let errors = errors.trim();
-        let code = ran
-            .status
-            .code()
-            .map_or_else(|| "no code".to_owned(), |code| format!("the code {code}"));
-        Err(io::Error::other(if errors.is_empty() {
-            format!("it ended with {code}")
-        } else {
-            format!("it ended with {code}: {errors}")
-        }))
+            })
     }
+}
+
+/// Whether a program did not come to run: the system did not start it, or killed it before it said
+/// a word, as macOS does with a program that its policy forbids.
+fn never_started(ran: &io::Result<std::process::Output>) -> bool {
+    let Ok(ran) = ran else {
+        return true;
+    };
+    #[cfg(unix)]
+    let killed = std::os::unix::process::ExitStatusExt::signal(&ran.status) == Some(libc::SIGKILL);
+    #[cfg(not(unix))]
+    let killed = false;
+    killed && ran.stdout.is_empty() && ran.stderr.is_empty()
+}
+
+/// Gives what a child printed to `output`, and is the error of one that ended with another code
+/// than 0 ([`Real::child`]).
+fn ended(ran: std::process::Output, output: &mut dyn Write) -> io::Result<Done> {
+    let _ = output.write_all(&ran.stdout);
+    if ran.status.success() {
+        let _ = output.write_all(&ran.stderr);
+        return Ok(Done::Nothing);
+    }
+    let errors = String::from_utf8_lossy(&ran.stderr);
+    let errors = errors.trim();
+    let code = ran
+        .status
+        .code()
+        .map_or_else(|| "no code".to_owned(), |code| format!("the code {code}"));
+    Err(io::Error::other(if errors.is_empty() {
+        format!("it ended with {code}")
+    } else {
+        format!("it ended with {code}: {errors}")
+    }))
 }
 
 /// Removes the home, which must not be a root, the user's folder or a folder above it. The two
