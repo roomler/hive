@@ -611,6 +611,11 @@ fn a_project_file_under_a_wrong_name_refuses_the_launch_and_is_named() {
     let snapshot = registry(&files, &["main"]).current();
     assert!(limited(&snapshot, id(BELOW), Some(&own)).is_ok());
     assert_eq!(launch(&snapshot), Ok("own"));
+    // Where the file itself does not read, it is named first: that is the one to mend.
+    write(&files, "main", BELOW, "name = 3\n");
+    let snapshot = registry(&files, &["main"]).current();
+    let named = ["project.toml", "Project.toml"].map(|name| hive.join(name).display().to_string());
+    assert_eq!(refused(&snapshot), named);
 }
 
 #[test]

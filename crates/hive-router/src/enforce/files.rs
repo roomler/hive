@@ -368,7 +368,10 @@ impl Projects<'_> {
             at.parent() == Some(&folder)
                 && name.is_some_and(|name| name.eq_ignore_ascii_case(PROJECT_FILE))
         };
-        self.problems(|at, _| folder.starts_with(at) || is_file(at))
+        // The file under its own name comes first, where a system tells the cases apart.
+        let mut problems = self.problems(|at, _| folder.starts_with(at) || is_file(at));
+        problems.sort_by_key(|one| !one.file.as_str().ends_with(PROJECT_FILE));
+        problems
     }
 
     /// The problems of the project files that the person keeps in a home, and of the folders that

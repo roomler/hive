@@ -24,9 +24,10 @@
 //! - **A seal** lets nothing of an account through from above: what a sealed project may use stands
 //!   in its own file.
 //! - **The budgets** of the runs, the projects and the account of the work ([`crate::budget`]).
-//!   Where one is reached the work is refused, whatever its tier costs. Else the least that is left
-//!   is the budget of the router's state, and the router lowers the tier, or refuses where none
-//!   fits. An account is weighed once a decision names it, and never for a placement on another, so
+//!   Where one is reached the work is refused, whatever its tier costs, and also where the router
+//!   has no tier for it: that budget is named, and what the router said beside it. Else the least
+//!   that is left is the budget of the router's state, and the router lowers the tier, or refuses
+//!   where none fits. An account is weighed once a decision names it, and never for a placement on another, so
 //!   the tier of a placement is the one that the budgets of its own account leave it.
 //! - **An account whose budget takes the work no more** is left out, and the next one that the
 //!   project may use is asked, in the person's order. So the budget of one account refuses a
@@ -317,10 +318,10 @@ pub enum Refused {
         /// takes the work on no account, or the cache of the session before is lost for it alone and
         /// no other account is left. Where a project file gives it, [`files::of_cap`] names the file.
         bound: Box<Bound>,
-        /// The tier that the rules gave the work.
+        /// The tier that the rules gave the work, or the one that failed where a retry has no other.
         tier: Tier,
         /// What the router said of the accounts that no budget left out, where some are left and it
-        /// placed the work on none of them. [`NoPlacement::UsedUp`] says when one of them resets.
+        /// placed the work on none of them, or why it has no tier for the work at all. [`NoPlacement::UsedUp`] says when one of them resets.
         /// Where the budget is an account's, the work may be asked for again then as it stands.
         router: Option<NoPlacement>,
         /// Each account that was left out, in the order of [`Placed::left_out`], and none where the
@@ -360,7 +361,9 @@ pub enum Refused {
     },
     /// The person started the session by hand, so Hive does not place it.
     ByHand,
-    /// The router places it nowhere, budget or none.
+    /// The router places it nowhere, budget or none. Where it has no tier for the work and a budget
+    /// is reached that holds the work wherever it runs, the refusal is that budget's
+    /// ([`Self::Budget`]), with the same words of the router.
     NotPlaced {
         /// What the router said of the accounts that the project may use.
         why: NoPlacement,
@@ -416,6 +419,45 @@ pub fn place<R: Router>(
         Err(refused) => Err(alone.mended(refused)),
         Ok(_) => Err(question.held(refused)),
     }
+}
+
+/// What holds a worker whose session runs on the account `parent`: the budgets of its runs, of its
+/// projects and of that account, as [`place`] weighs them. A caller asks for it where a worker starts
+/// on a model that no rule chose, so that it is weighed with [`over`].
+pub fn of_worker(work: &Work<'_>, limits: &Limits<'_>, parent: Option<&AccountRef>) -> Holding {
+    holds(work, limits, parent.and_then(|named| limits.id(named)))
+}
+
+/// The budgets that hold a piece of work, those of `account` among them where one is named.
+fn holds(work: &Work<'_>, limits: &Limits<'_>, account: Option<AccountId>) -> Holding {
+    let work = Work {
+        accounts: account.as_slice(),
+        ..*work
+    };
+    holding(limits.budgets, &work, limits.zone, limits.spending)
+}
+
+/// The budget that leaves too little for a price: for work that starts on a model that no rule
+/// chose, as a worker whose call cannot name the model of its tier, so that no tier can be lowered
+/// for it. The one that leaves the least of what is spent comes first, then the one that leaves the
+/// least beside what is held. `None` where each leaves enough, and where no budget holds the work.
+pub fn over(standing: &[Standing], price: u64) -> Option<Bound> {
+    let bound = |standing: &Standing, cure: Cure| Bound {
+        standing: *standing,
+        pin: None,
+        cure,
+    };
+    let spent = standing.iter().min_by_key(|one| one.unspent())?;
+    if spent.reached() || price > spent.unspent() {
+        let cure = if price < UNPRICED {
+            Cure::Cap
+        } else {
+            Cure::Price
+        };
+        return Some(bound(spent, cure));
+    }
+    let least = binding(standing)?;
+    (price > least.left()).then(|| bound(least, Cure::Wait))
 }
 
 /// A request with all that its answer is held to.
@@ -556,7 +598,7 @@ impl<R: Router> Question<'_, R> {
                 })
             }
             (For::Rotation { placement, .. }, _) => self.rotation(account_of(placement)),
-            (For::Launch, _) => self.in_order(self.tier()?, None, None),
+            (For::Launch, _) => self.in_order(self.tier(None)?, None, None),
         }
     }
 
@@ -595,14 +637,44 @@ impl<R: Router> Question<'_, R> {
     }
 
     /// The tier that the rules give the work, asked with no account, or what stands in the way of
-    /// the work on every account.
-    fn tier(&self) -> Result<Tier, Refused> {
-        match self.ask(&[], None, None) {
-            Ok(decision) => Ok(decision.chosen().tier),
-            Err(why) => Err(Refused::NotPlaced {
+    /// the work on every account. A budget that is reached stands there before the router does: it
+    /// refuses any work, and a caller that lets work go on where the router places it nowhere, as a
+    /// worker's does, would pass it by. It is one of those that hold the work wherever it runs, or of
+    /// `account`, where the work runs on that one alone.
+    fn tier(&self, account: Option<AccountId>) -> Result<Tier, Refused> {
+        let why = match self.ask(&[], None, None) {
+            Ok(decision) => return Ok(decision.chosen().tier),
+            Err(why) => why,
+        };
+        let mut standing = self.holding(account).standing.into_iter();
+        Err(match (standing.find(Standing::reached), self.asked(&why)) {
+            (Some(standing), Some(tier)) => Refused::Budget {
+                bound: Box::new(Bound {
+                    standing,
+                    pin: None,
+                    // More money mends the budget, and what the router said stands beside it.
+                    cure: Cure::Cap,
+                }),
+                tier,
+                router: Some(why),
+                left_out: Vec::new(),
+            },
+            _ => Refused::NotPlaced {
                 why,
                 left_out: Vec::new(),
-            }),
+            },
+        })
+    }
+
+    /// The tier that work asked for which the router places nowhere: the one of the rules, or the one
+    /// that failed before a retry that has none left. `None` where no node takes the work, of which
+    /// the router does not say the tier: nothing of it starts anywhere, and a worker, which keeps
+    /// the node of its parent, is never told so.
+    fn asked(&self, why: &NoPlacement) -> Option<Tier> {
+        match why {
+            NoPlacement::NoHarness { tier, .. } => Some(*tier),
+            NoPlacement::LadderDone { .. } => self.request.retry.as_ref().map(|retry| retry.failed),
+            NoPlacement::OverBudget | NoPlacement::NoNode | NoPlacement::UsedUp { .. } => None,
         }
     }
 
@@ -629,12 +701,7 @@ impl<R: Router> Question<'_, R> {
 
     /// The budgets that hold the work, those of `account` among them where one is named.
     fn holding(&self, account: Option<AccountId>) -> Holding {
-        let (work, limits) = (self.work, self.limits);
-        let work = Work {
-            accounts: account.as_slice(),
-            ..*work
-        };
-        holding(limits.budgets, &work, limits.zone, limits.spending)
+        holds(self.work, self.limits, account)
     }
 
     /// A refusal with what mends its budget. A budget says so of the tier that the rules give, as for a
@@ -653,7 +720,9 @@ impl<R: Router> Question<'_, R> {
             cap: Money::from_micros(MAX_EXACT).unwrap_or(of.budget.cap),
             ..of.budget
         };
-        let raise = |one: &Budget| if *one == of.budget { highest } else { *one };
+        // Two caps of one place are raised together, as two checkouts of a project give one each.
+        let is_of_it = |one: &Budget| one.place == of.budget.place;
+        let raise = |one: &Budget| if is_of_it(one) { highest } else { *one };
         let budgets: Vec<Budget> = self.limits.budgets.iter().map(raise).collect();
         let limits = Limits {
             budgets: &budgets,
@@ -767,8 +836,9 @@ impl<R: Router> Question<'_, R> {
             Line::Read(_) if lets => OfLists::Asked,
             Line::Read(_) => OfLists::Unknown,
         };
-        let tier = self.tier()?;
-        let (holding, fit) = self.weigh(parent.and_then(|named| self.limits.id(named)));
+        let account = parent.and_then(|named| self.limits.id(named));
+        let tier = self.tier(account)?;
+        let (holding, fit) = self.weigh(account);
         if let Fit::Refused(bound) = fit {
             return Err(Refused::Budget {
                 bound: Box::new(bound),
@@ -793,24 +863,30 @@ impl<R: Router> Question<'_, R> {
     /// cache keeps it and its budgets leave the tier, and else as [`Self::in_order`] says. One that
     /// would keep its cache were nothing held is asked again.
     fn rotation(&self, before: Option<&AccountRef>) -> Result<Placed, Refused> {
-        let tier = self.tier()?;
+        let tier = self.tier(None)?;
         let id = before.and_then(|named| self.limits.id(named));
-        let lost = match self.kept(before, id) {
+        let mut lost = match self.kept(before, id) {
             Ok(placed) => return Ok(placed),
             Err(lost) => lost,
         };
-        if self.holds != Holds::None && self.with(Holds::None).kept(before, id).is_ok() {
-            let held = self
-                .lost_to(&self.holding(id).standing)
-                .into_iter()
-                .find_map(|bound| Some((bound.waits()?, bound)));
-            if let Some((since, bound)) = held {
-                return Err(Refused::Held {
-                    bound: Box::new(bound),
-                    since,
-                    tier,
-                    left_out: Vec::new(),
-                });
+        if self.holds != Holds::None {
+            match self.with(Holds::None).kept(before, id) {
+                Ok(_) => {
+                    let held = self
+                        .lost_to(&self.holding(id).standing)
+                        .and_then(|bound| Some((bound.waits()?, bound)));
+                    if let Some((since, bound)) = held {
+                        return Err(Refused::Held {
+                            bound: Box::new(bound),
+                            since,
+                            tier,
+                            left_out: Vec::new(),
+                        });
+                    }
+                }
+                // With nothing held the cache is lost all the same, so that is what lost it, and no
+                // wait brings it back.
+                Err(by_spend) => lost = by_spend,
             }
         }
         self.in_order(tier, id, lost)
@@ -855,21 +931,20 @@ impl<R: Router> Question<'_, R> {
             return Ok(self.placed(decision, holding, lowered, Vec::new()));
         }
         let weighed = if within { &holding } else { &shared };
-        let bounds = self.lost_to(&weighed.standing);
-        Err(bounds.into_iter().next().map(|mut bound| {
+        Err(self.lost_to(&weighed.standing).map(|mut bound| {
             let mut others = holding.standing;
-            others.retain(|one| *one != bound.standing);
             // What mends it is asked for this session: the tier that its cache is at need not be the
-            // one that a launch would get.
-            if bound.cure != Cure::Wait {
-                bound.cure = self.cure_of_lost(&open, &others);
-            }
+            // one that a launch would get. Two caps of one place are raised together.
+            let mut elsewhere = others.clone();
+            elsewhere.retain(|one| one.budget.place != bound.standing.budget.place);
+            bound.cure = self.cure_of_lost(&open, &elsewhere);
+            others.retain(|one| *one != bound.standing);
             let alone = self.stays(&open, &others).is_some();
             lost(Why::Budget(Box::new(bound)), alone)
         }))
     }
 
-    /// What would have kept the cache of a rotation that a budget lost: a higher cap of that budget,
+    /// What would have kept the cache of a rotation that a budget lost: a higher cap of its place,
     /// beside what the `others` leave, or of each of them. Else no cap does, and it is a price.
     fn cure_of_lost(&self, accounts: &[AccountState], others: &[Standing]) -> Cure {
         // Every price is less than this.
@@ -903,54 +978,24 @@ impl<R: Router> Question<'_, R> {
         }
     }
 
-    /// The budgets that lost the cache of a rotation, the one that did so first. The model that the
-    /// cache keeps is weighed at its own price, which need not be the one of the dial of its tier.
-    fn lost_to(&self, standing: &[Standing]) -> Vec<Bound> {
-        let mut bounds = self.fit(standing).bounds();
-        let (Some(price), false) = (self.price_before(), standing.iter().any(Standing::reached))
-        else {
-            return bounds;
-        };
-        let over = |one: Option<Standing>, left: Option<u64>, cure: Cure| {
-            let standing = one.filter(|_| left.is_some_and(|left| price > left))?;
-            Some((standing, cure))
-        };
-        let unspent = standing.iter().min_by_key(|one| one.unspent()).copied();
-        let least = self.least(standing).copied();
-        let by_spend = over(unspent, unspent.map(|one| one.unspent()), Cure::Cap);
-        let Some((standing, cure)) =
-            by_spend.or_else(|| over(least, self.left(standing), Cure::Wait))
-        else {
-            return bounds;
-        };
-        // A pin that such a budget would have to lower is named all the same.
-        let waits = |cure: Cure| cure == Cure::Wait;
-        let same = |one: &Bound| one.standing == standing && waits(one.cure) == waits(cure);
-        let pin = bounds
-            .iter()
-            .find(|one| same(one))
-            .and_then(|one| one.pin.clone());
-        bounds.insert(
-            0,
-            Bound {
-                standing,
-                pin,
-                cure,
+    /// The budget that lost the cache of a rotation, which some budget did. The model that the cache
+    /// keeps is weighed at its own price, which need not be the one of the dial of its tier, and
+    /// whichever of the two did not fit, it is the budget that leaves the least that did it.
+    fn lost_to(&self, standing: &[Standing]) -> Option<Bound> {
+        let least = *self.least(standing)?;
+        // A pin that this budget would have to lower is named with it.
+        let bounds = self.fit(standing).bounds();
+        let mut of_it = bounds.into_iter().filter(|one| one.standing == least);
+        Some(Bound {
+            standing: least,
+            pin: of_it.next().and_then(|one| one.pin),
+            // Where something is held the spend alone keeps the cache, so the hold lost it
+            // ([`Self::rotation`]).
+            cure: match self.holds {
+                Holds::None => Cure::Cap,
+                Holds::All | Holds::But(_) => Cure::Wait,
             },
-        );
-        bounds
-    }
-
-    /// What the model of the session before a rotation costs, where it is known.
-    fn price_before(&self) -> Option<u64> {
-        let For::Rotation { placement, .. } = &self.request.for_ else {
-            return None;
-        };
-        let model = match &**placement {
-            PlacementFields::Chosen { model, .. } => Some(model),
-            PlacementFields::Observed { model, .. } => model.as_ref(),
-        };
-        model.map(self.limits.price)
+        })
     }
 
     /// What the router says of a rotation on some accounts, within what some budgets leave, where
