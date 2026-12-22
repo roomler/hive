@@ -18,7 +18,9 @@ use hive_testkit::nodes::carrier::roomler::Roomler;
 use hive_testkit::nodes::carrier::{Carrier, Ran, Target};
 use hive_testkit::nodes::landscape::NodeSystem;
 use hive_testkit::nodes::release::{self, Release, Staged};
-use hive_testkit::nodes::remote::{FETCH_LIMIT, Reach, SHORT_LIMIT, Step, line, shell_of};
+use hive_testkit::nodes::remote::{
+    FETCH_LIMIT, Reach, SHORT_LIMIT, Step, UNREACHED, line, shell_of,
+};
 use hive_testkit::runner::home::Home;
 use serde_json::json;
 
@@ -64,6 +66,8 @@ fn answer(stream: TcpStream, folder: &Path) {
     let name = first
         .split_whitespace()
         .nth(1)
+        // A proxy is asked for the whole URL, and a server for its path.
+        .map(|asked| asked.strip_prefix("http://forge.invalid").unwrap_or(asked))
         .and_then(|path| path.strip_prefix('/'))
         .filter(|name| !name.is_empty() && !name.contains(['/', '\\']) && name != &"..");
     let (status, body) = match name.map(|name| fs::read(folder.join(name))) {
@@ -207,6 +211,7 @@ fn a_rewritten_archive_fails_the_sum_by_name() {
         &Step::Fetch {
             url: staged.release.url(&file),
             file: file.clone(),
+            proxy: None,
         },
         FETCH_LIMIT,
     );
@@ -231,6 +236,7 @@ fn a_rewritten_archive_fails_the_sum_by_name() {
         &Step::Fetch {
             url: staged.release.url(&file),
             file: file.clone(),
+            proxy: None,
         },
         FETCH_LIMIT,
     );
@@ -245,8 +251,9 @@ fn a_rewritten_archive_fails_the_sum_by_name() {
     assert!(!failed.contains(NODE), "{failed}");
 }
 
-/// A server of the release that is down fails the fetch with a code other than 0, and the clean
-/// after it removes the stage that the fetch made.
+/// A server of the release that is down fails the fetch with a code that says that the node did not
+/// reach it, a server that lacks the archive with another, and the clean after it removes the stage
+/// that the fetch made.
 #[test]
 fn a_server_that_is_down_fails_the_fetch_and_the_stage_is_cleaned() {
     let home = Home::new("nodes-down").expect("a home");
@@ -268,11 +275,12 @@ fn a_server_that_is_down_fails_the_fetch_and_the_stage_is_cleaned() {
         &Step::Fetch {
             url: format!("{down}{file}"),
             file: file.clone(),
+            proxy: None,
         },
         FETCH_LIMIT,
     );
-    assert_ne!(
-        fetched.code, 0,
+    assert!(
+        UNREACHED.contains(&fetched.code),
         "the fetch from a server that is down: {fetched:?}"
     );
     assert!(node.stage().is_dir(), "the fetch made the stage");
@@ -280,16 +288,48 @@ fn a_server_that_is_down_fails_the_fetch_and_the_stage_is_cleaned() {
         &Step::Fetch {
             url: staged.release.url("hive-0.0.9-nothing.tar.gz"),
             file: "nothing.tar.gz".to_owned(),
+            proxy: None,
         },
         FETCH_LIMIT,
     );
-    assert_ne!(
-        missing.code, 0,
-        "the fetch of a file the server lacks: {missing:?}"
+    assert!(
+        missing.code != 0 && !UNREACHED.contains(&missing.code),
+        "the fetch of a file the server lacks reached the server: {missing:?}"
     );
 
     let cleaned = node.run(&Step::CleanAfter, SHORT_LIMIT);
     assert_eq!(cleaned.code, 0, "the clean: {cleaned:?}");
     assert!(!node.stage().exists(), "the clean removed the stage");
     assert!(node.root.is_dir(), "the clean left the root");
+}
+
+/// A node whose only way out is a proxy fetches through the one that the landscape names for it: the
+/// host of the URL resolves nowhere, and without the proxy the node does not reach it.
+#[cfg(unix)]
+#[test]
+fn the_proxy_of_the_landscape_is_the_way_of_the_fetch() {
+    let home = Home::new("nodes-proxy").expect("a home");
+    let staged = staged(&home.folder().join("release"));
+    let file = archive(&staged.release);
+    let node = Node::new("nodes-proxy-world", &home.folder().join("profile"));
+    let fetch = |proxy: Option<String>| {
+        node.run(
+            &Step::Fetch {
+                url: format!("http://forge.invalid/{file}"),
+                file: file.clone(),
+                proxy,
+            },
+            FETCH_LIMIT,
+        )
+    };
+    let alone = fetch(None);
+    assert!(
+        UNREACHED.contains(&alone.code),
+        "without a proxy: {alone:?}"
+    );
+    // The server of the test answers as a proxy does.
+    let through = fetch(Some(staged.release.base.clone()));
+    assert_eq!(through.code, 0, "through the proxy: {through:?}");
+    let summed = node.run(&Step::Sum { file: file.clone() }, SHORT_LIMIT);
+    assert_eq!(staged.release.hold(&file, &summed.output), Ok(()));
 }

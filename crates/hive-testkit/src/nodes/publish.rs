@@ -68,6 +68,7 @@ impl Names {
         for node in &landscape.nodes {
             names.push(node.name.clone());
             names.extend(node.user.clone());
+            names.extend(node.proxy.as_ref().map(|proxy| proxy.host.clone()));
         }
         for device in devices {
             names.push(device.id.clone());

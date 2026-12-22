@@ -29,6 +29,7 @@
 //!         "network:proxy", "managed:yes", "use:daily"]
 //! through = "laptop-a"
 //! distribution = "Ubuntu"
+//! proxy = "http://proxy.example:3128"  # where the fetch of the node needs one: see below
 //! ```
 //!
 //! **The tags** are free labels, and the runner reads these of them:
@@ -52,8 +53,14 @@
 //! **The rest of a node.** Its `name` is the carrier's name of it, once in the file, compared
 //! without case as the carrier compares it. Its `kind` is `execution`. A node of WSL names the
 //! node of Windows of the same file that it is reached through (`through`) and its
-//! `distribution`, and no other node names either. The carrier's `limit_s` is at most 300, the
-//! longest that Roomler gives one command, and 300 where the file names none.
+//! `distribution`, and no other node names either. Its `proxy` is the way out of a node of macOS,
+//! Linux or WSL that reaches the forge through a proxy alone: the carrier starts a step without the
+//! environment of a login, so the step of the fetch, and no other, is given the proxy from here. It
+//! is `http://<host>:<port>` and holds no user and no password, which the line of a command would
+//! show. A node of Windows names none, since its fetch takes the proxy of the system.
+//!
+//! The carrier's `limit_s` is at most 300, the longest that Roomler gives one command, and 300 where
+//! the file names none.
 //!
 //! **One organisation to a file.** The carrier runs a command on a node of the organisation of the
 //! node it runs on, so a landscape file holds the nodes of one organisation. The throwaway virtual
@@ -136,6 +143,40 @@ pub struct Node {
     pub user: Option<String>,
     /// The node of Windows that a node of WSL is reached through, and its distribution.
     pub through: Option<Through>,
+    /// The proxy of the fetch, where the landscape names one.
+    pub proxy: Option<Proxy>,
+}
+
+/// The proxy of a node, `http://<host>:<port>`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Proxy {
+    /// The URL as written.
+    pub url: String,
+    /// Its host, which names an organisation often, so that no published text may hold it.
+    pub host: String,
+}
+
+impl Proxy {
+    /// Reads `http://<host>:<port>`, with a slash after it or none, and nothing else.
+    pub fn read(url: &str) -> Result<Self, String> {
+        let why =
+            "its proxy is none of the form `http://<host>:<port>`, with no user and no password";
+        let rest = url.strip_prefix("http://").ok_or(why)?;
+        let (host, port) = rest
+            .strip_suffix('/')
+            .unwrap_or(rest)
+            .rsplit_once(':')
+            .ok_or(why)?;
+        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-');
+        if host.is_empty() || !host.chars().all(plain) || !port.parse::<u16>().is_ok_and(|p| p > 0)
+        {
+            return Err(why.to_owned());
+        }
+        Ok(Proxy {
+            url: url.to_owned(),
+            host: host.to_owned(),
+        })
+    }
 }
 
 /// A node of WSL, reached through a node of Windows.
@@ -409,6 +450,7 @@ struct NodeAsWritten {
     user: Option<String>,
     through: Option<String>,
     distribution: Option<String>,
+    proxy: Option<String>,
 }
 
 impl Landscape {
@@ -518,12 +560,23 @@ impl Landscape {
                 }
                 _ => {}
             }
+            let proxy = match &written.proxy {
+                Some(_) if tags.system == NodeSystem::Windows => {
+                    return Err(refuse(
+                        "it names a proxy, and the fetch of a node of Windows takes the proxy of the system"
+                            .to_owned(),
+                    ));
+                }
+                Some(url) => Some(Proxy::read(url).map_err(refuse)?),
+                None => None,
+            };
             nodes.push(Node {
                 name: written.name,
                 kind: written.kind,
                 tags,
                 user: written.user,
                 through,
+                proxy,
             });
         }
         for node in &nodes {

@@ -43,7 +43,8 @@ use super::probe::Facts;
 use super::publish::{self, Names};
 use super::release::Release;
 use super::remote::{
-    FETCH_LIMIT, PROBE_LIMIT, Reach, SELFTEST_SLACK, SHORT_LIMIT, Step, carrier_name, line,
+    FETCH_LIMIT, PROBE_LIMIT, Reach, SELFTEST_SLACK, SHORT_LIMIT, Step, UNREACHED, carrier_name,
+    line,
 };
 use super::report::{Outcome as ReportOutcome, ReportRead};
 use super::table::{not_green, table};
@@ -179,6 +180,9 @@ pub enum Outcome {
     /// The runner sent it nothing after the probe, or nothing at all, and why, in the runner's own
     /// words, which hold no text of a node.
     Refused(String),
+    /// The node did not reach the release over its own path ([`UNREACHED`]), so nothing of Hive ran
+    /// on it, and why, in the runner's own words: its cells stay untested.
+    Unreached(String),
     /// No cell asked is of its kinds, so it ran nothing.
     NotAsked,
 }
@@ -234,6 +238,7 @@ pub fn plan(
         Step::Fetch {
             url: release.url(&file),
             file: file.clone(),
+            proxy: node.proxy.as_ref().map(|proxy| proxy.url.clone()),
         },
         Step::Sum { file: file.clone() },
         Step::Unpack { file },
@@ -269,6 +274,34 @@ pub fn failure_words(failure: &Failure) -> &'static str {
         Failure::TimedOut => "the step passed its limit on the node",
         Failure::NoAnswer => "the carrier did not answer within the limit and the margin",
         Failure::Unread(_) => "the carrier answered in a form that the runner does not read",
+    }
+}
+
+/// The most characters of the carrier's own words that the runner prints.
+pub const SAID_MOST: usize = 300;
+
+/// A failure of the carrier for the person at the home: [`failure_words`], and after them the first
+/// line of the carrier's own words, at most [`SAID_MOST`] characters of it, where the publishing
+/// step passes that line. Where it does not, or where the `names` that it looks for are not known,
+/// the words are withheld, and the text says so.
+pub fn failure_told(failure: &Failure, names: Option<&Names>) -> String {
+    let words = failure_words(failure);
+    let said = match failure {
+        Failure::NoProgram(said)
+        | Failure::NoService(said)
+        | Failure::Refused(said)
+        | Failure::Unread(said) => said.trim().lines().next().unwrap_or(""),
+        Failure::Offline | Failure::Busy | Failure::TimedOut | Failure::NoAnswer => "",
+    };
+    if said.is_empty() {
+        return words.to_owned();
+    }
+    // The whole line is held before it is cut, so that no part of a name passes at the cut.
+    if names.is_some_and(|names| publish::hold(Path::new("carrier.txt"), said, names).is_empty()) {
+        let kept: String = said.chars().take(SAID_MOST).collect();
+        format!("{words}: {kept}")
+    } else {
+        format!("{words}. Its own words are withheld, since they hold a name, a path or an address")
     }
 }
 
@@ -341,6 +374,13 @@ pub fn run_node(
                 }
                 Err(why) => Err(why),
             },
+            Step::Fetch { .. } if UNREACHED.contains(&ran.code) => {
+                result.outcome = Outcome::Unreached(format!(
+                    "the node did not reach the release over its own path, code {}",
+                    ran.code
+                ));
+                break;
+            }
             Step::Sum { file } if ran.code == 0 => release.hold(file, &ran.output),
             Step::Selftest { checks, .. } => {
                 let read = ReportRead::read(&ran.output);
@@ -433,13 +473,7 @@ fn failed(step: &Step, why: String) -> Outcome {
     }
 }
 
-/// Runs the check across the landscape: refuses it where the carrier's list does not hold this
-/// computer, refuses each node that [`admit`] or [`plan`] refuses, and runs the rest at most
-/// [`Asked::side_by_side`] at a time. The nodes that the carrier reaches by one name, a node of
-/// Windows and the nodes of WSL through it, are one lane, run one after the other, the node of
-/// Windows first: so each node of the carrier has one command at a time. The results are in the
-/// order of the landscape. A lane is keyed by the device that [`device_of`] matched, and a node
-/// that is the device of a lane reached by another name is refused with [`SAME_DEVICE`].
+/// Runs the check across the landscape on the nodes that the carrier lists now: [`run_on`].
 pub fn run(
     carrier: &dyn Carrier,
     asked: &Asked,
@@ -451,7 +485,23 @@ pub fn run(
             failure_words(&failure)
         )
     })?;
-    admit_landscape(&devices)?;
+    run_on(carrier, &devices, asked, pause)
+}
+
+/// Runs the check across the landscape, with `devices` as the carrier's list: refuses it where that
+/// list does not hold this computer, refuses each node that [`admit`] or [`plan`] refuses, and runs
+/// the rest at most [`Asked::side_by_side`] at a time. The nodes that the carrier reaches by one name, a node of
+/// Windows and the nodes of WSL through it, are one lane, run one after the other, the node of
+/// Windows first: so each node of the carrier has one command at a time. The results are in the
+/// order of the landscape. A lane is keyed by the device that [`device_of`] matched, and a node
+/// that is the device of a lane reached by another name is refused with [`SAME_DEVICE`].
+pub fn run_on(
+    carrier: &dyn Carrier,
+    devices: &[Device],
+    asked: &Asked,
+    pause: &(dyn Fn(Duration) + Sync),
+) -> Result<Vec<NodeResult>, String> {
+    admit_landscape(devices)?;
     let nodes: Vec<&Node> = match &asked.nodes {
         None => asked.landscape.nodes.iter().collect(),
         Some(names) => names
@@ -481,7 +531,7 @@ pub fn run(
             continue;
         }
         let name = carrier_name(node).to_ascii_lowercase();
-        let lane = device_of(node, &devices).and_then(|device| {
+        let lane = device_of(node, devices).and_then(|device| {
             match lanes.iter().position(|(id, _, _)| *id == device.id) {
                 Some(at) if lanes[at].1 != name => Err(SAME_DEVICE.to_owned()),
                 found => Ok((device.id.clone(), found)),
@@ -545,15 +595,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The exit code of a check of `cells`: 0 where a node passed, none failed or was refused, and each
-/// cell that the selftest checks is green ([`not_green`]), and 1 otherwise.
+/// The exit code of a check of `cells`: 0 where at least one node was asked, each node asked passed,
+/// and each cell that the selftest checks is green ([`not_green`]), and 1 otherwise.
 pub fn exit_code(results: &[NodeResult], cells: &[&Cell]) -> i32 {
     let passed = results
         .iter()
         .any(|result| result.outcome == Outcome::Passed);
     let fell = results
         .iter()
-        .any(|result| matches!(result.outcome, Outcome::Failed { .. } | Outcome::Refused(_)));
+        .any(|result| !matches!(result.outcome, Outcome::Passed | Outcome::NotAsked));
     i32::from(!passed || fell || !not_green(results, cells).is_empty())
 }
 
@@ -599,6 +649,7 @@ fn result_json(result: &NodeResult) -> Value {
         Outcome::Passed => json!({ "outcome": "passed" }),
         Outcome::Failed { step, why } => json!({ "outcome": "failed", "step": step, "why": why }),
         Outcome::Refused(why) => json!({ "outcome": "refused", "why": why }),
+        Outcome::Unreached(why) => json!({ "outcome": "unreached", "why": why }),
         Outcome::NotAsked => json!({ "outcome": "not_asked" }),
     };
     let steps: Vec<Value> = result

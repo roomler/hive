@@ -103,6 +103,8 @@ struct Stand {
     fails: Option<(&'static str, &'static str)>,
     /// The step that ends with a code of 1 on the node of this name, whatever it prints.
     ends_with_1: Option<(&'static str, &'static str)>,
+    /// The code that the fetch ends with on the node of this name.
+    fetch_code: Option<(&'static str, i32)>,
     /// What a step prints on the node of a name, in place of what a node that passes prints.
     said: Vec<(&'static str, &'static str, String)>,
     /// Where set, the probes of the run: each probe waits until another command is in flight
@@ -137,6 +139,7 @@ impl Stand {
             devices,
             fails,
             ends_with_1: None,
+            fetch_code: None,
             said: Vec::new(),
             together: None,
             on: Mutex::new(HashMap::new()),
@@ -312,7 +315,10 @@ impl Carrier for Stand {
             .entry(target.name.to_ascii_lowercase())
             .or_insert(1) -= 1;
         Ok(Ran {
-            code: i32::from((fails && got_step != "sum") || ends_with_1),
+            code: match self.fetch_code {
+                Some((name, code)) if name == target.name && got_step == "fetch" => code,
+                _ => i32::from((fails && got_step != "sum") || ends_with_1),
+            },
             output,
             errors: String::new(),
             truncated: false,
@@ -573,6 +579,20 @@ fn the_exit_code_says_whether_every_node_passed() {
     let stand = Stand::of(&asked.landscape, None);
     let mut results = run(&stand, &asked, &no_pause).expect("the check runs");
     assert_eq!(exit_code(&results, &asked.cells), 0);
+    // The other of two alike makes every cell green, and the check still says that one is missing.
+    let mut one_less = results.clone();
+    for outcome in [
+        Outcome::Unreached("the node did not reach the release".to_owned()),
+        Outcome::Refused("the probe says another system".to_owned()),
+    ] {
+        let twin = one_less
+            .iter_mut()
+            .find(|result| result.node.name == "quillon-8")
+            .expect("the second of two alike");
+        twin.outcome = outcome.clone();
+        assert!(not_green(&one_less, &asked.cells).is_empty());
+        assert_eq!(exit_code(&one_less, &asked.cells), 1, "{outcome:?}");
+    }
     results[4].outcome = Outcome::Refused("the probe says another system".to_owned());
     assert_eq!(exit_code(&results, &asked.cells), 1);
     results
@@ -890,6 +910,111 @@ tags = ["hive-test", "system:linux", "arch:x86_64", "session:none", "network:ope
         assert_eq!(last_line(&results, &asked.cells), line);
         assert_eq!(exit_code(&results, &asked.cells), code);
     }
+}
+
+/// A node that did not reach the release is untested and not failed: its row says so, its cell is
+/// untested, its stage is cleaned, and the check still ends with 1.
+#[test]
+fn a_node_that_does_not_reach_the_release_is_untested() {
+    let asked = asked_of_whole();
+    for code in [6, 22] {
+        let mut stand = Stand::of(&asked.landscape, None);
+        stand.fetch_code = Some(("mesa-9", code));
+        let results = run(&stand, &asked, &no_pause).expect("the check runs");
+        let text = table(&results, &asked.cells);
+        let cell = |word: &str| {
+            row_of(&text, Kind::Unmanaged)
+                .ends_with(&format!("| green | {word} | green | untested |"))
+        };
+        assert_eq!(steps(&results[4]), "probe clean-before fetch clean-after");
+        assert_eq!(exit_code(&results, &asked.cells), 1, "code {code}");
+        let line = last_line(&results, &asked.cells);
+        if code == 6 {
+            assert!(matches!(results[4].outcome, Outcome::Unreached(_)));
+            assert!(
+                text.contains(
+                    "| untested | the node did not reach the release over its own path, code 6 |"
+                ),
+                "{text}"
+            );
+            assert!(cell("untested"), "{text}");
+            assert!(
+                line.contains("on macos: untested. Nodes that did not reach the release: 1"),
+                "{line}"
+            );
+        } else {
+            assert!(matches!(
+                results[4].outcome,
+                Outcome::Failed { step: "fetch", .. }
+            ));
+            assert!(cell("failed"), "{text}");
+        }
+    }
+}
+
+/// The proxy that the landscape names for a node is in the line of its fetch and in no other.
+#[test]
+fn the_proxy_of_a_node_is_given_to_its_fetch_alone() {
+    let text = LANDSCAPE.replace(
+        "name = \"quillon-7\"",
+        "name = \"quillon-7\"\nproxy = \"http://gate.vantor.example:3128\"",
+    );
+    let asked = Asked {
+        landscape: Landscape::parse(&text).expect("it reads"),
+        ..asked(8)
+    };
+    let stand = Stand::new(None);
+    all_passed(&run(&stand, &asked, &no_pause).expect("the check runs"));
+    let with: Vec<(String, &str)> = stand
+        .journal()
+        .into_iter()
+        .filter(|got| got.command.contains("gate.vantor.example"))
+        .map(|got| (got.name, got.step))
+        .collect();
+    assert_eq!(with, [("quillon-7".to_owned(), "fetch")]);
+    let names = Names::of(
+        &asked.landscape,
+        &[],
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+    )
+    .expect("the names");
+    assert!(names.0.contains(&"gate.vantor.example".to_owned()));
+}
+
+/// The words of the carrier's program follow the runner's own where the publishing step passes
+/// them, bounded, and are withheld where they hold a name.
+#[test]
+fn the_carrier_s_own_words_are_told_where_they_hold_no_name() {
+    let names = Names(vec!["quillon-7".to_owned()]);
+    let told = |said: &str| check::failure_told(&Failure::Unread(said.to_owned()), Some(&names));
+    let words = "the carrier answered in a form that the runner does not read";
+    let unknown = "error: unrecognized subcommand 'devices'";
+    assert_eq!(
+        told(&format!("{unknown}\n\nUsage: x")),
+        format!("{words}: {unknown}")
+    );
+    assert_eq!(
+        told(&"ab ".repeat(400)).chars().count(),
+        words.len() + 2 + check::SAID_MOST
+    );
+    assert_eq!(told(""), words);
+    let withheld = format!(
+        "{words}. Its own words are withheld, since they hold a name, a path or an address"
+    );
+    assert_eq!(told("no route to quillon-7"), withheld);
+    assert_eq!(
+        told(&format!("{}quillon-7", "ab ".repeat(98))),
+        withheld,
+        "a name at the cut"
+    );
+    assert_eq!(
+        check::failure_told(&Failure::Unread(unknown.to_owned()), None),
+        withheld
+    );
+    assert_eq!(
+        check::failure_told(&Failure::Offline, Some(&names)),
+        "the carrier does not see the node"
+    );
 }
 
 /// The row of the cell of `kind` in phase 1 in the table `text`.

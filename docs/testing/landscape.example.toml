@@ -13,13 +13,15 @@ name = "laptop-a"
 kind = "execution"
 tags = ["hive-test", "system:windows", "arch:x86_64", "session:desktop", "network:proxy", "managed:yes", "use:daily"]
 
-# WSL on that laptop: a node of its own, reached through it.
+# WSL on that laptop: a node of its own, reached through it. Its fetch needs the proxy named: the
+# carrier starts a step without the environment of a login.
 [[node]]
 name = "laptop-a-wsl"
 kind = "execution"
 tags = ["hive-test", "system:wsl", "arch:x86_64", "session:none", "network:proxy", "managed:yes", "use:daily"]
 through = "laptop-a"
 distribution = "Ubuntu"
+proxy = "http://proxy.example:3128"
 
 # A Mac in daily use, not managed. The carrier runs commands on it as the superuser, so the
 # landscape names the user that the selftest runs as.
