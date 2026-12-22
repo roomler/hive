@@ -128,7 +128,11 @@ test("the state file says which block is which ticket, and holds nothing that a 
   const state = JSON.parse(fs.readFileSync(path.join(here, "tickets.json"), "utf8"));
   assert.deepEqual(Object.keys(state).sort(), ["docLinks", "repo", "tickets", "tracking"]);
   const p = loadPlan("ahead");
-  assert.deepEqual(Object.keys(state.tickets).sort(), p.blocks.map((b) => b.id).sort());
+  // A block that joined the plan has no ticket until the script makes one from the main branch, after
+  // the change that adds the block is merged. Such a block has the last numbers of the plan, so a block
+  // without a ticket before one that has a ticket is a line that somebody lost.
+  const ids = p.blocks.map((b) => b.id);
+  assert.deepEqual(Object.keys(state.tickets).sort(), ids.slice(0, Object.keys(state.tickets).length));
   for (const [id, t] of [...Object.entries(state.tickets), ["the plan", state.tracking]]) {
     assert.deepEqual(Object.keys(t).sort(), ["id", "number"], id);
     assert.ok(Number.isInteger(t.number) && Number.isInteger(t.id), id);

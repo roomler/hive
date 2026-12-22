@@ -477,6 +477,18 @@ B39 = ["crates/hive/src/import/**", "docs/switching-off.md", "crates/hive/src/do
 
 B40 = []
 
+# The person's decision of 2026-12-22 added this block to phase 2, with the next free number of the
+# plan. What it changes in the folders of other blocks is made in their names, as its open points say.
+B69 = [
+  "crates/hive-claude/src/conversation/**",
+  "crates/hive/src/transcript/**",
+  "crates/hive/src/cli/transcript/**",
+  "crates/hive/tests/transcript/**",
+  "crates/hive-tui/src/transcript/**",
+  "ui/src/transcript/**",
+  "ui/tests/transcript/**",
+]
+
 # 3 · Launch
 
 B41 = ["crates/hive-mcp/**", "crates/hive/src/setup/toolbelt/**"]

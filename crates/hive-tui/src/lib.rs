@@ -19,6 +19,7 @@ pub mod load;
 pub mod narrow;
 pub mod page;
 pub mod term;
+pub mod transcript;
 pub mod view;
 
 /// The parts of other blocks that the cockpit asks for keys and panels ([`extend::Extension`]),

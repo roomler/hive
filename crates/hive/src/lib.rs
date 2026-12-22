@@ -12,5 +12,6 @@ pub mod rules;
 pub mod scheduler;
 pub mod selftest;
 pub mod setup;
+pub mod transcript;
 pub mod update;
 pub mod vault;

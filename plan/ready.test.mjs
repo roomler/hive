@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { plan as loadPlan, before, laterProblems } from "./lib.mjs";
+import { plan as loadPlan, before, gateOf, laterProblems } from "./lib.mjs";
 import { blockOfPull, readiness, ticketState, touched } from "./ready.mjs";
 
 const p = loadPlan("ahead");
@@ -189,4 +189,18 @@ test("the command reads the plan, the map and the ticket numbers of this reposit
   assert.equal(usage.status, 2);
   assert.match(usage.stdout, /^Usage: node plan\/ready\.mjs <block> \[--offline\]/);
   assert.match(usage.stdout, /Nothing is written to it\.\n$/, "the usage text ends where the comment at the top of the file ends");
+});
+
+test("a block that joins the plan later takes the next free number and belongs to its phase", () => {
+  const p = loadPlan("ahead");
+  // The files hold the blocks by phase, and the plan holds them by number.
+  assert.deepEqual(p.blocks.map((b) => b.id), p.blocks.map((_, i) => "B" + String(i + 1).padStart(2, "0")));
+  const late = p.blocks.filter((b, i) => p.blocks.slice(0, i).some((x) => x.phase > b.phase));
+  assert.deepEqual(late.map((b) => [b.id, b.phase]), [["B69", 2]]);
+  for (const b of late) {
+    // It starts by the gate of its phase, and the acceptance of that phase waits for it as for any other.
+    assert.equal(gateOf(p, b), p.freeze.id);
+    assert.ok(before(p, p.accept[b.phase]).includes(b.id));
+    assert.ok(p.blocks.every((x) => x.accept || x.phase >= b.phase || !before(p, x).includes(b.id)));
+  }
 });

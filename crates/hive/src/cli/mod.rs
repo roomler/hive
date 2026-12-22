@@ -66,6 +66,7 @@ pub mod statusline;
 pub mod steer;
 pub mod tasks;
 pub mod templates;
+pub mod transcript;
 pub mod tree;
 pub mod tui;
 pub mod why;
