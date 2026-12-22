@@ -17,10 +17,10 @@ defineProps<{ rows: NeedRow[]; more: boolean; parts: CockpitPart[] }>();
         <span class="who">{{ row.agent }}</span> <span class="name">{{ row.run }}</span> <span class="alarm">{{ row.what }} {{ row.since }}</span>
         <template v-if="row.cache !== null">{{ " " }}<span>{{ row.cache === "cold" ? "cache cold" : `cold in ${row.cache}` }}</span></template>
         <template v-if="row.coldStart !== null">{{ " " }}<span>cold start {{ row.coldStart }}</span></template>
-        <template v-for="part in parts" :key="part.name"><component :is="part.component" v-if="part.place === 'row'" :id="row.id" /></template>
+        <template v-for="part in parts" :key="part.name"><component :is="part.component" :data-part="part.name" v-if="part.place === 'row'" :id="row.id" /></template>
       </li>
     </ol>
     <p v-if="more" class="more">{{ MORE_NEEDS }}</p>
-    <template v-for="part in parts" :key="part.name"><component :is="part.component" v-if="part.place === 'foot'" /></template>
+    <template v-for="part in parts" :key="part.name"><component :is="part.component" :data-part="part.name" v-if="part.place === 'foot'" /></template>
   </section>
 </template>

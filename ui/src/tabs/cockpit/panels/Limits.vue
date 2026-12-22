@@ -21,7 +21,7 @@ const LEVELS: Record<Level, string> = { room: "", near: "near the limit", at: "a
       <p>
         <span>today {{ account.today }}</span>
         <template v-if="account.chosen !== null">{{ " " }}<span>chosen projects {{ account.chosen }}</span></template>
-        <template v-for="part in parts" :key="part.name"><component :is="part.component" v-if="part.place === 'row'" :id="account.id" /></template>
+        <template v-for="part in parts" :key="part.name"><component :is="part.component" :data-part="part.name" v-if="part.place === 'row'" :id="account.id" /></template>
       </p>
       <p v-if="account.windows.length === 0" class="empty">No limit read yet.</p>
       <dl v-else>
@@ -35,6 +35,6 @@ const LEVELS: Record<Level, string> = { room: "", near: "near the limit", at: "a
         </template>
       </dl>
     </div>
-    <template v-for="part in parts" :key="part.name"><component :is="part.component" v-if="part.place === 'foot'" /></template>
+    <template v-for="part in parts" :key="part.name"><component :is="part.component" :data-part="part.name" v-if="part.place === 'foot'" /></template>
   </section>
 </template>

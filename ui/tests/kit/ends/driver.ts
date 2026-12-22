@@ -105,8 +105,9 @@ export interface Tab {
   /** Presses a key on the element that holds the focus: `Tab`, `Shift+Tab`, `Enter`, `Escape`. */
   press(key: string): Promise<void>;
   focused(): Promise<Focused>;
-  /** The tree of roles and names under an element, as text, which a snapshot holds. */
-  aria(selector: string): Promise<string>;
+  /** The tree of roles and names under an element, as text, which a snapshot holds, without the
+   * elements that `without` matches. */
+  aria(selector: string, without?: string): Promise<string>;
   /** Every text of the page whose contrast is under its least, in the colour scheme set. */
   contrast(): Promise<LowContrast[]>;
   scheme(scheme: "light" | "dark"): Promise<void>;

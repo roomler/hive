@@ -19,9 +19,9 @@ defineProps<{ rows: CacheRow[]; today: TodayCache; parts: CockpitPart[] }>();
     <ol v-else>
       <li v-for="row in rows" :key="row.id" :data-id="row.id" :class="{ warm: row.warm }">
         <span class="who">{{ row.agent }}</span> <span class="name">{{ row.run }}</span> <span class="state">{{ row.warm ? `cold in ${row.state}` : "cold" }}</span> <span>lifetime {{ row.lifetime }}</span> <span>cold start {{ row.coldStart }}</span>
-        <template v-for="part in parts" :key="part.name"><component :is="part.component" v-if="part.place === 'row'" :id="row.id" /></template>
+        <template v-for="part in parts" :key="part.name"><component :is="part.component" :data-part="part.name" v-if="part.place === 'row'" :id="row.id" /></template>
       </li>
     </ol>
-    <template v-for="part in parts" :key="part.name"><component :is="part.component" v-if="part.place === 'foot'" /></template>
+    <template v-for="part in parts" :key="part.name"><component :is="part.component" :data-part="part.name" v-if="part.place === 'foot'" /></template>
   </section>
 </template>

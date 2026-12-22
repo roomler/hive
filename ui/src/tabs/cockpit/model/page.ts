@@ -229,6 +229,7 @@ export function agentsOf(tree: RunTree, loaded: Loaded, seen: Seen, moved: numbe
     const role = view.agent.role ?? null;
     return {
       id: view.agent.id,
+      session: own && session !== null && session.state !== "ended" ? session.session.id : null,
       number: at + 1,
       branch: drawn[at] ?? "",
       level: levelOf(view.agent.id),

@@ -201,6 +201,7 @@ test("each panel shows the numbers of the API for every sample run at every chec
   }
 });
 
+// Without the parts of other blocks, which each block holds in flows of its own.
 test("the page at each checkpoint equals its snapshot of roles and names", async (t) => {
   for (const log of SAMPLES) {
     await t.test(log, async (t: TestContext) => {
@@ -213,7 +214,7 @@ test("the page at each checkpoint equals its snapshot of roles and names", async
           else await open(running, tab);
           opened = true;
           await shows(tab, running);
-          t.assert.snapshot(`${log} after ${after}\n${await tab.aria("main")}`, { serializers: [(text) => String(text)] });
+          t.assert.snapshot(`${log} after ${after}\n${await tab.aria("main", "[data-part]")}`, { serializers: [(text) => String(text)] });
         }
       });
     });
