@@ -16,6 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hive_adapter::{AdapterLevel, Capability, HarnessVersion, VersionRange, Writers};
+use hive_core::account::Limit;
 use hive_core::event::{KindName, Source, model_request, permission, session, skill, task, turn};
 
 /// The ranges of tested versions, each as its first and its last version.
@@ -63,12 +64,16 @@ pub fn capabilities() -> BTreeMap<Capability, BTreeSet<AdapterLevel>> {
     .collect()
 }
 
-/// Which source writes the kinds of the hooks and of the status line that no id of the harness
-/// keys.
+/// Which source writes the kinds that no id of the harness keys, of those that the hooks, the status
+/// line and the stream of a launched session report.
 ///
 /// The hook alone writes the kinds with no key that it reads: the end of a turn, a compaction, the
 /// resume of a session, and a task of the harness's own list, made and changed. The status line
-/// alone writes the readings of a session's status. The hook alone writes the keyed kinds whose
+/// alone writes the readings of a session's status, which hold the limits that it states. The stream
+/// of a launch alone writes a limit of the account as an event of its own: a session that Hive
+/// launches without a terminal has a stream and runs no status line, and a session with a terminal
+/// runs a status line and has no stream, so the limits of each session have one writer (block B32
+/// reads the stream). The hook alone writes the keyed kinds whose
 /// input names no id of the harness: a request for a permission, whose input names no id of its
 /// call, the load of a skill that the person typed, which no call made, the failure of a request
 /// of a model, whose input names no id of the request, and the end of a session at no prompt, as
@@ -82,6 +87,7 @@ pub fn writers() -> Writers {
         (KindName::of::<task::Created>(), Source::Hook),
         (KindName::of::<task::Updated>(), Source::Hook),
         (KindName::of::<session::StatusRead>(), Source::StatusLine),
+        (KindName::of::<Limit>(), Source::LaunchStream),
     ]);
     writers.unidentified = BTreeMap::from([
         (KindName::of::<permission::Requested>(), Source::Hook),
@@ -107,6 +113,20 @@ mod tests {
                 "{recorded:?}"
             );
         }
+    }
+
+    /// A session's limits have one writer each way: the status line in its reading of the status,
+    /// where a session has a terminal, and the stream in an event of the limit, where Hive launched
+    /// it without one.
+    #[test]
+    fn the_stream_writes_a_limit_and_the_status_line_a_reading_of_the_status() {
+        let writers = writers();
+        let writer = |kind: KindName| writers.unkeyed.get(&kind).cloned();
+        assert_eq!(writer(KindName::of::<Limit>()), Some(Source::LaunchStream));
+        assert_eq!(
+            writer(KindName::of::<session::StatusRead>()),
+            Some(Source::StatusLine)
+        );
     }
 
     #[test]
