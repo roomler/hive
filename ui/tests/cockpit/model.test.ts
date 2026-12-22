@@ -66,6 +66,7 @@ test("export-214 at its last checkpoint: every panel shows the figures of the an
       number: 1,
       agent: "reviewer",
       run: "shop-backend/export-214",
+      node: null,
       what: "question",
       since: "12m",
       cache: null,

@@ -30,7 +30,8 @@ export interface NeedRow {
   id: string;
   /** The item of the inbox, or nothing for a session that no item names. */
   item: string | null;
-  /** The session that waits, or nothing for an item of no session, such as a plan. */
+  /** The session that waits, or nothing for an item of no session, such as a plan, and for one whose
+   * session ended, as a failure, on which no part can act. */
   session: string | null;
   /** The number of the item, which `hive answer` takes, or the place in a list of sessions, from 1.
    * Nothing for a session beside the items that none of them names. */
@@ -41,6 +42,9 @@ export interface NeedRow {
   /** The project path and the run: `shop-backend/export-214`. The project alone for an item of no
    * run, and nothing for one of no project. */
   run: string;
+  /** The node of the session, by its name or its id, where the installation has more than one and a
+   * loaded answer holds the session. */
+  node: string | null;
   /** What waits. Of an item, its kind: `permission`, `question`. Of a session `waiting`, in a turn
    * for a permission or an answer, or `idle for you`, its turn done. */
   what: string;
@@ -137,6 +141,8 @@ export interface AgentRow {
   tier: string;
   account: string;
   node: string;
+  /** The same node, by its name or its id, where the installation has more than one. */
+  on: string | null;
   /** `g2`, or nothing for a worker inside its parent's session. */
   generation: string;
   duration: string;
