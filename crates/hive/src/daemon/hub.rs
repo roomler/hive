@@ -208,7 +208,7 @@ use hive_orch::timers::book::Book;
 use hive_orch::timers::drive::{Answer as JobAnswer, Outside, Pending, Stopped};
 use hive_orch::timers::plan::LOOK_EVERY;
 use hive_router::shadow::ledger::Ledger as ShadowLedger;
-use hive_rules::contract::{Answer as RuleAnswer, Ask};
+use hive_rules::contract::{Answer as RuleAnswer, Ask, Go};
 use hive_rules::list::asker::ASK_MOST;
 use hive_store::contract::{
     Appended, NoSanitizer, Position, Projection, ReadError, Reader, Reads, Sanitizer, Scope, Stale,
@@ -238,6 +238,7 @@ use super::ends::{Ends, Gone, KeptEnd};
 use super::findings::{Found as Findings, Recorded};
 use super::holder::Whose;
 use super::hook_key::{self, Ask as KeyAsk, Judged, Keys, NotGiven, gone_on};
+use super::inbox::refused::{self, Settled};
 use super::inbox::sender::{self, Persons};
 use super::inbox::{self as items, Unwritten};
 use super::keep::{Busy, Keeper};
@@ -696,6 +697,8 @@ struct Viewed {
     ledger: ShadowLedger,
     /// The inbox, which the jobs of the writer ask what to raise and what falls due (`inbox.rs`).
     inbox: Inbox,
+    /// Which of the open requests of the inbox a rule refused (`inbox/refused.rs`).
+    settled: Settled,
     /// The position of the four.
     at: Option<Position>,
     /// The workspaces whose checkout the writer asked the registry for, in this run of the daemon
@@ -737,6 +740,7 @@ impl Viewed {
             open: one_of::<Outstanding>(followers).clone(),
             ledger: one_of::<ShadowLedger>(followers).clone(),
             inbox: one_of::<Inbox>(followers).clone(),
+            settled: Settled::default(),
             at: followers.at().copied(),
             asked: BTreeSet::new(),
             twice: 0,
@@ -1236,7 +1240,15 @@ fn inboxed<S: Store>(
     let unwritten = |error: Unwritten| StoreError::new(error);
     let mut appended = Vec::new();
     viewed.catch_up(writer, view)?;
-    let raised = items::raises(&viewed.inbox, writer, &words).map_err(unwritten)?;
+    viewed.settled.look_up(&viewed.inbox, |request| {
+        let mut found = Ok(false);
+        view(writer, &mut |reader| {
+            found = refused::in_the_log(reader, request);
+        });
+        found
+    })?;
+    let raised =
+        items::raises(&viewed.inbox, &viewed.settled, writer, &words).map_err(unwritten)?;
     // The inbox hands the ingest no harness, here and for what falls due below: what it writes
     // names sessions and runs that the log already holds, so its batches open no run and meet no
     // session (`session.met`), and no adapter or receiver read them.
@@ -3428,6 +3440,8 @@ where
                     })),
                 });
             }
+            let is_refused = matches!(ruled.answer.go, Go::Refused { .. });
+            viewed.settled.take(&events, is_refused);
             events.extend(decisions);
             let seen: Vec<SeenSession> = seen.into_iter().map(seen_of).collect();
             // A session that starts below a checkout has the registry add the checkout before
