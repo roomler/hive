@@ -4,7 +4,9 @@
 //! Setup writes the record whole before each step that changes the machine and again after it,
 //! readable by its owner alone (`crate::daemon::home::write_own` of block B14, through
 //! [`super::joins`]). So a setup that stops in the middle leaves a record
-//! of every step that ended, and the next setup or undo goes on from there. A part that a setup
+//! of every step that ended, and the next setup or undo goes on from there. The step of the path
+//! writes the record before each start file as well, so the record names each file that was
+//! written, also where a later one fails. A part that a setup
 //! finds done already keeps what the record of an earlier setup says of it, so setup run again
 //! leaves the record as it was. Undo reads the record, takes each part back, writes the record
 //! after each, and removes it last. A home without a record is undone from the layout and from
@@ -66,7 +68,7 @@ pub struct Record {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "done", rename_all = "snake_case")]
 pub enum PathDone {
-    /// `--no-path`, or the step has not ended: nothing to take back.
+    /// `--no-path`, or the step has written nothing yet: nothing to take back.
     NotAsked,
     /// The folder was on the path already.
     WasThere,
@@ -77,7 +79,8 @@ pub enum PathDone {
         /// The value after.
         after: String,
     },
-    /// macOS and Linux: the start files that hold the block.
+    /// macOS and Linux: the start files that hold the block. Where the step stopped midway, the
+    /// last may lack it, since each is named before it is written.
     Files {
         /// The files.
         files: Vec<FileDone>,

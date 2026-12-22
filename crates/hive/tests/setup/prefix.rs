@@ -245,6 +245,159 @@ fn setup_twice_changes_nothing_the_second_time() {
     outcome(&folders.setup(&folders.program(), &words), 0);
 }
 
+/// The invented user's folder of a test, with a start file of bash whose last line has no end.
+#[cfg(unix)]
+fn user_of(folders: &Folders) -> PathBuf {
+    let user = folders.test.folder().join("user");
+    fs::create_dir_all(&user).expect("the user's folder is made");
+    fs::write(user.join(".bashrc"), b"alias ll='ls -l'").expect("a start file is written");
+    user
+}
+
+/// Runs `hive setup` with the path under `prefix`, in the invented user's folder of the test.
+#[cfg(unix)]
+fn with_path(folders: &Folders, prefix: &Path, program: &Path, words: &[&str]) -> Output {
+    let starts = starts();
+    let child = Command::new(program)
+        .args(["setup", "--prefix"])
+        .arg(prefix)
+        .args(["--no-logon", "--no-harness", "--json"])
+        .args(words)
+        .env("HIVE_HOME", &folders.home)
+        .env("HOME", folders.test.folder().join("user"))
+        .env("SHELL", "/bin/bash")
+        .env("PATH", "/usr/bin:/bin")
+        .env_remove("ZDOTDIR")
+        .env_remove("XDG_CONFIG_HOME")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("setup starts");
+    drop(starts);
+    child.wait_with_output().expect("setup ends")
+}
+
+/// The step of the path in an outcome.
+#[cfg(unix)]
+fn of_the_path(outcome: &Outcome) -> hive::setup::steps::Ran {
+    let step = outcome.steps.iter().find(|ran| ran.step == "add_path");
+    step.expect("a step of the path").clone()
+}
+
+/// A later start file that does not read stops setup, and undo by the record that it left takes
+/// the block out of the files before it.
+#[cfg(unix)]
+#[test]
+fn undo_after_a_start_file_failed_takes_back_those_written_before_it() {
+    let folders = Folders::new("setup-prefix-path-fails");
+    let user = user_of(&folders);
+    fs::create_dir(user.join(".zshenv")).expect("a folder where a start file would be");
+    let before = listed(&user);
+    let failed = outcome(&with_path(&folders, &folders.prefix, this_build(), &[]), 1);
+    assert_eq!(of_the_path(&failed).state, State::Failed, "{failed:?}");
+    assert_ne!(listed(&user), before, "the files before it are written");
+    let words = ["--undo", "--remove-home"];
+    outcome(
+        &with_path(&folders, &folders.prefix, this_build(), &words),
+        0,
+    );
+    assert_eq!(listed(&user), before, "undo gives the files back");
+}
+
+/// Setup under a second prefix: the start files name the folder of the last setup, as its step
+/// says, and undo of both leaves the files as they were.
+#[cfg(unix)]
+#[test]
+fn setup_under_another_prefix_puts_that_one_on_the_path() {
+    let folders = Folders::new("setup-prefix-path-two");
+    let user = user_of(&folders);
+    let before = listed(&user);
+    let other = folders.test.folder().join("other");
+    outcome(&with_path(&folders, &folders.prefix, this_build(), &[]), 0);
+    let second = outcome(&with_path(&folders, &other, this_build(), &[]), 0);
+    let step = of_the_path(&second);
+    assert_eq!(step.state, State::Done, "{step:?}");
+    let bin = |prefix: &Path| prefix.join("bin").display().to_string();
+    assert!(step.says.contains(&bin(&other)), "{step:?}");
+    for name in [".profile", ".bashrc"] {
+        let text = fs::read_to_string(user.join(name)).expect("the start file reads");
+        assert!(text.contains(&bin(&other)), "{name}: {text}");
+        assert!(!text.contains(&bin(&folders.prefix)), "{name}: {text}");
+    }
+    let words = ["--undo", "--remove-home"];
+    outcome(&with_path(&folders, &other, this_build(), &words), 0);
+    outcome(
+        &with_path(&folders, &folders.prefix, this_build(), &words),
+        0,
+    );
+    assert_eq!(listed(&user), before, "undo leaves the files as they were");
+}
+
+/// An upgrade, and then undo, over a line that the person wrote between the marks of a start file:
+/// the line stays through both, and undo names the file.
+#[cfg(unix)]
+#[test]
+fn an_upgrade_and_undo_keep_a_line_that_the_person_wrote_between_the_marks() {
+    let folders = Folders::new("setup-prefix-path-line");
+    let user = user_of(&folders);
+    let older = older_build(&folders);
+    outcome(&with_path(&folders, &folders.prefix, &older, &[]), 0);
+    let file = user.join(".bashrc");
+    let text = fs::read_to_string(&file).expect("the start file reads");
+    let mine = "alias gs='git status'\n# <<< hive <<<";
+    let changed = text.replace("# <<< hive <<<", mine);
+    assert_ne!(changed, text);
+    fs::write(&file, &changed).expect("the person adds a line");
+    let upgraded = outcome(&with_path(&folders, &folders.prefix, this_build(), &[]), 0);
+    assert_eq!(of_the_path(&upgraded).state, State::Skipped, "{upgraded:?}");
+    assert_eq!(fs::read_to_string(&file).expect("it reads"), changed);
+    let words = ["--undo", "--remove-home"];
+    let undone = outcome(
+        &with_path(&folders, &folders.prefix, this_build(), &words),
+        0,
+    );
+    let step = undone.steps.iter().find(|ran| ran.step == "remove_path");
+    let says = &step.expect("a step of the path").says;
+    assert!(says.contains(&file.display().to_string()), "{says}");
+    assert!(!says.contains(".profile"), "{says}");
+    let left = fs::read_to_string(&file).expect("it reads");
+    assert!(left.contains(mine), "{left}");
+    assert!(!left.contains("PATH="), "{left}");
+    assert!(!user.join(".profile").exists());
+}
+
+/// A setup of an older build that failed at a later start file left a record that names none. The
+/// first undo goes by that record and removes it, and the second finds the blocks by themselves.
+#[cfg(unix)]
+#[test]
+fn a_second_undo_finds_the_blocks_that_the_record_of_an_older_build_does_not_name() {
+    let folders = Folders::new("setup-prefix-path-older");
+    let user = user_of(&folders);
+    let failing = user.join(".zshenv");
+    fs::create_dir(&failing).expect("a folder where a start file would be");
+    let before = listed(&user);
+    outcome(&with_path(&folders, &folders.prefix, this_build(), &[]), 1);
+    let home = folders.prefix_home();
+    let mut record = record::read(&home).expect("it reads").expect("a record");
+    record.path = record::PathDone::NotAsked;
+    record::write(&home, &record).expect("the record of the older build");
+    let undo = || {
+        outcome(
+            &with_path(&folders, &folders.prefix, this_build(), &["--undo"]),
+            0,
+        )
+    };
+    undo();
+    assert_ne!(listed(&user), before, "the record names no start file");
+    undo();
+    assert_eq!(
+        listed(&user),
+        before,
+        "the second undo gives the files back"
+    );
+}
+
 /// Setup with the path, as a person runs it twice in one shell: the `PATH` of the second run lacks
 /// the folder still, and the start files hold the block. On Windows the path is a value of the
 /// user's registry, which no test of a process changes: `path::tests` holds it in a key of its own.
@@ -252,34 +405,10 @@ fn setup_twice_changes_nothing_the_second_time() {
 #[test]
 fn setup_twice_in_one_shell_writes_the_start_files_once() {
     let folders = Folders::new("setup-prefix-path");
-    let user = folders.test.folder().join("user");
-    fs::create_dir_all(&user).expect("the user's folder is made");
-    fs::write(user.join(".bashrc"), b"alias ll='ls -l'\n").expect("a start file is written");
+    let user = user_of(&folders);
     let before = listed(&user);
     let setup = |program: &Path, words: &[&str]| {
-        let starts = starts();
-        let child = Command::new(program)
-            .args(["setup", "--prefix"])
-            .arg(&folders.prefix)
-            .args(["--no-logon", "--no-harness", "--json"])
-            .args(words)
-            .env("HIVE_HOME", &folders.home)
-            .env("HOME", &user)
-            .env("SHELL", "/bin/bash")
-            .env("PATH", "/usr/bin:/bin")
-            .env_remove("ZDOTDIR")
-            .env_remove("XDG_CONFIG_HOME")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("setup starts");
-        drop(starts);
-        outcome(&child.wait_with_output().expect("setup ends"), 0)
-    };
-    let of_the_path = |outcome: &Outcome| {
-        let step = outcome.steps.iter().find(|ran| ran.step == "add_path");
-        step.expect("a step of the path").clone()
+        outcome(&with_path(&folders, &folders.prefix, program, words), 0)
     };
     let first = setup(this_build(), &[]);
     assert_eq!(of_the_path(&first).state, State::Done, "{first:?}");
@@ -303,14 +432,12 @@ fn setup_twice_in_one_shell_writes_the_start_files_once() {
     );
 }
 
-#[test]
-fn an_upgrade_under_a_prefix_replaces_the_binary_and_keeps_the_home() {
-    let folders = Folders::new("setup-prefix-upgrade");
+/// An older binary, which runs as this build does and differs from it by a tail of bytes, so a test
+/// tells which of the two is in place.
+fn older_build(folders: &Folders) -> PathBuf {
     let older = folders.test.folder().join("older");
     fs::create_dir_all(&older).expect("a folder of the older binary is made");
     let older = older.join(if cfg!(windows) { "hive.exe" } else { "hive" });
-    // The older binary runs as this build does, and differs from it by a tail of bytes, so the test
-    // tells which of the two is in place.
     let mut bytes = fs::read(this_build()).expect("this build reads");
     bytes.extend_from_slice(b"older");
     let starts = starts();
@@ -323,6 +450,14 @@ fn an_upgrade_under_a_prefix_replaces_the_binary_and_keeps_the_home() {
     )
     .expect("the older binary runs");
     drop(starts);
+    older
+}
+
+#[test]
+fn an_upgrade_under_a_prefix_replaces_the_binary_and_keeps_the_home() {
+    let folders = Folders::new("setup-prefix-upgrade");
+    let older = older_build(&folders);
+    let bytes = fs::read(&older).expect("the older binary reads");
     let words = ["--no-logon", "--no-harness"];
     outcome(&folders.setup(&older, &words), 0);
     assert!(
