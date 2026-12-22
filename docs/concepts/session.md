@@ -88,7 +88,7 @@ The guard of the import stands against another account of the same machine that 
 5. **Rights that the system does not show**: a file server (NFS, SMB, FUSE), ZFS that enforces NFSv4 ACLs, the extended ACL of macOS, and an account that the user database does not list, as **Whose folder** says.
 6. **A file system that gives no lasting identity**, as FAT, exFAT and some FUSE and network file systems: there the identity of a file or a folder may change with a rename or a move, so a binding or a mark does not follow it. On Windows, where a file system gives no file id of 128 bits, the daemon takes the index of 64 bits that the system gives as the identity, as it is; FAT and exFAT, where that index does not last, keep no rights, and what keeps no rights any account may write, so the daemon reads nothing there.
 7. **A file of the user's that a program of the user or of the system fills with what others send**, linked or moved under a folder while another account could add to it.
-8. **An identity given again**: after a delete, Linux may give the inode of a marked file or folder to a new one, which then passes over once what it holds.
+8. **An identity given again**: after a delete, Linux may give the inode of a file or a folder to a new one. The daemon tells the two apart by the time of their birth, which ext4, XFS, Btrfs and tmpfs keep. Where the file system does not tell that time, or both were born within one tick of its clock, a few milliseconds, a new file with the inode of a marked one passes over once what it holds. So it does where the mark was kept by a daemon that did not hold the time yet and no tick found the marked file since.
 
 Its costs fall on lines of the user:
 

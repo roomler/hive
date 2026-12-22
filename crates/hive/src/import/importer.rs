@@ -241,6 +241,8 @@ pub struct Importer {
     memory: Memory,
     /// The memory as its file holds it.
     kept: Memory,
+    /// The identities that the memory kept without the time of its birth and that no tick found yet.
+    unborn: BTreeSet<Identity>,
     /// The files, each with the key of its name, whose lines named another session than their
     /// name: passed over.
     others: BTreeSet<(Identity, String)>,
@@ -286,6 +288,7 @@ impl Importer {
             progressed,
             written,
             kept: memory.clone(),
+            unborn: memory.unborn(),
             memory,
             others: BTreeSet::new(),
             twice: BTreeSet::new(),
@@ -360,7 +363,9 @@ impl Importer {
         let mut entered: Vec<Identity> = Vec::new();
         for folder in listed {
             let topic = format!("folder {}", folder.display());
-            match walk::listed(&folder, judge, walk::Judged::AtTheRead, &marked) {
+            let looked = walk::listed(&folder, judge, walk::Judged::AtTheRead, &marked);
+            self.adopt(&looked);
+            match looked {
                 Looked::Walked { walked, .. } => {
                     self.went_right(&topic);
                     entered.extend(walked.entered.iter().copied());
@@ -654,6 +659,19 @@ impl Importer {
         }
         self.went_right("keep");
         ticked
+    }
+
+    /// Gives each identity that the memory kept without the time of its birth that time, where
+    /// `looked` found its file or folder.
+    fn adopt(&mut self, looked: &Looked) {
+        if self.unborn.is_empty() {
+            return;
+        }
+        for identity in looked.identities() {
+            if identity.born.is_some() && self.unborn.remove(&identity.unborn()) {
+                self.memory.adopt(identity.unborn(), identity);
+            }
+        }
     }
 
     /// A folder that a tick refused, which the user or the system owns: marked anew, so that its
@@ -1362,6 +1380,8 @@ mod tests {
     use hive_testkit::runner::home::Home;
 
     use super::super::handle::deny_listing;
+    #[cfg(target_os = "linux")]
+    use super::super::handle::{given_again, in_rounds};
     #[cfg(target_os = "linux")]
     use super::folders::Users as _;
     use super::*;
@@ -2555,7 +2575,8 @@ mod tests {
         let copy = projects.join("p-two").join(SESSION);
         std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
         std::fs::copy(&session, &copy).unwrap();
-        std::fs::remove_file(&session).unwrap();
+        // The old file is kept aside, so that no later file takes its identity.
+        std::fs::rename(&session, home.folder().join("aside.jsonl")).unwrap();
         append(&copy, &line(&copy, ",\"n\":2"));
         assert_eq!(told(importer.tick(&mut kept)), (1, Vec::new()));
         assert_eq!(kept.0[1..], [line(&copy, ",\"n\":2")]);
@@ -2569,6 +2590,62 @@ mod tests {
         std::fs::remove_file(&copy).unwrap();
         assert_eq!(told(importer.tick(&mut kept)), (1, Vec::new()));
         assert_eq!(kept.0[2..], [other]);
+    }
+
+    /// A new transcript that gets the inode of a file that a session left is another file: every
+    /// line of it is read, though the file that was left is marked.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_transcript_with_the_inode_of_a_file_that_its_session_left_is_read_whole() {
+        in_rounds("import-importer-given-again", |home| {
+            let (projects, session, mut kept, mut importer) = read_once(home, "p-one");
+            let aside = home.folder().join("aside.jsonl");
+            std::fs::rename(&session, &aside).unwrap();
+            let copy = projects.join("p-two").join(SESSION);
+            std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+            std::fs::copy(&aside, &copy).unwrap();
+            let left = importer.memory.bindings[KEY].identity;
+            append(&copy, &line(&copy, ",\"n\":2"));
+            assert_eq!(told(importer.tick(&mut kept)), (1, Vec::new()));
+            assert!(importer.memory.marked.contains(&left), "the file left");
+            let new = projects.join("p-one").join(OTHER);
+            let lines = [1, 2].map(|n| line(&new, &format!(",\"n\":{n}"))).concat();
+            if !given_again(&aside, &new, &lines) {
+                return false;
+            }
+            assert_eq!(told(importer.tick(&mut kept)), (1, Vec::new()));
+            assert_eq!(kept.0[2..], [lines]);
+            true
+        });
+    }
+
+    /// A memory that was kept before an identity held the time of its birth keeps its bindings and
+    /// its marks: the file that its session left is read on from its end when it takes its session
+    /// back, and the memory then holds each time of birth that the system tells.
+    #[test]
+    fn a_memory_without_the_times_of_birth_keeps_its_bindings_and_its_marks() {
+        let mut world = World::new("import-importer-unborn", &["p-one"]);
+        let session = world.session("p-one");
+        let copy = world.session("p-two");
+        let aside = world.home.folder().join("aside.jsonl");
+        std::fs::rename(&session, &aside).unwrap();
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::copy(&aside, &copy).unwrap();
+        append(&copy, &n(&copy, 2));
+        assert_eq!(world.tick().0, 1);
+        let written = world.importer.memory.clone();
+        world.restart_without_births();
+        // The bound file is found, and its binding is what it was.
+        assert_eq!(world.tick(), (0, 0, Vec::new()));
+        assert_eq!(world.importer.memory.bindings, written.bindings);
+        // The file that the session left comes back, longer than what was read of the session.
+        std::fs::remove_file(&copy).unwrap();
+        append(&aside, &n(&session, 3));
+        append(&aside, &n(&session, 4));
+        std::fs::rename(&aside, &session).unwrap();
+        let (parts, back, said) = world.tick();
+        assert_eq!((parts, back), (0, 1), "{said:?}");
+        assert_eq!(world.lines(), [n(&session, 1), n(&copy, 2)].concat());
     }
 
     /// The bound file moved across volumes: another file, at the same path and with the same
@@ -2793,6 +2870,20 @@ mod tests {
                     .unwrap();
         }
 
+        /// A stop of the importer, and a start from the log and from the memory as it was kept
+        /// before an identity held the time of its birth.
+        fn restart_without_births(&mut self) {
+            self.importer.stop(&mut self.kept);
+            let mut memory = self.importer.memory.clone();
+            for identity in self.importer.memory.identities() {
+                memory.adopt(identity, identity.unborn());
+            }
+            memory.write(self.home.folder(), "claude-code").unwrap();
+            self.importer =
+                Importer::start(self.home.folder(), "claude-code", no_resume, &mut self.kept)
+                    .unwrap();
+        }
+
         /// The lines that the keeper took, in their order.
         fn lines(&self) -> Vec<u8> {
             self.kept.lines.concat()
@@ -2952,6 +3043,29 @@ mod tests {
         append(&session, &n(&session, 3));
         assert_eq!(world.tick().0, 1);
         assert_eq!(world.lines(), lines_of(&session, &[1, 3]));
+    }
+
+    /// A marked folder of a memory that was kept before an identity held the time of its birth hands
+    /// its mark at its first pass to each file under it, whatever its name: a transcript hidden
+    /// there and never read is read on from its end once it has its name again.
+    #[test]
+    fn a_marked_folder_of_a_memory_without_births_hands_its_mark_to_a_hidden_name() {
+        let mut world = World::new("import-memory-unborn-hidden", &["p-one"]);
+        let session = world.session("p-one");
+        let folder = world.projects.join("p-one");
+        let other = folder.join(OTHER);
+        std::fs::write(&other, n(&other, 1)).unwrap();
+        world.grants.grant(&folder);
+        assert_eq!(world.tick().0, 0);
+        let hidden = folder.join("two.hidden");
+        std::fs::rename(&other, &hidden).unwrap();
+        world.restart_without_births();
+        world.grants.take(&folder);
+        assert_eq!(world.tick().0, 0);
+        std::fs::rename(&hidden, &other).unwrap();
+        let (parts, back, said) = world.tick();
+        assert_eq!((parts, back), (0, 1), "{said:?}");
+        assert_eq!(world.lines(), n(&session, 1));
     }
 
     /// N11 and N12. A refused folder renamed with its grant, which no tick sees at its new path

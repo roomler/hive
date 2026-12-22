@@ -366,6 +366,37 @@ struct Level {
     folders: std::vec::IntoIter<OsString>,
 }
 
+impl Looked {
+    /// Every identity that the look read, each folder above another among them.
+    pub(super) fn identities(&self) -> BTreeSet<Identity> {
+        let mut read = BTreeSet::new();
+        match self {
+            Self::Walked { identity, walked } => {
+                read.insert(*identity);
+                read.extend(walked.entered.iter().copied());
+                for found in &walked.found {
+                    read.insert(found.identity);
+                    read.extend(found.above.iter().copied());
+                }
+                for other in &walked.others {
+                    read.insert(other.identity);
+                    read.extend(other.above.iter().copied());
+                }
+                for refused in walked.refused.iter().chain(&walked.refused_transcripts) {
+                    read.extend(refused.identity);
+                    read.extend(refused.above.iter().copied());
+                }
+                for unread in &walked.unread {
+                    read.extend(unread.above.iter().copied());
+                }
+            }
+            Self::Refused { identity, .. } => read.extend(*identity),
+            Self::Unread(_) => {}
+        }
+        read
+    }
+}
+
 /// The walk under the listed folder `folder`, whose handle is `handle` and identity `identity`,
 /// with the owners and the files of other names under the folders of `marked`.
 fn under(
@@ -411,7 +442,7 @@ fn under(
             Ok(Opened::Folder(handle)) => handle,
             Ok(Opened::File(file)) => {
                 // A name that the listing gave as no file's, a file by the time it was opened.
-                if above.iter().any(|folder| marked.contains(folder)) {
+                if above.iter().any(|folder| folder.among(marked)) {
                     other(&file, &path, above, judge, &mut walked);
                 }
                 continue;
@@ -491,7 +522,7 @@ fn level(
     (judge, judged, marked): (&dyn Judge, Judged, &BTreeSet<Identity>),
     walked: &mut Walked,
 ) -> Option<Level> {
-    let under_marked = above.iter().any(|folder| marked.contains(folder));
+    let under_marked = above.iter().any(|folder| folder.among(marked));
     let mut names = match handle.names() {
         Ok(names) => names,
         Err(error) => {

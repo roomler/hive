@@ -9,7 +9,9 @@
 //! found, as the hint of the file that takes the session over where the bound file is not found;
 //! the identities of the folders above it; whether the session is marked; the marked files and
 //! folders; and for each marked folder that kept its mark after a pass, the files that it handed
-//! its mark to. It grows with the sessions of the user, as the progress in the log does, and with
+//! its mark to. A memory written before an identity on Linux held the time of its birth holds
+//! identities without it, and each gets it where a tick first finds its file or folder
+//! ([`Memory::adopt`]). It grows with the sessions of the user, as the progress in the log does, and with
 //! the files and the folders of the user that a refusal marked: what another account owns is never
 //! marked.
 
@@ -86,6 +88,49 @@ impl Memory {
         write_own(&path, self.text().as_bytes())
     }
 
+    /// The identities of the memory that hold no time of birth.
+    pub(super) fn unborn(&self) -> BTreeSet<Identity> {
+        let mut identities = self.identities();
+        identities.retain(|identity| identity.born.is_none());
+        identities
+    }
+
+    /// Every identity of the memory.
+    pub(super) fn identities(&self) -> BTreeSet<Identity> {
+        let bound = self
+            .bindings
+            .values()
+            .flat_map(|binding| std::iter::once(&binding.identity).chain(&binding.above));
+        let handed = self
+            .handed
+            .iter()
+            .flat_map(|(folder, files)| std::iter::once(folder).chain(files));
+        bound.chain(&self.marked).chain(handed).copied().collect()
+    }
+
+    /// Puts `new` in the place of `old` everywhere in the memory: the same file or folder, whose
+    /// identity the memory kept without the time of its birth.
+    pub(super) fn adopt(&mut self, old: Identity, new: Identity) {
+        for binding in self.bindings.values_mut() {
+            for identity in std::iter::once(&mut binding.identity).chain(&mut binding.above) {
+                if *identity == old {
+                    *identity = new;
+                }
+            }
+        }
+        if self.marked.remove(&old) {
+            self.marked.insert(new);
+        }
+        if let Some(files) = self.handed.remove(&old) {
+            self.handed.entry(new).or_default().extend(files);
+        }
+        for files in self.handed.values_mut() {
+            if files.remove(&old) {
+                files.insert(new);
+            }
+        }
+    }
+
     /// The memory as its file holds it.
     fn text(&self) -> String {
         let bindings: Vec<Value> = self
@@ -152,18 +197,28 @@ impl Memory {
     }
 }
 
-/// An identity as the file of the memory holds it: the volume and the number in it, in decimal,
-/// joined by a colon, since a number of 128 bits is no number of JSON.
+/// An identity as the file of the memory holds it: the volume, the number in it and, where the
+/// identity holds one, the time of birth, in decimal, joined by colons, since a number of 128 bits
+/// is no number of JSON.
 fn identity_value(identity: Identity) -> Value {
-    Value::from(format!("{}:{}", identity.volume, identity.file))
+    let Identity { volume, file, born } = identity;
+    Value::from(match born {
+        Some(born) => format!("{volume}:{file}:{born}"),
+        None => format!("{volume}:{file}"),
+    })
 }
 
 /// The identity that `value` holds ([`identity_value`]).
 fn identity_of(value: &Value) -> Option<Identity> {
-    let (volume, file) = value.as_str()?.split_once(':')?;
+    let (volume, rest) = value.as_str()?.split_once(':')?;
+    let (file, born) = match rest.split_once(':') {
+        Some((file, born)) => (file, Some(born.parse().ok()?)),
+        None => (rest, None),
+    };
     Some(Identity {
         volume: volume.parse().ok()?,
         file: file.parse().ok()?,
+        born,
     })
 }
 
@@ -238,8 +293,13 @@ mod tests {
         let folder = Identity {
             volume: 7,
             file: u128::MAX,
+            born: Some(1_700_000_000_123_456_789),
         };
-        let file = Identity { volume: 7, file: 9 };
+        let file = Identity {
+            volume: 7,
+            file: 9,
+            born: None,
+        };
         #[cfg(unix)]
         let odd = {
             use std::os::unix::ffi::OsStringExt as _;
@@ -271,6 +331,39 @@ mod tests {
                 .contains(&file_of(&home).display().to_string()),
             "the error names the file: {error}"
         );
+    }
+
+    /// An identity that the memory kept without the time of its birth gets it wherever it stands,
+    /// and no other identity changes.
+    #[test]
+    fn an_identity_gets_the_time_of_its_birth_wherever_it_stands() {
+        let of = |file: u128, born: Option<u128>| Identity {
+            volume: 7,
+            file,
+            born,
+        };
+        let memory = |folder: Identity, file: Identity| Memory {
+            bindings: BTreeMap::from([(
+                "one".to_owned(),
+                Binding {
+                    identity: file,
+                    hint: PathBuf::from("p-one"),
+                    above: vec![of(1, Some(1)), folder],
+                    marked: false,
+                },
+            )]),
+            marked: BTreeSet::from([folder, file, of(1, Some(1))]),
+            handed: BTreeMap::from([(folder, BTreeSet::from([file, of(4, None)]))]),
+        };
+        let mut adopted = memory(of(2, None), of(3, None));
+        assert_eq!(
+            adopted.unborn(),
+            BTreeSet::from([of(2, None), of(3, None), of(4, None)])
+        );
+        adopted.adopt(of(2, None), of(2, Some(20)));
+        adopted.adopt(of(3, None), of(3, Some(30)));
+        assert_eq!(adopted, memory(of(2, Some(20)), of(3, Some(30))));
+        assert_eq!(adopted.unborn(), BTreeSet::from([of(4, None)]));
     }
 
     /// A file of the memory that is not the user's own fails the start with an error that names the
