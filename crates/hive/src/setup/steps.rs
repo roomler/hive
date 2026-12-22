@@ -1213,9 +1213,9 @@ impl Real {
         words: &[OsString],
         output: &mut dyn Write,
     ) -> io::Result<Done> {
-        let ran = self.ran(program, words);
+        let ran = self.ran(program, words, output);
         if program == self.this || !never_started(&ran) {
-            return ended(ran?, output);
+            return ended(&ran?, output);
         }
         let why = match ran {
             Err(error) => error.to_string(),
@@ -1226,35 +1226,88 @@ impl Real {
             "hive setup: {why}; {} does this step in its place",
             self.this.display()
         );
-        ended(self.ran(&self.this, words)?, output)
+        ended(&self.ran(&self.this, words, output)?, output)
     }
 
-    /// Runs `program` with `words` and `HIVE_HOME` set to the home, and gives what it printed to
-    /// `output`. A child that ends with another code than 0 is the error, with what it wrote on its
-    /// standard error, which `output` does not get then, so that it is said once.
+    /// Runs `program` with `words` and `HIVE_HOME` set to the home, and gives what it prints to
+    /// `output` as it comes ([`followed`]). A child that ends with another code than 0 is the error,
+    /// with what it wrote on its standard error, which `output` does not get then, so that it is said
+    /// once.
     fn child(
         &self,
         program: &Path,
         words: &[OsString],
         output: &mut dyn Write,
     ) -> io::Result<Done> {
-        ended(self.ran(program, words)?, output)
+        ended(&self.ran(program, words, output)?, output)
     }
 
     /// Runs `program` to its end, with `words` and `HIVE_HOME` set to the home.
-    fn ran(&self, program: &Path, words: &[OsString]) -> io::Result<std::process::Output> {
-        std::process::Command::new(program)
+    fn ran(
+        &self,
+        program: &Path,
+        words: &[OsString],
+        output: &mut dyn Write,
+    ) -> io::Result<std::process::Output> {
+        let mut child = std::process::Command::new(program);
+        child
             .args(words)
-            .env(crate::daemon::home::HOME_VAR, &self.home)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!("{} did not start: {error}", program.display()),
-                )
-            })
+            .env(crate::daemon::home::HOME_VAR, &self.home);
+        followed(&mut child, output).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("{} did not start: {error}", program.display()),
+            )
+        })
     }
+}
+
+/// Runs `child` to its end with no input, and gives what it prints on its standard output to
+/// `output` as it comes: a daemon with a long log takes minutes to start, and the command that
+/// started it says meanwhile how far it is. What it writes on its standard error is kept for the end.
+fn followed(
+    child: &mut std::process::Command,
+    output: &mut dyn Write,
+) -> io::Result<std::process::Output> {
+    use std::process::Stdio;
+    let mut child = child
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let (from, errors) = (child.stdout.take(), child.stderr.take());
+    let mut stdout = Vec::new();
+    // Both are read at once, since a child waits for room in a pipe that nobody reads.
+    let stderr = std::thread::scope(|scope| {
+        let errors = scope.spawn(move || {
+            let mut stderr = Vec::new();
+            if let Some(mut errors) = errors {
+                let _ = io::Read::read_to_end(&mut errors, &mut stderr);
+            }
+            stderr
+        });
+        if let Some(mut from) = from {
+            let mut piece = [0; 4096];
+            loop {
+                match io::Read::read(&mut from, &mut piece) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        let _ = output.write_all(&piece[..read]);
+                        let _ = output.flush();
+                        stdout.extend_from_slice(&piece[..read]);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        }
+        errors.join().unwrap_or_default()
+    });
+    Ok(std::process::Output {
+        status: child.wait()?,
+        stdout,
+        stderr,
+    })
 }
 
 /// Whether a program did not come to run: the system did not start it, or killed it before it said
@@ -1270,10 +1323,9 @@ fn never_started(ran: &io::Result<std::process::Output>) -> bool {
     killed && ran.stdout.is_empty() && ran.stderr.is_empty()
 }
 
-/// Gives what a child printed to `output`, and is the error of one that ended with another code
-/// than 0 ([`Real::child`]).
-fn ended(ran: std::process::Output, output: &mut dyn Write) -> io::Result<Done> {
-    let _ = output.write_all(&ran.stdout);
+/// Gives what a child wrote on its standard error to `output`, and is the error of one that ended
+/// with another code than 0 ([`Real::child`]). What it printed is there already ([`followed`]).
+fn ended(ran: &std::process::Output, output: &mut dyn Write) -> io::Result<Done> {
     if ran.status.success() {
         let _ = output.write_all(&ran.stderr);
         return Ok(Done::Nothing);
@@ -1349,6 +1401,81 @@ mod tests {
     use hive_testkit::runner::home::Home;
 
     use super::*;
+
+    /// The variable that names to [`says_a_line_and_waits`] the port that lets it go on.
+    const GOES_ON: &str = "HIVE_TEST_STEPS_GOES_ON";
+
+    #[test]
+    #[ignore = "a helper program that the test below starts; it does nothing without its variable"]
+    fn says_a_line_and_waits() {
+        use std::io::Read as _;
+        let Ok(port) = std::env::var(GOES_ON) else {
+            return;
+        };
+        let mut goes_on = std::net::TcpStream::connect(port).expect("the test listens");
+        goes_on
+            .set_read_timeout(Some(std::time::Duration::from_secs(60)))
+            .expect("a bound");
+        println!("the first line");
+        let mut word = [0];
+        match goes_on.read(&mut word) {
+            Ok(1) => eprintln!("the last line"),
+            other => eprintln!("nobody read the first line: {other:?}"),
+        }
+    }
+
+    /// Lets the helper go on once the first line has come.
+    struct LetsGo {
+        listener: std::net::TcpListener,
+        said: Vec<u8>,
+        helper: Option<std::net::TcpStream>,
+    }
+
+    impl Write for LetsGo {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.said.extend(bytes);
+            if self.helper.is_none() && String::from_utf8_lossy(&self.said).contains("first line") {
+                let (mut helper, _) = self.listener.accept()?;
+                helper.write_all(b"1")?;
+                self.helper = Some(helper);
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn what_a_child_prints_is_said_while_it_runs() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let port = listener.local_addr().expect("its address").to_string();
+        let mut output = LetsGo {
+            listener,
+            said: Vec::new(),
+            helper: None,
+        };
+        let ran = followed(
+            std::process::Command::new(std::env::current_exe().expect("this program"))
+                .args([
+                    "--exact",
+                    "setup::steps::tests::says_a_line_and_waits",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env(GOES_ON, port),
+            &mut output,
+        )
+        .expect("the helper runs");
+        assert!(ran.status.success(), "{ran:?}");
+        let errors = String::from_utf8_lossy(&ran.stderr);
+        assert!(errors.contains("the last line"), "{errors}");
+        assert!(String::from_utf8_lossy(&ran.stdout).contains("the first line"));
+        let mut rest = Vec::new();
+        ended(&ran, &mut rest).expect("it ended with 0");
+        assert_eq!(rest, ran.stderr, "what it printed is not said again");
+    }
 
     #[test]
     fn the_words_that_stop_the_daemon_are_stop_and_uninstall() {
