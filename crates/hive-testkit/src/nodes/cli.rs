@@ -10,7 +10,10 @@
 //! where neither is given, as `just nodes-check --phase 1`, writes the results under the home, and
 //! prints the table where the publishing step passed it. A block is `B` and two digits, and one
 //! that names no cell passes at once; another word is refused.
-//! The release is the latest of the repository where none is given ([`LATEST`]). The home
+//! The release is the latest of the repository where none is given ([`LATEST`]). The forge's
+//! latest leaves out a prerelease and a draft, and a candidate is a prerelease, so a check of a
+//! candidate names it with `--release`, and where the latest does not read, the program says so
+//! ([`release_failure`]). The home
 //! is `HIVE_HOME`, or `.hive` in the home folder of the user, and the landscape is
 //! `<home>/landscapes/test.toml` where none is given.
 //!
@@ -51,6 +54,21 @@ pub const USAGE: &str = "hive-nodes-check [<Bnn> | --phase <n>] [--release <url>
 
 /// The release that the nodes fetch where the words name none: the latest of the repository.
 pub const LATEST: &str = "https://github.com/roomler/hive/releases/latest/download/";
+
+/// The folder of the web of a release named by its tag, as `--release` takes it.
+pub const BY_TAG: &str = "https://github.com/roomler/hive/releases/download/<tag>/";
+
+/// What the program says where the release at `base` did not read, for the reason `why`: where
+/// `base` is [`LATEST`], also that the latest leaves out a candidate, and how to name one.
+pub fn release_failure(base: &str, why: &str) -> String {
+    if base == LATEST {
+        format!(
+            "{why}. No --release was given, so the latest release was read, and the forge's latest leaves out a prerelease and a draft: a candidate is a prerelease, so name it with --release {BY_TAG}"
+        )
+    } else {
+        why.to_owned()
+    }
+}
 
 /// Reads the words after the name of the program.
 pub fn read(words: &[String]) -> Result<Words, String> {
@@ -166,7 +184,8 @@ fn go(words: Words) -> Result<i32, String> {
     let landscape = Landscape::read(&file).map_err(|why| format!("the landscape: {why}"))?;
     let carrier = Roomler::of(&landscape.carrier)
         .map_err(|failure| format!("the carrier: {}", failure_words(&failure)))?;
-    let release = Release::fetch(&words.release)?;
+    let release =
+        Release::fetch(&words.release).map_err(|why| release_failure(&words.release, &why))?;
     let (folder, run) = check::next_folder(&home).map_err(|why| why.to_string())?;
     let asked = Asked {
         landscape,

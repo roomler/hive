@@ -572,6 +572,25 @@ fn the_exit_code_says_whether_every_node_passed() {
     assert_eq!(read.side_by_side, 8);
 }
 
+/// Where no `--release` is given and the latest release does not read, as in a phase whose only
+/// release is a candidate, the failure says that the latest leaves a candidate out and how to name
+/// one; a release that was named fails with its own reason alone.
+#[test]
+fn a_latest_release_that_does_not_read_says_to_name_the_candidate() {
+    let why = "curl did not read SHA256SUMS of the release: 404";
+    let said = cli::release_failure(cli::LATEST, why);
+    assert!(said.starts_with(why), "{said}");
+    assert!(said.contains("prerelease"), "{said}");
+    assert!(
+        said.contains(&format!("--release {}", cli::BY_TAG)),
+        "{said}"
+    );
+    assert_eq!(
+        cli::release_failure("https://example.test/releases/download/v9.9.9-rc.1/", why),
+        why
+    );
+}
+
 #[test]
 fn a_report_of_a_form_the_runner_reads_reads_and_another_is_refused() {
     let read =
