@@ -41,7 +41,7 @@
 //!   whole number above 0 and `s`, `m` or `h`. A key that the action needs is `missing_key` at the
 //!   rule, and a key that it does not take is `wrong_value` at the key.
 //! - A template stands only where its point may run it: a script on no point of milliseconds, an
-//!   agent only on a point of minutes. Another is `wrong_value` at the point.
+//!   agent only on a point of minutes. Another is `wrong_value` at the point, and names the rule.
 //! - A pattern of `when.tool` and a text of `when.input` hold one character at least.
 //! - A rule that only reports (`reports = true`) fails open where it cannot be asked:
 //!   `unreachable = "closed"` beside it is `wrong_value`.
@@ -397,7 +397,11 @@ fn rule_of(
         match (wait_of(point), entry.runs) {
             (None, _) => problems.push(file.problem(&here, Code::WrongValue, unknown_point())),
             (Some(wait), Some(runs)) if entry.act == Do::Template && !wait.may_run(runs) => {
-                problems.push(file.problem(&here, Code::WrongValue, may_not_run(runs)));
+                problems.push(file.problem(
+                    &here,
+                    Code::WrongValue,
+                    may_not_run(&entry.name, runs),
+                ));
             }
             _ => {}
         }
@@ -517,16 +521,23 @@ fn unknown_point() -> String {
     format!("a point is one of {}", names.join(", "))
 }
 
-/// The message of a template on a point that may not run it.
-fn may_not_run(runs: Runs) -> &'static str {
-    match runs {
-        Runs::Script => {
-            "a script stands on no point of milliseconds, which every request passes: code alone stands there"
-        }
-        Runs::Agent => {
-            "an agent stands only on a point of minutes, where nothing waits on its answer"
-        }
-    }
+/// The message of the template of the rule `name` on a point that may not run it. It names the
+/// rule, as the list's own refusal does, so that the person finds it in the file.
+fn may_not_run(name: &RuleName, runs: Runs) -> String {
+    let (what, why) = match runs {
+        Runs::Script => (
+            "a script",
+            "a script stands on no point of milliseconds, which every request passes: code alone stands there",
+        ),
+        Runs::Agent => (
+            "an agent",
+            "an agent stands only on a point of minutes, where nothing waits on its answer",
+        ),
+    };
+    format!(
+        "the rule `{name}` runs {what} here: {why}",
+        name = name.as_str()
+    )
 }
 
 /// The duration of a limit written as a whole number above 0 and `s`, `m` or `h`.
