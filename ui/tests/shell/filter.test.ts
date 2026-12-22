@@ -1,5 +1,5 @@
 // The project filter: a parent stands for its subtree, a choice holds each project once and none
-// below another, an id that the tree does not hold is left out and named, and an opening by a code
+// below another, an id that the tree does not hold is left out, which is said, and an opening by a code
 // with no project in its address takes the choice that the page had last. The list of the filter
 // is held to its stored output, closed and with a parent chosen.
 
@@ -23,6 +23,10 @@ const TREE: ProjectView[] = [
   view("p-web", "shop/web", "p-shop"),
   view("p-media", "media"),
 ];
+
+/** Two ids that the tree does not hold, in the form of an id. */
+const GONE = "0190b0a0-0000-7000-8000-00000000000a";
+const LOST = "0190b0a0-0000-7000-8000-00000000000b";
 
 test("a parent stands for its whole subtree, and a leaf for itself alone", () => {
   assert.deepEqual([...expand(["p-shop"], TREE)].sort(), ["p-back", "p-export", "p-shop", "p-web"]);
@@ -53,17 +57,29 @@ test("the ids that the tree does not hold are told apart from those that it hold
 test("the head names every project, or the paths of the chosen ones", () => {
   assert.equal(words(null, TREE), "projects: all");
   assert.equal(words(["p-back", "p-books"], TREE), "projects: shop/backend, books");
-  assert.equal(words(["p-gone"], TREE), "projects: p-gone", "an id that the tree does not hold yet is named as it is");
+  assert.equal(words(["p-gone"], TREE), "projects: an unknown project");
+  assert.equal(words([GONE], TREE), `projects: ${GONE}`, "an id that the tree does not hold yet is named as it is");
 });
 
 test("an address with ids that the tree does not hold settles on the others, and says which it left out", () => {
-  const settled = settle(["p-gone", "p-books", "p-books", "p-shop", "p-web"], null, false, TREE);
-  assert.deepEqual(settled, { chosen: ["p-books", "p-shop"], gone: ["p-gone"], restored: false });
-  assert.equal(notice(settled, TREE), "The address named a project that this installation does not hold, left out of the choice: p-gone");
-  const none = settle(["p-gone", "p-lost"], null, false, TREE);
-  assert.deepEqual(none, { chosen: null, gone: ["p-gone", "p-lost"], restored: false });
-  assert.equal(notice(none, TREE), "The address named projects that this installation does not hold, left out of the choice: p-gone, p-lost");
+  const settled = settle([GONE, "p-books", "p-books", "p-shop", "p-web"], null, false, TREE);
+  assert.deepEqual(settled, { chosen: ["p-books", "p-shop"], gone: [GONE], restored: false });
+  assert.equal(notice(settled, TREE), `The address named a project that this installation does not hold, left out of the choice: ${GONE}`);
+  const none = settle([GONE, LOST], null, false, TREE);
+  assert.deepEqual(none, { chosen: null, gone: [GONE, LOST], restored: false });
+  assert.equal(notice(none, TREE), `The address named projects that this installation does not hold, left out of the choice: ${GONE}, ${LOST}`);
   assert.equal(notice(settle(["p-books"], null, false, TREE), TREE), "");
+});
+
+test("the page repeats no word of an address that has not the form of an id", () => {
+  const said = (...ids: string[]): string => notice(settle(ids, null, false, TREE), TREE);
+  const sentence = "Your session has ended. Call 555 0100";
+  assert.equal(said(sentence), "The address named a project that this installation does not hold, left out of the choice");
+  assert.equal(said(sentence, "p-gone"), "The address named projects that this installation does not hold, left out of the choice");
+  assert.equal(said(sentence, GONE, "p-gone"), `The address named projects that this installation does not hold, left out of the choice: ${GONE}, and 2 not in the form of an id`);
+  for (const near of [`${GONE} `, `${GONE}\n${sentence}`, `x${GONE}`, GONE.toUpperCase(), GONE.replaceAll("-", ""), GONE.replace("0", "g")]) {
+    assert.doesNotMatch(said(near), /[0-9]/, JSON.stringify(near));
+  }
 });
 
 test("an opening by a code with no project in its address takes the choice that the page had last", () => {

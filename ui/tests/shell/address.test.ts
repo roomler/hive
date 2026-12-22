@@ -2,9 +2,10 @@
 // history that keeps its entries, and a move that the test makes as the browser's back would.
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
-import { type Address, read, toProjects, toTab, toWithin, write } from "../../src/shell/address.ts";
+import { type Address, isId, read, toProjects, toTab, toWithin, write } from "../../src/shell/address.ts";
 import { type Place, router } from "../../src/shell/router.ts";
 
 test("an address reads back from what it writes", () => {
@@ -84,6 +85,17 @@ test("an id is escaped in the address and read back as it was", () => {
   const url = write(address);
   const at = url.indexOf("?");
   assert.deepEqual(read(url.slice(0, at), url.slice(at)), address);
+});
+
+test("an id of the contract has the form of an id, and no other word has", () => {
+  const document = JSON.parse(readFileSync(new URL("../../../crates/hive-api/openapi.json", import.meta.url), "utf8")) as { components: { schemas: Record<string, { pattern?: string; maxLength?: number }> } };
+  const ids = ["0190b0a0-0000-7000-8000-00000000000a", "ffffffff-ffff-8fff-bfff-ffffffffffff"];
+  for (const name of ["ProjectId", "RunId", "AgentId"]) {
+    const { pattern, maxLength } = document.components.schemas[name] ?? {};
+    assert.ok(pattern !== undefined && maxLength === 36, `${name} is text of 36 letters with a pattern`);
+    for (const id of ids) assert.ok(new RegExp(pattern).test(id) && isId(id), `${name}: ${id}`);
+  }
+  for (const word of ["", "p-shop", "a run", "deadbeef", `${ids[0]}0`, ` ${ids[0]}`, `${ids[0]}\n`, ids[1]!.toUpperCase()]) assert.equal(isId(word), false, JSON.stringify(word));
 });
 
 test("the other parameters of a query are passed over", () => {

@@ -9,6 +9,11 @@
 // and is taken out before anything else runs ([`./door/open.ts`]). An address that a person typed
 // wrong reads as the root, or as the start of its tab, never as a fault.
 //
+// Any page may link to an address of the web UI, so its words are the words of whoever wrote the
+// link. The page repeats none of them, or a link could put a sentence of its writer into a page of
+// Hive: what an address names and Hive does not hold is said to be unknown, and named only where it
+// has the form of an id (`isId`).
+//
 // A change of tab leaves where within the tab before it was, so a tab opens at its start. A change
 // of projects, and the door, keep where within the tab the address is.
 
@@ -28,6 +33,12 @@ export interface Address {
    * drops on a change of tab. Absent, or empty, where the path names none. A name is never
    * empty, `.` or `..`, which would not read back (`toWithin`). */
   within?: string[];
+}
+
+/** Whether a word of an address has the form of an id, in which no word of a language is written:
+ * groups of 8, 4, 4, 4 and 12 small hexadecimal digits, as in every id of the contract. */
+export function isId(word: string): boolean {
+  return /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(word);
 }
 
 /** A part of a path as it reads, or `null` where its escapes do not. */

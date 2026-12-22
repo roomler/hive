@@ -95,7 +95,7 @@ A person with six projects rarely wants all six on the screen. Every tab and eve
 - **A set, not a single choice.** Two projects that share a release can be looked at together.
 - **A parent stands for its subtree.** Choosing a project that has children chooses them too, as it does for settings in the [project tree](project.md#the-project-tree).
 - **It holds.** The choice stays when the tab changes. It is part of the address in the browser, so a narrowed view can be kept as a bookmark. On the command line it is `--project shop-backend,books`. Each surface remembers its own choice between visits: the terminal UI keeps it in `tui.json` in the home of the installation, and its head always names it, so that a narrowed view is never mistaken for the whole.
-- **The browser remembers it.** An opening by `hive open` whose address names no project takes the choice that the page had last, and the head always names the projects shown, so that a narrowed view is never mistaken for the whole. A project in the address that the installation does not hold is left out, and the page says which.
+- **The browser remembers it.** An opening by `hive open` whose address names no project takes the choice that the page had last, and the head always names the projects shown, so that a narrowed view is never mistaken for the whole. A project in the address that the installation does not hold is left out, and the page says so. It names the project by its id alone: any page may link to an address of the web UI, so a word of the address that has not the form of an id is never repeated.
 - **It narrows the view, not the rules.** Routing, limits and seals work as before.
 
 What narrows, tab by tab:

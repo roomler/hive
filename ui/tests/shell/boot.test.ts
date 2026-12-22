@@ -480,7 +480,7 @@ test("the choice of the address waits for a tree of projects: nothing is said an
   assert.equal(asked(), 3);
   assert.deepEqual(shell.chosen.value, ["p-shop"]);
   assert.equal(window.address, "/ui/cockpit?project=p-shop", "the id that the tree does not hold leaves the address once a tree came");
-  assert.equal(page.notice.value, "The address named a project that this installation does not hold, left out of the choice: p-gone");
+  assert.equal(page.notice.value, "The address named a project that this installation does not hold, left out of the choice");
   clock.move(10 * RETRY_MS);
   await settle();
   assert.equal(asked(), 3, "a tree that came is not asked again but on a mark of the stream");
@@ -625,7 +625,7 @@ test("a tree of projects loaded again with the same ids leaves the choice the sa
   assert.equal(asked(), 3);
   assert.deepEqual(seen, [null]);
   assert.equal(window.address, "/ui/graph/r1", "the project leaves the address, and where within the tab stays");
-  assert.equal(page.notice.value, "The address named a project that this installation does not hold, left out of the choice: p-shop");
+  assert.equal(page.notice.value, "The address named a project that this installation does not hold, left out of the choice");
   stop();
   shell.live.stop();
 });

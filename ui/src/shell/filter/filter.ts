@@ -5,11 +5,13 @@
 // expands a parent into its subtree and names the expanded set in `narrowed`; the page expands the
 // tree only to show which projects a choice holds.
 //
-// An id that the tree does not hold is left out of the choice, and the status line says which. An
+// An id that the tree does not hold is left out of the choice, and the status line says so. It names
+// the id only where it has the form of one, since any page may write the address (`isId`). An
 // opening by a code that names no project takes the choice that the page had last (D4), and the
 // head names the projects shown, so that a narrowed view is never taken for the whole.
 
 import type { ProjectId, ProjectView } from "../../api/generated.ts";
+import { isId } from "../address.ts";
 
 /** The ids of the address split into those that the tree holds and those that it does not. */
 export function known(chosen: ProjectId[], tree: ProjectView[]): { kept: ProjectId[]; gone: ProjectId[] } {
@@ -53,7 +55,7 @@ export function toggle(chosen: ProjectId[] | null, id: ProjectId, tree: ProjectV
 /** The words of the head for a choice: `projects: all`, or the paths of the chosen ones. */
 export function words(chosen: ProjectId[] | null, tree: ProjectView[]): string {
   if (chosen === null) return "projects: all";
-  const paths = chosen.map((id) => tree.find((view) => view.project.id === id)?.path ?? id);
+  const paths = chosen.map((id) => tree.find((view) => view.project.id === id)?.path ?? (isId(id) ? id : "an unknown project"));
   return `projects: ${paths.join(", ")}`;
 }
 
@@ -83,7 +85,10 @@ export function settle(asked: ProjectId[] | null, last: ProjectId[] | null, open
 export function notice(settled: Settled, tree: ProjectView[]): string {
   if (settled.gone.length > 0) {
     const them = settled.gone.length === 1 ? "a project that this installation does not hold" : "projects that this installation does not hold";
-    return `The address named ${them}, left out of the choice: ${settled.gone.join(", ")}`;
+    const ids = settled.gone.filter(isId);
+    const others = settled.gone.length - ids.length;
+    const named = ids.length === 0 ? "" : `: ${ids.join(", ")}${others === 0 ? "" : `, and ${others} not in the form of an id`}`;
+    return `The address named ${them}, left out of the choice${named}`;
   }
   if (settled.restored) return `Opened with the projects that this page chose last, ${words(settled.chosen, tree)}`;
   return "";
