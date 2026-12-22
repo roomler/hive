@@ -9,7 +9,10 @@
 //!   build differs, `fail` where the version of the API differs: `hive daemon restart`). A daemon
 //!   that starts, which says so in a file of the home (`crate::daemon::starting::word`) and answers
 //!   `503` meanwhile, or nobody: a `warn` that says how far it is and advises to wait, never to
-//!   start it again, which would begin the whole start again. `web` and `roundtrip` skip.
+//!   start it again, which would begin the whole start again. `web` and `roundtrip` skip. Of a
+//!   daemon with nothing else to say, how often no rule answered an ask of it in the last days
+//!   (`daemon/ruled/late.rs`): a `warn` that names each point with its count, those after which the
+//!   call went on apart from those after which it was refused.
 //! - `web`: `GET /` of the daemon answers 200 with an HTML page, the embedded web UI (block
 //!   B17). A `404` is a build without the web UI, a `warn` that says so. `skip` where `daemon`
 //!   failed.
@@ -30,6 +33,7 @@
 //!   can start then, where `daemon` failed, and where `database` failed:
 //!   the daemon takes each hook into its store, so a database that fails fails each hook too.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
 use std::path::Path;
@@ -44,6 +48,7 @@ use super::{Given, needs};
 use crate::cli::client::{Answered, Client, NotTheDaemon};
 use crate::daemon::home::{HOME_VAR, NotOwn};
 use crate::daemon::hub::HOOKS;
+use crate::daemon::ruled::late;
 use crate::daemon::starting;
 use crate::doctor::machine::CHILD_MOST;
 use crate::doctor::report::{Check, Findings, Id};
@@ -231,12 +236,60 @@ pub fn daemon(given: &Given<'_>, done: &[Check]) -> Check {
             "start the daemon of the installed program with hive daemon restart",
         );
     }
-    Check::pass(
+    let says = format!(
+        "the daemon of the home answers with its proof: build {}, API {major}.{revision}",
+        installation.build
+    );
+    unanswered(given, says)
+}
+
+/// The finding of a daemon that answers as it should, as `says` tells it, with what the home counts
+/// of the asks that no rule answered in the last days (`daemon/ruled/late.rs`): a `warn` where there
+/// were some, with how many at which point went on, and how many a closed point refused.
+fn unanswered(given: &Given<'_>, says: String) -> Check {
+    let days = match late::read(&given.home) {
+        Ok(days) => days,
+        // The count is a guard. The daemon says it and begins it anew at the next such ask.
+        Err(why) => {
+            return Check::pass(
+                Id::Daemon,
+                format!(
+                    "{says}. How often no rule answered it in time is not known, since the count does not read: {why}"
+                ),
+            );
+        }
+    };
+    // The daemon drops the old days where it writes the count, and a quiet one does not write it.
+    let first = late::first_day(given.machine.clock().now());
+    let mut points = BTreeMap::<&str, late::Asks>::new();
+    for (point, asks) in days.range(first..).flat_map(|(_, points)| points) {
+        points.entry(point).or_default().add(*asks);
+    }
+    let named = |then: &str, count: fn(&late::Asks) -> u64| {
+        let points: Vec<_> = (points.iter())
+            .filter(|(_, asks)| count(asks) > 0)
+            .map(|(point, asks)| format!("{} at {point}", count(asks)))
+            .collect();
+        (!points.is_empty()).then(|| format!("{then}: {}", points.join(", ")))
+    };
+    let went: Vec<_> = [
+        named("What passed went on", |asks| asks.passed),
+        named("A rule that fails closed refused it", |asks| asks.refused),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if went.is_empty() {
+        return Check::pass(Id::Daemon, says);
+    }
+    Check::warn(
         Id::Daemon,
         format!(
-            "the daemon of the home answers with its proof: build {}, API {major}.{revision}",
-            installation.build
+            "{says}. In the last {} days there were asks that no rule answered in time. {}",
+            late::DAYS,
+            went.join(". ")
         ),
+        "see in the log of the daemon whether it names a rule that gave no answer, and otherwise give the machine less to do at once",
     )
 }
 
@@ -418,6 +471,52 @@ mod tests {
         assert_eq!(ended.advice, Some(advice));
         let skips = judged(&given, Id::Web, answer(503)).expect_err("it is busy");
         assert_eq!(skips.state, State::Skip, "{skips:?}");
+    }
+
+    /// What no rule answered in the last days is a warning that names each point with its count, and
+    /// that says of a refused ask that it was refused and never that it went on. A day before them
+    /// counts no more, and a count that does not read is said and warns of nothing.
+    #[test]
+    fn asks_that_no_rule_answered_warn_with_their_points_for_a_week() {
+        let home = hive_testkit::runner::home::Home::new("doctor-late").expect("a home");
+        let mut machine = Fake::in_folder(home.folder());
+        let now = "2030-01-08T09:00:00.000Z".parse().expect("a time");
+        machine.clock = hive_core::clock::SimulatedClock::new(now);
+        let given = machine.given(home.folder());
+        let found = || unanswered(&given, "it answers".to_owned());
+        assert_eq!(found(), Check::pass(Id::Daemon, "it answers"));
+        let folder = late::path(home.folder());
+        let folder = folder.parent().expect("a folder");
+        crate::daemon::home::make_own_folder(folder).expect("the folder is made");
+        let write = |text: &str| {
+            crate::daemon::home::write_own(&late::path(home.folder()), text.as_bytes())
+                .expect("the count is written");
+        };
+        write(
+            r#"{"version":1,"days":{"2030-01-01":{"tool.before_call":{"passed":4,"refused":4}}}}"#,
+        );
+        assert_eq!(found(), Check::pass(Id::Daemon, "it answers"));
+        write(
+            r#"{"version":1,"days":{"2030-01-01":{"tool.before_call":{"passed":4,"refused":4}},"2030-01-02":{"tool.before_call":{"passed":2,"refused":0}},"2030-01-08":{"prompt.before_send":{"passed":1,"refused":0},"tool.before_call":{"passed":3,"refused":6}}}}"#,
+        );
+        let warns = found();
+        assert_eq!(warns.state, State::Warn, "{warns:?}");
+        assert!(
+            warns.says.ends_with(
+                "What passed went on: 1 at prompt.before_send, 5 at tool.before_call. A rule that fails closed refused it: 6 at tool.before_call"
+            ),
+            "{warns:?}"
+        );
+        write(
+            r#"{"version":1,"days":{"2030-01-08":{"tool.before_call":{"passed":0,"refused":1}}}}"#,
+        );
+        let refused = found();
+        assert_eq!(refused.state, State::Warn, "{refused:?}");
+        assert!(!refused.says.contains("went on"), "{refused:?}");
+        write("no count");
+        let unread = found();
+        assert_eq!(unread.state, State::Pass, "{unread:?}");
+        assert!(unread.says.contains("does not read"), "{unread:?}");
     }
 
     #[test]
