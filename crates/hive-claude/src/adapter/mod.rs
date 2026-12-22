@@ -12,15 +12,15 @@
 use std::collections::BTreeSet;
 
 use hive_adapter::{
-    Adapter, AdapterLevel, Control, Cx, Declaration, HarnessVersion, IdScope, Input, ObserveError,
-    Observed, Tested,
+    Adapter, AdapterLevel, Control, Cx, Declaration, HarnessVersion, IdScope, Input, Line,
+    ObserveError, Observed, Tested, Whose,
 };
 use hive_core::event::Source;
 use hive_core::name::HarnessName;
 use hive_rules::contract::{Answer, Point};
 
 use crate::launch::control::{ClaudeControl, Seams};
-use crate::{hooks, reply, statusline, telemetry, transcript, versions};
+use crate::{conversation, hooks, reply, statusline, telemetry, transcript, versions};
 
 #[cfg(test)]
 mod suite;
@@ -126,5 +126,9 @@ impl Adapter for ClaudeCode {
 
     fn control(&self) -> Option<&dyn Control> {
         self.control.as_ref().map(|control| control as &dyn Control)
+    }
+
+    fn read_line(&self, line: &[u8], whose: Whose) -> Option<Line> {
+        Some(conversation::read(line, whose))
     }
 }
