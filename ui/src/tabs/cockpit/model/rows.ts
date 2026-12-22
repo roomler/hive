@@ -33,6 +33,9 @@ export interface NeedRow {
   /** The session that waits, or nothing for an item of no session, such as a plan, and for one whose
    * session ended, as a failure, on which no part can act. */
   session: string | null;
+  /** The in-session worker that asked, by its id, where the item is one of a worker: `session` is then
+   * that of its host. Nothing where the agent of the session itself asked, or no agent. */
+  worker: string | null;
   /** The number of the item, which `hive answer` takes, or the place in a list of sessions, from 1.
    * Nothing for a session beside the items that none of them names. */
   number: number | null;

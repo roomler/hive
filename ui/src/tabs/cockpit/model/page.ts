@@ -143,6 +143,14 @@ function agentOf(loaded: Loaded, run: string, agent: string): AgentView | undefi
   return loaded.trees.get(run)?.item.agents.find((view) => view.agent.id === agent);
 }
 
+/** The in-session worker that raised an item, or `null` where the agent of the session did, or none: a
+ * worker asks in the session of its host. Where no loaded answer holds the session, its tree tells. */
+function workerOf(loaded: Loaded, item: InboxItemView, session: SessionView | undefined): string | null {
+  if (item.agent == null || item.session == null) return null;
+  const own = session === undefined ? item.run == null || agentOf(loaded, item.run, item.agent)?.agent.hosting !== "in_session" : session.session.agent === item.agent;
+  return own ? null : item.agent;
+}
+
 /** A session that a loaded answer holds: one that waits, or one of a loaded tree. */
 function sessionOf(loaded: Loaded, id: string): SessionView | undefined {
   const waits = loaded.needs.items.find((view) => view.session.id === id);
@@ -203,6 +211,7 @@ function waitingOf(loaded: Loaded, session: SessionView, number: number | null, 
     id: session.session.id,
     item: null,
     session: session.session.id,
+    worker: null,
     number,
     agent: agentOf(loaded, session.run, session.session.agent)?.agent.name ?? session.session.id,
     run: runPath(loaded, session.run, session.project),
@@ -262,6 +271,7 @@ function itemOf(loaded: Loaded, item: InboxItemView, seen: Seen): NeedRow {
     id: item.item,
     item: item.item,
     session: session?.state === "ended" ? null : (item.session ?? null),
+    worker: workerOf(loaded, item, session),
     number: item.number,
     agent: name ?? item.session ?? agent ?? "Hive",
     run: run !== null && item.project != null ? runPath(loaded, run, item.project) : (run ?? (item.project == null ? "" : projectPath(loaded, item.project))),

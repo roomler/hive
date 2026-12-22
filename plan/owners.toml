@@ -351,6 +351,7 @@ B17 = [
   "ui/src/api/**",
   "ui/src/tabs/cockpit/**",
   "ui/tests/cockpit/**",
+  "ui/tests/conversation/**",
   "ui/index.html",
   "ui/vite.config.ts",
   "ui/tsconfig.json",

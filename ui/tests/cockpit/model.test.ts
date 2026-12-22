@@ -63,6 +63,7 @@ test("export-214 at its last checkpoint: every panel shows the figures of the an
       id: "01b8eef3-1bc0-70d5-85e9-7d3ce5fec033",
       item: "01b8eef3-1bc0-70d5-85e9-7d3ce5fec033",
       session: "01b8eec3-8040-74d5-907d-13a4b93e5f9f",
+      worker: null,
       number: 1,
       agent: "reviewer",
       run: "shop-backend/export-214",
@@ -529,6 +530,22 @@ test("a card says nothing of a cache where its session has no clock of one (B16,
   const later = pageOf(load, at(load, 10));
   assert.deepEqual(later.cache.map((row) => [row.agent, row.state]), [["coordinator", "28m"], ["reviewer", "cold"], ["developer-2", "cold"]]);
   assert.equal(later.needs[0]?.cache, "cold");
+});
+
+test("an item that an in-session worker raised names the worker beside the session of its host, and one of the session's own agent names none", async () => {
+  const load = structuredClone(await loaded("export-214", 4332));
+  if (load.inbox.read !== "whole") throw new Error("the log has an inbox");
+  const [asked] = load.inbox.page.items;
+  const worker = [...load.trees.values()].flatMap((tree) => tree.item.agents).find((view) => view.agent.hosting === "in_session")!.agent.id;
+  const names = (session: string | null, agent: string | null): string | null => {
+    (load.inbox as { page: { items: unknown[] } }).page.items = [{ ...asked!, session, agent }];
+    return needsOf(load, at(load))[0]!.worker;
+  };
+  assert.equal(names(asked!.session!, asked!.agent!), null);
+  assert.equal(names(asked!.session!, worker), worker);
+  // Of a session that no loaded answer holds, the agent in the tree of the run tells.
+  assert.deepEqual([names("a-session-of-another-page", worker), names("a-session-of-another-page", asked!.agent!)], [worker, null]);
+  assert.deepEqual([names(null, worker), names(asked!.session!, null)], [null, null]);
 });
 
 test("the sessions that wait keep the order of the API, numbered from 1 where no inbox is served, and a turn done for the person is said apart (D11)", async () => {
