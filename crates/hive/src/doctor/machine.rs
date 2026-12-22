@@ -3,8 +3,8 @@
 //! The checks read files themselves, in the folders that the [`Machine`] names, so a test seeds
 //! a fault as a real file in a folder of its own. What a test cannot seed in a folder comes
 //! through the trait: the environment, the user's folder, this program, the children that a check
-//! starts, the clock, the roots of synced folders, on Windows the three values of the registry
-//! that the doctor reads, the system's entries of the start at logon, and the files of the
+//! starts, the clock, the roots of synced folders, on Windows whether long
+//! paths are allowed and the proxy of the Internet settings, the system's entries of the start at logon, and the files of the
 //! settings of Claude Code that the system's administrator manages.
 //!
 //! A child of a check ([`run_child`]) gets this process's environment with the variables of the
@@ -56,11 +56,13 @@ pub struct Ran {
 /// the user. macOS and Linux keep theirs in the environment as far as a command line is concerned.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SystemProxy {
-    /// Whether it is on.
-    pub on: bool,
-    /// The server, as the settings write it.
-    pub server: String,
-    /// The exceptions, as the settings write them, `<local>` among them where it is set.
+    /// Whether the system looks for a script by itself (automatic detection).
+    pub detects: bool,
+    /// The address of the script that names the proxy of each request, where one is set.
+    pub script: Option<String>,
+    /// The server, as the settings write it, where one is set and on.
+    pub server: Option<String>,
+    /// The exceptions of the server, as the settings write them.
     pub exceptions: String,
 }
 
@@ -93,8 +95,8 @@ pub trait Machine {
     /// Windows: `LongPathsEnabled`, `None` where the value is missing or the system is another,
     /// and an error where the registry cannot be read.
     fn long_paths(&self) -> io::Result<Option<u32>>;
-    /// Windows: the proxy of the user's Internet settings, `None` where there is none or the
-    /// system is another, and an error where the registry cannot be read.
+    /// Windows: the proxy of the user's Internet settings, `None` where the user has no
+    /// such settings or the system is another, and an error where they cannot be read.
     fn system_proxy(&self) -> io::Result<Option<SystemProxy>>;
     /// The entry of the start at logon of `home`, which is there, for `program` (block B14): what
     /// the system has of it. `Unsupported` where this build or this system cannot tell.
@@ -160,13 +162,7 @@ impl Machine for Real {
 
     fn system_proxy(&self) -> io::Result<Option<SystemProxy>> {
         #[cfg(windows)]
-        return crate::setup::registry::internet_proxy().map(|proxy| {
-            proxy.map(|(on, server, exceptions)| SystemProxy {
-                on,
-                server,
-                exceptions,
-            })
-        });
+        return super::internet::proxy();
         #[cfg(not(windows))]
         return Ok(None);
     }

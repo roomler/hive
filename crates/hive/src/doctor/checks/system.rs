@@ -8,12 +8,17 @@
 //!   repository may pass the 260 characters that a program without long paths can open. A value
 //!   that cannot be read is a `warn` that says why. Elsewhere `skip`.
 //! - `proxy`: `HTTPS_PROXY`, `HTTP_PROXY` and `ALL_PROXY`, in either case, and on Windows the
-//!   user's Internet settings. A proxy whose exceptions (`NO_PROXY`, or the exceptions of the
-//!   Internet settings) do not spare `127.0.0.1` and `localhost` is a `warn`: a program that
-//!   honours them would send the calls to the daemon to the proxy. A proxy that spares the
-//!   loopback address is a `pass` that names it, so a report of a node behind a proxy says that it
-//!   saw it. A proxy is named by its scheme, host and port alone, without a user or a password.
-//!   Internet settings that cannot be read are a `warn` that says why.
+//!   user's Internet settings. Hive goes by none of them, since its hooks and commands call the
+//!   daemon on the machine itself; the harness goes by the variables, and a browser by the Internet
+//!   settings. Variables whose exceptions (`NO_PROXY`) do not spare `127.0.0.1` and `localhost`
+//!   are a `warn`: a program that honours them would send the calls to the daemon to the proxy.
+//!   Windows spares the loopback address of the Internet settings by itself, so their proxy is a
+//!   `warn` only where its exceptions hold [`TAKES_LOOPBACK`], which takes that back. A proxy that
+//!   spares the loopback address is a `pass` that names it, and so is a script that names the
+//!   proxy, so a report of a node behind a proxy says that it saw it. A proxy and a script are
+//!   named by their scheme, host and port alone, without a user or a password. Settings that only
+//!   look for a script by themselves, as Windows comes, name no proxy, and the `pass` says that
+//!   they look. Internet settings that cannot be read are a `warn` that says why.
 //! - `trust`: `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE` and `SSL_CERT_DIR`, where set, name a file
 //!   or folder that is there and whose files hold at least one `-----BEGIN CERTIFICATE-----`
 //!   (`warn` where not: the harness cannot reach its service through an inspecting proxy). `skip`
@@ -32,6 +37,7 @@ use hive_core::place::System;
 use hive_core::time::Timestamp;
 
 use super::Given;
+use crate::doctor::machine::SystemProxy;
 use crate::doctor::report::{Check, Findings, Id};
 
 /// The variable of the time of the build, which the release sets.
@@ -42,6 +48,10 @@ pub const PROXY_VARS: [&str; 3] = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"];
 
 /// The variable of the exceptions of a proxy, also in small letters.
 pub const NO_PROXY: &str = "NO_PROXY";
+
+/// What the exceptions of the Internet settings hold where Windows is not to spare the loopback
+/// address, as a program sets it that reads the calls of others.
+pub const TAKES_LOOPBACK: &str = "<-loopback>";
 
 /// The variables of trusted certificates.
 pub const TRUST_VARS: [&str; 3] = ["NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR"];
@@ -121,21 +131,23 @@ pub fn long_paths(given: &Given<'_>, done: &[Check]) -> Check {
     }
 }
 
-/// Whether a list of exceptions of a proxy leaves the loopback address alone: it names
-/// `localhost` and `127.0.0.1`, or `*`, or on Windows `<local>`. The entries are split at
-/// commas, semicolons and white space, and read without case; `127.0.0.0/8` and `127.*` name the
-/// loopback address as well, and `.localhost` and `*.localhost` the name.
-pub fn spares_loopback(exceptions: &str) -> bool {
-    let entries: Vec<String> = exceptions
+/// The entries of a list of exceptions, split at commas, semicolons and white space, in small
+/// letters.
+fn entries(exceptions: &str) -> Vec<String> {
+    exceptions
         .split([',', ';', ' ', '\t'])
         .map(str::trim)
         .filter(|entry| !entry.is_empty())
         .map(str::to_ascii_lowercase)
-        .collect();
-    if entries
-        .iter()
-        .any(|entry| entry == "*" || entry == "<local>")
-    {
+        .collect()
+}
+
+/// Whether the exceptions of `NO_PROXY` leave the loopback address alone: they name `localhost`
+/// and `127.0.0.1`, or `*`. `127.0.0.0/8` and `127.*` name the loopback address as well, and
+/// `.localhost` and `*.localhost` the name.
+pub fn spares_loopback(exceptions: &str) -> bool {
+    let entries = entries(exceptions);
+    if entries.iter().any(|entry| entry == "*") {
         return true;
     }
     let name = entries
@@ -214,31 +226,60 @@ pub fn proxy(given: &Given<'_>, done: &[Check]) -> Check {
         Err(error) => {
             findings.warn(
                 format!("the proxy of the Internet settings cannot be read: {error}"),
-                "see the proxy in the Internet settings, and where one is set add <local>;localhost;127.0.0.1 to its exceptions",
+                format!("look at the proxy in the Internet settings, and where its exceptions hold {TAKES_LOOPBACK}, take that out"),
             );
             None
         }
     };
-    if let Some(system) = system.filter(|system| system.on) {
-        let server = shown_proxy(&system.server);
-        if spares_loopback(&system.exceptions) {
-            findings.pass(format!(
-                "the Internet settings name the proxy {server}, which spares the loopback address"
-            ));
-        } else {
-            findings.warn(
-                format!(
-                    "the Internet settings name the proxy {server}, and its exceptions do not spare the loopback address"
-                ),
-                "add <local>;localhost;127.0.0.1 to the exceptions of the proxy in the Internet settings",
-            );
-        }
+    if let Some(system) = &system {
+        internet(system, proxies.is_empty(), &mut findings);
     }
     let check = findings.check();
     if check.says.is_empty() {
-        return Check::pass(Id::Proxy, "no proxy is named");
+        return Check::pass(
+            Id::Proxy,
+            if system.is_some_and(|system| system.detects) {
+                "no proxy is named; the Internet settings look for one by themselves, as Windows comes, and a browser goes by what they find"
+            } else {
+                "no proxy is named"
+            },
+        );
     }
     check
+}
+
+/// What the check `proxy` finds in the Internet settings of Windows. `no_variable` says that no
+/// variable of the environment names a proxy, by which the harness would go.
+fn internet(system: &SystemProxy, no_variable: bool, findings: &mut Findings) {
+    let named = match (&system.server, &system.script) {
+        (None, None) => return,
+        (Some(server), None) => shown_proxy(server),
+        (None, Some(script)) => format!("by the script of {}", shown_proxy(script)),
+        (Some(server), Some(script)) => format!(
+            "{} and another by the script of {}",
+            shown_proxy(server),
+            shown_proxy(script)
+        ),
+    };
+    if system.server.is_some()
+        && entries(&system.exceptions)
+            .iter()
+            .any(|entry| entry == TAKES_LOOPBACK)
+    {
+        findings.warn(
+            format!("the Internet settings name the proxy {named}, and their exceptions hold {TAKES_LOOPBACK}: a browser sends the page of the daemon to the proxy"),
+            format!("take {TAKES_LOOPBACK} out of the exceptions of the proxy in the Internet settings"),
+        );
+        return;
+    }
+    let harness = if no_variable {
+        "; Claude Code goes by HTTPS_PROXY and HTTP_PROXY, which are not set"
+    } else {
+        ""
+    };
+    findings.pass(format!(
+        "the Internet settings name the proxy {named}: a browser goes by them, and Windows spares the loopback address; Hive goes by no proxy{harness}"
+    ));
 }
 
 /// The check `trust`.
@@ -323,7 +364,6 @@ mod tests {
     use hive_core::clock::SimulatedClock;
 
     use super::*;
-    use crate::doctor::machine::SystemProxy;
     use crate::doctor::report::State;
     use crate::doctor::testing::Fake;
 
@@ -336,8 +376,7 @@ mod tests {
             ("localhost", false),
             ("127.0.0.1", false),
             ("*", true),
-            ("<local>", true),
-            ("<local>;*.example.org", true),
+            ("<local>", false),
             ("localhost;127.0.0.0/8", true),
             (".localhost 127.*", true),
             ("example.org,localhost.example.org,127.0.0.10", false),
@@ -392,17 +431,105 @@ mod tests {
             spared.says.contains("proxy.example:3128"),
             "a pass names the proxy: {spared:?}"
         );
-        machine.proxy = Ok(Some(SystemProxy {
-            on: true,
-            server: "proxy.example:8080".to_owned(),
-            exceptions: "*.example.org".to_owned(),
-        }));
-        assert_eq!(proxy(&machine.given(&folder), &[]).state, State::Warn);
         machine.vars.clear();
         machine.proxy = Err(io::ErrorKind::PermissionDenied);
         let unread = proxy(&machine.given(&folder), &[]);
         assert_eq!(unread.state, State::Warn, "{unread:?}");
         assert!(unread.says.contains("cannot be read"), "{unread:?}");
+    }
+
+    /// What the check says of these Internet settings, with no variable of a proxy but `vars`.
+    fn of_the_settings(settings: &SystemProxy, vars: &[(&str, &str)]) -> Check {
+        let folder = std::env::temp_dir();
+        let mut machine = Fake::in_folder(&folder);
+        for (name, value) in vars {
+            machine.set(name, value);
+        }
+        machine.proxy = Ok(Some(settings.clone()));
+        proxy(&machine.given(&folder), &[])
+    }
+
+    const NONE: SystemProxy = SystemProxy {
+        detects: false,
+        script: None,
+        server: None,
+        exceptions: String::new(),
+    };
+
+    #[test]
+    fn a_script_that_names_the_proxy_is_said_and_so_is_who_goes_by_it() {
+        let script = SystemProxy {
+            detects: true,
+            script: Some("http://someone:secret@wpad.example/proxy.pac?key=secret".to_owned()),
+            ..NONE
+        };
+        let by_script = of_the_settings(&script, &[]);
+        assert_eq!(by_script.state, State::Pass, "{by_script:?}");
+        for said in [
+            "by the script of http://wpad.example",
+            "a browser goes by them",
+            "Hive goes by no proxy",
+            "Claude Code goes by HTTPS_PROXY and HTTP_PROXY, which are not set",
+        ] {
+            assert!(by_script.says.contains(said), "{said}: {by_script:?}");
+        }
+        for wrong in ["no proxy is named", "secret"] {
+            assert!(!by_script.says.contains(wrong), "{wrong}: {by_script:?}");
+        }
+        let both = of_the_settings(
+            &script,
+            &[
+                ("HTTPS_PROXY", "http://proxy.example:3128"),
+                ("NO_PROXY", "localhost,127.0.0.1"),
+            ],
+        );
+        assert_eq!(both.state, State::Pass, "{both:?}");
+        assert!(!both.says.contains("are not set"), "{both:?}");
+        let looks = of_the_settings(
+            &SystemProxy {
+                detects: true,
+                ..NONE
+            },
+            &[],
+        );
+        assert_eq!(looks.state, State::Pass, "{looks:?}");
+        assert!(
+            looks.says.contains("no proxy is named") && looks.says.contains("look for one"),
+            "{looks:?}"
+        );
+        assert_eq!(of_the_settings(&NONE, &[]).says, "no proxy is named");
+    }
+
+    #[test]
+    fn windows_spares_the_loopback_address_of_the_internet_settings_unless_they_take_it() {
+        for exceptions in ["", "*.example.org", "<local>"] {
+            let spared = of_the_settings(
+                &SystemProxy {
+                    server: Some("proxy.example:8080".to_owned()),
+                    exceptions: exceptions.to_owned(),
+                    ..NONE
+                },
+                &[],
+            );
+            assert_eq!(spared.state, State::Pass, "{exceptions:?}: {spared:?}");
+            assert!(spared.says.contains("proxy.example:8080"), "{spared:?}");
+        }
+        let taken = of_the_settings(
+            &SystemProxy {
+                server: Some("proxy.example:8080".to_owned()),
+                exceptions: "*.example.org;<-Loopback>".to_owned(),
+                ..NONE
+            },
+            &[],
+        );
+        assert_eq!(taken.state, State::Warn, "{taken:?}");
+        assert!(
+            taken
+                .advice
+                .as_deref()
+                .is_some_and(|advice| advice.contains("take <-loopback> out")),
+            "{taken:?}"
+        );
     }
 
     #[test]

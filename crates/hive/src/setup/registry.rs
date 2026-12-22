@@ -1,9 +1,7 @@
 //! Windows: the registry of the user, through the calls of the system, which the standard library
 //! does not give. Setup writes one value, `Path` of `HKCU\Environment`, and sends the notice of a
-//! change of the environment. `hive doctor` reads three more: `LongPathsEnabled` under
-//! `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem`, which every user may read, and the proxy
-//! of the user's Internet settings under `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet
-//! Settings`.
+//! change of the environment. `hive doctor` reads one more: `LongPathsEnabled` under
+//! `HKLM\SYSTEM\CurrentControlSet\Control\FileSystem`, which every user may read.
 //!
 //! No program is started for any of it: `reg.exe` and `setx` are not used, since `setx` cuts a
 //! value at 1024 characters and joins the machine's path into the user's.
@@ -31,9 +29,6 @@ pub const PATH: &str = "Path";
 
 /// The key of the switch of long paths, under [`MACHINE`].
 pub const FILE_SYSTEM: &str = r"SYSTEM\CurrentControlSet\Control\FileSystem";
-
-/// The key of the user's Internet settings, under [`USER`].
-pub const INTERNET: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
 /// The root of the user's keys.
 pub const USER: HKEY = HKEY_CURRENT_USER;
@@ -81,22 +76,6 @@ pub fn set_user_path(key: &str, value: Option<&Text>) -> io::Result<()> {
 /// value is missing, which is off.
 pub fn long_paths() -> io::Result<Option<u32>> {
     calls::read_number(MACHINE, FILE_SYSTEM, "LongPathsEnabled")
-}
-
-/// The proxy of the user's Internet settings: whether it is on, its server and its list of
-/// exceptions, each empty where it is missing. `None` where the key of the settings is missing.
-pub fn internet_proxy() -> io::Result<Option<(bool, String, String)>> {
-    let Some(on) = calls::read_number_of_key(USER, INTERNET, "ProxyEnable")? else {
-        return Ok(None);
-    };
-    let text = |name: &str| -> io::Result<String> {
-        Ok(calls::read_text(USER, INTERNET, name)?.map_or_else(String::new, |value| value.text))
-    };
-    Ok(Some((
-        on.is_some_and(|on| on != 0),
-        text("ProxyServer")?,
-        text("ProxyOverride")?,
-    )))
 }
 
 /// Expands the `%NAME%` of a value with the user's environment (`ExpandEnvironmentStringsW`). A
@@ -426,7 +405,6 @@ mod tests {
     fn the_values_that_the_doctor_reads_read() {
         let _ = user_path(ENVIRONMENT).expect("the user's Path reads, or is missing");
         let _ = long_paths().expect("LongPathsEnabled reads, or is missing");
-        let _ = internet_proxy().expect("the Internet settings read, or are missing");
         assert_ne!(
             expand("%SystemRoot%"),
             "%SystemRoot%",
