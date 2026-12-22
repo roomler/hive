@@ -15,11 +15,11 @@
 //! **The run** ([`run`]) plans each node that it admits ([`plan`]): the probe, the clean of the
 //! stages of earlier runs, the fetch, the sum and the unpack of the archive of its target, the
 //! selftest of the checks of its kinds among the cells asked, and the clean of its stage. The
-//! selftest of a node passes only where each check asked of it passed. A node that no cell asked is
-//! of runs nothing. It runs at most [`SIDE_BY_SIDE`] nodes side by side and one command at a time on
-//! each: a node of WSL runs after its node of Windows, which the carrier reaches by the same name. A
-//! node stops at its first step that fails, and where a fetch was sent the clean of its stage runs
-//! all the same ([`run_node`]).
+//! selftest of a node passes only where each check asked of it passed, and its binary is of the
+//! version of the release. A node that no cell asked is of runs nothing. It runs at most
+//! [`SIDE_BY_SIDE`] nodes side by side and one command at a time on each: a node of WSL runs after
+//! its node of Windows, which the carrier reaches by the same name. A node stops at its first step
+//! that fails, and where a fetch was sent the clean of its stage runs all the same ([`run_node`]).
 //!
 //! **The results** are written to `<home>/nodes-check/<n>/`, where `<n>` is the number after the
 //! highest in that folder and names the run, and so the stage on each node: no clock is read. The
@@ -46,7 +46,7 @@ use super::remote::{
     FETCH_LIMIT, PROBE_LIMIT, Reach, SELFTEST_SLACK, SHORT_LIMIT, Step, carrier_name, line,
 };
 use super::report::{Outcome as ReportOutcome, ReportRead};
-use super::table::table;
+use super::table::{not_green, table};
 use crate::scrub::check::Finding;
 
 /// Whether the carrier's list, of the organisation of the landscape, holds this computer, or why
@@ -344,25 +344,10 @@ pub fn run_node(
             Step::Sum { file } if ran.code == 0 => release.hold(file, &ran.output),
             Step::Selftest { checks, .. } => {
                 let read = ReportRead::read(&ran.output);
-                // The step passes only on code 0 and a report that reads, that says passed, and
-                // in which nothing stands against it: a report missing or in part is never a pass.
+                // The step passes only where `judge` finds nothing against a report that reads: a
+                // report missing or in part is never a pass.
                 let judged = match &read {
-                    Ok(report) => {
-                        let against = against(report, checks);
-                        if report.outcome == ReportOutcome::Passed
-                            && ran.code == 0
-                            && against.is_empty()
-                        {
-                            Ok(())
-                        } else {
-                            Err(format!(
-                                "the selftest {} with code {}, its checks not passed: {}",
-                                report.outcome.name(),
-                                ran.code,
-                                against.join(", ")
-                            ))
-                        }
-                    }
+                    Ok(report) => judge(report, ran.code, checks, &release.version),
                     Err(why) => Err(format!("code {}: {why}", ran.code)),
                 };
                 result.report = read.ok();
@@ -389,6 +374,32 @@ pub fn run_node(
         }
     }
     result
+}
+
+/// Whether the selftest that ended with `code` and `report` passed, or why not: it passes only on
+/// code 0 and a report that says passed, that is of the version `release`, and in which nothing
+/// stands against the checks `asked` ([`against`]). The reason says what the selftest left behind by
+/// its number alone.
+fn judge(report: &ReportRead, code: i32, asked: &[String], release: &str) -> Result<(), String> {
+    let against = against(report, asked);
+    let same = report.version == release;
+    if report.outcome == ReportOutcome::Passed && code == 0 && same && against.is_empty() {
+        return Ok(());
+    }
+    let mut why = format!("the selftest {} with code {code}", report.outcome.name());
+    if !same {
+        why.push_str(&format!(
+            ", its version is {} and the release is {release}",
+            report.version
+        ));
+    }
+    if !report.left.is_empty() {
+        why.push_str(&format!(", places left behind: {}", report.left.len()));
+    }
+    if !against.is_empty() {
+        why.push_str(&format!(", its checks not passed: {}", against.join(", ")));
+    }
+    Err(why)
 }
 
 /// What stands against a pass in `report` of a selftest that was asked `asked`, each check with
@@ -534,16 +545,16 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The exit code of a check: 0 where a node passed and none failed or was refused, and 1
-/// otherwise.
-pub fn exit_code(results: &[NodeResult]) -> i32 {
+/// The exit code of a check of `cells`: 0 where a node passed, none failed or was refused, and each
+/// cell that the selftest checks is green ([`not_green`]), and 1 otherwise.
+pub fn exit_code(results: &[NodeResult], cells: &[&Cell]) -> i32 {
     let passed = results
         .iter()
         .any(|result| result.outcome == Outcome::Passed);
     let fell = results
         .iter()
         .any(|result| matches!(result.outcome, Outcome::Failed { .. } | Outcome::Refused(_)));
-    i32::from(!passed || fell)
+    i32::from(!passed || fell || !not_green(results, cells).is_empty())
 }
 
 /// Makes the folder of the results of a new check, `<home>/nodes-check/<n>`, where `<n>` is the

@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::nodes::carrier::{Carrier, Device, Failure, Ran, Target};
-use crate::nodes::cells::{self, DAILY_ONE, Kind};
+use crate::nodes::cells::{self, By, Cell, DAILY_ONE, Kind, NOBODY_ONE};
 use crate::nodes::check::{
     self, Asked, NodeResult, Outcome, SAME_DEVICE, exit_code, next_folder, run, write,
 };
@@ -18,7 +18,7 @@ use crate::nodes::publish::Names;
 use crate::nodes::release::{Release, TARGETS, archive_name};
 use crate::nodes::report::ReportRead;
 use crate::nodes::shell::Shell;
-use crate::nodes::table::{row_names, table};
+use crate::nodes::table::{last_line, not_green, row_names, table};
 use crate::runner::home::Home;
 
 /// A landscape of invented names: a locked-down laptop of Windows with its WSL, two servers of
@@ -54,6 +54,15 @@ tags = ["hive-test", "system:linux", "arch:x86_64", "session:desktop", "network:
 name = "mesa-9"
 kind = "execution"
 tags = ["hive-test", "system:macos", "arch:aarch64", "session:desktop", "network:open", "managed:no", "use:daily"]
+"#;
+
+/// The node that [`LANDSCAPE`] lacks for every cell of phase 1 to be green: a desktop of Windows that
+/// is not managed.
+const DESKTOP: &str = r#"
+[[node]]
+name = "harrow-5"
+kind = "execution"
+tags = ["hive-test", "system:windows", "arch:x86_64", "session:desktop", "network:open", "managed:no", "use:daily"]
 "#;
 
 /// The sum of every archive of the release of the tests.
@@ -92,6 +101,8 @@ struct Stand {
     devices: Vec<Device>,
     /// The step that fails, with a code of 1, on the node of this name.
     fails: Option<(&'static str, &'static str)>,
+    /// The step that ends with a code of 1 on the node of this name, whatever it prints.
+    ends_with_1: Option<(&'static str, &'static str)>,
     /// What a step prints on the node of a name, in place of what a node that passes prints.
     said: Vec<(&'static str, &'static str, String)>,
     /// Where set, the probes of the run: each probe waits until another command is in flight
@@ -111,7 +122,10 @@ fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Stand {
     fn new(fails: Option<(&'static str, &'static str)>) -> Self {
-        let landscape = landscape();
+        Stand::of(&landscape(), fails)
+    }
+
+    fn of(landscape: &Landscape, fails: Option<(&'static str, &'static str)>) -> Self {
         let mut devices: Vec<Device> = landscape
             .nodes
             .iter()
@@ -122,6 +136,7 @@ impl Stand {
         Stand {
             devices,
             fails,
+            ends_with_1: None,
             said: Vec::new(),
             together: None,
             on: Mutex::new(HashMap::new()),
@@ -264,6 +279,9 @@ impl Carrier for Stand {
         let fails = self
             .fails
             .is_some_and(|(name, step)| name == target.name && !wsl && step == got.step);
+        let ends_with_1 = self
+            .ends_with_1
+            .is_some_and(|(name, step)| name == target.name && !wsl && step == got.step);
         let said = self
             .said
             .iter()
@@ -294,7 +312,7 @@ impl Carrier for Stand {
             .entry(target.name.to_ascii_lowercase())
             .or_insert(1) -= 1;
         Ok(Ran {
-            code: i32::from(fails && got_step != "sum"),
+            code: i32::from((fails && got_step != "sum") || ends_with_1),
             output,
             errors: String::new(),
             truncated: false,
@@ -327,6 +345,14 @@ fn asked(side_by_side: usize) -> Asked {
         nodes: None,
         side_by_side,
         run: "1".to_owned(),
+    }
+}
+
+/// Phase 1 asked of a landscape whose nodes make every cell of it green, where each passes.
+fn asked_of_whole() -> Asked {
+    Asked {
+        landscape: Landscape::parse(&format!("{LANDSCAPE}{DESKTOP}")).expect("it reads"),
+        ..asked(8)
     }
 }
 
@@ -392,7 +418,8 @@ fn a_wsl_node_runs_after_its_windows_node() {
 #[test]
 fn a_step_that_fails_stops_the_node_and_its_stage_is_cleaned() {
     let stand = Stand::new(Some(("quillon-7", "unpack")));
-    let results = run(&stand, &asked(8), &no_pause).expect("the check runs");
+    let asked = asked(8);
+    let results = run(&stand, &asked, &no_pause).expect("the check runs");
     let failed = &results[2];
     assert_eq!(
         failed.outcome,
@@ -403,14 +430,14 @@ fn a_step_that_fails_stops_the_node_and_its_stage_is_cleaned() {
     );
     let cleaned = "probe clean-before fetch sum unpack clean-after";
     assert_eq!(steps(failed), cleaned);
-    assert_eq!(exit_code(&results), 1);
+    assert_eq!(exit_code(&results, &asked.cells), 1);
 
     let stand = Stand::new(Some(("quillon-8", "probe")));
-    let results = run(&stand, &asked(8), &no_pause).expect("the check runs");
+    let results = run(&stand, &asked, &no_pause).expect("the check runs");
     assert_eq!(steps(&results[3]), "probe", "no fetch, so no clean");
 
     let stand = Stand::new(Some(("mesa-9", "sum")));
-    let results = run(&stand, &asked(8), &no_pause).expect("the check runs");
+    let results = run(&stand, &asked, &no_pause).expect("the check runs");
     assert!(
         matches!(&results[4].outcome, Outcome::Failed { step: "sum", why } if why.contains("rewrote")),
         "{:?}",
@@ -440,7 +467,7 @@ fn a_node_of_no_kind_asked_runs_nothing() {
             .all(|got| got.name == "lattice-3" && !got.wsl),
         "{journal:?}"
     );
-    assert_eq!(exit_code(&results), 0);
+    assert_eq!(exit_code(&results, &asked.cells), 0);
 }
 
 #[test]
@@ -542,15 +569,16 @@ fn an_untested_cell_says_untested() {
 
 #[test]
 fn the_exit_code_says_whether_every_node_passed() {
-    let stand = Stand::new(None);
-    let mut results = run(&stand, &asked(8), &no_pause).expect("the check runs");
-    assert_eq!(exit_code(&results), 0);
+    let asked = asked_of_whole();
+    let stand = Stand::of(&asked.landscape, None);
+    let mut results = run(&stand, &asked, &no_pause).expect("the check runs");
+    assert_eq!(exit_code(&results, &asked.cells), 0);
     results[4].outcome = Outcome::Refused("the probe says another system".to_owned());
-    assert_eq!(exit_code(&results), 1);
+    assert_eq!(exit_code(&results, &asked.cells), 1);
     results
         .iter_mut()
         .for_each(|result| result.outcome = Outcome::NotAsked);
-    assert_eq!(exit_code(&results), 1, "no node ran");
+    assert_eq!(exit_code(&results, &asked.cells), 1, "no node ran");
     let words = |line: &str| {
         line.split_whitespace()
             .map(str::to_owned)
@@ -650,7 +678,7 @@ fn a_report_missing_or_in_part_is_never_a_pass_at_code_0() {
             result.outcome
         );
         assert_eq!(result.report.is_some(), read, "{said}");
-        assert_eq!(exit_code(&results), 1, "{said}");
+        assert_eq!(exit_code(&results, &asked.cells), 1, "{said}");
     }
 }
 
@@ -667,12 +695,14 @@ fn a_check_asked_that_did_not_pass_fails_the_node_whose_report_says_passed() {
         if let Some(outcome) = outcome {
             checks.push(json!({ "check": check, "outcome": outcome, "took_ms": 0, "said": null }));
         }
-        let mut stand = Stand::new(None);
+        let asked = asked_of_whole();
+        let mut stand = Stand::of(&asked.landscape, None);
         stand.said = vec![("quillon-7", "selftest", said.to_string())];
-        let mut asked = asked(8);
-        asked.nodes = Some(vec!["quillon-7".to_owned()]);
         let results = run(&stand, &asked, &no_pause).expect("the check runs");
-        (results[0].outcome.clone(), exit_code(&results))
+        (
+            results[2].outcome.clone(),
+            exit_code(&results, &asked.cells),
+        )
     };
     for (check, outcome, says) in [
         ("restart", Some("not_run"), "restart not_run"),
@@ -695,6 +725,170 @@ fn a_check_asked_that_did_not_pass_fails_the_node_whose_report_says_passed() {
             (Outcome::Passed, 0),
             "{outcome}"
         );
+    }
+}
+
+/// What the check gives where the selftest of the Mac, the one node of its system, prints `said` and
+/// ends with `code`, every other node passing: why the Mac failed, or `None`, the last word of the
+/// row of the unmanaged nodes for macOS, and the exit code.
+fn of_the_mac(said: &serde_json::Value, code: i32) -> (Option<String>, String, i32) {
+    let asked = asked_of_whole();
+    let mut stand = Stand::of(&asked.landscape, None);
+    stand.said = vec![("mesa-9", "selftest", said.to_string())];
+    stand.ends_with_1 = (code == 1).then_some(("mesa-9", "selftest"));
+    let results = run(&stand, &asked, &no_pause).expect("the check runs");
+    let why = match &results[4].outcome {
+        Outcome::Passed => None,
+        Outcome::Failed {
+            step: "selftest",
+            why,
+        } => Some(why.clone()),
+        other => panic!("{other:?}"),
+    };
+    let row = row_of(&table(&results, &asked.cells), Kind::Unmanaged);
+    // The columns: the row, the phase, windows, macos, linux, wsl.
+    let cell = row.split('|').nth(4).expect("the cell").trim().to_owned();
+    (why, cell, exit_code(&results, &asked.cells))
+}
+
+/// The report of a node that passes, as JSON.
+fn passed() -> serde_json::Value {
+    serde_json::from_str(&report(false)).expect("the report is JSON")
+}
+
+#[test]
+fn a_cell_is_green_only_where_its_node_passed() {
+    assert_eq!(of_the_mac(&passed(), 0), (None, "green".to_owned(), 0));
+
+    // Every check passed, and the run failed for what it left behind.
+    let mut left = passed();
+    left["outcome"] = json!("failed");
+    left["left"] = json!(["prefix"]);
+    let why = "the selftest failed with code 1, places left behind: 1";
+    let failed = "failed".to_owned();
+    assert_eq!(
+        of_the_mac(&left, 1),
+        (Some(why.to_owned()), failed.clone(), 1)
+    );
+
+    // A check that the report lists twice, first as passed.
+    let mut twice = passed();
+    twice["checks"]
+        .as_array_mut()
+        .expect("the checks")
+        .push(json!({ "check": "restart", "outcome": "not_run", "took_ms": 0, "said": null }));
+    let why = "the selftest passed with code 0, its checks not passed: restart not_run";
+    assert_eq!(of_the_mac(&twice, 0), (Some(why.to_owned()), failed, 1));
+}
+
+#[test]
+fn a_selftest_of_another_version_than_the_release_fails_the_node() {
+    let mut other = passed();
+    other["version"] = json!("0.0.1");
+    let why = "the selftest passed with code 0, its version is 0.0.1 and the release is 0.0.9";
+    assert_eq!(
+        of_the_mac(&other, 0),
+        (Some(why.to_owned()), "failed".to_owned(), 1)
+    );
+}
+
+#[test]
+fn a_report_that_does_not_say_passed_fails_the_node_at_code_0() {
+    for outcome in ["failed", "not_run", "refused", "skipped"] {
+        let mut said = passed();
+        said["outcome"] = json!(outcome);
+        let why = format!("the selftest {outcome} with code 0");
+        assert_eq!(of_the_mac(&said, 0), (Some(why), "failed".to_owned(), 1));
+    }
+}
+
+#[test]
+fn a_code_other_than_0_fails_the_node_whose_report_says_passed() {
+    let why = "the selftest passed with code 1";
+    assert_eq!(
+        of_the_mac(&passed(), 1),
+        (Some(why.to_owned()), "failed".to_owned(), 1)
+    );
+}
+
+/// Every node passes, and a cell that no node is of is still not green: the exit code is 1 and the
+/// last line names it, with no name of a node.
+#[test]
+fn a_cell_asked_that_is_not_green_fails_the_check_and_stands_in_its_last_line() {
+    let whole = asked_of_whole();
+    let results = run(&Stand::of(&whole.landscape, None), &whole, &no_pause).expect("it runs");
+    assert_eq!(not_green(&results, &whole.cells), Vec::<String>::new());
+    let later = "Not checked yet: a throwaway virtual machine (by B22)";
+    assert_eq!(
+        last_line(&results, &whole.cells),
+        format!("every cell asked of the selftest is green. {later}")
+    );
+    assert_eq!(exit_code(&results, &whole.cells), 0);
+
+    let unmanaged = Kind::Unmanaged.row();
+    let mut asked = asked(8);
+    let results = run(&Stand::new(None), &asked, &no_pause).expect("the check runs");
+    all_passed(&results);
+    assert_eq!(
+        last_line(&results, &asked.cells),
+        format!("not green: {unmanaged} on windows: untested. {later}")
+    );
+    assert_eq!(exit_code(&results, &asked.cells), 1);
+
+    // One node of Linux alone, and the locked-down laptop, which fails.
+    asked.nodes = Some(vec!["quillon-7".to_owned(), "lattice-3".to_owned()]);
+    let stand = Stand::new(Some(("lattice-3", "selftest")));
+    let results = run(&stand, &asked, &no_pause).expect("the check runs");
+    assert_eq!(
+        last_line(&results, &asked.cells),
+        format!(
+            "not green: {unmanaged} on windows: untested; {unmanaged} on macos: untested; {} on windows: failed; {}: untested. Nodes that failed or were refused: 1. {later}",
+            Kind::LockedDown.row(),
+            Kind::NobodyLoggedIn.row()
+        )
+    );
+}
+
+/// The cell of a throwaway machine, once a block gave it checks.
+static THROWAWAY: Cell = Cell {
+    kind: Kind::Throwaway,
+    phase: 1,
+    says: "",
+    by: By::Selftest(NOBODY_ONE),
+};
+
+/// A cell left to a later block is passed over only while it has no checks: with checks it counts as
+/// any other, and one that failed is never named as not checked yet.
+#[test]
+fn a_cell_that_a_block_gave_checks_counts_as_any_other() {
+    let node = r#"
+[[node]]
+name = "vesper-2"
+kind = "execution"
+tags = ["hive-test", "system:linux", "arch:x86_64", "session:none", "network:open", "managed:no", "use:throwaway"]
+"#;
+    let asked = Asked {
+        landscape: Landscape::parse(&format!("{LANDSCAPE}{node}")).expect("it reads"),
+        cells: vec![&THROWAWAY],
+        ..asked(8)
+    };
+    let row = Kind::Throwaway.row();
+    for (fails, line, code) in [
+        (
+            None,
+            "every cell asked of the selftest is green".to_owned(),
+            0,
+        ),
+        (
+            Some(("vesper-2", "selftest")),
+            format!("not green: {row} on linux: failed. Nodes that failed or were refused: 1"),
+            1,
+        ),
+    ] {
+        let stand = Stand::of(&asked.landscape, fails);
+        let results = run(&stand, &asked, &no_pause).expect("the check runs");
+        assert_eq!(last_line(&results, &asked.cells), line);
+        assert_eq!(exit_code(&results, &asked.cells), code);
     }
 }
 
@@ -779,7 +973,7 @@ fn one_device_is_one_lane_and_a_second_name_for_it_is_refused() {
         journal.iter().all(|got| got.name != "id-quillon-7"),
         "{journal:?}"
     );
-    assert_eq!(exit_code(&results), 1);
+    assert_eq!(exit_code(&results, &asked.cells), 1);
 
     // The order of the landscape decides which name runs.
     asked.nodes = Some(vec!["id-quillon-7".to_owned(), "quillon-7".to_owned()]);

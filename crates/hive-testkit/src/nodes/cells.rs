@@ -8,7 +8,7 @@
 //! A cell that the selftest checks names its checks, which a test of the selftest holds to the words
 //! of its `--checks` and to their one order; one that a later block checks names that
 //! block, and runs nothing until then. A cell is green for a system where a node of its kind and of
-//! that system passed every check of the cell. The table of the runner ([`super::table`]) says for
+//! that system passed, and with it every check of the cell. The table of the runner ([`super::table`]) says for
 //! each cell each system on which it is green, failed or untested.
 //!
 //! **The kinds** are read from the tags of a node ([`Kind::of`]); a node may be of several kinds,

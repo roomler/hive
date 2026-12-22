@@ -19,10 +19,14 @@
 //!
 //! | Exit | Says |
 //! |---|---|
-//! | 0 | every node asked passed, and at least one ran |
-//! | 1 | a node failed or was refused, none ran, or the landscape, the carrier or the release did not read |
+//! | 0 | every node asked passed, at least one ran, and every cell asked of the selftest is green |
+//! | 1 | a node failed or was refused, none ran, a cell asked is not green, or the landscape, the carrier or the release did not read |
 //! | 2 | the words do not read |
 //! | 3 | the publishing step refused the table |
+//!
+//! After the table, the last line says which of the cells asked are not green
+//! ([`super::table::last_line`]). `--nodes` takes nodes out and no cell, so a check of some nodes
+//! alone exits with 1 where they do not make every cell green.
 
 use std::path::PathBuf;
 
@@ -33,6 +37,7 @@ use super::check::{self, Asked, SIDE_BY_SIDE, TABLE, failure_words};
 use super::landscape::Landscape;
 use super::publish::Names;
 use super::release::Release;
+use super::table::last_line;
 
 /// What the words of `run` ask.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -213,5 +218,6 @@ fn go(words: Words) -> Result<i32, String> {
     }
     let table = std::fs::read_to_string(folder.join(TABLE)).map_err(|why| why.to_string())?;
     println!("{table}");
-    Ok(check::exit_code(&results))
+    println!("{}", last_line(&results, &asked.cells));
+    Ok(check::exit_code(&results, &asked.cells))
 }
