@@ -801,6 +801,7 @@ fn start_from(
                 prices: defined.prices,
                 declarations: Some(defined.declarations),
                 policies: Some(defined.policies),
+                standing: defined.standing,
                 ..Given::default()
             };
             (given, Some(watching), Some(defined.rules))
@@ -3131,6 +3132,7 @@ where
         let rebuild = hub.defined(defined.world, defined.prices);
         hub.declare(defined.declarations);
         hub.define_policies(defined.policies);
+        hub.define_standing(defined.standing);
         rebuild
     })
     .await
@@ -5104,6 +5106,7 @@ mod tests {
             starting: None,
             rules: None,
             launches: None,
+            standing: Arc::default(),
         };
         (Arc::new(Mutex::new(Hub::with(parts, given))), token)
     }
@@ -5475,6 +5478,44 @@ mod tests {
         (answer.status, answer.body)
     }
 
+    /// What a scan defined puts the standing rules of the inbox of its snapshot in force in the
+    /// hub.
+    #[test]
+    fn the_standing_rules_that_a_scan_gives_are_in_force() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let (hub, _) = hub_of_cache();
+        let asks = hive_orch::inbox::rules::StandingRule {
+            name: "never-quietly".parse().expect("a name"),
+            project: None,
+            scope: hive_orch::inbox::rules::Scope::Everywhere,
+            form: hive_orch::inbox::rules::Form::Ask {
+                classes: Vec::new(),
+                patterns: Vec::new(),
+                consequences: Vec::new(),
+            },
+        };
+        let standing = Arc::new(crate::daemon::inbox::InForce::new(vec![asks], &[]));
+        runtime.block_on(take_defined(
+            &hub,
+            Defined {
+                world: hive_api::server::read::World::default(),
+                prices: Some(hive_testkit::runner::bench::prices(Timestamp::MIN)),
+                declarations: Arc::new(hive_store::ingest::attribute::NoDeclarations),
+                policies: Arc::new(crate::daemon::router::NoPolicies),
+                rules: Ok(Definitions::default()),
+                standing: Arc::clone(&standing),
+            },
+        ));
+        let held = hub
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .standing();
+        assert!(Arc::ptr_eq(&held, &standing), "the rules of the scan");
+    }
+
     /// A scan that changes the price table has the projections rebuilt from the log on the reader
     /// apart of the hub with no lock of the hub held, and then swapped in, so that no request waits
     /// for a read of the whole log. A rebuild under the lock held every request of the daemon for
@@ -5496,6 +5537,7 @@ mod tests {
                 declarations: Arc::new(hive_store::ingest::attribute::NoDeclarations),
                 policies: Arc::new(crate::daemon::router::NoPolicies),
                 rules: Ok(Definitions::default()),
+                standing: Arc::default(),
             },
         ));
         let after = handled(&hub, &token, "/v1/sessions");
@@ -11609,6 +11651,43 @@ mod tests {
             sent, 6,
             "the page at two paths and the script, each with a nonce and without"
         );
+        stop_serving(stop, &served);
+    }
+
+    /// The hub of a daemon that starts has the standing rules of the files of its home from the start
+    /// on, and not from the first scan that finds a change.
+    #[test]
+    fn a_start_puts_the_standing_rules_of_the_home_in_force() {
+        let home = TestHome::new("standing-start").expect("a home of the test");
+        std::fs::write(
+            home.folder().join("inbox.toml"),
+            "[[rule]]\nname = \"never-quietly\"\nask = { consequences = [\"deletes\"] }\n",
+        )
+        .expect("the rules of the home");
+        let at = Timestamp::from_unix_millis(1_893_456_000_000).expect("a time");
+        kept::keep_a_port_of_the_system(home.folder(), at).expect("a port is kept");
+        let started = start(
+            &Config {
+                home: home.folder().to_owned(),
+                until_stdin_ends: false,
+                detached: false,
+                dev: None,
+            },
+            Arc::new(SimulatedClock::new(at)),
+            Arc::new(SeededEntropy::new(7)),
+            Diagnostics::new().0,
+        )
+        .unwrap_or_else(|why| panic!("the daemon of the test does not start: {why}"));
+        let standing = started
+            .hub
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .standing();
+        let names: Vec<&str> = (standing.rules().iter())
+            .map(|rule| rule.name.as_str())
+            .collect();
+        assert_eq!(names, ["never-quietly"]);
+        let (stop, served) = serving(started);
         stop_serving(stop, &served);
     }
 

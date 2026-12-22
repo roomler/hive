@@ -1,35 +1,44 @@
-//! The inbox in the hub (`inbox.rs`): a request for a permission raises one item in the job of
-//! its hook, the end of its turn or of its session withdraws it in the job of the end, an item
-//! past its deadline expires on the tick at its deadline, once, also after a start again, and the
-//! setting off raises nothing and lets nothing fall due. Without a sanitizer, no byte of the words
-//! of an item reaches the store.
+//! The inbox in the hub (`inbox.rs`): a request for a permission raises one item in the job of its
+//! hook, the end of its turn or of its session withdraws it in the job of the end, an item past its
+//! deadline expires on the tick at its deadline, once, also after a start again, a standing rule
+//! takes the recommendation of an item after its wait and leaves the item in the inbox, and the
+//! setting off raises nothing, lets nothing fall due and takes nothing. Without a sanitizer, no
+//! byte of the words of an item reaches the store.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use hive_adapter::Adapter;
 use hive_claude::adapter::ClaudeCode;
+use hive_core::actor::Actor;
 use hive_core::body::BodyRef;
 use hive_core::clock::{Clock, SimulatedClock};
+use hive_core::event::needs::Answered;
+use hive_core::event::tool::ToolClass;
 use hive_core::event::{Data, Event, EventFields, EventId, Source};
-use hive_core::id::RANDOM_BYTES;
-use hive_core::needs::{NeedsYouId, NeedsYouKind, RaisedItem, RaisedItemFields};
+use hive_core::id::{ProjectId, RANDOM_BYTES, RunId};
+use hive_core::needs::{NeedsYouId, NeedsYouKind, NeedsYouOption, RaisedItem, RaisedItemFields};
+use hive_core::spine::{Project, ProjectFields};
 use hive_core::time::{Duration, Timestamp};
 use hive_store::blobs::clean::Clean;
 use hive_store::contract::{Blobs, Sanitizer};
 use serde_json::Value;
 
-use super::asked::{Launched, WITHIN, one_rule};
+use super::asked::{Launched, WHY, WITHIN, one_rule};
 use super::closer::Closer;
 use super::testing::{Hubbed, hub_with};
 use super::{Given, Hub};
 use crate::cli::hook::HARNESS_VERSION;
 use crate::daemon::harness::Role;
 use crate::daemon::inbox::refused::Settled;
-use crate::daemon::inbox::{WITHHELD, asked};
+use crate::daemon::inbox::{InForce, WITHHELD, asked};
+use crate::daemon::served::Handing;
 use crate::daemon::sources::{Process, Seen, Shown};
 use crate::daemon::stamp::STAMP;
 use crate::daemon::watch::{HARNESS_PROCESS, Processes};
+use hive_orch::inbox::item::State;
+use hive_orch::inbox::record::Inbox;
+use hive_orch::inbox::rules::{Consequence, Form, Scope, StandingRule};
 use hive_orch::inbox::source::{PERMISSION_OPTIONS, Question};
 use hive_rules::contract::Point;
 use hive_rules::list::defined::Act;
@@ -395,9 +404,20 @@ fn a_request_is_raised_once_across_later_hooks_and_a_start_again() {
 
 /// A hub with the setting on over a store that holds `texts`.
 fn hubbed_over(texts: Vec<String>) -> (Hubbed, Arc<SimulatedClock>) {
+    hubbed_later(ms(0), texts, InForce::default())
+}
+
+/// [`hubbed_over`], for a daemon that starts `later` than the others, with the standing rules
+/// `standing` in force from its start.
+fn hubbed_later(
+    later: Duration,
+    texts: Vec<String>,
+    standing: InForce,
+) -> (Hubbed, Arc<SimulatedClock>) {
     use hive_store::contract::Writer as _;
     let at = Timestamp::from_unix_millis(i64::try_from(T0).expect("a time")).expect("a time");
     let clock = Arc::new(SimulatedClock::new(at));
+    clock.advance(later);
     let moved = Arc::clone(&clock);
     let hubbed = hub_with(7, move |mut parts, token| {
         parts.adapters = vec![Arc::new(Closer::new())];
@@ -408,6 +428,7 @@ fn hubbed_over(texts: Vec<String>) -> (Hubbed, Arc<SimulatedClock>) {
             parts,
             Given {
                 token: Some(token),
+                standing: Arc::new(standing),
                 ..Given::default()
             },
         )
@@ -541,6 +562,672 @@ fn with_the_setting_off_nothing_falls_due() {
         of_kind(&hubbed, "needs_you.expired").is_empty(),
         "nor the job of a hook"
     );
+}
+
+/// A question of Hive that waits, in the run `run`, raised at the time of `clock` with three
+/// options of which the third is recommended, and with a deadline `deadline` later where given: the
+/// text of its event on the node of `hubbed`, and its id.
+fn recommending(
+    hubbed: &Hubbed,
+    clock: &SimulatedClock,
+    run: Option<RunId>,
+    deadline: Option<Duration>,
+) -> (String, NeedsYouId) {
+    recommending_as(NeedsYouKind::Question {}, hubbed, clock, run, deadline)
+}
+
+/// [`recommending`], of an item of the kind `kind`.
+fn recommending_as(
+    kind: NeedsYouKind,
+    hubbed: &Hubbed,
+    clock: &SimulatedClock,
+    run: Option<RunId>,
+    deadline: Option<Duration>,
+) -> (String, NeedsYouId) {
+    let raised_at = clock.now();
+    let item = NeedsYouId::new(raised_at, [6; RANDOM_BYTES]);
+    let words =
+        || BodyRef::try_from(format!("{WITHHELD}:{}", "cd".repeat(20))).expect("a reference");
+    let option = || NeedsYouOption {
+        text: words(),
+        then: words(),
+    };
+    let event = Event::new(EventFields {
+        id: EventId::new(raised_at, [7; RANDOM_BYTES]),
+        at: raised_at,
+        node: hubbed.hub.installation.node,
+        source: Source::Hive,
+        run,
+        agent: None,
+        session: None,
+        turn: None,
+        actor: None,
+        data: Data::NeedsYouRaised(
+            RaisedItem::new(RaisedItemFields {
+                id: item,
+                kind,
+                question: words(),
+                options: vec![option(), option(), option()],
+                recommended: Some(2),
+                deadline: deadline.and_then(|deadline| raised_at.checked_add(deadline)),
+            })
+            .expect("an item"),
+        ),
+    })
+    .expect("an event");
+    (serde_json::to_string(&event).expect("a text"), item)
+}
+
+/// The rule that takes the recommendation of a question after `minutes`, everywhere, alone in force.
+fn after_minutes(minutes: u64) -> InForce {
+    let rule = StandingRule {
+        form: Form::Recommended {
+            kinds: vec!["question".to_owned()],
+            after: ms(minutes * 60_000),
+        },
+        ..after_half_an_hour(Scope::Everywhere)
+    };
+    InForce::new(vec![rule], &[])
+}
+
+/// The rule that takes the recommendation of a question after thirty minutes, holding in `scope`.
+fn after_half_an_hour(scope: Scope) -> StandingRule {
+    StandingRule {
+        name: "questions-after-half-an-hour".parse().expect("a name"),
+        project: None,
+        scope,
+        form: Form::Recommended {
+            kinds: vec!["question".to_owned()],
+            after: ms(30 * 60_000),
+        },
+    }
+}
+
+/// Where the item `item` stands in the inbox of the hub.
+fn stands(hubbed: &Hubbed, item: NeedsYouId) -> State {
+    super::one_of::<Inbox>(&hubbed.hub.projections())
+        .entry(item)
+        .expect("the inbox holds the item")
+        .state()
+}
+
+/// Runs the tick of the inbox, which has something to write.
+fn ticks(hubbed: &mut Hubbed) {
+    let waiting = hubbed.hub.fall_due().expect("due at the tick");
+    hubbed.hub.fell_due(waiting.kept_now());
+}
+
+#[test]
+fn a_rule_takes_the_recommendation_on_the_tick_after_thirty_minutes_and_the_item_stays() {
+    let (mut hubbed, clock) = hubbed(true, None);
+    let rules = InForce::new(vec![after_half_an_hour(Scope::Everywhere)], &[]);
+    hubbed.hub.define_standing(Arc::new(rules));
+    let (text, item) = recommending(&hubbed, &clock, None, None);
+    hubbed.hub.grow(vec![text]).expect("the log grows");
+    clock.advance(ms(29 * 60_000));
+    assert!(hubbed.hub.fall_due().is_none(), "not before its wait");
+    clock.advance(ms(90_000));
+    ticks(&mut hubbed);
+    let answered = of_kind(&hubbed, "needs_you.answered");
+    assert_eq!(answered.len(), 1, "{answered:?}");
+    assert_eq!(
+        answered[0]["data"],
+        serde_json::json!({"item": item, "choice": 2, "text": null})
+    );
+    assert_eq!(
+        answered[0]["actor"],
+        serde_json::json!({
+            "kind": "rule",
+            "rule": "questions-after-half-an-hour",
+            "project": null
+        })
+    );
+    assert_eq!(
+        answered[0]["at"],
+        serde_json::to_value(clock.now()).expect("a time"),
+        "at the time of the tick that wrote it"
+    );
+    let State::Taken(given) = stands(&hubbed, item) else {
+        panic!("the item is taken, and stays in the inbox");
+    };
+    assert_eq!(given.answer.choice, Some(2));
+    // It is taken once: not on the next tick, and not in the job of a hook.
+    clock.advance(ms(60 * 60_000));
+    assert!(hubbed.hub.fall_due().is_none(), "taken once");
+    let start = r#","source":"startup""#;
+    post(&mut hubbed, 91 * 60_000, 1, "SessionStart", start);
+    assert_eq!(of_kind(&hubbed, "needs_you.answered").len(), 1);
+}
+
+#[test]
+fn the_job_of_a_hook_writes_what_a_rule_takes() {
+    let (mut hubbed, clock) = hubbed(true, None);
+    let rules = InForce::new(vec![after_half_an_hour(Scope::Everywhere)], &[]);
+    hubbed.hub.define_standing(Arc::new(rules));
+    let (text, item) = recommending(&hubbed, &clock, None, None);
+    hubbed.hub.grow(vec![text]).expect("the log grows");
+    clock.advance(ms(31 * 60_000));
+    let start = r#","source":"startup""#;
+    post(&mut hubbed, 31 * 60_000, 1, "SessionStart", start);
+    assert!(matches!(stands(&hubbed, item), State::Taken(_)));
+    assert!(
+        hubbed.hub.fall_due().is_none(),
+        "and the tick finds nothing"
+    );
+}
+
+/// The time that a hook states dates its events and decides nothing: a hook that states a time ahead
+/// has no rule take a recommendation before its wait has passed on the clock of the daemon, and no
+/// item expire before its deadline, and what a hook that states a time long gone brings about, as
+/// one out of the spool, is dated at the time at which the daemon writes it.
+#[test]
+fn the_time_that_a_hook_states_brings_nothing_forward_and_dates_no_answer_back() {
+    let start = r#","source":"startup""#;
+    let (mut hubbed, clock) = hubbed(true, None);
+    hubbed.hub.define_standing(Arc::new(after_minutes(30)));
+    let (text, item) = recommending(&hubbed, &clock, None, None);
+    let (expiring, expires, _) = with_a_deadline(&hubbed, &clock);
+    hubbed
+        .hub
+        .grow(vec![text, expiring])
+        .expect("the log grows");
+    clock.advance(ms(60_000));
+    post(&mut hubbed, 45 * 60_000, 1, "SessionStart", start);
+    assert_eq!(stands(&hubbed, item), State::Open, "29 minutes are left");
+    assert_eq!(stands(&hubbed, expires), State::Open, "9 minutes are left");
+    clock.advance(ms(5 * 60 * 60_000));
+    post(&mut hubbed, 31 * 60_000, 2, "Stop", "");
+    assert!(matches!(stands(&hubbed, expires), State::Expired { .. }));
+    let State::Taken(given) = stands(&hubbed, item) else {
+        panic!("the wait has passed");
+    };
+    assert_eq!(
+        given.answer.at,
+        clock.now(),
+        "and not at the time of the hook"
+    );
+}
+
+/// An item whose cause went away is withdrawn in the job of the hook that says so, also where the
+/// hook states a time past the deadline of the item, which has not passed on the clock of the
+/// daemon: it neither expires early nor waits on for what is gone.
+#[test]
+fn an_item_whose_cause_went_away_is_withdrawn_whatever_time_the_hook_states() {
+    let (mut hubbed, clock) = hubbed(true, None);
+    post(&mut hubbed, 0, 1, "SessionStart", r#","source":"startup""#);
+    let (text, item) = recommending(&hubbed, &clock, None, Some(ms(600_000)));
+    let started = of_kind(&hubbed, "session.started").remove(0);
+    let mut raised: Value = serde_json::from_str(&text).expect("an event");
+    for place in ["run", "agent", "session"] {
+        if let Some(of) = started.get(place) {
+            raised[place] = of.clone();
+        }
+    }
+    assert!(raised["session"].is_string(), "{started}");
+    hubbed
+        .hub
+        .grow(vec![raised.to_string()])
+        .expect("the log grows");
+    clock.advance(ms(60_000));
+    post(&mut hubbed, 45 * 60_000, 2, "Stop", "");
+    assert_eq!(stands(&hubbed, item), State::Open, "its session runs");
+    post(
+        &mut hubbed,
+        46 * 60_000,
+        3,
+        "SessionEnd",
+        r#","reason":"exit""#,
+    );
+    let ended = of_kind(&hubbed, "session.ended");
+    let withdrawn = of_kind(&hubbed, "needs_you.withdrawn");
+    assert_eq!(withdrawn.len(), 1, "{withdrawn:?}");
+    assert_eq!(withdrawn[0]["data"]["cause"], ended[0]["id"]);
+    assert!(of_kind(&hubbed, "needs_you.expired").is_empty());
+}
+
+/// An item whose raise the job of a hook wrote is dated by the hook, so the clock of the daemon
+/// says beside it when it was raised, and the wait passes from there: a hook that states a time long
+/// gone raises nothing whose wait is over. It is kept for as long as the item is open.
+#[test]
+fn an_item_that_a_hook_dates_back_waits_from_when_the_daemon_saw_it_raised() {
+    let (mut hubbed, clock) = hubbed(true, None);
+    hubbed.hub.define_standing(Arc::new(after_minutes(30)));
+    let long_gone = SimulatedClock::new(clock.now());
+    clock.advance(ms(5 * 60 * 60_000));
+    asks(&mut hubbed);
+    let raised = of_kind(&hubbed, "needs_you.raised");
+    let permission: NeedsYouId = raised[0]["data"]["id"]
+        .as_str()
+        .and_then(|id| id.parse().ok())
+        .expect("the id of the item");
+    let seen = |hubbed: &Hubbed, item| hubbed.hub.standing.saw_raised(item);
+    assert_eq!(seen(&hubbed, permission), Some(clock.now()));
+    // No hook of this build raises an item that a rule may take, so the case says that one did.
+    let (text, item) = recommending(&hubbed, &long_gone, None, None);
+    hubbed.hub.grow(vec![text]).expect("the log grows");
+    let saw = |hubbed: &Hubbed, items: &[NeedsYouId]| {
+        let followers = hubbed.hub.projections();
+        let inbox = super::one_of::<Inbox>(&followers);
+        hubbed.hub.standing.raised(items, inbox, clock.now());
+    };
+    saw(&hubbed, &[item]);
+    clock.advance(ms(30 * 60_000 - 1));
+    assert!(hubbed.hub.fall_due().is_none(), "raised five hours ago");
+    clock.advance(ms(1));
+    ticks(&mut hubbed);
+    assert!(matches!(stands(&hubbed, item), State::Taken(_)));
+    saw(&hubbed, &[]);
+    assert_eq!(seen(&hubbed, item), None, "it is open no more");
+    assert!(seen(&hubbed, permission).is_some(), "it waits still");
+}
+
+/// After a start of the daemon no rule takes what waits before the person had time to see it: its
+/// wait once more, or a quarter of an hour where that is less.
+#[test]
+fn a_start_of_the_daemon_leaves_the_person_time_before_a_rule_takes_what_waits() {
+    let (before, clock) = hubbed(true, None);
+    let (text, item) = recommending(&before, &clock, None, None);
+    let ten_days = ms(10 * 24 * 60 * 60_000);
+    for (wait, first) in [(30, 15), (24 * 60, 15), (15, 15), (5, 5), (0, 0)] {
+        let texts = vec![text.clone()];
+        let (mut hubbed, clock) = hubbed_later(ten_days, texts, after_minutes(wait));
+        if first > 0 {
+            clock.advance(ms(first * 60_000 - 1));
+            let too_soon = hubbed.hub.fall_due().is_none();
+            assert!(too_soon, "a wait of {wait}, just before {first} minutes");
+            clock.advance(ms(1));
+        }
+        ticks(&mut hubbed);
+        assert!(
+            matches!(stands(&hubbed, item), State::Taken(_)),
+            "a wait of {wait}, after {first} minutes"
+        );
+    }
+}
+
+/// Rules that a scan gives take nothing that waited before the person had time to see it either. The
+/// same rules given again, as by a scan that changed another file, begin no new time, and rules that
+/// differ in anything do.
+#[test]
+fn rules_that_come_into_force_leave_the_person_time_as_well() {
+    let (mut hubbed, clock) = hubbed(true, None);
+    let (text, item) = recommending(&hubbed, &clock, None, None);
+    hubbed.hub.grow(vec![text]).expect("the log grows");
+    clock.advance(ms(5 * 60 * 60_000));
+    hubbed.hub.define_standing(Arc::new(after_minutes(30)));
+    assert!(hubbed.hub.fall_due().is_none(), "five hours old");
+    clock.advance(ms(14 * 60_000));
+    hubbed.hub.define_standing(Arc::new(after_minutes(20)));
+    clock.advance(ms(14 * 60_000));
+    assert!(hubbed.hub.fall_due().is_none(), "the wait changed");
+    hubbed.hub.define_standing(Arc::new(after_minutes(20)));
+    clock.advance(ms(60_000));
+    ticks(&mut hubbed);
+    assert!(matches!(stands(&hubbed, item), State::Taken(_)));
+}
+
+/// The launch by Hive of the session in which `event` stands, so that an answer reaches it.
+fn launch_of(event: &Value, hubbed: &Hubbed, clock: &SimulatedClock) -> String {
+    use hive_core::event::session::Launched;
+    let launched = Event::new(EventFields {
+        id: EventId::new(clock.now(), [9; RANDOM_BYTES]),
+        at: clock.now(),
+        node: hubbed.hub.installation.node,
+        source: Source::Hive,
+        run: serde_json::from_value(event["run"].clone()).expect("a run"),
+        agent: serde_json::from_value(event["agent"].clone()).expect("an agent"),
+        session: serde_json::from_value(event["session"].clone()).expect("a session"),
+        turn: None,
+        actor: None,
+        data: Data::SessionLaunched(Launched {
+            rotation: None,
+            carry: None,
+            continues: None,
+        }),
+    })
+    .expect("an event");
+    serde_json::to_string(&launched).expect("a text")
+}
+
+/// The answer of a rule stands where the item stands, and names the project whose file declares the
+/// rule.
+#[test]
+fn the_answer_of_a_rule_is_at_the_place_of_its_item_and_by_the_rule_of_its_project() {
+    let (mut hubbed, clock) = hubbed(true, None);
+    let mut rule = after_half_an_hour(Scope::Everywhere);
+    let shop = ProjectId::new(clock.now(), [8; RANDOM_BYTES]);
+    rule.project = Some(shop);
+    let rules = InForce::new(vec![rule], &[]);
+    hubbed.hub.define_standing(Arc::new(rules));
+    post(&mut hubbed, 0, 1, "SessionStart", r#","source":"startup""#);
+    post(&mut hubbed, 1, 2, "UserPromptSubmit", r#","prompt":"Go.""#);
+    let turn = of_kind(&hubbed, "turn.started").pop().expect("a turn");
+    // The session is one that Hive launched, so an answer reaches it.
+    let (text, _) = recommending(&hubbed, &clock, None, None);
+    let mut asked: Value = serde_json::from_str(&text).expect("an event reads");
+    let launched = launch_of(&turn, &hubbed, &clock);
+    let place = ["run", "agent", "session", "turn"];
+    for id in place {
+        asked[id] = turn[id].clone();
+    }
+    hubbed
+        .hub
+        .grow(vec![launched, asked.to_string()])
+        .expect("the log grows");
+    clock.advance(ms(31 * 60_000));
+    ticks(&mut hubbed);
+    let answered = of_kind(&hubbed, "needs_you.answered");
+    assert_eq!(answered.len(), 1, "{answered:?}");
+    for id in place {
+        assert!(turn[id].is_string(), "the turn has its {id}");
+        assert_eq!(answered[0][id], turn[id], "{id}");
+    }
+    assert_eq!(answered[0]["actor"]["project"], serde_json::json!(shop));
+}
+
+/// An item of a run that the tree does not hold, as one whose run was folded, is left to the person,
+/// also by a rule that holds everywhere: its project is not known, and a rule of it may ask.
+#[test]
+fn no_rule_takes_an_item_of_a_run_whose_project_is_not_known() {
+    let (mut hubbed, clock) = hubbed(true, None);
+    hubbed.hub.define_standing(Arc::new(after_minutes(30)));
+    let run = RunId::new(clock.now(), [8; RANDOM_BYTES]);
+    let (text, item) = recommending(&hubbed, &clock, Some(run), None);
+    hubbed.hub.grow(vec![text]).expect("the log grows");
+    clock.advance(ms(24 * 60 * 60_000));
+    assert!(hubbed.hub.fall_due().is_none(), "the tick");
+    post(&mut hubbed, 0, 1, "SessionStart", r#","source":"startup""#);
+    assert_eq!(stands(&hubbed, item), State::Open, "the job of a hook");
+}
+
+/// The job of the tick asks the writer's own copy of the inbox, and not the projections: an answer
+/// that the person gave just before, which the projections do not hold yet, stands, and no rule
+/// answers after it.
+#[test]
+fn no_rule_answers_after_the_person_whose_answer_the_projections_do_not_hold_yet() {
+    use hive_store::contract::Writer as _;
+    let (mut hubbed, clock) = hubbed(true, None);
+    let rules = InForce::new(vec![after_half_an_hour(Scope::Everywhere)], &[]);
+    hubbed.hub.define_standing(Arc::new(rules));
+    let (text, item) = recommending(&hubbed, &clock, None, None);
+    hubbed.hub.grow(vec![text]).expect("the log grows");
+    // The job of a hook reads the item into the writer's own copy.
+    let start = r#","source":"startup""#;
+    post(&mut hubbed, 0, 1, "SessionStart", start);
+    clock.advance(ms(31 * 60_000));
+    let answer = Event::new(EventFields {
+        id: EventId::new(clock.now(), [40; RANDOM_BYTES]),
+        at: clock.now(),
+        node: hubbed.hub.installation.node,
+        source: Source::Hive,
+        run: None,
+        agent: None,
+        session: None,
+        turn: None,
+        actor: Some(Actor::Person {
+            person: hubbed.hub.installation.person,
+        }),
+        data: Data::NeedsYouAnswered(Answered {
+            item,
+            choice: Some(0),
+            text: None,
+        }),
+    })
+    .expect("an event");
+    let answer = serde_json::to_string(&answer).expect("a text");
+    hubbed
+        .hub
+        .on_the_writer(move |writer| writer.append(vec![answer]).map(|_| ()))
+        .expect("the writer takes the answer");
+    assert_eq!(
+        stands(&hubbed, item),
+        State::Open,
+        "the projections do not hold the answer yet"
+    );
+    ticks(&mut hubbed);
+    let answered = of_kind(&hubbed, "needs_you.answered");
+    assert_eq!(answered.len(), 1, "{answered:?}");
+    assert_eq!(answered[0]["actor"]["kind"], "person");
+    let State::Answered(given) = stands(&hubbed, item) else {
+        panic!("the person's answer closed the item");
+    };
+    assert_eq!(given.answer.choice, Some(0));
+}
+
+#[test]
+fn an_item_whose_deadline_passed_expires_and_no_rule_takes_it() {
+    let (mut hubbed, clock) = hubbed(true, None);
+    let rules = InForce::new(vec![after_half_an_hour(Scope::Everywhere)], &[]);
+    hubbed.hub.define_standing(Arc::new(rules));
+    // The machine slept past the time of the take and the deadline after it.
+    let (text, item) = recommending(&hubbed, &clock, None, Some(ms(40 * 60_000)));
+    hubbed.hub.grow(vec![text]).expect("the log grows");
+    clock.advance(ms(50 * 60_000));
+    ticks(&mut hubbed);
+    assert!(matches!(stands(&hubbed, item), State::Expired { .. }));
+    assert!(of_kind(&hubbed, "needs_you.answered").is_empty());
+}
+
+#[test]
+fn a_rule_holds_in_its_projects_and_below_them_by_the_project_of_the_run() {
+    let (mut hubbed, clock) = hubbed(true, None);
+    let start = r#","source":"startup""#;
+    post(&mut hubbed, 0, 1, "SessionStart", start);
+    let (run, project) = {
+        let followers = hubbed.hub.projections();
+        let runs = super::tree_of(&followers).runs();
+        (runs[0].id, runs[0].project)
+    };
+    let above = ProjectId::new(clock.now(), [8; RANDOM_BYTES]);
+    let beside = ProjectId::new(clock.now(), [9; RANDOM_BYTES]);
+    let named = |id, name: &str, parent| {
+        Project::new(ProjectFields {
+            id,
+            name: name.parse().expect("a name"),
+            parent,
+            sealed: false,
+        })
+        .expect("a project")
+    };
+    let tree = [
+        named(above, "clients", None),
+        named(beside, "media", None),
+        named(project, "shop", Some(above)),
+    ];
+    let (text, item) = recommending(&hubbed, &clock, Some(run), None);
+    hubbed.hub.grow(vec![text]).expect("the log grows");
+    let holding = |scope| Arc::new(InForce::new(vec![after_half_an_hour(scope)], &tree));
+    hubbed
+        .hub
+        .define_standing(holding(Scope::Projects(vec![beside])));
+    clock.advance(ms(31 * 60_000));
+    assert!(
+        hubbed.hub.fall_due().is_none(),
+        "a rule of another project does not take it"
+    );
+    hubbed
+        .hub
+        .define_standing(holding(Scope::Projects(vec![above])));
+    clock.advance(ms(15 * 60_000));
+    ticks(&mut hubbed);
+    assert!(
+        matches!(stands(&hubbed, item), State::Taken(_)),
+        "a rule of the project above it takes it"
+    );
+}
+
+/// The rules that would answer every permission: one that says yes to every class with every
+/// consequence, and one that takes its recommendation at once.
+fn for_every_permission() -> [Form; 2] {
+    let yes = Form::Yes {
+        classes: vec![ToolClass::Read, ToolClass::Write, ToolClass::Execute],
+        patterns: Vec::new(),
+        also: vec![
+            Consequence::Publishes,
+            Consequence::Merges,
+            Consequence::Deletes,
+        ],
+    };
+    let recommended = Form::Recommended {
+        kinds: vec!["permission".to_owned()],
+        after: ms(0),
+    };
+    [yes, recommended]
+}
+
+/// A definition file lies where a session can write it, so a rule in it grants nothing by itself. No
+/// rule answers a permission: not one that says yes to every call of every class with every
+/// consequence, and not one that would take a recommendation of a permission at once. The item is
+/// one that no agent asked, so an answer to it has a way. Two things hold the rules back, and each is
+/// enough: they are given no call, and the daemon takes only what a rule with a wait gives. The case
+/// fails where both are gone.
+#[test]
+fn no_rule_answers_a_permission_whatever_it_says() {
+    for form in for_every_permission() {
+        let (mut hubbed, clock) = hubbed(true, None);
+        let rule = StandingRule {
+            form: form.clone(),
+            ..after_half_an_hour(Scope::Everywhere)
+        };
+        let rules = InForce::new(vec![rule], &[]);
+        hubbed.hub.define_standing(Arc::new(rules));
+        let kind = NeedsYouKind::Permission {
+            request: EventId::new(clock.now(), [8; RANDOM_BYTES]),
+        };
+        let (text, item) = recommending_as(kind, &hubbed, &clock, None, None);
+        hubbed.hub.grow(vec![text]).expect("the log grows");
+        clock.advance(ms(31 * 60_000));
+        assert!(hubbed.hub.fall_due().is_none(), "the tick: {form:?}");
+        let start = r#","source":"startup""#;
+        post(&mut hubbed, 31 * 60_000, 1, "SessionStart", start);
+        assert_eq!(stands(&hubbed, item), State::Open, "a hook: {form:?}");
+        assert!(of_kind(&hubbed, "needs_you.answered").is_empty());
+    }
+}
+
+/// The interceptor decides on a request in the job of its hook, and no standing rule answers it, in
+/// that job, in a later one or on the tick, whatever it says: one that the interceptor refused has
+/// its answer and raises no item, and the item of one that it holds stays the person's. The session
+/// is one that Hive launched, so an answer would reach it.
+#[test]
+fn no_standing_rule_answers_a_request_that_the_interceptor_refused_or_holds() {
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    let reason = || WHY.to_owned();
+    let deny = Act::Deny { reason: reason() };
+    let hold = Act::Hold { reason: reason() };
+    for (form, act, by, items) in for_every_permission().into_iter().flat_map(|form| {
+        [
+            (form.clone(), deny.clone(), "deny", 0),
+            (form, hold.clone(), "hold", 1),
+        ]
+    }) {
+        let home = Home::new("inboxed-refused").expect("a home of the test");
+        let at = Point::PermissionRequested;
+        let (mut hubbed, clock) = hubbed_of(Arc::new(ClaudeCode::observing()), true, None);
+        hubbed
+            .hub
+            .ruled_by(one_rule(&home, "no-bash", at, Some("Bash"), act), WITHIN);
+        hubbed.hub.launched_by(Launched::with("s1", tested));
+        let rule = StandingRule {
+            form: form.clone(),
+            ..after_half_an_hour(Scope::Everywhere)
+        };
+        hubbed
+            .hub
+            .define_standing(Arc::new(InForce::new(vec![rule], &[])));
+        clock.advance(ms(60 * 60_000));
+        post(&mut hubbed, 0, 1, "SessionStart", r#","source":"startup""#);
+        let started = of_kind(&hubbed, "session.started")
+            .pop()
+            .expect("a session");
+        let launched = launch_of(&started, &hubbed, &clock);
+        hubbed.hub.grow(vec![launched]).expect("the log grows");
+        let call = r#","tool_name":"Bash","tool_use_id":"toolu_01","tool_input":{}"#;
+        post(&mut hubbed, 10, 2, "PreToolUse", call);
+        let token = hubbed.token.clone();
+        let stamp = format!("{}.{}", T0 + 60 * 60_000, "04".repeat(16));
+        let input = r#"{"hook_event_name":"PermissionRequest","session_id":"s1","prompt_id":"p1","cwd":"/work/shop","tool_name":"Bash","tool_input":{"command":"just test"}}"#;
+        let answer = hubbed.ask(
+            "POST",
+            "/hooks/claude-code",
+            &token,
+            &[(STAMP, &stamp), (HARNESS_VERSION, tested)],
+            input.as_bytes(),
+        );
+        let said = String::from_utf8_lossy(&answer.body).into_owned();
+        assert_eq!(answer.status, 200, "{answer:?}");
+        assert_eq!(said.contains(WHY), by == "deny", "{answer:?}");
+        let decided = of_kind(&hubbed, "rule.decided");
+        assert_eq!(decided.len(), 1, "{decided:?}");
+        let said = &decided[0]["data"];
+        assert_eq!(
+            (&said["asked"], &said["done"]),
+            (&by.into(), &"applied".into())
+        );
+        clock.advance(ms(31 * 60_000));
+        assert!(hubbed.hub.fall_due().is_none(), "the tick: {by} {form:?}");
+        post(
+            &mut hubbed,
+            91 * 60_000,
+            5,
+            "PreToolUse",
+            r#","tool_name":"Read","tool_use_id":"toolu_09","tool_input":{}"#,
+        );
+        assert_eq!(
+            [
+                of_kind(&hubbed, "needs_you.raised").len(),
+                of_kind(&hubbed, "needs_you.answered").len(),
+            ],
+            [items, 0],
+            "{by} {form:?}"
+        );
+    }
+}
+
+#[test]
+fn with_the_setting_off_no_rule_takes_anything() {
+    let (mut hubbed, clock) = hubbed(false, None);
+    let rules = InForce::new(vec![after_half_an_hour(Scope::Everywhere)], &[]);
+    hubbed.hub.define_standing(Arc::new(rules));
+    let (text, item) = recommending(&hubbed, &clock, None, None);
+    hubbed.hub.grow(vec![text]).expect("the log grows");
+    clock.advance(ms(31 * 60_000));
+    assert!(hubbed.hub.fall_due().is_none(), "the tick writes nothing");
+    let start = r#","source":"startup""#;
+    post(&mut hubbed, 31 * 60_000, 1, "SessionStart", start);
+    assert_eq!(stands(&hubbed, item), State::Open);
+}
+
+/// An input that a part hands, as the stream of a launched session is handed, raises its item in
+/// the job that records the request.
+#[test]
+fn a_request_in_an_input_that_a_part_hands_raises_its_item_in_the_same_job() {
+    for on in [true, false] {
+        let (mut hubbed, _) = hubbed(on, None);
+        post(&mut hubbed, 0, 1, "SessionStart", r#","source":"startup""#);
+        let input = r#"{"hook_event_name":"PermissionRequest","session_id":"s1","prompt_id":"p1","cwd":"/work/shop","tool_name":"Bash","tool_input":{}}"#;
+        let (waiting, _) = hubbed
+            .hub
+            .hand(Handing {
+                harness: "claude-code".to_owned(),
+                source: Source::Hook,
+                bytes: input.as_bytes().to_vec(),
+                resume: None,
+                adding: Box::new(|_| Ok(Vec::new())),
+            })
+            .expect("the input is taken");
+        hubbed
+            .hub
+            .written(waiting.kept_now())
+            .expect("the input is kept");
+        let requested = of_kind(&hubbed, "permission.requested");
+        assert_eq!(requested.len(), 1, "steer {on}");
+        let raised = of_kind(&hubbed, "needs_you.raised");
+        assert_eq!(raised.len(), usize::from(on), "steer {on}: {raised:?}");
+        if on {
+            assert_eq!(raised[0]["data"]["kind"]["request"], requested[0]["id"]);
+        }
+    }
 }
 
 /// The processes of a case: the harness of the process runs until the case says it is gone.

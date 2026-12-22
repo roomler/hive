@@ -3,6 +3,44 @@
 //! daemon acts: after the events of a job, the job asks the writer's own copy of the inbox what to
 //! raise and what falls due, and writes it in the same job (`hub.rs`, the function `inboxed`).
 //!
+//! # The standing rules
+//!
+//! The registry gives the rules in force with each snapshot ([`InForce`]): at the start of the
+//! daemon, and again after each scan that changed a definition file. A rule that takes the
+//! recommendation of an item after a wait answers it in the first job after that wait that reads
+//! the inbox, at the latest on the tick ([`rule_takes`]). The answer is the event
+//! `needs_you.answered` by the rule, at the time at which the daemon writes it, and the item stays in
+//! the inbox until the person overturns it or closes it.
+//!
+//! **The wait is the daemon's to measure** ([`Standing`]). A hook states the time at which it was
+//! fired, and any process with the token can send one, so that time dates the events of the hook
+//! and decides nothing here: whether a deadline passed and whether a wait is over is asked of the
+//! clock of the daemon, on the tick and in the job of a hook alike. (An item whose cause went away
+//! is withdrawn as soon as the log says so, whatever the time of the event.) The raise of an item
+//! in the job of a hook is dated by the hook too, so the daemon also keeps when its own clock saw
+//! it raised, and the wait passes from the later of the two. A hook that states a time ahead, or
+//! one long gone, brings no take forward.
+//!
+//! **The person sees an item before a rule takes it.** After a start of the daemon, and after a scan
+//! gave other rules than those that stood, no rule takes anything before its wait has passed once
+//! more, or [`SEEN_FIRST`] where that is less. What gathered while the daemon was off, and what
+//! waited when a rule came into force, is then in the inbox for that long first. What the daemon saw
+//! of a raise is kept in memory, so after a start this is all that holds for an item that a hook had
+//! dated back.
+//!
+//! An item of a run that the tree of the projections does not hold is left to the person, as its
+//! project is not known, and a rule of that project may ask about it. That is an item whose run was
+//! folded (`hub/fold.rs`) as well.
+//!
+//! **No rule of a file answers until the person confirmed it.** A definition file lies where a
+//! session can write it, so a session could write the rule that grants what it asks, or that takes
+//! the recommendation of its own question. No build asks for the confirmation yet, so of the rules
+//! of the files only those that always ask are in force ([`InForce::unconfirmed`]). Beside that, no
+//! rule answers a permission: the inbox gives the rules no call, and a rule answers no permission
+//! whose call it is not given (`hive_orch::inbox::due::take_of`).
+//!
+//! # The switch
+//!
 //! It is off until phase 2: the installation's setting steer, which the door holds
 //! ([`Door::steer`]) and which no daemon of this build turns on. While it is off, nothing is raised
 //! and nothing falls due. The projection follows the log all the same, as it decides nothing.
@@ -29,21 +67,28 @@
 //! [`Door::steer`]: hive_api::contract::door::Door::steer
 //! [`Given::sanitizer`]: super::hub::Given::sanitizer
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use hive_core::actor::Actor;
 use hive_core::body::BodyRef;
 use hive_core::clock::{Clock, Entropy, NoEntropy, draw};
-use hive_core::event::needs::{Expired, Withdrawn};
+use hive_core::event::needs::{Answered, Expired, Withdrawn};
 use hive_core::event::{Data, Event, EventError, EventFields, EventId, Source};
-use hive_core::id::NodeId;
+use hive_core::id::{NodeId, ProjectId, RunId};
 use hive_core::needs::{
     NeedsError, NeedsYouId, NeedsYouKind, NeedsYouOption, RaisedItem, RaisedItemFields,
 };
-use hive_core::time::Timestamp;
-use hive_orch::inbox::due::{Due, cause, due};
+use hive_core::spine::Project;
+use hive_core::time::{Duration, Timestamp};
+use hive_orch::inbox::due::{Due, Projects, Take, cause, due, takes};
+use hive_orch::inbox::item::State;
 use hive_orch::inbox::record::Inbox;
+use hive_orch::inbox::rules::{Form, StandingRule};
 use hive_orch::inbox::source::{Id, Question, Raise, permissions};
 use hive_store::contract::{BlobError, Blobs, Passed, Sanitizer};
+use hive_store::projections::tree::Tree;
 
 pub mod refused;
 
@@ -122,6 +167,175 @@ pub fn withheld(entropy: &dyn Entropy) -> Result<BodyRef, Unwritten> {
         .unwrap_or_else(|_| unreachable!("a withheld reference is a reference")))
 }
 
+/// The standing rules in force, with the project tree by which their projects hold, as one snapshot
+/// of the registry gives both.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct InForce {
+    rules: Vec<StandingRule>,
+    /// The project above each project that has one.
+    above: BTreeMap<ProjectId, ProjectId>,
+}
+
+impl InForce {
+    /// The rules `rules` over the project tree `projects`.
+    pub fn new(rules: Vec<StandingRule>, projects: &[Project]) -> Self {
+        let above = projects
+            .iter()
+            .filter_map(|project| Some((project.id, project.parent?)))
+            .collect();
+        Self { rules, above }
+    }
+
+    /// What of the rules `rules` of the definition files holds over the project tree `projects`
+    /// while the person confirmed none of them: those that always ask, and none that answers, by a
+    /// yes or by taking a recommendation. It is the one place that holds them back.
+    pub fn unconfirmed(mut rules: Vec<StandingRule>, projects: &[Project]) -> Self {
+        rules.retain(|rule| !answers(rule));
+        Self::new(rules, projects)
+    }
+
+    /// The rules.
+    pub fn rules(&self) -> &[StandingRule] {
+        &self.rules
+    }
+
+    /// The wait of the rule that takes `take`: the longest, where several have its name.
+    fn wait(&self, take: &Take) -> Option<Duration> {
+        self.rules
+            .iter()
+            .filter(|rule| rule.name == take.rule && rule.project == take.project)
+            .filter_map(|rule| match rule.form {
+                Form::Recommended { after, .. } => Some(after),
+                Form::Yes { .. } | Form::Ask { .. } => None,
+            })
+            .max()
+    }
+
+    /// The projects of the runs of `tree`, as the rules ask them.
+    pub fn over<'a>(&'a self, tree: &'a Tree) -> Filed<'a> {
+        Filed {
+            above: &self.above,
+            tree,
+        }
+    }
+}
+
+/// Whether `rule` answers for the person, by a yes or by taking a recommendation, and so waits for
+/// the person's confirmation.
+pub fn answers(rule: &StandingRule) -> bool {
+    match rule.form {
+        Form::Yes { .. } | Form::Recommended { .. } => true,
+        Form::Ask { .. } => false,
+    }
+}
+
+/// For how long after a start of the daemon, and after its standing rules changed, no rule takes a
+/// recommendation, or for the wait of the rule where that is less: 15 minutes, in milliseconds.
+pub const SEEN_FIRST: u64 = 15 * 60_000;
+
+/// The standing rules as the hub holds them: those in force, and what the clock of the daemon says
+/// of when they may take a recommendation (the module doc, The standing rules). A clone holds the
+/// rules that stood when it was made, and shares what is learned of the raises.
+#[derive(Clone, Debug)]
+pub struct Standing {
+    rules: Arc<InForce>,
+    /// When the daemon started, or when a scan gave these rules, by the clock of the daemon.
+    since: Timestamp,
+    /// When the clock of the daemon saw each item raised whose raise the job of a hook wrote, for
+    /// as long as the item is open.
+    raised: Arc<Mutex<BTreeMap<NeedsYouId, Timestamp>>>,
+}
+
+impl Standing {
+    /// The rules `rules` of a daemon that starts at `now`.
+    pub fn new(rules: Arc<InForce>, now: Timestamp) -> Self {
+        Self {
+            rules,
+            since: now,
+            raised: Arc::default(),
+        }
+    }
+
+    /// The rules in force from `now` on. Rules that say what those before said, over the same
+    /// project tree, came into force when those did.
+    pub fn define(&mut self, rules: Arc<InForce>, now: Timestamp) {
+        if *rules != *self.rules {
+            (self.rules, self.since) = (rules, now);
+        }
+    }
+
+    /// The rules in force.
+    pub fn rules(&self) -> &Arc<InForce> {
+        &self.rules
+    }
+
+    /// What the clock of the daemon saw raised.
+    fn saw(&self) -> MutexGuard<'_, BTreeMap<NeedsYouId, Timestamp>> {
+        self.raised.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// When the clock of the daemon saw `item` raised, where a job of a hook raised it.
+    #[cfg(test)]
+    pub(crate) fn saw_raised(&self, item: NeedsYouId) -> Option<Timestamp> {
+        self.saw().get(&item).copied()
+    }
+
+    /// Keeps that the clock of the daemon saw each of `items` raised at `now`, and forgets each
+    /// item that is open no more in `inbox`, which holds them.
+    pub fn raised(&self, items: &[NeedsYouId], inbox: &Inbox, now: Timestamp) {
+        let mut raised = self.saw();
+        raised.extend(items.iter().map(|item| (*item, now)));
+        raised.retain(|item, _| {
+            let entry = inbox.entry(*item);
+            entry.is_some_and(|entry| entry.state() == State::Open)
+        });
+    }
+
+    /// What the rules take at `now` by the clock of the daemon, of the items of `inbox`, whose runs
+    /// `tree` files.
+    pub fn takes(&self, inbox: &Inbox, tree: &Tree, now: Timestamp) -> Vec<Take> {
+        let rules = &self.rules.rules;
+        let recommend = |rule: &StandingRule| matches!(rule.form, Form::Recommended { .. });
+        if !rules.iter().any(recommend) {
+            return Vec::new();
+        }
+        let mut taken = takes(inbox, rules, &self.rules.over(tree), now);
+        let raised = self.saw();
+        taken.retain(|take| {
+            let Some(wait) = self.rules.wait(take) else {
+                return false;
+            };
+            let first = Duration::from_millis(SEEN_FIRST).map_or(wait, |first| wait.min(first));
+            let passed = |from: Timestamp, wait| from.checked_add(wait).is_some_and(|at| at <= now);
+            passed(self.since, first) && raised.get(&take.item).is_none_or(|at| passed(*at, wait))
+        });
+        taken
+    }
+}
+
+/// The projects of a run: that of its start as the tree files it, and those above it in the
+/// project tree of the registry. A run that the tree does not hold has none that is known.
+pub struct Filed<'a> {
+    above: &'a BTreeMap<ProjectId, ProjectId>,
+    tree: &'a Tree,
+}
+
+impl Projects for Filed<'_> {
+    fn of(&self, run: RunId) -> Option<Vec<ProjectId>> {
+        let mut projects = Vec::new();
+        let mut next = Some(self.tree.run(run)?.project);
+        while let Some(project) = next {
+            // The registry gives a tree with no loop, and one that it gave would end here.
+            if projects.contains(&project) {
+                break;
+            }
+            projects.push(project);
+            next = self.above.get(&project).copied();
+        }
+        Some(projects)
+    }
+}
+
 /// What a job of the writer is given to write for the inbox: the node of the home, the clock and
 /// the entropy of the job, and the sanitizer of the hub.
 #[derive(Clone, Copy)]
@@ -193,25 +407,34 @@ fn raised(raise: Raise, blobs: &mut dyn Blobs, around: &Around<'_>) -> Result<Ev
         around,
         around.clock.now(),
         (raise.run, raise.agent, raise.session, raise.turn),
+        None,
         Data::NeedsYouRaised(item),
     )
 }
 
-/// The events of what falls due at `now`: the expiry of an item at its deadline, and the
-/// withdrawal of an item at the time of the event that took its cause away, in the order of the
-/// numbers of the items.
+/// The events of what falls due at `now` by the clock of the daemon: the expiry of an item at its
+/// deadline, and the withdrawal of an item at the time of the event that took its cause away, in
+/// the order of the numbers of the items. A withdrawal is no wait: the event is in the log, so it
+/// counts at once, also where the hook of the job of `around` states a time ahead of the clock of
+/// the daemon, and also where that time is past a deadline that has not passed.
 pub fn falls_due(
     inbox: &Inbox,
     now: Timestamp,
     around: &Around<'_>,
 ) -> Result<Vec<Event>, Unwritten> {
     let mut events = Vec::new();
-    for thing in due(inbox, now) {
+    for thing in due(inbox, now.max(around.clock.now())) {
         let item = match thing {
             Due::Expire { item } | Due::Withdraw { item, .. } => item,
         };
         let Some(entry) = inbox.entry(item) else {
             continue;
+        };
+        let ahead = entry.raised.deadline.is_some_and(|deadline| deadline > now);
+        let thing = match (thing, cause(inbox, &entry)) {
+            (Due::Expire { item }, Some((_, cause))) if ahead => Due::Withdraw { item, cause },
+            (Due::Expire { .. }, None) if ahead => continue,
+            (thing, _) => thing,
         };
         let place = (entry.run, entry.agent, entry.session, entry.turn);
         let (at, data) = match thing {
@@ -224,7 +447,40 @@ pub fn falls_due(
                 Data::NeedsYouWithdrawn(Withdrawn { item, cause: by }),
             ),
         };
-        events.push(event(around, at, place, data)?);
+        events.push(event(around, at, place, None, data)?);
+    }
+    Ok(events)
+}
+
+/// The events of what the standing rules take at `now` by the clock of the daemon: each the answer
+/// of its rule to the item, at `now`, with the recommended option and no words, in the order of the
+/// numbers of the items. What falls due at `now` ([`falls_due`]) is written before, as an item
+/// whose deadline passed expires and is not taken.
+pub fn rule_takes(
+    inbox: &Inbox,
+    (standing, tree): (&Standing, &Tree),
+    now: Timestamp,
+    around: &Around<'_>,
+) -> Result<Vec<Event>, Unwritten> {
+    let mut events = Vec::new();
+    for take in standing.takes(inbox, tree, now) {
+        let Some(entry) = inbox.entry(take.item) else {
+            continue;
+        };
+        events.push(event(
+            around,
+            now,
+            (entry.run, entry.agent, entry.session, entry.turn),
+            Some(Actor::Rule {
+                rule: take.rule,
+                project: take.project,
+            }),
+            Data::NeedsYouAnswered(Answered {
+                item: take.item,
+                choice: Some(take.choice),
+                text: None,
+            }),
+        )?);
     }
     Ok(events)
 }
@@ -234,7 +490,7 @@ fn made(around: &Around<'_>) -> Result<hive_core::clock::Draw, Unwritten> {
     draw(around.clock, around.entropy).map_err(Unwritten::NoEntropy)
 }
 
-/// An event of Hive at a time and a place of the tree, with a made id and no actor.
+/// An event of Hive at a time and a place of the tree, with a made id, by `actor` where one acts.
 fn event(
     around: &Around<'_>,
     at: Timestamp,
@@ -244,6 +500,7 @@ fn event(
         Option<hive_core::id::SessionId>,
         Option<hive_core::id::TurnId>,
     ),
+    actor: Option<Actor>,
     data: Data,
 ) -> Result<Event, Unwritten> {
     Event::new(EventFields {
@@ -255,7 +512,7 @@ fn event(
         agent,
         session,
         turn,
-        actor: None,
+        actor,
         data,
     })
     .map_err(Unwritten::Event)
