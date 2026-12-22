@@ -360,10 +360,7 @@ impl Log {
                 workspace: None,
             },
         };
-        let decided = placement::Decided {
-            placement: chosen,
-            level: Level::Enforce,
-        };
+        let decided = placement::Decided::by_the_router(chosen, Level::Enforce);
         let tree = (Some(ids.run), Some(ids.agent), Some(ids.session));
         self.push(second, tree, None, decided.into());
     }
