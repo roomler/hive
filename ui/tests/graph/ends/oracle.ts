@@ -231,7 +231,6 @@ export async function graph(server: Pick<Server, "ask">, run: string, folded: Re
         ...(role === null ? [] : [role.kind === "role" ? role.role : role.name]),
         ...(depth > INDENTED_MOST ? [`level ${depth}`] : []),
         ...(agent.agent.parent != null && parent === null ? ["started by an agent that is not in this answer"] : []),
-        own ? "own session" : "in-session",
         ...place,
         ...generation,
         ...cache,
@@ -239,6 +238,7 @@ export async function graph(server: Pick<Server, "ask">, run: string, folded: Re
         ...strip(id),
         said.words,
         ...tasks(agent.tasks),
+        ...(own ? ["own session"] : []),
         span(agent.time.total),
         `model ${span(agent.time.model)}`,
         `tools ${span(agent.time.tools)}`,
@@ -342,7 +342,7 @@ export interface Bar {
 export const BARS = `[...document.querySelectorAll(".inside-card .timeline .track .bar")].map((bar) => ({
   generation: bar.textContent.trim(),
   rotated: bar.classList.contains("rotated"),
-  live: bar.classList.contains("live"),
+  live: bar.classList.contains("bar-live"),
 }))`;
 
 /** What the open card of `agent` shows of its sessions. */

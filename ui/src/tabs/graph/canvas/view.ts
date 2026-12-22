@@ -93,3 +93,11 @@ export function keep(view: View, before: Drawing, after: Drawing, anchor: string
   const onScreen = was.y * view.zoom - view.top;
   return { zoom, top: Math.max(0, is.y * zoom - onScreen) };
 }
+
+/** The scroll to keep the next anchor by, where the canvas was asked to scroll to `asked` and says
+ * `says`: what was asked, where the two are less than a pixel apart, since an engine may round a
+ * scroll to a whole pixel, and a rounded scroll read back would move the anchor a little further
+ * with each new drawing; else what the canvas says, where the person scrolled it or it ends before. */
+export function scrolled(asked: number, says: number): number {
+  return Math.abs(says - asked) < 1 ? asked : says;
+}

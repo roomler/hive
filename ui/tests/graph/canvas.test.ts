@@ -57,7 +57,7 @@ test("each card stands at its box, and the open card is selected", async () => {
   const drawn = cards(html);
   assert.deepEqual(
     drawn.map((card) => card.style),
-    ["left:16px;top:16px;width:992px;height:152px;", "left:40px;top:184px;width:264px;height:216px;", "left:64px;top:416px;width:264px;height:216px;"],
+    ["left:16px;top:16px;width:992px;height:152px;", "left:40px;top:184px;width:264px;height:234px;", "left:64px;top:434px;width:264px;height:234px;"],
   );
   assert.deepEqual(
     drawn.map((card) => card["aria-selected"]),
@@ -70,7 +70,7 @@ test("the lines stand in one SVG that no reader hears, and only a card with chil
   const loaded = await loadRun(answering(made()).api, "r1", null, [], null, null, all(), () => 0);
   const html = await renderer.render(VIEW, { kinds: [], loaded, zone: "UTC", card: null });
   assert.equal([...html.matchAll(/<svg /g)].length, 1);
-  assert.match(html, /<svg class="lines" width="1024" height="648" aria-hidden="true"/);
+  assert.match(html, /<svg class="lines" width="1024" height="684" aria-hidden="true"/);
   assert.equal([...html.matchAll(/<polyline /g)].length, 2, "one line under the run and one under a1");
   assert.equal([...html.matchAll(/>Fold<\/button>/g)].length, 1, "a1 alone has a child");
   assert.deepEqual(
@@ -90,7 +90,7 @@ test("the zooms are buttons, and the zoom of the drawing is said", async () => {
   const html = await renderer.render(VIEW, { kinds: [], loaded, zone: "UTC", card: null });
   assert.match(html, /<div class="zooms" role="group" aria-label="Zoom"/);
   assert.match(html, /<button type="button"[^>]*>Zoom out<\/button><span class="zoom" aria-live="polite"[^>]*>100 %<\/span><button type="button"[^>]*>Zoom in<\/button>/);
-  // The run of 648 pixels stands whole in the canvas of 640 that the view lays out in before the
+  // The run of 684 pixels stands whole in the canvas of 640 that the view lays out in before the
   // canvas says its size only at 0.8, so Fit is offered; at the zoom that fits, it is not.
   assert.match(html, /<button type="button" data-v-[^>]*>Fit<\/button>/, "Fit is offered: the run stands whole at 0.8 and less");
   const drawing = { width: 1024, height: 416, boxes: [], lines: [] };

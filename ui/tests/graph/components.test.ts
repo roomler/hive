@@ -11,6 +11,7 @@ import { agentCardOf, type AgentCardWords, runCardOf } from "../../src/tabs/grap
 import { stripOf } from "../../src/tabs/graph/model/strip.ts";
 import { treeOf } from "../../src/tabs/graph/model/tree.ts";
 import { Renderer } from "../kit/render.ts";
+import { linesOf, text } from "./text.ts";
 import { ep7 } from "./trees.ts";
 
 const AGENT = "/src/tabs/graph/parts/AgentCard.vue";
@@ -33,23 +34,6 @@ function cardOf(name: string): AgentCardWords {
   return agentCardOf(tree, view, cards.cards.get(view.agent.id)!, { nodes: [], accounts: [] }, tree.run.run.started_at);
 }
 
-/** The text of a page, read in one walk: a tag is a space, a comment, as Vue's marks of a fragment,
- * is nothing, the three marks of HTML that the renderer writes are read, and the spaces are joined. */
-function text(html: string): string {
-  let said = "";
-  let start = -1;
-  for (let at = 0; at < html.length; at += 1) {
-    const char = html[at]!;
-    if (start < 0 && char === "<") start = at;
-    else if (start < 0) said += char;
-    else if (char === ">") {
-      if (!html.startsWith("<!--", start)) said += " ";
-      start = -1;
-    }
-  }
-  return said.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&").replace(/\s+/g, " ").trim();
-}
-
 test("an agent card says its lines, and its name is the button that opens it", async () => {
   const words = cardOf("finish");
   const html = await renderer.render(AGENT, { words, findings: "", open: true, onOpen: () => {} });
@@ -57,6 +41,17 @@ test("an agent card says its lines, and its name is the button that opens it", a
   const said = text(html);
   for (const word of [words.hosting, words.generation, words.state, words.duration, "model 1h14m", "tools 1h26m", "waiting <1m", words.requests, words.cost]) assert.ok(said.includes(word), word);
   assert.doesNotMatch(html, /below/, "a leaf has no line below");
+});
+
+test("a card says where its agent runs on two lines, and its hosting after its state", async () => {
+  const words: AgentCardWords = { ...cardOf("finish"), harness: "claude-code", tier: "claude-sonnet-5-5", account: "second-account", node: "build-server-12", context: "ctx 41%" };
+  const lines = async (changed: Partial<AgentCardWords>): Promise<string[]> =>
+    linesOf(await renderer.render(AGENT, { words: { ...words, ...changed }, findings: "", open: false, onOpen: () => {} })).slice(1);
+  assert.deepEqual((await lines({})).slice(0, 4), ["claude-code claude-sonnet-5-5", "second-account build-server-12", "g10 ctx 41%", `${words.state} tasks ${words.tasks} own session`]);
+  // A line of no word is left out, and an agent with no session yet still says its hosting.
+  assert.deepEqual((await lines({ harness: "", tier: "", account: "", node: "", generation: "", context: null })).slice(0, 1), [`${words.state} tasks ${words.tasks} own session`]);
+  // A worker in its parent's session says so once.
+  assert.deepEqual((await lines({ hosting: "in-session", harness: "in-session", account: "", generation: "", context: null })).slice(0, 3), ["in-session claude-sonnet-5-5", "build-server-12", `${words.state} tasks ${words.tasks}`]);
 });
 
 test("a card with children says what is below it, and a word that may be cut keeps its whole in its title", async () => {
@@ -93,7 +88,7 @@ test("an agent of more than one generation shows its strip to the eye alone, and
   const strip = stripOf(tree.sessions, finish, tree.run.run.started_at)!;
   const html = await renderer.render(AGENT, { words: cardOf("finish"), strip, findings: "", open: false, onOpen: () => {} });
   assert.match(html, /<span class="bar" aria-hidden="true"/);
-  assert.equal(html.match(/<span class="segment/g)?.length, 10);
+  assert.equal(html.match(/<span class="segment"/g)?.length, 10);
   assert.match(html, /title="g2, after a rotation for context"/);
   assert.match(html, /<span class="said"[^>]*>g10 of 10, 9 rotations<\/span>/);
   const plain = await renderer.render(AGENT, { words: cardOf("coordinator"), findings: "", open: false, onOpen: () => {} });

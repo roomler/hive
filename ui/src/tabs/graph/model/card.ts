@@ -6,10 +6,10 @@
 //
 // | Line of the card (`docs/concepts/run.md`) | Words |
 // |---|---|
-// | identity | `#3`, the name, the role or what the harness reported, `own session` or `in-session` |
-// | placement | the harness, or `in-session`; the tier, or the model where the placement was observed; the account by its name; the node by its name |
+// | identity | `#3`, the name, the role or what the harness reported |
+// | placement | on two lines: the harness, or `in-session`, and the tier, or the model where the placement was observed; the account and the node, each by its name |
 // | session | `g10`; `warm 38m` or `cold`, or nothing where no request wrote a cache; `ctx 41%`, or nothing where the window is not known |
-// | work | the state: `done`, `running`, `WAITING 12m`, `no session`; the tasks `4/6` |
+// | work | the state: `done`, `running`, `WAITING 12m`, `no session`; the tasks `4/6`; `own session` |
 // | totals | the time, `2h31m`, and its parts `model 1h12m`, `tools 22m`, `waiting 57m`; `141 req`; the cost |
 // | below | where it has children: `7 agents below`, their cost with its own, the most urgent state |
 //
@@ -191,7 +191,6 @@ export function wordsOf(card: AgentCardWords, strip: Strip | null): string[] {
     card.number,
     card.name,
     card.role,
-    card.hosting,
     card.harness,
     card.tier,
     card.account,
@@ -202,6 +201,7 @@ export function wordsOf(card: AgentCardWords, strip: Strip | null): string[] {
     strip?.said ?? "",
     card.state,
     card.tasks,
+    card.hosting,
     card.duration,
     card.requests,
     card.cost,

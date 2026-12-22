@@ -5,8 +5,11 @@ and a card holds its lines at any figure. Its title is the button that opens it.
 the person is said by its words and its weight, never by colour alone. An agent of more than one
 generation shows the strip of its generations (`./Strip.vue`) under its session. Its first line is
 `top`, since the theme's `.head` is the bar of a page and would take room from the box, and it leaves
-the room of the canvas's button to fold at its end (`--fold-room`). The time and its parts take two
-lines, since four figures do not fit beside each other in the width of a card. -->
+the room of the canvas's button to fold at its end (`--fold-room`). Where the agent runs takes two
+lines, the harness with the tier or the model and the account with the node, and its hosting stands
+after its state, since the five do not fit beside each other in the width of a card. The time and its
+parts take two lines for the same reason. A worker in its parent's session says so once, in the place
+of its harness. -->
 <script setup lang="ts">
 import { computed } from "vue";
 
@@ -16,14 +19,20 @@ import Strip from "./Strip.vue";
 
 const props = withDefaults(defineProps<{ words: AgentCardWords; strip?: StripOf | null; findings: string; open: boolean; onOpen: () => void }>(), { strip: null });
 
-/** The words of where the agent runs, each keyed by its place on the line, since two of them, as an
- * account and a node of one name, may read alike. */
-const placed = computed(() => [
-  ["harness", props.words.harness],
-  ["tier", props.words.tier],
-  ["account", props.words.account],
-  ["node", props.words.node],
-] as const);
+/** The lines of where the agent runs, of the words that there are, each keyed by its place, since two
+ * of them, as an account and a node of one name, may read alike. A line of no word is left out. */
+const placed = computed(() =>
+  [
+    [["harness", props.words.harness], ["tier", props.words.tier]],
+    [["account", props.words.account], ["node", props.words.node]],
+  ]
+    .map((line) => line.filter(([, word]) => word !== ""))
+    .filter((line) => line.length > 0),
+);
+
+/** Whether the line of the state says the hosting, which the first line of the place says already of a
+ * worker in its parent's session. */
+const hosted = computed(() => props.words.hosting !== props.words.harness);
 </script>
 
 <template>
@@ -36,9 +45,8 @@ const placed = computed(() => [
       <span v-if="words.level !== null">{{ words.level }}</span>
       <span v-if="words.orphan !== null" class="word" :title="words.orphan">{{ words.orphan }}</span>
     </p>
-    <p class="line">
-      <span class="word" :title="words.hosting">{{ words.hosting }}</span>
-      <template v-for="[place, word] in placed" :key="place"><span v-if="word !== ''" class="word" :title="word">{{ word }}</span></template>
+    <p v-for="line in placed" :key="line[0]![0]" class="line">
+      <span v-for="[place, word] in line" :key="place" class="word" :title="word">{{ word }}</span>
     </p>
     <p v-if="words.generation !== '' || words.cache !== null || words.context !== null" class="line">
       <span v-if="words.generation !== ''">{{ words.generation }}</span>
@@ -49,6 +57,7 @@ const placed = computed(() => [
     <p class="line">
       <span class="state">{{ words.state }}</span>
       <span v-if="words.tasks !== ''">tasks {{ words.tasks }}</span>
+      <span v-if="hosted" class="word" :title="words.hosting">{{ words.hosting }}</span>
     </p>
     <p class="line">
       <span>{{ words.duration }}</span>

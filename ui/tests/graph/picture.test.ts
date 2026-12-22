@@ -1,7 +1,8 @@
 // A picture of each sample run as the graph lays it out, for the person's review: one SVG per run,
 // `snapshots/<log>.svg`, from the recorded answers of its last checkpoint (`./record.ts`), the
 // tree and the layout of the graph at 1440 px and a zoom of 1 with the folds of a first drawing,
-// the words of each card, and the strip of the generations of an agent of more than one session.
+// the lines of each card as its component renders them, so that a picture breaks its lines where the
+// page does, and the strip of the generations of an agent of more than one session.
 // A change of the layout or of the words of a card changes the picture, which the review sees as a
 // picture and as text. `--test-update-snapshots` writes them again. No picture is compared by
 // pixel: the SVG is text, written with `\n` on every system, and its boxes depend on no font. Its
@@ -12,7 +13,7 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { test } from "node:test";
+import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { Api } from "../../src/api/client.ts";
@@ -22,7 +23,9 @@ import { loadRun } from "../../src/tabs/graph/load.ts";
 import { agentCardOf, runCardOf } from "../../src/tabs/graph/model/card.ts";
 import { stripOf, WHOLE } from "../../src/tabs/graph/model/strip.ts";
 import { foldedAtFirst, shown, treeOf } from "../../src/tabs/graph/model/tree.ts";
+import { Renderer } from "../kit/render.ts";
 import { checkpoints, fixture, replay, SAMPLES } from "./record.ts";
+import { linesOf } from "./text.ts";
 
 /** The folder of the pictures. */
 const SNAPSHOTS = fileURLToPath(new URL("snapshots", import.meta.url));
@@ -30,8 +33,26 @@ const SNAPSHOTS = fileURLToPath(new URL("snapshots", import.meta.url));
 /** The width that the picture is laid out at, the design's screen. */
 const WIDTH = 1440;
 
+/** The room at each side of a card, and the width of a character of its text at the most, over a
+ * line: a line of figures took 6.1 pixels for each at the size of the picture. */
+const PADDING = 8;
+const CHARACTER = 6.2;
+
 /** Whether the run asked for the pictures to be written again. */
 const UPDATE = process.execArgv.includes("--test-update-snapshots");
+
+let renderer: Renderer;
+before(async () => {
+  renderer = await Renderer.start();
+});
+after(async () => {
+  await renderer.close();
+});
+
+/** The lines of a card as the page breaks them. */
+async function lined(part: string, props: Record<string, unknown>): Promise<string[]> {
+  return linesOf(await renderer.render(`/src/tabs/graph/parts/${part}.vue`, { ...props, findings: "", open: false, onOpen: () => {} }));
+}
 
 function escaped(text: string): string {
   return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -57,32 +78,25 @@ async function picture(log: string): Promise<string> {
     let words: string[];
     let bar: string[] = [];
     if (view === undefined) {
-      const run = runCardOf(item.run, "UTC");
-      words = [run.name, `${run.project} ${run.trigger} ${run.state}`, `${run.duration} ${run.agentTime}`, `${run.requests} ${run.agents} ${run.cost}`];
+      words = await lined("RunCard", { words: runCardOf(item.run, "UTC") });
     } else {
       const card = agentCardOf(item, view, tree.cards.get(box.id)!, names, loaded.at);
       const strip = stripOf(item.sessions, view.agent.id, loaded.at);
-      let x = 8;
+      let x = PADDING;
       bar = (strip?.segments ?? []).map((segment) => {
-        const width = ((box.width - 16) * segment.share) / WHOLE;
+        const width = ((box.width - 2 * PADDING) * segment.share) / WHOLE;
         const rect = `<rect x="${x.toFixed(1)}" y="${box.height - 14}" width="${width.toFixed(1)}" height="6" fill="${segment.live ? "#468" : "#aaa"}" stroke="#fff"/>`;
         x += width;
         return rect;
       });
-      words = [
-        `${card.number} ${card.name}${card.role === "" ? "" : ` ${card.role}`}`,
-        [card.hosting, card.harness, card.tier, card.account, card.node].filter((word) => word !== "").join(" "),
-        [card.generation, card.cache ?? "", card.context ?? "", card.state, card.tasks].filter((word) => word !== "").join(" "),
-        ...(strip === null ? [] : [strip.said]),
-        `${card.duration} ${card.model} ${card.tools} ${card.waiting}`,
-        `${card.requests} ${card.cost}`,
-        ...(card.below === null ? [] : [`${card.below.agents} ${card.below.cost} ${card.below.state}${folded.has(box.id) ? " (folded)" : ""}`]),
-      ];
+      words = await lined("AgentCard", { words: card, strip });
+      if (folded.has(box.id)) words[words.length - 1] += " (folded)";
     }
+    for (const word of words) assert.ok(word.length * CHARACTER <= box.width - 2 * PADDING, `the line '${word}' leaves its card in the picture of ${log}`);
     lines.push(
       `<g transform="translate(${box.x},${box.y})">`,
       `<rect width="${box.width}" height="${box.height}" rx="4" fill="#f6f6f6" stroke="#444"/>`,
-      ...words.map((word, at) => `<text x="8" y="${18 + at * 16}">${escaped(word)}</text>`),
+      ...words.map((word, at) => `<text x="${PADDING}" y="${18 + at * 16}">${escaped(word)}</text>`),
       ...bar,
       `</g>`,
     );
