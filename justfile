@@ -114,6 +114,18 @@ ui-ends $HIVE_ENGINE: ui
     node tests/kit/record.ts --check
     node --import ./tests/kit/setup.ts --test --test-isolation=none "tests/**/*.ends.ts"
 
+# The flow of `hive open` in the browser of one engine: the page file that the real command wrote is
+# opened in the engine, against a real daemon. After the checks of `just ui`, cargo builds the
+# program `hive` with the page in it, so it is a recipe of its own: `just ui-ends` builds the mock
+# alone, and a build of `hive` takes minutes. The night runs it in each engine
+# (tools/nightly/browsers.mjs). The flow starts no browser of the person: it puts a stand-in in the
+# place of the program with which the system opens a file.
+[doc("The flow of hive open in the browser of one engine, chromium, firefox or webkit, against a real daemon, after the checks of just ui. Needs cargo, and just ui-browsers <engine> before it.")]
+[working-directory("ui")]
+ui-open $HIVE_ENGINE: ui
+    cargo build --locked --package hive --bin hive
+    node --import ./tests/kit/setup.ts --test --test-isolation=none "tests/**/*.daemon.ts"
+
 # Node expands the pattern itself, at any depth, and passes over every folder named node_modules.
 # The quotes keep `sh` from expanding it, and Node takes them off where `cmd.exe` hands them over.
 # A folder with packages of its own installs them in a recipe of its block, as docs-tools does.
