@@ -28,6 +28,7 @@ use serde_json::{Value, json};
 use self::control::{ToyControl, ToyHarness};
 use super::{Controls, Recording, Take};
 use crate::control::Control;
+use crate::conversation::{By, Line, Raw, Said as SaidLine, What, Whose};
 use crate::declare::{
     AdapterLevel, Capability, Declaration, HarnessVersion, IdScope, Tested, VersionRange,
 };
@@ -664,6 +665,32 @@ impl Adapter for Toy {
 
     fn control(&self) -> Option<&dyn Control> {
         Some(&self.control)
+    }
+
+    /// The toy's transcript names its session on the first line, which nobody said, and says each
+    /// turn and the end in a line of its own, which the toy gives as words of its harness.
+    fn read_line(&self, line: &[u8], _whose: Whose) -> Option<Line> {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            return Some(Line::Passed);
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(line) else {
+            return Some(Line::NoJson);
+        };
+        let what = value.get("what").and_then(Value::as_str);
+        Some(match what {
+            None if value.get("folder").is_some() => Line::Passed,
+            Some("turn" | "end") => Line::Items(vec![SaidLine {
+                at: value["at"]
+                    .as_i64()
+                    .and_then(|at| Timestamp::from_unix_millis(at).ok()),
+                by: By::Harness,
+                request: None,
+                what: What::Words(Raw::new(what.unwrap_or_default())),
+            }]),
+            _ => Line::Unknown {
+                shape: what.map(str::to_owned),
+            },
+        })
     }
 }
 

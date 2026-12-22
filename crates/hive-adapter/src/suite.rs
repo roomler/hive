@@ -58,6 +58,7 @@ use serde_json::Value;
 use serde_json::value::{RawValue, to_raw_value};
 
 use super::control::{CarryOver, Control, ControlError, Launch, Launched, Reach, Sink, Steer};
+use super::conversation::{Line, What, Whose};
 use super::declare::{Capability, Declaration, HarnessVersion, IdScope, Tested, VersionRange};
 use super::observe::{Adapter, Cx, Input, Known, Observed, Resume, Skipped, Tree, Warning};
 
@@ -279,6 +280,8 @@ macro_rules! adapter_suite {
             every_capability_is_reached_on_a_level_the_adapter_has,
             a_point_lets_an_answer_do_only_what_its_harness_can,
             the_adapter_reads_no_clock_but_its_own,
+            every_line_of_a_recording_is_known_where_conversations_are_read,
+            a_line_that_is_not_known_is_said_to_be_so,
         }
     };
     (@tests $make:path, $recording:path, $controls:path; $($test:ident),* $(,)?) => {
@@ -307,6 +310,9 @@ macro_rules! adapter_suite {
 
 /// Where the rules of observing are written.
 const OBSERVE: &str = "the doc of Adapter::observe in crates/hive-adapter/src/observe.rs";
+
+/// Where the rules of reading a line of a conversation are written.
+const READ_LINE: &str = "the doc of Adapter::read_line in crates/hive-adapter/src/observe.rs";
 
 /// Where the rules of the reply are written.
 const REPLY: &str = "the doc of Adapter::reply in crates/hive-adapter/src/observe.rs";
@@ -1328,6 +1334,133 @@ pub fn the_adapter_reads_no_clock_but_its_own<A: Adapter>(
                     return fail(format!(
                         "The input {input} gave {one:#?} under a clock at {} and {two:#?} under one at {other}, with the clock's own time marked. Next: take the time of an event from the harness where it states one, and from cx.clock otherwise, and make ids with hive_core::clock::draw from cx",
                         scene.at
+                    ));
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// An adapter reads every line of its recording's transcript as what was said, or as a record that
+/// it knows, or it reads no conversations and gives nothing for any line. What it gives of a line is
+/// the same again, whichever lines came before.
+pub fn every_line_of_a_recording_is_known_where_conversations_are_read<A: Adapter>(
+    make: impl Fn() -> A,
+    recording: impl Fn(&Take) -> Recording,
+    _controls: impl Fn() -> Controls<A>,
+) {
+    let adapter = make();
+    hold::<A, _>(
+        "every_line_of_a_recording_is_known_where_conversations_are_read",
+        "each line of a transcript is read as what was said or as a record that the adapter knows",
+        READ_LINE,
+        (version(adapter.declaration()), fitting_session()),
+        |(version, session)| {
+            let take = Take::new(version.clone(), session.clone());
+            let Some(transcript) = recording(&take).transcript else {
+                return Ok(());
+            };
+            let adapter = make();
+            let reads = adapter.read_line(b"", Whose::Session).is_some();
+            let lines: Vec<&[u8]> = transcript.split(|byte| *byte == b'\n').collect();
+            for whose in [Whose::Session, Whose::Worker] {
+                let read: Vec<Option<Line>> = lines
+                    .iter()
+                    .map(|line| adapter.read_line(line, whose))
+                    .collect();
+                for (at, (line, read)) in lines.iter().zip(&read).enumerate() {
+                    if read.is_some() != reads {
+                        return fail(format!(
+                            "It reads conversations: {reads}, and line {at} of the transcript of its own recording gave {read:?}. Next: give None for every line or for none"
+                        ));
+                    }
+                    if let Some(Line::Unknown { .. } | Line::NoJson) = read {
+                        return fail(format!(
+                            "Line {at} of the transcript of its own recording gave {read:?}. Next: read the form of the line, or pass it over as a record of the harness's own"
+                        ));
+                    }
+                    if let Some(Line::Items(items)) = read
+                        && let Some(part) = items
+                            .iter()
+                            .find(|said| matches!(said.what, What::Unknown { .. }))
+                    {
+                        return fail(format!(
+                            "Line {at} of the transcript of its own recording gave {part:?}. Next: read the form of this part of the line"
+                        ));
+                    }
+                    if *read == Some(Line::Items(Vec::new())) {
+                        return fail(format!(
+                            "Line {at} of the transcript of its own recording gave no item. Next: give Line::Passed for a line in which nothing was said"
+                        ));
+                    }
+                    if make().read_line(line, whose) != *read {
+                        return fail(format!(
+                            "Line {at} of the transcript of its own recording, read alone, gave another answer than after the lines before it. Next: keep no state between two lines"
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// A line that is no JSON, among them each line of the recording cut before its end, is said to be
+/// none, and JSON of a form that no harness writes is said to be unknown. No bytes are refused.
+pub fn a_line_that_is_not_known_is_said_to_be_so<A: Adapter>(
+    make: impl Fn() -> A,
+    recording: impl Fn(&Take) -> Recording,
+    _controls: impl Fn() -> Controls<A>,
+) {
+    let adapter = make();
+    if adapter.read_line(b"", Whose::Session).is_none() {
+        return;
+    }
+    hold::<A, _>(
+        "a_line_that_is_not_known_is_said_to_be_so",
+        "a line that is no JSON or that the adapter does not know is said to be so and never passed over",
+        READ_LINE,
+        (
+            version(adapter.declaration()),
+            fitting_session(),
+            proptest::collection::vec(any::<u8>(), 1..64),
+            "[a-z]{1,12}",
+            any::<proptest::sample::Index>(),
+        ),
+        |(version, session, bytes, word, cut)| {
+            let adapter = make();
+            let is_json = serde_json::from_slice::<Value>(bytes).is_ok();
+            let blank = bytes.iter().all(u8::is_ascii_whitespace);
+            let read = adapter.read_line(bytes, Whose::Session);
+            if !is_json && !blank && read != Some(Line::NoJson) {
+                return fail(format!(
+                    "The bytes {bytes:?}, which are no JSON, gave {read:?}. Next: give Line::NoJson"
+                ));
+            }
+            let form = format!("{{\"no-harness-writes\":\"{word}\"}}");
+            for json in [form.as_str(), "7", "null", "[]", "{}"] {
+                let read = adapter.read_line(json.as_bytes(), Whose::Session);
+                if !matches!(read, Some(Line::Unknown { .. })) {
+                    return fail(format!(
+                        "The line {json}, which no harness writes, gave {read:?}. Next: give Line::Unknown"
+                    ));
+                }
+            }
+            let take = Take::new(version.clone(), session.clone());
+            let transcript = recording(&take).transcript.unwrap_or_default();
+            for line in transcript.split(|byte| *byte == b'\n') {
+                // A line cut before its end is no JSON: every line of a transcript is an object.
+                if line.len() < 2 {
+                    continue;
+                }
+                let cut = &line[..1 + cut.index(line.len() - 1)];
+                let read = adapter.read_line(cut, Whose::Session);
+                if read != Some(Line::NoJson) {
+                    return fail(format!(
+                        "A line of its own recording, cut after {} of its {} bytes, gave {read:?}. Next: give Line::NoJson",
+                        cut.len(),
+                        line.len()
                     ));
                 }
             }

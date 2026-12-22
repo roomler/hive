@@ -15,6 +15,8 @@
 //!   levels it reaches the harness on, its capabilities, what each hook point lets an answer do,
 //!   which source writes which event, and where the harness's session ids are unique.
 //! - [`observe`]: observing, and the reply to a hook.
+//! - [`conversation`]: a line of a transcript for the person who reads the conversation, as who said
+//!   what.
 //! - [`control`]: launching, steering, carrying over and stopping.
 //! - `suite`: the tests every adapter passes, under the feature `suite`, which a crate names under
 //!   its `[dev-dependencies]` alone.
@@ -24,6 +26,7 @@
 //! hands what it read to a [`Sink`].
 
 pub mod control;
+pub mod conversation;
 pub mod declare;
 pub mod observe;
 #[cfg(test)]
@@ -32,6 +35,7 @@ mod page;
 pub mod suite;
 
 pub use control::{CarryOver, Control, ControlError, Launch, Launched, Reach, Sink, Steer};
+pub use conversation::{By, Line, Raw, RawInput, Said, What, Whose};
 pub use declare::{
     AdapterLevel, Capability, Declaration, HarnessVersion, IdScope, NotVersion, Tested, Untested,
     VersionRange, Writers,
