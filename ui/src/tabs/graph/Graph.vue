@@ -1,4 +1,5 @@
-<!-- The Execution graph: the list of runs where the address names none, else the run of the address
+<!-- The Execution graph: the list of runs where the address names none, which it says where the
+address names something else, else the run of the address
 as a tree of cards, with the card that the address names open beside it. It reads its place from
 the address and writes it there (`./place.ts`), and finds the cards of other kinds by a glob import
 of their folders (`./kinds.ts`). A run is followed by a component keyed by its id, so a change of
@@ -29,6 +30,7 @@ function open(card: string | null): void {
 </script>
 
 <template>
+  <p v-if="place.unknown" class="problem" role="status">The address names no run. Pick one from the list.</p>
   <Runs v-if="place.run === null" @pick="pick" />
   <Run v-else :key="place.run" :run="place.run" :card="place.card" :kinds="kinds" @open="open" />
 </template>
