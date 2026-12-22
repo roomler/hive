@@ -35,19 +35,19 @@
 //!
 //! **The account comes last.** The router chooses the account of a launch, and may choose another
 //! for a rotation, so its budget cannot be weighed before the router is asked. The caller, which is
-//! the enforcement, goes this way:
+//! the enforcement (`crate::enforce`), weighs an account once a decision names it, and for a
+//! placement on that account alone:
 //!
-//! 1. it asks with the accounts that are known, in [`Work::accounts`]: a worker's is its parent's,
-//!    a rotation's the one of the session before, and a launch has none;
-//! 2. where the account of the decision is not among them, it adds that account and asks again with
-//!    what is left then;
-//! 3. it applies a decision only where its account was weighed, or is not known.
+//! 1. it asks for the account, with no budget, since no budget changes which one is asked first;
+//! 2. it weighs the budgets of that account beside those of the runs and the projects, and asks
+//!    again on the same account with what is left then;
+//! 3. where those budgets refuse the work, it leaves the account out and asks from the start
+//!    without it, one account fewer each time, so the asking ends.
 //!
-//! It never takes an account out again. A rotation whose tier is lowered for the budget of the
-//! account that it kept loses its cache and may land on another, whose budget gives the tier back,
-//! and with it the first account: with both weighed, the least of both holds and the asking ends,
-//! after one more question for each account at most. [`Holding::account`] says where no account's
-//! budget was weighed though one stands.
+//! So what one account has left never lowers the tier of a placement on another. A rotation whose
+//! tier is lowered for the budget of the account that it kept loses its cache, and lands on the
+//! first account of the order at the tier that the budgets of that one leave. [`Holding::account`]
+//! says where no account's budget was weighed though one stands.
 //!
 //! Nothing here reads a clock, a file or a store: the time of the decision, the zone and what each
 //! place spent are handed in.
@@ -88,9 +88,9 @@ pub struct Work<'a> {
     pub runs_whole: bool,
     /// Its project, then each project above it up to the root, nearest first.
     pub projects: &'a [ProjectId],
-    /// The API accounts to weigh for it: a worker's is its parent's, a rotation's the one of the
-    /// session before and each that the router chose since, and a launch's the one that the router
-    /// chose, once it did (the module doc, the account comes last). Empty where none is known.
+    /// The API accounts to weigh for it: the one that a decision names, once one does (the module
+    /// doc, the account comes last). Empty where none is known. The enforcement fills it, and reads
+    /// none that its caller gives.
     pub accounts: &'a [AccountId],
     /// The time of the decision, whose day in the zone is the day that it counts on.
     pub at: Timestamp,
@@ -199,10 +199,9 @@ pub enum OfAccount {
     Held,
     /// None does: no budget stands on an account of the work, or on any account at all.
     Free,
-    /// Nobody knows yet: a budget stands on an account, and the work names none. The caller asks
-    /// again with the account that the router chose. Where that is not known either, as for a
-    /// worker whose parent's session knows none, the budgets of the accounts do not hold the work,
-    /// and the caller says so.
+    /// Nobody knows: a budget stands on an account, and the work names none, as for a worker whose
+    /// parent's session knows none. The budgets of the accounts do not hold the work then, and the
+    /// caller says so.
     Unknown,
 }
 
