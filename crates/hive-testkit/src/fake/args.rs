@@ -1632,6 +1632,93 @@ mod tests {
         );
     }
 
+    /// A session of Claude Code whose start names a settings file waits for the hook of that file
+    /// before a call and acts on its answer: a refusal stops the call, which its stream then says,
+    /// and an empty answer lets it run. A file that is missing, does not read, or holds what a
+    /// script does not play ends the start, with nothing played.
+    #[test]
+    fn a_refusal_by_a_hook_of_the_settings_of_a_start_stops_the_call() {
+        let scratch = Scratch::new();
+        let mut script = script(vec![
+            (0, Step::Start { resumed_from: None }),
+            (1000, tool("coordinator.t1", "cargo test")),
+            (41_000, Step::End { exit: 0 }),
+        ]);
+        script.harness = crate::fake::claude::HARNESS.into();
+        let folder = harness(&scratch, &script);
+        let file = scratch.path().join("given.json");
+        let play = |file: &Path| {
+            let named = file.display().to_string();
+            let flags = [
+                "--session-id",
+                STARTED[1],
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--settings",
+                &named,
+            ];
+            let mut given = vars(&folder, &[]);
+            given.push((DIALECT, crate::fake::claude::HARNESS.into()));
+            played(&flags, &given, &[])
+        };
+        for refuses in [true, false] {
+            let catcher = Catcher::start(move |_| {
+                Some(if refuses {
+                    br#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"a rule refuses it"}}"#.to_vec()
+                } else {
+                    Vec::new()
+                })
+            })
+            .unwrap_or_else(|error| panic!("the catcher did not start: {error}"));
+            let argv: Vec<String> = serde_json::from_str(&shim("hook", &catcher).to_string_lossy())
+                .unwrap_or_else(|error| panic!("the shim is no list of words: {error}"));
+            let settings = serde_json::json!({ "hooks": { "PreToolUse": [{ "hooks": [{
+                "type": "command",
+                "command": argv[0],
+                "args": argv[1..],
+                "timeout": 60,
+            }] }] } });
+            fs::write(&file, settings.to_string()).unwrap_or_else(|why| panic!("{why}"));
+            let (lines, exit) = play(&file);
+            assert_eq!(exit, 0, "{lines:?}");
+            assert_eq!(
+                lines.concat().contains("a rule refuses it"),
+                refuses,
+                "look at Session::place in crates/hive-testkit/src/fake/program.rs: {lines:?}"
+            );
+            let points: Vec<Option<String>> = catcher
+                .taken()
+                .iter()
+                .map(|one| {
+                    let input: serde_json::Value = serde_json::from_slice(&one.bytes).ok()?;
+                    Some(input.get("hook_event_name")?.as_str()?.to_owned())
+                })
+                .collect();
+            assert_eq!(
+                points,
+                [Some("PreToolUse".to_owned())],
+                "the hook of the file runs at its own point alone"
+            );
+        }
+        for text in [
+            None,
+            Some("{,}"),
+            Some(r#"{"env":{"A":"b"}}"#),
+            Some(
+                r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"x","async":true}]}]}}"#,
+            ),
+        ] {
+            let _ = fs::remove_file(&file);
+            if let Some(text) = text {
+                fs::write(&file, text).unwrap_or_else(|why| panic!("{why}"));
+            }
+            let (lines, exit) = play(&file);
+            assert_eq!((lines.len(), exit), (0, 2), "{text:?}: {lines:?}");
+        }
+    }
+
     /// A hook that gives no answer within the wait of the harness, over HTTP or as a command, lets
     /// the harness go on: the session plays as its script says, as with no hook at all.
     #[test]

@@ -94,6 +94,13 @@
 //! waits for the process between, so the orphan has written its id in its file once the step is
 //! said (`crate::fake::orphan`).
 //!
+//! # The settings of a start
+//!
+//! Where a start names a file with `--settings`, the commands of it run beside the command hook of
+//! the variables at each point that the script says, and before each tool call besides
+//! (`crate::fake::claude::Asking`). The session waits for each and acts on its answer
+//! (`crate::fake::claude::settings`).
+//!
 //! A shim reads its standard input to its end, sends it to its server, and prints the answer. The
 //! shim `env` sends its environment and its words with it, and prints the names of its variables
 //! (`args.rs`).
@@ -103,6 +110,7 @@
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
@@ -110,9 +118,10 @@ use std::time::Duration;
 
 use hive_testkit::fake::args::{self, Role};
 use hive_testkit::fake::carry::{self, Carry, Commands, Wire};
+use hive_testkit::fake::claude::settings::{Settings, Shells, Waited};
 use hive_testkit::fake::claude::stream::KeySource;
 use hive_testkit::fake::claude::{self, Claude};
-use hive_testkit::fake::dialect::Dialect;
+use hive_testkit::fake::dialect::{Dialect, Started};
 use hive_testkit::fake::engine::{Came, Engine, Next, Surface};
 use hive_testkit::fake::install::{self, Installed, Reached};
 use hive_testkit::fake::native::Native;
@@ -200,6 +209,40 @@ fn dialect() -> Result<Box<dyn Dialect>, String> {
     }
 }
 
+/// The hooks that a start gives its session with `--settings`, with what a command of them needs to
+/// start.
+struct Given {
+    settings: Settings,
+    project: String,
+    shells: Shells,
+}
+
+impl Given {
+    /// The commands that run for this input of a hook, each with its own wait.
+    fn commands(&self, input: &[u8]) -> Result<Vec<Waited>, String> {
+        self.settings.waited(input, &self.project, &self.shells)
+    }
+}
+
+/// Reads the settings that a start names, where it names any that have hooks.
+fn given(started: &Started) -> Result<Option<Given>, String> {
+    let Some(file) = &started.settings else {
+        return Ok(None);
+    };
+    let settings = Settings::given(Path::new(file))?;
+    settings.only_waited()?;
+    if !settings.has_hooks() {
+        return Ok(None);
+    }
+    let folder = std::env::current_dir()
+        .map_err(|error| format!("the folder of the session could not be read: {error}"))?;
+    Ok(Some(Given {
+        settings,
+        project: folder.display().to_string(),
+        shells: Shells::find(),
+    }))
+}
+
 /// One session, to its exit code.
 fn session(flags: &[String]) -> i32 {
     let dialect = match dialect() {
@@ -275,7 +318,11 @@ fn session(flags: &[String]) -> i32 {
     // journal and its line under `running/` say it, whatever version its script names: a harness
     // reports the version of the program that runs.
     script.version.clone_from(&version);
-    let (ends, surfaces) = match args::ends(&|name| std::env::var(name).ok()) {
+    let given = match given(&started) {
+        Ok(given) => given,
+        Err(why) => return refused(USAGE, &why),
+    };
+    let (ends, mut surfaces) = match args::ends(&|name| std::env::var(name).ok()) {
         Ok(ends) => ends,
         Err(why) => return refused(USAGE, &why),
     };
@@ -283,6 +330,13 @@ fn session(flags: &[String]) -> i32 {
         Ok(wait) => wait.unwrap_or(END_WAIT),
         Err(why) => return refused(USAGE, &why),
     };
+    if given.is_some() && !surfaces.0.contains(&Surface::HookCommand) {
+        // The surfaces stand in the order in which a step says them.
+        surfaces.0.push(Surface::HookCommand);
+        surfaces
+            .0
+            .sort_by_key(|surface| Surface::ALL.iter().position(|one| one == surface));
+    }
     let going_on = if started.goes_on() {
         installed.said(&session)
     } else {
@@ -303,6 +357,12 @@ fn session(flags: &[String]) -> i32 {
                 Err(why) => return refused(USAGE, &why),
             }
         };
+    // Only a start that names hooks has some that hold a call.
+    let dialect: Box<dyn Dialect> = if given.is_some() {
+        Box::new(claude::Asking(dialect))
+    } else {
+        dialect
+    };
     let mut engine = Engine::new(script, dialect, surfaces).going_on_at(going_on);
     let running = Arc::new(Running {
         installed: installed.clone(),
@@ -339,6 +399,7 @@ fn session(flags: &[String]) -> i32 {
     let code = Session {
         engine: &mut engine,
         wire,
+        given,
         events: taken,
         conductor,
         installed: &installed,
@@ -704,6 +765,8 @@ impl Done {
 struct Session<'a> {
     engine: &'a mut Engine,
     wire: Wire,
+    /// The hooks of the file that `--settings` names, where the start names one that has any.
+    given: Option<Given>,
     events: Receiver<Event>,
     conductor: Option<Conductor>,
     installed: &'a Installed,
@@ -858,7 +921,27 @@ impl Session<'_> {
                         {
                             whole.get_or_insert_with(|| io::stdout().lock());
                         }
-                        match self.wire.carry(one) {
+                        let carried = self.wire.carry(one);
+                        if let Some(given) = &self.given
+                            && one.surface == Surface::HookCommand
+                        {
+                            // Each answer reaches the engine, and the first refusal stands.
+                            let commands = match given.commands(&one.bytes) {
+                                Ok(commands) => commands,
+                                Err(why) => {
+                                    self.running.unwritten();
+                                    return Some(refused(FAILED, &why));
+                                }
+                            };
+                            for (argv, wait_ms) in commands {
+                                if let Some(answer) = self.wire.hook(&argv, &one.bytes, wait_ms)
+                                    && one.answered
+                                {
+                                    self.engine.answered(one.surface, &answer);
+                                }
+                            }
+                        }
+                        match carried {
                             Ok(Some(answer)) if one.answered => {
                                 if one.surface == Surface::StatusLine {
                                     let shown = String::from_utf8_lossy(&answer);

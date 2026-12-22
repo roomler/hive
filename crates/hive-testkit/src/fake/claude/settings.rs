@@ -8,6 +8,22 @@
 //! line and no variables. Of the file it reads the keys `hooks`, `statusLine` and `env`, and leaves
 //! every other key as the harness's own.
 //!
+//! # The settings of a start
+//!
+//! The flag `--settings` names one more file, which the harness joins to the others for that start
+//! alone: its hooks run beside theirs, and its status line and its variables come before theirs
+//! ([`Settings::join`]). A file that is missing or does not read refuses the start. A case plays it
+//! whole (`play.rs`).
+//!
+//! A script takes its hook and its status line from the variables of the kit, and reads no
+//! configuration folder. Where its start names such a file, the commands of the file run beside
+//! that hook at each point that the script says, and before each tool call besides
+//! ([`super::Asking`]). They run one after another, each with its own `timeout`
+//! where it names one, and the session waits for the answer of each: a refusal stops the call, as
+//! that of any hook does ([`Settings::waited`]). Of the file a script plays hooks that the harness
+//! waits for and nothing else, so a file that holds more is refused there ([`Settings::only_waited`]),
+//! and never passed over in silence.
+//!
 //! # Variables
 //!
 //! `env` holds variables, each name with a string, which the harness gives every process that it
@@ -100,6 +116,10 @@ const GIT_BASH_NAMES: &[&str] = &["bash.exe", "sh.exe", "bash", "sh"];
 /// (the module doc, Exec form and shell form). `$?` is read first, since a program that failed
 /// before a statement that succeeded leaves its code in `$LASTEXITCODE`.
 pub const POWERSHELL_EXIT: &str = "if (-not $? -and $LASTEXITCODE) { exit $LASTEXITCODE }";
+
+/// A command that a hook runs in the play of a script: the program with its arguments, and its own
+/// wait in milliseconds where it names one.
+pub type Waited = (Vec<OsString>, Option<u64>);
 
 /// The hooks, the status line and the variables of one settings file.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -219,6 +239,81 @@ impl Settings {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(format!("{} could not be read: {error}", file.display())),
         }
+    }
+
+    /// Reads the file that `--settings` names, which must be there.
+    pub fn given(file: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(file).map_err(|error| {
+            format!("--settings: {} could not be read: {error}", file.display())
+        })?;
+        Self::read(&text).map_err(|why| format!("--settings: {}: {why}", file.display()))
+    }
+
+    /// Joins the settings of one start to these: its groups after the groups of the same point, its
+    /// status line in the place of this one, and its variables in the place of those of the same
+    /// name.
+    pub fn join(&mut self, given: Self) {
+        for (point, groups) in given.hooks {
+            self.hooks.entry(point).or_default().extend(groups);
+        }
+        if given.status_line.is_some() {
+            self.status_line = given.status_line;
+        }
+        self.env.extend(given.env);
+    }
+
+    /// Whether these settings hold nothing but commands that the harness waits for, which is what a
+    /// script plays of them, or what else they hold.
+    pub fn only_waited(&self) -> Result<(), String> {
+        let refused = |what: &str| {
+            Err(format!(
+                "--settings: the play of a script takes hooks of the type `command` that the harness waits for and nothing else, and the file holds {what}"
+            ))
+        };
+        if self.status_line.is_some() {
+            return refused("a status line");
+        }
+        if !self.env.is_empty() {
+            return refused("variables");
+        }
+        for (point, groups) in &self.hooks {
+            for handler in groups.iter().flat_map(|group| &group.hooks) {
+                if handler.command.is_none() || handler.background || handler.conditional {
+                    return refused(&format!("another handler at `{point}`"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The commands that run for this input of a hook in the play of a script. `project` is the folder
+    /// of the session.
+    pub fn waited(
+        &self,
+        input: &[u8],
+        project: &str,
+        shells: &Shells,
+    ) -> Result<Vec<Waited>, String> {
+        let input: Value = serde_json::from_slice(input)
+            .map_err(|error| format!("the input of a hook does not read: {error}"))?;
+        let field = |name: &str| input.get(name).and_then(Value::as_str);
+        let point = field("hook_event_name").unwrap_or_default();
+        let matched = match point {
+            "PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "PermissionRequest"
+            | "PermissionDenied" => field("tool_name"),
+            "SubagentStart" | "SubagentStop" => field("agent_type"),
+            "SessionStart" => field("source"),
+            "SessionEnd" => field("reason"),
+            _ => None,
+        };
+        self.handlers(point, matched)
+            .into_iter()
+            .filter_map(|handler| {
+                let command = handler.command.as_ref()?;
+                Some((command, handler.timeout_ms))
+            })
+            .map(|(command, timeout)| Ok((command.launch(project, shells)?.argv, timeout)))
+            .collect()
     }
 
     /// Reads the text of a settings file.

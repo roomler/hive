@@ -96,6 +96,8 @@ pub struct Started {
     pub agents: Option<String>,
     /// The role that the session takes, where a flag named one.
     pub agent: Option<String>,
+    /// The file of the settings of this start alone, where a flag named one.
+    pub settings: Option<String>,
 }
 
 impl Started {

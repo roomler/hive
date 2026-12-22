@@ -59,6 +59,7 @@ pub const FLAGS: &[&str] = &[
     "--effort",
     "--agents",
     "--agent",
+    "--settings",
 ];
 
 /// The one form of the standard input and of the standard output that the dialect takes.
@@ -426,7 +427,7 @@ fn message(script: &Script, count: u64, model: Option<&str>, content: Value) -> 
 
 /// The input of a tool call as Claude Code states it, an object: the input itself where it is a
 /// JSON object, and else the text under `input`.
-fn input_of(input: &str) -> Value {
+pub(super) fn input_of(input: &str) -> Value {
     match serde_json::from_str::<Value>(input) {
         Ok(object @ Value::Object(_)) => object,
         _ => json!({ "input": input }),

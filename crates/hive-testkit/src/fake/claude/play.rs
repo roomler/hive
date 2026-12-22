@@ -14,7 +14,8 @@
 //!
 //! The flags of Claude Code say how the case starts: `--session-id` names the session,
 //! `--resume` takes one up again, `--fork-session` with it forks it under the new id of
-//! `--session-id`, and `-p` makes the session headless. A word that is no flag is the prompt, as
+//! `--session-id`, and `-p` makes the session headless. `--settings` names a file whose hooks, status
+//! line and variables join those of the settings file (`settings.rs`). A word that is no flag is the prompt, as
 //! Claude Code takes it, and the case plays its own prompts whatever it is. The folder of the
 //! session is the folder that the program runs in, and its debug file is
 //! `debug/<session>.txt` of the configuration folder (`hooks.rs`).
@@ -156,7 +157,10 @@ pub fn setup(
         (Some(_), true) => Start::Forked,
     };
     let config = PathBuf::from(config);
-    let settings = Settings::of(&config)?;
+    let mut settings = Settings::of(&config)?;
+    if let Some(file) = &started.settings {
+        settings.join(Settings::given(Path::new(file))?);
+    }
     let mut run = Run::at(
         &session,
         start,
@@ -309,6 +313,61 @@ mod tests {
         assert_eq!(setup.run.cwd, "work");
         assert_eq!(setup.settings, Settings::default());
         assert_eq!(setup.debug, scratch.path().join("debug").join("s1.txt"));
+    }
+
+    /// The hooks of the file that `--settings` names stand after those of the configuration folder
+    /// at the same point, and a file that is missing or does not read refuses the start.
+    #[test]
+    fn a_case_takes_the_settings_that_a_flag_names_beside_those_of_its_folder() {
+        let scratch = crate::fake::args::live::Scratch::new();
+        let hooks = |program: &str| {
+            format!(
+                r#"{{"hooks":{{"PreToolUse":[{{"hooks":[{{"type":"command","command":"{program}","args":[]}}]}}]}}}}"#
+            )
+        };
+        let write = |name: &str, text: &str| {
+            let file = scratch.path().join(name);
+            std::fs::write(&file, text).unwrap_or_else(|why| panic!("{name}: {why}"));
+            file.display().to_string()
+        };
+        write(settings::FILE, &hooks("of-the-folder"));
+        let given = write("given.json", &hooks("of-the-flag"));
+        let broken = write("broken.json", "{,}");
+        let missing = scratch.path().join("missing.json").display().to_string();
+        let config = scratch.path().display().to_string();
+        let start = |more: &[&str]| {
+            let mut words = vec!["--session-id", "s1"];
+            words.extend_from_slice(more);
+            setup(
+                &flags(&words),
+                &vars(&[
+                    (args::CASE, "prompt"),
+                    (args::DIALECT, HARNESS),
+                    (settings::CONFIG_DIR, &config),
+                ]),
+                Path::new("work"),
+            )
+        };
+        let programs = |setup: &Setup| -> Vec<String> {
+            setup
+                .settings
+                .handlers("PreToolUse", Some("Bash"))
+                .iter()
+                .filter_map(|handler| handler.command.as_ref())
+                .map(|command| command.command.clone())
+                .collect()
+        };
+        let with = start(&["--settings", &given])
+            .unwrap_or_else(|why| panic!("the settings were not taken: {why}"));
+        assert_eq!(programs(&with), ["of-the-folder", "of-the-flag"]);
+        let without = start(&[]).unwrap_or_else(|why| panic!("the case was not taken: {why}"));
+        assert_eq!(programs(&without), ["of-the-folder"]);
+        for refused in [&missing, &broken] {
+            assert!(
+                start(&["--settings", refused]).is_err(),
+                "the settings {refused} were taken"
+            );
+        }
     }
 
     #[test]

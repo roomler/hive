@@ -27,6 +27,7 @@
 //! | the start of a session with a parent | `SubagentStart`, under the `session_id` of the parent, with its own id as `agent_id` and as `agent_type` | the worker |
 //! | the end of a turn of a session with a parent | `SubagentStop`, in the same way | the worker |
 //! | the end of the process of a session without a parent | `SessionEnd`, `reason` `prompt_input_exit`, as a person ends a session that they started | the session |
+//! | a tool call before it runs, where `--settings` names hooks ([`Asking`]) | `PreToolUse`: the tool, the id of the call and its input | the session, or the worker in it |
 //!
 //! Every other step of a script says nothing, and so does every surface that is no hook: Claude
 //! Code states its status line, its transcript, its stream and its telemetry in forms of their
@@ -60,7 +61,7 @@
 //! A held prompt (`UserPromptSubmit`) has the reply of a refused one, `decision` `block`, as Claude
 //! Code has no hold of a prompt of its own: so it reads as refused, and either keeps the prompt out.
 //! A hold of a permission asked for is the empty reply, with which Claude Code asks the person, and
-//! it reads as going on. The four points of a script take no answer that the engine acts on.
+//! it reads as going on. Of the points of a script the engine acts on the answer to `PreToolUse` alone.
 //!
 //! # Flags and standard input
 //!
@@ -163,6 +164,60 @@ fn in_turn(script: &Script, session: &str, point: &str) -> Map<String, Value> {
         input.insert("agent_type".into(), json!(script.session));
     }
     input
+}
+
+/// The dialect `0` of Claude Code in a session whose start names hooks with `--settings`: it asks the
+/// command hooks before each tool call as well, and acts on their answers. A session without the
+/// flag asks nothing there, since its dialect says no `PreToolUse`.
+pub struct Asking(pub Box<dyn Dialect>);
+
+impl Dialect for Asking {
+    fn harness(&self) -> &str {
+        self.0.harness()
+    }
+
+    fn says(&self, said: &Said<'_>, surfaces: &Surfaces) -> Vec<Emitted> {
+        let mut emitted = self.0.says(said, surfaces);
+        if said.moment == Moment::Before
+            && surfaces.0.contains(&Surface::HookCommand)
+            && let Step::Tool {
+                id, name, input, ..
+            } = said.step
+        {
+            let session = said.script.parent.as_ref().unwrap_or(&said.script.session);
+            let mut asked = in_turn(said.script, session, "PreToolUse");
+            asked.insert("permission_mode".into(), json!("default"));
+            asked.insert("tool_name".into(), json!(name));
+            asked.insert("tool_input".into(), stream::input_of(input));
+            asked.insert("tool_use_id".into(), json!(id));
+            emitted.push(Emitted {
+                surface: Surface::HookCommand,
+                bytes: Value::Object(asked).to_string().into_bytes(),
+                answered: true,
+            });
+        }
+        emitted
+    }
+
+    fn reads(&self, surface: Surface, answer: &[u8]) -> Verdict {
+        self.0.reads(surface, answer)
+    }
+
+    fn started(&self, args: &[String]) -> Result<Started, String> {
+        self.0.started(args)
+    }
+
+    fn takes(&self, line: &[u8]) -> Option<Came> {
+        self.0.takes(line)
+    }
+
+    fn refuses(&self, line: &[u8]) -> Option<String> {
+        self.0.refuses(line)
+    }
+
+    fn replies(&self, line: &[u8]) -> Option<Vec<u8>> {
+        self.0.replies(line)
+    }
 }
 
 /// The input of the hook that a step of a script fires, where it fires one.
@@ -291,6 +346,7 @@ impl Dialect for Claude {
                 "--effort" => &mut started.effort,
                 "--agents" => &mut started.agents,
                 "--agent" => &mut started.agent,
+                "--settings" => &mut started.settings,
                 other => {
                     return Err(format!(
                         "`{other}` is no flag that the dialect of Claude Code takes: it takes \
