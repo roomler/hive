@@ -19,6 +19,11 @@
 //! new one where it was placed, and else the one before. So no failure leaves a home without the
 //! daemon that it had. Undo stops the daemon because it is asked to, and starts none.
 //!
+//! An entry of the start at logon that this user may not change stops neither setup nor undo: `hive
+//! daemon install` and `uninstall` do the rest, and say so in the last line of their errors
+//! ([`REST_DONE`]), and the run goes on. The step is [`State::Left`], and the command says at the
+//! end what is left, and how it is taken away or whose it is where it is one of another user.
+//!
 //! **Undo**, in the other order: `hive setup claude --undo` for each profile; `hive daemon
 //! uninstall`, or `hive daemon stop` where the daemon was started once; the path; the binary; the
 //! record; the home, with `--remove-home` alone. Where the home holds a record, the record decides
@@ -39,6 +44,7 @@ use super::joins::{HomeLock, pause};
 use super::layout::Layout;
 use super::path::{self, Added, Note};
 use super::record::{self, FileDone, HarnessDone, LogonDone, PathDone, Record};
+use crate::daemon::command::REST_DONE;
 
 /// One step of setup or undo.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -231,7 +237,9 @@ pub struct Outcome {
 impl Outcome {
     /// Whether every step that ran was done or passed over.
     pub fn done(&self) -> bool {
-        self.steps.iter().all(|ran| ran.state != State::Failed)
+        self.steps
+            .iter()
+            .all(|ran| !matches!(ran.state, State::Failed | State::Left))
     }
 }
 
@@ -246,6 +254,9 @@ pub enum State {
     /// The step failed, and the run stopped. Where setup had stopped a daemon, `start_again`
     /// follows, and may have failed as well.
     Failed,
+    /// The step did all but change an entry of the start at logon that this user may not change,
+    /// and the run went on.
+    Left,
     /// `--dry-run`: the step would run.
     Planned,
 }
@@ -257,7 +268,7 @@ pub struct Ran {
     /// `logon`, `harness`, `remove_path`, `remove_binary`, `remove_home`, `record`, or `words` for
     /// a word of undo that the record passes over.
     pub step: String,
-    /// `done`, `skipped`, `failed`, or `planned` in a dry run.
+    /// `done`, `skipped`, `failed`, `left`, or `planned` in a dry run.
     pub state: State,
     /// What it did, in a line.
     pub says: String,
@@ -686,6 +697,9 @@ pub enum Done {
     /// Windows: the binary is removed by a copy of this program once it ends (`super::remove`):
     /// the path of the copy.
     HandedOver(PathBuf),
+    /// The child did all but change the entry of the start at logon, which this user may not
+    /// change: what it said, with the command that takes the entry away.
+    Locked(String),
 }
 
 /// Refuses an elevated process before any step, and else plans and runs (the module doc).
@@ -823,10 +837,10 @@ pub fn run(plan: &Plan, layout: &Layout, doer: &mut dyn Doer, output: &mut dyn W
     }
 }
 
-/// Says how a step ended on `output`, but for one that failed ([`run`]), and keeps it for the
-/// outcome.
+/// Says how a step ended on `output`, but for one that failed ([`run`]) or left an entry, which the
+/// command says at the end, and keeps it for the outcome.
 fn said(ran: &mut Vec<Ran>, output: &mut dyn Write, step: &Step, state: State, says: String) {
-    if state != State::Failed {
+    if !matches!(state, State::Failed | State::Left) {
         let _ = writeln!(output, "hive setup: {says}");
     }
     ran.push(Ran {
@@ -853,13 +867,20 @@ fn note(record: &mut Record, step: &Step, done: &Done, undo: bool) {
         (Step::Child { words, .. }, _) => {
             let words: Vec<&str> = words.iter().filter_map(|word| word.to_str()).collect();
             match words.as_slice() {
+                // Also where the entry is locked: one of this home stands, and undo asks for it.
                 ["daemon", "install"] => record.logon = Some(LogonDone::Installed),
                 ["daemon", "start"] => {
                     if record.logon.is_none() {
                         record.logon = Some(LogonDone::Started);
                     }
                 }
-                ["daemon", "uninstall" | "stop"] if undo => record.logon = None,
+                // An entry that is locked still stands. Where undo leaves something else as well
+                // and keeps the record, the next undo asks for the entry and names it again.
+                ["daemon", "uninstall" | "stop"] if undo => {
+                    if !matches!(done, Done::Locked(_)) {
+                        record.logon = None;
+                    }
+                }
                 ["setup", "claude", "--undo", "--config-dir", profile] if undo => {
                     remove_profile(record, Path::new(profile));
                 }
@@ -966,6 +987,14 @@ fn told(step: &Step, done: &Done, layout: &Layout, undo: bool) -> (State, String
                 }
             }
         },
+        (Step::Child { words, .. }, Done::Locked(why)) => (
+            State::Left,
+            if stops(words) {
+                format!("the daemon is stopped, and its start at logon is not removed: {why}")
+            } else {
+                format!("the daemon runs, and its start at logon is not set up: {why}")
+            },
+        ),
         (Step::Child { words, .. }, _) => {
             let words: Vec<String> = words
                 .iter()
@@ -1143,6 +1172,22 @@ fn stops(words: &[OsString]) -> bool {
             .is_some_and(|word| word == "stop" || word == "uninstall")
 }
 
+/// What a child with `words` that failed with `errors` said of an entry of the start at logon that
+/// this user may not change, where it is `daemon install` or `daemon uninstall` and its last line
+/// says that all else is done.
+fn locked<'a>(words: &[OsString], errors: &'a str) -> Option<&'a str> {
+    let [daemon, word] = words else {
+        return None;
+    };
+    let word = ["install", "uninstall"]
+        .into_iter()
+        .find(|known| daemon == "daemon" && word == known)?;
+    let said = errors
+        .trim_end()
+        .strip_suffix(&format!("hive daemon {word}: {REST_DONE}"))?;
+    Some(said.trim())
+}
+
 /// How long the stop of the daemon waits for its process to end. Only Windows waits
 /// ([`Real::stop`]), since only Windows holds a binary while it runs.
 #[cfg(windows)]
@@ -1215,7 +1260,7 @@ impl Real {
     ) -> io::Result<Done> {
         let ran = self.ran(program, words, output);
         if program == self.this || !never_started(&ran) {
-            return ended(&ran?, output);
+            return ended(&ran?, words, output);
         }
         let why = match ran {
             Err(error) => error.to_string(),
@@ -1226,20 +1271,21 @@ impl Real {
             "hive setup: {why}; {} does this step in its place",
             self.this.display()
         );
-        ended(&self.ran(&self.this, words, output)?, output)
+        ended(&self.ran(&self.this, words, output)?, words, output)
     }
 
     /// Runs `program` with `words` and `HIVE_HOME` set to the home, and gives what it prints to
     /// `output` as it comes ([`followed`]). A child that ends with another code than 0 is the error,
     /// with what it wrote on its standard error, which `output` does not get then, so that it is said
-    /// once.
+    /// once. A child that left an entry of the start at logon which this user may not change is none
+    /// ([`Done::Locked`]).
     fn child(
         &self,
         program: &Path,
         words: &[OsString],
         output: &mut dyn Write,
     ) -> io::Result<Done> {
-        ended(&self.ran(program, words, output)?, output)
+        ended(&self.ran(program, words, output)?, words, output)
     }
 
     /// Runs `program` to its end, with `words` and `HIVE_HOME` set to the home.
@@ -1324,14 +1370,22 @@ fn never_started(ran: &io::Result<std::process::Output>) -> bool {
 }
 
 /// Gives what a child wrote on its standard error to `output`, and is the error of one that ended
-/// with another code than 0 ([`Real::child`]). What it printed is there already ([`followed`]).
-fn ended(ran: &std::process::Output, output: &mut dyn Write) -> io::Result<Done> {
+/// with another code than 0 ([`Real::child`]), but where all that a child with `words` left is an
+/// entry that is locked ([`locked`]). What it printed is there already ([`followed`]).
+fn ended(
+    ran: &std::process::Output,
+    words: &[OsString],
+    output: &mut dyn Write,
+) -> io::Result<Done> {
     if ran.status.success() {
         let _ = output.write_all(&ran.stderr);
         return Ok(Done::Nothing);
     }
     let errors = String::from_utf8_lossy(&ran.stderr);
     let errors = errors.trim();
+    if let Some(said) = locked(words, errors) {
+        return Ok(Done::Locked(said.to_owned()));
+    }
     let code = ran
         .status
         .code()
@@ -1473,7 +1527,7 @@ mod tests {
         assert!(errors.contains("the last line"), "{errors}");
         assert!(String::from_utf8_lossy(&ran.stdout).contains("the first line"));
         let mut rest = Vec::new();
-        ended(&ran, &mut rest).expect("it ended with 0");
+        ended(&ran, &[], &mut rest).expect("it ended with 0");
         assert_eq!(rest, ran.stderr, "what it printed is not said again");
     }
 
@@ -1602,6 +1656,7 @@ mod tests {
         fail: Option<&'static str>,
         runs: bool,
         starts_again: bool,
+        locked: bool,
     }
 
     impl Doer for Seen {
@@ -1641,6 +1696,15 @@ mod tests {
                     done: path,
                     wrote: true,
                 }),
+                Step::Child { words, .. }
+                    if self.locked
+                        && words.first().is_some_and(|word| word == "daemon")
+                        && words
+                            .get(1)
+                            .is_some_and(|word| word == "install" || word == "uninstall") =>
+                {
+                    Done::Locked("the way out".to_owned())
+                }
                 _ => Done::Nothing,
             })
         }
@@ -1675,6 +1739,7 @@ mod tests {
             fail,
             runs: true,
             starts_again: true,
+            locked: false,
         }
     }
 
@@ -1955,6 +2020,112 @@ mod tests {
             !found.layout.home.exists(),
             "nothing is written, not even the record"
         );
+    }
+
+    /// An entry of the start at logon that this user may not change stops neither setup nor undo:
+    /// every other step runs, the outcome is not done, and what is left is kept for the end.
+    #[test]
+    fn a_locked_entry_stops_neither_setup_nor_undo() {
+        let home = Home::new("setup-steps-locked").expect("a folder of the test");
+        let mut found = found(&home);
+        let undo = Options {
+            undo: true,
+            ..Options::default()
+        };
+        for options in [Options::default(), undo] {
+            let mut free = seen(&found, None);
+            let mut says = Vec::new();
+            let done = carry_out(&options, &found, &mut free, &mut says).expect("it runs");
+            assert!(done.done(), "{done:?}");
+            if options.undo {
+                record::write(&found.layout.home, found.record.as_ref().expect("a record"))
+                    .expect("the record is there again");
+            }
+            let mut doer = Seen {
+                locked: true,
+                ..seen(&found, None)
+            };
+            let mut says = Vec::new();
+            let outcome = carry_out(&options, &found, &mut doer, &mut says).expect("it runs");
+            assert_eq!(doer.steps, free.steps, "every step runs");
+            assert!(!outcome.done(), "{outcome:?}");
+            let left: Vec<_> = outcome
+                .steps
+                .iter()
+                .filter(|ran| ran.state != State::Done && ran.state != State::Skipped)
+                .map(|ran| (ran.step.as_str(), ran.state))
+                .collect();
+            assert_eq!(left, [("logon", State::Left)]);
+            if options.undo {
+                let kept = doer.records.last().and_then(Option::as_ref);
+                assert_eq!(
+                    kept.and_then(|record| record.logon),
+                    Some(LogonDone::Installed),
+                    "a record that undo keeps names the entry that is left"
+                );
+            }
+            assert!(
+                !String::from_utf8_lossy(&says).contains("the way out"),
+                "the end says it once"
+            );
+            if !options.undo {
+                assert_eq!(
+                    outcome.record.as_ref().and_then(|record| record.logon),
+                    Some(LogonDone::Installed),
+                    "undo asks for the entry that stands"
+                );
+                found.record = outcome.record;
+                found.installed = true;
+            }
+        }
+        assert_eq!(record::read(&found.layout.home).expect("it reads"), None);
+        // The second undo, over no record, names the entry again.
+        found.record = None;
+        found.installed = false;
+        let mut doer = Seen {
+            locked: true,
+            ..seen(&found, None)
+        };
+        let again = Options {
+            undo: true,
+            ..Options::default()
+        };
+        let outcome = carry_out(&again, &found, &mut doer, &mut io::sink()).expect("it runs");
+        assert!(
+            outcome
+                .steps
+                .iter()
+                .any(|ran| ran.step == "logon" && ran.state == State::Left),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn only_an_install_or_uninstall_that_did_all_else_is_no_failure() {
+        for word in ["install", "uninstall"] {
+            let own = format!("the way out\nhive daemon {word}: {REST_DONE}\n");
+            assert_eq!(locked(&words(&["daemon", word]), &own), Some("the way out"));
+            assert_eq!(locked(&words(&["daemon", "stop"]), &own), None);
+            assert_eq!(locked(&words(&["setup", "claude"]), &own), None);
+            let failed = format!("{own}hive daemon {word}: it did not start");
+            assert_eq!(locked(&words(&["daemon", word]), &failed), None);
+            assert_eq!(locked(&words(&["daemon", word]), "the way out"), None);
+            // The end of a child of these words is no failure of the run.
+            let ran = std::process::Output {
+                #[cfg(unix)]
+                status: std::os::unix::process::ExitStatusExt::from_raw(1 << 8),
+                #[cfg(windows)]
+                status: std::os::windows::process::ExitStatusExt::from_raw(1),
+                stdout: Vec::new(),
+                stderr: own.into_bytes(),
+            };
+            let mut says = Vec::new();
+            assert_eq!(
+                ended(&ran, &words(&["daemon", word]), &mut says).expect("the rest is done"),
+                Done::Locked("the way out".to_owned())
+            );
+            assert!(says.is_empty(), "the command says it at the end, once");
+        }
     }
 
     #[test]
