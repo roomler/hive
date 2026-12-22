@@ -249,11 +249,23 @@ fn asked(
 }
 
 /// The routes of the API document that the answers tests do not ask, each by its method, with why.
-const LEFT_OUT: &[(&str, &str, &str)] = &[(
-    "get",
-    "/v1/events/live",
-    "a stream of the log from a cursor, which reads the store and no projection: `/v1/events` reads the same events",
-)];
+const LEFT_OUT: &[(&str, &str, &str)] = &[
+    (
+        "get",
+        "/v1/events/live",
+        "a stream of the log from a cursor, which reads the store and no projection: `/v1/events` reads the same events",
+    ),
+    (
+        "get",
+        "/v1/transcripts/{session}",
+        "the conversation of a session, which is read from the transcript of the harness and never from the store: a fold changes nothing of it",
+    ),
+    (
+        "get",
+        "/v1/transcripts/{session}/live",
+        "a stream of the same conversation, which is read from the transcript of the harness as well",
+    ),
+];
 
 /// The most ids of one kind that the targets name in the path of a route, evenly spread, so that a
 /// large log asks no more than a small.
