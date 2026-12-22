@@ -319,7 +319,8 @@ fn defaults() -> impl Strategy<Value = Defaults> {
 }
 
 /// What a project's children may only tighten, as a file writes it: accounts by tag, by name and
-/// now and then neither, handles, patterns of handles and now and then a text that is none.
+/// now and then neither, no list of them or an empty one, handles, patterns of handles and now and
+/// then a text that is none.
 fn limits() -> impl Strategy<Value = Limits> {
     let account = prop_oneof![
         3 => name::<Tag>().prop_map(|tag| format!("tag:{tag}")),
@@ -334,7 +335,7 @@ fn limits() -> impl Strategy<Value = Limits> {
     (
         prop::option::of(amount()),
         prop::option::of(amount()),
-        prop::collection::vec(account, 0..3),
+        prop::option::of(prop::collection::vec(account, 0..3)),
         prop::collection::vec(name::<LandscapeName>(), 0..2),
         prop::collection::vec(handle, 0..3),
     )

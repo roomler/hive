@@ -28,7 +28,7 @@ const DEFINITION_ENDINGS: [&str; 4] = ["toml", "yaml", "yml", "md"];
 
 /// Loads roots once (the module doc of `crate::registry`).
 pub(super) fn load(kinds: &Kinds, roots: &[Root], files: &dyn Files) -> Snapshot {
-    let (roots, mut said) = roots_of(kinds, roots, files);
+    let (roots, mut said) = roots_of(kinds, roots, &[], files);
     let (mut read_files, refused) = shipped(kinds);
     said.extend(refused);
     for root in &roots {
@@ -46,7 +46,7 @@ pub(crate) fn read_root(
     root: &Root,
     files: &dyn Files,
 ) -> (Vec<Arc<FileState>>, Vec<Said>) {
-    let listing = list(kinds, root, files);
+    let listing = list(kinds, root, &[], files);
     let mut read_files = Vec::new();
     for listed in listing.files {
         let Some(kind) = kinds.built().get(listed.kind) else {
@@ -106,6 +106,9 @@ pub(crate) struct Listing {
     pub(crate) files: Vec<Listed>,
     /// The problems of the files that are not read, and of the walk.
     pub(crate) said: Vec<Said>,
+    /// The files of `before` that the walk may have missed: a file that it did not see and of
+    /// which it does not know that it is gone.
+    pub(crate) missed: BTreeSet<FilePath>,
 }
 
 /// The file of a root as a problem names it: the path of the system, its names joined one at a
@@ -141,8 +144,14 @@ fn order(origin: &Origin, path: Option<&FilePath>) -> (u8, PathBuf, String) {
 /// The roots asked for, each once, with the kept projects of each home, in the order of a
 /// snapshot, and what is said of the folders of the kept projects that the walk left out. A root
 /// is its folder, whatever spelling named it: two roots of one scope whose folders have one
-/// canonical path are one, under the spelling that came first ([`Root::is`]).
-pub(crate) fn roots_of(kinds: &Kinds, roots: &[Root], files: &dyn Files) -> (Vec<Root>, Vec<Said>) {
+/// canonical path are one, under the spelling that came first ([`Root::is`]). A kept project of
+/// `before`, the roots of the snapshot before, stays one where the walk may have missed it.
+pub(crate) fn roots_of(
+    kinds: &Kinds,
+    roots: &[Root],
+    before: &[Root],
+    files: &dyn Files,
+) -> (Vec<Root>, Vec<Said>) {
     let mut once: Vec<&Root> = Vec::new();
     for root in roots {
         if !once.iter().any(|earlier| earlier.is(root, files)) {
@@ -153,7 +162,7 @@ pub(crate) fn roots_of(kinds: &Kinds, roots: &[Root], files: &dyn Files) -> (Vec
     let mut said = Vec::new();
     for root in once {
         if let Root::Home(home) = root {
-            let (kept, stops) = kept_projects(kinds, home, files);
+            let (kept, stops) = kept_projects(kinds, home, before, files);
             all.extend(kept);
             said.extend(stops);
         }
@@ -171,8 +180,14 @@ pub(crate) fn in_order(roots: BTreeSet<Root>) -> Vec<Root> {
 
 /// The folders of the projects that the person keeps in a home: each folder below
 /// `<home>/projects/` that holds `project.toml`. The walk enters no folder that a pattern of a kind
-/// names, as `roles`: those are no project's name.
-fn kept_projects(kinds: &Kinds, home: &Path, files: &dyn Files) -> (Vec<Root>, Vec<Said>) {
+/// names, as `roles`: those are no project's name. A folder of `before` that the walk may have
+/// missed is one of them still, unless its own listing has no `project.toml`.
+fn kept_projects(
+    kinds: &Kinds,
+    home: &Path,
+    before: &[Root],
+    files: &dyn Files,
+) -> (Vec<Root>, Vec<Said>) {
     let folders: BTreeSet<&'static str> = kinds
         .patterns()
         .iter()
@@ -184,17 +199,29 @@ fn kept_projects(kinds: &Kinds, home: &Path, files: &dyn Files) -> (Vec<Root>, V
         &projects,
         &|folder: &FilePath| {
             let last = folder.as_str().rsplit('/').next().unwrap_or_default();
-            !folders.contains(last)
+            last != KEPT_FILE && !folders.contains(last)
         },
         None,
     );
-    let kept: Vec<Root> = walk
-        .files
-        .iter()
-        .filter_map(|found| {
-            let (folder, name) = found.path.as_str().rsplit_once('/')?;
-            (name == KEPT_FILE).then(|| FilePath::new(folder)).flatten()
-        })
+    let is_gone = |folder: &FilePath| {
+        let items = files.items(&folder.under(&projects));
+        let is = |item: &file::Item| item.name == KEPT_FILE && !item.folder;
+        items.is_ok_and(|items| !items.iter().any(is))
+    };
+    let missed = before.iter().filter_map(|root| match root {
+        Root::Kept { home: of, path } if of == home => {
+            let file = FilePath::new(&format!("{}/{KEPT_FILE}", path.as_str()))?;
+            (walk.may_miss(&file) && !is_gone(path)).then(|| path.clone())
+        }
+        _ => None,
+    });
+    let found = walk.files.iter().filter_map(|found| {
+        let (folder, name) = found.path.as_str().rsplit_once('/')?;
+        (name == KEPT_FILE).then(|| FilePath::new(folder)).flatten()
+    });
+    let once: BTreeSet<FilePath> = found.chain(missed).collect();
+    let kept: Vec<Root> = once
+        .into_iter()
         .map(|path| Root::Kept {
             home: home.to_owned(),
             path,
@@ -208,6 +235,7 @@ fn kept_projects(kinds: &Kinds, home: &Path, files: &dyn Files) -> (Vec<Root>, V
         );
         FilePath::new(&joined)
     };
+    let wrong = misnamed(&walk);
     let mut said: Vec<Said> = walk
         .stops
         .into_iter()
@@ -222,6 +250,14 @@ fn kept_projects(kinds: &Kinds, home: &Path, files: &dyn Files) -> (Vec<Root>, V
             Root::Home(_) | Root::Repository(_) => None,
         })
         .collect();
+    // A project file under a wrong name makes no project, which is never passed over either.
+    for (path, is_folder) in wrong {
+        let folder = path.as_str().rsplit_once('/').map(|(folder, _)| folder);
+        let holds = |kept: &&FilePath| Some(kept.as_str()) == folder;
+        if folder.is_some() && !kept_folders.iter().any(holds) {
+            said.extend(below(Some(path)).map(|path| said_of_name(&home_origin, path, is_folder)));
+        }
+    }
     for unheld in &walk.unheld {
         let in_kept = unheld
             .folder
@@ -250,6 +286,36 @@ fn kept_projects(kinds: &Kinds, home: &Path, files: &dyn Files) -> (Vec<Root>, V
         });
     }
     (kept, said)
+}
+
+/// The files whose name is the one of a project file but for its case, and the folders of that name,
+/// each with whether it is a folder.
+fn misnamed(walk: &file::Walk) -> Vec<(FilePath, bool)> {
+    let is = |path: &&FilePath| {
+        let last = path.as_str().rsplit('/').next().unwrap_or_default();
+        last.eq_ignore_ascii_case(KEPT_FILE)
+    };
+    let read = |path: &FilePath| path.as_str().rsplit('/').next() == Some(KEPT_FILE);
+    let files = walk.files.iter().map(|found| &found.path);
+    let files = files.filter(is).filter(|path| !read(path));
+    let folders = walk.folders.iter().filter(is);
+    files
+        .map(|path| (path.clone(), false))
+        .chain(folders.map(|path| (path.clone(), true)))
+        .collect()
+}
+
+/// What is said of a file or a folder that stands where a project file would, under its name but
+/// for the case or as a folder: an error, since the project that it is meant to declare is none.
+fn said_of_name(origin: &Origin, path: FilePath, is_folder: bool) -> Said {
+    let message = if is_folder {
+        format!(
+            "a folder has the name of the project file, `{KEPT_FILE}`, so no project is read here"
+        )
+    } else {
+        format!("a project file is named `{KEPT_FILE}`, in lower case, so this one is not read")
+    };
+    said_of(origin, path, Code::Unreadable, message, true)
 }
 
 /// What is said of what a walk left out, with the path below the root of a path below the folder
@@ -319,8 +385,9 @@ fn stopped(origin: &Origin, path: Option<FilePath>, why: Stopped) -> Said {
 /// The files of one root (the module doc of `crate::registry`, step 2): the files that a kind of
 /// its scope reads, and a problem for each personal file inside a repository, each file of a
 /// later kind, and each file that no kind reads in a folder that a pattern names, or at the top
-/// with the ending of a definition.
-pub(crate) fn list(kinds: &Kinds, root: &Root, files: &dyn Files) -> Listing {
+/// with the ending of a definition. `before` has the files of the root that the snapshot before
+/// holds, of which the listing says which it may have missed.
+pub(crate) fn list(kinds: &Kinds, root: &Root, before: &[&FilePath], files: &dyn Files) -> Listing {
     let scope = root.scope();
     let in_repository = root.in_repository();
     let built_personal = kinds
@@ -372,8 +439,27 @@ pub(crate) fn list(kinds: &Kinds, root: &Root, files: &dyn Files) -> Listing {
     };
     let walk = file::walk(files, &root.folder(), &enter, within.as_ref());
     let mut listing = Listing::default();
+    let seen: BTreeSet<&FilePath> = walk.files.iter().map(|found| &found.path).collect();
+    let missed = before.iter().copied();
+    let missed = missed.filter(|path| !seen.contains(path) && walk.may_miss(path));
+    listing.missed = missed.cloned().collect();
+    // A project file under a wrong name at the top of a root where one is read.
+    let has_file = seen.iter().any(|path| path.as_str() == KEPT_FILE);
+    let of_name: Vec<(FilePath, bool)> = if has_file || matches!(root, Root::Home(_)) {
+        Vec::new()
+    } else {
+        let at_top = |(path, _): &(FilePath, bool)| !path.as_str().contains('/');
+        misnamed(&walk).into_iter().filter(at_top).collect()
+    };
+    for (path, is_folder) in &of_name {
+        let said = said_of_name(&origin, path.clone(), *is_folder);
+        listing.said.push(said);
+    }
     for found in walk.files {
         let path = found.path;
+        if of_name.iter().any(|(of, _)| *of == path) {
+            continue;
+        }
         if let Some((kind, _)) = personal
             .iter()
             .find(|(_, pattern)| pattern.fits_path(&path))
@@ -1206,7 +1292,7 @@ mod tests {
                 ("projects/loose/router.toml", ""),
             ],
         );
-        let (roots, said) = roots_of(&kinds(), &[Root::Home(PathBuf::from("home"))], &memory);
+        let (roots, said) = roots_of(&kinds(), &[Root::Home(PathBuf::from("home"))], &[], &memory);
         assert_eq!(
             roots,
             [

@@ -37,6 +37,19 @@
 //! of half a file, or a typing mistake, leaves the daemon on what worked, and `hive check` says
 //! what is wrong. A file that never loaded is left out.
 //!
+//! A file goes where a listing of its folder no longer has it, and where its root is taken out.
+//! A folder that cannot be listed says nothing of its files, as after a change of rights or while a
+//! drive is away: each file at or below it that loaded once keeps its last definition, its version
+//! and its places, and the problem names the folder. That holds for the `.hive/` of a checkout, for
+//! a checkout that cannot be read itself, and for the kept projects of the home at each depth, and
+//! it holds for a link whose end is away or that leads out of its checkout since, and where the
+//! listing stopped at the most files. A folder that is not there holds no file, so the files of a
+//! checkout that was deleted go. A drive is away where the system no longer names it: one whose
+//! mount point is left as an empty folder reads as a folder that was emptied.
+//!
+//! A project file under a wrong name makes no project and is an `unreadable` error that names it: a
+//! folder named `project.toml`, and a file whose name differs from that one by its case alone.
+//!
 //! # Keeping a version
 //!
 //! A snapshot is never changed. A run takes [`Registry::current`] when it starts and keeps that

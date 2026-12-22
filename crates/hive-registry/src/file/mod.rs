@@ -238,7 +238,8 @@ pub enum Standing {
 
 /// The files that the registry reads.
 pub trait Files: Send + Sync {
-    /// The entries of a folder, in the order of their names. A folder that is not there has none.
+    /// The entries of a folder, in the order of their names. A folder that is not there has none,
+    /// and one of which nobody knows, as on a drive that is away, is an error.
     fn items(&self, folder: &Path) -> io::Result<Vec<Item>>;
     /// The stamp of a file, or `None` where it is not there.
     fn stamp(&self, file: &Path) -> io::Result<Option<Stamp>>;
@@ -247,7 +248,8 @@ pub trait Files: Send + Sync {
     fn read(&self, file: &Path) -> io::Result<Vec<u8>>;
     /// The canonical path of a folder or a file, where it has one: to enter no folder twice and to
     /// know one root under two spellings. It follows every link, and is asked of no place that a
-    /// link of a repository names.
+    /// link of a repository names. `NotFound` says that nothing stands there, and any other error
+    /// that nobody knows.
     fn canonical(&self, path: &Path) -> io::Result<PathBuf>;
     /// The entries of a folder as they stand: a link is an entry of its own, and nothing is asked
     /// of where it leads. Files that hold no link give their items.
@@ -304,7 +306,7 @@ pub struct Disk;
 
 impl Files for Disk {
     fn items(&self, folder: &Path) -> io::Result<Vec<Item>> {
-        let entries = match std::fs::read_dir(folder) {
+        let entries = match std::fs::read_dir(folder).map_err(|error| asked(folder, error)) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(error),
@@ -400,8 +402,27 @@ impl Files for Disk {
     }
 
     fn canonical(&self, path: &Path) -> io::Result<PathBuf> {
-        std::fs::canonicalize(by_name(path))
+        std::fs::canonicalize(by_name(path)).map_err(|error| asked(path, error))
     }
+}
+
+/// The error of a question about a path whose links were followed. The system says that nothing is
+/// there also where the way to it is away, as a drive that is taken out for a moment: no folder on
+/// the way is there, or the nearest one that is there is a link whose end is not. That is no
+/// answer, and nobody knows then what stands at the path, so it is told apart from `NotFound`.
+fn asked(path: &Path, error: io::Error) -> io::Error {
+    if error.kind() != io::ErrorKind::NotFound {
+        return error;
+    }
+    let mut above = path.ancestors().filter(|at| !at.as_os_str().is_empty());
+    let known = match above.find(|at| std::fs::symlink_metadata(at).is_ok()) {
+        Some(nearest) => std::fs::metadata(nearest).is_ok(),
+        None => !path.has_root(),
+    };
+    if known {
+        return error;
+    }
+    io::Error::new(io::ErrorKind::NotConnected, "the way to it is not there")
 }
 
 /// A path as the system reads a name: on Windows the canonical path of its folder with its last
@@ -681,6 +702,18 @@ pub(crate) enum Stop {
     TooManyLinks(Option<FilePath>),
 }
 
+impl Stop {
+    /// The path at or below which the walk may have missed a file, or `None` where it may have
+    /// missed one anywhere.
+    fn hides(&self) -> Option<&FilePath> {
+        match self {
+            Self::Unreadable(path) | Self::Leaves(path) | Self::TooManyLinks(path) => path.as_ref(),
+            Self::TooDeep(path) => Some(path),
+            Self::TooMany => None,
+        }
+    }
+}
+
 /// What a walk found.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub(crate) struct Walk {
@@ -688,9 +721,23 @@ pub(crate) struct Walk {
     pub(crate) files: Vec<Found>,
     /// What it left out, and why.
     pub(crate) stops: Vec<Stop>,
+    /// The folders that it met, entered or not.
+    pub(crate) folders: Vec<FilePath>,
     /// The files and the folders whose name no path can hold, a name that is not UTF-8 or that
     /// holds a `\`. None of them is read, and no such folder is entered.
     pub(crate) unheld: Vec<Unheld>,
+}
+
+impl Walk {
+    /// Whether the walk may have missed a file at a path: it did not see the whole of a folder there.
+    pub(crate) fn may_miss(&self, path: &FilePath) -> bool {
+        self.stops.iter().any(|stop| {
+            stop.hides().is_none_or(|at| {
+                let rest = path.as_str().strip_prefix(at.as_str());
+                rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+        })
+    }
 }
 
 /// A file or a folder whose name no path can hold.
@@ -715,6 +762,8 @@ pub(crate) struct Checkout {
     canonical: PathBuf,
     /// The spelling that named the checkout, where it counts and is not its canonical path.
     named: Option<PathBuf>,
+    /// Whether nobody knows if the checkout is there, as on a drive that is away.
+    away: bool,
 }
 
 impl Checkout {
@@ -723,12 +772,19 @@ impl Checkout {
     /// place that a link of the repository names. Where it has none, as where nothing stands
     /// there, the checkout is known by the spelling alone.
     pub(crate) fn named(files: &dyn Files, named: &Path) -> Self {
-        let canonical = files.canonical(named).unwrap_or_else(|_| named.to_owned());
+        let canonical = files.canonical(named);
+        let error = canonical.as_ref().err();
+        let away = error.is_some_and(|error| error.kind() != io::ErrorKind::NotFound);
+        let canonical = canonical.unwrap_or_else(|_| named.to_owned());
         // A spelling with a `..` is not kept. One that is not written whole is kept, and counts
         // for nothing: it is the start of no text written whole (`inside_by_text`).
         let plain = named.components().all(|step| step != Component::ParentDir);
         let named = (plain && !same_place(named, &canonical)).then(|| named.to_owned());
-        Self { canonical, named }
+        Self {
+            canonical,
+            named,
+            away,
+        }
     }
 
     /// A checkout known by its canonical path alone.
@@ -736,6 +792,7 @@ impl Checkout {
         Self {
             canonical: canonical.to_owned(),
             named: None,
+            away: false,
         }
     }
 
@@ -763,7 +820,9 @@ impl Checkout {
 /// the checkout of a repository, `folder` is a folder of the checkout by its last name, and the
 /// walk follows no link: it works out where each link leads from its text, within the checkout
 /// alone, and says a link that leads out of it, or through too many links (the module doc,
-/// # Links). A link that points nowhere is taken as a file without a stamp, and its read fails.
+/// # Links). A link that points nowhere is taken as a file without a stamp, and its read fails. So
+/// is an entry of which nobody knows what it is, as a link of the home whose end is not there, but
+/// where `enter` takes its name it is a folder that could not be listed.
 pub(crate) fn walk(
     files: &dyn Files,
     folder: &Path,
@@ -785,6 +844,7 @@ pub(crate) fn walk(
             walker.entered.insert(top);
             walker.below(folder, None, 0);
         }
+        Some(within) if within.away => walker.walk.stops.push(Stop::Unreadable(None)),
         Some(within) => {
             let name = folder.file_name().map_or_else(PathBuf::new, PathBuf::from);
             match Trail::new(files, within, 0).follow(within.canonical(), &name) {
@@ -794,6 +854,7 @@ pub(crate) fn walk(
                 }
                 // A folder that is not there holds no file.
                 Led::Missing(_) => {}
+                Led::Unknown(_) => walker.walk.stops.push(Stop::Unreadable(None)),
                 Led::Leaves => walker.walk.stops.push(Stop::Leaves(None)),
                 Led::TooManyLinks => walker.walk.stops.push(Stop::TooManyLinks(None)),
             }
@@ -865,6 +926,7 @@ impl Walker<'_> {
                     self.walk.files.push(Found { path, stamp, place });
                 }
                 Taken::Folder(inner, known) => {
+                    self.walk.folders.push(path.clone());
                     if !(self.enter)(&path) || self.entered.contains(&known) {
                         continue;
                     }
@@ -879,11 +941,24 @@ impl Walker<'_> {
         }
     }
 
+    /// An entry of which nobody knows what it is: a folder that could not be listed where the walk
+    /// would enter one of its name, and else a file without a stamp, whose read says what is wrong.
+    fn unknown(&mut self, path: &FilePath, place: Option<PathBuf>) -> Option<Taken> {
+        if (self.enter)(path) {
+            self.walk.stops.push(Stop::Unreadable(Some(path.clone())));
+            return None;
+        }
+        Some(Taken::File(None, place))
+    }
+
     /// What an entry is: followed through its links without a bound, or within a checkout worked
     /// out from the text of its links. `None` where it is not taken, and what was said of it.
     fn taken(&mut self, folder: &Path, item: &Item, path: &FilePath) -> Option<Taken> {
         let inner = folder.join(&item.name);
         let Some(within) = self.within else {
+            if !item.folder && item.stamp.is_none() {
+                return self.unknown(path, None);
+            }
             if !item.folder {
                 return Some(Taken::File(item.stamp, None));
             }
@@ -894,21 +969,23 @@ impl Walker<'_> {
             return Some(Taken::Folder(inner, known));
         };
         if !item.link {
-            return Some(if item.folder {
-                Taken::Folder(inner.clone(), inner)
-            } else {
-                Taken::File(item.stamp, Some(inner))
-            });
+            return match item.stamp {
+                _ if item.folder => Some(Taken::Folder(inner.clone(), inner)),
+                None => self.unknown(path, Some(inner)),
+                stamp => Some(Taken::File(stamp, Some(inner))),
+            };
         }
         let led = match self.files.standing(&inner) {
             Ok(Standing::Link(text)) => Trail::new(self.files, within, 1).follow(folder, &text),
             // The entry stopped being a link since the listing: it is taken as it stands now.
             Ok(Standing::Folder) => Led::To(inner.clone()),
-            Ok(Standing::File(_)) | Err(_) => Led::Missing(inner.clone()),
+            Ok(Standing::File(_)) => Led::Missing(inner.clone()),
+            Err(error) => Led::none(&error, inner.clone()),
         };
         let place = match led {
             Led::To(place) => place,
             Led::Missing(place) => return Some(Taken::File(None, Some(place))),
+            Led::Unknown(place) => return self.unknown(path, Some(place)),
             Led::Leaves => {
                 self.walk.stops.push(Stop::Leaves(Some(path.clone())));
                 return None;
@@ -921,7 +998,8 @@ impl Walker<'_> {
         Some(match self.files.standing(&place) {
             Ok(Standing::Folder) => Taken::Folder(place.clone(), place),
             Ok(Standing::File(stamp)) => Taken::File(Some(stamp), Some(place)),
-            Ok(Standing::Link(_)) | Err(_) => Taken::File(None, Some(place)),
+            Ok(Standing::Link(_)) => Taken::File(None, Some(place)),
+            Err(_) => return self.unknown(path, Some(place)),
         })
     }
 }
@@ -933,10 +1011,23 @@ enum Led {
     To(PathBuf),
     /// To a name of the checkout that is not there: the place where it would stand.
     Missing(PathBuf),
+    /// To a name of the checkout of which the system does not say whether it is there: its place.
+    Unknown(PathBuf),
     /// Out of the checkout, at a step that was not taken.
     Leaves,
     /// Through more than [`MOST_LINKS`] links.
     TooManyLinks,
+}
+
+impl Led {
+    /// What the error of a question about a place says: that nothing is there, or nothing at all.
+    fn none(error: &io::Error, place: PathBuf) -> Self {
+        if error.kind() == io::ErrorKind::NotFound {
+            Self::Missing(place)
+        } else {
+            Self::Unknown(place)
+        }
+    }
 }
 
 /// The way of one name through the links that it meets, within a checkout.
@@ -998,7 +1089,7 @@ impl<'a> Trail<'a> {
                             }
                         }
                         Ok(Standing::Folder | Standing::File(_)) => at = next,
-                        Err(_) => return Led::Missing(next),
+                        Err(error) => return Led::none(&error, next),
                     }
                 }
                 Component::RootDir | Component::Prefix(_) => return Led::Leaves,
@@ -1150,7 +1241,7 @@ pub fn repository_of(
         !home.is_hive_of(files, above)
             && match Trail::new(files, &Checkout::at(above), 0).follow(above, &marker) {
                 Led::To(place) => matches!(files.standing(&place), Ok(Standing::File(_))),
-                Led::Missing(_) => false,
+                Led::Missing(_) | Led::Unknown(_) => false,
                 Led::Leaves | Led::TooManyLinks => true,
             }
     };
@@ -1478,6 +1569,77 @@ mod tests {
         let top = walk_top(&Chain);
         assert_eq!(top.files.len(), 1);
         assert!(top.stops.is_empty());
+    }
+
+    #[test]
+    fn a_walk_may_have_missed_what_stands_at_or_below_what_it_did_not_see() {
+        let path = |text: &str| FilePath::new(text).unwrap_or_else(|| panic!("{text} is a path"));
+        let misses = |stop: Stop| {
+            let walk = Walk {
+                stops: vec![stop],
+                ..Walk::default()
+            };
+            ["a", "a/b.toml", "ab.toml", "c.toml"].map(|text| walk.may_miss(&path(text)))
+        };
+        let below = [true, true, false, false];
+        let at = || path("a");
+        assert_eq!(misses(Stop::Unreadable(Some(at()))), below);
+        assert_eq!(misses(Stop::TooDeep(at())), below);
+        assert_eq!(misses(Stop::Leaves(Some(at()))), below);
+        assert_eq!(misses(Stop::TooManyLinks(Some(at()))), below);
+        for stop in [
+            Stop::Unreadable(None),
+            Stop::Leaves(None),
+            Stop::TooManyLinks(None),
+            Stop::TooMany,
+        ] {
+            assert_eq!(misses(stop), [true; 4]);
+        }
+        assert!(!Walk::default().may_miss(&at()));
+    }
+
+    /// Whether a folder of the disk has no entries, or nobody knows what it holds, and whether it is
+    /// not there, or nobody knows that.
+    fn known(folder: &Path) -> [io::ErrorKind; 2] {
+        let listed = Disk.items(folder).map(|items| assert_eq!(items, []));
+        let canonical = Disk.canonical(folder);
+        [
+            listed.map_or_else(|error| error.kind(), |()| io::ErrorKind::NotFound),
+            canonical.expect_err("nothing stands there").kind(),
+        ]
+    }
+
+    #[test]
+    fn a_folder_that_is_not_there_has_no_entries() {
+        let there = std::env::temp_dir();
+        for gone in ["no-folder-of-this-name", "no-folder-of-this-name/below"] {
+            assert_eq!(known(&there.join(gone)), [io::ErrorKind::NotFound; 2]);
+        }
+        let relative = Path::new("no-folder-of-this-name/below");
+        assert_eq!(known(relative), [io::ErrorKind::NotFound; 2]);
+    }
+
+    /// A drive that the system does not name gives no answer about what it holds.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_on_a_drive_that_is_away_is_not_an_empty_one() {
+        let mut drives = ('D'..='Z').map(|letter| PathBuf::from(format!("{letter}:\\")));
+        let away = drives.find(|drive| {
+            let asked = std::fs::symlink_metadata(drive);
+            asked.is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        });
+        let away = away.expect("a letter of no drive");
+        for folder in [away.join("app").join(".hive"), away.join("app")] {
+            assert_eq!(known(&folder), [io::ErrorKind::NotConnected; 2]);
+        }
+        let checkout = Checkout::named(&Disk, &away.join("app"));
+        let walk = walk(
+            &Disk,
+            &away.join("app").join(".hive"),
+            &|_| true,
+            Some(&checkout),
+        );
+        assert_eq!(walk.stops, [Stop::Unreadable(None)]);
     }
 
     /// A walk of the top alone.

@@ -330,7 +330,80 @@ fn a_checkout_named_through_a_link_to_it_knows_its_links_by_that_name() {
     a_link_out_is_refused_and_a_link_within_is_followed(place.folder());
 }
 
-/// The test above on a checkout named by its short name, on Windows where the volume makes short
+/// What stands behind a link holds while the end of the link is away, as on a drive that is taken
+/// out: a checkout, the kept projects, and a folder of the home. What is known to be gone goes.
+#[test]
+fn what_loaded_behind_a_link_holds_while_the_end_of_the_link_is_away() {
+    let place = Home::new("roots-link-away").unwrap_or_else(|error| panic!("{error}"));
+    let [drive, away, home, repo] =
+        ["drive", "away", "home", "repo"].map(|name| place.folder().join(name));
+    write(&drive.join("repo/.hive/project.toml"), PROJECT);
+    let kept = "id = \"019a3c00-0000-7000-8000-000000000007\"\n";
+    write(&drive.join("kept/project.toml"), kept);
+    write(&drive.join("roles/one.md"), ROLE);
+    std::fs::create_dir_all(home.join("projects")).unwrap_or_else(|error| panic!("{error}"));
+    link_folder(&drive.join("repo"), &repo);
+    link_folder(&drive.join("kept"), &home.join("projects").join("kept"));
+    link_folder(&drive.join("roles"), &home.join("roles"));
+    let moved = |from: &Path, to: &Path| {
+        std::fs::rename(from, to).unwrap_or_else(|error| panic!("{error}"));
+    };
+    let mut registry = Registry::new(every(), &home);
+    registry.load(&Disk, at());
+    let before = registry.add_repository(&repo, &Disk);
+    assert_eq!(codes(&before), []);
+    let held = |snapshot: &Snapshot| (snapshot.all::<ProjectKind>().len(), roles(snapshot).len());
+    assert_eq!(held(&before), (2, 1));
+
+    moved(&drive, &away);
+    assert!(
+        registry
+            .scan(&Disk, at())
+            .is_none_or(|changed| changed.files.is_empty())
+    );
+    let now = registry.current();
+    assert_eq!(held(&now), (2, 1));
+    assert_eq!(now.roots(), before.roots());
+    let folders = ["home/projects/kept", "home/roles", "repo/.hive"];
+    let mut told = codes(&now);
+    told.sort_by(|one, other| one.0.cmp(&other.0));
+    assert_eq!(
+        told,
+        folders.map(|folder| (folder.to_owned(), Code::Unreadable))
+    );
+
+    // It is back without the checkout, whose link leads nowhere still, and without the role.
+    std::fs::remove_file(away.join("roles/one.md")).unwrap_or_else(|error| panic!("{error}"));
+    moved(&away.join("repo"), &place.folder().join("other"));
+    moved(&away, &drive);
+    registry.scan(&Disk, at());
+    let now = registry.current();
+    assert_eq!(held(&now), (2, 0));
+    assert_eq!(codes(&now), [("repo/.hive".to_owned(), Code::Unreadable)]);
+
+    // A checkout that was deleted, with no link to it, is known to be gone.
+    let plain = place.folder().join("plain");
+    write(
+        &plain.join(".hive/project.toml"),
+        &PROJECT.replace("06", "08").replace("shop", "plain"),
+    );
+    assert_eq!(held(&registry.add_repository(&plain, &Disk)), (3, 0));
+    std::fs::remove_dir_all(&plain).unwrap_or_else(|error| panic!("{error}"));
+    registry.scan(&Disk, at());
+    let now = registry.current();
+    assert_eq!(held(&now), (2, 0));
+    assert_eq!(codes(&now), [("repo/.hive".to_owned(), Code::Unreadable)]);
+
+    // The checkout is back, and its file is gone.
+    moved(&place.folder().join("other"), &drive.join("repo"));
+    std::fs::remove_dir_all(drive.join("repo/.hive")).unwrap_or_else(|error| panic!("{error}"));
+    registry.scan(&Disk, at());
+    let now = registry.current();
+    assert_eq!(held(&now), (1, 0));
+    assert_eq!(codes(&now), []);
+}
+
+/// The test of the links of a checkout on one named by its short name, on Windows where the volume makes short
 /// names: a link whose text uses that name is within the checkout. Where the volume makes none,
 /// the test says so and passes over.
 #[cfg(windows)]

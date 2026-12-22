@@ -36,7 +36,9 @@ impl Shipped {
 /// `crate::registry`). A file whose stamp is the one it had is taken over from the snapshot
 /// before, and shared with it, unless `every` asks for every file to be read. A file that is read
 /// and does not load, and loaded before, keeps the definition, the version and the places it had,
-/// with the problems of its new text.
+/// with the problems of its new text. A file that the listing may have missed, since its folder
+/// could not be listed, is taken over as it was: only a listing that saw the folder says that a file
+/// is gone.
 pub(super) fn refresh(
     kinds: &Kinds,
     roots: &[Root],
@@ -50,17 +52,35 @@ pub(super) fn refresh(
         .iter()
         .map(|file| ((&file.origin, &file.path), file))
         .collect();
-    let (roots, mut said) = load::roots_of(kinds, roots, files);
+    let (roots, mut said) = load::roots_of(kinds, roots, &before.roots, files);
     said.extend(shipped.refused.iter().cloned());
     let mut read_files = shipped.files.clone();
     for root in &roots {
-        let listing = load::list(kinds, root, files);
-        said.extend(listing.said);
+        let origin = Origin::Root(root.clone());
+        let of_root = before.files.iter().filter(|file| file.origin == origin);
+        let paths: Vec<&FilePath> = of_root.map(|file| &file.path).collect();
+        let listing = load::list(kinds, root, &paths, files);
+        // A kept project whose own folder cannot be listed stands at or below a folder that the walk
+        // for the kept projects told already with the same words: one cause is told once.
+        let folder = root.folder();
+        for one in listing.said {
+            let told = |other: &Said| {
+                other.problem.message == one.problem.message
+                    && folder.starts_with(&other.problem.file)
+            };
+            if one.path.is_some() || !said.iter().any(told) {
+                said.push(one);
+            }
+        }
+        for path in &listing.missed {
+            let old = earlier.get(&(&origin, path)).copied();
+            read_files.extend(old.filter(|old| old.loaded.is_some()).cloned());
+        }
         for listed in listing.files {
             let Some(kind) = kinds.built().get(listed.kind) else {
                 continue;
             };
-            let origin = Origin::Root(root.clone());
+            let origin = origin.clone();
             let old = earlier.get(&(&origin, &listed.path)).copied();
             // A read that failed is tried again at the next scan, whatever the stamp says: the
             // failure may have passed, as a file that an editor or a scanner held a moment.
