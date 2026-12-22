@@ -3,16 +3,26 @@
 //! The stand-in keeps its processes in memory. Each starts with the version installed at the time
 //! and keeps it, as a harness that runs keeps the version it was started from. The toy's reach of a
 //! session names its process and the version that the process reported as it started, so the toy
-//! compares a token with the session's version without asking the harness.
+//! compares a token with the session's version without asking the harness. A session of the
+//! stand-in asks a permission or a question where the suite has it ask ([`StandIn::ask`]), and the
+//! toy answers only what a session asked and did not have answered, as a harness that asks from
+//! outside takes an answer only to what it asked. It takes an id and a setting in a form of its own
+//! alone ([`FORM`]), which the stand-in gives the suite ([`StandIn::harness_id`],
+//! [`StandIn::dial`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use hive_core::id::ExternalId;
+use hive_core::id::{ExternalId, SessionId};
+use hive_core::placement::{DialSetting, PlacementFields};
 
 use crate::control::{CarryOver, Control, ControlError, Launch, Launched, Reach, Sink, Steer};
 use crate::declare::{Declaration, HarnessVersion, NotVersion, Tested, Untested};
-use crate::suite::StandIn;
+use crate::suite::{Asking, StandIn};
+
+/// How each id of a session of the toy, and each setting of its model and its effort, begins. The toy
+/// refuses another.
+const FORM: &str = "toy-";
 
 /// A process of the stand-in harness: the session it runs, the version it started with, and what
 /// it was sent.
@@ -20,6 +30,10 @@ struct Process {
     session: String,
     version: Option<HarnessVersion>,
     sent: Vec<String>,
+    /// The harness's id of the session, once the toy named it.
+    harness_id: Option<ExternalId>,
+    /// What the session asked and did not have answered.
+    asked: BTreeSet<String>,
 }
 
 /// What the stand-in harness holds: the version installed, its processes, and every call that
@@ -61,6 +75,8 @@ impl ToyHarness {
                 session,
                 version: version.clone(),
                 sent: Vec::new(),
+                harness_id: None,
+                asked: BTreeSet::new(),
             },
         );
         (id, version)
@@ -74,6 +90,30 @@ impl ToyHarness {
             .get_mut(&id)
             .map(|process| process.sent.push(what))
             .is_some()
+    }
+
+    /// Names the harness's id of the session of a process.
+    fn name(&self, id: u64, harness_id: &ExternalId) {
+        if let Some(process) = self.held().processes.get_mut(&id) {
+            process.harness_id = Some(harness_id.clone());
+        }
+    }
+
+    /// Sends a process the answer to what its session asked, where it runs and asked it: what it
+    /// asked is then answered.
+    fn answer(&self, id: u64, asking: &Asking, what: String) -> bool {
+        let mut held = self.held();
+        let answered = held
+            .processes
+            .get_mut(&id)
+            .is_some_and(|process| process.asked.remove(&format!("{asking:?}")));
+        if answered {
+            held.reached.push(format!("send {id} {what}"));
+            if let Some(process) = held.processes.get_mut(&id) {
+                process.sent.push(what);
+            }
+        }
+        answered
     }
 
     /// Ends a process, where it runs.
@@ -98,6 +138,33 @@ impl StandIn for ToyHarness {
 
     fn reached(&self) -> Vec<String> {
         self.held().reached.clone()
+    }
+
+    fn asks(&self) -> bool {
+        true
+    }
+
+    fn ask(&self, session: &ExternalId, asking: &Asking) {
+        for process in self.held().processes.values_mut() {
+            if process.harness_id.as_ref() == Some(session) {
+                process.asked.insert(format!("{asking:?}"));
+            }
+        }
+    }
+
+    fn harness_id(&self, drawn: &ExternalId) -> ExternalId {
+        let known = "toy-harness"
+            .parse()
+            .map(|harness| SessionId::derived(&harness, None, drawn));
+        known
+            .ok()
+            .and_then(|known| ExternalId::from_reported(&format!("{FORM}{known}")).ok())
+            .unwrap_or_else(|| drawn.clone())
+    }
+
+    fn dial(&self, drawn: &DialSetting) -> DialSetting {
+        DialSetting::try_from(format!("{FORM}{}", drawn.reported()))
+            .unwrap_or_else(|_| drawn.clone())
     }
 
     fn running(&self) -> Vec<String> {
@@ -159,6 +226,24 @@ impl ToyControl {
         }
     }
 
+    /// Refuses a model, an effort or the id of an earlier session that is not in the form of the toy.
+    fn takes(launch: &Launch, resumed: Option<&ExternalId>) -> Result<(), ControlError> {
+        let dials = match &*launch.placement {
+            PlacementFields::Chosen { model, effort, .. } => [Some(model), effort.as_ref()],
+            PlacementFields::Observed { model, effort, .. } => [model.as_ref(), effort.as_ref()],
+        };
+        let ours = dials
+            .into_iter()
+            .flatten()
+            .all(|dial| dial.reported().starts_with(FORM))
+            && resumed.is_none_or(|id| id.reported().starts_with(FORM));
+        if ours {
+            Ok(())
+        } else {
+            Err(ControlError::Harness(Box::new(NotVersion)))
+        }
+    }
+
     /// Starts a session, and leaves no process where the harness reports another version than the
     /// token's as it starts. A session that it resumes runs under the harness's id of the session
     /// that it takes up again, and any other under an id of the harness's own, which names its
@@ -184,6 +269,7 @@ impl ToyControl {
             None => ExternalId::from_reported(&format!("toy-session-{id}"))
                 .map_err(|_| ControlError::Harness(Box::new(NotVersion)))?,
         };
+        self.harness.name(id, &harness_id);
         let reach = Reach::new(format!("{id}:{}", tested.version()));
         Ok(Launched::new(harness_id, reach))
     }
@@ -207,6 +293,7 @@ impl Control for ToyControl {
         _sink: Arc<dyn Sink>,
     ) -> Result<Launched, ControlError> {
         self.given(tested)?;
+        Self::takes(&launch, None)?;
         self.start(&launch, tested, None)
     }
 
@@ -215,7 +302,11 @@ impl Control for ToyControl {
         if !self.declaration.can(steer.needs()) {
             return Err(ControlError::Cannot);
         }
-        if self.harness.send(id, format!("{steer:?}")) {
+        let sent = match Asking::of(&steer) {
+            Some(asking) => self.harness.answer(id, &asking, format!("{steer:?}")),
+            None => self.harness.send(id, format!("{steer:?}")),
+        };
+        if sent {
             Ok(())
         } else {
             Err(ControlError::Gone)
@@ -234,6 +325,10 @@ impl Control for ToyControl {
             .is_some_and(|needs| !self.declaration.can(needs))
         {
             return Err(ControlError::Cannot);
+        }
+        match &carry {
+            CarryOver::Resume { launch, from, .. } => Self::takes(launch, Some(from))?,
+            CarryOver::Fresh { launch, .. } => Self::takes(launch, None)?,
         }
         match &carry {
             CarryOver::Resume {
