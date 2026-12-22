@@ -42,6 +42,35 @@
           "recommended": 0,
           "rule_takes": null,
           "run": "01a24a94-de80-7006-8001-000000000000",
+          "said": {
+            "answer": null,
+            "options": [
+              {
+                "text": {
+                  "cut": false,
+                  "text": "Option 1"
+                },
+                "then": {
+                  "cut": false,
+                  "text": "The agent takes option 1."
+                }
+              },
+              {
+                "text": {
+                  "cut": false,
+                  "text": "Option 2"
+                },
+                "then": {
+                  "cut": false,
+                  "text": "The agent takes option 2."
+                }
+              }
+            ],
+            "question": {
+              "cut": false,
+              "text": "May the tool run?"
+            }
+          },
           "session": "01a24a9f-db00-7008-8002-000000000000",
           "state": "open",
           "unpriced": false,
@@ -69,6 +98,14 @@
           "recommended": null,
           "rule_takes": null,
           "run": "01a24a94-de80-7006-8001-000000000000",
+          "said": {
+            "answer": null,
+            "options": [],
+            "question": {
+              "cut": false,
+              "text": "The agent finished its turn. What is next?"
+            }
+          },
           "session": "01a24a96-b340-7008-8001-000000000000",
           "state": "open",
           "unpriced": false,

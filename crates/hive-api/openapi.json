@@ -3381,6 +3381,17 @@
             ],
             "description": "Its run, or `null`."
           },
+          "said": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Said"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Its words: of the question, of the options and of the answer in force. `null` where the\nserver holds none of them. An answer leaves out a member that is `null`."
+          },
           "session": {
             "anyOf": [
               {
@@ -4494,6 +4505,34 @@
         "required": [
           "code"
         ],
+        "type": "object"
+      },
+      "OptionSaid": {
+        "description": "The words of an option, each `null` where the server does not hold them.",
+        "properties": {
+          "text": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Words"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the option says."
+          },
+          "then": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Words"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the agent does where it is chosen."
+          }
+        },
         "type": "object"
       },
       "PageToken": {
@@ -6084,6 +6123,44 @@
           "cursor",
           "at",
           "items"
+        ],
+        "type": "object"
+      },
+      "Said": {
+        "description": "The words of an item, each `null` where the server does not hold them.",
+        "properties": {
+          "answer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Words"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The answer in force, where it was given in words, alone or beside an option."
+          },
+          "options": {
+            "description": "The options, one for each of the item's, in their places from 0.",
+            "items": {
+              "$ref": "#/components/schemas/OptionSaid"
+            },
+            "type": "array"
+          },
+          "question": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Words"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The question."
+          }
+        },
+        "required": [
+          "options"
         ],
         "type": "object"
       },
@@ -7760,6 +7837,24 @@
           }
         ]
       },
+      "Words": {
+        "description": "One text of an item, as words to read: at most [`WORDS_MOST`] bytes of it.",
+        "properties": {
+          "cut": {
+            "description": "Whether the text goes on past what is given here.",
+            "type": "boolean"
+          },
+          "text": {
+            "description": "The text, sanitised. A client draws it as text and acts on no markup and no control\ncharacter in it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text",
+          "cut"
+        ],
+        "type": "object"
+      },
       "WorkerDecision": {
         "description": "The decision of a worker hosted in a session: the agent of the worker, which is the agent of\nthe `placement.decided` that holds it, and the decision as that event holds it. Serialised as\n`{\"agent\":\"<id>\",\"event\":\"<id>\",\"decided\":{...}}`.",
         "properties": {
@@ -7888,7 +7983,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.12.0"
+    "version": "1.13.0"
   },
   "openapi": "3.1.1",
   "paths": {

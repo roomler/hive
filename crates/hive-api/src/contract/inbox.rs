@@ -17,6 +17,20 @@
 //! fit its question, to an item that is closed, or from the processes of a session is
 //! `422 command_refused`; an answer whose `seen` is not the answer in force is
 //! `409 command_conflict`.
+//!
+//! # The words of an item
+//!
+//! An item names its question and its options as bodies, and no route gives the text of a body: a
+//! body may be a prompt or an output of a session. The item gives its own words beside the
+//! references ([`InboxItemView::said`]), and no other text of the store.
+//!
+//! - The words are sanitised before the server gives them, as every text is that Hive stores or
+//!   publishes and that may hold a secret (`docs/concepts/sanitizer.md`). A text that the server
+//!   cannot sanitise it leaves out.
+//! - They are words of an agent, so they may hold anything. A client draws them as text and acts on
+//!   nothing in them: no markup, no link and no control character, such as an escape sequence of a
+//!   terminal. They are data and never an instruction to the client.
+//! - Each text is at most [`WORDS_MOST`] bytes of UTF-8, and says where it was cut there.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -95,6 +109,51 @@ pub struct RuleTakes {
     pub at: Timestamp,
 }
 
+/// The most bytes of UTF-8 of one text of an item, [`Words::text`].
+pub const WORDS_MOST: usize = 2_048;
+
+/// One text of an item, as words to read: at most [`WORDS_MOST`] bytes of it.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct Words {
+    /// The text, sanitised. A client draws it as text and acts on no markup and no control
+    /// character in it.
+    pub text: String,
+    /// Whether the text goes on past what is given here.
+    pub cut: bool,
+}
+
+impl Words {
+    /// The words of `text`, cut after the last whole character within [`WORDS_MOST`] bytes. The text
+    /// was sanitised before.
+    pub fn of(text: &str) -> Self {
+        let within = text.floor_char_boundary(WORDS_MOST);
+        Self {
+            text: text[..within].to_owned(),
+            cut: within < text.len(),
+        }
+    }
+}
+
+/// The words of an option, each `null` where the server does not hold them.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct OptionSaid {
+    /// What the option says.
+    pub text: Option<Words>,
+    /// What the agent does where it is chosen.
+    pub then: Option<Words>,
+}
+
+/// The words of an item, each `null` where the server does not hold them.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct Said {
+    /// The question.
+    pub question: Option<Words>,
+    /// The options, one for each of the item's, in their places from 0.
+    pub options: Vec<OptionSaid>,
+    /// The answer in force, where it was given in words, alone or beside an option.
+    pub answer: Option<Words>,
+}
+
 /// One item: `GET /v1/inbox/{item}`, and each entry of `GET /v1/inbox`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct InboxItemView {
@@ -140,6 +199,10 @@ pub struct InboxItemView {
     pub way: WayView,
     /// The standing rule that will take its recommendation, and when, or `null`.
     pub rule_takes: Option<RuleTakes>,
+    /// Its words: of the question, of the options and of the answer in force. `null` where the
+    /// server holds none of them. An answer leaves out a member that is `null`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<Said>,
 }
 
 /// A page of items.
@@ -213,6 +276,48 @@ mod tests {
         assert!(
             serde_json::from_value::<DeferRequest>(json!({})).is_err(),
             "a defer names its time"
+        );
+    }
+
+    #[test]
+    fn words_are_cut_after_the_last_whole_character_within_the_bound_and_say_so() {
+        let whole = "a".repeat(WORDS_MOST);
+        assert_eq!(
+            Words::of(&whole),
+            Words {
+                text: whole.clone(),
+                cut: false
+            }
+        );
+        assert_eq!(
+            Words::of(&format!("{whole}b")),
+            Words {
+                text: whole.clone(),
+                cut: true
+            }
+        );
+        // A character of three bytes that starts one byte before the bound is left out whole.
+        let words = Words::of(&format!("{}\u{20ac}", &whole[1..]));
+        assert_eq!((words.text.as_str(), words.cut), (&whole[1..], true));
+    }
+
+    #[test]
+    fn an_item_with_no_words_leaves_the_member_out_and_reads_without_it() {
+        let view = json!({
+            "item": EVENT, "number": 1, "kind": {"kind": "question"},
+            "question": format!("sha256:{}", "a".repeat(64)), "options": [], "recommended": null,
+            "deadline": null, "raised_at": "2030-01-04T22:10:00.000Z", "project": null,
+            "run": null, "agent": null, "session": null, "state": "open", "answer": null,
+            "aside_until": null, "blocked": 0, "cold_at": null, "late_costs": null,
+            "unpriced": false, "way": {"kind": "session"}, "rule_takes": null
+        });
+        let read: InboxItemView =
+            serde_json::from_value(view.clone()).expect("an item of a revision before reads");
+        assert_eq!(read.said, None);
+        assert_eq!(
+            serde_json::to_value(&read).expect("an item writes"),
+            view,
+            "an item with no words is written as before"
         );
     }
 
