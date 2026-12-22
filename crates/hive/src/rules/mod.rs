@@ -9,12 +9,15 @@
 //!   before it, and [`start`] holds what a refused file would decide and asks the person.
 //! - [`table`] is the file `<home>/rules/list.json`, which the daemon writes at each change of
 //!   the list in force and which the shim and `hive rules` read.
+//! - [`daemon`] is what the daemon keeps of them: the asker of the list in force, made at its
+//!   start and again after each scan that changed the file.
 //!
 //! - [`hook`] is the way back: the job of a hook asks the list in force, and its decisions become
 //!   events of the log in the batch of the input that asked, before the reply.
 //! - [`ids`] draws the ids of those decisions from the seed of the hook's stamp.
 //! - [`fallback`] is the shim's answer where the daemon did not answer in time, by the table.
 
+pub mod daemon;
 pub mod fallback;
 pub mod file;
 pub mod hook;
