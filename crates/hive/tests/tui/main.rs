@@ -14,11 +14,15 @@
 //!   budget, and a frame of a thousand cards with long shared names within the 250 ms between two
 //!   live frames, each held by the timeout of a channel, on the answers of `hive daemon` over the
 //!   golden log `export-214`.
+//! - `console`: on Windows, the binary started without a console, as a shortcut starts it, opens one
+//!   of its own and draws there.
 //! - `served`: `hive daemon` of this build over a home whose store holds a golden log.
 //!
 //! The tests come with the steps that build what they hold.
 
 mod budget;
+#[cfg(windows)]
+mod console;
 mod ends;
 mod pty;
 mod served;
