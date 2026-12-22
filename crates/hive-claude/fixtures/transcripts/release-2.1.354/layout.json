@@ -1,0 +1,14 @@
+{
+  "h1-base": "000a000a-aa00-0aa0-0000-aa0a0a0a0aa2.jsonl",
+  "h2-resume": "000a000a-aa00-0aa0-0000-aa0a0a0a0aa2.jsonl",
+  "h3-fork": "aa0000a0-0000-00a0-00a0-a00a0a0a0006.jsonl",
+  "h4-failure": "0aaa0a00-0aa0-00a0-a00a-aa00a0000a08.jsonl",
+  "h1-async-teardown": "0000a00a-a0a0-0a0a-a000-000a00a00011.jsonl",
+  "h2-killed": "0a0000aa-0aa0-0a00-a000-0a000aaa0a2c.jsonl",
+  "h3-tasks": "aa00a0a0-0000-00a0-0a00-00000aaa00cf.jsonl",
+  "i1-sitting": "a0a00a0a-0aa0-000a-0aaa-0a00aa00a0fd.jsonl",
+  "i1-sitting-clear": "00000a00-00aa-000a-a000-a000000aa1a9.jsonl",
+  "i1-sitting-worker": "a0a00a0a-0aa0-000a-0aaa-0a00aa00a0fd/subagents/agent-a0000aaa00aa0009d.jsonl",
+  "b1-background": "aaa00a0a-a000-0000-0000-00aaa00a0851.jsonl",
+  "b2-background-done": "0000000a-0000-0a0a-a0aa-aa00aaa0cd0a.jsonl"
+}

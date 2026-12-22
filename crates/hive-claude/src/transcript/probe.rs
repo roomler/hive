@@ -9,10 +9,10 @@
 //! canary, and is never guessed at. A line that names no version is probed as the last version
 //! that the transcript named, and as no version before that.
 //!
-//! The table holds the shapes of every release in [`RELEASES`] alike: the first release, 2.1.332,
-//! wrote each of them. A release that drops a shape keeps it known, since a transcript of an older
-//! release may be imported at any time, and a release that adds one adds its row here with its
-//! fixture.
+//! The table holds the shapes of every release in [`RELEASES`] alike: those that the first release,
+//! 2.1.332, wrote, and after them those that each later release added. A release that drops a shape
+//! keeps it known, since a transcript of an older release may be imported at any time, and a release
+//! that adds one adds its row here with its fixture.
 
 use hive_adapter::HarnessVersion;
 
@@ -31,10 +31,11 @@ pub enum Known {
 }
 
 /// The releases whose transcripts the shapes of [`SHAPES`] are recorded from.
-pub const RELEASES: &[&str] = &["2.1.332"];
+pub const RELEASES: &[&str] = &["2.1.332", "2.1.347", "2.1.354"];
 
 /// The shapes that the tested releases wrote, each as its `type`, its `subtype` and what the
-/// importer does with it. 2.1.332 wrote every one of them.
+/// importer does with it. 2.1.332 wrote every one of them but those under the name of a later
+/// release.
 pub const SHAPES: &[(&str, Option<&str>, Known)] = &[
     ("assistant", None, Known::Read),
     ("user", None, Known::Read),
@@ -62,6 +63,14 @@ pub const SHAPES: &[(&str, Option<&str>, Known)] = &[
     ("agent-name", None, Known::Passed),
     ("api-request-route", None, Known::Passed),
     ("system", Some("compact_boundary"), Known::Passed),
+    // As of release 2.1.354. Each stands beside a line that says the same and that the importer
+    // reads or passes over: the start of a call beside the line of the call, a call that was
+    // declined beside its result, and the file that a call is about to write beside that call. What
+    // they alone hold is when the call started or was declined and which copy of the file the
+    // harness keeps, which no event takes from a transcript.
+    ("call-started", None, Known::Passed),
+    ("declined-call", None, Known::Passed),
+    ("file-history-delta", None, Known::Passed),
 ];
 
 /// What the importer does with a line of this shape, written by this version. Every tested
@@ -95,8 +104,8 @@ mod tests {
     fn every_shape_of_each_release_is_known_under_it_and_under_any_version() {
         assert_eq!(
             SHAPES.len(),
-            25,
-            "the 21 shapes of 2.1.332 and the 4 that 2.1.347 adds"
+            28,
+            "the 21 shapes of 2.1.332, the 4 that 2.1.347 adds and the 3 that 2.1.354 adds"
         );
         for release in RELEASES {
             for (kind, subtype, what) in SHAPES {

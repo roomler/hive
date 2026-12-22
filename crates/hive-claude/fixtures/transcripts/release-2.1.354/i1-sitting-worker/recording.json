@@ -1,0 +1,8 @@
+{
+  "harness": "claude-code",
+  "surfaces": [
+    "transcript"
+  ],
+  "system": "windows",
+  "version": "2.1.354"
+}
