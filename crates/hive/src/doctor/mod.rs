@@ -18,8 +18,8 @@
 //! check fails.
 //!
 //! Everything that a check learns of the machine comes through [`machine::Machine`]: the
-//! environment, the user's folder, this program, the children that it starts, the clock and the
-//! registry. The program's own is [`machine::Real`]; a test gives one with the faults that it
+//! environment, the user's folder, this program, the children that it starts, the clock, the
+//! registry and the Internet settings. The program's own is [`machine::Real`]; a test gives one with the faults that it
 //! seeds, and reads and writes real files in a folder of its own.
 //!
 //! `--json` prints the report in the format of [`report::FORMAT`], which the selftest of block
@@ -33,6 +33,8 @@ pub mod leftover;
 
 pub mod checks;
 pub mod command;
+#[cfg(windows)]
+pub mod internet;
 pub mod machine;
 pub mod report;
 
