@@ -173,24 +173,25 @@
 //! can send a hook, and one that names another process, or that reports the end of the session,
 //! moves the watch away from the process that runs it. Whose a connection is (`holder.rs`) is judged
 //! by more than that. Beside the session it follows, the watch keeps every process that a hook, a
-//! record or the file of the home (Over a restart) ever named as the harness of a session, with that
-//! session, for as long as the process runs (`Watched::named`). A later hook adds a process and
-//! takes none away, whatever the order of the two, and so does the end of the session. A record adds
-//! the process that it names also where the session ended or where Hive launched it, which the watch
-//! follows by no record. Each look of the tick drops the processes that no longer run, by their ids
-//! and their times, and keeps one whose question failed. So [`Watched::harnesses`] is what the watch
-//! follows with what it keeps. The file of the home holds what the watch follows alone, so a restart
-//! forgets the rest.
+//! record, the file of the home (Over a restart) or a keeper (`watch/keepers.rs`) ever named as the
+//! harness of a session, with that session, for as long as the process runs (`Watched::named`). A
+//! later hook adds a process and takes none away, whatever the order of the two, and so does the end
+//! of the session. A record adds the process that it names also where the session ended or where Hive
+//! launched it, which the watch follows by no record. Each look of the tick drops the processes that
+//! no longer run, by their ids and their times, and keeps one whose question failed. So
+//! [`Watched::harnesses`] is what the watch follows with what it keeps. The file of the home holds
+//! what the watch follows alone, so a restart forgets the rest.
 //!
 //! # Which process can be named
 //!
-//! A hook, a record and the file of the home name a process that can be a harness (`harness.rs`), or
-//! they name none. One that runs another program, as the terminal of the person or the first process
-//! of the system, would make everything below it a session's. So the hook is taken for its events,
-//! and the watch stays as it is, as after a hook that names no process: a session of which nothing
-//! else named a process has no known one ([`Watched::knows`]). The diagnostics say so once for each
-//! process and session, for as long as the process runs. An entry of the file that names such a
-//! process, as an earlier build of Hive wrote one, is let go of at the start and leaves the file.
+//! A hook, a record, the file of the home and a keeper name a process that can be a harness
+//! (`harness.rs`), or they name none. One that runs another program, as the terminal of the person or
+//! the first process of the system, would make everything below it a session's. So the hook is taken
+//! for its events, and the watch stays as it is, as after a hook that names no process: a session of
+//! which nothing else named a process has no known one ([`Watched::knows`]). The diagnostics say so
+//! once for each process and session, for as long as the process runs. An entry of the file that
+//! names such a process, as an earlier build of Hive wrote one, is let go of at the start and leaves
+//! the file.
 //! Where the system says that the process runs and not which program it runs, the question of it was
 //! not answered, and the session is held as unanswered: its process is not known either.
 //!
@@ -228,8 +229,11 @@ use super::diagnostics::Diagnostics;
 use super::harness::{self, Role};
 use super::sources::{self, Process, Seen, Shown};
 
+mod keepers;
 mod kept;
 
+#[cfg(test)]
+pub(crate) use keepers::tests::{record_of, write_record};
 pub use kept::WATCH_FILE;
 
 /// The header that names the process of the harness that ran a hook: its id on the node, in
@@ -415,6 +419,9 @@ pub struct Watched {
     /// Every process that was named so, that runs and that can be no harness, as it was said to the
     /// diagnostics once (the module doc, Which process can be named).
     misnamed: BTreeSet<(SessionId, u32, u64)>,
+    /// The sessions whose keepers' records named a process that ran, at the last question that asked
+    /// them (`watch/keepers.rs`).
+    by_a_keeper: BTreeSet<SessionId>,
     /// Where the home keeps it (`watch/kept.rs`), or `None` for a watch in memory alone.
     keeping: Option<kept::Keeping>,
     /// To which it says what it has to say.
@@ -462,6 +469,7 @@ impl Watched {
             spent: BTreeMap::new(),
             named: BTreeMap::new(),
             misnamed: BTreeSet::new(),
+            by_a_keeper: BTreeSet::new(),
             keeping: None,
             said: None,
         }
@@ -821,12 +829,18 @@ impl Watched {
             .is_some_and(|hold| hold.by_the_file)
     }
 
-    /// Whether it knows a process that runs `session`, by a hook or a record of the harness: then the
-    /// processes of that session are told from the person's (`inbox/sender.rs`). A session that it
-    /// holds by the file of the home alone is not known ([`Watched::by_the_file_alone`]), nor is one
-    /// that it holds as gone or as unanswered, whose last word named a process that did not run or of
-    /// which the system did not tell.
+    /// Whether it knows a process that runs `session`, by a hook, by a record of the harness or by
+    /// the record of its keeper, as last asked ([`Watched::ask_the_keepers`]): then the processes of
+    /// that session are told from the person's (`inbox/sender.rs`). A session that it holds by the
+    /// file of the home alone is not known ([`Watched::by_the_file_alone`]), nor is one that it holds
+    /// as gone or as unanswered, whose last word named a process that did not run or of which the
+    /// system did not tell.
     pub fn knows(&self, session: SessionId) -> bool {
+        self.told_of(session) || self.by_a_keeper.contains(&session)
+    }
+
+    /// Whether a hook or a record of the harness named the process of `session`.
+    fn told_of(&self, session: SessionId) -> bool {
         self.sessions
             .get(&session)
             .is_some_and(|hold| !hold.by_the_file && matches!(hold.held, Held::Under(_)))

@@ -445,7 +445,7 @@ impl Watched {
 /// Whether what a file wrote in the boot `kept` names processes of the boot `now` (the module doc,
 /// A restart of the system). Linux names each boot, and one that it does not name is no boot of a
 /// file; the other systems name none, as the times of their processes tell the boots apart.
-fn in_this_boot(kept: Option<Uuid>, now: Option<Uuid>) -> bool {
+pub(super) fn in_this_boot(kept: Option<Uuid>, now: Option<Uuid>) -> bool {
     kept == now && (now.is_some() || !cfg!(target_os = "linux"))
 }
 
