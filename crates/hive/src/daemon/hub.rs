@@ -220,6 +220,7 @@ use super::taken::Taken;
 use super::telemetry::{
     self, NotReceived, PART_RECORDS, Received, Receiver, Signal, TELEMETRY_MOST,
 };
+use super::twins::{Door as HookDoor, Name, Twins};
 use super::unseen::{Fate, UNSEEN_FOR_MS, Unended, Unseen, held_past};
 use super::watch::{HARNESS_PROCESS, Lost, Watched, harness_process};
 use super::{parts, ui};
@@ -365,6 +366,10 @@ pub struct Hub<S: Store> {
     /// The inputs of hooks that the hub took, by their stamps (`taken.rs`), which the jobs of the
     /// hooks read and record on the thread of the keeper.
     taken: Arc<Mutex<Taken>>,
+    /// The inputs of hooks that the hub took of late, by the ids of the harness, so that the input
+    /// of a second hook of one firing is known (`twins.rs`). The jobs of the hooks read and record
+    /// them beside the stamps.
+    twins: Arc<Mutex<Twins>>,
     /// The inputs of the hooks that ended a turn, kept while their sessions stand (`ends.rs`), which
     /// the jobs of the hooks read and keep on the thread of the keeper.
     ends: Arc<Mutex<Ends>>,
@@ -1499,6 +1504,7 @@ where
             records: BTreeMap::new(),
             records_skipped: BTreeSet::new(),
             taken,
+            twins: Arc::default(),
             ends: Arc::new(Mutex::new(Ends::in_memory())),
             hook_keys: given.hook_keys.unwrap_or_else(|| Arc::new(Keys::none())),
             opened: Used::default(),
@@ -2869,10 +2875,11 @@ where
     /// tree as the writer sees it (the module doc), and the hub gives the wait for that job. A hook
     /// with a stamp is observed and taken with the clock and the source of randomness of its stamp,
     /// so that its ids are drawn from its stamp (`stamp.rs`), and it is taken once: a job that
-    /// finds its stamp taken writes nothing, and the answer of the writer settles the take of a job
-    /// that took it (the module doc, `taken.rs`). A keeper whose queue is full, or that stopped,
-    /// answers `503 busy`, which a harness takes as a daemon that does not answer now: its shim
-    /// keeps the hook in the spool, which the daemon drains.
+    /// finds its stamp taken, or the same input taken from the other hook of its firing
+    /// (`twins.rs`), writes nothing, and the answer of the writer settles the take of a job that took
+    /// it (the module doc, `taken.rs`). A keeper whose queue is full, or that stopped, answers
+    /// `503 busy`, which a harness takes as a daemon that does not answer now: its shim keeps the
+    /// hook in the spool, which the daemon drains.
     fn hook(
         &mut self,
         method: &str,
@@ -2936,7 +2943,14 @@ where
         let (node, person) = (self.installation.node, self.installation.person);
         let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
         let harness = harness.to_owned();
+        // A stamp that the daemon drew is that of an input that the key of the hooks admitted.
+        let door = if drawn.is_some() {
+            HookDoor::Key
+        } else {
+            HookDoor::Token
+        };
         let taken = Arc::clone(&self.taken);
+        let twins = Arc::clone(&self.twins);
         let ends = Arc::clone(&self.ends);
         let (hub_clock, hub_entropy) = (Arc::clone(&self.clock), Arc::clone(&self.entropy));
         let back = self.back();
@@ -2944,6 +2958,7 @@ where
         let recorded: Arc<Mutex<Option<Stamp>>> = Arc::default();
         let settle = {
             let (taken, recorded) = (Arc::clone(&taken), Arc::clone(&recorded));
+            let twins = Arc::clone(&twins);
             let clock = Arc::clone(&self.clock);
             move |kept: bool| {
                 if let Some(stamp) = lock(&recorded).take() {
@@ -2952,6 +2967,7 @@ where
                         taken.kept(&stamp, clock.now());
                     } else {
                         taken.not_kept(&stamp);
+                        lock(&twins).not_kept(&stamp);
                     }
                 }
             }
@@ -2962,8 +2978,16 @@ where
         let job = move |writer: &mut S, view: Viewing<S>| {
             let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
             viewed.catch_up(writer, view)?;
-            // An input that the hub took is observed for its answer alone.
-            let again = stamp.is_some_and(|stamp| lock(&taken).holds(&stamp));
+            // An input that the hub took is observed for its answer alone, and so is one whose twin it
+            // took, from the other hook of the same firing (`twins.rs`).
+            let held = stamp.is_some_and(|stamp| lock(&taken).holds(&stamp));
+            let named_by = stamp
+                .filter(|_| !held)
+                .and_then(|stamp| Some((stamp, Name::of(&harness, &body)?)));
+            let twin = named_by
+                .as_ref()
+                .is_some_and(|(stamp, name)| lock(&twins).found(name, door, stamp));
+            let again = held || twin;
             let kept_ends = lock(&ends);
             // A stamped input is not told the ends after it whose inputs the hub keeps (the module
             // doc, The ends taken again).
@@ -3048,6 +3072,11 @@ where
             };
             if again {
                 watched(process);
+                if let Some(stamp) = stamp.filter(|_| twin) {
+                    // Its shim may have kept it in the spool as well, and its twin is known no more.
+                    *lock(&recorded) = Some(stamp);
+                    lock(&taken).take(stamp, viewed.at);
+                }
                 return Ok(Took::Hook {
                     adapter,
                     harness,
@@ -3137,6 +3166,9 @@ where
                     .max_by_key(Position::change)
                     .or(viewed.at);
                 lock(&taken).take(stamp, at);
+            }
+            if let Some((stamp, name)) = named_by {
+                lock(&twins).take(name, door, stamp);
             }
             watched(process);
             Ok(Took::Hook {
