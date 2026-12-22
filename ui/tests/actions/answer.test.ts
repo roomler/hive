@@ -490,10 +490,14 @@ after(async () => {
 const READ = (view: InboxItemView): Read => ({ at: "read", item: view, daemon: 0, page: 0 });
 const lines = (html: string): string => html.replace(/<(label|li|ol|span|dialog|dl)\b/g, "\n<$1");
 
+/** The page without the marks that the panel draws beside the lines of an agent's texts. How a box draws its
+ * lines is the panel's (`../cockpit/needs.test.ts`), so the snapshots of the dialog do not change with it. */
+const asText = (html: string): string => html.replaceAll('<i class="line"></i>', "");
+
 /** The dialog of an item. */
 async function dialog(stand: Read, more: { deed?: ItemDeed; waits?: string; draft?: string } = {}): Promise<string> {
   const { deed = "answer", waits = null, draft = "" } = more;
-  return lines(await under(renderer, "/src/tabs/cockpit/actions/Item.vue", { asked: { row: ROW, deed }, stand, where: "one", waits, draft }));
+  return lines(asText(await under(renderer, "/src/tabs/cockpit/actions/Item.vue", { asked: { row: ROW, deed }, stand, where: "one", waits, draft })));
 }
 const buttonsOf = (html: string): string[] => [...html.matchAll(/<button[^>]*>([^<]*)</g)].map((found) => found[1]!);
 
