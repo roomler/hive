@@ -6,7 +6,8 @@
 //! the person closes any item. A standing rule's answer closes a permission, which it let through,
 //! and leaves any other kind open with the rule's answer in force, until the person overturns it
 //! or closes it with an answer of their own. What comes after the closing changes nothing of
-//! where the item stands, but a later answer is the answer in force.
+//! where the item stands. The answer in force is the person's latest, and a rule's latest only
+//! where the person gave none: no answer of a rule, however late, takes the place of the person's.
 
 use core::fmt;
 
@@ -177,9 +178,11 @@ impl Entry {
         }
     }
 
-    /// The answer in force: the latest by time and then by event id.
+    /// The answer in force: the person's latest by time and then by event id, or a rule's latest
+    /// where the person gave none.
     pub fn answer(&self) -> Option<&Given> {
-        self.answers.last()
+        let persons = |given: &&Given| !given.answer.by.is_rule();
+        (self.answers.iter().rev().find(persons)).or_else(|| self.answers.last())
     }
 
     /// Whether it stands aside at `at`.
