@@ -86,7 +86,7 @@ Six of the eight steps call no model: a template that is one script, four script
 They are sketches until [B11](#3-the-blocks) has fixed the formats. Block B51 turns them into this repository's `.hive/` folder.
 
 ```toml
-# .hive/project.toml   (syntax not final)
+# .hive/project.toml
 name = "hive"
 
 [tracker]
@@ -102,7 +102,7 @@ budget_per_run_usd = 700
 ```
 
 ```toml
-# .hive/routes.toml   (syntax not final)
+# .hive/routes.toml
 
 # Pins: where a wrong answer leaks a secret, loses a run or breaks an update on every node.
 [[route]]
