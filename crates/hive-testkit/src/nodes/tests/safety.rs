@@ -16,7 +16,10 @@ use crate::nodes::carrier::{Carrier, Device};
 use crate::nodes::check::{admit, admit_landscape};
 use crate::nodes::landscape::{Landscape, Node, NodeSystem};
 use crate::nodes::probe::{Facts, RunsAs};
-use crate::nodes::publish::{MACOS_NAMES, Names, hold, host_programs, this_computer_of, write};
+use crate::nodes::publish::{
+    HostProgram, MACOS_NAMES, MACOS_NAMES_NEEDED, Names, SCUTIL, hold, host_programs,
+    this_computer_from, this_computer_of, write,
+};
 use crate::nodes::remote::{Reach, Step, line};
 use crate::nodes::shell::Shell;
 use crate::runner::home::Home;
@@ -565,10 +568,9 @@ fn names_of_macos() -> Vec<String> {
     MACOS_NAMES
         .iter()
         .filter_map(|name| {
-            let mut scutil = Command::new("scutil");
+            let mut scutil = Command::new(SCUTIL);
             scutil.args(["--get", name]);
-            let printed =
-                bounded::run("scutil", scutil, None, Duration::from_secs(30), 4096).ok()?;
+            let printed = bounded::run(SCUTIL, scutil, None, Duration::from_secs(30), 4096).ok()?;
             let name = String::from_utf8_lossy(&printed.output).trim().to_owned();
             (printed.code == Some(0) && !name.is_empty()).then_some(name)
         })
@@ -604,7 +606,13 @@ fn a_table_with_a_name_of_this_computer_fails_the_publishing_step() {
             "scutil gives no name of this computer on macOS"
         );
     }
-    for name in [host, first].into_iter().chain(macos) {
+    // The domains of the user that Windows keeps: the first is the name of the node where the node
+    // is in no domain.
+    let domains = ["USERDOMAIN", "USERDOMAIN_ROAMINGPROFILE", "USERDNSDOMAIN"]
+        .into_iter()
+        .filter_map(|variable| std::env::var(variable).ok())
+        .filter(|domain| findable(domain));
+    for name in [host, first].into_iter().chain(macos).chain(domains) {
         // The assertions name no name, so that the output of a failure holds none.
         assert!(
             refused_as_own(&name, &names),
@@ -628,17 +636,32 @@ fn a_table_with_a_name_of_this_computer_fails_the_publishing_step() {
 #[test]
 fn every_name_that_macos_gives_this_computer_fails_the_publishing_step() {
     let programs = host_programs();
-    assert_eq!(programs[0], ("hostname", Vec::new()));
-    let asked: Vec<&str> = programs
+    assert_eq!(
+        programs[0],
+        HostProgram {
+            program: "hostname",
+            words: Vec::new(),
+            needed: false
+        }
+    );
+    let asked: Vec<(&str, bool)> = programs
         .iter()
-        .filter(|(program, _)| *program == "scutil")
-        .map(|(_, words)| {
-            assert_eq!(words[0], "--get");
-            words[1]
+        .filter(|asked| asked.program.ends_with("scutil"))
+        .map(|asked| {
+            assert_eq!(asked.program, SCUTIL, "scutil is called by its full path");
+            assert_eq!(asked.words[0], "--get");
+            (asked.words[1], asked.needed)
         })
         .collect();
     if cfg!(target_os = "macos") {
-        assert_eq!(asked, MACOS_NAMES, "scutil is asked each name of macOS");
+        let wanted: Vec<(&str, bool)> = MACOS_NAMES
+            .iter()
+            .map(|name| (*name, MACOS_NAMES_NEEDED.contains(name)))
+            .collect();
+        assert_eq!(
+            asked, wanted,
+            "scutil is asked each name of macOS, and the ComputerName and LocalHostName are needed"
+        );
     } else {
         assert!(asked.is_empty(), "{asked:?}");
     }
@@ -668,6 +691,128 @@ fn every_name_that_macos_gives_this_computer_fails_the_publishing_step() {
         ["address", "own"],
         "a name of the network of macOS is an address as well"
     );
+}
+
+/// The publishing step asks each program of [`host_programs`] in turn, on every system, and each
+/// name that one prints is a name of this computer.
+#[test]
+fn the_publishing_step_asks_each_program_that_names_this_computer() {
+    let programs = host_programs();
+    let mut asked: Vec<HostProgram> = Vec::new();
+    let names = this_computer_from(
+        &programs,
+        |_| None,
+        |program| {
+            asked.push(program.clone());
+            Ok(Some(format!("named-by-{}", asked.len())))
+        },
+    )
+    .expect("the names");
+    assert_eq!(asked, programs, "each program is asked once, in turn");
+    for at in 1..=programs.len() {
+        assert!(
+            names.contains(&format!("named-by-{at}")),
+            "the name that program {at} printed is a name of this computer"
+        );
+    }
+}
+
+/// Each variable that names this computer or its user is read, on every system: `USERDOMAIN` too,
+/// which names an organisation on a node of a domain, and the name of the node on any other.
+#[test]
+fn the_publishing_step_reads_each_variable_that_names_this_computer_or_its_user() {
+    let names = this_computer_from(&[], |name| Some(format!("value-of-{name}")), |_| Ok(None))
+        .expect("the names");
+    for variable in [
+        "USER",
+        "USERNAME",
+        "LOGNAME",
+        "USERDOMAIN",
+        "USERDOMAIN_ROAMINGPROFILE",
+        "USERDNSDOMAIN",
+        "COMPUTERNAME",
+        "HOSTNAME",
+    ] {
+        assert!(
+            names.contains(&format!("value-of-{variable}")),
+            "{variable} is not read"
+        );
+    }
+    // The DNS domain counts whole and by each label that is not common, in any case.
+    let names = this_computer_from(
+        &[],
+        |name| match name {
+            "USERDNSDOMAIN" => Some("CORP.Dept.ZORBCORP.example.".to_owned()),
+            "COMPUTERNAME" => Some("QUUXPC".to_owned()),
+            _ => None,
+        },
+        |_| Ok(None),
+    )
+    .expect("the names");
+    for name in ["CORP.Dept.ZORBCORP.example", "Dept", "ZORBCORP"] {
+        assert!(names.contains(&name.to_owned()), "{name} is not a name");
+    }
+    for common in ["CORP", "example"] {
+        assert!(!names.contains(&common.to_owned()), "{common} is a name");
+    }
+}
+
+/// A program that is needed and is missing, fails, or prints nothing fails the publishing step
+/// closed, as `scutil` without a `ComputerName` does on macOS; one that is not needed is passed
+/// over, and an error of the program fails the step whether it is needed or not.
+#[test]
+fn a_needed_program_that_names_nothing_fails_the_publishing_step() {
+    let program = |needed| HostProgram {
+        program: "namer-q",
+        words: vec!["--get", "Name"],
+        needed,
+    };
+    let given = || HostProgram {
+        program: "hostname",
+        words: Vec::new(),
+        needed: false,
+    };
+    for printed in [None, Some(String::new()), Some(" \n".to_owned())] {
+        let failed = this_computer_from(
+            &[given(), program(true)],
+            |_| None,
+            |asked| {
+                Ok(if asked.program == "hostname" {
+                    Some("box-q".to_owned())
+                } else {
+                    printed.clone()
+                })
+            },
+        )
+        .expect_err("a needed program that names nothing fails the step");
+        assert_eq!(failed.kind(), std::io::ErrorKind::NotFound, "{printed:?}");
+        assert!(
+            failed.to_string().contains("namer-q --get Name"),
+            "the failure names the program: {failed}"
+        );
+        let names = this_computer_from(
+            &[given(), program(false)],
+            |_| None,
+            |asked| {
+                Ok(if asked.program == "hostname" {
+                    Some("box-q".to_owned())
+                } else {
+                    printed.clone()
+                })
+            },
+        )
+        .expect("a program that is not needed is passed over");
+        assert!(names.contains(&"box-q".to_owned()));
+    }
+    for needed in [true, false] {
+        let failed = this_computer_from(
+            &[program(needed)],
+            |_| None,
+            |_| Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "late")),
+        )
+        .expect_err("an error of the program fails the step");
+        assert_eq!(failed.kind(), std::io::ErrorKind::TimedOut);
+    }
 }
 
 /// A table that holds an address of the overlay fails the publishing step: one that the carrier
