@@ -11,7 +11,9 @@
 //! `hive daemon --detached`, with `HIVE_HOME` set where the home is not the default one. The name
 //! of an entry holds the name of its home ([`Entry::name`]): `hive-daemon` for `~/.hive`, and
 //! `hive-daemon-<eight hexadecimal digits>` of a hash of the path of any other home, so two homes
-//! of one user have two entries and the tests of three systems run side by side.
+//! of one user have two entries and the tests of three systems run side by side. On Windows, where
+//! the tasks of all users share one folder, the default home is named by its path as well, so that
+//! each user has an entry of their own.
 //!
 //! The rules that keep it working on the machines people have:
 //!
@@ -62,7 +64,9 @@ use std::process::{Command, Stdio};
 
 use super::home::make_own_folder;
 
-/// The name of the entries of the default home.
+/// The name of the entries of the default home on macOS and Linux, whose folders are the user's own,
+/// and the start of the name of every other entry. On Windows an older Hive gave it to the task of
+/// the default home (`windows.rs`).
 pub const NAME: &str = "hive-daemon";
 
 /// The entry of one home.
@@ -77,13 +81,20 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// The name of the entry: [`NAME`] for the default home, and `hive-daemon-<hash>` for another.
+    /// The name of the entry: `hive-daemon-<hash>` by the path of the home, and [`NAME`] for the
+    /// default home where the entries lie in a folder of the user, which is on every system but
+    /// Windows.
     pub fn name(&self) -> String {
-        if self.default_home {
+        if self.default_home && !cfg!(windows) {
             NAME.to_owned()
         } else {
-            format!("{NAME}-{:08x}", fnv(self.home.to_string_lossy().as_bytes()))
+            self.name_by_path()
         }
+    }
+
+    /// The name of the entry by the path of its home, whichever home it is.
+    fn name_by_path(&self) -> String {
+        format!("{NAME}-{:08x}", fnv(self.home.to_string_lossy().as_bytes()))
     }
 }
 
@@ -107,6 +118,14 @@ pub enum Warning {
     NoLingering,
     /// Windows: the entry starts the daemon as it should, and this user may not change it.
     Locked(Locked),
+    /// Windows: the entry stands, and beside it one that an older Hive registered for the home,
+    /// which this user may not remove.
+    Older {
+        /// The entry.
+        locked: Locked,
+        /// The program that it runs, where that is not the one of the entry that stands.
+        other: Option<PathBuf>,
+    },
 }
 
 /// An entry that stands and that this user may not change or remove: on Windows, a task that a
@@ -136,6 +155,13 @@ impl Locked {
     /// The entry that `error` says is locked, where it says so.
     pub fn of(error: &io::Error) -> Option<&Self> {
         error.get_ref()?.downcast_ref()
+    }
+
+    /// The name of the entry, which may be one that an earlier Hive registered.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Own { name, .. } | Self::Another { name, .. } => name,
+        }
     }
 }
 
@@ -342,13 +368,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn two_homes_have_two_names_and_the_default_home_the_plain_one() {
+    fn two_homes_have_two_names_and_the_default_home_the_plain_one_but_on_windows() {
         let entry = |home: &str, default_home| Entry {
             program: PathBuf::from("hive"),
             home: PathBuf::from(home),
             default_home,
         };
-        assert_eq!(entry("a", true).name(), NAME);
+        if cfg!(windows) {
+            assert_eq!(
+                entry("a", true).name(),
+                entry("a", false).name(),
+                "the tasks of all users share a folder, so each default home has a name of its own"
+            );
+        } else {
+            assert_eq!(entry("a", true).name(), NAME);
+        }
         assert_ne!(entry("a", false).name(), entry("b", false).name());
         let named = entry("a", false).name();
         assert!(

@@ -52,7 +52,10 @@
 //!
 //! All users of a machine share the folder of the tasks. A task that runs as another user, or that
 //! this user may not read, is no entry of this one: it is neither changed nor removed, also by a
-//! process that may.
+//! process that may. So the task of the default home is named by the path of the home, as every
+//! other. An older Hive named it [`super::NAME`], for each user alike. Such a task that is this
+//! user's and starts this home ([`older`]) is read as the entry where no other stands. An install
+//! takes it away once the new one is registered, and an uninstall takes both.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -100,7 +103,7 @@ pub struct User {
 /// `S-1-5-21-...`.
 pub fn task_xml(entry: &Entry, user: &str) -> String {
     let user = escaped(user);
-    let name = escaped(&entry.name());
+    let name = escaped(&entry.name_by_path());
     let program = escaped(&entry.program.to_string_lossy());
     let home = escaped(&entry.home.to_string_lossy());
     let arguments = escaped(&arguments(entry));
@@ -457,10 +460,11 @@ pub fn user() -> std::io::Result<User> {
 /// Registers the task of an entry, where it does not stand as it should, and starts it where no
 /// daemon of the home runs.
 pub fn register(entry: &Entry) -> std::io::Result<(super::Done, Vec<super::Warning>)> {
-    let name = entry.name();
-    let (done, warnings) = registered(
+    let name = entry.name_by_path();
+    let user = user()?;
+    let (done, mut warnings) = registered(
         entry,
-        &user()?,
+        &user,
         &task(&name)?,
         |part, xml| TaskFile::write(entry, &name, part, xml),
         || delete(&name),
@@ -473,7 +477,56 @@ pub fn register(entry: &Entry) -> std::io::Result<(super::Done, Vec<super::Warni
             || crate::daemon::background::spawn_detached(&entry.program, &entry.home).map(drop),
         )?;
     }
+    warnings.extend(replaced(entry, &user, task, delete));
     Ok((done, warnings))
+}
+
+/// Takes away with `delete` the task that an older Hive registered for the entry, once the one of
+/// the entry stands: the warning where the Task Scheduler does not let it go. A daemon that finds its
+/// home served ends, so the two together do no harm where they run one program, and where they do
+/// not, either program may serve the home after a logon.
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "the entries of Windows are registered on Windows alone, and by the tests everywhere"
+    )
+)]
+fn replaced(
+    entry: &Entry,
+    user: &User,
+    read: impl Fn(&str) -> std::io::Result<Found>,
+    mut delete: impl FnMut(&str) -> std::io::Result<()>,
+) -> Option<super::Warning> {
+    let task = older(entry, user, read)?;
+    let refused = delete(super::NAME).err()?;
+    Some(super::Warning::Older {
+        locked: locked(super::NAME, &refused),
+        other: other(&task, entry),
+    })
+}
+
+/// The task that an older Hive registered for the default home, under the name that it gave the task
+/// of every user: only where the entry is the one of the default home, and `read` finds a task of
+/// `user` that starts the program or the home of the entry.
+fn older(
+    entry: &Entry,
+    user: &User,
+    read: impl Fn(&str) -> std::io::Result<Found>,
+) -> Option<Task> {
+    if !entry.default_home {
+        return None;
+    }
+    let Ok(Found::Task(task)) = read(super::NAME) else {
+        return None;
+    };
+    let same = |name: &str, path: &Path| {
+        at(&task.xml, &["Actions", "Exec", name])
+            .is_some_and(|held| held.eq_ignore_ascii_case(&path.to_string_lossy()))
+    };
+    let ours = owner(&task.xml).is_some_and(|owner| user.is(&owner))
+        && (same("WorkingDirectory", &entry.home) || same("Command", &entry.program));
+    ours.then_some(task)
 }
 
 /// Starts the daemon by its task with `run`. A task that this user may not change may be one that
@@ -538,7 +591,7 @@ fn registered<F>(
     if task.is_some()
         && let Err(refused) = delete()
     {
-        let locked = locked(entry, &refused);
+        let locked = locked(&entry.name_by_path(), &refused);
         return if stands == Some(Standing::Serves) {
             Ok((
                 super::Done::AlreadyInstalled,
@@ -583,12 +636,12 @@ fn own<'a>(entry: &Entry, user: &User, found: &'a Found) -> std::io::Result<Opti
         },
     };
     Err(std::io::Error::other(super::Locked::Another {
-        name: entry.name(),
+        name: entry.name_by_path(),
         user: another,
     }))
 }
 
-/// The task of the entry, which stands and which the Task Scheduler did not let this process
+/// The task `name` of the entry, which stands and which the Task Scheduler did not let this process
 /// change, for the reason `refused`.
 #[cfg_attr(
     not(windows),
@@ -597,12 +650,11 @@ fn own<'a>(entry: &Entry, user: &User, found: &'a Found) -> std::io::Result<Opti
         reason = "the entries of Windows are registered on Windows alone, and by the tests everywhere"
     )
 )]
-fn locked(entry: &Entry, refused: &std::io::Error) -> super::Locked {
-    let name = entry.name();
+fn locked(name: &str, refused: &std::io::Error) -> super::Locked {
     super::Locked::Own {
+        name: name.to_owned(),
         why: refused.to_string(),
         remove: format!("schtasks /Delete /TN {name} /F"),
-        name,
     }
 }
 
@@ -624,14 +676,13 @@ fn create(name: &str, file: &TaskFile) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-/// Unregisters the task of an entry.
+/// Unregisters the task of an entry, and the one that an older Hive registered for it.
 pub fn unregister(entry: &Entry) -> std::io::Result<super::Done> {
-    let name = entry.name();
-    unregistered(entry, &user()?, &task(&name)?, || delete(&name))
+    unregistered(entry, &user()?, task, delete)
 }
 
-/// Removes the task of the entry for `user` with `delete`, where it is what `found` is. One that the
-/// Task Scheduler does not let go is the error [`super::Locked`].
+/// Removes with `delete` each task of the entry for `user` that `read` finds by its name. One that
+/// the Task Scheduler does not let go is the error [`super::Locked`], and keeps no other.
 #[cfg_attr(
     not(windows),
     allow(
@@ -642,14 +693,29 @@ pub fn unregister(entry: &Entry) -> std::io::Result<super::Done> {
 fn unregistered(
     entry: &Entry,
     user: &User,
-    found: &Found,
-    delete: impl FnOnce() -> std::io::Result<()>,
+    read: impl Fn(&str) -> std::io::Result<Found>,
+    mut delete: impl FnMut(&str) -> std::io::Result<()>,
 ) -> std::io::Result<super::Done> {
-    if !matches!(own(entry, user, found), Ok(Some(_))) {
+    let mut names = Vec::new();
+    let name = entry.name_by_path();
+    if matches!(own(entry, user, &read(&name)?), Ok(Some(_))) {
+        names.push(name);
+    }
+    if older(entry, user, &read).is_some() {
+        names.push(super::NAME.to_owned());
+    }
+    if names.is_empty() {
         return Ok(super::Done::NothingInstalled);
     }
-    delete().map_err(|refused| std::io::Error::other(locked(entry, &refused)))?;
-    Ok(super::Done::Uninstalled)
+    let mut left = None;
+    for name in names {
+        if let Err(refused) = delete(&name) {
+            left.get_or_insert(locked(&name, &refused));
+        }
+    }
+    left.map_or(Ok(super::Done::Uninstalled), |left| {
+        Err(std::io::Error::other(left))
+    })
 }
 
 #[cfg(windows)]
@@ -659,14 +725,50 @@ fn delete(name: &str) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-/// The task of an entry, as the Task Scheduler has it: none where it has no task of that name, or
-/// one of another user, and an error where the Task Scheduler did not answer.
+/// The task of an entry, as the Task Scheduler has it, or the one that an older Hive registered for
+/// it: none where it has no such task, or one of another user, and an error where the Task Scheduler
+/// did not answer.
 pub fn installed(entry: &Entry) -> std::io::Result<super::Installed> {
-    let found = task(&entry.name())?;
-    Ok(match own(entry, &user()?, &found) {
-        Ok(Some(task)) => installed_by(&task.xml),
-        _ => super::Installed::No,
-    })
+    entered(entry, &user()?, task)
+}
+
+/// The program that `task` runs, where it is not the one of the entry.
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "the entries of Windows are registered on Windows alone, and by the tests everywhere"
+    )
+)]
+fn other(task: &Task, entry: &Entry) -> Option<std::path::PathBuf> {
+    program_of(&task.xml)
+        .filter(|program| !program.eq_ignore_ascii_case(&entry.program.to_string_lossy()))
+        .map(Into::into)
+}
+
+/// What `read` finds of the entry for `user`. Where one of an older Hive stands beside it and runs
+/// another program, that is the program given, since it may be the one that serves the home.
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "the entries of Windows are registered on Windows alone, and by the tests everywhere"
+    )
+)]
+fn entered(
+    entry: &Entry,
+    user: &User,
+    read: impl Fn(&str) -> std::io::Result<Found>,
+) -> std::io::Result<super::Installed> {
+    let found = read(&entry.name_by_path())?;
+    let own = own(entry, user, &found).ok().flatten().cloned();
+    let older = older(entry, user, &read);
+    if let Some(program) = older.as_ref().and_then(|task| other(task, entry)) {
+        return Ok(super::Installed::Yes { program });
+    }
+    Ok(own
+        .or(older)
+        .map_or(super::Installed::No, |task| installed_by(&task.xml)))
 }
 
 #[cfg(windows)]
@@ -1151,9 +1253,9 @@ mod tests {
             }
         }
 
-        let remove = format!("schtasks /Delete /TN {} /F", entry.name());
+        let remove = format!("schtasks /Delete /TN {} /F", entry.name_by_path());
         let locked = Locked::Own {
-            name: entry.name(),
+            name: entry.name_by_path(),
             why: "schtasks ended with 1: ERROR: x".to_owned(),
             remove: remove.clone(),
         };
@@ -1182,14 +1284,15 @@ mod tests {
             failed.to_string().contains(&remove),
             "the error names the way out: {failed}"
         );
-        let gone = unregistered(&entry, &dev(), &older, || Err(error())).expect_err("it stays");
+        let gone = unregistered(&entry, &dev(), |_| Ok(older.clone()), |_| Err(error()))
+            .expect_err("it stays");
         assert_eq!(
             Locked::of(&gone),
             Some(&locked),
             "an uninstall names it too"
         );
         assert_eq!(
-            unregistered(&entry, &dev(), &older, || Ok(())).ok(),
+            unregistered(&entry, &dev(), |_| Ok(older.clone()), |_| Ok(())).ok(),
             Some(Done::Uninstalled)
         );
     }
@@ -1339,7 +1442,7 @@ mod tests {
             assert_eq!(
                 Locked::of(&refused),
                 Some(&Locked::Another {
-                    name: entry.name(),
+                    name: entry.name_by_path(),
                     user: whose
                 })
             );
@@ -1348,9 +1451,171 @@ mod tests {
                 said.contains("that of another user") && !said.contains("/Delete"),
                 "{said}"
             );
-            let left = unregistered(&entry, &dev(), &found, || panic!("nothing is removed"));
+            let left = unregistered(
+                &entry,
+                &dev(),
+                |_| Ok(found.clone()),
+                |_| panic!("nothing is removed"),
+            );
             assert_eq!(left.ok(), Some(Done::NothingInstalled));
         }
+    }
+
+    /// The task that an older Hive registered for the default home, under the one name that it gave
+    /// every user, is this user's where it says so and starts this home or this program. It is read
+    /// as the entry, an install takes it away, and an uninstall takes both. The task of another user
+    /// under that name, or one that does not read, is never touched.
+    #[test]
+    fn the_task_of_an_older_hive_is_replaced_and_that_of_another_user_is_not() {
+        use std::cell::RefCell;
+        use std::collections::BTreeMap;
+        use std::io;
+
+        use super::super::{Done, Installed, Locked, NAME, Warning};
+
+        const OTHER: &str = "S-1-5-21-1000000001-1000000002-1000000003-1002";
+        let entry = Entry {
+            default_home: true,
+            ..entry(r"C:\Hive\hive.exe", r"C:\Users\dev\.hive")
+        };
+        let new = entry.name_by_path();
+        assert_ne!(new, NAME);
+        let mine = task_xml(&entry, USER);
+        let elsewhere = Entry {
+            program: r"C:\Old\hive.exe".into(),
+            ..entry.clone()
+        };
+        let strange = Entry {
+            home: r"C:\Users\dev\other".into(),
+            ..elsewhere.clone()
+        };
+        let there = Installed::Yes {
+            program: entry.program.clone(),
+        };
+        let refused = || Err(io::Error::other("schtasks ended with 1: ERROR: x"));
+        for (plain, ours) in [
+            (Some(mine.clone()), true),
+            (Some(task_xml(&elsewhere, USER)), true),
+            (Some(task_xml(&strange, USER)), false),
+            (Some(task_xml(&entry, OTHER)), false),
+            (Some(with(&mine, USER, r"EXAMPLE\dev")), false),
+            (None, false),
+        ] {
+            let tasks = RefCell::new(BTreeMap::new());
+            if let Some(plain) = &plain {
+                tasks.borrow_mut().insert(NAME.to_owned(), plain.clone());
+            }
+            let read = |name: &str| {
+                Ok(match tasks.borrow().get(name) {
+                    Some(xml) => Found::Task(right_task(xml)),
+                    None => Found::No,
+                })
+            };
+            let delete = |name: &str| {
+                assert!(tasks.borrow_mut().remove(name).is_some(), "{name} stands");
+                Ok(())
+            };
+            assert_eq!(
+                entered(&entry, &dev(), read).expect("it reads") != Installed::No,
+                ours,
+                "{plain:?}"
+            );
+            // An install: the new task first, then the old one goes.
+            tasks.borrow_mut().insert(new.clone(), mine.clone());
+            assert_eq!(replaced(&entry, &dev(), read, delete), None);
+            assert_eq!(tasks.borrow().contains_key(NAME), plain.is_some() && !ours);
+            assert_eq!(entered(&entry, &dev(), read).expect("it reads"), there);
+            // An uninstall over both.
+            if let Some(plain) = &plain {
+                tasks.borrow_mut().insert(NAME.to_owned(), plain.clone());
+            }
+            assert_eq!(
+                unregistered(&entry, &dev(), read, delete).expect("it goes"),
+                Done::Uninstalled
+            );
+            assert!(!tasks.borrow().contains_key(&new));
+            assert_eq!(tasks.borrow().contains_key(NAME), plain.is_some() && !ours);
+            assert_eq!(
+                unregistered(&entry, &dev(), read, delete).expect("nothing is there"),
+                Done::NothingInstalled
+            );
+        }
+
+        // One that is locked is said, and keeps the new one neither from standing nor from going.
+        let both = |_: &str| Ok(Found::Task(right_task(&mine)));
+        let old = Locked::Own {
+            name: NAME.to_owned(),
+            why: "schtasks ended with 1: ERROR: x".to_owned(),
+            remove: format!("schtasks /Delete /TN {NAME} /F"),
+        };
+        assert_eq!(
+            replaced(&entry, &dev(), both, |_| refused()),
+            Some(Warning::Older {
+                locked: old.clone(),
+                other: None
+            })
+        );
+        let before = |_: &str| {
+            Ok(Found::Task(right_task(&with(
+                &mine,
+                "hive.exe",
+                "before.exe",
+            ))))
+        };
+        let Some(Warning::Older {
+            other: Some(other), ..
+        }) = replaced(&entry, &dev(), before, |_| refused())
+        else {
+            panic!("the other program is named");
+        };
+        assert_eq!(other, Path::new(r"C:\Hive\before.exe"));
+        // The doctor hears of the other program, also where the new task stands beside it.
+        let beside = |name: &str| {
+            if name == NAME {
+                before(name)
+            } else {
+                both(name)
+            }
+        };
+        assert_eq!(
+            entered(&entry, &dev(), beside).expect("it reads"),
+            Installed::Yes { program: other }
+        );
+        assert_eq!(entered(&entry, &dev(), both).expect("it reads"), there);
+        let mut asked = Vec::new();
+        let left = unregistered(&entry, &dev(), both, |name| {
+            asked.push(name.to_owned());
+            if name == NAME { refused() } else { Ok(()) }
+        })
+        .expect_err("the old one is left");
+        assert_eq!(asked, [new.clone(), NAME.to_owned()]);
+        assert_eq!(Locked::of(&left), Some(&old));
+
+        // A task of the plain name that does not read is one of another user.
+        let unread = |name: &str| {
+            Ok(if name == NAME {
+                Found::Closed
+            } else {
+                Found::No
+            })
+        };
+        assert_eq!(
+            entered(&entry, &dev(), unread).expect("it reads"),
+            Installed::No
+        );
+        assert_eq!(
+            replaced(&entry, &dev(), unread, |_| panic!("not asked")),
+            None
+        );
+        // A home that is not the default one never had the plain name.
+        let named = Entry {
+            default_home: false,
+            ..entry
+        };
+        assert_eq!(
+            replaced(&named, &dev(), both, |_| panic!("not asked")),
+            None
+        );
     }
 
     /// The query of a task that is not there reads as no task, and asks the Task Scheduler alone:
@@ -1364,7 +1629,7 @@ mod tests {
             installed(&entry).unwrap_or_else(|why| panic!("the Task Scheduler answers: {why}")),
             super::super::Installed::No,
             "the task {} is not there",
-            entry.name()
+            entry.name_by_path()
         );
     }
 
