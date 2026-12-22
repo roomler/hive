@@ -286,6 +286,7 @@ mod tests {
             page: Some(&page),
             view: &view,
             trouble: None,
+            outcome: None,
             extensions: &[],
         };
         let text = crate::draw::text(&shown, 120, 30);

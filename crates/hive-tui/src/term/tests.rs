@@ -18,12 +18,23 @@ fn ansi(command: impl Command) -> Vec<u8> {
 
 /// What the cockpit writes as it enters: the alternate screen, then the cursor hidden.
 fn entering() -> Vec<u8> {
-    [ansi(terminal::EnterAlternateScreen), ansi(cursor::Hide)].concat()
+    [
+        ansi(terminal::EnterAlternateScreen),
+        ansi(cursor::Hide),
+        ansi(event::EnableBracketedPaste),
+    ]
+    .concat()
 }
 
-/// What it writes as it restores: the cursor shown, then the alternate screen left.
+/// What it writes as it restores: bracketed paste off, the cursor shown, then the alternate screen
+/// left.
 fn leaving() -> Vec<u8> {
-    [ansi(cursor::Show), ansi(terminal::LeaveAlternateScreen)].concat()
+    [
+        ansi(event::DisableBracketedPaste),
+        ansi(cursor::Show),
+        ansi(terminal::LeaveAlternateScreen),
+    ]
+    .concat()
 }
 
 #[test]
@@ -39,6 +50,8 @@ fn the_last_sequences_of_a_restored_terminal_leave_and_show() {
     );
     assert_eq!(ansi(cursor::Hide), [CURSOR, b"l"].concat());
     assert_eq!(ansi(cursor::Show), [CURSOR, b"h"].concat());
+    assert_eq!(ansi(event::EnableBracketedPaste), [PASTE, b"h"].concat());
+    assert_eq!(ansi(event::DisableBracketedPaste), [PASTE, b"l"].concat());
 
     let frame = b"\x1b[1;1H HIVE  laptop \x1b[?25l\x1b[2;1H| NEEDS YOU |".to_vec();
     // A run that entered, drew and restored leaves the terminal as it found it.
@@ -58,6 +71,15 @@ fn the_last_sequences_of_a_restored_terminal_leave_and_show() {
         &[
             entering(),
             frame.clone(),
+            ansi(terminal::LeaveAlternateScreen)
+        ]
+        .concat()
+    ));
+    // One that left bracketed paste on did not either: the shell would read marks as text.
+    assert!(!restored(
+        &[
+            entering(),
+            ansi(cursor::Show),
             ansi(terminal::LeaveAlternateScreen)
         ]
         .concat()
@@ -84,7 +106,7 @@ fn a_release_of_a_key_does_nothing() {
     ] {
         let released = event(code, KeyModifiers::NONE, KeyEventKind::Release);
         assert_eq!(key(&released), None, "{code:?}");
-        assert!(input(Event::Key(released)).is_none());
+        assert!(input(Event::Key(released), Timestamp::MIN).is_none());
         let pressed = event(code, KeyModifiers::NONE, KeyEventKind::Press);
         let repeated = event(code, KeyModifiers::NONE, KeyEventKind::Repeat);
         assert!(key(&pressed).is_some(), "{code:?}");
@@ -133,29 +155,33 @@ fn a_key_reads_as_the_cockpit_names_it() {
 }
 
 #[test]
-fn the_mouse_focus_and_paste_are_passed_over_and_a_resize_is_not() {
+fn the_mouse_and_focus_are_passed_over_a_paste_is_no_key_and_a_resize_is_taken() {
+    let read: Timestamp = "2030-01-04T10:00:00.000Z".parse().expect("a time");
     let mouse = MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: 3,
         row: 4,
         modifiers: KeyModifiers::NONE,
     };
-    assert!(input(Event::Mouse(mouse)).is_none());
-    assert!(input(Event::FocusGained).is_none());
-    assert!(input(Event::FocusLost).is_none());
-    assert!(input(Event::Paste("q".to_owned())).is_none());
+    assert!(input(Event::Mouse(mouse), read).is_none());
+    assert!(input(Event::FocusGained, read).is_none());
+    assert!(input(Event::FocusLost, read).is_none());
     assert!(matches!(
-        input(Event::Resize(132, 43)),
+        input(Event::Paste("q".to_owned()), read),
+        Some(Input::Paste(text)) if text == "q"
+    ));
+    assert!(matches!(
+        input(Event::Resize(132, 43), read),
         Some(Input::Resize {
             width: 132,
             height: 43
         })
     ));
     assert!(matches!(
-        input(Event::Key(KeyEvent::new(
-            KeyCode::Char('q'),
-            KeyModifiers::NONE
-        ))),
-        Some(Input::Key(Key::Char('q')))
+        input(
+            Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)),
+            read
+        ),
+        Some(Input::Key(Key::Char('q'), at)) if at == read
     ));
 }

@@ -6,10 +6,16 @@
 //! terminal of an editor, a multiplexer and a remote shell alike. Its parts are the [`Terminal`]
 //! that a frame is drawn on, [`key`], which takes a press or a repeat only, since Windows reports
 //! the release of a key as well, which would act a second time, and [`input`], which takes keys and
-//! sizes and passes over the mouse, focus and paste. The mouse is never captured.
+//! sizes and a pasted text as itself, and passes over the mouse and focus. The mouse is never
+//! captured.
 //!
-//! The order of entering is raw mode, the alternate screen, then the cursor hidden; restoring
-//! undoes all three in the opposite order, each tried where another failed. The [`Guard`] restores
+//! The terminal is put into bracketed paste, so that it marks a pasted text as one, and its letters
+//! are no keys. A console of Windows gives a paste as keys all the same, since crossterm reads its
+//! records and not its sequences, and so does a terminal that does not know the mode: there the
+//! cockpit holds that no paste confirms a question ([`crate::cockpit::SETTLE_MS`]).
+//!
+//! The order of entering is raw mode, the alternate screen, the cursor hidden, then bracketed
+//! paste; restoring undoes all four in the opposite order, each tried where another failed. The [`Guard`] restores
 //! when it is dropped, at every return. A panic of any thread ends the cockpit: the panic [`hook`]
 //! restores before the message of the panic is printed, so the message stands on the terminal as
 //! it was found, and then ends the process with the code of a failure, so that no thread draws or
@@ -22,13 +28,15 @@
 use std::io::{self, Stdout};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use hive_core::clock::Clock;
+use hive_core::time::Timestamp;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::{cursor, execute, terminal};
 
 use crate::cockpit::Input;
 use crate::draw::colour::Depth;
-use crate::draw::{Screen, Shown};
+use crate::draw::{Drawn, Screen, Shown};
 use crate::view::keys::Key;
 
 /// The start of the sequences that enter and leave the alternate screen: `h` enters, `l` leaves.
@@ -36,6 +44,9 @@ pub const ALTERNATE: &[u8] = b"\x1b[?1049";
 
 /// The start of the sequences that show and hide the cursor: `h` shows, `l` hides.
 pub const CURSOR: &[u8] = b"\x1b[?25";
+
+/// The start of the sequences of bracketed paste: `h` turns it on, `l` off.
+pub const PASTE: &[u8] = b"\x1b[?2004";
 
 /// Whether a [`Guard`] holds the terminal now, which the panic [`hook`] reads.
 static ENTERED: AtomicBool = AtomicBool::new(false);
@@ -46,14 +57,16 @@ pub struct Guard {
 }
 
 impl Guard {
-    /// Raw mode, the alternate screen, and the cursor hidden. Where a step fails, what was done
-    /// before it is restored.
+    /// Raw mode, the alternate screen, the cursor hidden, and bracketed paste where the terminal has
+    /// it. Where another step fails, what was done before it is restored.
     pub fn enter() -> io::Result<Self> {
         terminal::enable_raw_mode()?;
         // From here the guard restores whatever fails, as it is dropped on the way out.
         let guard = Self { entered: true };
         ENTERED.store(true, Ordering::SeqCst);
         execute!(io::stdout(), terminal::EnterAlternateScreen, cursor::Hide)?;
+        // An old console has no such mode, and the cockpit runs without it.
+        let _ = execute!(io::stdout(), event::EnableBracketedPaste);
         Ok(guard)
     }
 }
@@ -71,10 +84,11 @@ impl Drop for Guard {
     }
 }
 
-/// Restores the terminal: the cursor shown, the alternate screen left, raw mode off. Each step is
-/// tried where another failed, and a second call does no harm.
+/// Restores the terminal: bracketed paste off, the cursor shown, the alternate screen left, raw mode
+/// off. Each step is tried where another failed, and a second call does no harm.
 pub fn restore() -> io::Result<()> {
     let mut out = io::stdout();
+    let _ = execute!(out, event::DisableBracketedPaste);
     let shown = execute!(out, cursor::Show);
     let left = execute!(out, terminal::LeaveAlternateScreen);
     let raw = terminal::disable_raw_mode();
@@ -110,10 +124,13 @@ pub fn hook() {
 }
 
 /// Whether the output of a program leaves the terminal as it was found: the last sequence of the
-/// alternate screen in it leaves it, and the last of the cursor shows it, or there is none. The
-/// smoke in a pseudo-terminal holds every exit of the cockpit to this.
+/// alternate screen in it leaves it, the last of the cursor shows it, and the last of bracketed
+/// paste turns it off, or there is none. The smoke in a pseudo-terminal holds every exit of the
+/// cockpit to this.
 pub fn restored(output: &[u8]) -> bool {
-    last_mode(output, ALTERNATE) != Some(b'h') && last_mode(output, CURSOR) != Some(b'l')
+    last_mode(output, ALTERNATE) != Some(b'h')
+        && last_mode(output, CURSOR) != Some(b'l')
+        && last_mode(output, PASTE) != Some(b'h')
 }
 
 /// The last `h` or `l` that follows `start` in `output`.
@@ -157,20 +174,23 @@ pub fn key(event: &KeyEvent) -> Option<Key> {
     Some(key)
 }
 
-/// What a terminal's event brings to the cockpit: a key ([`key`]) or a new size. The mouse,
-/// focus and paste are passed over.
-pub fn input(event: Event) -> Option<Input> {
+/// What a terminal's event, read at `read`, brings to the cockpit: a key ([`key`]) with that time, a
+/// pasted text or a new size. The mouse and focus are passed over.
+pub fn input(event: Event, read: Timestamp) -> Option<Input> {
     match event {
-        Event::Key(event) => key(&event).map(Input::Key),
+        Event::Key(event) => key(&event).map(|key| Input::Key(key, read)),
+        Event::Paste(text) => Some(Input::Paste(text)),
         Event::Resize(width, height) => Some(Input::Resize { width, height }),
         _ => None,
     }
 }
 
 /// Waits for the next event of the terminal, and gives what it brings to the cockpit ([`input`]),
-/// or nothing. The keys' thread of the binary calls it in turn.
-pub fn read() -> io::Result<Option<Input>> {
-    Ok(input(event::read()?))
+/// or nothing. The keys' thread of the binary calls it in turn. `clock` says when the event was read,
+/// which no frame that takes long to draw moves.
+pub fn read(clock: &dyn Clock) -> io::Result<Option<Input>> {
+    let event = event::read()?;
+    Ok(input(event, clock.now()))
 }
 
 /// The terminal of the process, drawn through ratatui on crossterm: each frame writes only the
@@ -197,12 +217,15 @@ impl Screen for Terminal {
         Ok((size.width, size.height))
     }
 
-    fn draw(&mut self, shown: &Shown<'_>) -> io::Result<()> {
+    fn draw(&mut self, shown: &Shown<'_>) -> io::Result<Drawn> {
         let depth = self.depth;
-        self.inner.draw(|frame| {
-            crate::draw::frame_in(frame, shown, depth);
-        })?;
-        Ok(())
+        let mut drawn = Drawn {
+            page: false,
+            open: false,
+        };
+        self.inner
+            .draw(|frame| drawn = crate::draw::frame_in(frame, shown, depth))?;
+        Ok(drawn)
     }
 }
 

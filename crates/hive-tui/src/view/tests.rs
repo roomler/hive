@@ -9,8 +9,9 @@ use hive_core::spine::{Project, ProjectFields, RunOutcome};
 use hive_core::time::Timestamp;
 use proptest::prelude::*;
 
-use super::keys::Key;
-use super::{Overlay, Selected, Step, View};
+use super::keys::{Binding, Key};
+use super::{Marked, Overlay, Selected, Step, View};
+use crate::extend::{Extension, Reply};
 use crate::load::Stale;
 use crate::page::{CardRow, NeedsRow, Page, RunBlock, RunState};
 
@@ -51,6 +52,11 @@ fn project(n: u8, name: &str, parent: Option<u8>, path: &str) -> ProjectView {
         .unwrap(),
         path: path.to_owned(),
     }
+}
+
+/// The row of the item that [`needs`] makes of the session numbered `n`, as it is marked.
+pub(crate) fn item(n: u8) -> Selected {
+    Selected::NeedsYou(session(n))
 }
 
 /// The page of lane A's sample, from which every page of these tests is made: a test changes only
@@ -323,7 +329,7 @@ fn enter_on_an_item_that_needs_you_goes_to_its_card_and_opens_what_is_above_it()
     view.folds
         .insert(Selected::Card(run(1), agent(1, 1)), false);
     press(&mut view, &page, &[Key::Char('j')]);
-    assert_eq!(view.selected, Some(Selected::NeedsYou(session(1))));
+    assert_eq!(view.selected, Some(item(1)));
     assert_eq!(press(&mut view, &page, &[Key::Enter]), Step::Redraw);
     assert_eq!(view.selected, Some(Selected::Card(run(1), agent(1, 2))));
     assert!(
@@ -332,7 +338,7 @@ fn enter_on_an_item_that_needs_you_goes_to_its_card_and_opens_what_is_above_it()
     );
 
     // An item whose agent the tree does not name goes to its run, whose tree is loaded.
-    view.selected = Some(Selected::NeedsYou(session(2)));
+    view.selected = Some(item(2));
     assert_eq!(
         press(&mut view, &page, &[Key::Enter]),
         Step::Load(Stale {
@@ -358,7 +364,10 @@ fn the_inbox_lists_every_item_and_enter_goes_to_the_card() {
     assert_eq!(press(&mut view, &page, &[Key::Char('i')]), Step::Redraw);
     // The inbox goes past the five, to the last item, and no further.
     press(&mut view, &page, &[Key::Char('G')]);
-    assert!(matches!(view.overlay, Some(Overlay::Inbox(6))));
+    assert!(matches!(
+        view.overlay,
+        Some(Overlay::Inbox(Marked { item: Some(on), at: 6 })) if on == item(6)
+    ));
     assert_eq!(press(&mut view, &page, &[Key::Char('j')]), Step::Nothing);
     assert_eq!(press(&mut view, &page, &[Key::Enter]), Step::Redraw);
     assert!(view.overlay.is_none());
@@ -463,21 +472,92 @@ fn q_and_ctrl_c_quit_and_esc_does_not() {
 }
 
 #[test]
-fn a_selection_that_left_the_page_goes_to_the_nearest_row_above() {
+fn a_mark_whose_item_left_marks_nothing_until_the_person_moves_it_on_from_there() {
     let before = two_runs();
-    let mut view = View::new();
-    view.selected = Some(Selected::Card(run(1), agent(1, 2)));
-    // The researcher is gone, and so is the developer above it: the coordinator stays.
+    // The researcher, and the developers around it, are gone: the coordinator stays above.
     let after = page(
         Vec::new(),
         vec![block(1, true, cards(1, &[0])), block(2, false, Vec::new())],
     );
-    view.keep(&before, &after);
-    assert_eq!(view.selected, Some(Selected::Card(run(1), agent(1, 0))));
-    // A page with nothing on it selects nothing.
-    let empty = page(Vec::new(), Vec::new());
-    view.keep(&after, &empty);
+    let lost = || {
+        let mut view = View::new();
+        view.selected = Some(Selected::Card(run(1), agent(1, 1)));
+        view.keep(&before, &after);
+        assert_eq!(view.selected, None, "no other row is marked by itself");
+        view
+    };
+    // A key of an extension is given no row, and another page changes nothing.
+    let mut view = lost();
+    view.keep(&after, &after);
     assert_eq!(view.selected, None);
+    assert_eq!(press(&mut view, &after, &[Key::Enter]), Step::Nothing);
+    // Down goes to the row that stands in its place, and up to the row before it.
+    press(&mut view, &after, &[Key::Char('j')]);
+    assert_eq!(view.selected, Some(Selected::Run(run(2))));
+    let mut view = lost();
+    press(&mut view, &after, &[Key::Char('k')]);
+    assert_eq!(view.selected, Some(Selected::Card(run(1), agent(1, 0))));
+    // A page with nothing on it marks nothing.
+    view.keep(&after, &page(Vec::new(), Vec::new()));
+    assert_eq!(view.selected, None);
+}
+
+/// An extension that says which row it was given.
+struct Given;
+
+impl Extension for Given {
+    fn bindings(&self) -> &'static [Binding] {
+        &[]
+    }
+
+    fn on_key(&self, key: Key, selected: Option<&Selected>, _: &Page) -> Option<Reply> {
+        (key == Key::Char('z')).then(|| Reply::Say(format!("{selected:?}")))
+    }
+}
+
+#[test]
+fn a_key_in_the_inbox_acts_on_the_marked_item_however_the_list_moves() {
+    let runs = || vec![block(1, true, cards(1, &[0]))];
+    let of = |items: &[u8]| {
+        let items = items.iter().map(|n| needs(*n, 1, Some(0))).collect();
+        page(items, runs())
+    };
+    let given =
+        |view: &mut View, page: &Page| match view.on_key(Key::Char('z'), page, &[], &[&Given]) {
+            Step::Say(row) => row,
+            other => panic!("the extension answers the key: {other:?}"),
+        };
+    let named = |n: u8| format!("{:?}", Some(&item(n)));
+
+    let first = of(&[2, 1]);
+    let mut view = View::new();
+    press(&mut view, &first, &[Key::Char('i')]);
+    assert_eq!(given(&mut view, &first), named(2));
+
+    // A newer item comes in above: the mark goes down with its item.
+    let newer = of(&[3, 2, 1]);
+    view.keep(&first, &newer);
+    assert_eq!(given(&mut view, &newer), named(2));
+
+    // The item leaves: nothing is marked, whatever stands in its place, and Enter goes nowhere.
+    let left = of(&[3, 1]);
+    view.keep(&newer, &left);
+    assert_eq!(given(&mut view, &left), "None");
+    assert_eq!(press(&mut view, &left, &[Key::Enter]), Step::Nothing);
+    assert!(matches!(view.overlay, Some(Overlay::Inbox(_))));
+
+    // The person moves the mark, down to the item that stands in the place, or up to the one before.
+    press(&mut view, &left, &[Key::Char('j')]);
+    assert_eq!(given(&mut view, &left), named(1));
+    view.overlay = Some(Overlay::Inbox(Marked { item: None, at: 1 }));
+    press(&mut view, &left, &[Key::Char('k')]);
+    assert_eq!(given(&mut view, &left), named(3));
+
+    // An inbox that empties and fills again marks nothing by itself either.
+    let empty = of(&[]);
+    view.keep(&left, &empty);
+    view.keep(&empty, &first);
+    assert_eq!(given(&mut view, &first), "None");
 }
 
 /// A run of a world: whether it is live, and the depths of its cards.
@@ -565,17 +645,11 @@ proptest! {
             // The same item stays selected, wherever it moved to.
             prop_assert_eq!(view.selected, Some(selected));
         } else {
-            match view.selected {
-                None => prop_assert!(rows_after.is_empty()),
-                Some(now) => {
-                    prop_assert!(rows_after.contains(&now));
-                    // It is the nearest row above that is still on the page, or the first row
-                    // where none above is.
-                    let at = rows_before.iter().position(|row| *row == selected).unwrap();
-                    let above = rows_before[..at].iter().rev().find(|row| rows_after.contains(row));
-                    prop_assert_eq!(Some(&now), above.or(rows_after.first()));
-                }
-            }
+            // Nothing is marked, and the mark goes on from the place where the item stood.
+            prop_assert_eq!(view.selected, None);
+            let at = rows_before.iter().position(|row| *row == selected).unwrap();
+            view.on_key(Key::Down, &after, &[], &[]);
+            prop_assert_eq!(view.selected, rows_after.get(at).or(rows_after.last()).copied());
         }
     }
 }

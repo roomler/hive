@@ -475,6 +475,14 @@ fn the_cockpit_starts_draws_takes_a_key_and_quits_leaving_the_terminal_as_found(
     if let Some(entered) = last_at(&pty.seen, term::ALTERNATE, b'h') {
         assert!(last_at(&pty.seen, term::ALTERNATE, b'l') > Some(entered));
     }
+    // Bracketed paste was switched on, so that a paste comes as a text and not as keys, and off at
+    // the end. The pseudo-terminal of an older Windows keeps the mode to itself.
+    let pasted = last_at(&pty.seen, term::PASTE, b'h');
+    assert!(
+        pasted.is_some() || cfg!(windows),
+        "bracketed paste is switched on"
+    );
+    assert!(last_at(&pty.seen, term::PASTE, b'l') >= pasted);
 }
 
 /// The command of the helper `name` of this test binary, which runs where `variable` is set.
@@ -690,8 +698,10 @@ fn a_helper_whose_other_thread_panics() {
     let mut out = std::io::stdout();
     write!(out, "inside the guard\r\n").expect("the helper writes");
     out.flush().expect("the helper writes");
-    while let Ok(came) = term::read() {
-        if let Some(hive_tui::cockpit::Input::Key(key)) = came {
+    // The helper asks nothing of the time, so its keys are read by a clock that stands.
+    let clock = hive_core::clock::SimulatedClock::new(hive_core::time::Timestamp::MIN);
+    while let Ok(came) = term::read(&clock) {
+        if let Some(hive_tui::cockpit::Input::Key(key, _)) = came {
             write!(out, "{DRAWN} {key:?}\r\n").expect("the helper writes");
             out.flush().expect("the helper writes");
             let _ = pressed.send(());

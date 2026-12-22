@@ -168,6 +168,11 @@ mod tests {
     /// The connection of most of these tests.
     const ONE: Connection = Connection(1);
 
+    /// When the keys of these tests were read.
+    fn read() -> hive_core::time::Timestamp {
+        "2026-12-06T10:00:00.000Z".parse().expect("a time")
+    }
+
     fn cursor(n: u32) -> Cursor {
         Cursor::of("store", &n.to_string()).expect("a cursor of the grammar")
     }
@@ -310,19 +315,21 @@ mod tests {
         let (post, inputs) = channel();
         let example = example();
         let event = |n: u32| event(n, &example);
-        post.send(Input::Key(Key::Char('j'))).expect("taken");
+        post.send(Input::Key(Key::Char('j'), read()))
+            .expect("taken");
         post.frames(ONE, [Frame::Retry]).expect("taken");
-        post.send(Input::Key(Key::Char('k'))).expect("taken");
+        post.send(Input::Key(Key::Char('k'), read()))
+            .expect("taken");
         post.frames(ONE, [event(2)]).expect("taken");
         let came = waiting(&inputs);
         assert_eq!(came.len(), 3, "j, the news, k");
-        assert!(matches!(came[0], Input::Key(Key::Char('j'))));
+        assert!(matches!(came[0], Input::Key(Key::Char('j'), _)));
         let first = news(&came[1]).expect("the news");
         assert!(
             first.opened && first.stale.lists,
             "both frames, in one news"
         );
-        assert!(matches!(came[2], Input::Key(Key::Char('k'))));
+        assert!(matches!(came[2], Input::Key(Key::Char('k'), _)));
         post.frames(ONE, [event(3)]).expect("taken");
         let came = waiting(&inputs);
         assert_eq!(came.len(), 1, "a news after the take wakes again");
@@ -331,7 +338,7 @@ mod tests {
             Some(&cursor(3))
         );
         drop(inputs);
-        assert_eq!(post.send(Input::Key(Key::Char('q'))), Err(Gone));
+        assert_eq!(post.send(Input::Key(Key::Char('q'), read())), Err(Gone));
         assert_eq!(post.frames(ONE, [event(4)]), Err(Gone));
     }
 

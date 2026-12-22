@@ -7,6 +7,7 @@ use hive_core::account::Share;
 use hive_core::spine::{AgentOutcome, RunOutcome};
 use ratatui::buffer::Buffer;
 
+use crate::cockpit::Outcome;
 use crate::page::words::{self, LimitMark};
 use crate::page::{
     CardRow, CardState, LimitRow, NeedsRow, Page, RunBlock, RunRow, RunState, TodayRow, WindowCell,
@@ -17,7 +18,7 @@ use crate::view::{Overlay, Picker, Scroll, Selected, View};
 use super::colour::{Depth, Ink};
 use super::layout::{self, Area, Column, GAP, TAIL_GIVE_WAY, Tail};
 use super::paint::{Pen, Piece};
-use super::{LOWEST, NARROWEST, Shown};
+use super::{Drawn, LOWEST, NARROWEST, Shown};
 
 /// The cells of a bar of a limit.
 pub const BAR: u16 = 8;
@@ -27,8 +28,8 @@ fn rows(count: usize) -> u16 {
     u16::try_from(count).unwrap_or(u16::MAX)
 }
 
-/// Draws what is shown on the whole buffer.
-pub fn draw(buffer: &mut Buffer, shown: &Shown<'_>, depth: Depth) {
+/// Draws what is shown on the whole buffer, and says what stands on it.
+pub fn draw(buffer: &mut Buffer, shown: &Shown<'_>, depth: Depth) -> Drawn {
     let (width, height) = (buffer.area.width, buffer.area.height);
     let mut pen = Pen::new(buffer, depth);
     let needs = shown.page.map_or(0, |page| page.needs_you.len());
@@ -45,7 +46,10 @@ pub fn draw(buffer: &mut Buffer, shown: &Shown<'_>, depth: Depth) {
             "The cockpit needs {NARROWEST} columns and {LOWEST} rows: this terminal has {width} and {height}."
         );
         pen.text(0, 0, width, &line, Ink::Alarm);
-        return;
+        return Drawn {
+            page: false,
+            open: false,
+        };
     };
     head(&mut pen, areas.head, shown);
     match shown.page {
@@ -73,15 +77,59 @@ pub fn draw(buffer: &mut Buffer, shown: &Shown<'_>, depth: Depth) {
         }
     }
     keys_line(&mut pen, areas.keys, shown);
+    let mut open = true;
     if let Some(overlay) = &shown.view.overlay {
+        // The keys are a list that no key scrolls, and a panel of an extension may end with what a
+        // person has to read before the key that answers it, so both take every row between the head
+        // and the key line.
+        let below = if matches!(overlay, Overlay::Keys | Overlay::Panel(_)) {
+            areas.keys.y
+        } else {
+            areas.runs.y + areas.runs.height
+        };
         let over = Area {
             x: 2,
             y: areas.needs.y,
             width: width - 4,
-            height: areas.runs.y + areas.runs.height - areas.needs.y,
+            height: below - areas.needs.y,
         };
-        draw_overlay(&mut pen, over, overlay, shown);
+        open = draw_overlay(&mut pen, over, overlay, shown);
     }
+    if let Some(outcome) = shown.outcome {
+        draw_outcome(&mut pen, areas.keys.y, width, outcome);
+        open = false;
+    }
+    Drawn { page: true, open }
+}
+
+/// The most rows that the words of an outcome take. A daemon that says more is cut, with the mark
+/// of a cut at the end.
+const OUTCOME_MOST: usize = 6;
+
+/// Draws what became of a call in a frame of its own above the row `below`, over the panels: its
+/// words whole, in as many rows as they need.
+fn draw_outcome(pen: &mut Pen<'_>, below: u16, width: u16, outcome: &Outcome) {
+    let room = width.saturating_sub(4);
+    let mut lines = layout::wrap(&outcome.said, room);
+    if lines.len() > OUTCOME_MOST {
+        lines.truncate(OUTCOME_MOST);
+        if let Some(last) = lines.last_mut() {
+            *last = format!("{}~", layout::start_of(last, room - 1).trim_end());
+        }
+    }
+    let height = rows(lines.len()) + 2;
+    let y = below.saturating_sub(height);
+    pen.clear(0, y, width, height);
+    let title = layout::cut_name(&outcome.what, room.saturating_sub(4));
+    pen.border(0, y, width, (!title.is_empty()).then_some(title.as_str()));
+    let ink = if outcome.bad { Ink::Alarm } else { Ink::Text };
+    for (offset, line) in lines.iter().enumerate() {
+        let at = y + 1 + rows(offset);
+        pen.sides(at, &[0, width - 1]);
+        pen.text(2, at, room, line, ink);
+    }
+    let more = (outcome.more > 0).then(|| format!("{} more after a key", outcome.more));
+    pen.border(0, below - 1, width, more.as_deref());
 }
 
 /// The word of the projects in the head, before the projects chosen.
@@ -1179,7 +1227,7 @@ fn overlay_lines(
                 .collect();
             ("KEYS".to_owned(), lines, None)
         }
-        Overlay::Inbox(at) => {
+        Overlay::Inbox(mark) => {
             let items = page.map_or(&[][..], |page| page.needs_you.as_slice());
             let none = layout::Kept::default();
             let kept = page.map_or(&none, |page| &page.cuts);
@@ -1197,7 +1245,11 @@ fn overlay_lines(
             } else {
                 ""
             };
-            (format!("INBOX ({}{more})", items.len()), lines, Some(*at))
+            (
+                format!("INBOX ({}{more})", items.len()),
+                lines,
+                Some(mark.at),
+            )
         }
         Overlay::Projects(picker) => {
             picker_lines(picker, page.is_some_and(|page| page.more.projects))
@@ -1228,8 +1280,9 @@ fn overlay_lines(
             )
         }
         Overlay::Panel(panel) => {
+            // The mark of a row takes two columns of each line.
             let lines = panel
-                .lines(width)
+                .lines(width.saturating_sub(2))
                 .into_iter()
                 .map(|line| vec![(line, Ink::Text)])
                 .collect();
@@ -1328,7 +1381,7 @@ fn details(
 
 /// Draws what is open over the page in a frame of its own. A list that no mark moves says on its
 /// last row how many rows it leaves out.
-fn draw_overlay(pen: &mut Pen<'_>, area: Area, overlay: &Overlay, shown: &Shown<'_>) {
+fn draw_overlay(pen: &mut Pen<'_>, area: Area, overlay: &Overlay, shown: &Shown<'_>) -> bool {
     let inner = area.width.saturating_sub(4);
     let (title, lines, selected) = overlay_lines(overlay, shown, inner);
     pen.clear(area.x, area.y, area.width, area.height);
@@ -1346,12 +1399,19 @@ fn draw_overlay(pen: &mut Pen<'_>, area: Area, overlay: &Overlay, shown: &Shown<
         Some(_) => (room, 0),
     };
     let start = Scroll::start(&shown.view.scroll.overlay, selected, lines.len(), room);
+    // The inbox scrolls to the place of its mark, and draws none where the item left.
+    let bare = matches!(overlay, Overlay::Inbox(mark) if mark.item.is_none());
+    let selected = selected.filter(|_| !bare);
     if more > 0 {
         pen.text(
             area.x + 4,
             area.y + 1 + rows(room),
             inner.saturating_sub(2),
-            &format!("+{more} more"),
+            &if matches!(overlay, Overlay::Panel(_)) {
+                format!("+{more} more: it takes no answer before the window shows them all")
+            } else {
+                format!("+{more} more")
+            },
             Ink::Dim,
         );
     }
@@ -1365,6 +1425,11 @@ fn draw_overlay(pen: &mut Pen<'_>, area: Area, overlay: &Overlay, shown: &Shown<
             pen.ink(area.x + 2, y, inner, Ink::Selected);
         }
     }
+    let wide = |line: &Vec<Piece>| {
+        let width: u16 = line.iter().map(|(text, _)| layout::width_of(text)).sum();
+        width > inner.saturating_sub(2)
+    };
+    lines.len() <= room && !lines.iter().any(wide)
 }
 
 #[cfg(test)]
@@ -1372,6 +1437,7 @@ mod tests {
     use super::*;
     use crate::draw::tests::sample_page;
     use crate::draw::{Shown, text};
+    use crate::view::Marked;
     use crate::view::keys::Key;
     use proptest::prelude::*;
 
@@ -1425,6 +1491,7 @@ mod tests {
                 page: Some(page),
                 view: &view,
                 trouble: None,
+                outcome: None,
                 extensions: &[],
             },
             width,
@@ -1482,7 +1549,7 @@ mod tests {
                 Some(words::MORE_NOT_READ),
                 "{width} columns: the row after the accounts says that more are not read:\n{screen}"
             );
-            let inbox = drawn(&page, Some(Overlay::Inbox(0)), width, 40);
+            let inbox = drawn(&page, Some(Overlay::Inbox(Marked::default())), width, 40);
             assert!(
                 inbox.contains(&format!("INBOX ({}+)", page.needs_you.len())),
                 "{inbox}"
@@ -1644,6 +1711,7 @@ mod tests {
                     page: Some(&page),
                     view,
                     trouble: None,
+                    outcome: None,
                     extensions: &[],
                 },
                 120,
@@ -1678,6 +1746,7 @@ mod tests {
                     page: Some(&page),
                     view,
                     trouble: None,
+                    outcome: None,
                     extensions: &[],
                 },
                 120,
@@ -1699,6 +1768,7 @@ mod tests {
                 page: Some(&page),
                 view: &view,
                 trouble: None,
+                outcome: None,
                 extensions: &[],
             },
             120,
@@ -1713,6 +1783,279 @@ mod tests {
             first.contains(EVERY[0].keys),
             "the list of the keys starts at its first row:\n{screen}"
         );
+    }
+
+    #[test]
+    fn a_mark_whose_item_left_is_drawn_on_no_row_of_the_inbox() {
+        use crate::view::Overlay;
+        let page = sample_page();
+        let marks = |mark: Marked| {
+            let mut view = View::new();
+            view.overlay = Some(Overlay::Inbox(mark));
+            let area = ratatui::layout::Rect::new(0, 0, 80, 30);
+            let mut buffer = Buffer::empty(area);
+            let shown = Shown {
+                page: Some(&page),
+                view: &view,
+                trouble: None,
+                outcome: None,
+                extensions: &[],
+            };
+            draw(&mut buffer, &shown, Depth::Plain);
+            // The mark is a style of its cells, so the cells of the marked row differ in it.
+            buffer
+                .content()
+                .iter()
+                .filter(|cell| cell.modifier.contains(ratatui::style::Modifier::REVERSED))
+                .count()
+        };
+        let item = Some(Selected::NeedsYou(page.needs_you[0].session));
+        let on = marks(Marked { item, at: 0 });
+        let off = marks(Marked { item: None, at: 0 });
+        assert!(on > off, "the mark is drawn: {on} cells and {off} without");
+        assert_eq!(off, 0, "no row is marked");
+    }
+
+    #[test]
+    fn what_became_of_a_call_stands_whole_above_the_key_line_over_every_panel() {
+        use crate::view::Overlay;
+        let page = sample_page();
+        let outcome = Outcome {
+            what: "pause of reviewer, run payments, project media/clips, 01b8eec3".to_owned(),
+            said: "Refused. Hive may not steer sessions yet: the setting steer of the installation is off, and a person sets it."
+                .to_owned(),
+            bad: true,
+            more: 2,
+        };
+        for overlay in [None, Some(Overlay::Keys)] {
+            let mut view = View::new();
+            view.overlay = overlay;
+            let screen = text(
+                &Shown {
+                    page: Some(&page),
+                    view: &view,
+                    trouble: None,
+                    outcome: Some(&outcome),
+                    extensions: &[],
+                },
+                80,
+                20,
+            );
+            let lines: Vec<&str> = screen.lines().collect();
+            let from = lines
+                .iter()
+                .position(|line| line.contains("pause of reviewer"))
+                .unwrap_or_else(|| panic!("it is named:\n{screen}"));
+            let inside: Vec<&str> = lines[from + 1..lines.len() - 2]
+                .iter()
+                .map(|line| line.trim_matches(['|', ' ']))
+                .collect();
+            assert_eq!(inside.join(" "), outcome.said, "whole:\n{screen}");
+            assert!(
+                lines[lines.len() - 2].starts_with("+- 2 more after a key ---"),
+                "{screen}"
+            );
+            assert!(lines[lines.len() - 1].contains("q quit"), "{screen}");
+        }
+    }
+
+    #[test]
+    fn more_words_than_the_place_holds_end_with_the_mark_of_a_cut() {
+        let page = sample_page();
+        let outcome = Outcome {
+            what: "stop".to_owned(),
+            said: "word\n\u{1b}[31m ".repeat(200),
+            bad: true,
+            more: 0,
+        };
+        let view = View::new();
+        let screen = text(
+            &Shown {
+                page: Some(&page),
+                view: &view,
+                trouble: None,
+                outcome: Some(&outcome),
+                extensions: &[],
+            },
+            80,
+            20,
+        );
+        let last = screen.lines().rev().nth(2).unwrap_or_default();
+        assert!(last.trim_end_matches(['|', ' ']).ends_with('~'), "{screen}");
+        assert!(!screen.contains('\u{1b}'), "{screen}");
+    }
+
+    #[test]
+    fn the_list_of_the_keys_shows_every_key_at_the_least_size() {
+        use crate::view::Overlay;
+        /// An extension of three keys.
+        struct Three;
+        impl crate::extend::Extension for Three {
+            fn bindings(&self) -> &'static [Binding] {
+                &[
+                    Binding {
+                        keys: "s",
+                        does: "stop the session",
+                    },
+                    Binding {
+                        keys: "z",
+                        does: "pause the session",
+                    },
+                    Binding {
+                        keys: "e",
+                        does: "answer the question",
+                    },
+                ]
+            }
+
+            fn on_key(
+                &self,
+                _: Key,
+                _: Option<&Selected>,
+                _: &Page,
+            ) -> Option<crate::extend::Reply> {
+                None
+            }
+        }
+        let page = sample_page();
+        let mut view = View::new();
+        view.overlay = Some(Overlay::Keys);
+        let extensions: &[&dyn crate::extend::Extension] = &[&Three];
+        let screen = text(
+            &Shown {
+                page: Some(&page),
+                view: &view,
+                trouble: None,
+                outcome: None,
+                extensions,
+            },
+            80,
+            20,
+        );
+        for binding in EVERY
+            .iter()
+            .chain(crate::extend::Extension::bindings(&Three))
+        {
+            assert!(
+                screen
+                    .lines()
+                    .any(|line| line.contains(binding.keys) && line.contains(&binding.does[..4])),
+                "{:?} is listed:\n{screen}",
+                binding.keys
+            );
+        }
+        assert!(!screen.contains(" more"), "none is left out:\n{screen}");
+    }
+
+    /// A question of eighteen lines, of which the last says what the key does.
+    struct Long;
+
+    impl crate::extend::Panel for Long {
+        fn title(&self) -> String {
+            "LONG".to_owned()
+        }
+
+        fn lines(&self, _: u16) -> Vec<String> {
+            (1..=17)
+                .map(|n| format!("account {n:02}"))
+                .chain(["enter stops it, and it cannot be undone".to_owned()])
+                .collect()
+        }
+
+        fn on_key(&mut self, _: Key) -> crate::extend::PanelStep {
+            crate::extend::PanelStep::Stay
+        }
+    }
+
+    #[test]
+    fn a_question_keeps_its_last_line_in_a_low_terminal() {
+        let page = sample_page();
+        let mut view = View::new();
+        view.overlay = Some(Overlay::Panel(Box::new(Long)));
+        let screen = text(
+            &Shown {
+                page: Some(&page),
+                view: &view,
+                trouble: None,
+                outcome: None,
+                extensions: &[],
+            },
+            80,
+            24,
+        );
+        assert!(screen.contains("account 01"), "{screen}");
+        assert!(screen.contains("it cannot be undone"), "{screen}");
+        assert!(!screen.contains(" more"), "none is left out:\n{screen}");
+    }
+
+    /// A question of these lines.
+    struct Lines(Vec<String>);
+
+    impl crate::extend::Panel for Lines {
+        fn title(&self) -> String {
+            "LINES".to_owned()
+        }
+
+        fn lines(&self, _: u16) -> Vec<String> {
+            self.0.clone()
+        }
+
+        fn on_key(&mut self, _: Key) -> crate::extend::PanelStep {
+            crate::extend::PanelStep::Stay
+        }
+    }
+
+    #[test]
+    fn a_frame_says_whether_the_whole_of_a_question_stands_on_it() {
+        use crate::draw::{Screen as _, TextScreen};
+        let page = sample_page();
+        let frame = |lines: Vec<String>, height, outcome: Option<&Outcome>| {
+            let mut view = View::new();
+            view.overlay = Some(Overlay::Panel(Box::new(Lines(lines))));
+            let mut screen = TextScreen::new(80, height);
+            let shown = Shown {
+                page: Some(&page),
+                view: &view,
+                trouble: None,
+                outcome,
+                extensions: &[],
+            };
+            let drawn = screen.draw(&shown).expect("a screen of text draws");
+            (drawn, screen.last().to_owned())
+        };
+        let of = |count: usize| vec!["a line".to_owned(); count];
+        let (whole, part) = (
+            Drawn {
+                page: true,
+                open: true,
+            },
+            Drawn {
+                page: true,
+                open: false,
+            },
+        );
+        // Sixteen lines are the most of the smallest window.
+        assert_eq!(frame(of(16), LOWEST, None).0, whole);
+        let (drawn, screen) = frame(of(17), LOWEST, None);
+        assert_eq!(drawn, part);
+        assert!(screen.contains("+2 more: it takes no answer"), "{screen}");
+        assert_eq!(frame(of(17), LOWEST + 1, None).0, whole);
+        // A line that is cut is not shown whole either.
+        assert_eq!(frame(vec!["x".repeat(70)], LOWEST, None).0, whole);
+        assert_eq!(frame(vec!["x".repeat(71)], LOWEST, None).0, part);
+        // Nor is what the words of a call stand over, and a window too small for the page has none.
+        let outcome = Outcome {
+            what: "stop of reviewer".to_owned(),
+            said: "The daemon took it.".to_owned(),
+            bad: false,
+            more: 0,
+        };
+        assert_eq!(frame(of(1), LOWEST, Some(&outcome)).0, part);
+        let none = Drawn {
+            page: false,
+            open: false,
+        };
+        assert_eq!(frame(of(1), LOWEST - 1, None).0, none);
     }
 
     /// An extension that binds `z`.
@@ -1746,6 +2089,7 @@ mod tests {
                     page: Some(&page),
                     view: &view,
                     trouble: None,
+                    outcome: None,
                     extensions,
                 },
                 width,
@@ -2483,6 +2827,7 @@ mod tests {
                 page: Some(&page),
                 view: &view,
                 trouble: None,
+                outcome: None,
                 extensions: &[],
             };
             let screen = text(&shown, 80, 40);
@@ -2630,6 +2975,7 @@ mod tests {
                 page: Some(&page),
                 view: &view,
                 trouble: None,
+                outcome: None,
                 extensions: &[],
             };
             let screen = text(&shown, width, 40);
@@ -2762,7 +3108,7 @@ mod tests {
                 }
             }
             let view = View::new();
-            let shown = Shown { page: Some(&page), view: &view, trouble: None, extensions: &[] };
+            let shown = Shown { page: Some(&page), view: &view, trouble: None, outcome: None, extensions: &[] };
             let drawn = text(&shown, screen, 40);
             for line in drawn.lines() {
                 prop_assert!(layout::width_of(line) <= screen, "a row of {} columns on {screen}: {line:?}", layout::width_of(line));
