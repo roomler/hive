@@ -31,7 +31,7 @@
 //! | Field | The reading |
 //! |---|---|
 //! | a day | a day in `UTC`: the reading refuses a world in another zone |
-//! | a session's placement | the placement of the last `placement.decided` for it at the level `enforce`, or of a later `session.resumed` that names one; otherwise observed, with the harness, the node and the workspace of its start, and the model, the effort and the account of the first `session.reported` that says each |
+//! | a session's placement | the placement of the last `placement.decided` for it at the level `enforce`, or of a later `session.resumed` that names one. A decision is for the session where the agent of its envelope is the one that the start of the session names, whichever of the two the log holds first; one that names another agent, such as a worker hosted in the session, leaves the session as it was. Otherwise observed, with the harness, the node and the workspace of its start, and the model, the effort and the account of the first `session.reported` that says each |
 //! | a session's generation | its place among the sessions of its agent, by their starts. The contract counts an agent's generations as its sessions, so each later session counts as the next generation |
 //! | a session's state | `starting` from its start; `running` from a turn's start, a permission's decision, or an answer to its question; `waiting` from a permission's request or a question raised in it; `idle` from a turn's end, for the person where the turn finished and for nothing known otherwise. A worker's finished turn waits for nothing known too, by the contract's "waits for the person": the worker hands its work to the agent that started it, and that agent goes on; a compaction leaves the state as it was, since its own time; `ended` from its end; a resume takes the end back, `idle` for nothing known; `lost` where it has not ended and its node is offline, since the node went offline. No event says that an agent waits for its workers, so no session is idle for its workers |
 //! | a session's cache | none until a request writes to the cache, as the contract says. Then the lifetime of the last write, the longest where a request wrote with two; cold a lifetime after the last request that wrote to the cache or read from it; the cold start priced as writing the session's context, as the next row states it, to the cache with that lifetime, by the model of its last request and under the conditions of that request without its uses, at the time of the answer: the contract's "its context written again", which leaves open how the next message is billed, so the reading takes it to run as the last one ran. A compaction leaves the cache as it was, and where it states the context after it, the cold start writes that context |
@@ -143,8 +143,10 @@ struct SessionFacts {
     model: Option<DialSetting>,
     effort: Option<DialSetting>,
     account: Option<AccountRef>,
-    /// The placement of an enforced decision or of a resume, the later of the two.
-    placed: Option<Placement>,
+    /// The placements of the enforced decisions in the session and of its resumes, in the order of
+    /// the log, each decision with the agent that it is for and a resume with none. The start,
+    /// which says which agent is the session's own, may come after them.
+    placed: Vec<(Option<AgentId>, Placement)>,
     end: Option<SessionEnd>,
     state: Option<(SessionState, Timestamp, Option<IdleFor>)>,
     compactions: u64,
@@ -164,9 +166,9 @@ struct Request {
     model: DialSetting,
     tokens: TokenCounts,
     billing: Billing,
-    /// The placement of an enforced decision or of a resume that its session ran with when the
-    /// request was taken, or `None` where none had come, so that it ran with the placement observed.
-    placed: Option<Placement>,
+    /// How many placements its session had been given when the request was taken
+    /// (`SessionFacts::placed`): it ran with the last of them that is the session's own.
+    placed: usize,
     /// The time of the event of its session before it.
     previous: Option<Timestamp>,
 }
@@ -313,6 +315,23 @@ fn day(at: Timestamp) -> Day {
     text[..10]
         .parse()
         .expect("a time is written with its day first")
+}
+
+/// The placement that a session runs with after the first `taken` placements that decisions and
+/// resumes gave in it: the last of a resume or of a decision for the agent of its start. A decision
+/// for another agent is that of a worker hosted in the session, or of an agent that the log does
+/// not know, and says nothing of the session. Where none is left, the placement observed.
+fn runs_with(start: &Start, facts: &SessionFacts, taken: usize) -> Placement {
+    facts
+        .placed
+        .iter()
+        .take(taken)
+        .rev()
+        .find(|(decided_for, _)| decided_for.is_none_or(|agent| agent == start.agent))
+        .map_or_else(
+            || observed(start, facts),
+            |(_, placement)| placement.clone(),
+        )
 }
 
 /// The placement that a session runs with where no enforced decision and no resume gave it one:
@@ -599,7 +618,7 @@ impl Standing {
                 facts.end = None;
                 facts.state = Some((SessionState::Idle, at, Some(IdleFor::Unknown)));
                 if let Some(placement) = &data.placement {
-                    facts.placed = Some(placement.clone());
+                    facts.placed.push((None, placement.clone()));
                 }
                 if let Some(agent) = event.agent {
                     self.agent_ends.remove(&agent);
@@ -640,13 +659,15 @@ impl Standing {
             Data::NeedsYouExpired(data) => self.answered(event, data.item),
             Data::PlacementDecided(decided) => {
                 let session = event.session.ok_or_else(|| missing("session"))?;
+                let agent = event.agent.ok_or_else(|| missing("agent"))?;
                 self.account_named(decided.placement.account.as_ref())?;
                 if decided.level == Level::Enforce {
                     let placement = decided
                         .placement
                         .placement()
                         .map_err(|why| format!("the chosen placement breaks a rule: {why}"))?;
-                    self.sessions.entry(session).or_default().placed = Some(placement);
+                    let facts = self.sessions.entry(session).or_default();
+                    facts.placed.push((Some(agent), placement));
                 }
                 self.decisions.push(Decision {
                     event: event.id,
@@ -660,7 +681,7 @@ impl Standing {
                 let session = event.session.ok_or_else(|| missing("session"))?;
                 let facts = self.sessions.get(&session);
                 let previous = facts.and_then(|facts| facts.last_event);
-                let placed = facts.and_then(|facts| facts.placed.clone());
+                let placed = facts.map_or(0, |facts| facts.placed.len());
                 self.requests.push(Request {
                     id: event.id,
                     place,
@@ -893,10 +914,7 @@ impl<'a> Reading<'a> {
                     .ok()
                     .and_then(Generation::new)
                     .expect("an agent has fewer than 2^32 sessions");
-                let placement = facts
-                    .placed
-                    .clone()
-                    .unwrap_or_else(|| observed(&start, facts));
+                let placement = runs_with(&start, facts, facts.placed.len());
                 let record = Session::new(SessionFields {
                     id: *id,
                     agent: start.agent,
@@ -970,14 +988,12 @@ impl<'a> Reading<'a> {
             }
             // The placement that the request ran with: a later decision or resume changes the
             // placement of the session from then on, and leaves this request where it ran.
-            let placement = request.placed.clone().unwrap_or_else(|| {
-                let facts = &standing.sessions[&request.session];
-                let start = facts
-                    .start
-                    .as_ref()
-                    .expect("a session that counts has started");
-                observed(start, facts)
-            });
+            let facts = &standing.sessions[&request.session];
+            let start = facts
+                .start
+                .as_ref()
+                .expect("a session that counts has started");
+            let placement = runs_with(start, facts, request.placed);
             counted.push(Counted {
                 request,
                 agent,
@@ -2562,6 +2578,77 @@ mod tests {
             .find(|line| line.session == session.session.id)
             .expect("the session has a cost line");
         assert_eq!(line.tier, Some(decided.placement.tier));
+    }
+
+    /// The decision for a worker that a session hosts leaves the session, its cost lines and the
+    /// spending of its account as they were, over an observed placement and over an enforced one,
+    /// for a worker that the log knows and for one that it does not, and wherever the log holds the
+    /// decision: before the start of the session, before a request of it and after every request.
+    #[test]
+    fn the_decision_for_a_hosted_worker_never_sets_the_placement_of_its_host() {
+        let log = seed_log();
+        let world = seed_world();
+        let decision = event_with(&log, r#""kind":"placement.decided""#);
+        let Data::PlacementDecided(decided) = &decision.data else {
+            panic!("the decision of the seed log");
+        };
+        let host = decision.session.expect("a decision names its session");
+        let known = log
+            .views
+            .checkpoints
+            .iter()
+            .flat_map(|checkpoint| &checkpoint.views.agents)
+            .map(|view| view.agent.id)
+            .find(|agent| Some(*agent) != decision.agent)
+            .expect("the seed log holds a second agent");
+        let unknown = AgentId::worker(host, &ExternalId::from_reported("worker").expect("an id"));
+        let of_worker = |agent: AgentId, n: u8| {
+            let mut data = decided.clone();
+            data.level = Level::Enforce;
+            data.placement.model = DialSetting::from_reported("of-the-worker").expect("a model");
+            let envelope = Event::new(EventFields {
+                agent: Some(agent),
+                ..(*decision).clone()
+            })
+            .expect("the decision of a worker");
+            like(&envelope, decision.at, n, false, None, data)
+        };
+        let shown = |texts: &[String]| {
+            let views = standing_of(&world, texts).views(minute(&log, 60));
+            let accounts: Vec<_> = views.accounts.iter().map(|view| view.today).collect();
+            let session = session_view(&views, Some(host)).clone();
+            (session, views.cost_lines, accounts)
+        };
+        let first_of = |texts: &[String], kind: &str| {
+            let session = host.to_string();
+            texts
+                .iter()
+                .position(|text| text.contains(kind) && text.contains(&session))
+                .expect("the seed log holds the kind for the session")
+        };
+        for level in ["shadow", "enforce"] {
+            let level = format!(r#""level":"{level}""#);
+            let texts: Vec<String> = (log.texts.iter())
+                .map(|text| text.replace(r#""level":"shadow""#, &level))
+                .collect();
+            let alone = shown(&texts);
+            let places = [
+                first_of(&texts, r#""kind":"session.started""#),
+                first_of(&texts, r#""kind":"model_request.completed""#),
+                texts.len(),
+            ];
+            for (agent, n) in [(known, 1), (unknown, 2)] {
+                for place in places {
+                    let mut with = texts.clone();
+                    with.insert(place, of_worker(agent, n));
+                    assert_eq!(
+                        shown(&with),
+                        alone,
+                        "{level}: the decision for the worker {agent} at the place {place} of the log"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

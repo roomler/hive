@@ -2,12 +2,14 @@
 //! placements gives (`placements.list`).
 //!
 //! The tree takes a decision at the level `enforce` alone, which sets the placement that a session
-//! runs with (the module doc of the tree, The placement of a session). A decision at the level
-//! `shadow` or `advise` sets nothing, and it is a decision that the person reads all the same. So
-//! this projection keeps each `placement.decided` that names a session, as the event says it: its
-//! time, the session, the agent and the run of its envelope, and the decision, the choice with its
-//! reason and its level, as its data holds it. A text of the kind that this build cannot read, or
-//! that names no session, decides nothing that it can give.
+//! runs with (the module doc of the tree, The placement of a session), and that only where it is
+//! for the agent of the session and not for a worker hosted in it. A decision at the level `shadow`
+//! or
+//! `advise` sets nothing, and it is a decision that the person reads all the same. So this
+//! projection keeps each `placement.decided` that names a session, as the event says it: its time,
+//! the session, the agent and the run of its envelope, and the decision, the choice with its reason
+//! and its level, as its data holds it. A text of the kind that this build cannot read, or that
+//! names no session, decides nothing that it can give.
 //!
 //! It keeps each decision by the id of its event, so it depends on the set of events and never on
 //! the order in which they came. An event that comes again takes the place of the earlier text of
