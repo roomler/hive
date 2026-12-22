@@ -15,9 +15,11 @@
 //! - answers each connection, which carries one [`Ask`], as [`ask`] sends it: [`Ask::Follow`]
 //!   gives the lines of the stream from the start of a line on, each read from the file, those
 //!   written before and each new one as it is written, and then the end of the session;
-//!   [`Ask::Send`] writes one line on the harness's standard input, and refuses the line of a
-//!   prompt whose id it wrote before, so that a prompt that a daemon sends again after its restart
-//!   reaches the harness once ([`prompt_id`]); [`Ask::End`] ends the tree,
+//!   [`Ask::Send`] writes one line on the harness's standard input, and refuses a prompt whose id it
+//!   wrote before and a second answer to one request, so that a prompt that a daemon sends again
+//!   after its restart reaches the harness once, and a call takes no second verdict from a daemon
+//!   that does not know the first ([`once`]): it names the record of the first, so that the daemon
+//!   tells the same answer sent again from another one; [`Ask::End`] ends the tree,
 //!   politely and then hard ([`Tree::end`]), and answers once none of it runs;
 //! - ends the tree once the harness's output ends, as where the harness ended by itself, tells each
 //!   follower that the session ended, removes [`TREE`] and then [`REACH`], and ends itself with the
@@ -62,7 +64,7 @@
 //! session writes nothing for hours as it waits for the person: a watch reads the connection of
 //! each follow while it waits for the next line, and the connection's end wakes it ([`watched`]).
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek as _, SeekFrom, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
@@ -73,6 +75,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 use hive_api::contract::proof::{Nonce, ProofKey};
+use hive_claude::launch::spawn::Untold;
 use hive_core::clock::Clock;
 use hive_core::time::{Duration, Timestamp};
 use serde::{Deserialize, Serialize};
@@ -359,6 +362,10 @@ pub enum Ask {
     Send {
         /// The line, without its line feed.
         line: String,
+        /// The record by which it is sent, which the keeper names to a later one of the same
+        /// ([`Tell::Before`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
     },
     /// The end of the session: the harness and every process below it.
     End,
@@ -383,6 +390,14 @@ pub enum Tell {
     },
     /// The line of [`Ask::Send`] is written.
     Sent,
+    /// The line of [`Ask::Send`] is not written: the harness takes it once ([`once`]), and was given
+    /// one before.
+    Before {
+        /// What was written, in words that name it.
+        what: String,
+        /// The record by which it was sent, where one was given.
+        by: Option<String>,
+    },
     /// The session ended, and no process of its tree runs: the harness's exit code, where it gave
     /// one.
     Ended {
@@ -459,7 +474,8 @@ pub fn read_tell(from: &mut impl BufRead) -> io::Result<Option<(Tell, Vec<u8>)>>
 /// whole within its wait, is the error `ConnectionAborted` with the keeper's words, and so is a
 /// connection that ends before it answers anything; one that fails before it is the error of its
 /// read. A keeper whose places are all taken closes a connection so: none of these is a port
-/// without the key.
+/// without the key. Nothing of the ask went out where any of these is given. Where the write of the
+/// ask fails, the keeper may have it whole, which the error says ([`Untold`]).
 pub fn ask(reach: &Reach, ask: &Ask) -> io::Result<BufReader<TcpStream>> {
     let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, reach.port))?;
     let mut bytes = [0_u8; 16];
@@ -508,10 +524,17 @@ pub fn ask(reach: &Reach, ask: &Ask) -> io::Result<BufReader<TcpStream>> {
     words.push(b'\n');
     serde_json::to_writer(&mut words, ask).map_err(io::Error::other)?;
     words.push(b'\n');
-    reader.get_mut().write_all(&words)?;
-    reader.get_mut().flush()?;
+    let written = go_out(reader.get_mut(), &words);
     wipe(words);
+    written?;
     Ok(reader)
+}
+
+/// Writes the words of an ask. Where that fails, the keeper may have them whole ([`Untold`]).
+fn go_out(to: &mut dyn Write, words: &[u8]) -> io::Result<()> {
+    to.write_all(words)
+        .and_then(|()| to.flush())
+        .map_err(Untold::of)
 }
 
 /// The mode `keep` of the program: reads its spec from `input` to its end, holds the session until
@@ -590,7 +613,7 @@ fn keep(
         proof,
         path,
         input: Mutex::new(tree.harness().stdin.take()),
-        prompts: Mutex::default(),
+        given: Mutex::default(),
         tree: Mutex::new(Some(tree)),
         code: Mutex::new(None),
         clock,
@@ -739,9 +762,8 @@ struct Keep {
     path: PathBuf,
     /// The harness's standard input, until the harness ended.
     input: Mutex<Option<ChildStdin>>,
-    /// The ids of the prompts written on the harness's standard input, each once; locked under
-    /// `input`.
-    prompts: Mutex<BTreeSet<String>>,
+    /// What the harness's standard input was given and takes once ([`once`]); locked under `input`.
+    given: Mutex<BTreeMap<String, Option<String>>>,
     /// The tree, until it ended.
     tree: Mutex<Option<Tree>>,
     /// How the end of the tree went, once it ended.
@@ -1139,7 +1161,7 @@ fn answer(live: &Live, before: &Before<'_>, counted: &mut Option<Busy>) {
                 let _ = watch.join();
             }
         }
-        Ask::Send { line } => send(&mut to, keep, &line),
+        Ask::Send { line, by } => send(&mut to, keep, &line, by),
         Ask::End => {
             let _ = write_tell(&mut to, &told_end(&keep.end_tree()), &[]);
         }
@@ -1220,39 +1242,42 @@ fn refuse(to: &mut impl Write, why: &str) {
     );
 }
 
-/// The words by which a keeper refuses the line of a prompt whose id it wrote before: the prompt
-/// reached the harness.
-pub const WRITTEN_BEFORE: &str = "was written on the harness's input before";
-
-/// Writes the line of an [`Ask::Send`] on the harness's standard input.
-fn send(to: &mut impl Write, keep: &Keep, line: &str) {
+/// Writes the line of an [`Ask::Send`] on the harness's standard input, with its line feed in one
+/// write, so that a line that was not written whole is none that the harness takes. A prompt whose id
+/// it wrote before and a second answer to one request it does not write, and tells by which record
+/// the first was sent ([`Tell::Before`]).
+fn send(to: &mut impl Write, keep: &Keep, line: &str, by: Option<String>) {
     if line.contains('\n') {
         return refuse(to, "a line for the harness holds a line feed");
     }
     let mut input = lock(&keep.input);
-    let prompt = prompt_id(line);
-    let mut prompts = lock(&keep.prompts);
-    if let Some(prompt) = &prompt
-        && prompts.contains(prompt)
+    let this = once(line);
+    let mut given = lock(&keep.given);
+    if let Some(this) = &this
+        && let Some(first) = given.get(this)
     {
-        drop(prompts);
+        let before = Tell::Before {
+            what: this.clone(),
+            by: first.clone(),
+        };
+        drop(given);
         drop(input);
-        return refuse(to, &format!("the prompt {prompt} {WRITTEN_BEFORE}"));
+        let _ = write_tell(to, &before, &[]);
+        return;
     }
     let written = input.as_mut().map_or_else(
         || Err(io::Error::other("the harness takes no input")),
         |input| {
-            input.write_all(line.as_bytes())?;
-            input.write_all(b"\n")?;
+            input.write_all(format!("{line}\n").as_bytes())?;
             input.flush()
         },
     );
     if written.is_ok()
-        && let Some(prompt) = prompt
+        && let Some(this) = this
     {
-        prompts.insert(prompt);
+        given.insert(this, by);
     }
-    drop(prompts);
+    drop(given);
     drop(input);
     match written {
         Ok(()) => {
@@ -1262,14 +1287,25 @@ fn send(to: &mut impl Write, keep: &Keep, line: &str) {
     }
 }
 
-/// The id of the prompt that `line` gives the harness, where it is the line of a prompt with an id:
-/// a message of the user whose `uuid` is text (`hive_claude::steer::prompt`).
-pub fn prompt_id(line: &str) -> Option<String> {
+/// What of `line` the harness takes once, in words that name it: a prompt with an id, which is a
+/// message of the user whose `uuid` is text (`hive_claude::steer::prompt`), and the answer to a
+/// request of the harness, which is a `control_response` under its `request_id`. A call that asks
+/// again asks under another request, and may be answered again. `None` for every other line.
+pub fn once(line: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(line).ok()?;
-    if value.get("type")?.as_str()? != "user" {
-        return None;
+    match value.get("type")?.as_str()? {
+        "user" => Some(the_prompt(value.get("uuid")?.as_str()?)),
+        "control_response" => Some(format!(
+            "the answer to the request {}",
+            value.get("response")?.get("request_id")?.as_str()?
+        )),
+        _ => None,
     }
-    value.get("uuid")?.as_str().map(str::to_owned)
+}
+
+/// The words in which [`once`] names the prompt of the id `id`.
+pub fn the_prompt(id: &str) -> String {
+    format!("the prompt {id}")
 }
 
 /// Gives a follower the lines of the stream from `from`, which is 0 or the byte after a line feed
@@ -1547,15 +1583,45 @@ mod tests {
     fn a_line_that_was_not_written_takes_no_id() {
         let folder = hive_testkit::runner::home::Home::new("keeper-unwritten").expect("a folder");
         let (keep, _) = kept(folder.folder(), None);
-        let line = r#"{"type":"user","uuid":"0d6b4ff2-7c1e-4b3a-9f0e-5a2c8d7e1b64"}"#;
-        for _ in 0..2 {
+        for line in [
+            r#"{"type":"user","uuid":"0d6b4ff2-7c1e-4b3a-9f0e-5a2c8d7e1b64"}"#,
+            r#"{"type":"control_response","response":{"request_id":"req-1"}}"#,
+        ]
+        .repeat(2)
+        {
             let mut told = Vec::new();
-            send(&mut told, &keep, line);
+            send(&mut told, &keep, line, Some("record-1".to_owned()));
             let told = String::from_utf8_lossy(&told).into_owned();
-            assert!(
-                told.contains("was not written") && !told.contains(WRITTEN_BEFORE),
-                "{told}"
-            );
+            assert!(told.contains("was not written"), "{told}");
+        }
+    }
+
+    /// A prompt is taken once under its id, and a request takes one answer, whatever a second one
+    /// says; an answer to another request, a prompt without an id and an interrupt are taken as
+    /// often as they come.
+    #[test]
+    fn a_prompt_and_the_answer_to_a_request_are_what_the_harness_takes_once() {
+        let (yes, no) = (
+            hive_claude::steer::allow("req-1", &serde_json::json!({})),
+            hive_claude::steer::deny("req-1"),
+        );
+        assert_eq!(
+            once(&yes).as_deref(),
+            Some("the answer to the request req-1")
+        );
+        assert_eq!(once(&yes), once(&no));
+        assert_ne!(once(&no), once(&hive_claude::steer::deny("req-2")));
+        let id = hive_core::id::ExternalId::from_reported("prompt-1").expect("an id");
+        assert_eq!(
+            once(&hive_claude::steer::prompt("Go on.", Some(&id))).as_deref(),
+            Some("the prompt prompt-1")
+        );
+        for line in [
+            hive_claude::steer::prompt("Go on.", None),
+            hive_claude::steer::interrupt("req-1"),
+            "no JSON".to_owned(),
+        ] {
+            assert_eq!(once(&line), None, "{line}");
         }
     }
 
@@ -1605,7 +1671,7 @@ mod tests {
             proof: ProofKey::from_bytes([0x17; 32]),
             path,
             input: Mutex::new(None),
-            prompts: Mutex::default(),
+            given: Mutex::default(),
             tree: Mutex::new(None),
             code: Mutex::new(code),
             clock: Arc::new(hive_core::clock::SimulatedClock::new(at)),
@@ -1821,5 +1887,24 @@ mod tests {
             matches!(read_tell(&mut follower), Ok(None)),
             "the keeper ended and left the connection of a follow open"
         );
+    }
+
+    /// A write of an ask that fails says that the keeper may have it, whatever kind its error has.
+    #[test]
+    fn a_failed_write_of_an_ask_says_that_it_may_have_gone_out() {
+        struct Breaks;
+        impl Write for Breaks {
+            fn write(&mut self, words: &[u8]) -> io::Result<usize> {
+                match words {
+                    [_] => Err(io::ErrorKind::ConnectionReset.into()),
+                    more => Ok(more.len() - 1),
+                }
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let failed = go_out(&mut Breaks, b"the ask\n").expect_err("the last byte does not go out");
+        assert!(Untold::is(&failed), "{failed:?}");
     }
 }

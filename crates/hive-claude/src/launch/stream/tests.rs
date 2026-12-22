@@ -539,6 +539,7 @@ fn a_request_waits_under_its_call_with_its_id_and_its_input() {
         Some(Waits::Asked(
             CALL.into(),
             Waiting {
+                worker: false,
                 request: "2a7e4c1b-3d9f-4b8a-a6c5-7e1d0f2b9c38".into(),
                 tool: "Bash".into(),
                 input: json!({ "command": "ls" }),

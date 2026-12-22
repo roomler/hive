@@ -132,6 +132,9 @@ struct Request {
     tool_name: Option<String>,
     tool_use_id: Option<String>,
     input: Option<Value>,
+    /// The worker whose call it is, where the request names one. No recording shows a request that
+    /// does.
+    agent_id: Option<String>,
 }
 
 /// A request of a call's permission that waits for Hive's answer, as the control keeps it
@@ -144,6 +147,9 @@ pub struct Waiting {
     pub tool: String,
     /// The input of the call as the session asked for it, an object.
     pub input: Value,
+    /// Whether the request names a worker of the session. One that names none counts as the main
+    /// thread's.
+    pub worker: bool,
 }
 
 /// What one line of the stream says of the requests that wait for Hive's answer.
@@ -157,7 +163,9 @@ pub enum Waits {
     /// The harness took back the request under this `request_id` (`control_cancel_request`), so
     /// it waits no longer.
     Cancelled(String),
-    /// The turn ended (`result`), and no request of it waits any longer.
+    /// The turn of the main thread ended (`result`), and no request of that thread waits any longer.
+    /// One of a worker may: a worker in the background runs on, and no recording shows yet that the
+    /// result closes what it asked.
     Ended,
 }
 
@@ -180,6 +188,7 @@ pub fn waits(line: &[u8]) -> Option<Waits> {
                 request: request_id?,
                 tool: request.tool_name?,
                 input: request.input?,
+                worker: request.agent_id.is_some(),
             };
             Some(Waits::Asked(request.tool_use_id?, waiting))
         }

@@ -65,7 +65,7 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use hive_claude::launch::env::EnvPlan;
-use hive_claude::launch::spawn::{Lines, Plan, Spawn};
+use hive_claude::launch::spawn::{Lines, Plan, Spawn, Untold, WrittenBefore};
 use hive_core::clock::Clock;
 use hive_core::time::Duration;
 
@@ -121,6 +121,8 @@ pub struct KeeperSpawn {
     answer_wait: std::time::Duration,
     /// How far each stream was given from its first byte, by the folder of its session.
     given: Arc<Mutex<BTreeMap<String, Given>>>,
+    /// The byte after the last line that was given of each stream, by the folder of its session.
+    read: Arc<Mutex<BTreeMap<String, u64>>>,
 }
 
 impl core::fmt::Debug for KeeperSpawn {
@@ -150,6 +152,7 @@ impl KeeperSpawn {
             again_most: AGAIN_MOST,
             answer_wait: ANSWER_WAIT,
             given: Arc::default(),
+            read: Arc::default(),
         }
     }
 
@@ -161,6 +164,26 @@ impl KeeperSpawn {
             .unwrap_or_else(PoisonError::into_inner)
             .get(process)
             .copied()
+    }
+
+    /// The byte after the last line that was given of the stream of the session in the folder
+    /// `process`: every line before it was taken by the reader of the control. It is 0 before the
+    /// first.
+    pub fn read_to(&self, process: &str) -> u64 {
+        self.read
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(process)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Keeps that the reader took the stream of `process` up to the byte `next`.
+    fn took(&self, process: &str, next: u64) {
+        self.read
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(process.to_owned(), next);
     }
 
     /// Keeps that the stream of `process`, given from byte `from`, was given so far. A stream once
@@ -369,6 +392,7 @@ fn follow(
     let spawn = spawn.clone();
     let process = process.to_owned();
     kept.gave(folder, from, Given::Following);
+    kept.took(folder, from);
     std::thread::Builder::new().spawn(move || {
         let gave_up = |why: String| {
             spawn.gave(&process, from, Given::Broken);
@@ -383,12 +407,13 @@ fn follow(
                     Tell::Line { at, len } => {
                         lines.line(at, &line);
                         next = at.saturating_add(len).saturating_add(1);
+                        spawn.took(&process, next);
                     }
                     Tell::Ended { .. } => return spawn.gave(&process, from, Given::Whole),
                     Tell::Refused { why } => {
                         return gave_up(format!("its keeper refused to give the stream on: {why}"));
                     }
-                    other @ (Tell::Sent | Tell::Proof { .. }) => {
+                    other @ (Tell::Sent | Tell::Before { .. } | Tell::Proof { .. }) => {
                         return gave_up(format!(
                             "its keeper told {other:?} in place of a line of the stream"
                         ));
@@ -589,22 +614,47 @@ fn paused(clock: &dyn Clock, millis: u64) {
 }
 
 /// The answer of a keeper to one ask, which ends at the first thing that it tells, within
-/// [`ANSWER_WAIT`]. The refusal of a prompt whose id the keeper wrote before is the error
-/// `AlreadyExists`, any other refusal is `Other`, and a connection closed unanswered is
-/// `ConnectionAborted`.
+/// [`ANSWER_WAIT`]. The refusal of a prompt whose id the keeper wrote before, and of a second answer
+/// to one request, is the error `AlreadyExists` with [`WrittenBefore`], any other refusal is `Other`,
+/// and a connection closed unanswered is `ConnectionAborted`. An error after the ask went out is
+/// [`Untold`]: the keeper may have done it.
 fn answered(reach: &Reach, ask: &Ask) -> io::Result<Tell> {
     let mut connection = keeper::ask(reach, ask)?;
-    connection.get_ref().set_read_timeout(Some(ANSWER_WAIT))?;
-    match read_tell(&mut connection)? {
-        Some((Tell::Refused { why }, _)) if why.ends_with(keeper::WRITTEN_BEFORE) => {
-            Err(io::Error::new(io::ErrorKind::AlreadyExists, why))
-        }
+    connection
+        .get_ref()
+        .set_read_timeout(Some(ANSWER_WAIT))
+        .map_err(Untold::of)?;
+    told(&mut connection)
+}
+
+/// What the keeper tells first on `connection`, on which an ask went out ([`answered`]).
+fn told(connection: &mut impl io::BufRead) -> io::Result<Tell> {
+    match read_tell(connection).map_err(Untold::of)? {
+        Some((Tell::Before { what, by }, _)) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            WrittenBefore { what, by },
+        )),
         Some((Tell::Refused { why }, _)) => Err(io::Error::other(why)),
         Some((tell, _)) => Ok(tell),
-        None => Err(io::Error::new(
+        None => Err(Untold::of(io::Error::new(
             io::ErrorKind::ConnectionAborted,
             "the keeper closed the connection unanswered",
-        )),
+        ))),
+    }
+}
+
+/// Has the keeper of the session in the folder `process` write `line` on the harness's input, for the
+/// record `by` where one is given.
+fn sent(process: &str, line: &str, by: Option<&str>) -> io::Result<()> {
+    let ask = Ask::Send {
+        line: line.to_owned(),
+        by: by.map(str::to_owned),
+    };
+    match answered(&reach_of(process)?, &ask)? {
+        Tell::Sent => Ok(()),
+        other => Err(io::Error::other(format!(
+            "the keeper answered a line with {other:?}"
+        ))),
     }
 }
 
@@ -696,18 +746,11 @@ impl Spawn for KeeperSpawn {
     }
 
     fn send(&self, process: &str, line: &str) -> io::Result<()> {
-        let reach = reach_of(process)?;
-        match answered(
-            &reach,
-            &Ask::Send {
-                line: line.to_owned(),
-            },
-        )? {
-            Tell::Sent => Ok(()),
-            other => Err(io::Error::other(format!(
-                "the keeper answered a line with {other:?}"
-            ))),
-        }
+        sent(process, line, None)
+    }
+
+    fn send_by(&self, process: &str, line: &str, by: &str) -> io::Result<()> {
+        sent(process, line, Some(by))
     }
 
     fn end(&self, process: &str) -> io::Result<()> {
@@ -753,7 +796,7 @@ mod tests {
     use hive_testkit::runner::home::Home;
     use hive_testkit::runner::process::Deadline;
 
-    use super::{Given, KeeperSpawn, answer_of};
+    use super::{Given, KeeperSpawn, Untold, answer_of, io, told};
     use crate::daemon::diagnostics::Diagnostics;
     use crate::daemon::sources::SystemClock;
 
@@ -836,6 +879,30 @@ mod tests {
                 "a program that answered nothing within the wait runs on ({id}): look at answer_of in crates/hive/src/daemon/launched/spawn.rs"
             );
             let _ = pause.recv_timeout(Duration::from_millis(20));
+        }
+    }
+
+    /// A tell that is not read says that the keeper may have done what it was asked: the connection
+    /// fails, as by a reset or once the wait passed, or ends, before the tell or in the middle of it.
+    #[test]
+    fn a_tell_that_is_not_read_says_that_the_ask_may_be_done() {
+        struct Fails(io::ErrorKind);
+        impl io::Read for Fails {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(self.0.into())
+            }
+        }
+        for kind in [
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::TimedOut,
+        ] {
+            let failed = told(&mut io::BufReader::new(Fails(kind))).expect_err("no tell");
+            assert!(Untold::is(&failed), "{failed:?}");
+        }
+        for cut in ["", "{\"tell\":\"se"] {
+            let failed = told(&mut cut.as_bytes()).expect_err("no tell");
+            assert!(Untold::is(&failed), "{cut:?}: {failed:?}");
         }
     }
 }

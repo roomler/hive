@@ -380,6 +380,7 @@ fn a_daemon_that_comes_back_follows_the_stream_from_where_it_was() {
         &reach,
         &Ask::Send {
             line: r#"{"follow_up":"Pick the apples."}"#.into(),
+            by: None,
         },
     );
     assert_eq!(told(&mut sent).0, Tell::Sent);
@@ -572,6 +573,7 @@ fn a_port_that_cannot_prove_the_keeper_learns_no_token_and_no_word() {
         &reach,
         &Ask::Send {
             line: "Pick the pears.".into(),
+            by: None,
         },
     );
     let error = refused.err().unwrap_or_else(|| {

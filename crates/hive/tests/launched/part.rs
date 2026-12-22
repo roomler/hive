@@ -21,9 +21,10 @@ use hive::daemon::hub::NotWritten;
 use hive::daemon::launched::commands::{
     Asked, Bodies, Commands, LaunchSeams, Placed, Placing, Profiles, Recording, Workspaces,
 };
-use hive::daemon::launched::keeper::{REACH, Reach, Record, STREAM, TREE, start_of};
+use hive::daemon::launched::keeper::{Ask, REACH, Reach, Record, STREAM, TREE, Tell, start_of};
 use hive::daemon::launched::part::{
-    ACT_MOST, Given, Intake, KEPT, Keeper, Launched, PENDING, Pending, SESSIONS,
+    ACT_MOST, Answers, Given, Intake, KEPT, Keeper, Launched, NotHeld, Outcome, PENDING, Pending,
+    SESSIONS,
 };
 use hive::daemon::launched::spawn::{AGAIN_MOST, KeeperSpawn};
 use hive::daemon::live::{Growth, Watch};
@@ -45,6 +46,7 @@ use hive_core::actor::Actor;
 use hive_core::body::BodyRef;
 use hive_core::clock::{Clock, SeededEntropy, SimulatedClock};
 use hive_core::event::EventId;
+use hive_core::event::permission::PermissionVerdict;
 use hive_core::id::{
     AgentId, ExternalId, NodeId, PersonId, ProjectId, RANDOM_BYTES, RunId, SessionId, WorkspaceId,
 };
@@ -53,7 +55,7 @@ use hive_core::spine::EndCause;
 use hive_core::time::Timestamp;
 use hive_store::contract::{Entry, MemoryStore, Reader, Scope, Store as _, StoreId, Writer};
 use hive_testkit::fake::claude::HARNESS;
-use hive_testkit::fake::install::{Folder, Installed};
+use hive_testkit::fake::install::{Folder, Installed, Reached};
 use hive_testkit::fake::orphan::Orphans;
 use hive_testkit::fake::script::{Awaited, SCRIPT, Script, Step, Timed};
 use hive_testkit::runner::home::Home;
@@ -495,11 +497,30 @@ fn part_kept_by(seams: LaunchSeams, taken: &Arc<Taken>, keeper: Keeper) -> Launc
 
 /// The part over `seams`, whose keepers are `keeper`, and whose intake is `intake`.
 fn part_with(seams: LaunchSeams, intake: Arc<dyn Intake>, keeper: Keeper) -> Launched {
+    part_able(
+        seams,
+        intake,
+        keeper,
+        &[
+            Capability::FollowUp,
+            Capability::Interrupt,
+            Capability::AnswerPermission,
+        ],
+    )
+}
+
+/// The part of [`part_with`], whose declaration names these capabilities besides its own.
+fn part_able(
+    seams: LaunchSeams,
+    intake: Arc<dyn Intake>,
+    keeper: Keeper,
+    able: &[Capability],
+) -> Launched {
     let mut declared = declaration();
-    for capability in [Capability::FollowUp, Capability::Interrupt] {
+    for capability in able {
         declared
             .capabilities
-            .insert(capability, BTreeSet::from([AdapterLevel::Exec]));
+            .insert(*capability, BTreeSet::from([AdapterLevel::Exec]));
     }
     Launched::new(Given {
         keeper,
@@ -1786,6 +1807,18 @@ fn a_session_whose_version_is_no_longer_tested_is_stopped_through_its_keeper() {
     let mut again = part(every_seam(home.folder()), &kit, &taken);
     daemon.start(&mut again);
     assert_eq!(again.held(), [session], "the session is not held again");
+    assert_eq!(
+        answer(
+            &daemon,
+            &again.answers(),
+            session,
+            "call-1",
+            PermissionVerdict::Allow
+        )
+        .err(),
+        Some(NotHeld),
+        "an answer to a session whose version is not tested, which is never sent, is taken: look at Answers in crates/hive/src/daemon/launched/part.rs"
+    );
     daemon
         .ask(
             &again,
@@ -3756,6 +3789,522 @@ fn a_prompt_that_the_session_took_before_the_kill_is_not_said_as_not_sent() {
     }
 }
 
+/// Whether the session `session` in `folder` asked on its stream for the permission of the call
+/// `call`, and `taken` took what was made of that line, by when the control holds the request.
+fn asked_for(taken: &Taken, session: SessionId, folder: &Path, call: &str) -> bool {
+    stream_lines(folder)
+        .iter()
+        .position(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .is_ok_and(|value| value["request"]["tool_use_id"].as_str() == Some(call))
+        })
+        .is_some_and(|at| taken.count(session) > at)
+}
+
+/// The `behavior` of each verdict on a permission that reached the harness installed in `kit`, in
+/// the order in which they reached it.
+fn verdicts(kit: &Path) -> Vec<String> {
+    Installed::at(kit.to_owned())
+        .reached()
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Reached>(line).ok())
+        .filter_map(|reached| serde_json::from_str::<serde_json::Value>(&reached.what).ok())
+        .filter(|sent| sent["type"].as_str() == Some("control_response"))
+        .map(|sent| {
+            sent["response"]["response"]["behavior"]
+                .as_str()
+                .unwrap_or("none")
+                .to_owned()
+        })
+        .collect()
+}
+
+/// An event in the log of `daemon` that stands for the record of an answer: the last event of the log
+/// again, under an id of its own.
+fn a_record(daemon: &Daemon) -> EventId {
+    let mut stores = daemon
+        .memory
+        .0
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let texts = events(&stores.written.reader());
+    let mut event: serde_json::Value =
+        serde_json::from_str(texts.last().expect("an event")).expect("JSON");
+    let count = u8::try_from(texts.len()).expect("a short log");
+    let id = EventId::new(at(), [count; RANDOM_BYTES]);
+    event["id"] = serde_json::json!(id.to_string());
+    stores
+        .written
+        .append(vec![event.to_string()])
+        .expect("the record is written");
+    id
+}
+
+/// Hands `answers` the person's verdict on the call `call` of `session`, recorded in the log of
+/// `daemon` by an event of its own, and gives where the part tells what became of it.
+fn answer(
+    daemon: &Daemon,
+    answers: &Answers,
+    session: SessionId,
+    call: &str,
+    verdict: PermissionVerdict,
+) -> Result<mpsc::Receiver<Outcome>, NotHeld> {
+    answer_of(a_record(daemon), answers, session, call, verdict)
+}
+
+/// [`answer`], recorded by the event `record`.
+fn answer_of(
+    record: EventId,
+    answers: &Answers,
+    session: SessionId,
+    call: &str,
+    verdict: PermissionVerdict,
+) -> Result<mpsc::Receiver<Outcome>, NotHeld> {
+    let (told, became) = mpsc::channel();
+    answers.answer(
+        record,
+        session,
+        ExternalId::from_reported(call).expect("an id of a call"),
+        verdict,
+        move |answered| {
+            let _ = told.send(answered);
+        },
+    )?;
+    Ok(became)
+}
+
+/// What became of an answer that the part took.
+fn became(handed: Result<mpsc::Receiver<Outcome>, NotHeld>) -> Outcome {
+    handed
+        .expect("the session is held")
+        .recv_timeout(WAIT)
+        .expect("the part tells what became of each answer: look at Answer in crates/hive/src/daemon/launched/part.rs")
+}
+
+/// The step in which a session asks for the permission of the call `id` of `tool`.
+fn asks(id: &str, tool: &str) -> Step {
+    Step::Permission {
+        id: id.into(),
+        tool: tool.into(),
+        input: "git push".into(),
+    }
+}
+
+/// A session, launched by a part of its own, that plays `steps` after its brief, the first of
+/// which asks for the permission of the call `call-1`: it has asked.
+fn asking(
+    home: &Home,
+    kit: &Path,
+    steps: Vec<Step>,
+) -> (Daemon, Launched, SessionId, PathBuf, Arc<Taken>) {
+    let mut all = vec![
+        Step::Start { resumed_from: None },
+        Step::Await(Awaited::FollowUp),
+    ];
+    all.extend(steps);
+    let daemon = Daemon::new(home.folder()).with_kit(kit, all);
+    let taken = Arc::new(Taken::default());
+    let mut launched = part(every_seam(home.folder()), kit, &taken);
+    daemon.start(&mut launched);
+    let session = daemon
+        .ask(
+            &launched,
+            "sessions.launch",
+            None,
+            &launch_body("Pick the apples."),
+        )
+        .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status))
+        .expect("a launch names its session");
+    daemon.within("the session is launched", || launched.held() == [session]);
+    let folder = kept_folders(home.folder())
+        .remove(&session)
+        .expect("the launched session is kept for the next start");
+    daemon.within("the session asks for its first permission", || {
+        asked_for(&taken, session, &folder, "call-1")
+    });
+    (daemon, launched, session, folder, taken)
+}
+
+/// A launched session asks for two permissions and then a question. The person's yes and no, each
+/// handed under the harness's id of its call, reach the session once each and in no event of the
+/// part's own, and the caller is told so. An answer to a call that does not wait, one whose event
+/// the log does not hold, a second answer to a call and a yes to a question send nothing, and each
+/// is told as what it is. One to a session that the part does not hold is refused.
+#[test]
+fn the_persons_answers_reach_the_launched_session_that_asked_and_no_other() {
+    let home = Home::new("launched-part-answer").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, folder, taken) = asking(
+        &home,
+        &kit,
+        vec![
+            asks("call-1", "Bash"),
+            Step::Await(Awaited::Answer),
+            asks("call-2", "Bash"),
+            Step::Await(Awaited::Answer),
+            asks("call-3", hive_claude::steer::QUESTION_TOOL),
+            Step::Await(Awaited::Answer),
+            Step::End { exit: 0 },
+        ],
+    );
+    let answers = launched.answers();
+    let (yes, no) = (PermissionVerdict::Allow, PermissionVerdict::Deny);
+    // Each record of an answer repeats the last event, so the log holds one kind of the part's own.
+    let kinds_before = daemon.memory.kinds();
+
+    let other = SessionId::new(at(), [9; RANDOM_BYTES]);
+    assert_eq!(
+        answer(&daemon, &answers, other, "call-1", yes).err(),
+        Some(NotHeld),
+        "an answer to a session that the part does not hold is taken: look at Answers in crates/hive/src/daemon/launched/part.rs"
+    );
+    let unwritten = EventId::new(at(), [7; RANDOM_BYTES]);
+    for (handed, expected) in [
+        (
+            answer(&daemon, &answers, session, "call-9", yes),
+            Outcome::Gone,
+        ),
+        (
+            answer_of(unwritten, &answers, session, "call-1", yes),
+            Outcome::NotReached,
+        ),
+    ] {
+        assert_eq!(became(handed), expected, "{}", daemon.said());
+    }
+    daemon.within(
+        "the daemon's log names the call of an answer not sent",
+        || {
+            daemon.diagnosed().contains("call-9")
+                && daemon.diagnosed().lines().any(|line| {
+                    line.contains("the answer to the call call-1")
+                        && line.contains(&session.to_string())
+                        && line.contains(&unwritten.to_string())
+                })
+        },
+    );
+    assert_eq!(
+        verdicts(&kit),
+        [""; 0],
+        "an answer that nothing waits for is sent"
+    );
+
+    let first = a_record(&daemon);
+    assert_eq!(
+        became(answer_of(first, &answers, session, "call-1", yes)),
+        Outcome::Reached
+    );
+    daemon.within("the session goes on after the yes", || {
+        asked_for(&taken, session, &folder, "call-2")
+    });
+    assert_eq!(
+        became(answer(&daemon, &answers, session, "call-1", no)),
+        Outcome::AlreadyAnswered(first)
+    );
+    assert_eq!(
+        became(answer(&daemon, &answers, session, "call-2", no)),
+        Outcome::Reached
+    );
+    daemon.within("the session goes on after the no", || {
+        asked_for(&taken, session, &folder, "call-3")
+    });
+    assert_eq!(
+        became(answer(&daemon, &answers, session, "call-3", yes)),
+        Outcome::AsksAQuestion
+    );
+    assert_eq!(
+        became(answer(&daemon, &answers, session, "call-3", no)),
+        Outcome::Reached
+    );
+    daemon.within("the session ends", || !folder.join(REACH).exists());
+    assert_eq!(launched.held(), [session], "the session is not held");
+    assert_eq!(
+        became(answer(&daemon, &answers, session, "call-4", yes)),
+        Outcome::Gone,
+        "an answer to a session that ended by itself is not told as gone"
+    );
+    let kinds = daemon.memory.kinds();
+    assert!(
+        kinds.starts_with(&kinds_before)
+            && kinds[kinds_before.len()..]
+                .iter()
+                .all(|kind| Some(kind) == kinds_before.last())
+            && kinds.len() == kinds_before.len() + 8,
+        "the part wrote an event of an answer, which the caller records"
+    );
+    assert_eq!(
+        verdicts(&kit),
+        ["allow", "deny", "deny"],
+        "the session was not given each verdict once, in the order handed"
+    );
+    drop(launched);
+    assert_eq!(
+        answer(&daemon, &answers, session, "call-2", yes).err(),
+        Some(NotHeld),
+        "a part that does not run takes an answer"
+    );
+}
+
+/// An answer handed as the part started again, before it read the session's stream up to the call,
+/// is held until it did, and then reaches the session. Another start later, while the tool that the
+/// yes allowed still runs, the reading opens the call again, and a second answer does not reach the
+/// session.
+#[test]
+fn an_answer_waits_for_the_stream_after_a_restart_and_a_second_never_reaches_the_session() {
+    let home = Home::new("launched-part-answer-again").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, folder, _) = asking(
+        &home,
+        &kit,
+        vec![
+            asks("call-1", "Bash"),
+            Step::Await(Awaited::Answer),
+            Step::Await(Awaited::FollowUp),
+            Step::End { exit: 0 },
+        ],
+    );
+    drop(launched);
+    let intake = Arc::new(Gated {
+        taken: Arc::default(),
+        closed: session,
+        open: AtomicBool::new(false),
+        handed: AtomicUsize::new(0),
+    });
+    let mut again = part_into(
+        home.folder(),
+        &kit,
+        Arc::clone(&intake) as Arc<dyn Intake>,
+        60_000,
+    );
+    daemon.start(&mut again);
+    let first = a_record(&daemon);
+    let handed = answer_of(
+        first,
+        &again.answers(),
+        session,
+        "call-1",
+        PermissionVerdict::Allow,
+    )
+    .expect("the session is held");
+    daemon.within("the part says that the answer waits", || {
+        daemon.said().contains("is not read again yet")
+    });
+    assert!(
+        handed.try_recv().is_err() && verdicts(&kit).is_empty(),
+        "an answer is given up before the stream was read: look at Worker::answer in crates/hive/src/daemon/launched/part.rs"
+    );
+    intake.open.store(true, Ordering::SeqCst);
+    assert_eq!(became(Ok(handed)), Outcome::Reached, "{}", daemon.said());
+    daemon.within("the yes reaches the session", || verdicts(&kit).len() == 1);
+    drop(again);
+
+    let mut later = part(every_seam(home.folder()), &kit, &Arc::default());
+    daemon.start(&mut later);
+    // Another answer is told so whatever it says, the same yes again too.
+    for verdict in [PermissionVerdict::Deny, PermissionVerdict::Allow] {
+        assert_eq!(
+            became(answer(
+                &daemon,
+                &later.answers(),
+                session,
+                "call-1",
+                verdict
+            )),
+            Outcome::AlreadyAnswered(first),
+            "look at once in crates/hive/src/daemon/launched/keeper.rs: {}",
+            daemon.said()
+        );
+    }
+    daemon
+        .ask(&later, "sessions.prompt", Some(session), &text(CARRY))
+        .unwrap_or_else(|answer| panic!("the prompt is refused: {}", answer.status));
+    daemon.within("the session takes its prompt and ends", || {
+        !folder.join(REACH).exists()
+    });
+    assert_eq!(
+        verdicts(&kit),
+        ["allow"],
+        "a call that was answered took a second verdict"
+    );
+}
+
+/// An answer that still waits as the session is stopped, or as the part stops, is told as not given,
+/// and the daemon's log names its call.
+#[test]
+fn an_answer_that_waits_as_its_session_or_the_part_stops_is_told_as_not_given() {
+    for stops_the_session in [true, false] {
+        let home = Home::new("launched-part-answer-stop").expect("a folder");
+        let _ends = Ends(home.folder().to_owned());
+        let kit = installed(home.folder());
+        let (daemon, launched, session, _, _) = asking(
+            &home,
+            &kit,
+            vec![
+                asks("call-1", "Bash"),
+                Step::Await(Awaited::Answer),
+                Step::End { exit: 0 },
+            ],
+        );
+        drop(launched);
+        let intake = Arc::new(Gated {
+            taken: Arc::default(),
+            closed: session,
+            open: AtomicBool::new(false),
+            handed: AtomicUsize::new(0),
+        });
+        let mut again = part_into(
+            home.folder(),
+            &kit,
+            Arc::clone(&intake) as Arc<dyn Intake>,
+            60_000,
+        );
+        daemon.start(&mut again);
+        let handed = answer(
+            &daemon,
+            &again.answers(),
+            session,
+            "call-1",
+            PermissionVerdict::Allow,
+        );
+        daemon.within("the part says that the answer waits", || {
+            daemon.said().contains("is not read again yet")
+        });
+        let kept = if stops_the_session {
+            daemon
+                .ask(
+                    &again,
+                    "sessions.stop",
+                    Some(session),
+                    &serde_json::json!({}),
+                )
+                .unwrap_or_else(|answer| panic!("the stop is refused: {}", answer.status));
+            Some(again)
+        } else {
+            drop(again);
+            None
+        };
+        assert_eq!(
+            became(handed),
+            Outcome::NotReached,
+            "stops the session: {stops_the_session}"
+        );
+        daemon.within("the daemon's log says that the answer is not sent", || {
+            daemon.said().lines().any(|line| {
+                line.contains("the answer to the call call-1") && line.contains("is not sent:")
+            })
+        });
+        assert_eq!(verdicts(&kit), [""; 0]);
+        intake.open.store(true, Ordering::SeqCst);
+        drop(kept);
+    }
+}
+
+/// An answer handed after a stop that has not ended the session, and before a prompt that wins over
+/// that stop, was not stopped by it: it reaches the session, and then the prompt does.
+#[test]
+fn an_answer_after_a_stop_that_a_later_prompt_took_away_reaches_the_session() {
+    let home = Home::new("launched-part-answer-later").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (mut daemon, launched, session, folder, _) = asking(
+        &home,
+        &kit,
+        vec![
+            asks("call-1", "Bash"),
+            Step::Await(Awaited::Answer),
+            Step::Await(Awaited::FollowUp),
+            Step::Await(Awaited::FollowUp),
+            Step::End { exit: 0 },
+        ],
+    );
+    drop(launched);
+    // The clock stands, so that the stop is not tried again before the prompt is there.
+    let clock = Arc::new(SimulatedClock::new(at()));
+    daemon.clock = Arc::clone(&clock) as Arc<dyn Clock>;
+    let taken = Arc::new(Taken::default());
+    let mut launched = part(every_seam(home.folder()), &kit, &taken);
+    daemon.start(&mut launched);
+    daemon.within("the stream is read again", || {
+        asked_for(&taken, session, &folder, "call-1")
+    });
+    let own = busy_keeper(&folder);
+    daemon
+        .ask(
+            &launched,
+            "sessions.stop",
+            Some(session),
+            &serde_json::json!({}),
+        )
+        .unwrap_or_else(|answer| panic!("the stop is refused: {}", answer.status));
+    daemon.within("the stop waits for the keeper", || {
+        daemon.diagnosed().contains("; it is tried again")
+    });
+    let handed = answer(
+        &daemon,
+        &launched.answers(),
+        session,
+        "call-1",
+        PermissionVerdict::Allow,
+    );
+    daemon
+        .ask(&launched, "sessions.prompt", Some(session), &text(COUNT))
+        .unwrap_or_else(|answer| panic!("the prompt is refused: {}", answer.status));
+    daemon.within("the answer is tried in the place of the stop", || {
+        daemon.diagnosed().matches("; it is tried again").count() == 2
+    });
+    std::fs::write(folder.join(REACH), own).expect("the keeper answers again");
+    let handed = handed.expect("the session is held");
+    let mut told = None;
+    daemon.within("the answer is tried again as the clock goes on", || {
+        clock.advance(hive_core::time::Duration::from_millis(10_000).expect("a duration"));
+        told = handed.try_recv().ok();
+        told.is_some()
+    });
+    assert_eq!(
+        told,
+        Some(Outcome::Reached),
+        "an answer after the stop went with it: look at prompted_since in crates/hive/src/daemon/launched/part.rs"
+    );
+    daemon.within("the prompt reaches the session", || {
+        replays(&folder, COUNT) == 1
+    });
+    assert_eq!(verdicts(&kit), ["allow"]);
+    assert_eq!(launched.held(), [session]);
+}
+
+/// A harness whose declaration names no answer to a permission from outside takes none through the
+/// part, so the caller is told that at once and not only the daemon's log.
+#[test]
+fn an_answer_that_the_harness_does_not_take_from_outside_is_refused_at_once() {
+    let home = Home::new("launched-part-no-answer").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, _) = one_session(&home, &kit, turns(1));
+    drop(launched);
+    let taken = Arc::new(Taken::default());
+    let mut again = part_able(
+        every_seam(home.folder()),
+        taken,
+        helper(&kit, AGAIN_MOST),
+        &[Capability::FollowUp],
+    );
+    daemon.start(&mut again);
+    assert_eq!(again.held(), [session], "the session is not held again");
+    assert_eq!(
+        answer(
+            &daemon,
+            &again.answers(),
+            session,
+            "call-1",
+            PermissionVerdict::Allow
+        )
+        .err(),
+        Some(NotHeld),
+        "an answer that the declaration does not name is taken: look at Answers in crates/hive/src/daemon/launched/part.rs"
+    );
+}
+
 /// A prompt asked once a stop ended its session, while the session is still held for the lines of its
 /// stream, takes nothing away of the stop: it is said as not sent, and the session is let go.
 #[test]
@@ -3967,6 +4516,813 @@ fn an_interrupt_whose_record_is_not_known_to_be_kept_is_said_and_not_sent() {
     );
 }
 
+/// An intake that takes the first `to` lines of the session `closed`, and holds the next one until
+/// the test lets it take more.
+struct Halted {
+    taken: Arc<Taken>,
+    closed: SessionId,
+    to: AtomicUsize,
+    handed: AtomicUsize,
+}
+
+impl Halted {
+    fn new(closed: SessionId, to: usize) -> Arc<Self> {
+        Arc::new(Self {
+            taken: Arc::default(),
+            closed,
+            to: AtomicUsize::new(to),
+            handed: AtomicUsize::new(0),
+        })
+    }
+}
+
+impl Intake for Halted {
+    fn take(&self, session: SessionId, observed: Observed) -> io::Result<()> {
+        let handed = self.handed.fetch_add(1, Ordering::SeqCst);
+        let (_open, pause) = mpsc::channel::<()>();
+        while session == self.closed && handed >= self.to.load(Ordering::SeqCst) {
+            let _ = pause.recv_timeout(Duration::from_millis(10));
+        }
+        self.taken.take(session, observed)
+    }
+}
+
+/// The ids of the requests of the harness on the stream of the session in `folder`, each with its
+/// line.
+fn requests(folder: &Path) -> Vec<(usize, String)> {
+    stream_lines(folder)
+        .iter()
+        .enumerate()
+        .filter_map(|(at, line)| {
+            let value = serde_json::from_str::<serde_json::Value>(line).ok()?;
+            (value["type"].as_str() == Some("control_request"))
+                .then(|| Some((at, value["request_id"].as_str()?.to_owned())))?
+        })
+        .collect()
+}
+
+/// The ids of the requests that the harness installed in `kit` was given an answer to.
+fn answered_requests(kit: &Path) -> Vec<String> {
+    Installed::at(kit.to_owned())
+        .reached()
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Reached>(line).ok())
+        .filter_map(|reached| serde_json::from_str::<serde_json::Value>(&reached.what).ok())
+        .filter(|sent| sent["type"].as_str() == Some("control_response"))
+        .filter_map(|sent| sent["response"]["request_id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// An answer handed while the stream is read again waits until it was read to its end, though the
+/// reading has opened the call: one whose turn ended takes nothing and is told as gone, and one that
+/// was asked again takes the answer under the request that waits. The line at which the reading
+/// halts is the request, or the last of the stream, which closes or opens the call and is not taken
+/// yet.
+#[test]
+fn an_answer_in_the_reading_after_a_restart_goes_to_no_request_that_the_session_closed() {
+    for (asks_again, at_the_last) in [(false, false), (false, true), (true, false), (true, true)] {
+        let home = Home::new("launched-part-halted").expect("a folder");
+        let _ends = Ends(home.folder().to_owned());
+        let kit = installed(home.folder());
+        let mut steps = vec![asks("call-1", "Bash"), Step::Stop];
+        if asks_again {
+            steps.extend([asks("call-1", "Bash"), Step::Await(Awaited::Answer)]);
+        }
+        steps.extend([Step::Await(Awaited::FollowUp), Step::End { exit: 0 }]);
+        let (daemon, launched, session, folder, _) = asking(&home, &kit, steps);
+        daemon.within("the turn ended", || {
+            requests(&folder).len() == if asks_again { 2 } else { 1 }
+                && stream_lines(&folder)
+                    .iter()
+                    .any(|line| line.contains("\"type\":\"result\""))
+        });
+        let asked = requests(&folder);
+        drop(launched);
+        let halts = if at_the_last {
+            stream_lines(&folder).len() - 1
+        } else {
+            asked[0].0
+        };
+        let intake = Halted::new(session, halts);
+        let mut again = part_into(
+            home.folder(),
+            &kit,
+            Arc::clone(&intake) as Arc<dyn Intake>,
+            60_000,
+        );
+        daemon.start(&mut again);
+        daemon.within("the reading halts", || {
+            intake.handed.load(Ordering::SeqCst) == halts + 1
+        });
+        let handed = answer(
+            &daemon,
+            &again.answers(),
+            session,
+            "call-1",
+            PermissionVerdict::Allow,
+        );
+        daemon.within(
+            "the answer waits for the reading: look at Worker::answer in crates/hive/src/daemon/launched/part.rs, and at took in spawn.rs",
+            || daemon.diagnosed().contains("is not read again yet"),
+        );
+        intake.to.store(usize::MAX, Ordering::SeqCst);
+        let expected = if asks_again {
+            (Outcome::Reached, vec![asked[1].1.clone()])
+        } else {
+            (Outcome::Gone, Vec::new())
+        };
+        let told = became(handed);
+        // The keeper wrote the yes, and the harness takes it a moment later.
+        daemon.within("the harness takes what it is given", || {
+            answered_requests(&kit).len() >= expected.1.len()
+        });
+        assert_eq!(
+            (told, answered_requests(&kit)),
+            expected,
+            "asks again: {asks_again}, at the last line: {at_the_last}"
+        );
+    }
+}
+
+/// An answer that no keeper takes is given up at the bound of the tries. It never went out, so it is
+/// told as not reached. Another answer that then waits for the keeper is told by which record the
+/// harness was answered, though a try of it came to nothing before.
+#[test]
+fn an_answer_is_told_as_reached_only_where_the_harness_holds_that_one() {
+    let home = Home::new("launched-part-second").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, folder, _) = asking(
+        &home,
+        &kit,
+        vec![
+            asks("call-1", "Bash"),
+            Step::Await(Awaited::Answer),
+            Step::Await(Awaited::FollowUp),
+            Step::End { exit: 0 },
+        ],
+    );
+    drop(launched);
+    let reads = |act_most| {
+        let taken = Arc::new(Taken::default());
+        let mut next = part_into(
+            home.folder(),
+            &kit,
+            Arc::clone(&taken) as Arc<dyn Intake>,
+            act_most,
+        );
+        daemon.start(&mut next);
+        daemon.within("the stream is read again", || {
+            asked_for(&taken, session, &folder, "call-1")
+        });
+        next
+    };
+    let bounded = reads(1);
+    let own = busy_keeper(&folder);
+    let unsent = answer(
+        &daemon,
+        &bounded.answers(),
+        session,
+        "call-1",
+        PermissionVerdict::Allow,
+    );
+    assert_eq!(became(unsent), Outcome::NotReached, "{}", daemon.said());
+    std::fs::write(folder.join(REACH), &own).expect("the keeper answers again");
+    let first = a_record(&daemon);
+    assert_eq!(
+        became(answer_of(
+            first,
+            &bounded.answers(),
+            session,
+            "call-1",
+            PermissionVerdict::Allow
+        )),
+        Outcome::Reached
+    );
+    drop(bounded);
+
+    let again = reads(60_000);
+    let own = busy_keeper(&folder);
+    let tried = daemon.diagnosed().matches("; it is tried again").count();
+    let handed = answer(
+        &daemon,
+        &again.answers(),
+        session,
+        "call-1",
+        PermissionVerdict::Deny,
+    );
+    daemon.within("the no waits for the keeper", || {
+        daemon.diagnosed().matches("; it is tried again").count() > tried
+    });
+    std::fs::write(folder.join(REACH), own).expect("the keeper answers again");
+    assert_eq!(
+        (became(handed), verdicts(&kit)),
+        (Outcome::AlreadyAnswered(first), vec!["allow".to_owned()]),
+        "look at given in Worker::answer in crates/hive/src/daemon/launched/part.rs"
+    );
+}
+
+/// What a way to the keeper does with what the keeper tells of an ask.
+#[derive(Clone, Copy)]
+enum Loses {
+    /// The keeper does what it is asked, and its tell is lost.
+    Tell,
+    /// The keeper does what it is asked, and its tell is cut short.
+    Half,
+    /// The keeper does what it is asked, and tells it in a word that this build does not know.
+    Word,
+    /// The keeper is not asked, and refuses.
+    Ask,
+}
+
+/// Puts a way to the keeper of the session in `folder` in its place, which proves itself and then
+/// loses what `loses` says, and gives the bytes of the keeper's own reach and the count of the asks.
+fn lossy_keeper(folder: &Path, loses: Loses) -> (Vec<u8>, Arc<AtomicUsize>) {
+    use std::io::Write as _;
+    let (listener, own) = in_the_place_of(folder);
+    let reach: Reach = serde_json::from_slice(&own).expect("the reach reads");
+    let asks = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&asks);
+    std::thread::spawn(move || {
+        for near in listener.incoming().flatten() {
+            let Ok(far) = TcpStream::connect((Ipv4Addr::LOCALHOST, reach.port)) else {
+                return;
+            };
+            let (mut from_near, mut from_far) = (BufReader::new(&near), BufReader::new(&far));
+            let pass = |from: &mut dyn io::BufRead, mut to: Option<&TcpStream>| {
+                let mut line = String::new();
+                let _ = from.read_line(&mut line);
+                if let Some(to) = &mut to {
+                    let _ = to.write_all(line.as_bytes());
+                }
+                line
+            };
+            // The nonce, the proof, the token and the ask.
+            pass(&mut from_near, Some(&far));
+            pass(&mut from_far, Some(&near));
+            pass(&mut from_near, Some(&far));
+            let asked = (!matches!(loses, Loses::Ask)).then_some(&far);
+            pass(&mut from_near, asked);
+            // Counted before the part is told anything.
+            count.fetch_add(1, Ordering::SeqCst);
+            match loses {
+                Loses::Tell => {
+                    pass(&mut from_far, None);
+                }
+                Loses::Half => {
+                    let told = pass(&mut from_far, None);
+                    let _ = (&near).write_all(&told.as_bytes()[..told.len() / 2]);
+                }
+                Loses::Word => {
+                    pass(&mut from_far, None);
+                    let _ = (&near).write_all(b"{\"tell\":\"later\"}\n");
+                }
+                Loses::Ask => {
+                    let refused = Tell::Refused { why: "no".into() };
+                    let _ = hive::daemon::launched::keeper::write_tell(&mut &near, &refused, &[]);
+                }
+            }
+        }
+    });
+    (own, asks)
+}
+
+/// What follows an answer that went out and of which nothing was told.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Then {
+    /// The keeper is asked again, and says which record it wrote.
+    AsksAgain,
+    /// The call runs and closes before the keeper is asked again.
+    Closes,
+    /// The bound of the tries passes, and another answer comes.
+    GivesUp,
+    /// The part stops.
+    Stops,
+}
+
+/// An answer that the keeper wrote, and whose tell was lost, is told as reached once the keeper names
+/// its record, and as not known where nothing tells: never as gone and never as not reached. An
+/// answer after it is told by which record the harness was answered.
+#[test]
+fn an_answer_that_went_out_and_of_which_nothing_is_told_is_not_known() {
+    for then in [Then::AsksAgain, Then::Closes, Then::GivesUp, Then::Stops] {
+        let home = Home::new("launched-part-lost").expect("a folder");
+        let _ends = Ends(home.folder().to_owned());
+        let kit = installed(home.folder());
+        let mut steps = vec![asks("call-1", "Bash"), Step::Await(Awaited::Answer)];
+        if then == Then::Closes {
+            steps.push(Step::Tool {
+                id: "call-1".into(),
+                name: "Bash".into(),
+                input: "git push".into(),
+                takes_ms: 1,
+                ends: hive_testkit::fake::script::ToolEnd::Result {
+                    text: "pushed".into(),
+                },
+            });
+        }
+        steps.extend([Step::Await(Awaited::FollowUp), Step::End { exit: 0 }]);
+        let (daemon, launched, session, folder, _) = asking(&home, &kit, steps);
+        drop(launched);
+        let taken = Arc::new(Taken::default());
+        let act_most = if then == Then::GivesUp { 1 } else { 60_000 };
+        let mut again = part_into(
+            home.folder(),
+            &kit,
+            Arc::clone(&taken) as Arc<dyn Intake>,
+            act_most,
+        );
+        daemon.start(&mut again);
+        daemon.within("the stream is read again", || {
+            asked_for(&taken, session, &folder, "call-1")
+        });
+        let (own, _) = lossy_keeper(&folder, Loses::Tell);
+        let first = a_record(&daemon);
+        let handed = answer_of(
+            first,
+            &again.answers(),
+            session,
+            "call-1",
+            PermissionVerdict::Allow,
+        );
+        daemon.within("the yes reaches the session", || verdicts(&kit).len() == 1);
+        if then == Then::Closes {
+            daemon.within("the call ran", || {
+                stream_lines(&folder)
+                    .iter()
+                    .any(|line| line.contains("pushed"))
+            });
+        }
+        if then == Then::Stops {
+            daemon.within("nothing is told", || {
+                daemon.diagnosed().contains("is not known yet")
+            });
+            again.stop();
+        }
+        let told = if then == Then::GivesUp {
+            let told = became(handed);
+            std::fs::write(folder.join(REACH), own).expect("the keeper answers again");
+            told
+        } else {
+            std::fs::write(folder.join(REACH), own).expect("the keeper answers again");
+            became(handed)
+        };
+        let expected = if then == Then::AsksAgain {
+            Outcome::Reached
+        } else {
+            Outcome::Unknown
+        };
+        assert_eq!(told, expected, "{then:?}: {}", daemon.said());
+        if then == Then::GivesUp {
+            assert_eq!(
+                became(answer(
+                    &daemon,
+                    &again.answers(),
+                    session,
+                    "call-1",
+                    PermissionVerdict::Deny
+                )),
+                Outcome::AlreadyAnswered(first)
+            );
+        }
+        if then != Then::AsksAgain {
+            daemon.within("the daemon's log says to look at the session", || {
+                daemon.diagnosed().lines().any(|line| {
+                    line.contains("the answer to the call call-1") && line.contains("is not known")
+                })
+            });
+        }
+        assert_eq!(verdicts(&kit), ["allow"], "{then:?}");
+    }
+}
+
+/// A tell of the keeper that does not read says nothing of what was sent: an answer and a prompt that
+/// the session took are not told as not sent. The keeper is asked again, and says that it wrote them.
+#[test]
+fn what_the_keeper_wrote_and_told_in_no_word_that_reads_is_not_said_as_not_sent() {
+    for loses in [Loses::Half, Loses::Word] {
+        let home = Home::new("launched-part-cut").expect("a folder");
+        let _ends = Ends(home.folder().to_owned());
+        let kit = installed(home.folder());
+        let (daemon, launched, session, folder, _) = asking(
+            &home,
+            &kit,
+            vec![
+                asks("call-1", "Bash"),
+                Step::Await(Awaited::Answer),
+                Step::Await(Awaited::FollowUp),
+                Step::Await(Awaited::FollowUp),
+                Step::End { exit: 0 },
+            ],
+        );
+        let (own, _) = lossy_keeper(&folder, loses);
+        let handed = answer(
+            &daemon,
+            &launched.answers(),
+            session,
+            "call-1",
+            PermissionVerdict::Allow,
+        );
+        daemon.within("the yes reaches the session", || verdicts(&kit).len() == 1);
+        std::fs::write(folder.join(REACH), own).expect("the keeper answers again");
+        assert_eq!(
+            became(handed),
+            Outcome::Reached,
+            "look at Untold in Worker::answer in crates/hive/src/daemon/launched/part.rs"
+        );
+        let (own, _) = lossy_keeper(&folder, loses);
+        daemon
+            .ask(&launched, "sessions.prompt", Some(session), &text(CARRY))
+            .unwrap_or_else(|answer| panic!("the prompt is refused: {}", answer.status));
+        daemon.within("the prompt reaches the session", || {
+            replayed(&folder, CARRY)
+        });
+        std::fs::write(folder.join(REACH), own).expect("the keeper answers again");
+        daemon.within("the prompt is done", || left_pending(&folder) == 0);
+        assert!(
+            !daemon
+                .diagnosed()
+                .contains(&format!("the prompt of the session {session} failed")),
+            "look at Untold in Worker::steer in crates/hive/src/daemon/launched/part.rs: {}",
+            daemon.diagnosed()
+        );
+    }
+}
+
+/// An answer that the keeper refuses is told as not reached at once, and not tried again.
+#[test]
+fn an_answer_that_the_keeper_refuses_is_not_tried_again() {
+    let home = Home::new("launched-part-refused").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, folder, _) = asking(
+        &home,
+        &kit,
+        vec![
+            asks("call-1", "Bash"),
+            Step::Await(Awaited::Answer),
+            Step::End { exit: 0 },
+        ],
+    );
+    let (own, asks) = lossy_keeper(&folder, Loses::Ask);
+    assert_eq!(
+        became(answer(
+            &daemon,
+            &launched.answers(),
+            session,
+            "call-1",
+            PermissionVerdict::Allow
+        )),
+        Outcome::NotReached
+    );
+    assert_eq!(asks.load(Ordering::SeqCst), 1, "{}", daemon.said());
+    std::fs::write(folder.join(REACH), own).expect("the keeper answers again");
+}
+
+/// Where the follower of the stream gave it up, nothing tells whether a call still waits: an answer
+/// is told as not reached, and not as gone, and is not sent.
+#[test]
+fn an_answer_to_a_session_whose_stream_is_read_no_more_is_not_sent() {
+    let home = Home::new("launched-part-unread-answer").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, folder, _) = asking(
+        &home,
+        &kit,
+        vec![
+            asks("call-1", "Bash"),
+            Step::Await(Awaited::Answer),
+            Step::End { exit: 0 },
+        ],
+    );
+    drop(launched);
+    let relay = Relay::before(&folder);
+    let taken = Arc::new(Taken::default());
+    let mut again = part_into(
+        home.folder(),
+        &kit,
+        Arc::clone(&taken) as Arc<dyn Intake>,
+        60_000,
+    );
+    daemon.start(&mut again);
+    daemon.within("the stream is followed", || {
+        asked_for(&taken, session, &folder, "call-1")
+    });
+    relay.cut();
+    daemon.within("the follower gives up", || {
+        daemon.diagnosed().contains("follows the launched session")
+    });
+    std::fs::write(folder.join(REACH), &relay.own).expect("the reach");
+    for call in ["call-1", "call-9"] {
+        assert_eq!(
+            became(answer(
+                &daemon,
+                &again.answers(),
+                session,
+                call,
+                PermissionVerdict::Allow
+            )),
+            Outcome::NotReached,
+            "{call}: look at read in crates/hive/src/daemon/launched/part.rs"
+        );
+    }
+    assert_eq!(verdicts(&kit), [""; 0]);
+}
+
+/// An answer that the part's thread takes no more, since it is gone, is told as not reached.
+#[test]
+fn an_answer_that_the_part_does_not_take_is_told_too() {
+    let home = Home::new("launched-part-untaken").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, _, _) = asking(
+        &home,
+        &kit,
+        vec![
+            asks("call-1", "Bash"),
+            Step::Await(Awaited::Answer),
+            Step::End { exit: 0 },
+        ],
+    );
+    // What is told of it ends the thread of the part, as a fault of the daemon would.
+    launched
+        .answers()
+        .answer(
+            a_record(&daemon),
+            session,
+            ExternalId::from_reported("call-9").expect("an id"),
+            PermissionVerdict::Allow,
+            |_| panic!("the thread of the part ends here, as the test means it to"),
+        )
+        .expect("the session is held");
+    let next = || {
+        became(answer(
+            &daemon,
+            &launched.answers(),
+            session,
+            "call-9",
+            PermissionVerdict::Allow,
+        ))
+    };
+    daemon.within("the thread of the part is gone", || {
+        next() == Outcome::NotReached
+    });
+    // The first one may still have been among those that the thread left behind as it ended. This one
+    // finds nobody who takes it.
+    assert_eq!(
+        next(),
+        Outcome::NotReached,
+        "look at untaken in crates/hive/src/daemon/launched/part.rs"
+    );
+}
+
+/// An answer that no keeper took waits for what the session wrote since, before it is tried again: a
+/// request that the end of the turn closed meanwhile takes nothing.
+#[test]
+fn an_answer_tried_again_waits_for_what_the_session_wrote_since() {
+    let home = Home::new("launched-part-since").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, folder, _) = asking(
+        &home,
+        &kit,
+        vec![
+            asks("call-1", "Bash"),
+            Step::Await(Awaited::FollowUp),
+            Step::Stop,
+            Step::Await(Awaited::FollowUp),
+            Step::End { exit: 0 },
+        ],
+    );
+    drop(launched);
+    let halts = stream_lines(&folder).len();
+    let intake = Halted::new(session, halts);
+    let mut again = part_into(
+        home.folder(),
+        &kit,
+        Arc::clone(&intake) as Arc<dyn Intake>,
+        60_000,
+    );
+    daemon.start(&mut again);
+    daemon.within("the stream is read so far", || {
+        intake.taken.count(session) == halts
+    });
+    let own = busy_keeper(&folder);
+    let handed = answer(
+        &daemon,
+        &again.answers(),
+        session,
+        "call-1",
+        PermissionVerdict::Allow,
+    );
+    daemon.within("the answer waits for the keeper", || {
+        daemon.diagnosed().contains("; it is tried again")
+    });
+    let reach: Reach = serde_json::from_slice(&own).expect("the reach reads");
+    let prompt = Ask::Send {
+        line: hive_claude::steer::prompt(CARRY, None),
+        by: None,
+    };
+    let mut sent = hive::daemon::launched::keeper::ask(&reach, &prompt).expect("the keeper");
+    let _ = sent.read_line(&mut String::new());
+    daemon.within("the turn ends", || {
+        stream_lines(&folder)
+            .iter()
+            .any(|line| line.contains("\"type\":\"result\""))
+    });
+    std::fs::write(folder.join(REACH), own).expect("the keeper answers again");
+    daemon.within(
+        "the answer waits for the reading: look at asked in Worker::answer in crates/hive/src/daemon/launched/part.rs",
+        || daemon.diagnosed().contains("is not read again yet"),
+    );
+    intake.to.store(usize::MAX, Ordering::SeqCst);
+    assert_eq!(
+        (became(handed), verdicts(&kit)),
+        (Outcome::Gone, Vec::<String>::new())
+    );
+}
+
+/// What the session wrote while an answer waited is waited for too: a turn that ended in that time
+/// closed the request, which takes nothing.
+#[test]
+fn a_request_that_closes_while_its_answer_waits_for_the_reading_takes_nothing() {
+    let home = Home::new("launched-part-closes").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, folder, _) = asking(
+        &home,
+        &kit,
+        vec![
+            asks("call-1", "Bash"),
+            Step::Await(Awaited::FollowUp),
+            Step::Stop,
+            Step::Await(Awaited::FollowUp),
+            Step::End { exit: 0 },
+        ],
+    );
+    drop(launched);
+    let before = stream_lines(&folder).len();
+    let intake = Halted::new(session, before - 1);
+    let mut again = part_into(
+        home.folder(),
+        &kit,
+        Arc::clone(&intake) as Arc<dyn Intake>,
+        60_000,
+    );
+    daemon.start(&mut again);
+    let handed = answer(
+        &daemon,
+        &again.answers(),
+        session,
+        "call-1",
+        PermissionVerdict::Allow,
+    )
+    .expect("the session is held");
+    daemon.within("the answer waits for the reading", || {
+        intake.handed.load(Ordering::SeqCst) == before
+            && daemon.diagnosed().contains("is not read again yet")
+    });
+    past_the_part()
+        .send(
+            folder.to_str().expect("a folder of text"),
+            &hive_claude::steer::prompt(CARRY, None),
+        )
+        .expect("the session takes a line");
+    daemon.within("the turn ends", || {
+        stream_lines(&folder)
+            .iter()
+            .any(|line| line.contains("\"type\":\"result\""))
+    });
+    intake.to.store(before, Ordering::SeqCst);
+    daemon.within("the stream is read as far as it went at first", || {
+        intake.handed.load(Ordering::SeqCst) == before + 1
+    });
+    // An interrupt goes ahead of the answer once the answer was looked at again.
+    daemon
+        .ask(
+            &again,
+            "sessions.interrupt",
+            Some(session),
+            &serde_json::json!({}),
+        )
+        .unwrap_or_else(|answer| panic!("the interrupt is refused: {}", answer.status));
+    daemon.within("the interrupt reaches the session", || {
+        Installed::at(kit.clone())
+            .reached()
+            .iter()
+            .any(|line| line.contains("interrupt"))
+    });
+    intake.to.store(usize::MAX, Ordering::SeqCst);
+    assert_eq!(
+        (became(Ok(handed)), answered_requests(&kit)),
+        (Outcome::Gone, Vec::<String>::new()),
+        "look at read in crates/hive/src/daemon/launched/part.rs"
+    );
+}
+
+/// Each answer of a session waits for the reading, and not the first of them alone: the second is
+/// handed after the turn that closed its request ended, and before that was read.
+#[test]
+fn a_later_answer_waits_for_the_reading_as_the_first_did() {
+    let home = Home::new("launched-part-later").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, folder, _) = asking(
+        &home,
+        &kit,
+        vec![
+            asks("call-1", "Bash"),
+            Step::Await(Awaited::FollowUp),
+            Step::Stop,
+            Step::Await(Awaited::FollowUp),
+            Step::End { exit: 0 },
+        ],
+    );
+    drop(launched);
+    let before = stream_lines(&folder).len();
+    let intake = Halted::new(session, before);
+    let mut again = part_into(
+        home.folder(),
+        &kit,
+        Arc::clone(&intake) as Arc<dyn Intake>,
+        60_000,
+    );
+    daemon.start(&mut again);
+    let first = answer(
+        &daemon,
+        &again.answers(),
+        session,
+        "call-9",
+        PermissionVerdict::Allow,
+    );
+    assert_eq!(became(first), Outcome::Gone);
+    past_the_part()
+        .send(
+            folder.to_str().expect("a folder of text"),
+            &hive_claude::steer::prompt(CARRY, None),
+        )
+        .expect("the session takes a line");
+    daemon.within("the turn ends", || {
+        stream_lines(&folder)
+            .iter()
+            .any(|line| line.contains("\"type\":\"result\""))
+    });
+    let second = answer(
+        &daemon,
+        &again.answers(),
+        session,
+        "call-1",
+        PermissionVerdict::Allow,
+    );
+    daemon.within("the second waits for the reading", || {
+        daemon.diagnosed().contains("is not read again yet")
+    });
+    intake.to.store(usize::MAX, Ordering::SeqCst);
+    assert_eq!(
+        (became(second), answered_requests(&kit)),
+        (Outcome::Gone, Vec::<String>::new())
+    );
+}
+
+/// A request that was answered by no record, as a daemon of another build may have sent it, is told
+/// as not known: the harness holds an answer, and nothing tells whose.
+#[test]
+fn an_answer_to_a_request_that_was_answered_by_no_record_is_not_known() {
+    let home = Home::new("launched-part-nobody").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, folder, _) = asking(
+        &home,
+        &kit,
+        vec![
+            asks("call-1", "Bash"),
+            Step::Await(Awaited::Answer),
+            Step::Await(Awaited::FollowUp),
+            Step::End { exit: 0 },
+        ],
+    );
+    let [(_, request)] = requests(&folder).try_into().expect("one request");
+    past_the_part()
+        .send(
+            folder.to_str().expect("a folder of text"),
+            &hive_claude::steer::allow(&request, &serde_json::json!({ "command": "git push" })),
+        )
+        .expect("the session takes a line");
+    assert_eq!(
+        (
+            became(answer(
+                &daemon,
+                &launched.answers(),
+                session,
+                "call-1",
+                PermissionVerdict::Deny
+            )),
+            verdicts(&kit)
+        ),
+        (Outcome::Unknown, vec!["allow".to_owned()])
+    );
+}
+
 /// A writer that holds each job while the test says so.
 struct Holding {
     inner: Arc<dyn Write>,
@@ -4077,4 +5433,109 @@ fn a_command_whose_record_is_asked_for_as_the_part_stops_is_done_by_the_next_sta
         }
         daemon.within("nothing of it is kept", || left_pending(&folder) == 0);
     }
+}
+
+/// A part that stops while its thread asks the writer for the record of an answer does not take the
+/// session for ended: the answer is told as not reached and not as gone.
+#[test]
+fn an_answer_whose_record_is_asked_for_as_the_part_stops_is_not_told_as_gone() {
+    let home = Home::new("launched-part-shut-answer").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (mut daemon, launched, session, folder, _) = asking(
+        &home,
+        &kit,
+        vec![
+            asks("call-1", "Bash"),
+            Step::Await(Awaited::Answer),
+            Step::End { exit: 0 },
+        ],
+    );
+    drop(launched);
+    let writer = Holding::before(&daemon.writer);
+    daemon.writer = Arc::clone(&writer) as Arc<dyn Write>;
+    let taken = Arc::new(Taken::default());
+    let mut again = part(every_seam(home.folder()), &kit, &taken);
+    daemon.start(&mut again);
+    daemon.within("the stream is read again", || {
+        asked_for(&taken, session, &folder, "call-1")
+    });
+    writer.holds.store(true, Ordering::SeqCst);
+    let asked = writer.waits.load(Ordering::SeqCst);
+    let answers = again.answers();
+    let yes = |call| answer(&daemon, &answers, session, call, PermissionVerdict::Allow);
+    let handed = yes("call-1");
+    daemon.within("the thread of the part asks for the record", || {
+        writer.waits.load(Ordering::SeqCst) > asked
+    });
+    std::thread::scope(|scope| {
+        scope.spawn(|| again.stop());
+        daemon.within("the part stops", || yes("call-9").is_err());
+        writer.holds.store(false, Ordering::SeqCst);
+    });
+    assert!(folder.join(REACH).exists(), "the session runs");
+    assert_eq!(
+        (became(handed), verdicts(&kit)),
+        (Outcome::NotReached, Vec::<String>::new()),
+        "look at held in crates/hive/src/daemon/launched/part.rs: {}",
+        daemon.diagnosed()
+    );
+}
+
+/// An answer that comes while a stop takes the last lines of its session is told as gone: the
+/// session ended, and the part holds it no more.
+#[test]
+fn an_answer_to_a_session_that_a_stop_lets_go_is_told_as_gone() {
+    let home = Home::new("launched-part-let-go").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, folder) = one_session(&home, &kit, turns(1));
+    drop(launched);
+    let relay = Relay::before(&folder);
+    let intake = Halted::new(session, usize::MAX);
+    let mut again = part_into(
+        home.folder(),
+        &kit,
+        Arc::clone(&intake) as Arc<dyn Intake>,
+        60_000,
+    );
+    daemon.start(&mut again);
+    daemon.within("the stream is followed", || {
+        intake.taken.count(session) == stream_lines(&folder).len()
+    });
+    // The follower gives the stream up and the keeper is gone, so the stop reads the stream on the
+    // thread of the part.
+    relay.cut();
+    daemon.within("the follower gives up", || {
+        daemon.diagnosed().contains("follows the launched session")
+    });
+    std::fs::write(folder.join(REACH), &relay.own).expect("the reach");
+    last_turn(&daemon, &folder);
+    let handed = intake.handed.load(Ordering::SeqCst);
+    intake.to.store(handed, Ordering::SeqCst);
+    daemon
+        .ask(
+            &again,
+            "sessions.stop",
+            Some(session),
+            &serde_json::json!({}),
+        )
+        .unwrap_or_else(|answer| panic!("the stop is refused: {}", answer.status));
+    daemon.within("the stop reads the stream", || {
+        intake.handed.load(Ordering::SeqCst) > handed
+    });
+    let told = answer(
+        &daemon,
+        &again.answers(),
+        session,
+        "call-1",
+        PermissionVerdict::Allow,
+    );
+    intake.to.store(usize::MAX, Ordering::SeqCst);
+    assert_eq!(
+        became(told),
+        Outcome::Gone,
+        "look at answer in crates/hive/src/daemon/launched/part.rs: {}",
+        daemon.diagnosed()
+    );
 }

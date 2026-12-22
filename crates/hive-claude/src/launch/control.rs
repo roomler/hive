@@ -54,12 +54,18 @@
 //! its line are taken, so that no answer to the request that the stream writes can come before the
 //! control holds it (T130). An answer to a permission answers any request that waits, a yes
 //! with the input of the call as the session asked for it; an answer to a question answers only a
-//! request of the tool of questions ([`steer::QUESTION_TOOL`]). Either closes the request it sent.
+//! request of the tool of questions ([`steer::QUESTION_TOOL`]). A yes to the permission of that tool
+//! would let the question go on with no answer, so it sends nothing and is refused as
+//! [`AsksAQuestion`], and the request waits on. Either closes the request it sent.
 //! An answer to no request that waits, one already answered, one that the session closed, or one
 //! of another session, sends nothing and is refused with [`ControlError::Gone`]: what it answers
 //! is no longer reached. Where the line of an answer does not reach the session, the request waits
-//! again, so that the person can answer it again; a session that closed the request while the line
-//! failed is not told apart, and its request waits again until the end of its turn closes it.
+//! again, so that the person can answer it again, unless the session closed it meanwhile. A line
+//! that broke off on its way is an error of the harness and never `Gone`, since the session may have
+//! it. The end of the main thread's turn closes what that thread asked. A request that names a worker
+//! by its `agent_id` stays open, since a worker in the background outlives that turn. No recording
+//! shows such a request yet: that a worker's request names it, and that it still waits then, is
+//! supposed. An answer to one that the session did close with that turn is sent, and counts as given.
 
 use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
@@ -128,7 +134,14 @@ pub struct Seams {
 
 /// The requests that wait for Hive's answer, by the harness's id of the session as its reach holds
 /// it, then by the `tool_use_id` of the call that waits.
-type Open = Arc<Mutex<BTreeMap<String, BTreeMap<String, Waiting>>>>;
+type Open = Arc<Mutex<BTreeMap<String, BTreeMap<String, Asked>>>>;
+
+/// A request that waits.
+struct Asked {
+    waiting: Waiting,
+    /// Whether an answer to it is on its way now: no other is sent meanwhile.
+    answering: bool,
+}
 
 /// The control of Claude Code.
 pub struct ClaudeControl {
@@ -235,7 +248,7 @@ impl ClaudeControl {
             return Err(untested(reported, &self.declaration));
         }
         let key = plan.session.reported().into_owned();
-        self.waiting(&key, None);
+        self.none_waits(&key);
         let lines: Arc<dyn Lines> = Arc::new(Reader {
             declaration: self.declaration.clone(),
             session: plan.session.clone(),
@@ -272,56 +285,114 @@ impl ClaudeControl {
         format!("hive-{:016x}-{count}", self.run)
     }
 
-    /// Starts the requests that wait in a session with none, where `waiting` is none, or puts
-    /// back one that was taken.
-    fn waiting(&self, session: &str, waiting: Option<(String, Waiting)>) {
-        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-        match waiting {
-            None => {
-                open.remove(session);
-            }
-            Some((call, waiting)) => {
-                open.entry(session.to_owned())
-                    .or_default()
-                    .insert(call, waiting);
-            }
-        }
+    /// Starts the requests that wait in a session with none.
+    fn none_waits(&self, session: &str) {
+        self.open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(session);
     }
 
-    /// Takes the request that waits in the session under the id of its call, of the tool `tool`
-    /// where one is given, or `Gone` where none waits.
+    /// The request that waits in the session under the id of its call, of the tool `tool` where one
+    /// is given, which an answer is on its way to from now on, or `Gone` where none waits.
     fn take(&self, session: &str, call: &str, tool: Option<&str>) -> Result<Waiting, ControlError> {
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-        let calls = open.get_mut(session).ok_or(ControlError::Gone)?;
-        let taken = match calls.get(call) {
-            Some(waiting) if tool.is_none_or(|tool| tool == waiting.tool) => {
-                calls.remove(call).ok_or(ControlError::Gone)
-            }
-            _ => Err(ControlError::Gone),
+        let asked = open
+            .get_mut(session)
+            .and_then(|calls| calls.get_mut(call))
+            .filter(|asked| !asked.answering)
+            .filter(|asked| tool.is_none_or(|tool| tool == asked.waiting.tool))
+            .ok_or(ControlError::Gone)?;
+        asked.answering = true;
+        Ok(asked.waiting.clone())
+    }
+
+    /// The answer to the request `request` of the call `call` is on its way no longer: the request is
+    /// closed where it was sent, and waits again where it was not. One that the session closed
+    /// meanwhile stays closed, and one under which the call was asked again stays as it is.
+    fn settle(&self, session: &str, call: &str, request: &str, sent: bool) {
+        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(calls) = open.get_mut(session) else {
+            return;
         };
+        if let Some(asked) = calls.get_mut(call)
+            && asked.waiting.request == request
+        {
+            asked.answering = false;
+            if sent {
+                calls.remove(call);
+            }
+        }
         if calls.is_empty() {
             open.remove(session);
         }
-        taken
+    }
+
+    /// Gives the session of `reach` the person's `verdict` on the permission of the call `call`, as
+    /// [`Control::steer`] does, for the record `by`: a process that was given an answer to that request
+    /// before refuses this one and names the record of the first ([`Spawn::send_by`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Control::steer`].
+    pub fn answer_permission(
+        &self,
+        reach: &Reach,
+        call: &ExternalId,
+        verdict: PermissionVerdict,
+        tested: &Tested,
+        by: &str,
+    ) -> Result<(), ControlError> {
+        self.given(tested)?;
+        let held = self.reached(reach, tested)?;
+        self.able(Some(Capability::AnswerPermission))?;
+        self.permission(&held, call, verdict, Some(by))
+    }
+
+    /// Sends the verdict on a permission that waits in the session of `held`.
+    fn permission(
+        &self,
+        held: &Held,
+        call: &ExternalId,
+        verdict: PermissionVerdict,
+        by: Option<&str>,
+    ) -> Result<(), ControlError> {
+        self.answer(held, call, None, by, |waiting| match verdict {
+            PermissionVerdict::Allow if waiting.tool == steer::QUESTION_TOOL => {
+                Err(ControlError::Harness(Box::new(AsksAQuestion)))
+            }
+            PermissionVerdict::Allow => Ok(steer::allow(&waiting.request, &waiting.input)),
+            PermissionVerdict::Deny => Ok(steer::deny(&waiting.request)),
+        })
     }
 
     /// Sends the answer to a request that waits in the session of `held`, and closes the
-    /// request. Where the line does not reach the session, the request waits again.
+    /// request. Where the line does not reach the session, the request waits again. `Gone` says that
+    /// no such request waits, or that nothing is left that would take the line, and never that the
+    /// line broke off on its way.
     fn answer(
         &self,
         held: &Held,
         call: &ExternalId,
         tool: Option<&str>,
-        line: impl FnOnce(&Waiting) -> String,
+        by: Option<&str>,
+        line: impl FnOnce(&Waiting) -> Result<String, ControlError>,
     ) -> Result<(), ControlError> {
         let call = call.reported().into_owned();
         let waiting = self.take(&held.session, &call, tool)?;
-        let sent = self.seams.spawn.send(&held.process, &line(&waiting));
-        if let Err(error) = sent {
-            self.waiting(&held.session, Some((call, waiting)));
-            return Err(sent_error(error));
-        }
-        Ok(())
+        let sent = line(&waiting).and_then(|line| {
+            let spawn = &self.seams.spawn;
+            match by {
+                Some(by) => spawn.send_by(&held.process, &line, by),
+                None => spawn.send(&held.process, &line),
+            }
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::BrokenPipe => harness_error(error),
+                _ => sent_error(error),
+            })
+        });
+        self.settle(&held.session, &call, &waiting.request, sent.is_ok());
+        sent
     }
 }
 
@@ -426,6 +497,21 @@ fn attached(error: io::Error) -> ControlError {
     }
 }
 
+/// The refusal of a yes to the call by which the agent asks the person a question: the call takes
+/// the text of an answer ([`Steer::AnswerQuestion`]) or a no.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AsksAQuestion;
+
+impl std::fmt::Display for AsksAQuestion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "the call asks the person a question, and a yes gives it no answer: answer the question, or say no",
+        )
+    }
+}
+
+impl std::error::Error for AsksAQuestion {}
+
 /// An error of a line sent to a session: `Gone` where its process no longer takes one.
 fn sent_error(error: io::Error) -> ControlError {
     match error.kind() {
@@ -463,15 +549,18 @@ impl Reader {
         let calls = open.entry(self.key.clone()).or_default();
         match waits {
             Waits::Asked(call, waiting) => {
-                calls.insert(call, waiting);
+                let answering = false;
+                calls.insert(call, Asked { waiting, answering });
             }
             Waits::Closed(closed) => {
                 for call in closed {
                     calls.remove(&call);
                 }
             }
-            Waits::Cancelled(request) => calls.retain(|_, waiting| waiting.request != request),
-            Waits::Ended => calls.clear(),
+            Waits::Cancelled(request) => {
+                calls.retain(|_, asked| asked.waiting.request != request);
+            }
+            Waits::Ended => calls.retain(|_, asked| asked.waiting.worker),
         }
         if calls.is_empty() {
             open.remove(&self.key);
@@ -538,15 +627,16 @@ impl Control for ClaudeControl {
             Steer::Prompt { text, prompt } => steer::prompt(text, Some(prompt)),
             Steer::Interrupt => steer::interrupt(&self.request()),
             Steer::AnswerPermission { request, verdict } => {
-                return self.answer(&held, request, None, |waiting| match verdict {
-                    PermissionVerdict::Allow => steer::allow(&waiting.request, &waiting.input),
-                    PermissionVerdict::Deny => steer::deny(&waiting.request),
-                });
+                return self.permission(&held, request, *verdict, None);
             }
             Steer::AnswerQuestion { question, text } => {
-                return self.answer(&held, question, Some(steer::QUESTION_TOOL), |waiting| {
-                    steer::answer(&waiting.request, &waiting.input, text)
-                });
+                return self.answer(
+                    &held,
+                    question,
+                    Some(steer::QUESTION_TOOL),
+                    None,
+                    |waiting| Ok(steer::answer(&waiting.request, &waiting.input, text)),
+                );
             }
             _ => return Err(ControlError::Cannot),
         };
@@ -571,8 +661,10 @@ impl Control for ClaudeControl {
     fn stop(&self, reach: &Reach, tested: &Tested) -> Result<(), ControlError> {
         self.given(tested)?;
         let held = self.reached(reach, tested)?;
-        self.waiting(&held.session, None);
-        self.seams.spawn.end(&held.process).map_err(harness_error)
+        self.seams.spawn.end(&held.process).map_err(harness_error)?;
+        // Only now: a session that the stop did not end still waits for the answers that it asked.
+        self.none_waits(&held.session);
+        Ok(())
     }
 
     fn reattach(&self, reach: &Reach, sink: Arc<dyn Sink>) -> Result<(), ControlError> {
@@ -580,7 +672,7 @@ impl Control for ClaudeControl {
         let session = ExternalId::from_reported(&held.session).map_err(|_| ControlError::Gone)?;
         let version =
             HarnessVersion::from_reported(&held.version).map_err(|_| ControlError::Gone)?;
-        self.waiting(&held.session, None);
+        self.none_waits(&held.session);
         let lines: Arc<dyn Lines> = Arc::new(Reader {
             declaration: self.declaration.clone(),
             session,
