@@ -1,0 +1,30 @@
+ HIVE  laptop, 2 nodes online, projects: all                   Fri 4 Jan  10:00
++-+- put #7 reviewer, shop/api/export, node 06070809 aside? -----------------+-+
+| |   It stays open, and stands at the end of the list until then.           | |
+| |                                                                          | |
++-|   1  for 30 minutes                                                      |-+
+| |   2  for 2 hours                                                         | |
+| |   3  for 8 hours                                                         | |
+| |   4  for a day                                                           | |
+| |                                                                          | |
+| |   1-4 chooses  any other key leaves it                                   | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
++-|                                                                          |-+
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
++-+--------------------------------------------------------------------------+-+
+ j k  l h  enter  g G  ctrl+u ctrl+d  i inbox  p  ?  x  q quit  a  d  s  z
