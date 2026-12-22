@@ -5,6 +5,7 @@ use proptest::strategy::ValueTree;
 use proptest::test_runner::{Config, RngSeed, TestRunner};
 use serde_json::Value;
 
+use super::budget::budget_kinds;
 use super::import::import_kinds;
 use super::needs::needs_kinds;
 use super::plan::plan_kinds;
@@ -761,6 +762,7 @@ pub fn generators() -> Vec<Generator> {
     kinds.extend(skill_kinds());
     kinds.extend(import_kinds());
     kinds.extend(timer_kinds());
+    kinds.extend(budget_kinds());
     kinds
 }
 
@@ -774,7 +776,7 @@ pub const ALSO_HIVE: [&str; 3] = ["agent.started", "agent.finished", "session.en
 /// `hive`. This is no check on a source when an event is made, since a source is an open name: the
 /// record of a workspace, the progress of an import, the events of a timer and the record of the
 /// definitions of a run alone hold their source in their own checks.
-pub const ONLY_HIVE: [&str; 42] = [
+pub const ONLY_HIVE: [&str; 45] = [
     "session.launched",
     "placement.decided",
     "schedule.fired",
@@ -817,6 +819,9 @@ pub const ONLY_HIVE: [&str; 42] = [
     "session.interrupted",
     "run.defined",
     "session.met",
+    "budget.set",
+    "budget.reached",
+    "budget.refused",
 ];
 
 /// The named sources of a harness: every named source but Hive.

@@ -672,6 +672,38 @@ pub(in crate::event) const NAMED: &[(&str, &str, What)] = &[
     ("run.defined", "/definitions/#(role)/role", ROLE),
     ("run.defined", "/definitions/#(role)/version", Label),
     ("run.defined", "/definitions/#(prices)/version", Label),
+    // A budget names an account as the readings of its limits do, and the pin that it did not lower.
+    (
+        "budget.set",
+        "/budget(account)/account(fingerprint)/fingerprint",
+        Label,
+    ),
+    (
+        "budget.reached",
+        "/budget(account)/account(fingerprint)/fingerprint",
+        Label,
+    ),
+    ("budget.refused", "/bound/pin/rule", RULE),
+    (
+        "budget.refused",
+        "/bound/place(account)/account(fingerprint)/fingerprint",
+        Label,
+    ),
+    (
+        "budget.refused",
+        "/left_out/#/account(fingerprint)/fingerprint",
+        Label,
+    ),
+    (
+        "budget.refused",
+        "/left_out/#/why(budget)/bound/pin/rule",
+        RULE,
+    ),
+    (
+        "budget.refused",
+        "/left_out/#/why(budget)/bound/place(account)/account(fingerprint)/fingerprint",
+        Label,
+    ),
 ];
 
 /// What a place names, as the file of the references writes it after the place and its type.

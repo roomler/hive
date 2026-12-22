@@ -57,6 +57,7 @@ pub mod account;
 pub mod agent;
 pub mod analysis;
 pub mod artifact;
+pub mod budget;
 mod id;
 pub mod import;
 mod kind;
@@ -428,6 +429,12 @@ kinds! {
     RunDefined(run::Defined),
     /// `session.met`
     SessionMet(session::Met),
+    /// `budget.set`
+    BudgetSet(budget::Set),
+    /// `budget.reached`
+    BudgetReached(budget::Reached),
+    /// `budget.refused`
+    BudgetRefused(budget::Refused),
     ; tests:
     /// `probe.made`, in its second version, which the tests read from its first by its upcast.
     Probe(tests::Probe),
@@ -905,6 +912,10 @@ pub enum EventError {
     /// A record of the definitions of a run from a source other than Hive, or that names its
     /// definitions out of their order or one twice.
     Defined,
+    /// A budget of a run outside a run or with a day, a budget of a day inside a run or without its
+    /// day, or a day that does not start before it ends. Also refused work that names no reached
+    /// budget where a higher cap would help, that names one where it would not, or that only waits.
+    Budget,
 }
 
 impl fmt::Display for EventError {
@@ -941,6 +952,9 @@ impl fmt::Display for EventError {
             ),
             Self::Defined => f.write_str(
                 "only Hive records the definitions of a run, in the order of their kind, their origin, the name of a role and their version, each once",
+            ),
+            Self::Budget => f.write_str(
+                "a budget of a run stands in that run and has no day, a budget of a day stands in no run and names the day, which starts before it ends, and refused work names a reached budget exactly where a higher cap would let it through",
             ),
             Self::Timer => f.write_str(
                 "only Hive sets, fires and cancels a timer, and a firing begins no earlier than its timer was due and no later than its event, late by the time between the two",
@@ -1115,6 +1129,9 @@ impl EventError {
             ),
             Self::Defined => Across(
                 "only Hive records the definitions of a run, and names them in the order of their kind, their origin, the name of a role and their version, each once, a rule across the source and the data and an order across the items of a list",
+            ),
+            Self::Budget => Across(
+                "a budget of a run stands in that run and has no day, any other budget stands in no run and names its day, which starts before it ends, and refused work names a reached budget exactly where a higher cap would let it through, rules across the envelope and the data",
             ),
             Self::Timer => Across(
                 "only Hive sets, fires and cancels a timer, and a firing begins between the time its timer was due and the time of its event, a rule across the source, the times and the data",

@@ -50,6 +50,7 @@ use crate::time::Timestamp;
 
 mod account;
 mod body;
+mod budget;
 mod cost;
 mod decider;
 mod finding;
@@ -67,6 +68,7 @@ mod workspace;
 
 pub use account::*;
 pub use body::*;
+pub use budget::{bound_place, budget_place, left_out, left_out_why};
 pub use cost::*;
 pub use decider::*;
 pub use finding::*;

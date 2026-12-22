@@ -1049,6 +1049,66 @@ const LISTS: &[List] = &[
     },
     List {
         page: "docs/concepts/event.md",
+        place: "the row of budget, column Carries",
+        form: Form::Text(
+            "by its place: the `run` of the envelope with every run started inside it, over its whole life, a `project` with those below it on each day, or an `account` on each day",
+        ),
+        words: &[
+            ("`run`", "run"),
+            ("`project`", "project"),
+            ("`account`", "account"),
+        ],
+        of: "BudgetPlace",
+        values: values::<crate::event::budget::BudgetPlace>,
+    },
+    List {
+        page: "docs/concepts/event.md",
+        place: "the row of budget, column Carries",
+        form: Form::Text("the `work`, a `launch` or a `worker`, the `tier` that the rules gave it"),
+        words: &[("`launch`", "launch"), ("`worker`", "worker")],
+        of: "BudgetWork",
+        values: values::<crate::event::budget::BudgetWork>,
+    },
+    List {
+        page: "docs/concepts/event.md",
+        place: "the row of budget, column Carries",
+        form: Form::Text(
+            "its `place`, a `run` by its id, which may be one above the run of the envelope, a `project` or an `account`, its `day`",
+        ),
+        words: &[
+            ("`run`", "run"),
+            ("`project`", "project"),
+            ("`account`", "account"),
+        ],
+        of: "BoundPlace",
+        values: values::<crate::event::budget::BoundPlace>,
+    },
+    List {
+        page: "docs/concepts/event.md",
+        place: "the row of budget, column Carries",
+        form: Form::Text(
+            "what would have let the work through: `cap`, a higher cap, `price`, a price for a model that has none, or `wait`, that other work spends or ends",
+        ),
+        words: &[("`cap`", "cap"), ("`price`", "price"), ("`wait`", "wait")],
+        of: "BudgetCure",
+        values: values::<crate::event::budget::BudgetCure>,
+    },
+    List {
+        page: "docs/concepts/event.md",
+        place: "the row of budget, column Carries",
+        form: Form::Text(
+            "with `why`: `not_allowed` to the project, `used_up` with the time when it `resets`, or none where that is not known, or the `budget` that did it",
+        ),
+        words: &[
+            ("`not_allowed`", "not_allowed"),
+            ("`used_up`", "used_up"),
+            ("`budget`", "budget"),
+        ],
+        of: "LeftOutWhy",
+        values: values::<crate::event::budget::LeftOutWhy>,
+    },
+    List {
+        page: "docs/concepts/event.md",
         place: "the row of secret, column Carries",
         form: Form::Text("the `secret` (in caught and exposed): a handle or the name of a pattern"),
         words: &[("a handle", "handle"), ("the name of a pattern", "pattern")],
@@ -1307,21 +1367,6 @@ const NOT_YET_SAID: &[NotYetSaid] = &[
         thing: "A hook script that the harness ran",
         page: "docs/concepts/run.md",
         words: "a hook script that the harness ran",
-    },
-    NotYetSaid {
-        thing: "A reached budget",
-        page: "docs/concepts/needs-you.md",
-        words: "a [budget](cost.md) is reached. The item names the event that recorded it",
-    },
-    NotYetSaid {
-        thing: "A reached budget",
-        page: "docs/concepts/cost.md",
-        words: "That a budget was reached is an event",
-    },
-    NotYetSaid {
-        thing: "A reached budget",
-        page: EVENT_PAGE,
-        words: "one for a reached `budget` the event that recorded it",
     },
     NotYetSaid {
         thing: "The allowance of a false alarm",
@@ -1590,6 +1635,12 @@ struct Said {
 /// held to the page that says it. A type is in [`LISTS`] or here, and here with every one of its
 /// values, so that a value that no page says cannot pass with a reason in prose.
 const IN_PROSE: &[Said] = &[
+    Said {
+        of: "BudgetUnit",
+        value: "money",
+        page: "docs/concepts/event.md",
+        words: "and its `unit` (in set and reached), `money`, the API-equivalent money at list prices",
+    },
     Said {
         of: "AccountRef",
         value: "listed",
