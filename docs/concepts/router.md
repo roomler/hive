@@ -116,28 +116,28 @@ The requests below are placed by the sketch above as the router's file of a proj
 
 | # | Role | Kind | Paths | Retry | Harness | Tier | Model | Effort | Tier chosen by |
 |---|---|---|---|---|---|---|---|---|---|
-| 1 | `coordinator` |  |  |  | `claude-code` | `deep` | `claude-opus-5-5` | `high` | rule `coordinators` |
+| 1 | `coordinator` |  |  |  | `claude-code` | `deep` | `claude-opus-5-6` | `high` | rule `coordinators` |
 | 2 | `reviewer` |  |  |  | `other-family` | `deep` | `other-large` | `high` | rule `reviewers` |
-| 3 | `researcher` |  |  |  | `claude-code` | `standard` | `claude-sonnet-5-5` | `medium` | rule `researchers` |
+| 3 | `researcher` |  |  |  | `claude-code` | `standard` | `claude-sonnet-5-6` | `medium` | rule `researchers` |
 | 4 |  | `mechanical` |  |  | `claude-code` | `fast` | `haiku` |  | rule `mechanical` |
 | 5 |  | `bulk-read` |  |  | `claude-code` | `bulk` | `claude-haiku-5-5` | `low` | rule `bulk-reads` |
-| 6 |  |  | `crates/media/src/lib.rs` |  | `claude-code` | `max` | `claude-opus-5-5` | `max` | rule `net-and-media` |
-| 7 |  |  | `agents/edge/net/link.rs` |  | `claude-code` | `max` | `claude-opus-5-5` | `max` | rule `net-and-media` |
-| 8 | `reviewer` |  | `crates/media/src/codec.rs` |  | `claude-code` | `max` | `claude-opus-5-5` | `max` | rule `net-and-media` |
-| 9 | `writer` |  |  |  | `claude-code` | `standard` | `claude-sonnet-5-5` | `medium` | the default |
-| 10 |  |  |  |  | `claude-code` | `standard` | `claude-sonnet-5-5` | `medium` | the default |
-| 11 |  | `summary` |  |  | `claude-code` | `standard` | `claude-sonnet-5-5` | `medium` | the default |
-| 12 | `coordinator` | `bulk-read` |  |  | `claude-code` | `deep` | `claude-opus-5-5` | `high` | rule `coordinators` |
-| 13 | `researcher` | `mechanical` |  |  | `claude-code` | `standard` | `claude-sonnet-5-5` | `medium` | rule `researchers` |
+| 6 |  |  | `crates/media/src/lib.rs` |  | `claude-code` | `max` | `claude-opus-5-6` | `max` | rule `net-and-media` |
+| 7 |  |  | `agents/edge/net/link.rs` |  | `claude-code` | `max` | `claude-opus-5-6` | `max` | rule `net-and-media` |
+| 8 | `reviewer` |  | `crates/media/src/codec.rs` |  | `claude-code` | `max` | `claude-opus-5-6` | `max` | rule `net-and-media` |
+| 9 | `writer` |  |  |  | `claude-code` | `standard` | `claude-sonnet-5-6` | `medium` | the default |
+| 10 |  |  |  |  | `claude-code` | `standard` | `claude-sonnet-5-6` | `medium` | the default |
+| 11 |  | `summary` |  |  | `claude-code` | `standard` | `claude-sonnet-5-6` | `medium` | the default |
+| 12 | `coordinator` | `bulk-read` |  |  | `claude-code` | `deep` | `claude-opus-5-6` | `high` | rule `coordinators` |
+| 13 | `researcher` | `mechanical` |  |  | `claude-code` | `standard` | `claude-sonnet-5-6` | `medium` | rule `researchers` |
 | 14 | `reviewer` | `mechanical` |  |  | `other-family` | `deep` | `other-large` | `high` | rule `reviewers` |
 | 15 |  | `mechanical` | `docs/readme.md` |  | `claude-code` | `fast` | `haiku` |  | rule `mechanical` |
-| 16 |  |  | `crates/media` |  | `claude-code` | `max` | `claude-opus-5-5` | `max` | rule `net-and-media` |
-| 17 |  |  | `crates/mediation/src/lib.rs` |  | `claude-code` | `standard` | `claude-sonnet-5-5` | `medium` | the default |
-| 18 |  |  | `agents/edge/network/link.rs` |  | `claude-code` | `standard` | `claude-sonnet-5-5` | `medium` | the default |
-| 19 |  |  | `agents/net/link.rs` |  | `claude-code` | `max` | `claude-opus-5-5` | `max` | rule `net-and-media` |
-| 20 |  |  | `docs/readme.md`, `crates/media/build.rs` |  | `claude-code` | `max` | `claude-opus-5-5` | `max` | rule `net-and-media` |
-| 21 | `coordinator` |  | `agents/edge/net/link.rs` |  | `claude-code` | `max` | `claude-opus-5-5` | `max` | rule `net-and-media` |
-| 22 |  | `bulk-read` | `crates/media/assets/clip.mp4` |  | `claude-code` | `max` | `claude-opus-5-5` | `max` | rule `net-and-media` |
+| 16 |  |  | `crates/media` |  | `claude-code` | `max` | `claude-opus-5-6` | `max` | rule `net-and-media` |
+| 17 |  |  | `crates/mediation/src/lib.rs` |  | `claude-code` | `standard` | `claude-sonnet-5-6` | `medium` | the default |
+| 18 |  |  | `agents/edge/network/link.rs` |  | `claude-code` | `standard` | `claude-sonnet-5-6` | `medium` | the default |
+| 19 |  |  | `agents/net/link.rs` |  | `claude-code` | `max` | `claude-opus-5-6` | `max` | rule `net-and-media` |
+| 20 |  |  | `docs/readme.md`, `crates/media/build.rs` |  | `claude-code` | `max` | `claude-opus-5-6` | `max` | rule `net-and-media` |
+| 21 | `coordinator` |  | `agents/edge/net/link.rs` |  | `claude-code` | `max` | `claude-opus-5-6` | `max` | rule `net-and-media` |
+| 22 |  | `bulk-read` | `crates/media/assets/clip.mp4` |  | `claude-code` | `max` | `claude-opus-5-6` | `max` | rule `net-and-media` |
 | 23 | `reviewer` | `bulk-read` |  |  | `other-family` | `deep` | `other-large` | `high` | rule `reviewers` |
 | 24 | `writer` | `bulk-read` |  |  | `claude-code` | `bulk` | `claude-haiku-5-5` | `low` | rule `bulk-reads` |
 | 25 | `reviewer` |  |  | `reviewers` failed at `deep` | `other-family` | `max` | `other-large` | `max` | the ladder of `reviewers` |
