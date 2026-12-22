@@ -7,7 +7,7 @@
 //! [`Joined`] is the kit that the tests of `hive secrets` use as well.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use hive_api::contract::command::COMMAND;
@@ -35,6 +35,15 @@ mod gate;
 
 /// The seed of the canary values of these tests.
 pub(crate) const SEED: u64 = 2929;
+
+/// The refusal of the file at `path` by the files of the home. A file that is read all the same
+/// fails the test as `case`, and none of what it holds is printed.
+fn refusal_of(path: &Path, case: &str) -> std::io::Error {
+    match HomeFiles.read(path) {
+        Err(refusal) => refusal,
+        Ok(_) => panic!("{case}: the file is read: {}", path.display()),
+    }
+}
 
 /// The entries of the store of the system of a test, in memory.
 #[derive(Default)]
@@ -343,7 +352,7 @@ fn the_files_of_the_vault_are_written_whole_for_their_owner_alone() {
     files.remove(&created).unwrap();
     files.remove(&created).unwrap();
     assert_eq!(
-        files.read(&created).unwrap_err().kind(),
+        refusal_of(&created, "a file that is gone").kind(),
         std::io::ErrorKind::NotFound
     );
     assert!(files.list(&folder.0.join("none")).unwrap().is_empty());
@@ -357,7 +366,7 @@ fn a_file_of_the_vault_that_another_may_change_is_refused_unread() {
     let path = folder.0.join("handles.json");
     files.write(&path, b"{}").unwrap();
     crate::daemon::home::testing::let_others_write(&path);
-    let refused = files.read(&path).unwrap_err();
+    let refused = refusal_of(&path, "a file that others may read or change");
     assert_eq!(
         refused.kind(),
         std::io::ErrorKind::PermissionDenied,
@@ -370,7 +379,7 @@ fn a_file_of_the_vault_that_another_may_change_is_refused_unread() {
         files.write(&read, b"{}").unwrap();
         std::fs::set_permissions(&read, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(
-            files.read(&read).unwrap_err().kind(),
+            refusal_of(&read, "a file that others may read").kind(),
             std::io::ErrorKind::PermissionDenied,
             "a file of the vault that another may read is refused"
         );
@@ -381,7 +390,7 @@ fn a_file_of_the_vault_that_another_may_change_is_refused_unread() {
         assert_eq!(files.read(&own).unwrap(), b"{}");
         let link = folder.0.join("vault.json");
         std::os::unix::fs::symlink(&own, &link).unwrap();
-        let refused = files.read(&link).unwrap_err();
+        let refused = refusal_of(&link, "a link");
         assert_eq!(
             refused.kind(),
             std::io::ErrorKind::PermissionDenied,
@@ -453,7 +462,7 @@ fn a_file_of_the_vault_that_another_may_read_is_refused_unread() {
         )
         .unwrap();
     let_others_read(&path);
-    let refused = files.read(&path).unwrap_err();
+    let refused = refusal_of(&path, "a file that others may read or change");
     assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
     let words = refused.to_string();
     assert!(

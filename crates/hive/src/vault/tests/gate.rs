@@ -13,7 +13,7 @@ use hive_vault::folder::Files;
 use hive_vault::scope::{Line, Step, Tree, UseOf};
 use hive_vault::vault::VaultError;
 
-use super::{Folder, Joined, added, everywhere, handle, store_body};
+use super::{Folder, Joined, added, everywhere, handle, refusal_of, store_body};
 use crate::daemon::hub::Hub;
 use crate::daemon::hub::testing::hub_with;
 use crate::vault::files::HomeFiles;
@@ -630,7 +630,7 @@ fn on_windows_every_reader_besides_the_owner_and_system_is_refused() {
         let path = folder.0.join(format!("{case}.txt"));
         files.write(&path, PLANTED).unwrap();
         acl::set_dacl(&path, &sddl);
-        let refusal = files.read(&path).expect_err(case);
+        let refusal = refusal_of(&path, case);
         assert_eq!(
             refusal.kind(),
             std::io::ErrorKind::PermissionDenied,
@@ -668,7 +668,7 @@ fn on_windows_every_reader_besides_the_owner_and_system_is_refused() {
         acl::dacl_of(&path).aces.iter().any(inherited),
         "an inherited ACE of Users"
     );
-    let refusal = files.read(&path).expect_err("an inherited ACE of Users");
+    let refusal = refusal_of(&path, "an inherited ACE of Users");
     assert_eq!(refusal.kind(), std::io::ErrorKind::PermissionDenied);
     let words = refusal.to_string();
     assert!(words.contains("S-1-5-32-545"), "the words name the Users");
@@ -704,7 +704,7 @@ fn on_unix_modes_links_and_other_files_are_refused() {
         let path = folder.0.join(format!("m{mode:o}.txt"));
         files.write(&path, PLANTED).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
-        let refusal = files.read(&path).expect_err("a mode of others");
+        let refusal = refusal_of(&path, "a mode of others");
         assert_eq!(
             refusal.kind(),
             std::io::ErrorKind::PermissionDenied,
@@ -743,24 +743,25 @@ fn on_unix_modes_links_and_other_files_are_refused() {
     assert!(made.success());
     std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(
-        files.read(&fifo).expect_err("a FIFO").kind(),
+        refusal_of(&fifo, "a FIFO").kind(),
         std::io::ErrorKind::PermissionDenied
     );
     let inner = folder.0.join("inner.txt");
     std::fs::create_dir(&inner).unwrap();
     std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(
-        files.read(&inner).expect_err("a folder").kind(),
+        refusal_of(&inner, "a folder").kind(),
         std::io::ErrorKind::PermissionDenied
     );
 }
 
-/// On macOS an entry of the access list that lets another read a file of mode 0600 refuses it,
-/// one that the folder hands down as well, with words whose `chmod -N` makes it readable again;
-/// an entry that denies passes.
+/// On macOS an entry of the access list that lets another read, change or take away a file of mode
+/// 0600, or change its rights or its owner, refuses it, also behind entries that deny or that allow
+/// another right, and one that the folder hands down as well, with words whose `chmod -N` makes
+/// it readable again; an entry that denies, or that allows none of these rights, passes.
 #[cfg(target_os = "macos")]
 #[test]
-fn on_macos_an_access_list_that_lets_another_read_is_refused() {
+fn on_macos_an_access_list_that_lets_another_in_is_refused() {
     let folder = Folder::new("gate-access-list");
     let files = HomeFiles;
     files.folder(&folder.0).unwrap();
@@ -776,25 +777,44 @@ fn on_macos_an_access_list_that_lets_another_read_is_refused() {
     files.write(&path, PLANTED).unwrap();
     chmod(&["+a", "everyone deny delete"], &path);
     assert_eq!(files.read(&path).unwrap(), PLANTED, "an entry that denies");
-    chmod(&["+a", "everyone allow read"], &path);
-    let refusal = files
-        .read(&path)
-        .expect_err("an entry that lets everyone read");
-    assert_eq!(refusal.kind(), std::io::ErrorKind::PermissionDenied);
-    let words = refusal.to_string();
-    let fix = format!("chmod -N \"{}\"", path.display());
-    assert!(words.contains(&fix), "the words give the chmod");
-    assert!(!holds(words.as_bytes(), PLANTED), "the words hold the file");
-    chmod(&["-N"], &path);
-    assert_eq!(files.read(&path).unwrap(), PLANTED, "read after the fix");
+    for right in [
+        "read",
+        "write",
+        "append",
+        "delete",
+        "writesecurity",
+        "chown",
+    ] {
+        chmod(&["+a", "everyone deny delete"], &path);
+        chmod(&["+a", "group:staff allow readattr,execute"], &path);
+        assert_eq!(files.read(&path).unwrap(), PLANTED, "before {right}");
+        chmod(&["+a", &format!("everyone allow {right}")], &path);
+        let refusal = refusal_of(&path, right);
+        assert_eq!(
+            refusal.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{right}"
+        );
+        let words = refusal.to_string();
+        let fix = format!("chmod -N \"{}\"", path.display());
+        assert!(words.contains(&fix), "{right}: the words give the chmod");
+        assert!(
+            !holds(words.as_bytes(), PLANTED),
+            "{right}: the words hold the file"
+        );
+        chmod(&["-N"], &path);
+        assert_eq!(
+            files.read(&path).unwrap(),
+            PLANTED,
+            "{right}: read after the fix"
+        );
+    }
 
     let below = folder.0.join("handed");
     files.folder(&below).unwrap();
     chmod(&["+a", "everyone allow read,file_inherit"], &below);
     let path = below.join("key.txt");
     files.write(&path, PLANTED).unwrap();
-    let refusal = files
-        .read(&path)
-        .expect_err("an entry that the folder hands down");
+    let refusal = refusal_of(&path, "an entry that the folder hands down");
     assert_eq!(refusal.kind(), std::io::ErrorKind::PermissionDenied);
 }
