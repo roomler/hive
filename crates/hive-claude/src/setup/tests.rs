@@ -680,6 +680,9 @@ fn the_hooks_and_the_status_line_name_the_home_of_setup_where_it_is_not_the_defa
         serde_json::json!(["hook", "claude-code", "--other", HOME]),
         serde_json::json!(["hook", "claude-code", "--home", HOME, "more"]),
         serde_json::json!(["hook", "claude-code", "--home", 7]),
+        serde_json::json!(["hook", "claude-code", LAUNCHED_WORD]),
+        serde_json::json!(["hook", "claude-code", LAUNCHED_WORD, "--home", HOME]),
+        serde_json::json!(["hook", "claude-code", "--home", HOME, LAUNCHED_WORD]),
     ] {
         let handler = serde_json::json!({"type": "command", "command": BINARY, "args": words});
         assert!(!is_hive_handler(&handler), "{words}");

@@ -64,7 +64,7 @@ fn stamp(n: u8) -> Stamp {
 /// of [`HEARD_WITHIN`], so that a test on a loaded machine does not miss an answer that its daemon
 /// gave at once, no time at which its process was made, so that no budget cuts the wait, and the
 /// bound of the spool.
-fn around(n: u8) -> Around {
+pub(super) fn around(n: u8) -> Around {
     Around {
         stamp: Some(stamp(n)),
         harness: Some(HARNESS),
@@ -72,6 +72,7 @@ fn around(n: u8) -> Around {
         waited: HEARD_WITHIN,
         made: None,
         bound: BOUND,
+        launched: None,
     }
 }
 
@@ -272,7 +273,7 @@ fn spooled_input(home: &Path, n: u8) -> Vec<u8> {
 }
 
 /// The counts of the inputs that the shim of the tests dropped, by reason.
-fn counts(home: &Path) -> Vec<(&'static str, u64)> {
+pub(super) fn counts(home: &Path) -> Vec<(&'static str, u64)> {
     Dropped::ALL
         .iter()
         .zip(dropped(home, "claude-code"))
@@ -446,7 +447,7 @@ fn at_a_point_that_the_harness_waits_for_the_shim_waits_longer_than_at_an_async_
 fn the_longer_wait_is_for_the_points_that_the_harness_waits_for() {
     let here = Around {
         made: None,
-        ..Around::here("claude-code")
+        ..Around::here("claude-code", &[])
     };
     assert_eq!((here.wait, here.waited), (ANSWER_WAIT, WAITED_ANSWER_WAIT));
     assert!(ANSWER_WAIT < WAITED_ANSWER_WAIT);
@@ -491,7 +492,7 @@ fn the_wait_at_a_point_that_the_harness_waits_for_leaves_room_in_the_budget_of_t
     let made = stamp(0).at;
     let here = Around {
         made: Some(made),
-        ..Around::here("claude-code")
+        ..Around::here("claude-code", &[])
     };
     let end = br#"{"hook_event_name":"SessionEnd","session_id":"one","reason":"other"}"#;
     let wait_after = |input: &[u8], spent: u64| {
@@ -692,7 +693,13 @@ fn the_shim_never_exits_with_two() {
     ] {
         let mut output = Vec::new();
         assert_eq!(
-            run("claude-code", nobody.folder(), &mut &input[..], &mut output),
+            run(
+                "claude-code",
+                &[],
+                nobody.folder(),
+                &mut &input[..],
+                &mut output
+            ),
             ExitCode::SUCCESS,
             "{case}"
         );
@@ -700,7 +707,13 @@ fn the_shim_never_exits_with_two() {
     }
     let mut output = Vec::new();
     assert_eq!(
-        run("claude-code", nobody.folder(), &mut Broken, &mut output),
+        run(
+            "claude-code",
+            &[],
+            nobody.folder(),
+            &mut Broken,
+            &mut output
+        ),
         ExitCode::SUCCESS,
         "an input that fails as it is read"
     );
@@ -720,6 +733,7 @@ fn the_shim_never_exits_with_two() {
         assert_eq!(
             run(
                 "claude-code",
+                &[],
                 daemon.home.folder(),
                 &mut &INPUT[..],
                 &mut output

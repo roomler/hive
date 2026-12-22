@@ -350,7 +350,7 @@ const DB: Command = Command {
     run: Run::Passed(db),
 };
 
-/// `hive hook <harness> [--home <home>]`, the shim of the hooks (B07, then B12).
+/// `hive hook <harness> [--home <home>] [--launched]`, the shim of the hooks (B07, then B12).
 const HOOK: Command = Command {
     name: "hook",
     phase: 1,
@@ -372,6 +372,13 @@ const HOOK: Command = Command {
             required: false,
             about: "The home, where setup named one: it stands before HIVE_HOME.",
         },
+        Word {
+            name: "--launched",
+            value: Value::Flag,
+            many: false,
+            required: false,
+            about: "The hook is one that a launch of Hive gave its session.",
+        },
     ],
     clashes: &[],
     subcommands: &[],
@@ -381,14 +388,17 @@ const HOOK: Command = Command {
 /// Every command line that starts with `hook` goes to the shim, whatever words follow: the shim
 /// never fails its harness ([`hook`]), and a harness reads the code 2 as a block of what its hook
 /// was about. The shim runs for the first harness named and passes over every word after it but
-/// a home after `--home` ([`hook::named_home`]), which stands before the home of the
+/// `--launched`, the word of the hook that a launch gave its session ([`hook::launched`]),
+/// and a home after `--home` ([`hook::named_home`]), which stands before the home of the
 /// environment, as it does for the status line: setup names the home so where it ran under one
 /// other than the default (`setup/claude`). `hook` alone names no harness to post for: it ends
 /// with the code 0 and writes nothing, as the shim does where it finds no home.
 fn hook_shim(words: &[&str], home: Option<&Path>, streams: &mut Streams<'_>) -> ExitCode {
     let home = hook::named_home(words).or_else(|| home.map(Path::to_owned));
     match (words.first(), home) {
-        (Some(harness), Some(home)) => hook::run(harness, &home, streams.input, streams.output),
+        (Some(harness), Some(home)) => {
+            hook::run(harness, words, &home, streams.input, streams.output)
+        }
         _ => ExitCode::SUCCESS,
     }
 }

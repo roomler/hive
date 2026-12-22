@@ -72,6 +72,7 @@
 //! the command says so and what the person can do.
 
 pub mod json;
+pub mod launched;
 
 use std::fmt;
 use std::ops::Range;
@@ -97,6 +98,16 @@ pub const TIMEOUT: u32 = 5;
 /// The word before the home of Hive in the words of a hook and of the status line, where setup
 /// names one ([`Entries::home`]).
 pub const HOME_WORD: &str = "--home";
+
+/// The word that a hook carries which a launch of Hive gives its session, and which no hook of setup
+/// carries: `hive hook claude-code --launched`. Setup writes no such hook, and neither setup nor undo
+/// takes one for its own ([`is_hive_handler`]).
+pub const LAUNCHED_WORD: &str = "--launched";
+
+/// The variable in which a launch of Hive says to the hooks of its session at which points it gave
+/// the session a hook of its own ([`launched::Launched`]). The launch sets it only where it gave
+/// those hooks, and takes an inherited one out of the environment of its session otherwise.
+pub const LAUNCHED_SESSION: &str = "HIVE_LAUNCHED_SESSION";
 
 /// The key of the hooks in a settings file.
 pub const HOOKS: &str = "hooks";
