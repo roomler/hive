@@ -242,6 +242,14 @@ impl Place {
     }
 }
 
+/// Puts the sample in place as the home `home`, which Hive makes with its first file, for its user
+/// alone, and which hands its rights to the rest.
+fn put_home(sample: &Path, home: &Path) {
+    write_own_file(home, FILE, b"")
+        .unwrap_or_else(|why| panic!("the home {} is made: {why}", home.display()));
+    put(sample, home);
+}
+
 /// Puts every file of the folder `from` into the folder `to`, in place of a file of the same
 /// name.
 fn put(from: &Path, to: &Path) {
@@ -458,10 +466,7 @@ fn an_upgrade_keeps_the_twelve_hours_of_ep7_intact() {
     let place = Place::new("keeps");
     let before = place.unpack(&named.before, "before");
     let after = place.unpack(&named.after, "after");
-    // The home is made with its first file, for its user alone, and hands its rights to the rest.
-    write_own_file(&place.home, FILE, b"")
-        .unwrap_or_else(|why| panic!("the home {} is made: {why}", place.home.display()));
-    put(&named.sample, &place.home);
+    put_home(&named.sample, &place.home);
     place.setup(&before);
     place.setup(&after);
     let doctor = place.run(&place.installed(), &["doctor", "--json"]);
@@ -523,7 +528,7 @@ fn the_release_before_refuses_a_database_of_a_newer_schema() {
     };
     let place = Place::new("refuses");
     let before = place.unpack(&named.before, "before");
-    put(&named.sample, &place.home);
+    put_home(&named.sample, &place.home);
     let file = place.home.join(FILE);
     let mut bytes = fs::read(&file).expect("the database of the sample reads");
     // The user version of the header, in which the store keeps its schema, at byte 60.
