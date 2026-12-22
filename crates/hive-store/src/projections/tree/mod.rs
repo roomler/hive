@@ -168,18 +168,21 @@
 //!   end `lost` that Hive presumed, whichever came first and whatever their times, where nothing
 //!   went on after it; of two of one sort, the later stands, as in the walking skeleton.
 //! - **The rotation of a generation** from its `session.launched`, and **the placement of a
-//!   session**: the placement of the last `placement.decided` for it at the level `enforce`, or of a
-//!   later `session.resumed` that names one; otherwise observed, with the harness, the node and the
-//!   workspace of its start, and the model, the effort and the account that the first report on
-//!   the start that states each says, by the order of sources of the store, then by time, then by
-//!   id, as for the lineage: so a source that states a fact fills it where another is silent,
-//!   whichever came first. A chosen placement whose reason names the source `parent` or `kept`
-//!   for the account, and no account, takes the account of that first report: the account is
-//!   shared or kept and not yet known, which is never a placement with no order of accounts. A
-//!   first generation has no generation before it, so its record shows no rotation and no
-//!   placement that keeps a part of one. [`Tree::placements`] gives every placement that a session
-//!   ran with, each from its point. The workspace is that of its place where a record places it
-//!   ([`places`]).
+//!   session**: the placement of the last `placement.decided` for it at the level `enforce`, or of
+//!   a later `session.resumed` that names one. A decision is for the session where the agent of its
+//!   envelope is the one that the start of the session names. One that names another agent is for a
+//!   worker hosted in the session, or for an agent that the log does not know, and changes nothing
+//!   of the record of the session. Where neither set one, the placement is observed, with the
+//!   harness, the node and the workspace of its start, and the model, the effort and the account
+//!   that the first report on the start that states each says, by the order of sources of the
+//!   store, then by time, then by id, as for the lineage: so a source that states a fact fills it
+//!   where another is silent, whichever came first. A chosen placement whose reason names the
+//!   source `parent` or `kept` for the account, and no account, takes the account of that first
+//!   report: the account is shared or kept and not yet known, which is never a placement with no
+//!   order of accounts. A first generation has no generation before it, so its record shows no
+//!   rotation and no placement that keeps a part of one. [`Tree::placements`] gives every placement
+//!   that a session ran with, each from its point. The workspace is that of its place where a
+//!   record places it ([`places`]).
 //! - **The places of the workspaces** ([`places`]), from `workspace.recorded`.
 //! - **The states of the sessions**, with the projection [`activity::Activity`] beside the tree.
 //! - **Every decision of a placement**, whatever its level, with the projection
@@ -300,6 +303,18 @@ struct SessionStart {
     met: bool,
 }
 
+/// A placement that an event set in a session, with the agent that a decision is for. The start of
+/// the session, which says whether that is its own agent, may come after the decision and may give
+/// way to an earlier one, so the tree keeps the agent and reads it against the start that stands
+/// each time ([`Tree::placements_as`]).
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Placed {
+    /// The agent of the envelope of a `placement.decided`, or `None` for a resume, which is
+    /// always of the session itself.
+    decided_for: Option<AgentId>,
+    placement: Placement,
+}
+
 /// The tree of every run that the log holds.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Tree {
@@ -319,9 +334,9 @@ pub struct Tree {
     launched: Map<SessionId, (Said, session::Launched)>,
     /// The reports on the start of each session, by the session that each names.
     reports: Map<SessionId, BTreeMap<Reported, ReportOn>>,
-    /// The placements set for each session, by their events: by `placement.decided` at the level
-    /// `enforce`, and by `session.resumed` that names one.
-    placed: Map<SessionId, BTreeMap<Said, Placement>>,
+    /// The placements set in each session, by their events: by `placement.decided` at the level
+    /// `enforce`, whichever agent it is for, and by `session.resumed` that names one.
+    placed: Map<SessionId, BTreeMap<Said, Placed>>,
     /// The time of the last resume of each session.
     resumed: Map<SessionId, Timestamp>,
     /// The time of the last event of each session that went on.
@@ -352,7 +367,7 @@ pub struct Tree {
     opened: Map<RunId, SessionId>,
     /// The sessions whose lineage names each id of their harness as resumed, before a fork.
     wants: Map<(HarnessName, ExternalId), BTreeSet<SessionId>>,
-    /// The sessions whose start that stands or a placement set for them names each workspace, so
+    /// The sessions whose start that stands or a placement set in them names each workspace, so
     /// that a change of the workspace that shows a place finds the sessions to make again.
     named_at: Map<WorkspaceId, BTreeSet<SessionId>>,
 
@@ -678,8 +693,9 @@ impl Tree {
     /// The placements that a session ran with, in the order of their points. The first is the
     /// placement observed at its start, with no point. Each after it was set by an event, and comes
     /// with the point of that event, its time and then its id: a `placement.decided` at the level
-    /// `enforce`, or a `session.resumed` that names a placement. The last is the placement of the
-    /// record of the session.
+    /// `enforce` for the agent that the start of the session names, or a `session.resumed` that names
+    /// a placement. The last is the placement of the record of the session. The decision for a
+    /// worker hosted in the session is not among them.
     ///
     /// Each is made as the record's is: the observed one with the model, the effort and the account
     /// of the first report that states each, and a chosen one that shares or keeps an account not
@@ -1048,10 +1064,11 @@ impl Tree {
         self.session_starts.insert(id, (said, start));
         if let Some(((at, _), before)) = &before {
             let workspace = before.placement.workspace();
-            let placed = self
-                .placed
-                .get(&id)
-                .is_some_and(|placed| placed.values().any(|p| p.workspace() == workspace));
+            let placed = self.placed.get(&id).is_some_and(|placed| {
+                placed
+                    .values()
+                    .any(|p| p.placement.workspace() == workspace)
+            });
             if !placed {
                 drop_from(&mut self.named_at, workspace, &id);
             }
@@ -1191,15 +1208,20 @@ impl Tree {
                 .entry(placement.workspace())
                 .or_default()
                 .insert(session);
-            self.placed
-                .entry(session)
-                .or_default()
-                .insert(said, placement.clone());
+            self.placed.entry(session).or_default().insert(
+                said,
+                Placed {
+                    decided_for: None,
+                    placement: placement.clone(),
+                },
+            );
         }
         self.touch(session, dirty);
     }
 
-    /// Takes a placement that Hive decided for a session: at the level `enforce`, the last stands.
+    /// Takes a placement that Hive decided in a session: at the level `enforce`, the last for the
+    /// session's own agent stands. It is kept with the agent that it is for, since only the start
+    /// of the session says whether that is the session's own.
     fn placement_decided(
         &mut self,
         said: Said,
@@ -1207,7 +1229,9 @@ impl Tree {
         data: &placement::Decided,
         dirty: &mut Dirty,
     ) {
-        let (Some(session), placement::Level::Enforce) = (event.session, data.level) else {
+        let (Some(agent), Some(session), placement::Level::Enforce) =
+            (event.agent, event.session, data.level)
+        else {
             return;
         };
         let Ok(placement) = data.placement.placement() else {
@@ -1217,10 +1241,13 @@ impl Tree {
             .entry(placement.workspace())
             .or_default()
             .insert(session);
-        self.placed
-            .entry(session)
-            .or_default()
-            .insert(said, placement);
+        self.placed.entry(session).or_default().insert(
+            said,
+            Placed {
+                decided_for: Some(agent),
+                placement,
+            },
+        );
         dirty.records.insert(session);
     }
 
@@ -1976,7 +2003,10 @@ impl Tree {
     }
 
     /// The placements of a session, as [`Tree::placements`] gives them, for a session that is a
-    /// first generation or not.
+    /// first generation or not: a decision for another agent than the one that the start names is
+    /// left out. The agent of the start counts, and not the one that the session stands under once
+    /// a lineage joined it, as the contract of the kind says it (`hive_core::event::placement`), so
+    /// what a join or a fold changes takes no decision away.
     fn placements_as(
         &self,
         session: SessionId,
@@ -1984,8 +2014,11 @@ impl Tree {
         first: bool,
     ) -> Vec<(Option<Said>, Placement)> {
         let mut placements = vec![(None, self.in_place(self.observed(session, start)))];
-        for (said, placement) in self.placed.get(&session).into_iter().flatten() {
-            let placement = self.filled(session, placement);
+        for (said, placed) in self.placed.get(&session).into_iter().flatten() {
+            if placed.decided_for.is_some_and(|agent| agent != start.agent) {
+                continue;
+            }
+            let placement = self.filled(session, &placed.placement);
             if first && placement.reason().is_some_and(Reason::keeps_any) {
                 continue;
             }
@@ -2353,7 +2386,7 @@ impl Projection for Tree {
     }
 
     fn version(&self) -> u32 {
-        2
+        3
     }
 
     fn reads(&self) -> Reads {
@@ -3249,6 +3282,111 @@ mod tests {
             Some(placed(&five.2)),
             "the record's placement is the last of its placements"
         );
+    }
+
+    /// The decision for a worker that the session of another agent hosts leaves the record of its
+    /// host as it was, in whatever order the events come and after a rebuild: over an observed
+    /// placement, over an enforced one, over that of a resume, before the start of the host, and
+    /// before the start of the worker, or with none. A session that a lineage joined to the agent
+    /// of another keeps the decision that names the agent of its start.
+    #[test]
+    fn the_decision_for_a_hosted_worker_never_sets_the_placement_of_its_host() {
+        let mut log = Log::new();
+        let model = |name: &str| on(Some(name), None, None);
+        let [observed, decided, joined, resumed] = [
+            (10, "observed"),
+            (20, "decided"),
+            (30, "joined"),
+            (40, "resumed"),
+        ]
+        .map(|(second, name)| log.by_hand(second, name));
+        for ids in [observed, decided, resumed] {
+            log.report(50, ids, Source::Hook, model("reported"));
+        }
+        let lineage = [(DerivedHow::Resumed, "decided")];
+        log.report(50, joined, Source::Hook, on(None, None, Some(&lineage)));
+        // The decision for the host stands before its start, as the decision of a launch does.
+        let own = log.chosen(None, None, "chosen");
+        log.decided(19, decided, own.clone(), Level::Enforce);
+        let later = log.chosen(None, None, "chosen-later");
+        log.decided(29, joined, later.clone(), Level::Enforce);
+        let kept = log.observed(Some("kept"), None);
+        log.resumed(60, resumed, Some(kept.clone()));
+        for host in [observed, decided, joined, resumed] {
+            let worker = |name: &str| {
+                AgentId::worker(host.2, &ExternalId::from_reported(name).expect("an id"))
+            };
+            let (known, unknown) = (worker("known"), worker("unknown"));
+            for (second, agent) in [(5, known), (70, known), (71, unknown)] {
+                let chosen = log.chosen(Some(AccountSource::Parent {}), None, "of-the-worker");
+                log.decided(second, (host.0, agent, host.2), chosen, Level::Enforce);
+            }
+            let tree = (host.0, known);
+            log.agent(65, tree, Some(host.1), "explore", Hosting::InSession);
+        }
+        check_order_of_arrival(store, Tree::default, Tree::clone, &log.texts);
+
+        let mut follower = Follower::new();
+        follower.take(&log.texts);
+        let tree = &follower.tree;
+        assert_eq!(
+            tree.continues(joined.2),
+            Some(decided.2),
+            "the lineage joins the session to the agent of another"
+        );
+        let expected = [
+            (observed, log.observed(Some("reported"), None)),
+            (decided, own.placement().expect("a placement")),
+            (joined, later.placement().expect("a placement")),
+            (resumed, kept),
+        ];
+        for (ids, placement) in expected {
+            let record = tree
+                .sessions(ids.1)
+                .into_iter()
+                .find(|session| session.id == ids.2)
+                .expect("the host has a record");
+            assert_eq!(
+                record.placement, placement,
+                "the record of a host that hosts a decided worker: Tree::placements_as in {ORDER}"
+            );
+            assert_eq!(
+                tree.placements(ids.2).last().map(|(_, last)| last),
+                Some(&placement),
+                "the last placement that the host ran with"
+            );
+        }
+    }
+
+    /// Of two starts of a session the earlier stands, and with it the agent that a decision is held
+    /// against: the decision for the agent of the later start sets nothing once the earlier came.
+    #[test]
+    fn a_decision_is_held_against_the_agent_of_the_start_that_stands() {
+        let mut log = Log::new();
+        let (run, one, other) = (run_id(1), agent_id(1), agent_id(2));
+        let session = session_id(1);
+        log.run(0, run, "one");
+        for (agent, name) in [(one, "one"), (other, "other")] {
+            log.agent(0, (run, agent), None, name, Hosting::OwnSession);
+        }
+        let [of_one, of_other] = ["of-one", "of-other"].map(|model| log.chosen(None, None, model));
+        log.decided(1, (run, one, session), of_one.clone(), Level::Enforce);
+        log.decided(2, (run, other, session), of_other.clone(), Level::Enforce);
+        log.session(9, (run, other), session);
+        let mut follower = Follower::new();
+        follower.take(&log.texts);
+        let shown = |tree: &Tree, agent: AgentId| {
+            let sessions = tree.sessions(agent);
+            let placements = sessions.iter().map(|session| session.placement.clone());
+            placements.collect::<Vec<_>>()
+        };
+        let placed = |chosen: &Chosen| vec![chosen.placement().expect("a placement")];
+        assert_eq!(shown(&follower.tree, other), placed(&of_other));
+        log.session(8, (run, one), session);
+        follower.take(&log.texts[log.texts.len() - 1..]);
+        assert_eq!(shown(&follower.tree, one), placed(&of_one));
+        assert_eq!(shown(&follower.tree, other), []);
+        check_order_of_arrival(store, Tree::default, Tree::clone, &log.texts);
     }
 
     /// A chosen placement that shares the account of its parent's session, or keeps the account of
@@ -4634,7 +4772,7 @@ mod tests {
 
     /// What the maps that the tree keeps as the events come hold, read by a scan of what they
     /// replace: the runs and the agents that each absorbed, and the sessions that name each
-    /// workspace by their starts that stand and by the placements set for them.
+    /// workspace by their starts that stand and by the placements set in them.
     #[expect(
         clippy::type_complexity,
         reason = "the three maps of the tree, each named where it is read"
@@ -4662,9 +4800,9 @@ mod tests {
                 .insert(*session);
         }
         for (session, placed) in &tree.placed {
-            for placement in placed.values() {
+            for placed in placed.values() {
                 named
-                    .entry(placement.workspace())
+                    .entry(placed.placement.workspace())
                     .or_default()
                     .insert(*session);
             }

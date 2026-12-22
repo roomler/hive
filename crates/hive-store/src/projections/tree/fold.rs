@@ -976,13 +976,13 @@ impl Tree {
                 }
             }
         }
-        for placement in self
+        for placed in self
             .placed
             .remove(&session)
             .into_iter()
             .flat_map(|p| p.into_values())
         {
-            drop_from(&mut self.named_at, placement.workspace(), &session);
+            drop_from(&mut self.named_at, placed.placement.workspace(), &session);
         }
         for sort in [Sort::Known, Sort::Lost] {
             self.session_ends.remove(&(session, sort));

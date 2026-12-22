@@ -217,7 +217,7 @@ What is judged is the cost per **completed** task. A cheap attempt that fails an
 | **advise** | shows the placement to the person or the coordinator, who applies it | nothing more |
 | **enforce** | sets the model and effort at launch, generates each worker's definition with its tier, and rewrites a native spawn through an [interceptor](interceptor.md) | an adapter with launch or blocking hooks |
 
-A session's record holds the chosen placement where the level is enforce, and else what its start and the reports on it observed. A resumed session that names a placement replaces it. A decision at shadow or advise never enters the record.
+A session's record holds the chosen placement where the level is enforce, and else what its start and the reports on it observed. A resumed session that names a placement replaces it. A decision at shadow or advise never enters the record, and neither does the decision for a worker that the session of another agent hosts: it is for the worker alone, and the record of its host stays as it was.
 
 Shadow mode comes first on purpose. It shows whether the rules are right before they change anything.
 
