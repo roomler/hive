@@ -64,7 +64,12 @@ fn version_of(folder: &Path) -> String {
     recording["version"].as_str().unwrap().to_owned()
 }
 
-/// The recording of this name, under its release.
+/// The folders of the releases recorded as one folder for each run, which hold the same scenarios
+/// under the same names.
+const OF_RUNS: [&str; 2] = ["release-2.1.347", "release-2.1.354"];
+
+/// The recording of this name: a run by the folder of its release and its own, as
+/// `release-2.1.347/h3-fork`.
 fn named(name: &str) -> PathBuf {
     recordings()
         .into_iter()
@@ -165,6 +170,164 @@ fn every_line_of_the_recordings_has_a_shape_that_the_probe_knows() {
         assert_eq!(census.skipped_millionths(), 0, "{census:?}");
         assert_eq!(census.lines, census.read + census.passed);
     }
+}
+
+/// The three kinds of line that release 2.1.354 adds are passed over, since what they say of a
+/// session stands on another line of the same transcript: the call, its tool and its input on the
+/// line of the call, the words of the refusal on the line of its result, and the file on the line
+/// of the call that wrote it. The keys of each kind are held whole, with those that say what no
+/// other line says: the time at which a call started or was declined, that of the person's answer,
+/// and the copy of a file that the harness keeps. A line that says more has a key that is not
+/// listed here, and fails.
+#[test]
+fn the_lines_that_2_1_354_adds_repeat_what_other_lines_say() {
+    const STARTED: &[&str] = &[
+        "input",
+        "lastRowUuid",
+        "name",
+        "promptUuid",
+        "sessionId",
+        "timestamp",
+        "toolUseId",
+        "type",
+    ];
+    const DECLINED: &[&str] = &["call", "sessionId", "type"];
+    const DECLINED_CALL: &[&str] = &[
+        "at",
+        "fromHost",
+        "id",
+        "input",
+        "madeElsewhere",
+        "markers",
+        "message",
+        "name",
+    ];
+    // Of a refusal that the person answered with a prompt, the line is written a second time.
+    const ANSWERED_CALL: &[&str] = &[
+        "at",
+        "fromHost",
+        "id",
+        "input",
+        "madeElsewhere",
+        "markers",
+        "message",
+        "name",
+        "personPostedAtMs",
+        "personSentAt",
+        "personWroteAt",
+    ];
+    const DELTA: &[&str] = &[
+        "backup",
+        "messageId",
+        "snapshotMessageId",
+        "timestamp",
+        "trackingPath",
+        "type",
+    ];
+    const BACKUP: &[&str] = &["backupFileName", "backupTime", "realParentDir", "version"];
+    fn keys(value: &Value) -> Vec<&str> {
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+    for path in recorded() {
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let blocks = |kind: &'static str| {
+            lines
+                .iter()
+                .filter_map(|line| Some((line, line["message"]["content"].as_array()?)))
+                .flat_map(|(line, blocks)| blocks.iter().map(move |block| (line, block)))
+                .filter(move |(line, block)| {
+                    matches!(line["type"].as_str(), Some("assistant" | "user"))
+                        && block["type"] == kind
+                })
+        };
+        for (at, line) in lines.iter().enumerate() {
+            let place = format!("line {} of {}", at + 1, path.display());
+            // The line of the call holds the call that this line names, with its tool and input.
+            let holds_the_call = |id: &Value, name: &Value, input: &Value| {
+                let (_, call) = blocks("tool_use")
+                    .find(|(_, call)| call["id"] == *id)
+                    .unwrap_or_else(|| panic!("{place}: no line holds the call"));
+                assert_eq!((&call["name"], &call["input"]), (name, input), "{place}");
+            };
+            match line["type"].as_str().unwrap_or_default() {
+                "call-started" => {
+                    assert_eq!(keys(line), STARTED, "{place}");
+                    holds_the_call(&line["toolUseId"], &line["name"], &line["input"]);
+                    for named in ["promptUuid", "lastRowUuid"] {
+                        assert!(
+                            lines.iter().any(|one| one["uuid"] == line[named]),
+                            "{place}: {named} names no line"
+                        );
+                    }
+                    *seen.entry("call-started").or_default() += 1;
+                }
+                "declined-call" => {
+                    let call = &line["call"];
+                    assert_eq!(keys(line), DECLINED, "{place}");
+                    let answered = call.get("personWroteAt").is_some();
+                    let whole = if answered {
+                        ANSWERED_CALL
+                    } else {
+                        DECLINED_CALL
+                    };
+                    assert_eq!(keys(call), whole, "{place}");
+                    holds_the_call(&call["id"], &call["name"], &call["input"]);
+                    let (_, result) = blocks("tool_result")
+                        .find(|(_, result)| result["tool_use_id"] == call["id"])
+                        .unwrap_or_else(|| panic!("{place}: no line holds the result"));
+                    assert_eq!(result["is_error"], true, "{place}");
+                    assert_eq!(result["content"], call["message"], "{place}");
+                    // Words of the harness that no recorded line set.
+                    assert_eq!(call["fromHost"], false, "{place}");
+                    assert_eq!(call["madeElsewhere"], false, "{place}");
+                    assert_eq!(call["markers"], Value::Array(Vec::new()), "{place}");
+                    *seen.entry("declined-call").or_default() += 1;
+                }
+                "file-history-delta" => {
+                    assert_eq!(keys(line), DELTA, "{place}");
+                    assert_eq!(keys(&line["backup"]), BACKUP, "{place}");
+                    let writes = blocks("tool_use").any(|(of, call)| {
+                        of["uuid"] == line["messageId"]
+                            && call["input"]["file_path"]
+                                .as_str()
+                                .zip(line["trackingPath"].as_str())
+                                .is_some_and(|(file, tracked)| file.ends_with(tracked))
+                    });
+                    assert!(writes, "{place}: no call writes the file");
+                    assert!(
+                        lines.iter().any(|one| {
+                            one["type"] == "file-history-snapshot"
+                                && one["messageId"] == line["snapshotMessageId"]
+                        }),
+                        "{place}: no snapshot has the id"
+                    );
+                    *seen.entry("file-history-delta").or_default() += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(
+        seen,
+        BTreeMap::from([
+            ("call-started", 14),
+            ("declined-call", 4),
+            ("file-history-delta", 1),
+        ]),
+        "the recorded lines of the three kinds"
+    );
 }
 
 /// Whether the test may write the expected events of a recording where they are missing: with
@@ -351,28 +514,32 @@ fn lineages(observed: &Observed) -> Vec<Option<Vec<session::Derivation>>> {
 }
 
 #[test]
-fn a_fork_of_2_1_347_writes_no_copied_request_and_names_the_session_it_came_from() {
-    let (origin, _) = kinds_of("h2-resume");
-    let (fork, kinds) = kinds_of("h3-fork");
-    // The fork's file holds three requests of the origin, copied, and one of its own.
-    assert_eq!(kinds["model_request.completed"], 1, "{kinds:?}");
-    assert!(!kinds.contains_key("permission.decided"), "{kinds:?}");
-    let requests = |observed: &Observed| -> Vec<ExternalId> {
-        observed
-            .events
-            .iter()
-            .filter_map(|event| match &event.data {
-                Data::ModelRequestCompleted(completed) => completed.harness_id.clone(),
-                _ => None,
-            })
-            .collect()
-    };
-    let (mine, theirs) = (requests(&fork), requests(&origin));
-    assert!(
-        mine.iter().all(|request| !theirs.contains(request)),
-        "{mine:?} {theirs:?}"
-    );
-    let first = lines(&std::fs::read(named("h2-resume").join("transcript.jsonl")).unwrap())
+fn a_fork_writes_no_copied_request_and_names_the_session_it_came_from() {
+    for release in OF_RUNS {
+        let (origin, _) = kinds_of(&format!("{release}/h2-resume"));
+        let (fork, kinds) = kinds_of(&format!("{release}/h3-fork"));
+        // The fork's file holds three requests of the origin, copied, and one of its own.
+        assert_eq!(kinds["model_request.completed"], 1, "{kinds:?}");
+        assert!(!kinds.contains_key("permission.decided"), "{kinds:?}");
+        let requests = |observed: &Observed| -> Vec<ExternalId> {
+            observed
+                .events
+                .iter()
+                .filter_map(|event| match &event.data {
+                    Data::ModelRequestCompleted(completed) => completed.harness_id.clone(),
+                    _ => None,
+                })
+                .collect()
+        };
+        let (mine, theirs) = (requests(&fork), requests(&origin));
+        assert!(
+            mine.iter().all(|request| !theirs.contains(request)),
+            "{mine:?} {theirs:?}"
+        );
+        let first = lines(
+            &std::fs::read(named(&format!("{release}/h2-resume")).join("transcript.jsonl"))
+                .unwrap(),
+        )
         .iter()
         .find_map(|line| {
             serde_json::from_slice::<Value>(line).unwrap()["sessionId"]
@@ -380,15 +547,16 @@ fn a_fork_of_2_1_347_writes_no_copied_request_and_names_the_session_it_came_from
                 .map(str::to_owned)
         })
         .unwrap();
-    assert_eq!(
-        lineages(&fork),
-        [Some(vec![session::Derivation {
-            how: session::DerivedHow::Forked,
-            session: ExternalId::from_reported(&first).unwrap(),
-        }])]
-    );
-    // A resume under the session's own id names no lineage.
-    assert!(lineages(&origin).is_empty());
+        assert_eq!(
+            lineages(&fork),
+            [Some(vec![session::Derivation {
+                how: session::DerivedHow::Forked,
+                session: ExternalId::from_reported(&first).unwrap(),
+            }])]
+        );
+        // A resume under the session's own id names no lineage.
+        assert!(lineages(&origin).is_empty());
+    }
 }
 
 /// The time of the first line of a recording that the session wrote itself and that states one:
@@ -411,32 +579,34 @@ fn own_first_time(name: &str) -> Timestamp {
 /// it is set before its start.
 #[test]
 fn a_fork_starts_at_its_own_first_line_and_sets_no_mode_before_it() {
-    let (fork, _) = kinds_of("h3-fork");
-    let own = own_first_time("h3-fork");
-    let at_of = |kind: &str| -> Vec<Timestamp> {
-        fork.events
+    for release in OF_RUNS {
+        let (fork, _) = kinds_of(&format!("{release}/h3-fork"));
+        let own = own_first_time(&format!("{release}/h3-fork"));
+        let at_of = |kind: &str| -> Vec<Timestamp> {
+            fork.events
+                .iter()
+                .filter(|event| event.data.name() == kind)
+                .map(|event| event.at)
+                .collect()
+        };
+        assert_eq!(at_of("session.started"), [own]);
+        assert_eq!(
+            at_of("session.reported"),
+            [own],
+            "the lineage, on the start"
+        );
+        let modes = at_of("permission.mode_set");
+        assert!(!modes.is_empty());
+        assert!(modes.iter().all(|at| *at >= own), "{modes:?} before {own}");
+        // A session that copied nothing starts at its first line that states a time too.
+        let (origin, _) = kinds_of(&format!("{release}/h2-resume"));
+        let started = origin
+            .events
             .iter()
-            .filter(|event| event.data.name() == kind)
-            .map(|event| event.at)
-            .collect()
-    };
-    assert_eq!(at_of("session.started"), [own]);
-    assert_eq!(
-        at_of("session.reported"),
-        [own],
-        "the lineage, on the start"
-    );
-    let modes = at_of("permission.mode_set");
-    assert!(!modes.is_empty());
-    assert!(modes.iter().all(|at| *at >= own), "{modes:?} before {own}");
-    // A session that copied nothing starts at its first line that states a time too.
-    let (origin, _) = kinds_of("h2-resume");
-    let started = origin
-        .events
-        .iter()
-        .find(|event| event.data.name() == "session.started")
-        .unwrap();
-    assert_eq!(started.at, own_first_time("h2-resume"));
+            .find(|event| event.data.name() == "session.started")
+            .unwrap();
+        assert_eq!(started.at, own_first_time(&format!("{release}/h2-resume")));
+    }
 }
 
 /// Hive holds the start of every session, as it does once the hooks of a session wrote it.
@@ -460,24 +630,27 @@ impl Known for Started {
 /// written where another source wrote the start as well, as the hooks do for a session that runs.
 #[test]
 fn a_fork_names_its_origin_whoever_wrote_its_start() {
-    let transcript = std::fs::read(named("h3-fork").join("transcript.jsonl")).unwrap();
-    let clock = SimulatedClock::new(start());
-    let entropy = SeededEntropy::new(7);
-    let source = Source::TranscriptImport;
-    let cx = Cx::new(node(), &clock, &entropy, &Started);
-    let live = ClaudeCode::observing()
-        .observe(Input::new(&source, &transcript), &cx)
-        .unwrap();
-    let (imported, _) = kinds_of("h3-fork");
-    assert!(
-        !live
-            .events
-            .iter()
-            .any(|event| event.data.name() == "session.started"),
-        "the start is the other source's"
-    );
-    assert_eq!(lineages(&live), lineages(&imported));
-    assert_eq!(lineages(&live).len(), 1);
+    for release in OF_RUNS {
+        let transcript =
+            std::fs::read(named(&format!("{release}/h3-fork")).join("transcript.jsonl")).unwrap();
+        let clock = SimulatedClock::new(start());
+        let entropy = SeededEntropy::new(7);
+        let source = Source::TranscriptImport;
+        let cx = Cx::new(node(), &clock, &entropy, &Started);
+        let live = ClaudeCode::observing()
+            .observe(Input::new(&source, &transcript), &cx)
+            .unwrap();
+        let (imported, _) = kinds_of(&format!("{release}/h3-fork"));
+        assert!(
+            !live
+                .events
+                .iter()
+                .any(|event| event.data.name() == "session.started"),
+            "the start is the other source's"
+        );
+        assert_eq!(lineages(&live), lineages(&imported));
+        assert_eq!(lineages(&live).len(), 1);
+    }
 }
 
 /// D28, proof H2-6 of the review. A count of a usage that is null, as the API documents a count
@@ -506,75 +679,81 @@ fn a_null_count_of_the_cache_is_the_absent_one() {
 
 #[test]
 fn a_clear_starts_its_session_afresh_and_a_compaction_names_none() {
-    let (sitting, kinds) = kinds_of("i1-sitting");
-    assert!(
-        lineages(&sitting).is_empty(),
-        "a compaction names the session itself"
-    );
-    assert!(kinds["permission.mode_set"] >= 2, "{kinds:?}");
-    let (clear, _) = kinds_of("i1-sitting-clear");
-    let before = sitting
-        .events
-        .iter()
-        .find_map(|event| match &event.data {
-            Data::SessionStarted(started) => started.harness_id.clone(),
-            _ => None,
-        })
-        .unwrap();
-    // The line of the clear names the session before it, by the clear and by its compaction.
-    let derivation =
-        lines(&std::fs::read(named("i1-sitting-clear").join("transcript.jsonl")).unwrap())
+    for release in OF_RUNS {
+        let (sitting, kinds) = kinds_of(&format!("{release}/i1-sitting"));
+        assert!(
+            lineages(&sitting).is_empty(),
+            "a compaction names the session itself"
+        );
+        assert!(kinds["permission.mode_set"] >= 2, "{kinds:?}");
+        let (clear, _) = kinds_of(&format!("{release}/i1-sitting-clear"));
+        let before = sitting
+            .events
             .iter()
-            .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-            .find(|line| line["type"] == "derived-from")
+            .find_map(|event| match &event.data {
+                Data::SessionStarted(started) => started.harness_id.clone(),
+                _ => None,
+            })
             .unwrap();
-    assert!(
-        derivation["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|origin| origin["via"] == "clear" && origin["id"] == before.as_str()),
-        "{derivation}"
-    );
-    // A clear starts the session afresh: its start is reported with no earlier session, as the
-    // hooks report it, and the session that the clear left is not named.
-    assert_eq!(lineages(&clear), [Some(Vec::new())]);
+        // The line of the clear names the session before it, by the clear and by its compaction.
+        let derivation = lines(
+            &std::fs::read(named(&format!("{release}/i1-sitting-clear")).join("transcript.jsonl"))
+                .unwrap(),
+        )
+        .iter()
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .find(|line| line["type"] == "derived-from")
+        .unwrap();
+        assert!(
+            derivation["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|origin| origin["via"] == "clear" && origin["id"] == before.as_str()),
+            "{derivation}"
+        );
+        // A clear starts the session afresh: its start is reported with no earlier session, as the
+        // hooks report it, and the session that the clear left is not named.
+        assert_eq!(lineages(&clear), [Some(Vec::new())]);
+    }
 }
 
 #[test]
-fn the_file_of_a_worker_of_2_1_347_names_the_worker_and_starts_nothing() {
-    let (worker, kinds) = kinds_of("i1-sitting-worker");
-    assert!(kinds["model_request.completed"] >= 1, "{kinds:?}");
-    for kind in [
-        "session.started",
-        "turn.started",
-        "permission.mode_set",
-        "session.reported",
-    ] {
-        assert!(!kinds.contains_key(kind), "{kind}: {kinds:?}");
-    }
-    let (sitting, _) = kinds_of("i1-sitting");
-    let main = sitting.events[0].agent;
-    assert!(
-        worker
+fn the_file_of_a_worker_names_the_worker_and_starts_nothing() {
+    for release in OF_RUNS {
+        let (worker, kinds) = kinds_of(&format!("{release}/i1-sitting-worker"));
+        assert!(kinds["model_request.completed"] >= 1, "{kinds:?}");
+        for kind in [
+            "session.started",
+            "turn.started",
+            "permission.mode_set",
+            "session.reported",
+        ] {
+            assert!(!kinds.contains_key(kind), "{kind}: {kinds:?}");
+        }
+        let (sitting, _) = kinds_of(&format!("{release}/i1-sitting"));
+        let main = sitting.events[0].agent;
+        assert!(
+            worker
+                .events
+                .iter()
+                .all(|event| event.agent != main && event.agent.is_some())
+        );
+        let session = sitting.events[0].session;
+        assert!(worker.events.iter().all(|event| event.session == session));
+        // The worker's own file names no type of the worker and starts it not: the file of its
+        // session starts it, as the agent of the lines of the worker's file, under the session's agent.
+        assert!(!kinds.contains_key("agent.started"), "{kinds:?}");
+        let started: Vec<_> = sitting
             .events
             .iter()
-            .all(|event| event.agent != main && event.agent.is_some())
-    );
-    let session = sitting.events[0].session;
-    assert!(worker.events.iter().all(|event| event.session == session));
-    // The worker's own file names no type of the worker and starts it not: the file of its
-    // session starts it, as the agent of the lines of the worker's file, under the session's agent.
-    assert!(!kinds.contains_key("agent.started"), "{kinds:?}");
-    let started: Vec<_> = sitting
-        .events
-        .iter()
-        .filter_map(|event| match &event.data {
-            Data::AgentStarted(started) => Some((event.agent, started.parent)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(started, [(worker.events[0].agent, main)]);
+            .filter_map(|event| match &event.data {
+                Data::AgentStarted(started) => Some((event.agent, started.parent)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started, [(worker.events[0].agent, main)]);
+    }
 }
 
 #[test]

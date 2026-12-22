@@ -330,9 +330,10 @@ mod tests {
     /// What the reader gives for each list of the fixtures, by its path under
     /// `fixtures/background/`. The lists of a release are the scrubbed output of `claude agents
     /// --json` and of `claude agents --json --all`, taken in each state of two sessions started in
-    /// the background. The scrubber of the test kit keeps no word of a harness that holds a space,
-    /// so the lists taken while blocked hold an invented word for `permission prompt`, and the
-    /// list made by hand from the harness's words holds the phrase.
+    /// the background. The lists of 2.1.347 were scrubbed before the scrubber of the test kit could
+    /// keep a phrase of a harness, so those taken while blocked hold an invented word for
+    /// `permission prompt`; those of 2.1.354 hold the phrase, as does the list made by hand from the
+    /// harness's words.
     const READ: &[(&str, &str)] = &[
         (
             "by-hand/blocked-all",
@@ -387,6 +388,61 @@ mod tests {
             "release-2.1.347/b2-background-done-stopped-all",
             "session=000000a0-00aa-0aa0-aaa0-0000aa0abbe8 background=true started=true state=Some(Stopped) pid=false status=None waiting_for=None\n\
              session=0aa0aaa0-0aa0-00a0-a0aa-0a0aaaaa1cc9 background=true started=true state=Some(Done) pid=false status=None waiting_for=None\n\
+             unread=0\n",
+        ),
+        ("release-2.1.354/b1-background-before", "unread=0\n"),
+        (
+            "release-2.1.354/b1-background-blocked",
+            "session=aaa00a0a-a000-0000-0000-00aaa00a0851 background=true started=true state=Some(Blocked) pid=true status=Some(Waiting) waiting_for=Some(Permission)\n\
+             unread=0\n",
+        ),
+        (
+            "release-2.1.354/b1-background-blocked-all",
+            "session=aaa00a0a-a000-0000-0000-00aaa00a0851 background=true started=true state=Some(Blocked) pid=true status=Some(Waiting) waiting_for=Some(Permission)\n\
+             unread=0\n",
+        ),
+        (
+            "release-2.1.354/b1-background-stopped",
+            "session=0000000a-0000-0a0a-a0aa-aa00aaa0cd0a background=true started=true state=Some(Done) pid=true status=Some(Idle) waiting_for=None\n\
+             unread=0\n",
+        ),
+        (
+            "release-2.1.354/b1-background-stopped-all",
+            "session=aaa00a0a-a000-0000-0000-00aaa00a0851 background=true started=true state=Some(Stopped) pid=false status=None waiting_for=None\n\
+             session=0000000a-0000-0a0a-a0aa-aa00aaa0cd0a background=true started=true state=Some(Done) pid=true status=Some(Idle) waiting_for=None\n\
+             unread=0\n",
+        ),
+        (
+            "release-2.1.354/b1-background-working",
+            "session=aaa00a0a-a000-0000-0000-00aaa00a0851 background=true started=true state=Some(Working) pid=true status=Some(Busy) waiting_for=None\n\
+             unread=0\n",
+        ),
+        (
+            "release-2.1.354/b1-background-working-all",
+            "session=aaa00a0a-a000-0000-0000-00aaa00a0851 background=true started=true state=Some(Working) pid=true status=Some(Busy) waiting_for=None\n\
+             unread=0\n",
+        ),
+        (
+            "release-2.1.354/b2-background-done-after-rm-all",
+            "unread=0\n",
+        ),
+        (
+            "release-2.1.354/b2-background-done-done",
+            "session=aaa00a0a-a000-0000-0000-00aaa00a0851 background=true started=true state=Some(Blocked) pid=true status=Some(Waiting) waiting_for=Some(Permission)\n\
+             session=0000000a-0000-0a0a-a0aa-aa00aaa0cd0a background=true started=true state=Some(Done) pid=true status=Some(Idle) waiting_for=None\n\
+             unread=0\n",
+        ),
+        (
+            "release-2.1.354/b2-background-done-done-all",
+            "session=aaa00a0a-a000-0000-0000-00aaa00a0851 background=true started=true state=Some(Blocked) pid=true status=Some(Waiting) waiting_for=Some(Permission)\n\
+             session=0000000a-0000-0a0a-a0aa-aa00aaa0cd0a background=true started=true state=Some(Done) pid=true status=Some(Idle) waiting_for=None\n\
+             unread=0\n",
+        ),
+        ("release-2.1.354/b2-background-done-stopped", "unread=0\n"),
+        (
+            "release-2.1.354/b2-background-done-stopped-all",
+            "session=aaa00a0a-a000-0000-0000-00aaa00a0851 background=true started=true state=Some(Stopped) pid=false status=None waiting_for=None\n\
+             session=0000000a-0000-0a0a-a0aa-aa00aaa0cd0a background=true started=true state=Some(Done) pid=false status=None waiting_for=None\n\
              unread=0\n",
         ),
     ];
@@ -460,24 +516,36 @@ mod tests {
     }
 
     /// The list without `--all` leaves a session that the person stopped, and holds a session
-    /// that works, waits or is done.
+    /// that works, waits or is done. The recording of 2.1.354 started its second session before it
+    /// stopped the first.
     #[test]
     fn a_session_stopped_leaves_the_list_and_one_that_waits_is_held() {
         let lists: std::collections::BTreeMap<String, Listing> = recorded()
             .into_iter()
             .map(|(named, path)| (named, read(&std::fs::read(path).unwrap()).unwrap()))
             .collect();
-        let first = id("000000a0-00aa-0aa0-aaa0-0000aa0abbe8");
-        let second = id("0aa0aaa0-0aa0-00a0-a0aa-0a0aaaaa1cc9");
-        for (named, session, held) in [
-            ("b1-background-working", &first, true),
-            ("b1-background-blocked", &first, true),
-            ("b1-background-stopped", &first, false),
-            ("b2-background-done-done", &second, true),
-            ("b2-background-done-stopped", &second, false),
+        for (release, first, second) in [
+            (
+                "release-2.1.347",
+                id("000000a0-00aa-0aa0-aaa0-0000aa0abbe8"),
+                id("0aa0aaa0-0aa0-00a0-a0aa-0a0aaaaa1cc9"),
+            ),
+            (
+                "release-2.1.354",
+                id("aaa00a0a-a000-0000-0000-00aaa00a0851"),
+                id("0000000a-0000-0a0a-a0aa-aa00aaa0cd0a"),
+            ),
         ] {
-            let listing = &lists[&format!("release-2.1.347/{named}")];
-            assert_eq!(listing.holds(session), held, "{named}");
+            for (named, session, held) in [
+                ("b1-background-working", &first, true),
+                ("b1-background-blocked", &first, true),
+                ("b1-background-stopped", &first, false),
+                ("b2-background-done-done", &second, true),
+                ("b2-background-done-stopped", &second, false),
+            ] {
+                let listing = &lists[&format!("{release}/{named}")];
+                assert_eq!(listing.holds(session), held, "{release}/{named}");
+            }
         }
         let by_hand = &lists["by-hand/blocked-all"];
         assert_eq!(
