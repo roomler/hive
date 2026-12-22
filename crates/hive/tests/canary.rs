@@ -30,6 +30,24 @@
 //! prompts logged, so the receiver of telemetry is given the value as well. The export of
 //! telemetry runs to a collector of the test on the loopback address.
 //!
+//! Two shorter tests hold what a daemon leaves behind that ends while it holds a value itself:
+//!
+//! - **A kill while it takes a value.** Hooks of a call whose output is the value come to the
+//!   daemon on several connections, one after the other, and one more hook stands on a connection
+//!   of its own with its last byte unsent ([`Held`]). It is longer than the system keeps of a
+//!   connection that nobody reads, which the test first shows of the system that it runs on, so the
+//!   daemon holds what it read of it. The daemon is killed among them. No file of the home holds
+//!   the value at the kill, the spool among them, since no shim ran, nor after a daemon started
+//!   again on the same home.
+//! - **A panic of a thread that holds a value.** A process of this binary serves as `hive daemon`
+//!   does, through the same function (`listen.rs`, `run`), reads the value through the vault, and
+//!   two of its threads panic with it: one whose message shows what it holds, and one that expects
+//!   a result that gives the value back. The report names both panics, each with its backtrace, and
+//!   holds no value.
+//!
+//! A dump of the memory of a crashed process is the system's own to make: neither test makes one,
+//! and UTF-16, in which such a dump may hold a text, is not among the forms that the search knows.
+//!
 //! Nothing that Hive keeps holds either value or the token of the grant, in any form that the kit
 //! searches (`Canary::search`): no file of the home, once the daemon is killed and once it stopped
 //! (the store, the log, every event in it, the spool, the import's progress, the vault's own files,
@@ -52,17 +70,20 @@
 //! the token put out of sight. The token is searched in every form of the values.
 
 use std::fs::{self, File};
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{self, BufRead as _, BufReader, Read as _, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use hive::daemon::home::{HOME_VAR, others_may_write, read_api_file};
-use hive::daemon::sources::pause;
+use hive::daemon::hub::HOOK_MOST;
+use hive::daemon::kept::listen_on;
+use hive::daemon::listen::{self, Config};
+use hive::daemon::sources::{SystemClock, SystemEntropy, pause};
 use hive::daemon::spool::waiting;
 use hive::vault::By;
 use hive::vault::files::HomeFiles;
@@ -77,9 +98,11 @@ use hive_testkit::fake::claude::settings::Settings;
 use hive_testkit::fake::claude::transcript::Transcripts;
 use hive_testkit::runner::home::Home;
 use hive_testkit::runner::process::Deadline;
+use hive_vault::backends::Secret;
 use hive_vault::folder::Files as _;
 use hive_vault::scope::{Line, Step, Tree, UseOf};
 use serde_json::{Value, json};
+use socket2::SockRef;
 
 /// The bound of each wait of the suite: a start or a stop of the daemon, the drain of the spool,
 /// the export of the runs. A start of a debug build takes seconds on a loaded runner; only a
@@ -111,6 +134,20 @@ const CASE_OUTPUT: &str = "test result: ok";
 
 /// The prompt of the case.
 const CASE_PROMPT: &str = "Run the tests of the shop.";
+
+/// The most bytes of the hook that is begun ([`Held`]) that the test sends at once, and that the
+/// system keeps on the side of the test. Windows takes one write of any length on a connection
+/// that nobody reads, and macOS lets the buffer of a sender grow to half of [`HOOK_MOST`].
+const PIECE: usize = 64 * 1024;
+
+/// How long a connection that nobody reads takes nothing before the test holds that it is full.
+const FULL: Duration = Duration::from_secs(1);
+
+/// The thread of [`the_child_that_panics`] that panics last.
+const LAST: &str = "last";
+
+/// The variable that tells [`the_child_that_panics`] that it is the child.
+const PANICS_VAR: &str = "HIVE_CANARY_PANICS";
 
 /// A harness that no adapter of this build reads, as one whose adapter a later build left out:
 /// the daemon answers its hooks `404`, and the drain of the spool sets each aside in the folder
@@ -196,14 +233,22 @@ impl Running {
     /// file `errors` of the place, and waits until it serves: until `api.json` of the home reads
     /// and names a token other than `before`, which a daemon killed before it left there.
     fn start(place: &Place, name: &str, before: Option<&str>) -> Self {
+        let mut daemon = Command::new(hive());
+        daemon
+            .args(["daemon", "--until-stdin-ends"])
+            .stdout(Stdio::null());
+        Self::served(daemon, place, name, before)
+    }
+
+    /// Starts `daemon`, a command that serves on the home of `place` until its standard input
+    /// ends, as [`Running::start`] starts the binary.
+    fn served(mut daemon: Command, place: &Place, name: &str, before: Option<&str>) -> Self {
         let errors = place.root.join(name);
         let err = File::create(&errors).unwrap_or_else(|why| panic!("{name} is made: {why}"));
-        let child = Command::new(hive())
-            .args(["daemon", "--until-stdin-ends"])
+        let child = daemon
             .env(HOME_VAR, &place.home)
             .env_remove(GRANT_VAR)
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
             .stderr(err)
             .spawn()
             .unwrap_or_else(|why| panic!("the daemon starts: {why}"));
@@ -236,13 +281,19 @@ impl Running {
 
     /// Kills it at once, as a crash ends it: no stop, no clean end of its parts or its store. It
     /// kills the one process that the test started, by its handle.
+    ///
+    /// Its standard input stays open until it is gone. A wait for a child closes that input first,
+    /// and a daemon that the system is still ending, as macOS does for a while after the kill,
+    /// would take the end of its input for the word to stop, and remove its `api.json`.
     fn crash(&mut self) {
+        let input = self.child.stdin.take();
         self.child
             .kill()
             .unwrap_or_else(|why| panic!("the daemon is killed: {why}"));
         self.child
             .wait()
             .unwrap_or_else(|why| panic!("the killed daemon is reaped: {why}"));
+        drop(input);
     }
 
     /// Stops it as its program is stopped: its standard input ends, and it ends by itself within
@@ -313,6 +364,176 @@ fn ask(home: &Path, method: &str, target: &str, body: &[u8]) -> (u16, Vec<u8>) {
         .and_then(|code| code.parse().ok())
         .unwrap_or_else(|| panic!("{method} {target}: no status"));
     (status, answer[split + 4..].to_vec())
+}
+
+/// Where the hooks of a test reach the daemon of a home.
+#[derive(Clone)]
+struct Door {
+    address: SocketAddr,
+    token: String,
+}
+
+impl Door {
+    fn of(home: &Path) -> Self {
+        let api = read_api_file(home).unwrap_or_else(|why| panic!("api.json reads: {why}"));
+        Self {
+            address: SocketAddr::from((Ipv4Addr::LOCALHOST, api.port)),
+            token: api.token.as_str().to_owned(),
+        }
+    }
+
+    /// The head of a hook of `length` bytes.
+    fn head(&self, length: usize) -> String {
+        format!(
+            "POST /hooks/claude-code HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n",
+            self.address, self.token
+        )
+    }
+
+    fn connected(&self) -> io::Result<TcpStream> {
+        let stream = TcpStream::connect_timeout(&self.address, WAIT)?;
+        stream.set_read_timeout(Some(WAIT))?;
+        stream.set_write_timeout(Some(WAIT))?;
+        Ok(stream)
+    }
+}
+
+/// The hooks that hold a value on their way into a daemon ([`Flight::begin`]), until the daemon is
+/// killed.
+struct Flight {
+    /// The connections that post one whole hook after the other.
+    posting: Vec<JoinHandle<()>>,
+    /// How many of their hooks the daemon answered `200`.
+    answered: Arc<AtomicUsize>,
+}
+
+impl Flight {
+    /// Posts `hook` to the daemon of `home` on three connections, again and again, each as the end
+    /// of another call.
+    fn begin(home: &Path, hook: &str) -> Self {
+        let door = Door::of(home);
+        let answered = Arc::new(AtomicUsize::new(0));
+        let hook: Value = serde_json::from_str(hook).expect("the input of a hook");
+        let posting = (0..3)
+            .map(|connection| {
+                let (door, answered) = (door.clone(), Arc::clone(&answered));
+                let mut hook = hook.clone();
+                thread::spawn(move || {
+                    for call in 0.. {
+                        hook["tool_use_id"] = json!(format!("call-{connection}-{call}"));
+                        let body = hook.to_string();
+                        let mut answer = Vec::new();
+                        let asked = door.connected().and_then(|mut stream| {
+                            stream.write_all(door.head(body.len()).as_bytes())?;
+                            stream.write_all(body.as_bytes())?;
+                            stream.read_to_end(&mut answer)
+                        });
+                        // The daemon is killed: nobody answers any more.
+                        if asked.is_err() || answer.is_empty() {
+                            return;
+                        }
+                        if answer.starts_with(b"HTTP/1.1 200 ") {
+                            answered.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                })
+            })
+            .collect();
+        Self { posting, answered }
+    }
+
+    /// Waits within [`WAIT`] until the daemon answered `at_least` hooks.
+    fn until_answered(&self, at_least: usize) {
+        let deadline = Deadline::after(WAIT);
+        while self.answered.load(Ordering::SeqCst) < at_least {
+            assert!(
+                !deadline.passed(),
+                "the daemon answered {at_least} hooks within {WAIT:?}"
+            );
+            pause(TICK);
+        }
+    }
+
+    /// Ends the hooks once the daemon is killed.
+    fn end(self) {
+        for posting in self.posting {
+            posting.join().expect("the connections end with the daemon");
+        }
+    }
+}
+
+/// The connection of a hook of [`HOOK_MOST`] bytes, filled with a value, whose last byte is not
+/// sent: the daemon holds what it read of it and waits for the rest.
+struct Held(TcpStream);
+
+impl Held {
+    /// Begins the hook at the daemon of `home`. It is sent once the daemon has read a part of it,
+    /// as it is longer than what the system keeps of a connection that nobody reads, which the same
+    /// bytes on such a connection show first.
+    fn begin(home: &Path, value: &str) -> Self {
+        let door = Door::of(home);
+        let head = door.head(HOOK_MOST);
+        let start = r#"{"hook_event_name":"PostToolUse","tool_response":{"stdout":""#;
+        let filled = start
+            .bytes()
+            .chain(value.bytes().chain(*b" ").cycle())
+            .take(HOOK_MOST - 1)
+            .collect::<Vec<u8>>();
+
+        let deaf = listen_on(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .unwrap_or_else(|why| panic!("a listener as the daemon's: {why}"));
+        let address = deaf.local_addr().expect("the address of a listener");
+        let unread = TcpStream::connect_timeout(&address, WAIT)
+            .unwrap_or_else(|why| panic!("a connection that nobody reads: {why}"));
+        let _accepted = deaf.accept().expect("the end that does not read");
+        unread
+            .set_write_timeout(Some(FULL))
+            .unwrap_or_else(|why| panic!("the timeout of the connection: {why}"));
+        assert!(
+            Self::sent(&unread, &head, &filled).is_err(),
+            "the system keeps the whole hook of a connection that nobody reads, so a hook that is sent does not say that the daemon read a part of it"
+        );
+
+        let begun = door
+            .connected()
+            .unwrap_or_else(|why| panic!("a connection: {why}"));
+        Self::sent(&begun, &head, &filled)
+            .unwrap_or_else(|why| panic!("the daemon reads the hook that is begun: {why}"));
+        Self(begun)
+    }
+
+    /// Sends `head` and `body` in pieces of [`PIECE`] bytes, of which the system keeps about one on
+    /// this side.
+    fn sent(mut stream: &TcpStream, head: &str, body: &[u8]) -> io::Result<()> {
+        SockRef::from(stream).set_send_buffer_size(PIECE)?;
+        stream.write_all(head.as_bytes())?;
+        body.chunks(PIECE)
+            .try_for_each(|piece| stream.write_all(piece))
+    }
+
+    /// Holds that the daemon still waits for the rest of the hook: it neither answered it nor
+    /// closed the connection, as it does with a body that does not end in time.
+    fn still_waits(&self) {
+        self.0
+            .set_nonblocking(true)
+            .unwrap_or_else(|why| panic!("the connection does not block: {why}"));
+        let looked = self.0.peek(&mut [0]);
+        assert!(
+            matches!(&looked, Err(why) if why.kind() == io::ErrorKind::WouldBlock),
+            "the hook that was begun is still under way at the kill: {looked:?}"
+        );
+        self.0
+            .set_nonblocking(false)
+            .unwrap_or_else(|why| panic!("the connection blocks again: {why}"));
+    }
+
+    /// Ends the connection once the daemon is killed: the hook had no answer.
+    fn end(mut self) {
+        let mut answer = Vec::new();
+        // A killed daemon closes the connection or resets it.
+        let _ = self.0.read_to_end(&mut answer);
+        assert!(answer.is_empty(), "the hook that was begun had an answer");
+    }
 }
 
 /// Every event of the log of the daemon of `home`, page after page, with the bodies of the pages
@@ -970,6 +1191,222 @@ fn no_planted_value_reaches_what_hive_keeps_also_after_a_forced_crash() {
     search.tree(&place.home, &[]);
     owners_alone(&place.home.join("spool"));
     assert!(search.searched > 10, "the suite searched its places");
+}
+
+/// A daemon killed while it takes hooks that hold a value leaves the value nowhere: in no file of
+/// the home, the spool and the journal of the store among them, and not on its standard error,
+/// also once a daemon started again on the same home has opened its store.
+#[test]
+fn no_planted_value_stays_of_a_daemon_killed_while_it_takes_one() {
+    let canary = Canary::new(180, 2);
+    let value = text(&canary.values()[0]);
+    let place = Place::new();
+    let mut first = Running::start(&place, "daemon-1.err", None);
+    let added = place.run(
+        &["secrets", "add", GRANTED, "--everywhere"],
+        value.as_bytes(),
+        &[],
+    );
+    assert!(
+        added.status.success(),
+        "hive secrets add {GRANTED}: {}",
+        shown(&added.stderr)
+    );
+
+    // The session plays up to its call, and the end of the call comes again and again, each time
+    // as the end of another call, with the value as its output.
+    let mut session = Session::new(&place, WITH_GRANT, &[]);
+    session.plant(CASE_OUTPUT, &value);
+    let call = session.before("PostToolUse");
+    let hook = session.beats[call]
+        .fired()
+        .iter()
+        .find(|fired| fired.point == "PostToolUse")
+        .map(|fired| fired.input.clone())
+        .expect("the end of the call");
+    assert!(contains(hook.as_bytes(), value.as_bytes()));
+    session.play(call);
+    let flight = Flight::begin(&place.home, &hook);
+    flight.until_answered(30);
+    let held = Held::begin(&place.home, &value);
+    held.still_waits();
+    first.crash();
+    held.end();
+    flight.end();
+
+    let mut search = Search {
+        canary: &canary,
+        token: "an-invented-token-of-no-grant".to_owned(),
+        searched: 0,
+    };
+    search.bytes("the errors of the killed daemon", first.said().as_bytes());
+    search.tree(&place.home, &[]);
+
+    let api = read_api_file(&place.home).unwrap_or_else(|why| panic!("api.json reads: {why}"));
+    let mut second = Running::start(&place, "daemon-2.err", Some(api.token.as_str()));
+    let (logged, pages) = events(&place.home);
+    assert!(
+        count(&logged, "tool.finished") >= 1,
+        "the log holds the end of a call that the killed daemon took"
+    );
+    second.stop();
+    search.bytes("every event of the log", &pages);
+    search.bytes(
+        "the errors of the daemon started again",
+        second.said().as_bytes(),
+    );
+    search.tree(&place.home, &[]);
+}
+
+/// Panics with a message that shows the value that it holds. A frame of its own in the backtrace.
+#[inline(never)]
+fn shows(value: Secret) {
+    panic!("a step ends while it holds {value:?}");
+}
+
+/// Panics as it expects a step that fails and gives its value back. A frame of its own in the
+/// backtrace.
+#[inline(never)]
+fn expects(value: Secret) {
+    gives_back(value).expect("a step that gives its value back");
+}
+
+/// A step that fails and gives its value back.
+fn gives_back(value: Secret) -> Result<(), Secret> {
+    Err(value)
+}
+
+/// What the process of [`a_panic_of_a_thread_that_holds_a_value_is_said_without_it`] does: nothing
+/// in a run of the tests. It is the daemon of its home until its standard input ends, by the
+/// function that `hive daemon` runs, so its panics are said as that function has them said. Once it
+/// serves, two of its threads panic, each with the value of [`GRANTED`] in its hands, and then one
+/// that holds none, whose line comes once the report of the two is written.
+#[test]
+fn the_child_that_panics() {
+    if std::env::var_os(PANICS_VAR).is_none() {
+        return;
+    }
+    let home = PathBuf::from(std::env::var_os(HOME_VAR).expect("the home of the child"));
+    let config = Config {
+        home: home.clone(),
+        until_stdin_ends: true,
+        detached: false,
+        dev: None,
+    };
+    let panics = thread::spawn(move || {
+        let deadline = Deadline::after(WAIT);
+        while read_api_file(&home).is_err() {
+            assert!(!deadline.passed(), "the child serves within {WAIT:?}");
+            pause(TICK);
+        }
+        let vault = hive::vault::open(&home, By::Helper)
+            .unwrap_or_else(|why| panic!("the vault of the home opens: {why}"));
+        let handle = Handle::try_from(GRANTED.to_owned()).expect("a handle");
+        for (name, end) in [
+            ("shows", shows as fn(Secret)),
+            ("expects", expects),
+            (LAST, |_| panic!("the report of the others is written")),
+        ] {
+            let value = vault
+                .helper(&handle)
+                .unwrap_or_else(|why| panic!("the value reads: {}", hive::vault::said(&why)));
+            let ended = thread::Builder::new()
+                .name(name.to_owned())
+                .spawn(move || end(value))
+                .unwrap_or_else(|why| panic!("a thread starts: {why}"))
+                .join();
+            assert!(ended.is_err(), "the thread {name} panics");
+        }
+    });
+    listen::run(&config, Arc::new(SystemClock), Arc::new(SystemEntropy))
+        .unwrap_or_else(|why| panic!("the child serves: {why}"));
+    panics.join().expect("the threads of the child panic");
+}
+
+/// Whether a backtrace in `report` has the frame of the function `name`, which panicked as `said`
+/// says: by its name, as in `12: canary::shows`, which may stand without its path, or by the line
+/// of its panic, as a build that measures its coverage gives some functions another name.
+fn has_frame(report: &str, name: &str, said: &str) -> bool {
+    let line = said
+        .split_once("canary.rs:")
+        .and_then(|(_, place)| place.split_once(':'))
+        .map(|(line, _)| format!("canary.rs:{line}"))
+        .unwrap_or_else(|| panic!("the panic of {name} is said with its place"));
+    report.lines().map(str::trim_start).any(|frame| {
+        let named = frame.split_once(": ").is_some_and(|(at, path)| {
+            at.parse::<usize>().is_ok() && path.rsplit("::").next() == Some(name)
+        });
+        named || (frame.starts_with("at ") && frame.contains(&line))
+    })
+}
+
+/// The report of a panic of a thread that holds a value, as the daemon says a panic, holds the
+/// value in no form, with the backtrace that the environment asks for.
+#[test]
+fn a_panic_of_a_thread_that_holds_a_value_is_said_without_it() {
+    let canary = Canary::new(180, 2);
+    let place = Place::new();
+    let mut daemon = Running::start(&place, "daemon-1.err", None);
+    let added = place.run(
+        &[
+            "secrets",
+            "add",
+            GRANTED,
+            "--everywhere",
+            "--delivery",
+            "helper",
+        ],
+        &canary.values()[0],
+        &[],
+    );
+    assert!(
+        added.status.success(),
+        "hive secrets add {GRANTED}: {}",
+        shown(&added.stderr)
+    );
+    daemon.stop();
+
+    let this = std::env::current_exe().unwrap_or_else(|why| panic!("this binary: {why}"));
+    let output = place.root.join("child.out");
+    let out = File::create(&output).unwrap_or_else(|why| panic!("child.out is made: {why}"));
+    let mut child = Command::new(this);
+    child
+        .args(["--exact", "the_child_that_panics", "--nocapture"])
+        .env(PANICS_VAR, "1")
+        .env("RUST_BACKTRACE", "1")
+        .stdout(out);
+    let mut child = Running::served(child, &place, "child.err", None);
+    let panicked = |name: &str| format!("hive daemon: the thread {name} panicked at ");
+    let deadline = Deadline::after(WAIT);
+    while !child.said().contains(&panicked(LAST)) {
+        assert!(
+            !deadline.passed(),
+            "the panics are said as the daemon says them within {WAIT:?}; the standard error of the child:\n{}",
+            shown(child.said().as_bytes())
+        );
+        pause(TICK);
+    }
+    child.stop();
+    let report = child.said();
+    for name in ["shows", "expects"] {
+        let said = report
+            .lines()
+            .find(|line| line.starts_with(&panicked(name)));
+        assert!(
+            said.is_some_and(|said| has_frame(&report, name, said)),
+            "the panic of the thread {name} is said, with its backtrace:\n{}",
+            shown(report.as_bytes())
+        );
+    }
+    let mut search = Search {
+        canary: &canary,
+        token: "an-invented-token-of-no-grant".to_owned(),
+        searched: 0,
+    };
+    search.bytes("the report of the panics", report.as_bytes());
+    let output = fs::read(&output).unwrap_or_else(|why| panic!("child.out reads: {why}"));
+    search.bytes("the output of the child", &output);
+    search.tree(&place.home, &[]);
 }
 
 /// What the spool keeps while no daemon runs, and what its drain sets aside, is readable by its
