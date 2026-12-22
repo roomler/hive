@@ -23,6 +23,11 @@
 //! home, the constant: the page of the web UI carries the same text in a tag of its head but for
 //! `frame-ancestors`, which a tag cannot carry (block B17).
 //!
+//! While the daemon still reads its store it serves a small page of its own at each document in place
+//! of `index.html` ([`starts`]), which says that Hive starts and asks again by itself, so the web UI
+//! comes as soon as the daemon serves (`listen/front.rs`). It holds no script and no style, and
+//! nothing of the person either.
+//!
 //! # A page that is opened from elsewhere
 //!
 //! The door refuses a request that a browser says came from another site or another port. For the
@@ -206,6 +211,49 @@ pub fn headers_of(asset: &Asset) -> Vec<(&'static str, String)> {
     headers
 }
 
+/// The answer to a document of the web UI while the daemon reads its store: `503` with the page
+/// that says so, which no cache keeps, and `Retry-After` with `retry_after` seconds.
+///
+/// The browser asks for `path` with `query` again by itself after as many seconds. The page names
+/// that address, since a browser takes a refresh with none, on an address with a fragment, for a
+/// move within the page and asks nothing. The fragment is left out: the code that `hive open` puts
+/// there is one of the start before, which no daemon takes any more.
+pub fn starts(path: &str, query: &str, retry_after: &str) -> Answer {
+    let address = if query.is_empty() {
+        attribute(path)
+    } else {
+        attribute(&format!("{path}?{query}"))
+    };
+    let body = format!(
+        "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n\
+         <meta name=\"color-scheme\" content=\"light dark\">\n\
+         <meta http-equiv=\"refresh\" content=\"{retry_after};url={address}\">\n\
+         <title>Hive starts</title>\n<h1>Hive starts</h1>\n\
+         <p>It reads its store, which takes longer the more events the store holds. \
+         This page opens by itself once Hive is ready.</p>\n</html>\n"
+    );
+    let mut headers: Vec<(&'static str, String)> = PAGE_HEADERS
+        .iter()
+        .map(|(name, value)| (*name, (*value).to_owned()))
+        .collect();
+    headers.push(("Content-Type", "text/html; charset=utf-8".to_owned()));
+    headers.push(("Cache-Control", "no-store".to_owned()));
+    headers.push(("Retry-After", retry_after.to_owned()));
+    Answer {
+        status: 503,
+        headers,
+        body: body.into_bytes(),
+    }
+}
+
+/// `text` as the value of an attribute between double quotes holds it.
+fn attribute(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 /// The answer that sends a page to the dev server of the web UI: `307` to the same path and query
 /// there, which no browser keeps.
 pub fn to_dev(origin: &str, path: &str, query: &str) -> Answer {
@@ -309,6 +357,29 @@ mod tests {
             HubServed::Stop(_) => panic!("the stop was served"),
             HubServed::Waits(_) => panic!("a job was handed to the writer of the store"),
             HubServed::Telemetry(_) => panic!("a body of telemetry was served"),
+        }
+    }
+
+    /// The page of a start asks for its own address again, by name, and no sign of the address ends
+    /// the attribute that holds it.
+    #[test]
+    fn the_page_of_a_start_asks_for_its_own_address_again() {
+        for (path, query, asks) in [
+            ("/", "", "/"),
+            ("/ui/runs", "", "/ui/runs"),
+            (
+                "/ui/a\"><b>",
+                "x=1&y=\"<2>",
+                "/ui/a&quot;&gt;&lt;b&gt;?x=1&amp;y=&quot;&lt;2&gt;",
+            ),
+        ] {
+            let page = String::from_utf8(starts(path, query, "2").body).expect("a text");
+            assert!(
+                page.contains(&format!(
+                    "<meta http-equiv=\"refresh\" content=\"2;url={asks}\">\n"
+                )),
+                "{page}"
+            );
         }
     }
 
