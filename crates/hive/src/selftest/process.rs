@@ -457,7 +457,7 @@ pub(super) mod tests {
     use super::*;
 
     /// A prefix made under a folder of the test, and that folder.
-    fn prefix(word: &str) -> (Home, Prefix) {
+    pub(in crate::selftest) fn prefix(word: &str) -> (Home, Prefix) {
         let home = Home::new(word).expect("a folder of the test");
         let clock = SimulatedClock::new(Timestamp::MIN);
         let prefix = Prefix::make(
@@ -471,13 +471,42 @@ pub(super) mod tests {
     }
 
     /// The environment of this process, as the selftest takes it, with the variables `more`.
-    fn env_with(more: &[(&str, &str)]) -> Env {
+    pub(in crate::selftest) fn env_with(more: &[(&str, &str)]) -> Env {
         let mut env = Env::of_this_process().expect("this process says what it runs");
         env.identity = Some(Identity::User);
         for (name, value) in more {
             env.vars.insert((*name).to_owned(), OsString::from(value));
         }
         env
+    }
+
+    /// What the program of [`leaves_a_file`] leaves, but its first two words.
+    pub(in crate::selftest) const LEAVES: &str = "left-by-";
+
+    /// A program in `folder` that leaves an empty file in the folder that it runs in, named by its
+    /// first two words after [`LEAVES`], and ends with 0, as a binary that is built to measure
+    /// coverage leaves its counts.
+    pub(in crate::selftest) fn leaves_a_file(folder: &Path) -> PathBuf {
+        let (name, text) = if cfg!(windows) {
+            (
+                "leaves.cmd",
+                format!("@echo off\r\ntype nul > \"{LEAVES}%~1-%~2\"\r\nexit /b 0\r\n"),
+            )
+        } else {
+            (
+                "leaves",
+                format!("#!/bin/sh\n: > \"{LEAVES}$1-$2\"\nexit 0\n"),
+            )
+        };
+        let program = folder.join(name);
+        std::fs::write(&program, text).expect("the program is written");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+                .expect("the program may be started");
+        }
+        program
     }
 
     /// A program of the system that prints its environment, and its words.

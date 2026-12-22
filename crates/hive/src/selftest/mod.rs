@@ -7,13 +7,15 @@
 //!
 //! The selftest is a mode of the release binary and nothing else: no script, no second program, no
 //! network. It makes a prefix of its own under the root of this system ([`prefix`]), and in it a
-//! home, a folder of the binary and a configuration folder of the harness. It runs the checks that
+//! configuration folder of the harness. `hive setup` puts the home and the folder of the binary
+//! beside it, and its undo takes them out again ([`steps`]). The selftest runs the checks that
 //! are asked ([`check`]) in their one order, each by starting this binary as a child process
 //! ([`process`]) with the words that a person types.
 //!
 //! **No more rights than the user.** It asks for none: no `sudo`, no `runas`, no prompt of
 //! elevation. It refuses to run as the superuser of macOS or Linux and as the system account of
-//! Windows ([`identity`]), and it says in its report where it runs elevated on Windows.
+//! Windows ([`identity`]), and where User Account Control elevated it, as `hive setup` does. Its
+//! report says where it runs elevated on Windows otherwise.
 //!
 //! **Nothing outside its prefix.** Every file that it writes lies under its prefix, and every
 //! child that it starts gets the home, the configuration folder of the harness and the temporary
@@ -230,6 +232,9 @@ pub struct Env {
     pub vars: BTreeMap<String, OsString>,
     /// Whom it runs as, or `None` where that does not read.
     pub identity: Option<Identity>,
+    /// Whether `hive setup` refuses this process as elevated ([`crate::setup::session::elevated`]):
+    /// on Windows one that User Account Control elevated, or whose token does not read.
+    pub elevated: bool,
     /// The names of this node, which a report replaces ([`names::nodes`]).
     pub nodes: Vec<String>,
     /// The short forms that Windows gives of the user's home, which an output may spell in its
@@ -261,6 +266,7 @@ impl Env {
             short_homes,
             vars,
             identity: identity::of_this_process(system).ok(),
+            elevated: crate::setup::session::elevated(),
         })
     }
 
@@ -326,6 +332,7 @@ pub fn run(words: &[&str], output: &mut dyn Write, errors: &mut dyn Write) -> Ex
                 system: System::here(),
                 vars: BTreeMap::new(),
                 identity: None,
+                elevated: false,
                 nodes: Vec::new(),
                 short_homes: Vec::new(),
             };
@@ -386,6 +393,12 @@ pub fn selftest_with(
         }
         None => return refused("the system does not say whom this process runs as"),
     }
+    // `hive setup` would refuse this process: said here, before anything is made.
+    if env.elevated {
+        return refused(
+            "User Account Control elevated this process, or its token does not read: run the selftest as the person, from a shell that was not started as administrator",
+        );
+    }
     // A name that the report cannot replace may pass into it: the run is refused, as an identity
     // that does not read is.
     if env.nodes.is_empty() {
@@ -417,6 +430,7 @@ pub fn selftest_with(
     };
     let folder = prefix.folder().to_path_buf();
     let before = watch::list(env, &root, Some(&folder));
+    let before_setup = watch::of_prefix(&prefix);
     let plain = Plain::of(env, Some(&folder));
     let children = Children::of(env, &prefix);
     let mut report = Report::begun(asked, env);
@@ -431,6 +445,7 @@ pub fn selftest_with(
         entropy,
         deadline,
         plain: &plain,
+        before: &before_setup,
     };
     let mut setup: Option<Outcome> = None;
     for check in Check::ALL.into_iter().filter(|check| *check != Check::Undo) {
@@ -471,16 +486,25 @@ pub fn selftest_with(
             setup = Some(ran);
         }
     }
+    let mut running = Ok(());
     if setup.is_some() {
         let now = clock.now();
         let until_end = timing::between(now, end).saturating_sub(prefix::REMOVE_WAIT);
         let given = until_end.max(UNDO_LEAST).min(Check::Undo.bound());
-        run_check(
+        let undone = run_check(
             Check::Undo,
             steps,
             &context(timing::after(now, given)),
             &mut report,
         );
+        // An undo that did not pass may have left the daemon up: on macOS and Linux it would outlive
+        // this process.
+        if undone != Outcome::Passed {
+            running = catch_unwind(AssertUnwindSafe(|| {
+                steps.stop_daemon(&context(clock.now()))
+            }))
+            .unwrap_or_else(|_| Err("its stop panicked".to_owned()));
+        }
     } else if asked.checks.holds(Check::Undo) {
         report.checks[Check::Undo as usize] = CheckReport::of(
             Check::Undo,
@@ -515,8 +539,14 @@ pub fn selftest_with(
         }
         Ok(_) => None,
     };
-    if let Some(kept) = kept {
-        report.left.push(kept);
+    let running = running.err().map(|why| {
+        format!(
+            "daemon: the daemon of the prefix may still run ({}), and the prefix is kept for the next selftest to sweep",
+            plain.said(&why)
+        )
+    });
+    if kept.is_some() || running.is_some() {
+        report.left.extend(kept.into_iter().chain(running));
     } else if let Err(error) = prefix.remove() {
         report.left.push(format!(
             "prefix: {}",
@@ -717,6 +747,10 @@ mod tests {
         taken: Mutex<Vec<()>>,
         /// Whether `take_back_logon` removes the entry.
         take_back: bool,
+        /// Each call of `stop_daemon`.
+        stopped: Mutex<Vec<()>>,
+        /// Whether `stop_daemon` stops the daemon.
+        stops: bool,
         /// Whether `session` writes a marker that does not read.
         spoils_marker: bool,
     }
@@ -732,12 +766,14 @@ mod tests {
                 ran: Mutex::new(Vec::new()),
                 taken: Mutex::new(Vec::new()),
                 take_back: true,
+                stopped: Mutex::new(Vec::new()),
+                stops: true,
                 spoils_marker: false,
             }
         }
 
         fn act(&self, check: Check, context: &Context<'_>) -> CheckReport {
-            let there = context.prefix.home().is_dir() && context.prefix.harness().is_dir();
+            let there = context.prefix.work().is_dir() && context.prefix.harness().is_dir();
             self.ran
                 .lock()
                 .unwrap_or_else(|held| held.into_inner())
@@ -843,6 +879,18 @@ mod tests {
                 Err("a stand-in says no".to_owned())
             }
         }
+        fn stop_daemon(&self, context: &Context<'_>) -> Result<(), String> {
+            assert!(context.prefix.work().is_dir(), "the prefix is still there");
+            self.stopped
+                .lock()
+                .unwrap_or_else(|held| held.into_inner())
+                .push(());
+            if self.stops {
+                Ok(())
+            } else {
+                Err("hive daemon stop ended with 1".to_owned())
+            }
+        }
     }
 
     /// A profile of the test, the environment of a user in it, and the root under it.
@@ -871,6 +919,7 @@ mod tests {
             system,
             vars,
             identity: Some(Identity::User),
+            elevated: false,
             nodes: vec!["quuxbox".to_owned()],
             short_homes: Vec::new(),
         };
@@ -897,6 +946,72 @@ mod tests {
 
     fn start() -> SimulatedClock {
         SimulatedClock::new(Timestamp::from_unix_millis(1_800_000_000_000).expect("a time"))
+    }
+
+    #[test]
+    fn a_prefix_whose_daemon_may_still_run_is_kept_and_named() {
+        for (act, stops, asks) in [
+            (Act::Pass, false, 0),
+            (Act::Fail, true, 1),
+            (Act::Panic, true, 1),
+            (Act::Fail, false, 1),
+            (Act::Panic, false, 1),
+        ] {
+            let (_home, env, root) = profile("selftest-daemon-left");
+            let clock = start();
+            let mut fake = Fake::new(&clock, &[(Check::Undo, act, 1)]);
+            fake.stops = stops;
+            let report = selftest_with(
+                &asked(Checks::of(&[Check::Setup]), 240),
+                &env,
+                &clock,
+                &SeededEntropy::new(11),
+                &fake,
+            );
+            let stopped = fake.stopped.lock().map_or(0, |stopped| stopped.len());
+            assert_eq!(
+                stopped, asks,
+                "{act:?}: the stop is asked where undo did not pass"
+            );
+            if asks == 0 || stops {
+                assert!(report.left.is_empty(), "{act:?}: {:?}", report.left);
+                assert!(!root.exists(), "{act:?}: the prefix and the root are gone");
+            } else {
+                assert_eq!(
+                    report.left,
+                    [
+                        "daemon: the daemon of the prefix may still run (hive daemon stop ended with 1), and the prefix is kept for the next selftest to sweep"
+                    ],
+                    "{act:?}"
+                );
+                let kept = std::fs::read_dir(&root).map_or(0, Iterator::count);
+                assert_eq!(kept, 1, "{act:?}: the prefix is kept");
+            }
+        }
+    }
+
+    #[test]
+    fn a_process_that_setup_would_refuse_is_refused_before_anything_is_made() {
+        let (_home, mut env, root) = profile("selftest-elevated");
+        env.identity = Some(Identity::Elevated);
+        env.elevated = true;
+        let clock = start();
+        let fake = Fake::new(&clock, &[]);
+        let asked = asked(Checks::DEFAULT, 240);
+        let report = selftest_with(&asked, &env, &clock, &SeededEntropy::new(12), &fake);
+        assert_eq!(report.outcome, Outcome::Refused);
+        assert!(
+            report
+                .line()
+                .contains("run the selftest as the person, from a shell"),
+            "{}",
+            report.line()
+        );
+        assert!(fake.ran().is_empty() && !root.exists(), "nothing is made");
+        // An administrator where User Account Control is off is elevated too, and setup takes them.
+        env.elevated = false;
+        let report = selftest_with(&asked, &env, &clock, &SeededEntropy::new(13), &fake);
+        assert_eq!(report.outcome, Outcome::Passed, "{}", report.line());
     }
 
     #[test]

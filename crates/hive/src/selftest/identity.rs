@@ -4,7 +4,7 @@
 //! | It runs as | Read where | The selftest |
 //! |---|---|---|
 //! | a user | `id -u` is not 0; on Windows neither a service account nor a high level of integrity | runs |
-//! | a user, elevated | Windows: the group of the high level of integrity, `S-1-16-12288`, or of the level of the system, `S-1-16-16384` | runs, and says so in its report |
+//! | a user, elevated | Windows: the group of the high level of integrity, `S-1-16-12288`, or of the level of the system, `S-1-16-16384` | runs, and says so in its report, but where User Account Control elevated it: then it refuses |
 //! | the superuser | `id -u` is 0 | refuses, with the code 3 |
 //! | the system account | Windows: the user `S-1-5-18`, or one of the two service accounts `S-1-5-19` and `S-1-5-20`, which have no profile of a person either | refuses, with the code 3 |
 //!
@@ -12,6 +12,11 @@
 //! system, and an id is the same in every language. `whoami` is started from the folder
 //! `System32` of the system, since a `whoami` of another kind may come first on the path, as that
 //! of Git for Windows does, and answers otherwise.
+//!
+//! A process that User Account Control elevated is refused by `hive setup` (block B22), so the
+//! selftest refuses it too, before it makes anything, and says to run it as the person
+//! ([`super::Env::elevated`]). Where User Account Control is off, as on the runners that
+//! GitHub hosts, an administrator is elevated by the level alone, and setup takes them as the user.
 //!
 //! A reading that fails is no user: the selftest refuses where it cannot say who it runs as. The
 //! report holds the kind alone, never a name of the user.

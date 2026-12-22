@@ -2,14 +2,14 @@
 //!
 //! | Check | Does | Needs | Bound |
 //! |---|---|---|---|
-//! | `setup` | `hive setup` into the prefix, without the path of the user and without the start at logon, then `hive daemon start` of the prefix's home | nothing | 60 s |
-//! | `doctor` | `hive doctor --json`: no check fails but those of the harness's own program, which the selftest plays | `setup` | 60 s |
+//! | `setup` | `hive setup` into the prefix, without the path of the user and without the start at logon, which starts the daemon of the prefix's home once | nothing | 60 s |
+//! | `doctor` | `hive doctor --json`: every check of the doctor but the one that starts the harness of the person is asked, and none fails | `setup` | 60 s |
 //! | `session` | one session played through the hooks and the status line that setup wrote, then the tree of its run read through the API | `setup` | 60 s |
 //! | `hooks` | a hundred calls of one hook, each timed from its start to its end in turn with an empty process of the system, timed alike: Hive's share, the round trip less the empty process at the 99th percentile, against the budget of block B12 for a hook of the form `command` | `setup` | 120 s |
 //! | `load` | a thousand calls of hooks a second for ten seconds, over kept connections to the daemon of the prefix, each timed, against the budget of the daemon under load (the load test of block B14) | `setup` | 60 s |
 //! | `restart` | `hive daemon stop`, ten calls of the hook with no daemon, `hive daemon start`, and the ten in the tree | `setup` | 60 s |
 //! | `logon` | `hive daemon install` of the prefix's home, the daemon answering through the entry, and `hive daemon uninstall` | `setup` | 60 s |
-//! | `undo` | `hive setup --undo`, the daemon stopped, and the configuration folder as it was before setup | `setup` | 60 s |
+//! | `undo` | `hive setup --undo --remove-home`, which stops the daemon, and the files of the prefix as they were before setup, the configuration folder among them | `setup` | 60 s |
 //!
 //! `undo` runs wherever `setup` ran, asked or not: a selftest never leaves a setup behind. The
 //! removal of the prefix is no check: it runs always, last.

@@ -8,7 +8,9 @@
 //! a user. The selftest then makes its root, its prefix and its daemon under that folder, and sets
 //! up a harness of its own, so that no run reads or writes the person's own files, and the list of
 //! [`hive_testkit::nodes::files`] holds that the folder is as it was. No test calls a model or
-//! starts Claude Code: the selftest plays its session through the hooks that its setup wrote.
+//! starts Claude Code: the selftest plays its session through the hooks that its setup wrote, and a
+//! `claude` of the test comes first on the path of each profile, which leaves a mark where it is
+//! started. No run leaves the mark.
 //!
 //! **The start at logon.** No run of these tests asks for the check `logon` but
 //! [`the_start_at_logon_is_taken_back`], which registers a real entry with the system and runs only
@@ -38,12 +40,18 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use hive::daemon::kept::{KEPT_FILE, read_kept};
-use hive::selftest::prefix::{MARKER, ROOT_NAME, RUN};
-use hive::selftest::process::runs as runs_process;
-use hive::selftest::steps::DOWN_CALLS;
+use hive::daemon::sources::{SystemClock, SystemEntropy};
+use hive::selftest::prefix::{MARKER, Prefix, ROOT_NAME, RUN};
+use hive::selftest::process::{in_prefix, runs as runs_process};
+use hive::selftest::report::{CheckReport, Hooks, Load, Outcome as CheckOutcome, Restart, Tree};
+use hive::selftest::steps::{Context, DOWN_CALLS, Real, Steps};
+use hive::selftest::{Asked, Check, Checks, Env, identity, selftest_with};
+use hive::setup::session::elevated;
+use hive_core::place::System;
 use hive_testkit::nodes::carrier::pause_between_tries;
 use hive_testkit::nodes::files::{differ, list};
 use hive_testkit::nodes::report::{FORMS, Outcome, ReportRead};
@@ -117,11 +125,57 @@ fn logon_selftest<T>(
     Some(run(command))
 }
 
+/// Lets the user start `file`, which Windows does by its name alone.
+fn startable(file: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+    #[cfg(windows)]
+    {
+        assert!(file.is_file());
+    }
+}
+
+/// Forbids the user to start `file`, as a policy of a node does, and leaves it to be read and removed.
+fn forbid(file: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644))
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+    #[cfg(windows)]
+    {
+        let system = std::env::var_os("SYSTEMROOT").expect("Windows names its folder");
+        let ended = Command::new(PathBuf::from(system).join("System32").join("icacls.exe"))
+            .arg(file)
+            .args(["/deny", "*S-1-1-0:(X)"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert!(ended.status.success(), "{ended:?}");
+    }
+    let error = Command::new(file)
+        .arg("--version")
+        .output()
+        .expect_err("the file does not start");
+    assert_eq!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "{error}"
+    );
+}
+
 /// A folder of a user that a test makes, under a home of the kit, with the folders that a profile
 /// of each system has, empty, and a folder beside it in which the binary runs.
 struct Profile {
     made: Home,
     user: PathBuf,
+    /// The folder that comes first on the path, with the `claude` of the test, outside the folder of the user.
+    tools: PathBuf,
 }
 
 impl Profile {
@@ -141,7 +195,50 @@ impl Profile {
         ] {
             std::fs::create_dir_all(&folder).unwrap_or_else(|error| panic!("{error}"));
         }
-        Self { made, user }
+        let tools = made.folder().join("tools");
+        std::fs::create_dir_all(&tools).unwrap_or_else(|error| panic!("{error}"));
+        let profile = Self { made, user, tools };
+        profile.claude();
+        profile
+    }
+
+    /// The file that the `claude` of the profile leaves where it is started.
+    fn mark(&self) -> PathBuf {
+        self.tools.join("claude-was-started")
+    }
+
+    /// Puts a `claude` first on the path that leaves [`Profile::mark`] beside it and says a version.
+    fn claude(&self) {
+        #[cfg(windows)]
+        let (name, text) = (
+            "claude.cmd",
+            "@echo off\r\ntype nul > \"%~dp0claude-was-started\"\r\necho 0.0.1\r\n",
+        );
+        #[cfg(unix)]
+        let (name, text) = (
+            "claude",
+            "#!/bin/sh\n: > \"${0%/*}/claude-was-started\"\necho 0.0.1\n",
+        );
+        let file = self.tools.join(name);
+        std::fs::write(&file, text).unwrap_or_else(|error| panic!("{error}"));
+        startable(&file);
+    }
+
+    /// Puts a file of the name of the program `name` first on the path, which may be started and is
+    /// no program, so that its start fails.
+    fn no_program(&self, name: &str) {
+        let file = self
+            .tools
+            .join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&file, b"no program\n").unwrap_or_else(|error| panic!("{error}"));
+        startable(&file);
+    }
+
+    /// The path of this process, with the folder of the tools first.
+    fn path(&self) -> OsString {
+        let own = std::env::var_os("PATH").unwrap_or_default();
+        std::env::join_paths(std::iter::once(self.tools.clone()).chain(std::env::split_paths(&own)))
+            .unwrap_or_else(|error| panic!("{error}"))
     }
 
     /// The root of the selftest under this profile, as the selftest finds it on this system.
@@ -174,15 +271,21 @@ impl Profile {
             ("USER", OsString::from(PERSON)),
             ("USERNAME", OsString::from(PERSON)),
             ("LOGNAME", OsString::from(PERSON)),
+            ("PATH", self.path()),
         ]
     }
 
     /// `hive selftest --json` and `words`, in this profile alone.
     fn selftest(&self, words: &[&str]) -> Command {
+        let mut command = self.hive(&["selftest", "--json"]);
+        command.args(words);
+        command
+    }
+
+    /// `hive` and `words`, in this profile alone.
+    fn hive(&self, words: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_hive"));
         command
-            .arg("selftest")
-            .arg("--json")
             .args(words)
             .env_clear()
             .current_dir(self.made.folder().join("work"))
@@ -194,6 +297,29 @@ impl Profile {
         }
         command.envs(self.vars());
         command
+    }
+
+    /// The process of a selftest of this profile, as [`Profile::selftest`] starts it, for a run in
+    /// this process.
+    fn env(&self) -> Env {
+        let system = System::here();
+        Env {
+            program: PathBuf::from(env!("CARGO_BIN_EXE_hive")),
+            system,
+            vars: KEPT
+                .iter()
+                .filter_map(|name| Some(((*name).to_owned(), std::env::var_os(name)?)))
+                .chain(
+                    self.vars()
+                        .into_iter()
+                        .map(|(name, value)| (name.to_owned(), value)),
+                )
+                .collect(),
+            identity: identity::of_this_process(system).ok(),
+            elevated: elevated(),
+            nodes: vec!["quuxbox".to_owned()],
+            short_homes: Vec::new(),
+        }
     }
 
     /// Every path under the folder of the user.
@@ -281,15 +407,19 @@ impl Drop for Started {
     }
 }
 
-/// Waits within [`WATCH`] until a run under `root` has a daemon up, by the file of its API in its
-/// home, while `child` runs. It fails where the child ended first or the wait passed.
+/// Waits within [`WATCH`] until a run under `root` has a daemon up, by the file of its port in its
+/// home, and the hooks in its configuration folder, while `child` runs. The hooks are the last that
+/// `hive setup` puts in place, and on macOS and Linux a setup outlives the selftest that is killed:
+/// one that has not written them yet would write into the prefix that the next selftest sweeps. It
+/// fails where the child ended first or the wait passed.
 fn wait_for_a_daemon(root: &Path, child: &mut Child) -> PathBuf {
     let deadline = Deadline::after(WATCH);
     loop {
-        if let Some(run) = runs(root)
-            .into_iter()
-            .find(|run| run.join(MARKER).is_file() && run.join("home").join(KEPT_FILE).is_file())
-        {
+        if let Some(run) = runs(root).into_iter().find(|run| {
+            run.join(MARKER).is_file()
+                && run.join("home").join(KEPT_FILE).is_file()
+                && run.join("harness").join("settings.json").is_file()
+        }) {
             return run;
         }
         if let Ok(Some(status)) = child.try_wait() {
@@ -445,7 +575,7 @@ fn the_selftest_passes_and_leaves_nothing_behind() {
     let run = ran(profile.selftest(&[]));
     let after = profile.listed();
     assert_eq!(differ(&before, &after), [] as [String; 0], "{}", run.said());
-    for check in ["setup", "session", "restart", "undo"] {
+    for check in ["setup", "doctor", "session", "restart", "undo"] {
         assert_eq!(run.outcome(check), "passed", "{check}: {}", run.said());
     }
     if failed_by_time_alone(&run.report) {
@@ -459,7 +589,7 @@ fn the_selftest_passes_and_leaves_nothing_behind() {
         assert_eq!(run.report["outcome"], "passed", "{}", run.said());
     }
     assert_eq!(run.outcome("logon"), "skipped", "{}", run.said());
-    assert_eq!(run.outcome("doctor"), "not_run", "{}", run.said());
+    assert_eq!(run.report["stand"], "b22", "{}", run.said());
     let tree = &run.report["tree"];
     for count in ["runs", "agents", "sessions", "calls"] {
         assert!(
@@ -485,6 +615,245 @@ fn the_selftest_passes_and_leaves_nothing_behind() {
         run.said()
     );
     assert!(!profile.root().exists(), "the root it made is gone");
+    assert!(!profile.mark().exists(), "no `claude` is started");
+}
+
+/// A node whose person has a Hive of their own first on the path, and a `claude`: the doctor looks at
+/// the Hive of the prefix and not at the person's, and starts no `claude`, which it would start for
+/// the one check that the selftest leaves out.
+#[test]
+fn the_doctor_passes_on_a_node_with_another_hive_on_the_path() {
+    let profile = Profile::new("selftest-other-hive");
+    profile.no_program("hive");
+    let before = profile.listed();
+    let run = ran(profile.selftest(&["--checks", "doctor"]));
+    for check in ["setup", "doctor", "undo"] {
+        assert_eq!(run.outcome(check), "passed", "{check}: {}", run.said());
+    }
+    assert_eq!(run.report["outcome"], "passed", "{}", run.said());
+    assert_eq!(run.code, Some(0), "{}", run.said());
+    let after = profile.listed();
+    assert_eq!(differ(&before, &after), [] as [String; 0], "{}", run.said());
+    assert!(!profile.mark().exists(), "no `claude` is started");
+    let asked = profile
+        .hive(&["doctor", "--json", "--only", "harness.claude-code.version"])
+        .output()
+        .unwrap_or_else(|error| panic!("the binary runs: {error}"));
+    assert!(
+        profile.mark().is_file(),
+        "the doctor finds the `claude` of the test where it is asked: {asked:?}"
+    );
+}
+
+/// What [`Halfway`] saw of the prefix once its setup had failed, and once its undo had ended.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+struct Seen {
+    /// The process of the daemon, where the home keeps one.
+    daemon: Option<u32>,
+    /// What the prefix holds, by name, but the marker and the folders that the selftest writes.
+    holds: Vec<String>,
+}
+
+impl Seen {
+    fn of(context: &Context<'_>) -> Self {
+        let prefix = context.prefix;
+        let home = prefix.home();
+        let harness = std::fs::read_dir(prefix.harness()).map_or(0, Iterator::count);
+        let mut holds: Vec<String> = [("bin", prefix.bin()), ("home", home.clone())]
+            .into_iter()
+            .filter(|(_, folder)| folder.exists())
+            .map(|(name, _)| name.to_owned())
+            .collect();
+        if harness > 0 {
+            holds.push(format!("{harness} in harness"));
+        }
+        Self {
+            daemon: read_kept(&home).ok().flatten().map(|kept| kept.process),
+            holds,
+        }
+    }
+}
+
+/// Where in a prefix a file of [`Halfway`] lies.
+type Place = fn(&Prefix) -> PathBuf;
+
+/// The checks as they are, but that a file that holds no JSON lies at a place of the prefix while
+/// `hive setup` runs, which fails there, or that the installed binary may not be started once setup
+/// ended. The file is taken out again before undo, which leaves the prefix as it was given.
+struct Halfway {
+    /// The place of the file, or none where setup is let through and its binary is forbidden.
+    place: Option<Place>,
+    failed: Mutex<Seen>,
+    undone: Mutex<Seen>,
+}
+
+impl Steps for Halfway {
+    fn setup(&self, context: &Context<'_>) -> CheckReport {
+        let Some(place) = self.place else {
+            let report = Real.setup(context);
+            forbid(&in_prefix(context.prefix, context.env.system));
+            *self.failed.lock().expect("no test panics here") = Seen::of(context);
+            return report;
+        };
+        let file = place(context.prefix);
+        std::fs::write(&file, b"{ \"hooks\": ").expect("the file is written");
+        let report = Real.setup(context);
+        assert_eq!(
+            std::fs::read(&file).expect("the file reads"),
+            b"{ \"hooks\": ",
+            "setup leaves a file that is not its own"
+        );
+        std::fs::remove_file(&file).expect("the file is removed");
+        *self.failed.lock().expect("no test panics here") = Seen::of(context);
+        report
+    }
+    fn undo(&self, context: &Context<'_>) -> CheckReport {
+        let report = Real.undo(context);
+        *self.undone.lock().expect("no test panics here") = Seen::of(context);
+        report
+    }
+    fn doctor(&self, context: &Context<'_>) -> CheckReport {
+        Real.doctor(context)
+    }
+    fn session(&self, context: &Context<'_>) -> (CheckReport, Option<Tree>) {
+        Real.session(context)
+    }
+    fn hooks(&self, context: &Context<'_>) -> (CheckReport, Option<Hooks>) {
+        Real.hooks(context)
+    }
+    fn load(&self, context: &Context<'_>) -> (CheckReport, Option<Load>) {
+        Real.load(context)
+    }
+    fn restart(&self, context: &Context<'_>) -> (CheckReport, Option<Restart>) {
+        Real.restart(context)
+    }
+    fn logon(&self, context: &Context<'_>) -> CheckReport {
+        Real.logon(context)
+    }
+    fn take_back_logon(&self, context: &Context<'_>) -> Result<(), String> {
+        Real.take_back_logon(context)
+    }
+    fn stop_daemon(&self, context: &Context<'_>) -> Result<(), String> {
+        Real.stop_daemon(context)
+    }
+}
+
+/// Runs the selftest in a profile of its own, named `word`, with a setup that fails at a file at
+/// a place and says why in the words given, or whose binary may not be started after it where there
+/// is no place, and holds that its undo passes and leaves nothing, in the prefix, in the profile or
+/// running. Gives what the prefix held once setup had ended.
+fn undone_after(word: &str, fails: Option<(Place, &str)>) -> Seen {
+    let place = fails.map(|(place, _)| place);
+    let profile = Profile::new(word);
+    let before = profile.listed();
+    let halfway = Halfway {
+        place,
+        failed: Mutex::default(),
+        undone: Mutex::default(),
+    };
+    let asked = Asked {
+        json: true,
+        checks: if place.is_some() {
+            Checks::DEFAULT
+        } else {
+            Checks::of(&[Check::Setup])
+        },
+        within: Duration::from_secs(240),
+        root: None,
+    };
+    let report = selftest_with(
+        &asked,
+        &profile.env(),
+        &SystemClock,
+        &SystemEntropy,
+        &halfway,
+    );
+    let line = report.line();
+    let check = |name: &str| {
+        report
+            .checks
+            .iter()
+            .find(|check| check.check == name)
+            .unwrap_or_else(|| panic!("the report has {name}: {line}"))
+    };
+    let setup = check("setup");
+    if let Some((_, why)) = fails {
+        assert_eq!(setup.outcome, CheckOutcome::Failed, "{line}");
+        assert!(
+            setup.said.as_deref().is_some_and(|said| {
+                said.starts_with("hive setup ended with 1: hive setup: stopped: ")
+                    && said.contains(why)
+            }),
+            "{line}"
+        );
+    } else {
+        assert_eq!(setup.outcome, CheckOutcome::Passed, "{line}");
+    }
+    let failed = halfway.failed.lock().expect("no test panics here").clone();
+    assert_eq!(check("undo").outcome, CheckOutcome::Passed, "{line}");
+    assert_eq!(
+        *halfway.undone.lock().expect("no test panics here"),
+        Seen::default(),
+        "undo leaves the prefix as it was before setup: {line}"
+    );
+    let deadline = Deadline::after(WATCH);
+    while failed.daemon.is_some_and(|daemon| {
+        runs_process(daemon).unwrap_or_else(|error| panic!("the system says what runs: {error}"))
+    }) {
+        assert!(!deadline.passed(), "the daemon still runs: {line}");
+        pause_between_tries(LOOK);
+    }
+    if place.is_some() {
+        for name in ["doctor", "session", "hooks", "restart"] {
+            assert_eq!(check(name).outcome, CheckOutcome::NotRun, "{name}: {line}");
+        }
+    }
+    assert_eq!(report.outcome, setup.outcome, "{line}");
+    assert!(report.left.is_empty(), "{line}");
+    let after = profile.listed();
+    assert_eq!(differ(&before, &after), [] as [String; 0], "{line}");
+    failed
+}
+
+/// The last part of setup, `hive setup claude`, refuses settings that are no JSON, so setup fails with
+/// its binary in place and its daemon up.
+#[test]
+fn a_setup_that_fails_with_its_daemon_up_is_undone_too() {
+    let failed = undone_after(
+        "selftest-halfway",
+        Some((
+            |prefix| prefix.harness().join("settings.json"),
+            "the file is not strict JSON",
+        )),
+    );
+    assert_eq!(failed.holds, ["bin", "home"]);
+    assert!(failed.daemon.is_some(), "setup failed with its daemon up");
+}
+
+/// A file in place of the folder of the binary stops setup before the binary is there: its record is
+/// written, and the undo runs from the selftest's own binary.
+#[test]
+fn a_setup_that_fails_before_its_binary_is_in_place_is_undone_too() {
+    let failed = undone_after(
+        "selftest-no-binary",
+        Some((Prefix::bin, "write the bytes of <program> as <prefix>")),
+    );
+    assert_eq!(
+        failed,
+        Seen {
+            daemon: None,
+            holds: vec!["home".to_owned()]
+        }
+    );
+}
+
+/// A policy of the node that forbids the installed binary: the selftest's own stops the daemon and
+/// undoes setup.
+#[test]
+fn a_setup_whose_binary_may_not_be_started_is_undone_too() {
+    let ended = undone_after("selftest-forbidden", None);
+    assert!(ended.daemon.is_some(), "the daemon was up");
+    assert!(ended.holds.contains(&"bin".to_owned()), "{ended:?}");
 }
 
 #[test]

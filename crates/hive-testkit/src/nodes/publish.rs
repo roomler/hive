@@ -188,6 +188,7 @@ pub const COMMON_LABELS: &[&str] = &[
     "org",
     "prefix",
     "private",
+    "program",
     "site",
     "test",
     "user",
