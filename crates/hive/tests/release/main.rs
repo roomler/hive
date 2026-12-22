@@ -4,8 +4,8 @@
 //! [`install`] changes the user's own folder, path, start at logon and a profile of the harness,
 //! so it runs only where `HIVE_RELEASE_CHECK` names the archive under test, which the job
 //! `install` of the workflow sets on a fresh runner of the forge, through `just release-check`.
-//! Nobody sets it on a machine of their own: without it each test of [`install`] passes at once
-//! and touches nothing. The harness is the fake harness of the test kit, on the path as `claude`.
+//! Nobody sets it on a machine of their own: without it the test of [`install`] that sets Hive up
+//! passes at once and touches nothing. The harness is the fake harness of the test kit, on the path as `claude`.
 //!
 //! - [`files`]: the list of every file and folder under a folder, and what differs between two
 //!   lists (decision D9 of block B22: the signatures of block B25's `nodes::files`, which this
@@ -14,6 +14,8 @@
 //!   from the archive, `hive doctor --json` green, the web UI served, a scenario played through the
 //!   hooks that setup wrote ([`scenario`]), setup again changing nothing, undo with
 //!   `--remove-home`, and the lists again, equal.
+//! - [`page`]: the page `docs/install.md`, whose commands the check of the install runs, and whose
+//!   names of commands a test holds to the program on every machine.
 //! - [`sample`]: the twelve hours of `ep-7` written into a home by the store of this checkout,
 //!   where `HIVE_SAMPLE_OUT` names the folder: the database that the check of the upgrade of the
 //!   release after this one starts from.
@@ -27,6 +29,7 @@
 
 mod files;
 mod install;
+mod page;
 mod sample;
 mod scenario;
 mod upgrade;

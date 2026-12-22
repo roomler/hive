@@ -1,0 +1,183 @@
+# Install Hive
+
+Hive is one program. It is installed for one user, with no rights of an administrator, and it takes itself out again. Every version is on the [releases](https://github.com/roomler/hive/releases) of the repository, with one archive for each kind of machine:
+
+| Machine | Archive |
+|---|---|
+| Windows on x86_64 | `hive-<version>-x86_64-pc-windows-msvc.zip` |
+| macOS on Apple silicon | `hive-<version>-aarch64-apple-darwin.tar.gz` |
+| Linux on x86_64 | `hive-<version>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux on aarch64 | `hive-<version>-aarch64-unknown-linux-gnu.tar.gz` |
+
+Take the steps of your system in one terminal, in the folder of your downloads. The first line names the version, `0.1.0-rc.1` here: put the newest of the releases in its place. Run no step as an administrator or as root, since setup refuses that. `setup --dry-run` in the place of `setup` prints what setup would do, and does nothing.
+
+## Windows
+
+In PowerShell. Download the archive and the list of checksums:
+
+```powershell windows get
+$version = '0.1.0-rc.1'
+$archive = "hive-$version-x86_64-pc-windows-msvc.zip"
+$from = "https://github.com/roomler/hive/releases/download/v$version"
+Invoke-WebRequest -UseBasicParsing "$from/$archive" -OutFile $archive
+Invoke-WebRequest -UseBasicParsing "$from/SHA256SUMS" -OutFile SHA256SUMS
+```
+
+Check the archive. The line prints `True`, and an archive for which it does not is not to be used:
+
+```powershell windows check
+(Get-Content SHA256SUMS) -contains "$((Get-FileHash $archive).Hash.ToLower())  $archive"
+```
+
+Unpack it into a folder of its own:
+
+```powershell windows unpack
+Expand-Archive $archive "hive-$version"
+Set-Location "hive-$version"
+```
+
+Install it:
+
+```powershell windows setup
+.\hive.exe setup
+```
+
+## macOS
+
+Download the archive and the list of checksums:
+
+```sh macos get
+version=0.1.0-rc.1
+archive=hive-$version-aarch64-apple-darwin.tar.gz
+from=https://github.com/roomler/hive/releases/download/v$version
+curl -fLO "$from/$archive"
+curl -fLO "$from/SHA256SUMS"
+```
+
+Check the archive. The line ends with `OK`, and an archive for which it does not is not to be used:
+
+```sh macos check
+shasum -a 256 -c SHA256SUMS --ignore-missing
+```
+
+Unpack it into a folder of its own:
+
+```sh macos unpack
+mkdir "hive-$version"
+tar xzf "$archive" -C "hive-$version"
+cd "hive-$version"
+```
+
+Install it. A download of a browser bears a mark for which macOS refuses the program; `xattr -d com.apple.quarantine ./hive` takes it off first, and a download of `curl` bears none:
+
+```sh macos setup
+./hive setup
+```
+
+## Linux
+
+Download the archive and the list of checksums:
+
+```sh linux get
+version=0.1.0-rc.1
+archive=hive-$version-$(uname -m)-unknown-linux-gnu.tar.gz
+from=https://github.com/roomler/hive/releases/download/v$version
+curl -fLO "$from/$archive"
+curl -fLO "$from/SHA256SUMS"
+```
+
+Check the archive. The line ends with `OK`, and an archive for which it does not is not to be used:
+
+```sh linux check
+sha256sum -c SHA256SUMS --ignore-missing
+```
+
+Unpack it into a folder of its own:
+
+```sh linux unpack
+mkdir "hive-$version"
+tar xzf "$archive" -C "hive-$version"
+cd "hive-$version"
+```
+
+Install it:
+
+```sh linux setup
+./hive setup
+```
+
+On a server where nobody stays logged in, the system ends the daemon as you log out. `loginctl enable-linger` keeps it running.
+
+## The first look
+
+Setup copies the program into your own folder of programs and puts that folder on your path, so open a new terminal. It starts the daemon now and at each logon, and it sets the hooks and the status line of Claude Code. The first command says whether all of that is in order, and for each thing that is not, what to do:
+
+```sh every
+hive doctor
+hive status
+```
+
+Hive sees the sessions of Claude Code that start from then on. Where you install Claude Code after Hive, run `claude` once and then:
+
+```sh later
+hive setup claude
+```
+
+A profile of Claude Code in another folder is named with `--config-dir <folder>`.
+
+The cockpit stands in the terminal and in the browser:
+
+```sh look
+hive tui
+hive open
+```
+
+Where no browser is there or it shows no page, the address is printed, with a code that holds for one minute:
+
+```sh every
+hive open --print
+```
+
+The daemon listens on the machine itself alone. To see the page of a server on your own machine, forward its port, with the same number on both sides, since the daemon refuses a request that names another. `hive daemon status` on the server says the port:
+
+```sh tunnel
+ssh -L <port>:127.0.0.1:<port> <server>
+```
+
+Then open in your own browser the address that `hive open --print` prints on the server.
+
+## An upgrade
+
+Download, check and unpack the new version as above, and run its `setup`. It stops the daemon, puts the new program in the place of the old one and starts the daemon again. Your home, with its history, stays. Sessions of Claude Code that run go on, and their hooks run the new program. A version older than the one that wrote your history is refused before anything changes.
+
+## Take Hive out
+
+```sh undo
+hive setup --undo
+```
+
+It takes out the hooks and the status line, and puts your own status line back; then the start at logon, the folder on your path and the program. It keeps your home, `~/.hive`, or `%USERPROFILE%\.hive` on Windows, with the history. To remove that as well, say so in the same command, since afterwards the program is gone:
+
+```sh undo
+hive setup --undo --remove-home
+```
+
+Where the program is gone already, the one in the unpacked archive does the same: `./hive setup --undo --remove-home`, or `.\hive.exe` on Windows.
+
+## What is not signed
+
+The builds carry no signature of a publisher yet. What each system shows for that:
+
+- **Windows.** SmartScreen may show "Windows protected your PC" as the program first runs from the download: "More info", then "Run anyway". Smart App Control, where it is on, refuses a program without a signature, and has no exception for one program. Endpoint protection may hold the program for a scan as it first starts.
+- **macOS.** Gatekeeper refuses a program that a browser downloaded and that Apple has not notarised. Take the mark off as above, or allow the program once under System Settings, Privacy and Security, "Open Anyway".
+- **Linux.** The system shows nothing.
+
+Setup writes the program into a new file, so no mark of the download is on the installed one. That each archive was built by the workflow of this repository, from the tag of its version, is attested. The command line of GitHub checks it, and needs an account that is signed in, with `gh auth login`; without one, the check of the sum above is the one to make:
+
+```sh attest
+gh attestation verify <archive> --repo roomler/hive --signer-workflow roomler/hive/.github/workflows/release.yml --source-ref refs/tags/v<version>
+```
+
+## What is sent where
+
+Hive sends nothing off your machine: no figure of its use, no report of a fault, and no question whether a newer version is there. What it observes stays in the database of your home. The one exception is yours to make: a file `export.toml` in the home switches on the [export of telemetry](concepts/observability.md) to the collector that it names.

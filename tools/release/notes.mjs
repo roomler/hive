@@ -1,6 +1,7 @@
 // Usage: node tools/release/notes.mjs <file> [<tag>]
 //
-// Writes the notes of a release into a file. They hold what an unsigned build meets on each
+// Writes the notes of a release into a file. They hold the way to the page that says how to install
+// it, docs/install.md as the tag holds it, what an unsigned build meets on each
 // system, packaging/archive/unsigned.md, for every release of phase 1, and then the changes that
 // landed since the tag before, grouped by the block that each was made in the name of.
 //
@@ -37,11 +38,20 @@ export function commits(logText) {
     });
 }
 
-// The notes of a release: its version, the text of the unsigned builds where there is one, with
+// The page that says how to install a release, from the root of the repository.
+export const PAGE = "docs/install.md";
+
+// How a person installs the version: the first command, and the page as the tag of the version holds
+// it, or as the main branch does for a build that is no release and has no tag.
+export const install = (repository, version) =>
+  `## Install\n\nDownload the archive of your system below, check it against \`SHA256SUMS\`, unpack it into a folder of its own and run \`./hive setup\` there, or \`.\\hive.exe setup\` on Windows. An upgrade is the same. [The page of the install](https://github.com/${repository}/blob/${version === DEV ? "main" : `v${version}`}/${PAGE}) holds the commands of each system, the first look and the way out.`;
+
+// The notes of a release: its version, how to install it where the repository is named, the text of the unsigned builds where there is one, with
 // the repository and the version filled in, and the titles of the commits grouped by block in the order of the
 // blocks, "Other" last. `tickets` gives the number of the ticket of a block, and `titles` its title.
 export function notes({ log, tickets, titles, unsigned, version, before = "", repository = "" }) {
   const out = [version === DEV ? `Hive ${version}, a build of a branch that is no release.` : `Hive ${version}${/-rc\.\d+$/.test(version) ? `, a candidate for ${version.replace(/-rc\.\d+$/, "")}` : ""}.`];
+  if (repository) out.push(install(repository, version));
   if (unsigned) out.push(unsigned.replace(/\r\n/g, "\n").trim().replace(/\{repository\}/g, repository).replace(/\{version\}/g, version));
   const groups = new Map();
   for (const c of commits(log)) {

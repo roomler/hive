@@ -2,7 +2,12 @@
 
 Hive is a control plane for coding agents. It decides where each agent runs, on which account and at which model tier. It records what every agent does, and it shows the person the few places where they are needed. The agents themselves keep running inside existing harnesses, reached through adapters: Claude Code first, then every agent that speaks ACP, then oh-my-pi, with Codex, pi and OpenCode to follow.
 
-**Status: design, with an empty skeleton.** No part of Hive runs yet. This repository holds the vocabulary, the concepts and the architecture, the [plan](docs/plan.md) for building it, and the skeleton that the plan builds into: a Cargo workspace in which every crate is still empty, an empty web UI, and the map of which block of the plan owns which path. [CONTRIBUTING.md](CONTRIBUTING.md) says how a change is made.
+**Status: the first phase runs, as a candidate for a first release.** [Install it](docs/install.md) on Windows, macOS or Linux, and take it out again with one command.
+
+- **What runs today.** Hive observes the sessions of Claude Code that you start as you always do. It shows each run as a tree of its agents, with what every one of them does and costs, and the limits of your accounts. The cockpit stands in the terminal and in the browser. Hive changes nothing in a session: the router says what it would have chosen, and no more.
+- **What does not run yet.** Hive launches no session and steers none, no rule of yours acts in a session, no other harness than Claude Code is read, and each machine stands alone. The pages below describe the whole design, so they name much that is not built. The [build plan](docs/plan.md) says what each block of work brings, and the [table of the commands](docs/architecture.md#the-command-line) which of them the program has.
+
+[CONTRIBUTING.md](CONTRIBUTING.md) says how a change is made.
 
 ## The problem
 
@@ -40,6 +45,7 @@ flowchart TB
 
 | Document | What it holds |
 |---|---|
+| [Install](docs/install.md) | download, check, install, the first look, an upgrade and the way out, on each system |
 | [Glossary](GLOSSARY.md) | every term, with one meaning each |
 | [Concepts](docs/concepts/README.md) | the map, and one short page per concept |
 | [Architecture](docs/architecture.md) | principles, the system, how a session reaches Hive, code layout, phases, decisions |

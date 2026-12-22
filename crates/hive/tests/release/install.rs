@@ -3,14 +3,16 @@
 //! The check lists the user's folder and what the system holds for the user (on Windows the
 //! variables of `HKCU\Environment` and the scheduled tasks of Hive, on Linux the units of Hive of
 //! the user's systemd, on macOS the agents of Hive that launchd holds), unpacks the archive, and
-//! runs `hive setup` from it with the defaults: the binary in the user's folder of programs, the
+//! runs `hive setup` from it with the defaults, by the commands of the page `docs/install.md`
+//! ([`super::page`]) but for `--json`: the binary in the user's folder of programs, the
 //! path, the start at logon, and a profile of Claude Code in a folder of the user's that the check
 //! makes and names with `CLAUDE_CONFIG_DIR`, with the fake harness of the test kit on the path as
 //! `claude`. Then `hive doctor --json` must be green, the daemon must serve the web UI at `GET /`,
 //! the fake harness must play a case of Claude Code through the hooks and the status line that
 //! setup wrote into the profile, into the daemon that setup started, which must come to hold its
 //! session and its call of a tool ([`super::scenario`]), and setup again from the installed binary
-//! must find each step done. `hive setup --undo
+//! must find each step done. Then the lines of the page run as a person types them: setup from the
+//! archive, which is what an upgrade does, and the first look. `hive setup --undo
 //! --remove-home` from the installed binary takes it all out, the check removes the profile that
 //! it made, and the lists must be as before.
 //!
@@ -57,6 +59,7 @@ use serde_json::{Value, json};
 
 use super::CHECK_VAR;
 use super::files::{Listing, differ, list};
+use super::page;
 use super::scenario;
 
 /// The variable that names more folders for the lists to leave out.
@@ -123,6 +126,25 @@ fn the_path_of_the_check_holds_no_folder_of_the_build_and_not_that_of_the_binary
 }
 
 #[test]
+fn the_version_of_the_check_is_the_one_that_the_archive_names() {
+    let check = |name: &str| Check {
+        archive: PathBuf::from(name),
+        user: PathBuf::new(),
+        work: PathBuf::new(),
+        profile: PathBuf::new(),
+        path: OsString::new(),
+        dropped: Vec::new(),
+        fake: PathBuf::new(),
+    };
+    for (name, version) in [
+        ("hive-0.1.0-rc.1-x86_64-pc-windows-msvc.zip", "0.1.0-rc.1"),
+        ("hive-0.1.0-aarch64-apple-darwin.tar.gz", "0.1.0"),
+    ] {
+        assert_eq!(check(name).version(), version);
+    }
+}
+
+#[test]
 fn setup_doctor_web_again_and_undo_leave_the_user_as_before() {
     let Some(archive) = std::env::var_os(CHECK_VAR).map(PathBuf::from) else {
         return;
@@ -171,13 +193,14 @@ fn run_all(archive: &Path, found: &mut Vec<Found>) -> bool {
         starts: check.start_bytes(),
         library: library_of_hive(&check.user),
     };
-    let steps: [(&'static str, Step); 6] = [
+    let steps: [(&'static str, Step); 7] = [
         ("unpack", Check::unpack),
         ("setup", Check::setup),
         ("doctor", Check::doctor),
         ("web", Check::web),
         ("scenario", Check::scenario),
         ("again", Check::again),
+        ("page", Check::page),
     ];
     let mut every = true;
     for (id, step) in steps {
@@ -321,6 +344,16 @@ impl Check {
                     .join("Windows")
                     .join("WebCache"),
             );
+            // The caches of Windows PowerShell, which it writes as it starts: the check of the
+            // page runs its commands in one beside this check.
+            skip.push(
+                self.user
+                    .join("AppData")
+                    .join("Local")
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("PowerShell"),
+            );
         }
         // macOS: the library of Photos, whose analysis service writes its caches at any time.
         if cfg!(target_os = "macos") {
@@ -406,28 +439,85 @@ impl Check {
             .map_err(|error| format!("{} {words:?} does not run: {error}", program.display()))
     }
 
-    /// The program that the archive holds, unpacked.
+    /// The name of the archive.
+    fn name(&self) -> String {
+        self.archive
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    /// The version that the archive names: what stands between `hive-` and the first word of its
+    /// target.
+    fn version(&self) -> String {
+        let name = self.name();
+        let after = name.strip_prefix("hive-").unwrap_or(&name);
+        ["-x86_64-", "-aarch64-"]
+            .iter()
+            .find_map(|machine| after.split_once(machine))
+            .map_or(after, |(version, _)| version)
+            .to_owned()
+    }
+
+    /// The program that the archive holds, unpacked where the page unpacks it.
     fn unpacked(&self) -> PathBuf {
         self.work
-            .join("archive")
+            .join(format!("hive-{}", self.version()))
             .join(format!("hive{}", std::env::consts::EXE_SUFFIX))
     }
 
-    /// Unpacks the archive with the system's `tar`, which reads a zip on Windows as well.
-    fn unpack(&self) -> Result<String, String> {
-        let into = self.work.join("archive");
-        fs::create_dir_all(&into).map_err(|error| error.to_string())?;
-        let output = Command::new("tar")
-            .arg("-xf")
-            .arg(&self.archive)
-            .arg("-C")
-            .arg(&into)
+    /// Runs lines of the page in the shell of this system, in `folder`, with the installed program
+    /// on the path as a new terminal has it.
+    fn typed(&self, lines: &[String], folder: &Path) -> Result<Output, String> {
+        let mut path = vec![hive::setup::layout::bin_folder(
+            this_system(),
+            &|name| std::env::var_os(name),
+            &self.user,
+        )];
+        path.extend(std::env::split_paths(&self.path));
+        let path = std::env::join_paths(path).map_err(|error| error.to_string())?;
+        let output = page::shell(lines)
+            .current_dir(folder)
+            .env_remove("HIVE_HOME")
+            .env("PATH", path)
+            .env("CLAUDE_CONFIG_DIR", &self.profile)
+            .env(args::HOME, &self.fake)
+            .stdin(Stdio::null())
             .output()
-            .map_err(|error| format!("tar does not run: {error}"))?;
-        if !output.status.success() || !self.unpacked().is_file() {
-            return Err(format!("tar: {}", said(&output)));
+            .map_err(|error| format!("{lines:?} do not run: {error}"))?;
+        if output.status.success() {
+            Ok(output)
+        } else {
+            Err(format!("{lines:?}: {}", said(&output)))
+        }
+    }
+
+    /// Unpacks the archive as the page says, in the folder of the check.
+    fn unpack(&self) -> Result<String, String> {
+        fs::copy(&self.archive, self.work.join(self.name()))
+            .map_err(|error| format!("{}: {error}", self.archive.display()))?;
+        let mut lines = page::variables(&self.version());
+        lines.extend(page::lines(&format!("{} unpack", page::system())));
+        let output = self.typed(&lines, &self.work)?;
+        if !self.unpacked().is_file() {
+            return Err(format!(
+                "the page leaves no {}: {}",
+                self.unpacked().display(),
+                said(&output)
+            ));
         }
         Ok(format!("{} unpacked", self.archive.display()))
+    }
+
+    /// The commands of the page as a person types them: setup from the unpacked archive, over the
+    /// install that is there, and then those of the first look, which are alike on every system.
+    fn page(&self) -> Result<String, String> {
+        let unpacked = self.unpacked();
+        let folder = unpacked.parent().unwrap_or(&self.work);
+        self.typed(&page::lines(&format!("{} setup", page::system())), folder)?;
+        let every = page::lines("every");
+        self.typed(&every, &self.user)?;
+        Ok(format!("setup, and then {}", every.join(", ")))
     }
 
     /// `hive setup --json` from the unpacked program, which must end with 0 and every step done.

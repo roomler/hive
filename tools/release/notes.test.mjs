@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { blocksOf, commits, notes, unsignedText } from "./notes.mjs";
+import { blocksOf, commits, install, notes, unsignedText } from "./notes.mjs";
 import { unsignedOf } from "./archive.mjs";
 import { rootOf } from "./build.mjs";
+import { DEV } from "./version.mjs";
 
 // An invented log, as `git log -z --reverse --no-merges --format=%s%n%b` prints it: each commit its
 // title, its message and a NUL.
@@ -63,13 +64,17 @@ test('a change without a Block line goes under "Other"', () => {
 test("the unsigned section is present in phase 1", () => {
   const root = rootOf();
   const said = notes({ log: LOG, ...blocksOf(root), unsigned: unsignedText(root), version: "0.1.0-rc.1", repository: "someone/thing" });
-  assert.match(said, /^Hive 0\.1\.0-rc\.1, a candidate for 0\.1\.0\.\n\n## This release is not signed\n\n/);
+  assert.match(said, /^Hive 0\.1\.0-rc\.1, a candidate for 0\.1\.0\.\n\n## Install\n\nDownload the archive/);
+  assert.ok(said.indexOf("## Install") < said.indexOf("## This release is not signed"), "the way to install comes first");
+  assert.ok(said.includes("(https://github.com/someone/thing/blob/v0.1.0-rc.1/docs/install.md)"), said);
   assert.ok(said.indexOf("## This release is not signed") < said.indexOf("## What changed"), "the unsigned section comes before the changes");
   assert.match(said, /--repo someone\/thing/);
   assert.doesNotMatch(said, /\{repository\}|\{version\}/);
   // The plan gives the title and the ticket of a block.
   assert.match(said, /^### B22 · Release v0: builds, per-user install, `hive doctor` \(#22\)$/m);
-  assert.equal(notes({ log: "", tickets: {}, titles: {}, unsigned: UNSIGNED, version: "0.1.0", repository: "a/b" }), "Hive 0.1.0.\n\n## This release is not signed\n\nCheck it with `gh attestation verify <archive> --repo a/b --source-ref refs/tags/v0.1.0`.\n\n## What changed\n\nNothing.\n");
+  assert.equal(notes({ log: "", tickets: {}, titles: {}, unsigned: UNSIGNED, version: "0.1.0", repository: "a/b" }), `Hive 0.1.0.\n\n${install("a/b", "0.1.0")}\n\n## This release is not signed\n\nCheck it with \`gh attestation verify <archive> --repo a/b --source-ref refs/tags/v0.1.0\`.\n\n## What changed\n\nNothing.\n`);
+  // A build that is no release has no tag, and the page is the one of the main branch.
+  assert.match(install("a/b", DEV), /\/a\/b\/blob\/main\/docs\/install\.md\)/);
 });
 
 test("the unsigned section names each system", () => {
