@@ -594,10 +594,11 @@ fn the_decision_of_the_shim_is_recorded_as_unreached_with_an_id_of_its_own() {
     );
     let clock = SimulatedClock::new(at(2_000));
     let late = decide(&asker, ask.clone(), WITHIN, &clock);
-    let shim = by_the_shim(ask, name("no-force-push"));
+    let waited = Duration::from_millis(250).unwrap_or_else(|error| panic!("{error:?}"));
+    let shim = by_the_shim(ask, name("no-force-push"), waited);
     assert_eq!(shim.asked.answer(), late.asked.answer(), "the same refusal");
     assert_eq!(shim.decisions, late.decisions, "the rule that closed it");
-    assert_eq!(shim.took(), Duration::ZERO);
+    assert_eq!(shim.took(), waited, "the wait of the shim");
     let seed = [3; SEED_BYTES];
     let drained = || {
         events(
@@ -618,11 +619,13 @@ fn the_decision_of_the_shim_is_recorded_as_unreached_with_an_id_of_its_own() {
         (data.asked, data.done),
         (rule::Asked::Deny, rule::Done::Unreached)
     );
+    assert_eq!((data.took, data.by), (waited, Some(rule::By::Shim)));
     assert!(data.call.is_some(), "the call is named");
     assert_eq!(made, drained(), "the same event at each drain");
+    let of_the_daemon = events_of(&late, &observed(&envelope));
+    assert_eq!(decided_data(&of_the_daemon[0]).by, None);
     assert_ne!(
-        event.id,
-        events_of(&late, &observed(&envelope))[0].id,
+        event.id, of_the_daemon[0].id,
         "a daemon that answered too late has an id of its own"
     );
 }
@@ -650,7 +653,7 @@ fn the_shim_decides_nothing_at_a_point_that_cannot_refuse() {
     );
     let clock = SimulatedClock::new(at(2_000));
     let daemon = decide(&asker, ask.clone(), WITHIN, &clock);
-    let shim = by_the_shim(ask, name("no-force-push"));
+    let shim = by_the_shim(ask, name("no-force-push"), Duration::ZERO);
     for (who, decided) in [("daemon", &daemon), ("shim", &shim)] {
         assert_eq!(decided.asked.answer().go, Go::On, "{who}");
         assert_eq!(decided.decisions, [], "{who}");

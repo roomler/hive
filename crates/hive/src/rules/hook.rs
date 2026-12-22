@@ -28,7 +28,9 @@
 //!   the shim's decision (`ids.rs`), beside whatever a daemon that answered too late decided.
 //! - A decision at the point of a call names the call by the observed `tool.called` or
 //!   `tool.finished` of the same input, so that it joins its end.
-//! - `took` is the time of the whole ask on the daemon's clock, in whole milliseconds (B28 D7).
+//! - `took` is the time of the whole ask on the daemon's clock, in whole milliseconds (B28 D7). In
+//!   the decision of the shim it is the time that the shim waited for the daemon, and the event
+//!   says that the shim made it, so that a count takes that one as what was applied.
 //! - The record holds no reason and no text of what passed: the event says the rule, the point,
 //!   the call, what was asked and what was done.
 
@@ -56,6 +58,8 @@ pub struct Decided {
     pub started: Timestamp,
     /// When its answer came, or its bound passed.
     pub ended: Timestamp,
+    /// Who gave the answer, or `None` for the daemon.
+    pub by: Option<rule::By>,
 }
 
 impl Decided {
@@ -92,17 +96,19 @@ pub fn decide(asker: &Asker, ask: Ask, within: std::time::Duration, clock: &dyn 
         decisions,
         started,
         ended,
+        by: None,
     }
 }
 
-/// What the shim decided of `ask` where no daemon answered it in time and the rule `rule` closed its
-/// point (`fallback.rs`), for the drain to record: that rule's decision, unreached, or none where the
-/// harness lets an answer refuse nothing there, so that the answer of the shim went on. The time of
-/// the wait of the shim is not known here, and the decision says none.
-pub fn by_the_shim(ask: Ask, rule: RuleName) -> Decided {
+/// What the shim decided of `ask` where no daemon answered it in time and the rule `closed` closed
+/// its point (`fallback.rs`), for the drain to record: that rule's decision, unreached, or none
+/// where the harness lets an answer refuse nothing there, so that the answer of the shim went on.
+/// The shim `waited` so long for the daemon before it answered, from the time of the ask on. The
+/// events of the decision say that the shim made it.
+pub fn by_the_shim(ask: Ask, closed: RuleName, waited: Duration) -> Decided {
     let asked = Asked::Unreached {
         why: Unreached::Gone,
-        answer: Fallback::Closed(rule).answer(ask.point, ask.can),
+        answer: Fallback::Closed(closed).answer(ask.point, ask.can),
     };
     let at = ask.at;
     Decided {
@@ -110,7 +116,8 @@ pub fn by_the_shim(ask: Ask, rule: RuleName) -> Decided {
         asked,
         ask,
         started: at,
-        ended: at,
+        ended: at.checked_add(waited).unwrap_or(at),
+        by: Some(rule::By::Shim),
     }
 }
 
@@ -135,6 +142,15 @@ pub fn events(
         .iter()
         .map(|decision| {
             let ask = &decided.ask;
+            let made = rule::Decided::by_the_daemon(
+                decision.rule.clone(),
+                None,
+                points::stored(decision.point),
+                call.clone(),
+                asked_of(decision.asked),
+                done_of(decision.outcome),
+                took,
+            );
             let id = draw(clock, entropy)
                 .map_err(NotRecorded::Entropy)?
                 .id(EventId::new);
@@ -148,15 +164,10 @@ pub fn events(
                 session: ask.session,
                 turn: ask.turn,
                 actor: None,
-                data: Data::RuleDecided(rule::Decided::by_the_daemon(
-                    decision.rule.clone(),
-                    None,
-                    points::stored(decision.point),
-                    call.clone(),
-                    asked_of(decision.asked),
-                    done_of(decision.outcome),
-                    took,
-                )),
+                data: Data::RuleDecided(match decided.by {
+                    None => made,
+                    Some(rule::By::Shim) => made.made_by_the_shim(),
+                }),
             })
             .map_err(NotRecorded::Event)
         })
