@@ -25,11 +25,12 @@ use super::{Scratch, TestFiles, entry, fresh_vault};
 /// The password of the keyring of the test, which holds invented values alone.
 const PASSWORD: &[u8] = b"invented-password-of-a-test-keyring";
 
-/// Held while a test of this module starts a process, and by a test across the life of a listener
-/// of its own. A child holds a copy of every descriptor of the tests from its start until it runs
-/// its program, so a listener that a test has dropped may still take a connection in the child of
-/// a test beside it, and reset it when the child runs its program: the socket of that test would
-/// not be stale, and its connection would be refused in the handshake.
+/// Held while a test of this module starts a process, and by the test of a socket that nobody
+/// listens on for as long as its listener lives. A child holds a copy of every descriptor of the
+/// tests from its start until it runs its program. So the listener that the test has dropped could
+/// still take a connection in the child of a test beside it, and reset it once the child runs its
+/// program: the socket would not be stale yet, and the store would read a refusal in the handshake.
+/// The test of a bus that closes its connection does not hold it, since a reset is what it tests.
 static STARTS: Mutex<()> = Mutex::new(());
 
 /// The lock of the starts of processes ([`STARTS`]), also where a test that held it failed.
@@ -445,10 +446,11 @@ fn a_bus_that_closes_the_connection_at_once_is_a_refusal() {
     let scratch = Scratch::new("closing-bus");
     let path = scratch.path().join("bus");
     let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-    // Accepts one connection and closes it before a word of the handshake.
+    // Accepts one connection, reads the first byte of its handshake and closes it with the rest
+    // unread, so that the connection always ends in the same way: it is reset once it has written.
     let _closer = std::thread::spawn(move || {
-        if let Some(Ok(stream)) = listener.incoming().next() {
-            drop(stream);
+        if let Some(Ok(mut stream)) = listener.incoming().next() {
+            let _ = std::io::Read::read(&mut stream, &mut [0]);
         }
     });
     let answer = system::open(

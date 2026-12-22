@@ -816,6 +816,18 @@ impl Session {
             Settings::of(&config).unwrap_or_else(|why| panic!("the settings read: {why}"));
         // The status line is no door of this suite: it runs no part of the case.
         settings.status_line = None;
+        // The harness ends a hook of `SessionEnd` that names no time of its own after 1.5 seconds,
+        // and a shim that starts later on a loaded runner would then leave the session without its
+        // end. The time that a hook has is no part of this suite, so these name the most they may.
+        for handler in settings
+            .hooks
+            .get_mut("SessionEnd")
+            .into_iter()
+            .flatten()
+            .flat_map(|group| &mut group.hooks)
+        {
+            handler.timeout_ms = Some(60_000);
+        }
         for (name, value) in env {
             settings.env.insert((*name).to_owned(), (*value).to_owned());
         }
