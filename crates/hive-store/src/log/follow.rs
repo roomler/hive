@@ -32,7 +32,7 @@
 use core::any::Any;
 use core::fmt::{self, Debug};
 use core::num::NonZeroUsize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hive_core::clock::Clock;
 use hive_core::id::RunId;
@@ -291,12 +291,30 @@ impl Followers {
     /// The groups that ended before `before`, as the parted projections name them, each once, in
     /// the order in which they name them: a part before the group that it is of.
     pub fn ended(&self, before: Timestamp) -> Vec<Group> {
+        self.named(|parted| parted.ended(before))
+    }
+
+    /// The groups of [`Followers::ended`] of the runs and the sessions of `keys`, and maybe others
+    /// ([`Parted::ended_among`]). Nothing is looked at where no key is given.
+    fn ended_among(&self, keys: &BTreeSet<Key>, before: Timestamp) -> Vec<Group> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        self.named(|parted| parted.ended_among(keys, before))
+    }
+
+    /// The groups that the parted projections name, each once.
+    fn named(&self, names: impl Fn(&dyn Parted) -> Vec<Group>) -> Vec<Group> {
         let mut groups: Vec<Group> = Vec::new();
+        let mut places: BTreeMap<RunId, usize> = BTreeMap::new();
         for parted in self.parted_ones() {
-            for group in parted.ended(before) {
-                match groups.iter_mut().find(|held| held.run == group.run) {
+            for group in names(parted) {
+                match places.get(&group.run).and_then(|at| groups.get_mut(*at)) {
                     Some(held) => held.join(group),
-                    None => groups.push(group),
+                    None => {
+                        places.insert(group.run, groups.len());
+                        groups.push(group);
+                    }
                 }
             }
         }
