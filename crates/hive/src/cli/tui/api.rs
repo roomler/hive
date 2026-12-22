@@ -14,13 +14,20 @@
 //! answer.
 //!
 //! A call that acts ([`Asker::call`]) is said not to be sent only where that is sure: where no
-//! client was found, or where nothing took a connection before the call and no daemon held the lock
-//! of the home. From then on the daemon may have read the call, also where a later connection finds
-//! no daemon any more, as one that read it and ended: each such end is [`Asked::Broken`], which the
-//! cockpit says as not known. So is an answer of `5xx`: a daemon that failed may have taken the call
-//! before. A refusal is an answer of `4xx` alone. The client sends a command once more by itself
-//! after a first send that broke, and does not say so yet, so a refusal of that second send still
-//! reads as a refusal here.
+//! client was found, or where nothing took a connection before the call and the daemon said that it
+//! starts, or none held the lock of the home. From then on the daemon may have read the call, also
+//! where a later connection finds no daemon any more, as one that read it and ended: each such end
+//! is [`Undone::NotKnown`]. So is an answer of `5xx`, since a daemon that failed may have taken the
+//! call before, and so is any answer but `202` to the second send of a command ([`Unsure`]). A
+//! refusal is an answer of `4xx` alone, but `401`, and to a first send.
+//!
+//! A daemon reads its events as it starts, which may take minutes, and says so in a file of its home
+//! ([`starting`]). Until its start has gone on for a while it takes no connection, and from then on its
+//! front (`daemon/listen/front.rs`) answers every request with `503 busy` and takes nothing. So a
+//! `503` that comes while one process says that it starts, before the call and after the answer, is
+//! the front's, and says that nothing was taken, of a second send as well. With no such word on both
+//! sides it is an answer of a daemon that failed. While the daemon starts, a request is said to find
+//! that, and not that no daemon runs.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
@@ -28,16 +35,36 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hive_api::contract::error::Problem;
-use hive_tui::cockpit::why;
+use hive_tui::cockpit::{Undone, why};
 use hive_tui::extend::Ask;
 use hive_tui::load::{Api, Asked};
 
-use crate::cli::client::{Answered, CONNECT_MOST, Client, Commanded, NotTheDaemon};
+use crate::cli::client::{Answered, CONNECT_MOST, Client, Commanded, NotTheDaemon, Unsure};
 use crate::daemon::home::{NotOwn, read_api_file};
 use crate::daemon::lock::HomeLock;
+use crate::daemon::starting::{self, Step, Word};
 
 /// How long a request waits for its answer.
 pub const WAIT: Duration = Duration::from_secs(10);
+
+/// The first words of what is said in the place of an answer while the daemon of the home starts.
+const STARTS: &str = "Hive starts, and answers once it has read its events";
+
+/// How a request ended that was not done.
+struct Ended {
+    asked: Asked,
+    /// Whether that is the answer to the second send of a command, whose first brought none.
+    again: bool,
+}
+
+impl From<Asked> for Ended {
+    fn from(asked: Asked) -> Self {
+        Self {
+            asked,
+            again: false,
+        }
+    }
+}
 
 /// The client of the home, found when it is first needed.
 pub struct Asker {
@@ -58,46 +85,66 @@ impl Asker {
     }
 
     /// Makes a call that an extension asked for: a `POST` as a command, and a call of another
-    /// method as a plain request. A failure of another kind than [`Asked::Refused`] and
-    /// [`Asked::Broken`] says that nothing of it was sent (the module doc).
-    pub fn call(&mut self, ask: &Ask) -> Result<(), Asked> {
+    /// method as a plain request. The module doc says how each end is told.
+    pub fn call(&mut self, ask: &Ask) -> Result<(), Undone> {
+        let before = starting::word(&self.home);
         if self.client.is_none() {
-            self.client = Some(Client::find(&self.home).map_err(|error| not_found(&error))?);
+            let found = Client::find(&self.home).map_err(|error| self.not_sent(&not_found(&error)));
+            self.client = Some(found?);
         }
-        // The lock is looked at only where nothing listens, since the look takes it for a moment.
-        if !listens(&self.home) && !HomeLock::probe(&self.home).unwrap_or(false) {
+        // The lock is looked at only where nothing listens and nothing says that it starts, since the
+        // look takes it for a moment.
+        if !listens(&self.home)
+            && (before.is_some() || !HomeLock::probe(&self.home).unwrap_or(false))
+        {
             self.client = None;
-            return Err(Asked::NoDaemon);
+            return Err(self.not_sent(&Asked::NoDaemon));
         }
         let answered = if ask.method == "POST" {
             self.command(&ask.target, &ask.body)
         } else {
-            self.ask(ask.method, &ask.target, &ask.body).map(|_| ())
+            self.ask(ask.method, &ask.target, &ask.body)
+                .map(|_| ())
+                .map_err(Ended::from)
         };
-        answered.map_err(|asked| match asked {
-            Asked::Broken(_) => asked,
-            // A daemon that started again after it read the call refuses the token of before, and one
-            // that failed may have taken the call before it did.
-            Asked::Refused { status, .. } if status != 401 && status < 500 => asked,
-            Asked::Refused { status, title } if status >= 500 => {
-                Asked::Broken(format!("the daemon answered {status}: {title}"))
+        answered.map_err(|Ended { asked, again }| {
+            if let Some(word) = of_the_front(&asked, before, starting::word(&self.home)) {
+                return Undone::NotSent(starts(&word));
             }
-            asked => Asked::Broken(why(&asked)),
+            match if again { second(&asked) } else { asked } {
+                Asked::Broken(why) => Undone::NotKnown(why),
+                // A daemon that started again after it read the call refuses the token of before, and
+                // one that failed may have taken the call before it did.
+                Asked::Refused { status, title } if status != 401 && status < 500 => {
+                    Undone::Refused(title)
+                }
+                Asked::Refused { status, title } => Undone::NotKnown(answered_with(status, &title)),
+                asked => Undone::NotKnown(why(&asked)),
+            }
         })
+    }
+
+    /// Why a call was not sent.
+    fn not_sent(&self, asked: &Asked) -> Undone {
+        let word = starting::word(&self.home).filter(|_| *asked == Asked::NoDaemon);
+        Undone::NotSent(word.map_or_else(|| why(asked), |word| starts(&word)))
     }
 
     /// Sends the command `body` to `target`, which is done where the daemon took it (`202`). A
     /// conflict, a refusal and every other answer read as those of a request.
-    fn command(&mut self, target: &str, body: &[u8]) -> Result<(), Asked> {
-        self.with_client(|client, wait| match client.command(target, body, wait)? {
-            Commanded::Accepted(_) => Ok(Ok(())),
-            Commanded::Conflict(problem) => Ok(Err(refusal(409, problem))),
-            Commanded::Refused(problem) => Ok(Err(refusal(422, problem))),
-            Commanded::Other(Answered { status, .. }) if (200..300).contains(&status) => Ok(Err(
-                Asked::Broken(format!("its answer of {status} to a command does not read")),
-            )),
-            Commanded::Other(Answered { status, body }) => Ok(Err(refused(status, &body))),
+    fn command(&mut self, target: &str, body: &[u8]) -> Result<(), Ended> {
+        let mut again = false;
+        self.with_client(|client, wait| match client.command(target, body, wait) {
+            Ok(commanded) => Ok(taken(commanded)),
+            Err(error) => match Unsure::of(&error) {
+                Some(unsure) => {
+                    again = true;
+                    Ok(taken(unsure.said.clone()))
+                }
+                None => Err(error),
+            },
         })
+        .map_err(|asked| Ended { asked, again })
     }
 
     /// Asks one request of the daemon, and gives the body of an answer of `2xx`.
@@ -139,7 +186,15 @@ impl Asker {
 
 impl Api for Asker {
     fn get(&mut self, target: &str) -> Result<Vec<u8>, Asked> {
-        self.ask("GET", target, b"")
+        let before = starting::word(&self.home);
+        self.ask("GET", target, b"").map_err(|asked| {
+            let now = starting::word(&self.home);
+            let word = match asked {
+                Asked::NoDaemon => now,
+                _ => of_the_front(&asked, before, now),
+            };
+            word.map_or(asked, |word| Asked::Broken(starts(&word)))
+        })
     }
 }
 
@@ -198,6 +253,53 @@ fn does_not_answer(wait: Duration) -> Asked {
     Asked::Broken(format!("nothing came within {within}"))
 }
 
+/// The word of the start whose front gave this answer and took nothing (the module doc): `before` is
+/// the word that stood before the request, and `after` the one after its answer.
+fn of_the_front(asked: &Asked, before: Option<Word>, after: Option<Word>) -> Option<Word> {
+    let busy = matches!(asked, Asked::Refused { status: 503, .. });
+    let one = before?.process == after?.process;
+    after.filter(|_| busy && one)
+}
+
+/// That the daemon starts, and how far it is where its word says that.
+fn starts(word: &Word) -> String {
+    match word.step {
+        Step::Other => STARTS.to_owned(),
+        step => format!("{STARTS}: {step}"),
+    }
+}
+
+/// Whether the daemon took a command, by its answer.
+fn taken(commanded: Commanded) -> Result<(), Asked> {
+    Err(match commanded {
+        Commanded::Accepted(_) => return Ok(()),
+        Commanded::Conflict(problem) => refusal(409, problem),
+        Commanded::Refused(problem) => refusal(422, problem),
+        Commanded::Other(Answered { status, .. }) if (200..300).contains(&status) => {
+            Asked::Broken(format!("its answer of {status} to a command does not read"))
+        }
+        Commanded::Other(Answered { status, body }) => refused(status, &body),
+    })
+}
+
+/// What is said of a command whose first send brought no answer, and whose second brought `asked`,
+/// which says nothing of the first.
+fn second(asked: &Asked) -> Asked {
+    let said = match asked {
+        Asked::Refused { status, title } => answered_with(*status, title),
+        Asked::Broken(why) => why.clone(),
+        asked => why(asked),
+    };
+    Asked::Broken(format!(
+        "it brought no answer, and when it was sent again, {said}"
+    ))
+}
+
+/// That the daemon answered with this status and these words.
+fn answered_with(status: u16, title: &str) -> String {
+    format!("the daemon answered {status}: {title}")
+}
+
 /// The refusal of an answer of this status, with the message of its problem where it has one.
 fn refused(status: u16, body: &[u8]) -> Asked {
     match serde_json::from_slice::<Problem>(body) {
@@ -240,12 +342,20 @@ mod tests {
     use std::sync::mpsc;
 
     use hive_api::contract::command::{COMMAND, command_id};
-    use hive_api::contract::door::{ApiFile, Token};
+    use hive_api::contract::door::{API_FILE, ApiFile, Token};
     use hive_api::contract::proof::{NONCE, Nonce, PROOF, ProofKey};
     use hive_testkit::runner::home::Home;
 
     use super::*;
     use crate::daemon::home::write_api_file;
+    use crate::daemon::lock::LOCK_FILE;
+    use crate::daemon::sources::{Process, process};
+    use crate::daemon::starting::{STARTING_FILE, write_word};
+
+    /// That a call was not sent, as no daemon runs.
+    fn no_daemon() -> Undone {
+        Undone::NotSent(why(&Asked::NoDaemon))
+    }
 
     /// Writes an `api.json` of invented keys that names `port`.
     fn names(home: &Path, port: u16) {
@@ -261,11 +371,21 @@ mod tests {
     /// A daemon of a test on a port of its own, which the `api.json` of `home` names: it reads one
     /// request whole for each of `answers`, sends its first line, its header [`COMMAND`] and its
     /// body, and answers it with that status and body and the proof of its nonce. `{command}` in a
-    /// body stands for the id of the command that it read. A connection that sends nothing is no
+    /// body stands for the id of the command that it read, and a status of 0 for a connection that it
+    /// ends with no answer. A connection that sends nothing is no
     /// request, as the look before a call makes one.
     fn answers(
         home: &Path,
         answers: Vec<(u16, &'static str)>,
+    ) -> mpsc::Receiver<(String, Option<String>, String)> {
+        answers_after(home, answers, || {})
+    }
+
+    /// [`answers`], where the daemon does `first` before each answer, once it has read the request.
+    fn answers_after(
+        home: &Path,
+        answers: Vec<(u16, &'static str)>,
+        mut first: impl FnMut() + Send + 'static,
     ) -> mpsc::Receiver<(String, Option<String>, String)> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
         names(home, listener.local_addr().expect("an address").port());
@@ -297,6 +417,10 @@ mod tests {
                     command,
                     String::from_utf8_lossy(&sent).into_owned(),
                 ));
+                first();
+                if status == 0 {
+                    continue;
+                }
                 let answer = format!(
                     "HTTP/1.1 {status} X\r\n{PROOF}: {proof}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -367,6 +491,7 @@ mod tests {
                 (422, NO),
                 (404, "none"),
                 (501, NO),
+                (503, NO),
                 (500, "none"),
                 (202, "none"),
             ],
@@ -375,27 +500,137 @@ mod tests {
         for (status, title) in [(409, "No"), (422, "No"), (404, "an answer of 404")] {
             assert_eq!(
                 asker.call(&an_ask("POST")),
-                Err(Asked::Refused {
-                    status,
-                    title: title.to_owned()
-                })
+                Err(Undone::Refused(title.to_owned()))
             );
             assert!(asker.client.is_some(), "{status} keeps the client");
         }
         // A daemon that failed may have taken the call before it did.
-        for said in ["501: No", "500: an answer of 500"] {
+        for said in ["501: No", "503: No", "500: an answer of 500"] {
             assert_eq!(
                 asker.call(&an_ask("POST")),
-                Err(Asked::Broken(format!("the daemon answered {said}")))
+                Err(Undone::NotKnown(format!("the daemon answered {said}")))
             );
         }
-        let unread = asker
-            .call(&an_ask("POST"))
-            .expect_err("a 202 of no command");
         assert_eq!(
-            sentence(&unread, home.folder()),
-            "The daemon did not answer: its answer of 202 to a command does not read."
+            asker.call(&an_ask("POST")),
+            Err(Undone::NotKnown(
+                "its answer of 202 to a command does not read".to_owned()
+            ))
         );
+        // The lock of the home is not asked for while something listens: the look takes it.
+        assert!(!home.folder().join(LOCK_FILE).exists());
+    }
+
+    #[test]
+    fn a_refusal_of_a_second_send_says_nothing_of_the_first() {
+        let home = Home::new("tui-api-second").expect("a home");
+        let second = [(409, NO), (422, NO), (503, NO), (200, "none"), (202, TAKEN)];
+        let sends = second.iter().flat_map(|answer| [(0, ""), *answer]);
+        let hears = answers(home.folder(), sends.collect());
+        let mut asker = Asker::new(home.folder());
+        for said in [
+            "the daemon answered 409: No",
+            "the daemon answered 422: No",
+            "the daemon answered 503: No",
+            "its answer of 200 to a command does not read",
+        ] {
+            let not_known = format!("it brought no answer, and when it was sent again, {said}");
+            assert_eq!(
+                asker.call(&an_ask("POST")),
+                Err(Undone::NotKnown(not_known))
+            );
+        }
+        assert_eq!(asker.call(&an_ask("POST")), Ok(()), "the second send took");
+        assert_eq!(hears.iter().count(), 10, "each call is sent twice");
+    }
+
+    /// The word of a start of this process, which has read a part of its events.
+    fn a_start() -> Word {
+        Word {
+            process: process(std::process::id()).expect("this process"),
+            step: Step::Reads { read: 40, of: 900 },
+        }
+    }
+
+    /// What is said while [`a_start`] stands.
+    const IT_STARTS: &str = "Hive starts, and answers once it has read its events: it has read 40 \
+                             of its 900 events";
+
+    /// The body of the `503` of the front of a start.
+    const BUSY: &str =
+        r#"{"error":"busy","message":"Hive starts.","parameter":null,"cursor":null}"#;
+
+    #[test]
+    fn the_front_of_a_start_takes_nothing_so_a_call_that_it_answered_was_not_sent() {
+        let home = Home::new("tui-api-front").expect("a home");
+        write_word(home.folder(), &a_start()).expect("the word");
+        // A command, one whose first send broke, a call of another method, a load, and a failure
+        // that is not the front's.
+        let sent = vec![
+            (503, BUSY),
+            (0, ""),
+            (503, BUSY),
+            (503, BUSY),
+            (503, BUSY),
+            (500, NO),
+        ];
+        let hears = answers(home.folder(), sent);
+        let mut asker = Asker::new(home.folder());
+        let starts = Err(Undone::NotSent(IT_STARTS.to_owned()));
+        assert_eq!(asker.call(&an_ask("POST")), starts);
+        assert_eq!(asker.call(&an_ask("POST")), starts, "of a second send");
+        assert_eq!(asker.call(&an_ask("PUT")), starts);
+        assert_eq!(
+            asker.get("/v1/installation"),
+            Err(Asked::Broken(IT_STARTS.to_owned()))
+        );
+        let failed = Undone::NotKnown("the daemon answered 500: No".to_owned());
+        assert_eq!(asker.call(&an_ask("POST")), Err(failed));
+        assert_eq!(hears.iter().count(), 6, "each request reached the front");
+    }
+
+    #[test]
+    fn a_503_is_not_known_where_the_word_of_the_start_did_not_stand_on_both_sides() {
+        let not_known = || Err(Undone::NotKnown("the daemon answered 503: No".to_owned()));
+        let refused = || {
+            Err(Asked::Refused {
+                status: 503,
+                title: "No".to_owned(),
+            })
+        };
+        // The word comes after the call was sent.
+        let home = Home::new("tui-api-front-after").expect("a home");
+        let folder = home.folder().to_owned();
+        let _hears = answers_after(home.folder(), vec![(503, NO), (503, NO)], move || {
+            write_word(&folder, &a_start()).expect("the word");
+        });
+        let mut asker = Asker::new(home.folder());
+        assert_eq!(asker.call(&an_ask("POST")), not_known());
+        std::fs::remove_file(home.folder().join(STARTING_FILE)).expect("the word goes");
+        assert_eq!(asker.get("/v1/installation"), refused());
+        // It goes before the answer.
+        let home = Home::new("tui-api-front-before").expect("a home");
+        write_word(home.folder(), &a_start()).expect("the word");
+        let word = home.folder().join(STARTING_FILE);
+        let _hears = answers_after(home.folder(), vec![(503, NO)], move || {
+            std::fs::remove_file(&word).expect("the word goes");
+        });
+        assert_eq!(Asker::new(home.folder()).call(&an_ask("POST")), not_known());
+        // Another process says it than before.
+        let busy = Asked::Refused {
+            status: 503,
+            title: "No".to_owned(),
+        };
+        let word = a_start();
+        let other = Word {
+            process: Process {
+                made: word.process.made + 1,
+                ..word.process
+            },
+            ..word
+        };
+        assert_eq!(of_the_front(&busy, Some(other), Some(word)), None);
+        assert_eq!(of_the_front(&busy, Some(word), Some(word)), Some(word));
     }
 
     #[test]
@@ -418,13 +653,13 @@ mod tests {
             let answer = asker.call(&an_ask(method));
             assert_eq!(hears.recv_timeout(WAIT), Ok(true), "the daemon read it");
             assert!(
-                matches!(answer, Err(Asked::Broken(_))),
+                matches!(answer, Err(Undone::NotKnown(_))),
                 "{method}: {answer:?}"
             );
             // The next call finds nothing that listens, and none of it goes out.
-            assert_eq!(asker.call(&an_ask(method)), Err(Asked::NoDaemon));
+            assert_eq!(asker.call(&an_ask(method)), Err(no_daemon()));
         }
-        // A daemon that holds the lock of the home and does not listen yet may read the call later.
+        // A daemon that holds the lock of the home and does not listen may read the call later.
         let home = Home::new("tui-api-starts").expect("a home");
         let port = {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
@@ -435,12 +670,22 @@ mod tests {
         let mut asker = Asker::new(home.folder());
         asker.wait = Duration::from_millis(300);
         let answer = asker.call(&an_ask("POST"));
-        assert!(matches!(answer, Err(Asked::Broken(_))), "{answer:?}");
+        assert!(matches!(answer, Err(Undone::NotKnown(_))), "{answer:?}");
+        // One that says that it starts reads none before it listens.
+        write_word(home.folder(), &a_start()).expect("the word");
+        let starts = Err(Undone::NotSent(IT_STARTS.to_owned()));
+        assert_eq!(asker.call(&an_ask("POST")), starts);
+        assert_eq!(
+            asker.get("/v1/installation"),
+            Err(Asked::Broken(IT_STARTS.to_owned()))
+        );
+        std::fs::remove_file(home.folder().join(API_FILE)).expect("api.json goes");
+        assert_eq!(asker.call(&an_ask("POST")), starts, "with no api.json yet");
         drop(lock);
         // No `api.json` at all: nothing was sent either.
         let home = Home::new("tui-api-no-file").expect("a home");
         let answer = Asker::new(home.folder()).call(&an_ask("POST"));
-        assert_eq!(answer, Err(Asked::NoDaemon));
+        assert_eq!(answer, Err(no_daemon()));
     }
 
     #[test]
@@ -449,7 +694,7 @@ mod tests {
         let _hears = answers(home.folder(), vec![(401, NO)]);
         let answer = Asker::new(home.folder()).call(&an_ask("POST"));
         assert!(
-            matches!(&answer, Err(Asked::Broken(why)) if why.contains("401")),
+            matches!(&answer, Err(Undone::NotKnown(why)) if why.contains("the daemon answered 401")),
             "{answer:?}"
         );
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
@@ -464,7 +709,7 @@ mod tests {
         });
         let answer = Asker::new(home.folder()).call(&an_ask("POST"));
         assert!(
-            matches!(&answer, Err(Asked::Broken(why)) if why.contains("not the daemon")),
+            matches!(&answer, Err(Undone::NotKnown(why)) if why.contains("not the daemon")),
             "{answer:?}"
         );
     }

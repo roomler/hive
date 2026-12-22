@@ -42,10 +42,7 @@ pub fn draw(buffer: &mut Buffer, shown: &Shown<'_>, depth: Depth) -> Drawn {
     let unread = shown.page.is_some_and(|page| page.more.accounts);
     let limit_rows = rows(limits.len() + usize::from(unread));
     let Some(areas) = layout::areas(width, height, rows(needs), limit_rows) else {
-        let line = format!(
-            "The cockpit needs {NARROWEST} columns and {LOWEST} rows: this terminal has {width} and {height}."
-        );
-        pen.text(0, 0, width, &line, Ink::Alarm);
+        too_small(&mut pen, width, height, shown);
         return Drawn {
             page: false,
             open: false,
@@ -100,6 +97,34 @@ pub fn draw(buffer: &mut Buffer, shown: &Shown<'_>, depth: Depth) -> Drawn {
         open = false;
     }
     Drawn { page: true, open }
+}
+
+/// Says in a window too small for the page what the page needs, and what waits for the person until then: a
+/// question that is open, or what is said of a call. Neither can be read here, so neither is drawn.
+fn too_small(pen: &mut Pen<'_>, width: u16, height: u16, shown: &Shown<'_>) {
+    let mut lines = layout::wrap(
+        &format!(
+            "The cockpit needs {NARROWEST} columns and {LOWEST} rows: this terminal has {width} and {height}."
+        ),
+        width,
+    );
+    let waits = match (&shown.view.overlay, shown.outcome) {
+        (Some(Overlay::Panel(_)), _) => {
+            Some("A question is open, and waits for your answer until then.")
+        }
+        (_, Some(outcome)) if outcome.bad => {
+            Some("What is said of a call waits for you until then.")
+        }
+        _ => None,
+    };
+    lines.extend(
+        waits
+            .into_iter()
+            .flat_map(|waits| layout::wrap(waits, width)),
+    );
+    for (offset, line) in lines.iter().take(usize::from(height)).enumerate() {
+        pen.text(0, rows(offset), width, line, Ink::Alarm);
+    }
 }
 
 /// The most rows that the words of an outcome take. A daemon that says more is cut, with the mark
@@ -1857,6 +1882,90 @@ mod tests {
             );
             assert!(lines[lines.len() - 1].contains("q quit"), "{screen}");
         }
+    }
+
+    #[test]
+    fn a_window_too_small_for_the_page_says_what_waits_for_the_person() {
+        let page = sample_page();
+        let outcome = |bad| Outcome {
+            what: "stop of reviewer".to_owned(),
+            said: "Refused. No.".to_owned(),
+            bad,
+            more: 0,
+        };
+        let said = |panel: bool, outcome: Option<&Outcome>, width, height| {
+            let mut view = View::new();
+            if panel {
+                view.overlay = Some(Overlay::Panel(Box::new(Lines(vec!["stop?".to_owned()]))));
+            }
+            let shown = Shown {
+                page: Some(&page),
+                view: &view,
+                trouble: None,
+                outcome,
+                extensions: &[],
+            };
+            let screen = text(&shown, width, height);
+            screen
+                .lines()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .trim_end()
+                .to_owned()
+        };
+        // At 40 columns every word of it stands, on as many rows as it needs.
+        let size = |width, height| {
+            format!(
+                "The cockpit needs 80 columns and 20 rows: this terminal has {width} and {height}."
+            )
+        };
+        assert_eq!(said(false, None, 40, 10), size(40, 10));
+        assert_eq!(said(false, None, 80, 19), size(80, 19));
+        let question = "A question is open, and waits for your answer until then.";
+        assert_eq!(
+            said(true, None, 40, 10),
+            format!("{} {question}", size(40, 10))
+        );
+        let call = "What is said of a call waits for you until then.";
+        let (bad, good) = (outcome(true), outcome(false));
+        assert_eq!(
+            said(false, Some(&bad), 60, 12),
+            format!("{} {call}", size(60, 12))
+        );
+        assert_eq!(said(false, Some(&good), 60, 12), size(60, 12));
+        assert_eq!(
+            said(true, None, 40, 1),
+            "The cockpit needs 80 columns and 20",
+            "one row"
+        );
+    }
+
+    #[test]
+    fn the_words_of_a_call_take_six_rows_and_no_more() {
+        let page = sample_page();
+        let view = View::new();
+        let rows = |words: usize| {
+            let outcome = Outcome {
+                what: "stop of reviewer".to_owned(),
+                said: vec!["w".repeat(70); words].join(" "),
+                bad: true,
+                more: 0,
+            };
+            let shown = Shown {
+                page: Some(&page),
+                view: &view,
+                trouble: None,
+                outcome: Some(&outcome),
+                extensions: &[],
+            };
+            let screen = text(&shown, 80, 20);
+            (
+                screen.matches(&"w".repeat(70)).count(),
+                screen.contains("w~"),
+            )
+        };
+        assert_eq!(rows(6), (6, false));
+        assert_eq!(rows(7), (6, true));
     }
 
     #[test]

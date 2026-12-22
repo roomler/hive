@@ -37,6 +37,8 @@ use super::{Failed, Options, api, remember, stream};
 pub struct Left {
     /// The names of the calls that had no answer then: the daemon may have taken each of them.
     pub unanswered: Vec<String>,
+    /// What the person had to see to and had not seen, each behind the name of its call.
+    pub unseen: Vec<String>,
     /// Whether the person left, or the terminal failed.
     pub ended: std::io::Result<()>,
 }
@@ -140,6 +142,7 @@ impl Started {
         drop(wires);
         Left {
             unanswered: cockpit.unanswered().to_vec(),
+            unseen: cockpit.unseen(),
             ended,
         }
     }
@@ -294,18 +297,44 @@ pub fn caller(mut asker: api::Asker, asks: &Receiver<Ask>, inputs: &Post, left: 
 mod tests {
     use std::time::Duration;
 
+    use hive_api::contract::door::{ApiFile, Token};
+    use hive_api::contract::proof::ProofKey;
     use hive_core::clock::SimulatedClock;
     use hive_testkit::mock_api::{self, MockApi};
     use hive_testkit::runner::home::Home;
+    use hive_tui::cockpit::Undone;
     use hive_tui::draw::TextScreen;
     use hive_tui::extend::Reply;
     use hive_tui::view::Selected;
     use hive_tui::view::keys::{Binding, Key};
 
     use super::*;
+    use crate::daemon::home::write_api_file;
 
     /// How long the tests wait for what comes at once.
     const WAIT: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn a_call_is_said_to_go_before_any_of_it_does() {
+        let home = Home::new("tui-wires-going").expect("a home");
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a port");
+        let file = ApiFile {
+            api: 1,
+            port: listener.local_addr().expect("an address").port(),
+            token: Token::from_bytes([7; 32]),
+            proof: ProofKey::from_bytes([8; 32]),
+        };
+        write_api_file(home.folder(), &file).expect("api.json is written");
+        let (calls, asks) = mpsc::channel();
+        let (post, inputs) = cockpit::inputs::channel();
+        calls.send(stop()).expect("taken");
+        let asker = api::Asker::new(home.folder());
+        // Nobody takes what is said, as the cockpit is gone: then nothing of the call goes out.
+        drop(inputs);
+        caller(asker, &asks, &post, &AtomicBool::new(false));
+        listener.set_nonblocking(true).expect("no wait");
+        assert!(listener.accept().is_err(), "the call went to the daemon");
+    }
 
     /// An extension that stops on `z`, with no question.
     struct Stops;
@@ -325,9 +354,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_cockpit_that_is_left_hands_on_the_calls_that_had_no_answer() {
-        let home = Home::new("tui-wires-left").expect("a home");
+    /// What a cockpit over the mock hands on as it is left, in a window of this size, after
+    /// `posted` came in.
+    fn left(home: &str, size: (u16, u16), posted: Vec<Input>) -> Left {
+        let home = Home::new(home).expect("a home");
         let mut options = mock_api::Options::new(
             mock_api::logs().join("seed"),
             home.folder().to_path_buf(),
@@ -342,13 +372,36 @@ mod tests {
         let Ok(started) = started else {
             panic!("the cockpit starts")
         };
-        // The keys come before every answer to the call that the first of them makes.
-        for key in ['z', 'q', 'q'] {
-            post.send(Input::Key(Key::Char(key), at)).expect("taken");
+        for input in posted {
+            post.send(input).expect("taken");
         }
-        let left = started.run_with(&mut TextScreen::new(120, 40), &inputs, &[&Stops]);
+        let left = started.run_with(&mut TextScreen::new(size.0, size.1), &inputs, &[&Stops]);
         assert!(left.ended.is_ok());
-        assert_eq!(left.unanswered, [stop().what]);
+        left
+    }
+
+    #[test]
+    fn a_cockpit_that_is_left_hands_on_the_calls_that_had_no_answer_and_what_was_not_seen() {
+        let at = "2026-12-06T10:00:00.000Z".parse().expect("a time");
+        let key = |key| Input::Key(Key::Char(key), at);
+        // The keys come before every answer to the call that the first of them makes.
+        let keys = vec![key('z'), key('q'), key('q')];
+        let handed = left("tui-wires-left", (120, 40), keys);
+        assert_eq!(handed.unanswered, [stop().what]);
+        assert!(handed.unseen.is_empty());
+
+        // A window too small for the page shows no words of a call.
+        let refused = Input::Answered {
+            what: stop().what,
+            answer: Err(Undone::Refused("No.".to_owned())),
+        };
+        let handed = left(
+            "tui-wires-unseen",
+            (60, 10),
+            vec![refused, key('q'), key('q')],
+        );
+        assert!(handed.unanswered.is_empty());
+        assert_eq!(handed.unseen, ["stop of reviewer: Refused. No."]);
     }
 
     fn stop() -> Ask {
@@ -389,7 +442,7 @@ mod tests {
             assert!(matches!(
                 answered,
                 Ok(Input::Answered {
-                    answer: Err(Asked::NoDaemon),
+                    answer: Err(Undone::NotSent(_)),
                     ..
                 })
             ));
