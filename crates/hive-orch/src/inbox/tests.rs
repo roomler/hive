@@ -20,6 +20,7 @@ use super::source::{Id, Idle, Question, Waits, done, permissions};
 mod answer;
 mod fold;
 mod rank;
+mod takes;
 mod waiting;
 
 /// The instant `minutes` after the start of every test.
