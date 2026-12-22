@@ -2333,13 +2333,14 @@ fn a_late_earlier_start_of_a_folded_session_leaves_its_first_start_counted() {
     );
 }
 
-/// That the groups of `tree` that ended before `before`, read a group at a time
-/// (`Tree::ended_of`, from each run that the tree shows), are those that `Parted::ended` reads
-/// from the whole tree, and that each read gives its groups in the order in which the whole tree
-/// gives them: the workers, the sessions, and then the rest. Each group whose run the tree holds
-/// (`Tree::group`) is read by that run. A group whose run the tree holds nothing of is a session
-/// that folds as a part, named by the run of its id, and that run gives none: the part is read
-/// through another run of its group, as above. Gives how many such parts there are.
+/// That the groups of `tree` that ended before `before`, read a group at a time (`Tree::ended_of`,
+/// from each run that the tree shows), are those that `Parted::ended` reads from the whole tree,
+/// and that `Parted::ended_among` gives for some runs the groups of those runs, and that each read
+/// gives its groups in the order in which the whole tree gives them: the workers, the sessions, and
+/// then the rest. Each group whose run the tree holds (`Tree::group`) is read by that run. A group
+/// whose run the tree holds nothing of is a session that folds as a part, named by the run of its
+/// id, and that run gives none: the part is read through another run of its group, as above. Gives
+/// how many such parts there are.
 fn ended_of_reads_as_ended(tree: &Tree, before: Timestamp, when: &str) -> usize {
     let mut ended = tree.ended(before);
     let mut by_another = 0;
@@ -2378,11 +2379,47 @@ fn ended_of_reads_as_ended(tree: &Tree, before: Timestamp, when: &str) -> usize 
             groups.iter().collect::<Vec<_>>(),
             "{when}: a read of one group gives its groups in the order of the whole tree: {FOLD}"
         );
+        assert_eq!(
+            tree.ended_among(&BTreeSet::from([Key::Run(shown.id)]), before),
+            groups,
+            "{when}: a rebuild that asks for one run reads the group of that run: {FOLD}"
+        );
+        for session in tree.group(shown.id).into_iter().flat_map(|of| of.sessions) {
+            assert_eq!(
+                tree.ended_among(&BTreeSet::from([Key::Session(session)]), before),
+                groups,
+                "{when}: a session leads to the group of its run: {FOLD}"
+            );
+        }
         for group in groups {
             if !read.contains(&group) {
                 read.push(group);
             }
         }
+    }
+    let shown: BTreeSet<RunId> = tree.runs().iter().map(|run| run.id).collect();
+    assert_eq!(
+        tree.ended_among(&shown.iter().copied().map(Key::Run).collect(), before),
+        ended,
+        "{when}: every run that the tree shows, asked for at once, gives each group once and in \
+         order: {FOLD}"
+    );
+    let (one, other): (Vec<RunId>, Vec<RunId>) =
+        shown.iter().partition(|run| run.as_bytes()[15] % 2 == 0);
+    for some in [one, other] {
+        let some: BTreeSet<RunId> = some.into_iter().collect();
+        let of_some: Vec<Group> = (some.iter())
+            .flat_map(|run| tree.ended_of(*run, before))
+            .collect();
+        let expected: Vec<&Group> = (ended.iter())
+            .filter(|group| of_some.contains(group))
+            .collect();
+        let given = tree.ended_among(&some.into_iter().map(Key::Run).collect(), before);
+        assert_eq!(
+            given.iter().collect::<Vec<_>>(),
+            expected,
+            "{when}: some runs give the groups that they lead to and no other: {FOLD}"
+        );
     }
     ended.sort_by_key(|group| group.run);
     read.sort_by_key(|group| group.run);
