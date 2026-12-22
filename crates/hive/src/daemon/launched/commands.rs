@@ -357,7 +357,7 @@ impl Recording {
     pub fn harness_id(&self) -> Option<&ExternalId> {
         match &self.what {
             What::Launch(launch, _) => launch.harness_id.as_ref(),
-            What::Prompt(..) | What::Interrupt(_) | What::Stop(_) => None,
+            What::Prompt(..) | What::Interrupt(_) | What::Answer(..) | What::Stop(_) => None,
         }
     }
 
@@ -404,7 +404,7 @@ impl Recording {
                 prompt: prompt.clone(),
             }),
             What::Stop(_) => Some(Pending::Stop { event: id }),
-            What::Launch(..) | What::Interrupt(_) => None,
+            What::Launch(..) | What::Interrupt(_) | What::Answer(..) => None,
         };
         let pending = folder
             .zip(pending)

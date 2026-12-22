@@ -52,7 +52,10 @@
 //! the command is tried again after a pause that grows from [`AGAIN_FIRST`] to [`AGAIN_LONGEST`], and
 //! the later commands of that session wait, while those of the other sessions go on. A keeper that
 //! does not answer is asked for [`ACT_MOST`] at the most: a prompt is then given up, and a stop is
-//! left to the next start of the part. What a running part does not do of a command whose record is
+//! left to the next start of the part. The part has one thread for this: a keeper that takes a
+//! connection and then says nothing holds it for 20 s at each try, and one that proved itself and then
+//! gives no answer for up to a minute more, in which no command of another session is done. What a
+//! running part does not do of a command whose record is
 //! kept, it says in the daemon's log, and so does a start of a prompt or a stop that an earlier
 //! daemon kept. Of two commands that a kill cut nothing is said, since nothing is kept of them: an
 //! interrupt, and a launch that was recorded and had not begun, whose record `session.launched` then
@@ -73,6 +76,30 @@
 //! given only where the intake says that it is kept ([`Intake::take`]). One that it does not keep is
 //! given again after a pause that grows as that of a command, before the lines after it, and until
 //! each is kept the part removes nothing that it keeps of the session.
+//!
+//! An answer of the person to a permission that a session asked for comes from another part of the
+//! daemon, the inbox, through [`Answers`]. It names the event that records it, the session and the
+//! harness's id of the call that waits, and takes its turn among the commands of the session: the
+//! part's thread waits for the writer to pass the job that wrote the event, and sends nothing where
+//! the log does not hold it. What became of the answer is told once, as [`Outcome`], whatever
+//! happens to the session or to the part. An answer that did not reach the session is also said in
+//! the daemon's log, with its call.
+//!
+//! Which calls wait is known from the stream of the session. After a restart the part reads that
+//! stream from its start, so an answer is held until the stream was read to its end, with what the
+//! session wrote while the answer waited, and is sent only then: a request that the session closed takes nothing and
+//! is told as gone, and a call that was asked again takes the answer under the request that waits. A
+//! call that took its answer before the restart waits again in that reading, while the tool that it
+//! allowed still runs. Its keeper lives on and refuses a second answer to one request
+//! ([`super::keeper::once`]), so the first verdict stands. It names the event that records the first,
+//! by which the part tells an answer that reached the session at an earlier try from one that came
+//! second. Where an answer went out to the keeper and nothing tells what came of it, it is told as
+//! not known, and never as gone or as not reached. The keeper of an earlier build, whose session runs
+//! on across an update, refuses an ask that names a record: no answer reaches such a session, each is
+//! told as not reached, and the person answers in the session itself.
+//!
+//! An answer is not kept for the next start of the part, unlike a prompt: who handed it is told
+//! that it was not given, holds its event, and may hand it again.
 //!
 //! A part that stops, or that the daemon drops as a killed daemon would, takes nothing more of the
 //! streams that it followed: the sessions run on in their keepers, and the next start of the part
@@ -102,6 +129,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -113,13 +141,16 @@ use std::thread::{JoinHandle, ThreadId};
 use serde::{Deserialize, Serialize};
 
 use hive_adapter::{
-    Control, ControlError, Cx, Declaration, EndedTurn, HarnessVersion, IdScope, Known, Launch,
-    Observed, Reach, Sink, Standing, Steer, Tested, Tree,
+    Capability, Control, ControlError, Cx, Declaration, EndedTurn, HarnessVersion, IdScope, Known,
+    Launch, Observed, Reach, Sink, Standing, Steer, Tested, Tree,
 };
-use hive_claude::launch::control::{ClaudeControl, Definitions, Logins, Observing, Seams, id_of};
-use hive_claude::launch::spawn::{Held, Spawn};
+use hive_claude::launch::control::{
+    AsksAQuestion, ClaudeControl, Definitions, Logins, Observing, Seams, id_of,
+};
+use hive_claude::launch::spawn::{Held, Spawn, Untold, WrittenBefore};
 use hive_core::clock::{Clock, Entropy};
 use hive_core::event::EventId;
+use hive_core::event::permission::PermissionVerdict;
 use hive_core::id::{AgentId, ExternalId, NodeId, RunId, SessionId, TurnId};
 use hive_core::placement::AccountRef;
 use hive_core::spine::EndCause;
@@ -127,7 +158,7 @@ use hive_core::spine::EndCause;
 use super::commands::{Commands, LaunchSeams, Recorded};
 #[cfg(target_os = "linux")]
 use super::keeper::boot;
-use super::keeper::{REACH, Record, STREAM, TREE, prompt_id};
+use super::keeper::{REACH, Record, STREAM, TREE, once, the_prompt};
 use super::spawn::{AGAIN_MOST, AGAIN_PACE, Given as Gave, KeeperSpawn};
 use crate::daemon::diagnostics::Diagnostics;
 use crate::daemon::parts::{Part, With};
@@ -348,8 +379,191 @@ pub(super) enum What {
     Prompt(SessionId, String, ExternalId),
     /// An interrupt.
     Interrupt(SessionId),
+    /// The person's answer to a permission that the session asked for.
+    Answer(SessionId, Answer),
     /// A stop, after which the part holds the session no more.
     Stop(SessionId),
+}
+
+/// The person's answers to the permissions that the sessions of the part ask for: a handle for
+/// another part of the daemon, which works for as long as the part runs, and finds the sessions
+/// that the part holds again after it started again.
+#[derive(Clone)]
+pub struct Answers {
+    shared: Arc<Shared>,
+}
+
+/// What became of an answer that the part took ([`Answers::answer`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Outcome {
+    /// The session was given it.
+    Reached,
+    /// The session was given an answer to that request before, the one that this event records, and
+    /// that one stands.
+    AlreadyAnswered(EventId),
+    /// No call of that id waits for an answer: the session never asked for it, closed it, or
+    /// ended. A call that was answered before the part last started, and that the session closed
+    /// since, is told so too.
+    Gone,
+    /// The call asks the person a question, and a yes gives it no answer. It waits on.
+    AsksAQuestion,
+    /// The session was not given it, and the call may wait still: the log does not hold its event,
+    /// the session was stopped first, its keeper took no ask, or the part stopped.
+    NotReached,
+    /// The session may have it and may not: it went out to the keeper, and nothing told what came of
+    /// it before the call closed, the session ended, the part stopped or the bound of the tries
+    /// passed. The person looks at the session.
+    Unknown,
+}
+
+/// Who is told what became of an answer.
+type Told = Box<dyn FnOnce(Outcome) + Send>;
+
+/// An answer to a permission, with who is told what became of it.
+pub(super) struct Answer {
+    session: SessionId,
+    /// The harness's id of the call that waits.
+    call: ExternalId,
+    verdict: PermissionVerdict,
+    /// Who is told, until they were.
+    told: Mutex<Option<Told>>,
+    /// Whether a try went out to the keeper that then did not say what came of it.
+    out: AtomicBool,
+    diagnostics: Diagnostics,
+}
+
+impl Answer {
+    /// Whether a try of it may have reached the session, though nothing says so.
+    fn may_have_reached(&self) -> bool {
+        self.out.load(Ordering::SeqCst)
+    }
+
+    /// What the daemon's log says of the answer where it did not reach the session for the reason
+    /// `why`, or where nothing tells whether it did.
+    fn words(&self, why: &str) -> String {
+        let (call, session) = (self.call.reported(), self.session);
+        if self.may_have_reached() {
+            format!(
+                "launched: whether the answer to the call {call} reached the session {session} is not known: {why}; look at the session"
+            )
+        } else {
+            format!(
+                "launched: the answer to the call {call} of the session {session} is not sent: {why}"
+            )
+        }
+    }
+
+    /// Tells what became of the answer, where nothing was told of it yet, and whether it was told
+    /// now. One that may have reached the session is never told as gone or as not reached.
+    fn tell(&self, answered: Outcome) -> bool {
+        let answered = match answered {
+            Outcome::Gone | Outcome::NotReached if self.may_have_reached() => Outcome::Unknown,
+            answered => answered,
+        };
+        let told = self
+            .told
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        match told {
+            Some(told) => {
+                told(answered);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+impl Drop for Answer {
+    /// An answer that the part lets go without a word, as one that still waited when the part
+    /// stopped, was not given, or may have been.
+    fn drop(&mut self) {
+        if self.tell(Outcome::NotReached) {
+            self.diagnostics.say(self.words("the part stopped"));
+        }
+    }
+}
+
+/// The part gives a session no answer: it holds no session of that id, it does not run, or it
+/// cannot answer the session, whose version the declaration does not test, or whose harness takes
+/// no answer from outside as the declaration has it. The person answers in the session itself.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NotHeld;
+
+impl fmt::Display for NotHeld {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the daemon holds no launched session of that id that it can answer")
+    }
+}
+
+impl std::error::Error for NotHeld {}
+
+impl Answers {
+    /// Hands the part the person's `verdict` on the permission that `session` asked for, for the
+    /// call `call`, the harness's id that `permission.requested` names. `record` is the event that
+    /// records the answer.
+    ///
+    /// The job of the store's writer that writes that event may call this once it wrote it, before
+    /// its commit, as the commands of the part do: the part waits for the writer to pass the job,
+    /// and gives the session nothing where the log then does not hold the event. So the caller
+    /// waits for no commit. This waits only for the lock of the part, and returns before the
+    /// session is given the verdict.
+    ///
+    /// `told` is called once with what became of the answer, on the thread that does the commands
+    /// of the part, so it hands that on and returns. It is called too where the part stops first.
+    ///
+    /// # Errors
+    ///
+    /// [`NotHeld`], with nothing handed and `told` never called, where the part can give that
+    /// session no answer. A session that ended by itself is held until the part lets it go: an
+    /// answer to it is taken, and told as [`Outcome::Gone`].
+    pub fn answer(
+        &self,
+        record: EventId,
+        session: SessionId,
+        call: ExternalId,
+        verdict: PermissionVerdict,
+        told: impl FnOnce(Outcome) + Send + 'static,
+    ) -> Result<(), NotHeld> {
+        if !self
+            .shared
+            .given
+            .declaration
+            .can(Capability::AnswerPermission)
+        {
+            return Err(NotHeld);
+        }
+        let running = self
+            .shared
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let part = running.as_ref().ok_or(NotHeld)?;
+        let holding = part.held.get(&session).ok_or(NotHeld)?;
+        if holding.tested.is_none() {
+            return Err(NotHeld);
+        }
+        let untaken = part.hand(Act {
+            record: Recorded { event: record },
+            what: What::Answer(
+                session,
+                Answer {
+                    session,
+                    call,
+                    verdict,
+                    told: Mutex::new(Some(Box::new(told))),
+                    out: AtomicBool::new(false),
+                    diagnostics: part.diagnostics.clone(),
+                },
+            ),
+            pending: None,
+        });
+        // What the part did not take is told outside its lock.
+        drop(running);
+        drop(untaken);
+        Ok(())
+    }
 }
 
 impl Launched {
@@ -367,6 +581,13 @@ impl Launched {
     /// The commands of the sessions, which answer over what the part holds.
     pub fn commands(&self) -> Commands {
         Commands::over(Arc::clone(&self.shared))
+    }
+
+    /// The person's answers to the sessions, for the part of the daemon that takes them.
+    pub fn answers(&self) -> Answers {
+        Answers {
+            shared: Arc::clone(&self.shared),
+        }
     }
 
     /// Hive's ids of the sessions that the part holds now.
@@ -683,6 +904,7 @@ impl Part for Launched {
             clock: Arc::clone(with.clock),
             diagnostics: with.diagnostics.clone(),
             open: Arc::clone(&open),
+            answered: Mutex::default(),
         };
         let (awake, pauses) = mpsc::channel();
         let attacher = Attacher {
@@ -726,9 +948,9 @@ impl Part for Launched {
 }
 
 impl Running {
-    /// Hands `act` to the thread of the part.
-    pub(super) fn hand(&self, act: Act) {
-        let _ = self.acts.send(act);
+    /// Hands `act` to the thread of the part, and gives it back where that thread ended.
+    pub(super) fn hand(&self, act: Act) -> Option<Act> {
+        self.acts.send(act).err().map(|unsent| unsent.0)
     }
 }
 
@@ -1280,6 +1502,9 @@ struct Worker {
     clock: Arc<dyn Clock>,
     diagnostics: Diagnostics,
     open: Arc<AtomicBool>,
+    /// The calls that were given an answer, as the part learnt since it started, with their
+    /// sessions, and the event that records each.
+    answered: Mutex<BTreeMap<(SessionId, String), EventId>>,
 }
 
 /// The commands of one session that the part has not done, in the order in which they were
@@ -1462,10 +1687,15 @@ impl Worker {
         match self.kept(act.record.event) {
             Some(true) => {}
             Some(false) => {
-                self.diagnostics.say(format!(
-                    "launched: the record {} of a command was not kept; the command does nothing",
-                    act.record.event
-                ));
+                let why = format!("its record {} was not kept", act.record.event);
+                if let What::Answer(_, answer) = &act.what {
+                    self.diagnostics.say(answer.words(&why));
+                    answer.tell(Outcome::NotReached);
+                } else {
+                    self.diagnostics.say(format!(
+                        "launched: a command of the session {session} does nothing: {why}"
+                    ));
+                }
                 self.unkept(&act);
                 return queue.next(counted.now());
             }
@@ -1511,6 +1741,7 @@ impl Worker {
                 )),
             },
             What::Interrupt(_) => self.interrupt(session),
+            What::Answer(_, answer) => self.answer(session, answer, act.record.event, queue),
             What::Stop(_) => {
                 let before = queue.ended;
                 let tried = self.stop(session, &mut queue.ended);
@@ -1567,6 +1798,9 @@ impl Worker {
                             "{words}; it was tried for {tried} s, and is given up"
                         ));
                     }
+                    if let What::Answer(_, answer) = &act.what {
+                        answer.tell(Outcome::NotReached);
+                    }
                     self.unkept(&act);
                 }
                 queue.next(now);
@@ -1604,6 +1838,11 @@ impl Worker {
         let what = match &act.what {
             What::Prompt(_, _, prompt) => format!("the prompt {prompt}"),
             What::Interrupt(_) => "the interrupt".into(),
+            What::Answer(_, answer) => {
+                self.diagnostics.say(answer.words(why));
+                answer.tell(Outcome::NotReached);
+                return self.unkept(act);
+            }
             What::Stop(_) => "the stop".into(),
             What::Launch(..) => "the launch".into(),
         };
@@ -1815,9 +2054,13 @@ impl Worker {
             }
             Err(error) => match kind_of(&error) {
                 Some(io::ErrorKind::AlreadyExists) => Tried::Done,
-                Some(io::ErrorKind::Other) => Tried::GivenUp(format!(
-                    "launched: the {what} of the session {session} failed: {error}"
-                )),
+                // The keeper refused. A tell of it that does not read refuses nothing: it is asked again,
+                // and says whether it wrote the line.
+                Some(io::ErrorKind::Other) if !met_by(&error).is_some_and(Untold::is) => {
+                    Tried::GivenUp(format!(
+                        "launched: the {what} of the session {session} failed: {error}"
+                    ))
+                }
                 Some(_) => Tried::Unanswered(format!(
                     "launched: the {what} of the session {session} is not sent yet: {error}"
                 )),
@@ -1828,6 +2071,151 @@ impl Worker {
                     "launched: the {what} of the session {session} failed: {error}"
                 )),
             },
+        }
+    }
+
+    /// Gives the session `session` the answer `answer`, which `record` records, and tells what became of
+    /// it. It is sent only once the stream was read as far as it goes now, so that a request which the
+    /// session closed since takes nothing. A keeper that is there and did not answer is asked again: it
+    /// writes one answer to a request, and names the record of the one that it wrote.
+    fn answer(
+        &self,
+        session: SessionId,
+        answer: &Answer,
+        record: EventId,
+        queue: &mut Queue,
+    ) -> Tried {
+        let call = answer.call.reported().into_owned();
+        let ended = |answered: Outcome, why: &str| {
+            let words = answer.words(why);
+            answer.tell(answered);
+            Tried::GivenUp(words)
+        };
+        let again = |why: &str| {
+            Tried::Unanswered(if answer.may_have_reached() {
+                format!(
+                    "launched: whether the answer to the call {call} reached the session {session} is not known yet: {why}"
+                )
+            } else {
+                format!(
+                    "launched: the answer to the call {call} of the session {session} is not sent yet: {why}"
+                )
+            })
+        };
+        let holding = match self.held(session) {
+            Ok(Some(holding)) => holding,
+            Ok(None) => return ended(Outcome::Gone, "the session ended"),
+            Err(shut) => return shut,
+        };
+        let Some(tested) = &holding.tested else {
+            return ended(Outcome::NotReached, "its version is not tested");
+        };
+        match self.read(&holding) {
+            Some(true) => {}
+            Some(false) => {
+                queue.again.pause = LOOK_FIRST;
+                return again("the stream of the session is not read again yet");
+            }
+            None => {
+                return ended(
+                    Outcome::NotReached,
+                    "the stream of the session is read no more",
+                );
+            }
+        }
+        // The answer that the session was given to this call, told as the first of two.
+        let given = |by: EventId| {
+            self.answered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert((session, call.clone()), by);
+            if by == record {
+                answer.tell(Outcome::Reached);
+                return Tried::Done;
+            }
+            answer.tell(Outcome::AlreadyAnswered(by));
+            Tried::GivenUp(format!(
+                "launched: the answer to the call {call} of the session {session} is not sent: the session was given the answer {by} before"
+            ))
+        };
+        let reach = Reach::new(holding.kept.reach.clone());
+        let error = match self.control.answer_permission(
+            &reach,
+            &answer.call,
+            answer.verdict,
+            tested,
+            &record.to_string(),
+        ) {
+            Ok(()) => return given(record),
+            Err(error) => error,
+        };
+        let error = match error {
+            ControlError::Gone => {
+                let before = self
+                    .answered
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&(session, call.clone()))
+                    .copied();
+                return match before {
+                    Some(by) => given(by),
+                    None if absent(&holding.folder.join(REACH)) => {
+                        ended(Outcome::Gone, "the session no longer runs")
+                    }
+                    None => ended(Outcome::Gone, "no call of that id waits for an answer"),
+                };
+            }
+            ControlError::Harness(why) if why.is::<AsksAQuestion>() => {
+                return ended(Outcome::AsksAQuestion, &why.to_string());
+            }
+            error => error,
+        };
+        let Some(met) = met_by(&error) else {
+            return ended(Outcome::NotReached, &error.to_string());
+        };
+        match met.kind() {
+            io::ErrorKind::AlreadyExists => {
+                let by = met
+                    .get_ref()
+                    .and_then(|inner| inner.downcast_ref::<WrittenBefore>())
+                    .and_then(|before| before.by.as_deref()?.parse().ok());
+                match by {
+                    Some(by) => given(by),
+                    // No answer of the part goes out without its record.
+                    None => {
+                        answer.out.store(true, Ordering::SeqCst);
+                        ended(Outcome::Unknown, "its request was answered by no record")
+                    }
+                }
+            }
+            // A tell that does not read says nothing of the answer, whatever kind its error has.
+            io::ErrorKind::Other if !Untold::is(met) => {
+                ended(Outcome::NotReached, &error.to_string())
+            }
+            _ => {
+                if Untold::is(met) {
+                    answer.out.store(true, Ordering::SeqCst);
+                }
+                again(&error.to_string())
+            }
+        }
+    }
+
+    /// Whether the control read the stream of the session `holding` to its end, as it is now, and
+    /// `None` where it reads that stream no more.
+    fn read(&self, holding: &Holding) -> Option<bool> {
+        let held: Held = serde_json::from_str(&holding.kept.reach).ok()?;
+        match self.spawn.given(&held.process) {
+            Some(Gave::Whole) => Some(true),
+            // The end is asked for at each look: what the session wrote while an answer waited may
+            // close its request too.
+            Some(Gave::Following) => Some(match fs::metadata(holding.folder.join(STREAM)) {
+                Ok(stream) => self.spawn.read_to(&held.process) >= stream.len(),
+                Err(error) => error.kind() == io::ErrorKind::NotFound,
+            }),
+            Some(Gave::Broken) => None,
+            // The part did not take the session up again yet.
+            None => Some(false),
         }
     }
 
@@ -1929,6 +2317,10 @@ impl Worker {
         if let Some(running) = running.as_mut() {
             running.held.remove(&session);
         }
+        self.answered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(answered, _), _| *answered != session);
         Tried::Done
     }
 }
@@ -1952,10 +2344,11 @@ fn took(folder: &Path, prompt: &ExternalId) -> bool {
         return false;
     };
     let prompt = prompt.reported();
+    let taken = the_prompt(&prompt);
     io::BufRead::split(io::BufReader::new(stream), b'\n')
         .map_while(Result::ok)
         .filter_map(|line| String::from_utf8(line).ok())
-        .any(|line| line.contains(&*prompt) && prompt_id(&line).as_deref() == Some(&*prompt))
+        .any(|line| line.contains(&*prompt) && once(&line).as_deref() == Some(&*taken))
 }
 
 /// Puts `act` behind the other commands of its session. A stop and an interrupt are seen to at once,
@@ -1963,7 +2356,10 @@ fn took(folder: &Path, prompt: &ExternalId) -> bool {
 fn join(queues: &mut BTreeMap<SessionId, Queue>, act: Act, now: u64) {
     let session = match &act.what {
         What::Launch(_, kept) => kept.session,
-        What::Prompt(session, ..) | What::Interrupt(session) | What::Stop(session) => *session,
+        What::Prompt(session, ..)
+        | What::Interrupt(session)
+        | What::Answer(session, ..)
+        | What::Stop(session) => *session,
     };
     let queue = queues.entry(session).or_default();
     let stops = |act: &Act| matches!(act.what, What::Stop(_));
@@ -1980,10 +2376,15 @@ fn join(queues: &mut BTreeMap<SessionId, Queue>, act: Act, now: u64) {
 
 /// The kind of the error of the system that the control met, where it met one.
 fn kind_of(error: &ControlError) -> Option<io::ErrorKind> {
+    met_by(error).map(io::Error::kind)
+}
+
+/// The error of the system that the control met, where it met one.
+fn met_by(error: &ControlError) -> Option<&io::Error> {
     let ControlError::Harness(error) = error else {
         return None;
     };
-    error.downcast_ref::<io::Error>().map(io::Error::kind)
+    error.downcast_ref::<io::Error>()
 }
 
 /// The thread of the part that takes up again the sessions that it kept, at its start.

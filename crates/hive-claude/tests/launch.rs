@@ -11,7 +11,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
@@ -24,7 +24,7 @@ use hive_adapter::{
 use hive_claude::adapter::{declaration, harness};
 use hive_claude::launch::args::{Arg, Asked, Definition, Effect, Mode, Widening, render};
 use hive_claude::launch::control::{
-    ClaudeControl, Definitions, Logins, Observing, Seams, repository_root, settings,
+    AsksAQuestion, ClaudeControl, Definitions, Logins, Observing, Seams, repository_root, settings,
 };
 use hive_claude::launch::env::{
     ANTHROPIC_CONFIG, CONFIG_DIR, EnvPlan, EnvValue, LOGINS, Login, OVERRIDES, anthropic_folder,
@@ -1253,8 +1253,11 @@ struct Recorder {
     seen: Mutex<Vec<String>>,
     /// Whether a send to it fails, as to a process whose input closed.
     deaf: bool,
-    /// Whether the next send to it fails, once, as a write that the system refuses.
-    refusing: AtomicBool,
+    /// What the session writes during the next send to it, and the kind of the error of that send,
+    /// where it fails.
+    refusing: Mutex<Option<(Option<std::io::ErrorKind>, Option<Value>)>>,
+    /// What the test does during the next send to it.
+    meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Where the lines of the latest process that it started or reached go.
     lines: Mutex<Option<Arc<dyn Lines>>>,
     /// The kind of the error of each attach from now, where one fails.
@@ -1267,7 +1270,8 @@ impl Recorder {
             version: version.map(str::to_owned),
             seen: Mutex::default(),
             deaf: false,
-            refusing: AtomicBool::new(false),
+            refusing: Mutex::default(),
+            meanwhile: Mutex::default(),
             lines: Mutex::default(),
             attach_fails: Mutex::default(),
         })
@@ -1279,7 +1283,8 @@ impl Recorder {
             version: version.map(str::to_owned),
             seen: Mutex::default(),
             deaf: true,
-            refusing: AtomicBool::new(false),
+            refusing: Mutex::default(),
+            meanwhile: Mutex::default(),
             lines: Mutex::default(),
             attach_fails: Mutex::default(),
         })
@@ -1303,9 +1308,15 @@ impl Recorder {
         self.lines.lock().unwrap().clone().unwrap()
     }
 
-    /// Makes the next send fail, once.
-    fn refuse_next(&self) {
-        self.refusing.store(true, Ordering::SeqCst);
+    /// Makes the next send fail, once, with an error of this kind, after the session wrote this
+    /// line.
+    fn fail_next(&self, kind: std::io::ErrorKind, writes: Option<Value>) {
+        *self.refusing.lock().unwrap() = Some((Some(kind), writes));
+    }
+
+    /// Makes the session write this line during the next send, which does not fail.
+    fn write_during_next(&self, line: Value) {
+        *self.refusing.lock().unwrap() = Some((None, Some(line)));
     }
 }
 
@@ -1341,8 +1352,18 @@ impl Spawn for Recorder {
         if self.deaf {
             return Err(std::io::ErrorKind::BrokenPipe.into());
         }
-        if self.refusing.swap(false, Ordering::SeqCst) {
-            return Err(std::io::ErrorKind::Other.into());
+        let meanwhile = self.meanwhile.lock().unwrap().take();
+        if let Some(meanwhile) = meanwhile {
+            meanwhile();
+        }
+        let refusing = self.refusing.lock().unwrap().take();
+        if let Some((kind, writes)) = refusing {
+            if let Some(line) = writes {
+                self.write(&line);
+            }
+            if let Some(kind) = kind {
+                return Err(kind.into());
+            }
         }
         Ok(())
     }
@@ -2566,6 +2587,34 @@ fn an_answer_goes_to_the_request_of_its_call_and_closes_it() {
     control.steer(&reach, yes("toolu_4"), &tested).unwrap();
 }
 
+/// A yes to the permission of the tool of questions would give the agent no answer: it sends
+/// nothing and is refused with a reason of its own, and the question waits on for its answer.
+#[test]
+fn a_yes_to_a_question_is_refused_and_the_question_waits_on() {
+    let scratch = Scratch::new("control-question");
+    let (control, spawn, tested, reach) = answering(&scratch);
+    let questions = json!({ "questions": [{ "question": "Which branch?", "options": [] }] });
+    for (request, call) in [("req-1", "toolu_1"), ("req-2", "toolu_2")] {
+        spawn.write(&can_use(request, QUESTION_TOOL, call, &questions));
+    }
+    let before = spawn.seen().len();
+    let refused = control.steer(&reach, yes("toolu_1"), &tested);
+    assert!(
+        matches!(&refused, Err(ControlError::Harness(why)) if why.is::<AsksAQuestion>()),
+        "look at steer in crates/hive-claude/src/launch/control.rs: {refused:?}"
+    );
+    assert_eq!(spawn.seen().len(), before, "a yes to a question is sent");
+    control
+        .steer(&reach, reply("toolu_1", "The release branch."), &tested)
+        .unwrap();
+    control.steer(&reach, no("toolu_2"), &tested).unwrap();
+    let behaviours: Vec<Value> = spawn.seen()[before..]
+        .iter()
+        .map(|seen| sent(seen)["response"]["response"]["behavior"].clone())
+        .collect();
+    assert_eq!(behaviours, ["allow", "deny"]);
+}
+
 /// The result of a call, its denial and the end of the turn close what waits, so that no answer
 /// goes to them; a reattach starts the session with nothing that waits, and the stream read again
 /// from its start opens again what it asks.
@@ -2853,12 +2902,15 @@ fn an_answer_whose_line_fails_leaves_its_request_waiting() {
         "toolu_1",
         &json!({ "command": "ls" }),
     ));
-    spawn.refuse_next();
-    let failed = control.steer(&reach, no("toolu_1"), &tested);
-    assert!(
-        matches!(failed, Err(ControlError::Harness(_))),
-        "{failed:?}"
-    );
+    // A pipe that broke tells as little of the line as a write that the system refused.
+    for kind in [std::io::ErrorKind::Other, std::io::ErrorKind::BrokenPipe] {
+        spawn.fail_next(kind, None);
+        let failed = control.steer(&reach, no("toolu_1"), &tested);
+        assert!(
+            matches!(failed, Err(ControlError::Harness(_))),
+            "{failed:?}"
+        );
+    }
     let before = spawn.seen().len();
     control.steer(&reach, yes("toolu_1"), &tested).expect(
         "the request waits again: look at answer in crates/hive-claude/src/launch/control.rs",
@@ -2866,6 +2918,114 @@ fn an_answer_whose_line_fails_leaves_its_request_waiting() {
     let again = sent(&spawn.seen()[before]);
     assert_eq!(again["response"]["request_id"], "req-1");
     assert_eq!(again["response"]["response"]["behavior"], "allow");
+}
+
+/// A session that closed the request while the line of its answer failed asks for it no longer, and
+/// one that asked for the call again meanwhile takes the answer under its new request.
+#[test]
+fn a_request_that_the_session_closed_while_its_answer_failed_waits_no_longer() {
+    let scratch = Scratch::new("control-answer-closed");
+    let (control, spawn, tested, reach) = answering(&scratch);
+    let command = json!({ "command": "ls" });
+    let asked = |request: &str| can_use(request, "Bash", "toolu_1", &command);
+    spawn.write(&asked("req-1"));
+    let cancelled = json!({ "type": "control_cancel_request", "request_id": "req-1" });
+    spawn.fail_next(std::io::ErrorKind::TimedOut, Some(cancelled));
+    assert!(control.steer(&reach, no("toolu_1"), &tested).is_err());
+    let before = spawn.seen().len();
+    assert!(
+        matches!(
+            control.steer(&reach, no("toolu_1"), &tested),
+            Err(ControlError::Gone)
+        ),
+        "a request that the session closed waits again: look at settle in crates/hive-claude/src/launch/control.rs"
+    );
+    assert_eq!(spawn.seen().len(), before, "it is sent");
+
+    spawn.write(&asked("req-2"));
+    spawn.fail_next(std::io::ErrorKind::TimedOut, Some(asked("req-3")));
+    assert!(control.steer(&reach, no("toolu_1"), &tested).is_err());
+    let before = spawn.seen().len();
+    control.steer(&reach, no("toolu_1"), &tested).unwrap();
+    assert_eq!(
+        sent(&spawn.seen()[before])["response"]["request_id"],
+        "req-3"
+    );
+}
+
+/// A call that the session asks for again while the answer to its first request is on its way waits
+/// under the new request, which that answer does not close.
+#[test]
+fn an_answer_closes_no_request_that_the_session_made_meanwhile() {
+    let scratch = Scratch::new("control-answer-meanwhile");
+    let (control, spawn, tested, reach) = answering(&scratch);
+    let command = json!({ "command": "ls" });
+    let asked = |request: &str| can_use(request, "Bash", "toolu_1", &command);
+    spawn.write(&asked("req-1"));
+    spawn.write_during_next(asked("req-2"));
+    control.steer(&reach, no("toolu_1"), &tested).unwrap();
+    let before = spawn.seen().len();
+    control.steer(&reach, no("toolu_1"), &tested).expect(
+        "the new request waits: look at settle in crates/hive-claude/src/launch/control.rs",
+    );
+    assert_eq!(
+        sent(&spawn.seen()[before])["response"]["request_id"],
+        "req-2"
+    );
+}
+
+/// A second answer to a request while the first is on its way sends nothing and is `Gone`.
+#[test]
+fn a_second_answer_while_the_first_is_on_its_way_sends_nothing() {
+    let scratch = Scratch::new("control-answer-twice");
+    let (control, spawn, tested, reach) = answering(&scratch);
+    spawn.write(&can_use(
+        "req-1",
+        "Bash",
+        "toolu_1",
+        &json!({ "command": "ls" }),
+    ));
+    let before = spawn.seen().len();
+    let control = Arc::new(control);
+    let (tells, told) = mpsc::channel();
+    let second = (Arc::clone(&control), reach.clone(), tested.clone());
+    *spawn.meanwhile.lock().unwrap() = Some(Box::new(move || {
+        let (control, reach, tested) = second;
+        let answered = control.steer(&reach, no("toolu_1"), &tested);
+        let _ = tells.send(matches!(answered, Err(ControlError::Gone)));
+    }));
+    control.steer(&reach, yes("toolu_1"), &tested).unwrap();
+    assert_eq!(
+        (told.try_recv(), spawn.seen().len() - before),
+        (Ok(true), 1),
+        "look at take in crates/hive-claude/src/launch/control.rs"
+    );
+}
+
+/// The end of the main thread's turn closes what that thread asked. What a worker asked, which the
+/// request names, waits on and takes its answer.
+#[test]
+fn a_result_closes_what_the_main_thread_asked_and_not_what_a_worker_asked() {
+    let scratch = Scratch::new("control-worker");
+    let (control, spawn, tested, reach) = answering(&scratch);
+    let command = json!({ "command": "ls" });
+    spawn.write(&can_use("req-1", "Bash", "toolu_1", &command));
+    let mut worker = can_use("req-2", "Bash", "toolu_2", &command);
+    worker["request"]["agent_id"] = json!("a1b2c3d4");
+    spawn.write(&worker);
+    spawn.write(&result());
+    assert!(matches!(
+        control.steer(&reach, yes("toolu_1"), &tested),
+        Err(ControlError::Gone)
+    ));
+    let before = spawn.seen().len();
+    control.steer(&reach, yes("toolu_2"), &tested).expect(
+        "the request of a worker waits on: look at Waits::Ended in crates/hive-claude/src/launch/control.rs",
+    );
+    assert_eq!(
+        sent(&spawn.seen()[before])["response"]["request_id"],
+        "req-2"
+    );
 }
 
 /// A stop drops what waits in the session, the harness's cancel takes back the request under its
