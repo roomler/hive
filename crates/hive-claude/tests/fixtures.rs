@@ -19,8 +19,8 @@
 //! message, a branch, the name of a role, a skill or a server.
 //!
 //! The runs of a release are a recording of their own, a recording folder for each run under one
-//! folder, for releases 2.1.346 and 2.1.347, and a run of release 2.1.347 recorded apart, of the
-//! harness's own list of tasks ([`RELEASES`]). The test
+//! folder, for releases 2.1.346, 2.1.347 and 2.1.354, and a run of release 2.1.347 recorded apart,
+//! of the harness's own list of tasks ([`RELEASES`]). The test
 //! `a_recording_of_runs_becomes_their_fixtures` runs only where `HIVE_RECORDING_OF_RUNS` names such
 //! a folder, and scrubs the hooks and the status line of each run of the release that the runs
 //! name into `fixtures/hooks/release-<version>/<run>/` with one scrubber, so that the session that
@@ -1057,9 +1057,37 @@ const RELEASE_2_1_347_TASKS: Release = Release {
     unended: &[],
 };
 
+/// The runs of release 2.1.354, with the hooks and the status line as `hive setup claude` writes
+/// them: a start that asks no model, a run of one call, the same session taken up again and forked,
+/// a run whose one call failed, a run whose hooks that do not wait slept before their shims, a run
+/// ended from outside while a command ran, a run of the harness's own list of tasks as that of
+/// [`RELEASE_2_1_347_TASKS`], and one interactive run of the person through each case of the
+/// closings, a search of the web, plan mode, a compaction and a clear.
+const RELEASE_2_1_354: Release = Release {
+    version: "2.1.354",
+    folder: "fixtures/hooks/release-2.1.354",
+    runs: &[
+        "c0-init",
+        "h1-base",
+        "h2-resume",
+        "h3-fork",
+        "h4-failure",
+        "h1-async-teardown",
+        "h2-killed",
+        "h3-tasks",
+        "i1-sitting",
+    ],
+    unended: UNENDED_2_1_354,
+};
+
 /// The releases recorded as a run for each case, a release recorded again for a case of its own
 /// among them.
-const RELEASES: &[Release] = &[RELEASE_2_1_346, RELEASE_2_1_347, RELEASE_2_1_347_TASKS];
+const RELEASES: &[Release] = &[
+    RELEASE_2_1_346,
+    RELEASE_2_1_347,
+    RELEASE_2_1_347_TASKS,
+    RELEASE_2_1_354,
+];
 
 /// The files of a run that its fixture takes: the hooks, and the status line where the run drew
 /// one. The stream of a run that the harness ran without a terminal is the surface of block B32,
@@ -1573,8 +1601,8 @@ fn read_hooks_into(fixture: &str, taken: &Taken, tally: &mut Tally) {
 }
 
 /// The hooks of each tested version map to their expected events: those of the first session of
-/// release 2.1.332, and those of the runs of releases 2.1.346 and 2.1.347, each release read in the
-/// order of its runs with what Hive took before, so that the run that takes a session up again
+/// release 2.1.332, and those of the runs of releases 2.1.346, 2.1.347 and 2.1.354, each release read
+/// in the order of its runs with what Hive took before, so that the run that takes a session up again
 /// finds its start held. The counts follow the table of the module doc of `hive_claude::hooks`
 /// point by point; each event is held to its source, its tree, its turn and its key by
 /// [`read_hooks_into`].
@@ -1587,7 +1615,7 @@ fn each_recorded_payload_of_each_supported_version_maps_to_its_expected_events()
             *first
         })
         .collect();
-    assert_eq!(tested, ["2.1.332", "2.1.346", "2.1.347"]);
+    assert_eq!(tested, ["2.1.332", "2.1.346", "2.1.347", "2.1.354"]);
     let mut recordings = vec![("2.1.332", crate_folder().join(HOOKS).join("recording.json"))];
     for release in RELEASES {
         recordings.extend(release.runs.iter().map(|run| {
@@ -1738,6 +1766,45 @@ fn each_recorded_payload_of_each_supported_version_maps_to_its_expected_events()
         tally, expected,
         "what the hooks of the run of the task list of release 2.1.347 gave"
     );
+
+    let tally = read_runs(&RELEASE_2_1_354);
+    // The runs of release 2.1.354, with the hooks as setup writes them: 11 starts, of which the
+    // resume of the base run is resumed and the start after the compaction gives nothing; 9 ends,
+    // one of them at the clear of the interactive run and none of the run ended from outside; 24
+    // prompts, of which the interactive run gives one turn twice, where the person typed while a
+    // command ran, and a turn to the notice of each of two tasks in the background; 32 calls, of
+    // which 26 ended at their own points, one of them failed, four were refused at the points that
+    // ended their turns, by a rule and a hook at `Stop` and twice by the person at `Interrupt`, one
+    // was interrupted where the person stopped it as it ran, and one stands open, of the run ended
+    // from outside; 8 requests, of which the request of the call interrupted stays undecided; 19
+    // stops and 3 interrupts end their turns; the list of tasks as on release 2.1.347; two
+    // workers, and one stop of the harness's own agent, at the compaction, gives nothing: this
+    // release no longer runs one after each turn.
+    let expected = Tally::of(
+        &[
+            ("agent.finished", 2),
+            ("agent.started", 2),
+            ("permission.decided", 30),
+            ("permission.requested", 8),
+            ("session.compacted", 1),
+            ("session.ended", 9),
+            ("session.reported", 9),
+            ("session.resumed", 1),
+            ("session.started", 9),
+            ("task.created", 4),
+            ("task.updated", 6),
+            ("tool.called", 32),
+            ("tool.finished", 31),
+            ("tool.reported", 26),
+            ("turn.ended", 22),
+            ("turn.started", 24),
+        ],
+        &[("a stop of a sub-agent of an empty type", 1)],
+    );
+    assert_eq!(
+        tally, expected,
+        "what the hooks of the runs of release 2.1.354 gave"
+    );
 }
 
 /// The run of the harness's own list of tasks mirrors the list: each task is made once, under the
@@ -1748,15 +1815,21 @@ fn each_recorded_payload_of_each_supported_version_maps_to_its_expected_events()
 /// done, made and moved by the worker.
 #[test]
 fn the_recorded_task_list_is_mirrored_task_by_task() {
+    for release in [&RELEASE_2_1_347_TASKS, &RELEASE_2_1_354] {
+        mirrored_task_by_task(&format!("{}/h3-tasks", release.folder));
+    }
+}
+
+/// Holds the mirror of the list of one run to the rules of
+/// [`the_recorded_task_list_is_mirrored_task_by_task`].
+fn mirrored_task_by_task(fixture: &str) {
     /// A task as the mirror gave it: who made it, and each move with who made that.
     type Mirrored = (Option<AgentId>, Vec<(TaskStatus, Option<AgentId>)>);
-    let release = &RELEASE_2_1_347_TASKS;
-    let fixture = format!("{}/h3-tasks", release.folder);
     let taken = Taken::default();
     let mut own = None;
     let mut ids = BTreeMap::new();
     let mut tasks: BTreeMap<String, Mirrored> = BTreeMap::new();
-    for (_, line) in lines_of(&fixture, "hooks.jsonl") {
+    for (_, line) in lines_of(fixture, "hooks.jsonl") {
         let observed = observed(&line["input"], &taken);
         taken.take(&observed.events);
         for event in &observed.events {
@@ -1852,6 +1925,18 @@ const UNENDED_2_1_347: &[Unended] = &[
     ("i1-sitting", "AAce", Some("refused")),
     ("i1-sitting", "a0c1", Some("refused")),
     ("i1-sitting", "aAfD", Some("interrupted")),
+];
+
+/// The calls of the runs of release 2.1.354 that no point of their own ends: a call for each case of
+/// [`UNENDED_2_1_347`], ended in the same way, and one call more of the interactive run, refused at
+/// the `Interrupt` with which the person answered no to its request.
+const UNENDED_2_1_354: &[Unended] = &[
+    ("h2-killed", "0AcE", None),
+    ("i1-sitting", "01af", Some("refused")),
+    ("i1-sitting", "0Bad", Some("refused")),
+    ("i1-sitting", "0Bcd", Some("interrupted")),
+    ("i1-sitting", "0bBb", Some("refused")),
+    ("i1-sitting", "ABEB", Some("refused")),
 ];
 
 /// Each call of the runs of each release that no point of its own ends closes as its recording
@@ -1970,7 +2055,7 @@ fn status_of(bytes: &[u8]) -> Observed {
 }
 
 /// Each recorded status of the first session of release 2.1.332 and of the interactive runs of
-/// releases 2.1.346 and 2.1.347 gives one reading of its session, bare as the harness hands it and
+/// releases 2.1.346, 2.1.347 and 2.1.354 gives one reading of its session, bare as the harness hands it and
 /// in the envelope of Hive's own command: the version that it states, which is tested, a window of
 /// the limits for each that it holds, the context where its last request used any, the cache where
 /// it says one, and the model, the effort, the cost and the size of the window, which every
@@ -1982,6 +2067,7 @@ fn each_recorded_status_gives_one_reading_of_its_session() {
         (HOOKS.to_owned(), 15),
         (sitting(&RELEASE_2_1_346), 49),
         (sitting(&RELEASE_2_1_347), 24),
+        (sitting(&RELEASE_2_1_354), 38),
     ] {
         let fixture = fixture.as_str();
         let readings = read_statuses(fixture);

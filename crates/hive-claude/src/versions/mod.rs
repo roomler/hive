@@ -23,6 +23,7 @@ pub const TESTED: &[(&str, &str)] = &[
     ("2.1.332", "2.1.332"),
     ("2.1.346", "2.1.346"),
     ("2.1.347", "2.1.347"),
+    ("2.1.354", "2.1.354"),
 ];
 
 /// The ranges of tested versions.
@@ -99,7 +100,7 @@ mod tests {
     fn the_recorded_releases_are_tested() {
         let ranges = tested();
         assert_eq!(ranges.len(), TESTED.len(), "each range reads");
-        for recorded in ["2.1.332", "2.1.346", "2.1.347"] {
+        for recorded in ["2.1.332", "2.1.346", "2.1.347", "2.1.354"] {
             let recorded = HarnessVersion::from_reported(recorded).unwrap();
             assert!(
                 ranges.iter().any(|range| range.holds(&recorded)),
@@ -134,7 +135,9 @@ mod tests {
         // Each range is one version, as B04 asks: the releases between two recordings were never
         // recorded, so they are observed as untested.
         let ranges = tested();
-        for between in ["2.1.333", "2.1.345", "2.1.348", "2.1.331"] {
+        for between in [
+            "2.1.333", "2.1.345", "2.1.348", "2.1.353", "2.1.355", "2.1.331",
+        ] {
             let between = HarnessVersion::from_reported(between).unwrap();
             assert!(
                 !ranges.iter().any(|range| range.holds(&between)),
