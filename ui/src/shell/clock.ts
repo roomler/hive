@@ -20,7 +20,8 @@ export interface PageClock {
   /** Milliseconds from an origin of the clock's own, never going back. */
   now(): number;
   /** Milliseconds since 1970 by the wall clock of the system, which runs on while the system
-   * sleeps and which a change of the time of the system moves. Only `slept` reads it. */
+   * sleeps and which a change of the time of the system moves. `slept` reads it, and the id of a command
+   * (`../api/command.ts`). */
   wall(): number;
   /** Runs `run` once, `ms` from now, and gives what cancels it. */
   after(ms: number, run: () => void): () => void;
