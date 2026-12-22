@@ -51,6 +51,10 @@
 //! no more time than at any other point, since the writer stands still while the list is asked, and
 //! every hook behind it waits. A rule that needs longer is not reached, and the point is refused.
 //!
+//! Of an ask that no rule answered the log says nothing where what passed went on. So the hub counts
+//! every such ask by the day, those after which it went on and those after which it was refused each
+//! by itself, and the daemon writes the count into a file of the home ([`late`]).
+//!
 //! An answer that the daemon sent in time and that nobody read is not known here: the shim may
 //! have given up while the answer was on its way, or its harness may have ended it. Only the frame
 //! that such a shim leaves in the spool says so.
@@ -69,7 +73,9 @@
 //! Where a rule panicked or took too long, the ask is answered as each rule declared
 //! (`hive_rules::list::asker`), and a rule that fails closed leaves its decision in the log. A rule
 //! that fails open leaves none, so the daemon says it on its standard error, a line for each rule
-//! and minute at the most ([`Unasked`]).
+//! and minute at the most ([`Unasked`]). A posted hook that the full queue of the writer refuses is
+//! read by nobody, so its point is not known and it is in no count: the daemon says it as well, once
+//! a minute at the most.
 
 use core::time::Duration;
 use std::collections::{BTreeMap, VecDeque};
@@ -97,6 +103,10 @@ use crate::cli::hook::{ANSWER_WAIT, HARNESS_VERSION, WAITED_ANSWER_WAIT};
 use crate::rules::fallback::CLOSED_WAIT;
 use crate::rules::hook::{self as way_back, Decided, decisions};
 use crate::rules::ids::RuleEntropy;
+
+pub mod late;
+
+use late::Went;
 
 /// The most inputs whose answers the hub knows again: far more than the harnesses of a node have
 /// under way at once. The oldest goes first.
@@ -137,12 +147,14 @@ pub fn shim_waits(harness: &str, point: Point, is_closed: bool) -> Duration {
 /// harness, which lets an answer there do what `can` says, takes a refusal: its shim then waits
 /// longer, and refuses without an answer.
 pub fn closes(asker: &Asker, point: Point, can: Can) -> bool {
-    can.and(point.most()).refuse
-        && asker
-            .in_force()
-            .unreachables()
-            .closed_by(point, Answered::Node)
-            .is_some()
+    closed_by(asker, point, can).is_some()
+}
+
+/// The rule that closes `point` so ([`closes`]), if any.
+pub fn closed_by(asker: &Asker, point: Point, can: Can) -> Option<RuleName> {
+    let list = asker.in_force();
+    let closed = list.unreachables().closed_by(point, Answered::Node);
+    closed.filter(|_| can.and(point.most()).refuse).cloned()
 }
 
 /// When the answer of the rules to one ask is due (the module doc, The time of an answer).
@@ -283,8 +295,11 @@ pub struct NotReached {
     rule: Option<RuleName>,
     why: Unreached,
     point: Point,
-    /// The rule that fails closed and refused what passes, if any.
+    /// The rule that fails closed and for which what passes is refused, if any.
     closed: Option<RuleName>,
+    /// Whether nothing was answered, so that the shim acts alone: it refuses where a rule closes the
+    /// point.
+    is_too_late: bool,
 }
 
 impl NotReached {
@@ -302,16 +317,33 @@ impl NotReached {
                 Go::Refused { by, .. } => Some(by.clone()),
                 _ => None,
             },
+            is_too_late: false,
         })
     }
 
-    /// An ask at `point` that came too late for the list, and to which nothing was answered.
-    pub fn too_late(point: Point) -> Self {
+    /// An ask at `point` that came too late for the list, and to which nothing was answered. The
+    /// rule that closes the point is `closed`.
+    pub fn too_late(point: Point, closed: Option<RuleName>) -> Self {
         Self {
             rule: None,
             why: Unreached::TooLong,
             point,
-            closed: None,
+            closed,
+            is_too_late: true,
+        }
+    }
+
+    /// The point of the ask.
+    pub fn point(&self) -> Point {
+        self.point
+    }
+
+    /// What became of what passed the point.
+    pub fn went(&self) -> Went {
+        if self.closed.is_some() {
+            Went::Refused
+        } else {
+            Went::On
         }
     }
 
@@ -328,32 +360,55 @@ impl NotReached {
             Unreached::Busy => "has not come back from an ask before this one",
             Unreached::Gone => "has no thread that asks it",
         };
-        let then = self.closed.as_ref().map_or_else(
-            || "what passed went on, asked of no rule".to_owned(),
-            |rule| format!("the rule {rule}, which fails closed, refused what passed"),
-        );
+        let then = match &self.closed {
+            None => "what passed went on, asked of no rule".to_owned(),
+            Some(rule) if self.is_too_late => {
+                format!("its hook refuses the point for the rule {rule}, which fails closed")
+            }
+            Some(rule) => format!("the rule {rule}, which fails closed, refused the point"),
+        };
         format!("hive daemon: {who} {what} at {point}, so {then}")
     }
 }
 
 /// When each rule was last said not to be reached (the module doc).
 #[derive(Default, Debug)]
-pub struct Unasked(BTreeMap<Option<String>, Timestamp>);
+pub struct Unasked {
+    /// By the rule, or `None` for the list.
+    rules: BTreeMap<Option<String>, Timestamp>,
+    /// When a hook was last said to be refused by a full queue.
+    refused: Option<Timestamp>,
+}
+
+/// Whether `last` is less than [`SAID_EVERY_MS`] before `now`.
+fn is_soon(last: Timestamp, now: Timestamp) -> bool {
+    now.since(last)
+        .is_some_and(|since| since.as_millis() < SAID_EVERY_MS)
+}
 
 impl Unasked {
     /// The line that says `not` at `now`, or `None` where one said it of the same rule less than
     /// [`SAID_EVERY_MS`] before.
     pub fn line(&mut self, not: &NotReached, now: Timestamp) -> Option<String> {
         let rule = not.rule.as_ref().map(ToString::to_string);
-        let soon = |last: &Timestamp| {
-            now.since(*last)
-                .is_some_and(|since| since.as_millis() < SAID_EVERY_MS)
-        };
-        if self.0.get(&rule).is_some_and(soon) {
+        if (self.rules.get(&rule)).is_some_and(|last| is_soon(*last, now)) {
             return None;
         }
-        self.0.insert(rule, now);
+        self.rules.insert(rule, now);
         Some(not.line())
+    }
+
+    /// The line that says at `now` that the full queue of the writer refused a posted hook, or
+    /// `None` where one said it less than [`SAID_EVERY_MS`] before.
+    pub fn refused(&mut self, now: Timestamp) -> Option<String> {
+        if self.refused.is_some_and(|last| is_soon(last, now)) {
+            return None;
+        }
+        self.refused = Some(now);
+        Some(
+            "hive daemon: the writer of the log has too many jobs waiting, so hooks are refused and no rule is asked of them: what passes goes on, but where a rule closes its point, and there the hook refuses it"
+                .to_owned(),
+        )
     }
 }
 
@@ -759,6 +814,7 @@ mod tests {
             why,
             point: Point::ToolAboutToRun,
             closed: None,
+            is_too_late: false,
         };
         let slow = not(Some("slow"), Unreached::TooLong);
         let mut unasked = Unasked::default();
@@ -779,6 +835,29 @@ mod tests {
                 .is_some()
         );
         assert!(unasked.line(&busy, at(60_000)).is_some(), "a minute later");
+    }
+
+    /// The line says of a point that a rule closes that it is refused, by whom, and never that what
+    /// passed went on, also where the daemon answered nothing.
+    #[test]
+    fn a_line_of_an_ask_at_a_closed_point_says_that_it_is_refused() {
+        let point = Point::ToolAboutToRun;
+        let late = NotReached::too_late(point, Some(name("slow")));
+        let answered = NotReached {
+            is_too_late: false,
+            ..late.clone()
+        };
+        for (not, says) in [
+            (&late, "its hook refuses the point for the rule slow"),
+            (&answered, "the rule slow, which fails closed, refused"),
+        ] {
+            let line = not.line();
+            assert!(line.contains(says) && !line.contains("went on"), "{line}");
+            assert_eq!(not.went(), Went::Refused);
+        }
+        let open = NotReached::too_late(point, None);
+        assert!(open.line().contains("went on"), "{}", open.line());
+        assert_eq!((open.point(), open.went()), (point, Went::On));
     }
 
     #[test]

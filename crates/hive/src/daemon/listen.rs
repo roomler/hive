@@ -276,7 +276,8 @@
 //! its session. The hub also forgets the takes of hooks that cannot come again and the inputs of
 //! the ends of turns of the sessions that ended (`Hub::forget_takes`, `taken.rs` and `ends.rs`, How
 //! long), the inputs of the ends off its lock, so that a tick that finds thousands of them due
-//! holds no hook back (`ForgetEnds`).
+//! holds no hook back (`ForgetEnds`). It writes the count of the asks that no rule answered off
+//! that lock as well (`WriteLate`), where any came since the last tick.
 //!
 //! On the same tick, after the ends, the groups that ended past the hold fold out of the
 //! projections into the answer rows of the store a step at a time, each step one hold of the hub of
@@ -406,8 +407,9 @@
 //! The drain is told to end then, and waited for within what is left of the grace alone. It
 //! stops its parts in the reverse order of their starts, ends the writer thread of the store once
 //! the jobs that wait in its queue are kept, and closes the store, so that the next opening needs
-//! no check. It then closes the file of the record of the hooks taken (`taken.rs`), which a call of
-//! the hub that it did not wait for may still hold. It lets go of the lock of its home last, so
+//! no check. It then writes the count of the asks that no rule answered since the last tick
+//! (`ruled/late.rs`), and closes the file of the record of the hooks taken (`taken.rs`), which a
+//! call of the hub that it did not wait for may still hold. It lets go of the lock of its home last, so
 //! that a command line that waits for the lock to be free knows that the stop is done, and a start
 //! that follows opens the store and reads the record at once. `daemon.json` stays for the next
 //! start. A read of the standard input blocks and cannot be cancelled, so a thread of its own
@@ -1259,13 +1261,15 @@ pub fn serve_within(
         watching,
         places,
     } = started;
-    // The record of the hooks taken, which the stop closes before it lets go of the lock, the end
-    // of the live streams and the jobs in flight, which the stop sends without the lock of the hub,
-    // and the door of the stop, which judges and answers a stop asked through it without that lock.
-    let (takes, ending, flight, door_of_the_stop, door_of_the_hooks, rules, clock) = {
+    // The record of the hooks taken, which the stop closes before it lets go of the lock, the count
+    // of the asks that no rule answered, which it writes before that, the end of the live streams and
+    // the jobs in flight, which the stop sends without the lock of the hub, and the door of the stop,
+    // which judges and answers a stop asked through it without that lock.
+    let (takes, late, ending, flight, door_of_the_stop, door_of_the_hooks, rules, clock) = {
         let hub = hub.lock().unwrap_or_else(PoisonError::into_inner);
         (
             hub.takes(),
+            hub.write_late(),
             hub.ending(),
             hub.flight(),
             hub.door_of_the_stop(),
@@ -1400,6 +1404,9 @@ pub fn serve_within(
         diagnostics.say(format!(
             "hive daemon: the store did not close cleanly: {error}"
         ));
+    }
+    if let Some(late) = late {
+        late.run();
     }
     // A call of the hub that the runtime did not wait for may hold the hub still, and with it the
     // file of the record, which a start that follows could not read on Windows.
@@ -2605,9 +2612,9 @@ async fn close_on_the_tick(hub: Arc<Mutex<Hub<SqliteStore>>>) {
 /// due, ends the sessions whose harness is gone, where the tick counts (`Hub::tick`), and those
 /// whose transcripts stay quiet, and then writes what falls due in the inbox where its setting is
 /// on (`Hub::fall_due`), folds the groups that ended past the hold, and the job of each is waited
-/// for outside its lock, and then forgets the takes that are due, where the tick counts (the
-/// module doc, The serving). It gives the wait of the timer before the next tick
-/// (`Hub::ticked`).
+/// for outside its lock, and then, where the tick counts, writes the count of the asks that no rule
+/// answered and forgets the takes that are due (the module doc, The serving). It gives the wait of
+/// the timer before the next tick (`Hub::ticked`).
 pub(super) async fn tick_of_the_ends(hub: &Arc<Mutex<Hub<SqliteStore>>>) -> Duration {
     // The watch of the harnesses and the forget of the takes count the ticks, and run on a
     // tick of a minute at the soonest, while the ticks that fold come back to back
@@ -2647,12 +2654,25 @@ pub(super) async fn tick_of_the_ends(hub: &Arc<Mutex<Hub<SqliteStore>>>) -> Dura
         }
     }
     if counts {
+        write_late_apart(hub).await;
         forget_apart(hub).await;
     }
     // A tick that folded a group comes again after `AGAIN_MS`, and one that folded none after a
     // minute, so that what stands unfolded past the hold is what the hooks ended in a tick and that
     // wait (`hub/fold.rs`, The tick).
     on_the_hub(hub, Hub::ticked).await.unwrap_or(CLOSE_EVERY)
+}
+
+/// The write of the count of the asks that no rule answered, on the tick of the ends and off the lock
+/// of the hub, as it waits for the disk (`WriteLate`).
+async fn write_late_apart<S>(hub: &Arc<Mutex<Hub<S>>>)
+where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync,
+{
+    if let Some(Some(writing)) = on_the_hub(hub, |hub| hub.write_late()).await {
+        let _ = tokio::task::spawn_blocking(move || writing.run()).await;
+    }
 }
 
 /// The last step of the tick of the ends: the hub forgets the takes that are due under its lock
@@ -4697,6 +4717,7 @@ mod tests {
     use crate::daemon::keep::Keeper;
     use crate::daemon::keep::testing::Holding;
     use crate::daemon::live::Feed;
+    use crate::daemon::ruled::late::{self, Went};
     use crate::daemon::served::{Flight, Flying as HubJob};
     use crate::daemon::sources::Hand;
     use crate::daemon::stamp::{SEED_BYTES, Stamp};
@@ -5208,6 +5229,79 @@ mod tests {
         runtime
             .block_on(forgets)
             .expect("the forget of the ends ends");
+    }
+
+    /// The tick writes the count of the asks that no rule answered off the lock of the hub
+    /// ([`write_late_apart`]): while a write of it waits, a call on the hub is answered.
+    #[test]
+    fn a_call_on_the_hub_is_answered_while_the_tick_writes_the_count_of_the_asks() {
+        let home = TestHome::new("late-apart").expect("a home of the test");
+        let clock = Arc::new(Telling::default());
+        let (hub, _) = hub_on(MemoryStore::new, Arc::clone(&clock) as Arc<dyn Clock>);
+        let late = {
+            let mut hub = hub.lock().unwrap_or_else(PoisonError::into_inner);
+            hub.count_in(home.folder())
+        };
+        late.count(Point::ToolAboutToRun, Went::On, clock.now());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime of the test");
+        let (tell, told) = mpsc::channel();
+        let writing = late.hold_writes();
+        clock.tell(tell);
+        let writes = runtime.spawn({
+            let hub = Arc::clone(&hub);
+            async move { write_late_apart(&hub).await }
+        });
+        told.recv_timeout(WAIT)
+            .expect("the write reads the clock of the hub");
+        let (answer, answers) = mpsc::channel();
+        runtime.spawn({
+            let hub = Arc::clone(&hub);
+            async move {
+                let _ = answer.send(on_the_hub(&hub, |_| ()).await);
+            }
+        });
+        answers
+            .recv_timeout(WAIT)
+            .expect("a call on the hub is answered while the write waits")
+            .expect("the call ran");
+        assert!(late.waits(), "the write waits still");
+        drop(writing);
+        runtime.block_on(writes).expect("the write ends");
+        let days = late::read(home.folder()).expect("the count reads");
+        assert_eq!(days.len(), 1);
+    }
+
+    /// A tick of the ends writes the count of the asks that no rule answered, and the stop writes
+    /// what came after the last tick, so that a daemon that no hook reaches any more loses none.
+    #[test]
+    fn a_tick_and_the_stop_write_the_count_of_the_asks_that_no_rule_answered() {
+        let home = TestHome::new("late-written").expect("a home of the test");
+        let started = started(&home);
+        let hub = Arc::clone(&started.hub);
+        let late = (hub.lock().unwrap_or_else(PoisonError::into_inner)).count_in(home.folder());
+        let held = || {
+            let days = late::read(home.folder()).expect("the count reads");
+            let mut held = late::Asks::default();
+            for asks in days.values().flat_map(|points| points.values()) {
+                held.add(*asks);
+            }
+            (held.passed, held.refused)
+        };
+        let now = Timestamp::from_unix_millis(1_893_456_000_000).expect("a time");
+        late.count(Point::ToolAboutToRun, Went::On, now);
+        tokio::runtime::Runtime::new()
+            .expect("a runtime of the test")
+            .block_on(tick_of_the_ends(&hub));
+        assert_eq!(held(), (1, 0), "the tick wrote it");
+        drop(hub);
+        let (stop, served) = serving_within(started, Bounds::DAEMON);
+        late.count(Point::ToolAboutToRun, Went::Refused, now);
+        assert_eq!(held(), (1, 0), "no hook and no tick came");
+        stop_serving(stop, &served);
+        assert_eq!(held(), (1, 1), "the stop wrote the rest");
     }
 
     /// The answer to a request of the live stream of `hub`, as the socket hands it on.

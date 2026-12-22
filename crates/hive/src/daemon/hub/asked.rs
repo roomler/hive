@@ -9,7 +9,7 @@ use hive_adapter::{
     Adapter, Control, Cx, Declaration, HarnessVersion, Input, ObserveError, Observed, Tested,
 };
 use hive_claude::adapter::ClaudeCode;
-use hive_core::clock::SimulatedClock;
+use hive_core::clock::{Clock, SimulatedClock};
 use hive_core::event::rule::{Asked, By, Done};
 use hive_core::event::{Data, Event, EventId, ReadEvent};
 use hive_core::id::{ExternalId, RANDOM_BYTES};
@@ -30,7 +30,7 @@ use hive_testkit::fake::script::{Step, ToolEnd, Usage};
 use hive_testkit::runner::home::Home;
 use serde_json::value::RawValue;
 
-use super::testing::{Cutting, Hubbed, NOT_COMMITTED, PORT, hub_with};
+use super::testing::{Cutting, FULL, Hubbed, NOT_COMMITTED, PORT, hub_with};
 use super::{Answer, Request, Served};
 use crate::cli::hook::{ANSWER_WAIT, HARNESS_VERSION};
 use crate::daemon::ruled::{Launches, Since};
@@ -965,6 +965,41 @@ fn the_answer_to_an_input_that_was_not_kept_is_forgotten() {
     assert_eq!(hub.decided(), []);
 }
 
+/// A posted hook that the full queue of the writer refuses is asked of no rule and read by nobody.
+/// The daemon says so once a minute at the most, and not where it has no rules to ask.
+#[test]
+fn a_hook_that_a_full_queue_refuses_is_said_once_a_minute() {
+    let home = Home::new("asked-full").expect("a home of the test");
+    for (rules, said_then) in [(Some(no_bash(&home)), [1, 0, 1]), (None, [0, 0, 0])] {
+        let has_rules = rules.is_some();
+        let mut hub = native(rules);
+        let clock = Arc::new(SimulatedClock::new(hub.hub.clock.now()));
+        hub.hub.clock = Arc::clone(&clock) as Arc<dyn Clock>;
+        let (diagnostics, said) = crate::daemon::diagnostics::Diagnostics::new();
+        hub.hub.diagnostics = diagnostics;
+        let cut = Arc::new(core::sync::atomic::AtomicU8::new(FULL));
+        let cutting = Arc::clone(&cut);
+        hub.hub
+            .hand_over(|store| {
+                let store = Arc::new(Mutex::new(store));
+                Ok((Cutting { store, cut }, ()))
+            })
+            .expect("the keeper of the test takes the store");
+        let (token, stamp) = (hub.token.clone(), stamp(1).text());
+        let path = format!("/hooks/{HARNESS}");
+        let call = before_call(1_000, "Bash");
+        for (ms, lines) in [59_999, 1, 0].into_iter().zip(said_then) {
+            cutting.store(FULL, core::sync::atomic::Ordering::SeqCst);
+            let answer = hub.ask("POST", &path, &token, &[(STAMP, &stamp)], &call);
+            assert_eq!(answer.status, 503, "{answer:?}");
+            let said = said.taken();
+            let full = said.matches("no rule is asked of them").count();
+            assert_eq!(full, lines, "rules: {has_rules}: {said}");
+            clock.advance(hive_core::time::Duration::from_millis(ms).expect("a duration"));
+        }
+    }
+}
+
 /// The header that states the version counts at the door of the key of the hooks as at that of the
 /// token: a sender that this home did not launch with that version gains nothing by either.
 #[test]
@@ -1273,6 +1308,71 @@ fn an_end_that_the_shim_let_go_has_the_decision_of_the_rule_that_closed_it() {
             (Some(By::Shim), Asked::Deny, Done::Unable),
             "{pass}"
         );
+    }
+}
+
+/// An ask that no rule answered is counted by its day and point: as one that went on where no rule
+/// closes the point, and as one that was refused where one does, whether the daemon refused it or
+/// left it to its shim. One that was answered is none, and one at a point where no rule stands would
+/// have asked nobody. The answer of the hook waits for no file: the home holds the count once the
+/// write of the tick ran.
+#[test]
+fn an_ask_that_no_rule_answered_is_counted_as_what_became_of_it() {
+    let late = CLOSED_WAIT * 2 / 3 + Duration::from_millis(1);
+    let (open, closed) = (Unreachable::Open, Unreachable::Closed);
+    let call = Point::ToolAboutToRun;
+    let prompt = Point::PromptSubmitted;
+    for (case, first, does, ago, point, status, counted) in [
+        ("on", open, Does::Refuses, MOST, call, 200, Some((1, 0))),
+        ("late", closed, Does::Refuses, late, call, 503, Some((0, 1))),
+        (
+            "refused",
+            closed,
+            Does::Panics,
+            Duration::ZERO,
+            call,
+            200,
+            Some((0, 1)),
+        ),
+        (
+            "answered",
+            open,
+            Does::Refuses,
+            Duration::ZERO,
+            call,
+            200,
+            None,
+        ),
+        ("no rule", open, Does::Refuses, MOST, prompt, 200, None),
+    ] {
+        let home = Home::new("asked-counted").expect("a home of the test");
+        let rules = if point == call {
+            first_and(&home, first, does)
+        } else {
+            let act = Act::Deny {
+                reason: WHY.to_owned(),
+            };
+            one_rule(&home, "elsewhere", point, None, act)
+        };
+        let mut hub = native(Some(rules));
+        hub.hub.home = Some(home.folder().to_owned());
+        let most = if status == 200 { MOST } else { WITHIN };
+        let answer = hub.posted_ago(1, ago, most, &before_call(1_000, "Bash"));
+        assert_eq!(answer.status, status, "{case}: {answer:?}");
+        let in_the_log = hub.decided() == [("first".to_owned(), Done::Unreached)];
+        assert_eq!(in_the_log, case == "refused", "{case}");
+        let file = crate::daemon::ruled::late::path(home.folder());
+        assert!(!file.exists(), "{case}: the answer waited for the file");
+        hub.hub.write_late().expect("a home").run();
+        assert_eq!(file.exists(), counted.is_some(), "{case}");
+        let days = crate::daemon::ruled::late::read(home.folder()).expect("the count reads");
+        let counts: Vec<_> = (days.values().flatten())
+            .map(|(point, asks)| (point.as_str(), (asks.passed, asks.refused)))
+            .collect();
+        let expected: Vec<_> = (counted.into_iter())
+            .map(|counted| ("tool.before_call", counted))
+            .collect();
+        assert_eq!(counts, expected, "{case}");
     }
 }
 

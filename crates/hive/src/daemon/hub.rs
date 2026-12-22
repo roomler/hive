@@ -265,6 +265,7 @@ use super::parts::Serve;
 use super::paths::{Own, installation_only};
 use super::quiet::{Due, Look, Quiet, Spent};
 use super::router::{NoPolicies, Policies, Routed, Routing, Writing, decisions};
+use super::ruled::late::Late;
 use super::ruled::{self, Answers, ByTheShim, Launches, NotReached, Ruled, Since, Unasked};
 use super::served::{
     Command, Decided, Flight, Found, Handing, Ledger, On, PartJob, Reply, Sent, Serving, Viewing,
@@ -431,6 +432,9 @@ pub struct Hub<S: Store> {
     ruled: Arc<Mutex<Answers>>,
     /// When each rule was last said not to be reached (`ruled.rs`).
     unasked: Unasked,
+    /// How often no rule answered an ask in time (`ruled/late.rs`), which a write off the lock of
+    /// the hub holds as well ([`WriteLate`]).
+    late: Arc<Late>,
     /// The inputs of the hooks that ended a turn, kept while their sessions stand (`ends.rs`), which
     /// the jobs of the hooks read and keep on the thread of the keeper.
     ends: Arc<Mutex<Ends>>,
@@ -648,6 +652,24 @@ impl ForgetEnds {
     /// written or a file of it not removed.
     pub fn run(self) {
         if let Some(line) = self.forgotten().remove() {
+            self.diagnostics.say(line);
+        }
+    }
+}
+
+/// The write of the count of the asks that no rule answered into the home ([`Hub::write_late`]),
+/// run off the lock of the hub, since it waits for the disk (`ruled/late.rs`).
+pub struct WriteLate {
+    late: Arc<Late>,
+    home: PathBuf,
+    clock: Arc<dyn Clock>,
+    diagnostics: Diagnostics,
+}
+
+impl WriteLate {
+    /// Writes what was counted since the last write, where anything was, and says what went wrong.
+    pub fn run(&self) {
+        for line in self.late.write(&self.home, self.clock.now()) {
             self.diagnostics.say(line);
         }
     }
@@ -1665,6 +1687,7 @@ where
             twins: Arc::default(),
             ruled: Arc::default(),
             unasked: Unasked::default(),
+            late: Arc::default(),
             ends: Arc::new(Mutex::new(Ends::in_memory())),
             hook_keys: given.hook_keys.unwrap_or_else(|| Arc::new(Keys::none())),
             opened: Used::default(),
@@ -1768,6 +1791,24 @@ where
             now,
             diagnostics: self.diagnostics.clone(),
         }
+    }
+
+    /// The write of the count of the asks that no rule answered, which the tick and the stop of the
+    /// daemon run off the lock of the hub ([`WriteLate`]), or `None` for a hub with no home.
+    pub fn write_late(&self) -> Option<WriteLate> {
+        Some(WriteLate {
+            late: Arc::clone(&self.late),
+            home: self.home.clone()?,
+            clock: Arc::clone(&self.clock),
+            diagnostics: self.diagnostics.clone(),
+        })
+    }
+
+    /// The count of the asks that no rule answered, which is written into `home` from now on.
+    #[cfg(test)]
+    pub fn count_in(&mut self, home: &Path) -> Arc<Late> {
+        self.home = Some(home.to_owned());
+        Arc::clone(&self.late)
     }
 
     /// The door of the API, through which the socket passes the head of a request before it reads
@@ -3426,11 +3467,11 @@ where
                 .map(|twin| twin.stamp)
                 .or(stamp.filter(|_| held))
                 .and_then(|first| lock(&answers).of(&first));
-            let due = since.zip(ask.as_ref()).map(|(since, ask)| {
-                let is_closed = (rules.as_ref())
-                    .is_some_and(|(rules, _)| ruled::closes(rules.asker(), ask.point, ask.can));
-                ruled::Due::of(since, &harness, ask.point, is_closed)
-            });
+            let closed = (rules.as_ref().zip(ask.as_ref()))
+                .and_then(|((rules, _), ask)| ruled::closed_by(rules.asker(), ask.point, ask.can));
+            let due = since
+                .zip(ask.as_ref())
+                .map(|(since, ask)| ruled::Due::of(since, &harness, ask.point, closed.is_some()));
             let mut not_reached = None;
             let mut too_late = false;
             let asks = rules.filter(|_| known.is_none()).zip(due).zip(ask.clone());
@@ -3455,7 +3496,7 @@ where
                 };
                 if decided.is_none() {
                     too_late = true;
-                    not_reached = Some(NotReached::too_late(point));
+                    not_reached = Some(NotReached::too_late(point, closed));
                 }
                 decided
             });
@@ -3683,7 +3724,17 @@ where
         // The rules).
         match self.hand_off_settled(job, settle, Durability::Written) {
             Ok(waiting) => Served::Waits(waiting),
-            Err(not) => Served::Whole(not_written(&not)),
+            Err(not) => {
+                let is_full = matches!(not, NotWritten::Busy(Busy::Full));
+                if is_full
+                    && since.is_some()
+                    && self.rules.is_some()
+                    && let Some(line) = self.unasked.refused(self.clock.now())
+                {
+                    self.diagnostics.say(line);
+                }
+                Served::Whole(not_written(&not))
+            }
         }
     }
 
@@ -4516,6 +4567,18 @@ where
         }
     }
 
+    /// Counts an ask that no rule answered, where a rule of the list in force stands at its point.
+    /// It counts in memory alone, as the answer of a hook waits for no file ([`WriteLate`]).
+    fn count_late(&self, not: &NotReached) {
+        let stands = self.rules.as_ref().is_some_and(|rules| {
+            let list = rules.asker().in_force();
+            (list.rules()).any(|(rule, _)| rule.points().contains(&not.point()))
+        });
+        if stands {
+            self.late.count(not.point(), not.went(), self.clock.now());
+        }
+    }
+
     /// The answer of what a job gave, or of why it was not kept.
     fn answer_took(&mut self, kept: Result<Took, NotWritten>) -> Answer {
         let took = match kept {
@@ -4550,6 +4613,9 @@ where
                     .and_then(|not| self.unasked.line(not, self.clock.now()))
                 {
                     self.diagnostics.say(line);
+                }
+                if let Some(not) = &read.not_reached {
+                    self.count_late(not);
                 }
                 // The time of the answer passed, so none goes out (`ruled.rs`, The time of an
                 // answer). The input is taken all the same.
@@ -5770,6 +5836,8 @@ pub(crate) mod testing {
     pub(crate) const NOT_COMMITTED: u8 = 1;
     /// The answer of the next job is dropped without a call.
     pub(crate) const DROPPED: u8 = 2;
+    /// The queue is full, so the next job is not taken.
+    pub(crate) const FULL: u8 = 3;
 
     impl Keeper for Cutting {
         type Writer = MemoryStore;
@@ -5783,6 +5851,7 @@ pub(crate) mod testing {
             let mut store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
             match self.cut.swap(COMMITS, Ordering::SeqCst) {
                 COMMITS => done(job(&mut store)),
+                FULL => return Err(Busy::Full),
                 NOT_COMMITTED => {
                     let mut copy = store.copy();
                     let gave = job(&mut copy).map(|_| ());
