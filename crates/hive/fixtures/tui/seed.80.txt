@@ -42,7 +42,7 @@
 == after 17 ==
  HIVE  laptop, 1 node online, projects: all                    Sun 6 Dec  09:25
 +- NEEDS YOU (1) --------------------------------------------------------------+
-|   1  editor-1  media/ep-7  waiting 5m  cold in 50m                           |
+|   -  editor-1  media/ep-7  waiting 5m, not here  cold in 50m                 |
 +- RUNS (1 active) ------------------------------------------------------------+
 |   ep-7           needs you   25m  $0.51  media  agents 36m                   |
 |     coordinator  running     23m  $0.42  claude~us-4-5  g1  warm 40m  ctx 6% |
@@ -83,8 +83,8 @@
 == after 56 ==
  HIVE  laptop, 2 nodes online, projects: all                   Sun 6 Dec  10:00
 +- NEEDS YOU (2) --------------------------------------------------------------+
-|   1  editor-1     media/ep-7  waiting 40m      cold in 15m                   |
-|   2  coordinator  media/ep-7  idle for you 5m  cold in 5m                    |
+|   1  editor-1     media/ep-7  permission 4m                 cold in 15m      |
+|   3  coordinator  media/ep-7  done, awaiting you 2m, aside  cold in 5m       |
 +- RUNS (1 active) ------------------------------------------------------------+
 |   ep-7         needs you (2)  1h00m  $0.51              media  agents 1h46m  |
 |     coor~ator  WAITING 5m     58m    $0.42              g1  warm 5m   ctx 1% |

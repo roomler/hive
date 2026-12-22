@@ -41,8 +41,8 @@
  j k  l h  enter  g G  ctrl+u ctrl+d  i inbox  p projects  ? keys  x  q quit
 == after 6 ==
  HIVE  laptop, 0 nodes online, projects: all                   Wed 9 Jan  15:09
-+- NEEDS YOU (0) --------------------------------------------------------------+
-| Nothing needs you.                                                           |
++- NEEDS YOU (1) --------------------------------------------------------------+
+|   1  Hive  media/ep-8  plan 9m                                               |
 +- RUNS (1 active) ------------------------------------------------------------+
 |   ep-8  running  9m  $0.00  media  agents <1m                                |
 |                                                                              |

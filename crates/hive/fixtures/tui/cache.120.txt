@@ -124,7 +124,7 @@
 == after 14 ==
  HIVE  laptop, 1 node online, projects: all                                                            Wed 9 Jan  10:10
 +- NEEDS YOU (1) ------------------------------------------------------------------------------------------------------+
-|   1  analyst  research/cache  idle for you 7m                                                                        |
+|   -  analyst  research/cache  idle for you 7m, not here                                                              |
 +- RUNS (1 active) ----------------------------------------------------------------------------------------------------+
 |   cache      needs you   10m  $0.06  research  agents 10m                                                            |
 |     analyst  WAITING 7m  10m  $0.06  fake-model  g1  cold  ctx 20%  #1  laptop  hive-fake  2 req                     |
@@ -247,7 +247,7 @@
 == after 20 ==
  HIVE  laptop, 1 node online, projects: all                                                            Wed 9 Jan  10:12
 +- NEEDS YOU (1) ------------------------------------------------------------------------------------------------------+
-|   1  analyst  research/cache  idle for you <1m  cold in 5m                                                           |
+|   -  analyst  research/cache  idle for you <1m, not here  cold in 5m                                                 |
 +- RUNS (1 active) ----------------------------------------------------------------------------------------------------+
 |   cache      needs you    12m  $0.12  research  agents 12m                                                           |
 |     analyst  WAITING <1m  12m  $0.12  fake-model  g1  warm 5m  ctx 21%  #1  laptop  hive-fake  3 req                 |

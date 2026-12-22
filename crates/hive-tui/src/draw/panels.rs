@@ -8,6 +8,7 @@ use hive_core::spine::{AgentOutcome, RunOutcome};
 use ratatui::buffer::Buffer;
 
 use crate::cockpit::Outcome;
+use crate::page::needs;
 use crate::page::words::{self, LimitMark};
 use crate::page::{
     CardRow, CardState, LimitRow, NeedsRow, Page, RunBlock, RunRow, RunState, TodayRow, WindowCell,
@@ -346,13 +347,15 @@ fn needs_cells(row: &NeedsRow) -> Vec<(String, Ink, Fit)> {
         .as_ref()
         .map(|left| format!("cold in {left}"))
         .unwrap_or_default();
+    let mark = row.mark.map_or(String::new(), |mark| format!(", {mark}"));
+    let wait = if row.open { Ink::Alarm } else { Ink::Dim };
     vec![
         (row.number.to_string(), Ink::Dim, Fit::Figure),
         (row.who.clone(), Ink::Strong, Fit::Name),
         (row.run_path.clone(), Ink::Text, Fit::Path),
         (
-            format!("{} {}", row.what, row.since),
-            Ink::Alarm,
+            format!("{} {}{mark}", row.what, row.since),
+            wait,
             Fit::Figure,
         ),
         (cold, Ink::Warn, Fit::Figure),
@@ -408,30 +411,47 @@ fn marker(selected: bool) -> Piece {
     }
 }
 
+/// What the title of a list says after its count where the read of the inbox failed.
+const UNREAD_TITLE: &str = " INBOX NOT READ";
+
+/// What the inbox says where its window does not hold all the words of the marked item.
+const TALLER: &str = "a taller window shows them";
+
+/// What a list with no row says: that nothing needs the person, or that the inbox was not read.
+fn nothing(unread: bool) -> (&'static str, Ink) {
+    if unread {
+        (needs::UNREAD, Ink::Alarm)
+    } else {
+        ("Nothing needs you.", Ink::Dim)
+    }
+}
+
 /// NEEDS YOU: the items in the order of the API, as many as the panel holds, the selected one
 /// among them.
 fn needs_panel(pen: &mut Pen<'_>, area: Area, page: &Page, view: &View) {
     let width = area.width;
     let count = page.needs_you.len();
     let more = if page.more.needs_you { "+" } else { "" };
+    let unread = if page.inbox_unread { UNREAD_TITLE } else { "" };
     pen.border(
         0,
         area.y,
         width,
-        Some(&format!("NEEDS YOU ({count}{more})")),
+        Some(&format!("NEEDS YOU ({count}{more}){unread}")),
     );
     let room = area.height - 1;
     for y in area.y + 1..area.y + area.height {
         pen.sides(y, &[0, width - 1]);
     }
     if count == 0 {
-        pen.text(2, area.y + 1, width - 4, "Nothing needs you.", Ink::Dim);
+        let (said, ink) = nothing(page.inbox_unread);
+        pen.text(2, area.y + 1, width - 4, said, ink);
         return;
     }
     let selected = page
         .needs_you
         .iter()
-        .position(|row| view.selected == Some(Selected::NeedsYou(row.session)));
+        .position(|row| view.selected == Some(Selected::NeedsYou(row.need)));
     let fits = usize::from(room);
     let (start, shown_count) = if count <= fits {
         (0, count)
@@ -448,7 +468,7 @@ fn needs_panel(pen: &mut Pen<'_>, area: Area, page: &Page, view: &View) {
     );
     for (offset, (row, pieces)) in lines.into_iter().enumerate() {
         let y = area.y + 1 + rows(offset);
-        let chosen = view.selected == Some(Selected::NeedsYou(row.session));
+        let chosen = view.selected == Some(Selected::NeedsYou(row.need));
         let mut all = vec![marker(chosen)];
         all.extend(pieces);
         pen.line(2, y, width - 4, &all);
@@ -1256,22 +1276,34 @@ fn overlay_lines(
             let items = page.map_or(&[][..], |page| page.needs_you.as_slice());
             let none = layout::Kept::default();
             let kept = page.map_or(&none, |page| &page.cuts);
-            let lines = needs_lines(items.iter(), items, width.saturating_sub(2), kept)
+            let unread = page.is_some_and(|page| page.inbox_unread);
+            let mut lines = needs_lines(items.iter(), items, width.saturating_sub(2), kept)
                 .into_iter()
                 .map(|(_, pieces)| pieces)
                 .collect::<Vec<_>>();
-            let lines = if lines.is_empty() {
-                vec![vec![("Nothing needs you.".to_owned(), Ink::Dim)]]
-            } else {
-                lines
-            };
+            if lines.is_empty() {
+                let (said, ink) = nothing(unread);
+                lines.push(vec![(said.to_owned(), ink)]);
+            }
+            // The words of the marked item stand under its row, so every row before it keeps its
+            // place.
+            let on = |row: &&NeedsRow| mark.item == Some(Selected::NeedsYou(row.need));
+            if let Some(row) = items.get(mark.at).filter(on) {
+                let room = width.saturating_sub(2 + 4);
+                let under = row
+                    .lines(room)
+                    .into_iter()
+                    .map(|line| vec![(format!("    {line}"), Ink::Text)]);
+                lines.splice(mark.at + 1..mark.at + 1, under);
+            }
             let more = if page.is_some_and(|page| page.more.needs_you) {
                 "+"
             } else {
                 ""
             };
+            let unread = if unread { UNREAD_TITLE } else { "" };
             (
-                format!("INBOX ({}{more})", items.len()),
+                format!("INBOX ({}{more}){unread}", items.len()),
                 lines,
                 Some(mark.at),
             )
@@ -1423,7 +1455,31 @@ fn draw_overlay(pen: &mut Pen<'_>, area: Area, overlay: &Overlay, shown: &Shown<
         None => left_out(lines.len(), room),
         Some(_) => (room, 0),
     };
-    let start = Scroll::start(&shown.view.scroll.overlay, selected, lines.len(), room);
+    let kept = &shown.view.scroll.overlay;
+    let mut words_end = 0;
+    if let (Overlay::Inbox(mark), Some(page)) = (overlay, shown.page) {
+        // The words under the marked item come into sight with it, as many as there is room for.
+        let under = lines.len().saturating_sub(page.needs_you.len().max(1));
+        words_end = mark.at + under + 1;
+        Scroll::start(kept, Some(mark.at + under), lines.len(), room);
+    }
+    let start = Scroll::start(kept, selected, lines.len(), room);
+    // Where the window does not hold all the words of the marked item, its last row says so, as
+    // they are read before the item is answered.
+    let hidden = words_end.saturating_sub(start + room);
+    let room = if hidden > 0 && room > 1 {
+        let said = format!("+{} lines of this item more: {TALLER}", hidden + 1);
+        pen.text(
+            area.x + 4,
+            last - 1,
+            inner.saturating_sub(2),
+            &said,
+            Ink::Alarm,
+        );
+        room - 1
+    } else {
+        room
+    };
     // The inbox scrolls to the place of its mark, and draws none where the item left.
     let bare = matches!(overlay, Overlay::Inbox(mark) if mark.item.is_none());
     let selected = selected.filter(|_| !bare);
@@ -1462,6 +1518,7 @@ mod tests {
     use super::*;
     use crate::draw::tests::sample_page;
     use crate::draw::{Shown, text};
+    use crate::page::needs::Number;
     use crate::view::Marked;
     use crate::view::keys::Key;
     use proptest::prelude::*;
@@ -1522,6 +1579,17 @@ mod tests {
             width,
             height,
         )
+    }
+
+    #[test]
+    fn a_row_that_waits_for_the_person_is_an_alarm_and_no_other_is() {
+        let mut row = sample_page().needs_you[0].clone();
+        for (open, want) in [(true, Ink::Alarm), (false, Ink::Dim)] {
+            row.open = open;
+            let (wait, ink, _) = needs_cells(&row).swap_remove(3);
+            assert!(wait.starts_with(row.what), "{wait}");
+            assert!(ink == want, "open {open}");
+        }
     }
 
     #[test]
@@ -1834,7 +1902,7 @@ mod tests {
                 .filter(|cell| cell.modifier.contains(ratatui::style::Modifier::REVERSED))
                 .count()
         };
-        let item = Some(Selected::NeedsYou(page.needs_you[0].session));
+        let item = Some(Selected::NeedsYou(page.needs_you[0].need));
         let on = marks(Marked { item, at: 0 });
         let off = marks(Marked { item: None, at: 0 });
         assert!(on > off, "the mark is drawn: {on} cells and {off} without");
@@ -2152,6 +2220,13 @@ mod tests {
         // A line that is cut is not shown whole either.
         assert_eq!(frame(vec!["x".repeat(70)], LOWEST, None).0, whole);
         assert_eq!(frame(vec!["x".repeat(71)], LOWEST, None).0, part);
+        // It is as wide as it is drawn: a digit with U+FE0F takes two columns, and what stands behind
+        // them is then out of sight.
+        let keys = |count: usize| vec!["1\u{fe0f}".repeat(count) + "end"];
+        let (drawn, screen) = frame(keys(33), LOWEST, None);
+        assert_eq!((drawn, screen.contains("end")), (whole, true), "{screen}");
+        let (drawn, screen) = frame(keys(34), LOWEST, None);
+        assert_eq!((drawn, screen.contains("end")), (part, false), "{screen}");
         // Nor is what the words of a call stand over, and a window too small for the page has none.
         let outcome = Outcome {
             what: "stop of reviewer".to_owned(),
@@ -2960,7 +3035,7 @@ mod tests {
             "reviewer-of-the-payments-and-the-refunds-of-the-shop-12".to_owned();
         for number in 2..=7 {
             let mut more = first.clone();
-            more.number = number;
+            more.number = Number(Some(number));
             more.who = format!("agent-{number}");
             page.needs_you.push(more);
         }
@@ -2994,7 +3069,7 @@ mod tests {
         page.needs_you.clear();
         for n in 0..8u32 {
             let mut more = if n == 5 { idle.clone() } else { item.clone() };
-            more.number = 10 + n;
+            more.number = Number(Some(10 + n));
             more.who = format!("reviewer-of-the-payments-and-the-refunds-of-the-shop-{n}");
             if n == 5 {
                 more.since = "2h00m".to_owned();
@@ -3007,12 +3082,14 @@ mod tests {
                 .map(|(text, _)| text.as_str())
                 .collect::<String>()
         };
-        let mut seen: BTreeMap<u32, String> = BTreeMap::new();
+        let mut seen: BTreeMap<String, String> = BTreeMap::new();
         for start in 0..=4 {
             let window = &page.needs_you[start..start + 4];
             for (row, pieces) in needs_lines(window.iter(), &page.needs_you, 74, &page.cuts) {
                 let line = text(&pieces);
-                let first = seen.entry(row.number).or_insert_with(|| line.clone());
+                let first = seen
+                    .entry(row.number.to_string())
+                    .or_insert_with(|| line.clone());
                 assert_eq!(
                     *first, line,
                     "item {} reads the same in the window from {start}",
@@ -3022,9 +3099,9 @@ mod tests {
         }
         assert_eq!(seen.len(), 8, "every item was shown");
         assert!(
-            seen[&12].contains("reviewer-of-the-pa~unds-of-the-shop-2"),
+            seen["12"].contains("reviewer-of-the-pa~unds-of-the-shop-2"),
             "the agent has the room that the widest figure of every item leaves: {:?}",
-            seen[&12]
+            seen["12"]
         );
     }
 

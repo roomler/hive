@@ -10,7 +10,7 @@
 //! |---|---|
 //! | the zone and the node | `installation.get`, once, and again after a `reset` |
 //! | the head | `nodes.list`, and `projects.list` asked whole, since the picker names every project |
-//! | needs you | `sessions.list?needs_you=true` |
+//! | needs you | `sessions.list?needs_you=true`, and `inbox.list` where it is served ([`inbox`]) |
 //! | the live runs | `runs.list?ended=false` |
 //! | the runs that ended today | `runs.list?ended=true&ended_since=<the start of today>&limit=50` |
 //! | each run's tree | `runs.tree`, for every run of the screen that is live or open |
@@ -42,15 +42,20 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use hive_api::contract::cost::CostTable;
 use hive_api::contract::cursor::Cursor;
+use hive_api::contract::inbox::{InboxItemView, ItemState};
 use hive_api::contract::live::EventItem;
 use hive_api::contract::query::{Day, ProjectSet};
+use hive_api::contract::resource::Resource;
 use hive_api::contract::views::{
     AccountPage, AccountView, Installation, NodePage, NodeView, One, ProjectPage, ProjectView,
     RunPage, RunTree, RunView, SessionPage, SessionView, Uses,
 };
 use hive_core::event::ReadEvent;
-use hive_core::id::{AgentId, ProjectId, RunId};
+use hive_core::id::{AgentId, ProjectId, RunId, SessionId};
+use hive_core::needs::NeedsYouId;
 use hive_core::time::Timestamp;
+use serde::Deserialize;
+use serde_json::Value;
 
 use crate::page::zone::Zone;
 
@@ -304,6 +309,106 @@ fn lists(api: &mut dyn Api, narrowing: &ProjectSet, zone: &Zone) -> Result<Lists
         needs_you: needs.items,
         live: live.items,
         ended_today,
+    })
+}
+
+/// What the cockpit read of the inbox.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub enum Inbox {
+    /// The installation does not serve it, so it was not asked.
+    #[default]
+    NotServed,
+    /// It was asked, and gave no answer that reads, for this reason.
+    Unread(Asked),
+    /// Its page.
+    Read {
+        /// The items, in the order of the inbox.
+        items: Vec<Listed>,
+        /// Whether the inbox has more than the page.
+        more: bool,
+    },
+}
+
+/// The page of `inbox.list`, each item of it by itself.
+#[derive(Clone, PartialEq, Eq, Debug, Deserialize)]
+pub struct ListedPage {
+    /// When it was read.
+    pub at: Timestamp,
+    /// The items, in the order of the inbox.
+    pub items: Vec<Listed>,
+    /// Where the next page begins, where the inbox has more.
+    pub next: Option<Cursor>,
+}
+
+/// An item of the inbox, as far as this build reads it.
+#[derive(Clone, PartialEq, Eq, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum Listed {
+    /// The item.
+    Item(Box<InboxItemView>),
+    /// An item that a newer daemon gave and that this build does not read, as one of a kind that it
+    /// does not know. It takes no other item from the list.
+    Unread(UnreadItem),
+}
+
+/// What every item says of itself, whatever its kind.
+#[derive(Clone, PartialEq, Eq, Debug, Deserialize)]
+pub struct UnreadItem {
+    /// The item.
+    pub item: NeedsYouId,
+    /// Its number.
+    pub number: u32,
+    /// Its kind, as it came.
+    #[serde(default)]
+    pub kind: Value,
+    /// When it was raised.
+    pub raised_at: Timestamp,
+    /// Its project, where it has one.
+    pub project: Option<ProjectId>,
+    /// Its run, where it has one.
+    pub run: Option<RunId>,
+    /// The agent that raised it, where one did.
+    pub agent: Option<AgentId>,
+    /// The session that raised it, where one did.
+    pub session: Option<SessionId>,
+    /// Where it stands.
+    pub state: ItemState,
+    /// Until when it is put aside, where it is.
+    pub aside_until: Option<Timestamp>,
+}
+
+impl UnreadItem {
+    /// The word for its kind, where it gives one.
+    pub fn kind(&self) -> Option<&str> {
+        self.kind.get("kind")?.as_str()
+    }
+}
+
+/// Asks the inbox, narrowed as the load that gave `loaded`, where that load asked the lists: the
+/// items change with them. `None` where it did not, so that the inbox read before stands. It is
+/// asked after the lists, and an answer that does not come fails no load: the cockpit shows the
+/// rest, says so, and asks again.
+pub fn inbox(
+    api: &mut dyn Api,
+    narrowing: &ProjectSet,
+    stale: &Stale,
+    loaded: &Loaded,
+) -> Option<Inbox> {
+    if !stale.all && !stale.lists {
+        return None;
+    }
+    if !loaded.installation.serves.contains(&Resource::Inbox) {
+        return Some(Inbox::NotServed);
+    }
+    let mut read = || -> Result<ListedPage, Asked> {
+        Ok(read!(api, ListedPage, target("/v1/inbox", &[], narrowing)))
+    };
+    Some(match read() {
+        Ok(page) => Inbox::Read {
+            more: page.next.is_some(),
+            items: page.items,
+        },
+        Err(asked) => Inbox::Unread(asked),
     })
 }
 

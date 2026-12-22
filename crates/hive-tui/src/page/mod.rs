@@ -12,11 +12,14 @@
 //! So a page drawn right after a load shows the figures of the answers, as a snapshot does, and a
 //! load of one tree or of the uses of a card never moves a figure that another answer gave.
 //!
-//! What phase 1 cannot show, and so the page leaves out: the question of a needs-you item and how
-//! many it blocks (B33), budgets (B36), the plan's row (B45), task progress (`RunView::tasks` is
+//! What needs the person are the items of the inbox where the installation serves it, and the
+//! sessions that wait ([`needs`]).
+//!
+//! What phase 1 cannot show, and so the page leaves out: budgets (B36), the plan's row (B45), task progress (`RunView::tasks` is
 //! null), the name of a workspace (B43), and the tier of an observed placement, for which the page
 //! shows the model.
 
+pub mod needs;
 #[cfg(test)]
 pub(crate) mod sample;
 pub mod tree;
@@ -36,9 +39,10 @@ use hive_core::spine::{AgentOutcome, AgentRole, Hosting, RunOutcome};
 use hive_core::time::{Duration, Timestamp};
 
 use crate::draw::layout::Kept;
-use crate::load::{Loaded, More};
+use crate::load::{Inbox, Loaded, More};
 use crate::narrow;
 use crate::view::Selected;
+pub use needs::{Need, NeedsRow, Number};
 use tree::Branch;
 use zone::Zone;
 
@@ -49,9 +53,12 @@ pub struct Page {
     pub now: Timestamp,
     /// The line at the top.
     pub head: Head,
-    /// The sessions that need the person, newest first, as `sessions.list?needs_you=true` gives
-    /// them. The order by what waiting costs comes with the inbox (B33).
+    /// What needs the person: the items of the inbox in its order, and the sessions that wait and
+    /// that no item names ([`needs`]).
     pub needs_you: Vec<NeedsRow>,
+    /// Whether the read of the inbox failed, so that an item may need the person that the page
+    /// does not show.
+    pub inbox_unread: bool,
     /// The runs: the live ones first, newest first, the quiet ones among them after those that
     /// run, then those that ended today.
     pub runs: Vec<RunBlock>,
@@ -87,31 +94,6 @@ pub struct Head {
     /// The zone that the installation names, where it is no zone of the database and the times
     /// are written in UTC.
     pub zone: Option<String>,
-}
-
-/// A session that needs the person.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct NeedsRow {
-    /// Its place in the list, from 1.
-    pub number: u32,
-    /// The session.
-    pub session: SessionId,
-    /// The run of the session.
-    pub run: RunId,
-    /// The agent of the session, where the tree of its run names it.
-    pub agent: Option<AgentId>,
-    /// The agent's name, or the session's id where the tree does not name it.
-    pub who: String,
-    /// `<project path>/<run name>`.
-    pub run_path: String,
-    /// The node of the session, by its name or its id, where the installation has more than one.
-    pub on: Option<String>,
-    /// `waiting`, or `idle for you`.
-    pub what: &'static str,
-    /// How long it has waited.
-    pub since: String,
-    /// The countdown of its cache, where it is warm.
-    pub cold_in: Option<String>,
 }
 
 /// The session that a key on a row acts on ([`Page::session_of`]), with the names that the page
@@ -354,7 +336,14 @@ impl Page {
     /// A span that runs to now is the span of the answer that gave it advanced by the time from
     /// the time of that answer to `now`: the duration and the agent time of a live run from the
     /// time of the lists, the times of its live agents from the time of its tree.
+    ///
+    /// The inbox is taken as not served: what needs the person are the sessions that wait.
     pub fn of(loaded: &Loaded, now: Timestamp, zone: &Zone) -> Self {
+        Self::with_inbox(loaded, &Inbox::NotServed, now, zone)
+    }
+
+    /// [`Page::of`], with what was read of the inbox.
+    pub fn with_inbox(loaded: &Loaded, inbox: &Inbox, now: Timestamp, zone: &Zone) -> Self {
         let elapsed = now.since(loaded.lists.at).unwrap_or(Duration::ZERO);
         let names = Names { loaded };
         let block = |view: &RunView| {
@@ -377,16 +366,14 @@ impl Page {
             .chain(&loaded.ended_today)
             .map(block)
             .collect();
-        let needs_you = loaded
-            .needs_you
-            .iter()
-            .enumerate()
-            .map(|(at, session)| needs_row(at, session, &names, now))
-            .collect();
+        let needs_you = needs::rows(inbox, &loaded.needs_you, &names, now, zone);
+        let mut more = loaded.more;
+        more.needs_you |= matches!(inbox, Inbox::Read { more: true, .. });
         Self {
             now,
             head: head(loaded, now, zone),
             needs_you,
+            inbox_unread: matches!(inbox, Inbox::Unread(_)),
             runs,
             live: u32::try_from(running.len()).unwrap_or(u32::MAX),
             quiet: u32::try_from(quiet_runs.len()).unwrap_or(u32::MAX),
@@ -396,7 +383,7 @@ impl Page {
                 .map(|view| limit_row(view, now, zone))
                 .collect(),
             today: today_row(&loaded.today),
-            more: loaded.more,
+            more,
             cuts: Kept::default(),
             uses: loaded.uses.as_ref().map(|(agent, uses)| {
                 let lines = uses
@@ -420,19 +407,18 @@ impl Page {
 
     /// The session that a key on the row `selected` acts on, with the names that the page gives
     /// it: that of an item of NEEDS YOU, or the live one of a card. `None` for the row of a run,
-    /// for a card with no live session, and for a row that the page does not hold.
+    /// for an item and a card with no session, and for a row that the page does not hold.
     pub fn session_of(&self, selected: &Selected) -> Option<Held> {
         match selected {
-            Selected::NeedsYou(session) => self
-                .needs_you
-                .iter()
-                .find(|row| row.session == *session)
-                .map(|row| Held {
-                    session: row.session,
+            Selected::NeedsYou(need) => {
+                let row = self.needs_you.iter().find(|row| row.need == *need)?;
+                Some(Held {
+                    session: row.session?,
                     who: row.who.clone(),
                     run_path: row.run_path.clone(),
                     node: row.on.clone(),
-                }),
+                })
+            }
             Selected::Card(run, agent) => {
                 let block = self.runs.iter().find(|block| block.run == *run)?;
                 let card = block
@@ -519,6 +505,16 @@ impl Names<'_> {
             .find(|view| view.run.id == run)
     }
 
+    /// A session that a loaded answer holds: one that waits, or one of a loaded tree.
+    fn session(&self, session: SessionId) -> Option<&SessionView> {
+        let trees = self.loaded.trees.values();
+        self.loaded
+            .needs_you
+            .iter()
+            .chain(trees.flat_map(|tree| &tree.item.sessions))
+            .find(|view| view.session.id == session)
+    }
+
     /// The agent of a loaded tree with this id.
     fn agent(&self, run: RunId, agent: AgentId) -> Option<&AgentView> {
         self.loaded
@@ -583,38 +579,6 @@ fn chosen(loaded: &Loaded) -> String {
 fn node_of(placement: &PlacementFields) -> NodeId {
     match placement {
         PlacementFields::Chosen { node, .. } | PlacementFields::Observed { node, .. } => *node,
-    }
-}
-
-/// The row of a session that needs the person.
-fn needs_row(at: usize, session: &SessionView, names: &Names<'_>, now: Timestamp) -> NeedsRow {
-    let agent = names.agent(session.run, session.session.agent);
-    let run_path = names.run(session.run).map_or_else(
-        || format!("{}/{}", names.project(session.project), session.run),
-        |run| format!("{}/{}", run.project_path, run.run.name.as_str()),
-    );
-    NeedsRow {
-        number: u32::try_from(at + 1).unwrap_or(u32::MAX),
-        session: session.session.id,
-        run: session.run,
-        agent: agent.map(|view| view.agent.id),
-        who: agent.map_or_else(
-            || session.session.id.to_string(),
-            |view| view.agent.name.as_str().to_owned(),
-        ),
-        run_path,
-        on: names.on(node_of(&session.session.placement)),
-        what: if session.state == SessionState::Waiting {
-            "waiting"
-        } else {
-            "idle for you"
-        },
-        since: words::since(session.since, now),
-        cold_in: session
-            .cache
-            .as_ref()
-            .filter(|cache| cache.warm)
-            .and_then(|cache| words::countdown(now, cache.cold_at)),
     }
 }
 
@@ -1348,7 +1312,7 @@ mod tests {
         let order: Vec<(u32, &str, &str)> = page
             .needs_you
             .iter()
-            .map(|row| (row.number, row.who.as_str(), row.what))
+            .map(|row| (row.number.0.unwrap_or(0), row.who.as_str(), row.what))
             .collect();
         assert_eq!(
             order,
@@ -1370,7 +1334,7 @@ mod tests {
         let order: Vec<(u32, &str)> = page
             .needs_you
             .iter()
-            .map(|row| (row.number, row.who.as_str()))
+            .map(|row| (row.number.0.unwrap_or(0), row.who.as_str()))
             .collect();
         assert_eq!(
             order,
@@ -1813,7 +1777,7 @@ mod tests {
     #[test]
     fn a_row_has_the_session_of_its_item_or_of_its_card() {
         let page = page_at(&sample::loaded(), 0);
-        let (run, ended) = (page.runs[0].run, id_of(999));
+        let run = page.runs[0].run;
         let card = |name: &str| {
             let cards = &page.runs[0].cards;
             let card = cards.iter().find(|card| card.name == name);
@@ -1826,11 +1790,12 @@ mod tests {
         let row = &page.runs[0].row;
         let run_path = format!("{}/{}", row.project, row.name);
         let held = |n: u16, who: &str| Some((id(n), who.to_owned(), run_path.clone()));
-        assert_eq!(of(Selected::NeedsYou(id_of(953))), held(953, "reviewer"));
+        let waits = |n: u16| Selected::NeedsYou(Need::Session(id_of(n)));
+        assert_eq!(of(waits(953)), held(953, "reviewer"));
         assert_eq!(of(card("developer-2")), held(952, "developer-2"));
         assert_eq!(of(card("developer-1")), None, "its session ended");
         assert_eq!(of(Selected::Run(run)), None);
-        assert_eq!(of(Selected::NeedsYou(ended)), None, "it left the page");
+        assert_eq!(of(waits(999)), None, "it left the page");
         assert_eq!(of(Selected::Card(run, id_of(999))), None);
     }
 
@@ -1842,7 +1807,7 @@ mod tests {
             let block = &page.runs[0];
             let card = block.cards.iter().find(|card| card.name == "reviewer");
             let card = card.expect("the reviewer").branch.agent;
-            let row = of(Selected::NeedsYou(id_of(953)));
+            let row = of(Selected::NeedsYou(Need::Session(id_of(953))));
             assert_eq!(of(Selected::Card(block.run, card)), row, "one session");
             row
         };

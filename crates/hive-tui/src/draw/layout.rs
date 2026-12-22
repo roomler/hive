@@ -29,9 +29,14 @@
 //! screen, the names, and what stands only where room is left after the names, as the number of a
 //! card and its requests. So 80 columns show the sketch of the page, and 120 and 200 show more.
 
+use core::ops::ControlFlow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
+
+use ratatui::buffer::CellWidth;
+use ratatui::style::Style;
+use ratatui::text::Span;
 
 /// The most items that the NEEDS YOU panel shows. The inbox shows them all.
 pub const NEEDS_MOST: u16 = 5;
@@ -239,33 +244,78 @@ pub fn columns(width: u16, widest: &BTreeMap<Column, u16>, tail: u16) -> Vec<(Co
 /// for its indent and cuts its name to the rest.
 pub const TREE_LEAST: u16 = 8;
 
-/// The width of one character in columns of the terminal, as ratatui counts it.
-fn char_width(c: char) -> u16 {
-    let mut bytes = [0; 4];
-    u16::try_from(ratatui::text::Span::raw(&*c.encode_utf8(&mut bytes)).width()).unwrap_or(u16::MAX)
+/// Gives each grapheme of `text` in turn to `each`: where it starts, its letters, and the columns that
+/// ratatui draws it in. This is the one measure of width of every list and panel, since the pen
+/// draws with it: a sum over single characters is another one where a character changes the width
+/// of the one before it, as U+FE0F does, and what stands at the end of a row was then left out of
+/// the frame with no word. A control character is not drawn, and takes no column.
+pub fn graphemes(text: &str, mut each: impl FnMut(usize, &str, u16) -> ControlFlow<()>) {
+    let mut at = 0;
+    // The graphemes of ratatui leave out those with a control character, which always ends one.
+    for part in text.split_inclusive(char::is_control) {
+        let drawn = part.trim_end_matches(char::is_control);
+        for grapheme in Span::raw(drawn).styled_graphemes(Style::default()) {
+            let letters = grapheme.symbol;
+            if each(at, letters, letters.cell_width()).is_break() {
+                return;
+            }
+            at += letters.len();
+        }
+        let control = &part[drawn.len()..];
+        if !control.is_empty() && each(at, control, 0).is_break() {
+            return;
+        }
+        at += control.len();
+    }
 }
 
-/// The width of a text in columns of the terminal: a wide character takes two, a combining mark
-/// none.
+/// Whether each of these bytes is a letter of one column, as most text of a page is.
+fn is_ascii_drawn(text: &[u8]) -> bool {
+    text.iter().all(|byte| matches!(byte, b' '..=b'~'))
+}
+
+/// The width of a text in columns of the terminal ([`graphemes`]): a wide character takes two, a
+/// combining mark none.
 pub fn width_of(text: &str) -> u16 {
-    text.chars()
-        .map(char_width)
-        .fold(0, |sum: u16, width| sum.saturating_add(width))
+    if is_ascii_drawn(text.as_bytes()) {
+        return u16::try_from(text.len()).unwrap_or(u16::MAX);
+    }
+    let mut sum: u16 = 0;
+    graphemes(text, |_, _, wide| {
+        sum = sum.saturating_add(wide);
+        ControlFlow::Continue(())
+    });
+    sum
 }
 
-/// The longest start of `text` within `room` columns, never inside a character. It keeps every
+/// The longest start of `text` within `room` columns, never inside a grapheme. It keeps every
 /// letter it has room for, so that two names that differ early read apart as far as they can.
 pub fn start_of(text: &str, room: u16) -> &str {
+    // The letter after the end is read as well, since one that is not of ASCII may join the last.
+    let most = text.len().min(usize::from(room));
+    if is_ascii_drawn(&text.as_bytes()[..text.len().min(most + 1)]) {
+        return &text[..most];
+    }
     let mut end = 0;
     let mut used: u16 = 0;
-    for (at, c) in text.char_indices() {
-        let wide = char_width(c);
-        if used.saturating_add(wide) > room {
-            break;
+    graphemes(text, |at, letters, wide| {
+        used = used.saturating_add(wide);
+        if used > room {
+            return ControlFlow::Break(());
         }
-        used += wide;
-        end = at + c.len_utf8();
-    }
+        end = at + letters.len();
+        ControlFlow::Continue(())
+    });
+    &text[..end]
+}
+
+/// The first grapheme of `text`, which is empty where the text is.
+pub fn first_of(text: &str) -> &str {
+    let mut end = 0;
+    graphemes(text, |_, letters, _| {
+        end = letters.len();
+        ControlFlow::Break(())
+    });
     &text[..end]
 }
 
@@ -292,8 +342,8 @@ pub fn wrap(text: &str, room: u16) -> Vec<String> {
         let mut rest = word;
         while !rest.is_empty() {
             let gap = u16::from(!line.is_empty());
-            let left = room.saturating_sub(width_of(&line) + gap);
-            if width_of(rest) <= left {
+            let wide = width_of(&line).saturating_add(gap);
+            if wide.saturating_add(width_of(rest)) <= room {
                 if gap == 1 {
                     line.push(' ');
                 }
@@ -304,8 +354,8 @@ pub fn wrap(text: &str, room: u16) -> Vec<String> {
                 lines.push(core::mem::take(&mut line));
                 continue;
             }
-            // A word wider than a line, of which at least one character goes on each.
-            let first = rest.chars().next().map_or(rest.len(), char::len_utf8);
+            // A word wider than a line, of which at least one grapheme goes on each.
+            let first = first_of(rest).len();
             let (start, end) = rest.split_at(start_of(rest, room).len().max(first));
             lines.push(start.to_owned());
             rest = end;
@@ -335,25 +385,27 @@ pub fn cut_path(path: &str, width: u16) -> String {
     format!("{}~{tail}", start_of(head, room))
 }
 
-/// The longest end of `text` within `room` columns, never inside a character: a mark that
-/// combines with a character that did not fit goes with it.
+/// The longest end of `text` within `room` columns, never inside a grapheme: a mark that combines
+/// with a character that did not fit goes with it.
 pub fn end_of(text: &str, room: u16) -> &str {
+    let mut all = Vec::new();
+    graphemes(text, |at, _, wide| {
+        all.push((at, wide));
+        ControlFlow::Continue(())
+    });
     let mut start = text.len();
     let mut used: u16 = 0;
-    for (at, c) in text.char_indices().rev() {
-        let wide = char_width(c);
-        if used.saturating_add(wide) > room {
+    for (at, wide) in all.into_iter().rev() {
+        used = used.saturating_add(wide);
+        if used > room {
             break;
         }
-        used += wide;
-        start = at;
+        // What takes no column shows nothing at the start of what is kept.
+        if wide > 0 || at == 0 {
+            start = at;
+        }
     }
-    let end = &text[start..];
-    if start == 0 {
-        end
-    } else {
-        end.trim_start_matches(|c| char_width(c) == 0)
-    }
+    &text[start..]
 }
 
 /// A name, of an agent, a run, an account, a model or a node, cut to `width` columns around the
@@ -620,26 +672,9 @@ pub fn cut_left(text: &str, width: u16) -> String {
     let Some(room) = width.checked_sub(1) else {
         return String::new();
     };
-    let mut kept: Vec<char> = Vec::new();
-    let mut used: u16 = 0;
-    for c in text.chars().rev() {
-        let wide = char_width(c);
-        if used.saturating_add(wide) > room {
-            break;
-        }
-        kept.push(c);
-        used += wide;
-    }
-    // A mark that combines with a character that did not fit goes with it.
-    while kept.last().is_some_and(|c| char_width(*c) == 0) {
-        kept.pop();
-    }
-    let mut cut = String::from("~");
-    for _ in used..room {
-        cut.push(' ');
-    }
-    cut.extend(kept.iter().rev());
-    cut
+    let end = end_of(text, room);
+    let blanks = " ".repeat(usize::from(room.saturating_sub(width_of(end))));
+    format!("~{blanks}{end}")
 }
 
 /// A rectangle of cells.
@@ -740,6 +775,30 @@ pub const RUNS_LEAST: u16 = 3;
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+
+    /// Texts that a sum over single characters counts otherwise than they are drawn, among others: a
+    /// digit and a heart with U+FE0F, a joined family, a skin tone, a flag, a mark that combines,
+    /// the parts of a syllable, a sound mark of half a width, and a control character.
+    const DRAWN: [&str; 16] = [
+        "a",
+        " ",
+        "-",
+        "\u{301}",
+        "\u{6f22}",
+        "\u{ff21}",
+        "1\u{fe0f}",
+        "\u{2764}\u{fe0f}",
+        "\u{1f468}\u{200d}\u{1f469}",
+        "\u{1f44d}\u{1f3fd}",
+        "\u{1f1e7}\u{1f1ec}",
+        "\u{1100}\u{1161}",
+        "\u{1161}",
+        "\u{ff76}\u{ff9e}",
+        "\u{7}",
+        "\u{915}\u{94d}\u{937}",
+    ];
 
     proptest! {
         #![proptest_config(hive_core::strategy::config())]
@@ -835,6 +894,31 @@ mod tests {
         }
 
         #[test]
+        fn a_text_is_as_wide_as_it_is_drawn_and_no_end_of_it_is_left_out(
+            parts in proptest::collection::vec(proptest::sample::select(DRAWN.to_vec()), 0..12),
+            room in 1u16..24,
+        ) {
+            let text = parts.concat();
+            let drawn = |text: &str, room: u16| {
+                let mut buffer = Buffer::empty(Rect::new(0, 0, 64, 1));
+                let (end, _) = buffer.set_stringn(0, 0, text, usize::from(room), Style::default());
+                (end, (0..end).map(|x| buffer[(x, 0)].symbol().to_owned()).collect::<Vec<_>>())
+            };
+            prop_assert_eq!(width_of(&text), drawn(&text, 64).0, "{:?}", &text);
+            // What fits by this measure is drawn to its end in that room, and one grapheme more
+            // is not.
+            let start = start_of(&text, room);
+            prop_assert_eq!(drawn(start, room), drawn(start, 64), "{:?} in {}", start, room);
+            let more = start.len() + first_of(&text[start.len()..]).len();
+            prop_assert!(more == start.len() || width_of(&text[..more]) > room);
+            let end = end_of(&text, room);
+            prop_assert!(width_of(end) <= room && text.ends_with(end));
+            for line in wrap(&text, room.max(3)) {
+                prop_assert_eq!(drawn(&line, room.max(3)), drawn(&line, 64), "{:?} in {}", line, room);
+            }
+        }
+
+        #[test]
         fn a_name_of_wide_characters_is_cut_at_a_column_and_never_inside_a_character(
             chars in proptest::collection::vec(
                 proptest::sample::select(vec!['a', 'Z', '7', '-', '\u{e9}', '\u{6f22}', '\u{5b57}', '\u{ff21}', '\u{301}']),
@@ -852,16 +936,11 @@ mod tests {
                 let kept = &cut_name[..cut_name.len() - 1];
                 prop_assert!(name.starts_with(kept), "{kept:?} is the start of {name:?}, whole characters");
                 // It keeps the longest start that fits, every letter that it has room for.
-                let longest: String = {
-                    let mut used = 0;
-                    name.chars()
-                        .take_while(|c| {
-                            used += char_width(*c);
-                            used < width
-                        })
-                        .collect()
-                };
-                prop_assert_eq!(kept, longest.as_str(), "{:?} keeps every letter it has room for", cut_name);
+                let longest = (0..=name.len())
+                    .filter(|end| name.is_char_boundary(*end))
+                    .map(|end| &name[..end])
+                    .rfind(|start| width_of(start) < width);
+                prop_assert_eq!(Some(kept), longest, "{:?} keeps every letter it has room for", cut_name);
             } else {
                 prop_assert_eq!(&cut_name, "");
             }

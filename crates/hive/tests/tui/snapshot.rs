@@ -22,7 +22,7 @@ use hive_testkit::mock_api::golden::GoldenLog;
 use hive_testkit::mock_api::{self, MockApi};
 use hive_testkit::runner::home::Home;
 use hive_tui::draw::{Shown, text};
-use hive_tui::load::{self, Api, Asked, Loaded, Stale};
+use hive_tui::load::{self, Api, Asked, Inbox, Loaded, Stale};
 use hive_tui::page::Page;
 use hive_tui::page::tree::branches;
 use hive_tui::page::words;
@@ -93,10 +93,17 @@ fn loaded(home: &Path, narrowing: &ProjectSet) -> Loaded {
         .unwrap_or_else(|why| panic!("the server of {} answers: {why:?}", home.display()))
 }
 
+/// What the inbox of the server of `home` answers now, narrowed as the load that gave `loaded`.
+fn inbox(home: &Path, narrowing: &ProjectSet, loaded: &Loaded) -> Inbox {
+    load::inbox(&mut Asker::new(home), narrowing, &Stale::all(), loaded)
+        .expect("a load of everything asks the inbox")
+}
+
 /// The frame of a cockpit that has just loaded these answers: the page at the time of the answers,
 /// with nothing selected.
-fn frame(loaded: &Loaded, width: u16) -> String {
-    let page = Page::of(loaded, loaded.at, &Zone::or_utc(&loaded.installation.zone));
+fn frame(loaded: &Loaded, inbox: &Inbox, width: u16) -> String {
+    let zone = Zone::or_utc(&loaded.installation.zone);
+    let page = Page::with_inbox(loaded, inbox, loaded.at, &zone);
     let view = View::new();
     let shown = Shown {
         page: Some(&page),
@@ -124,6 +131,7 @@ fn every_checkpoint_of_every_golden_log_at_three_widths() {
         for checkpoint in &log.views.checkpoints {
             server.release(checkpoint.after);
             let loaded = loaded(home.folder(), &ProjectSet::default());
+            let inbox = inbox(home.folder(), &ProjectSet::default(), &loaded);
             assert_eq!(
                 loaded.at, checkpoint.at,
                 "{name}: the answers after {} stand for the time of the checkpoint",
@@ -131,7 +139,7 @@ fn every_checkpoint_of_every_golden_log_at_three_widths() {
             );
             for (text, width) in texts.iter_mut().zip(WIDTHS) {
                 text.push_str(&format!("== after {} ==\n", checkpoint.after));
-                text.push_str(&frame(&loaded, width));
+                text.push_str(&frame(&loaded, &inbox, width));
             }
         }
         drop(server);
@@ -199,14 +207,14 @@ fn a_narrowed_cockpit_names_its_projects_in_the_head() {
         .expect("clients is a project of the log");
     let narrowed = loaded(home.folder(), &narrowing);
     for width in WIDTHS {
-        let drawn = frame(&narrowed, width);
+        let drawn = frame(&narrowed, &Inbox::NotServed, width);
         let head = drawn.lines().next().unwrap_or_default();
         assert!(
             head.contains("projects: clients"),
             "{width} columns: the head names the choice as chosen: {head:?}"
         );
         assert!(
-            frame(&whole, width)
+            frame(&whole, &Inbox::NotServed, width)
                 .lines()
                 .next()
                 .is_some_and(|head| head.contains("projects: all")),
@@ -290,7 +298,7 @@ fn a_run_that_started_before_the_day_of_the_zone_and_ended_in_it_is_shown() {
     assert_eq!(ended, ["promo-3", "trailer-2", "teaser-1"]);
     assert!(!loaded.more.ended, "the list of today was read whole");
     for width in WIDTHS {
-        let drawn = frame(&loaded, width);
+        let drawn = frame(&loaded, &Inbox::NotServed, width);
         assert!(
             drawn.contains("teaser-1") && !drawn.contains(words::MORE_ENDED),
             "{width} columns: teaser-1 is shown, and nothing is said of more:\n{drawn}"

@@ -42,7 +42,7 @@
 == after 54 ==
  HIVE  laptop, 1 node online, projects: all                    Tue 8 Jan  09:15
 +- NEEDS YOU (1) --------------------------------------------------------------+
-|   1  clerk  clients/billing/invoices  idle for you 6m                        |
+|   -  clerk  clients/billing/invoices  idle for you 6m, not here              |
 +- RUNS (2 active) ------------------------------------------------------------+
 |   banner      running     5m   $0.00  clients/website  agents 5m             |
 |     designer  running     5m   $0.00  fake-model  g1  ctx 0%  #1  laptop     |
@@ -83,7 +83,7 @@
 == after 65 ==
  HIVE  laptop, 1 node online, projects: all                    Tue 8 Jan  09:20
 +- NEEDS YOU (1) --------------------------------------------------------------+
-|   1  clerk  internal/billing/invoices  idle for you 11m                      |
+|   -  clerk  internal/billing/invoices  idle for you 11m, not here            |
 +- RUNS (2 active) ------------------------------------------------------------+
 |   banner      running      10m  $0.00  clients/website  agents 10m           |
 |     designer  running      10m  $0.00  fake-model  g1  ctx 0%  #1  laptop    |
@@ -124,8 +124,8 @@
 == after 113 ==
  HIVE  laptop, 1 node online, projects: all                    Tue 8 Jan  09:34
 +- NEEDS YOU (2) --------------------------------------------------------------+
-|   1  designer  clients/website/banner     idle for you 4m                    |
-|   2  clerk     internal/billing/invoices  idle for you <1m                   |
+|   -  designer  clients/website/banner     idle for you 4m, not here          |
+|   -  clerk     internal/billing/invoices  idle for you <1m, not here         |
 +- RUNS (2 active) ------------------------------------------------------------+
 |   banner      needs you    24m  $0.01  clients/website  agents 24m           |
 |     designer  WAITING 4m   24m  $0.01  fake-model  g1  ctx 0%  #1  laptop    |
