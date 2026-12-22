@@ -12,11 +12,15 @@ use hive_api::contract::door::{ApiFile, Token};
 use hive_api::contract::proof::{NONCE, Nonce, PROOF, ProofKey};
 use hive_core::clock::SimulatedClock;
 use hive_core::time::Timestamp;
+use hive_rules::contract::Unreachable;
+use hive_rules::list::defined::{Act, Definition, When};
 use hive_testkit::runner::home::Home;
 
 use super::*;
 use crate::daemon::home::write_api_file;
 use crate::daemon::stamp::SEED_BYTES;
+use crate::rules::daemon::Rules;
+use crate::rules::making::{Definitions, NoProfiles};
 
 /// The input of a hook of a test.
 const INPUT: &[u8] = br#"{"hook_event_name":"SessionStart","session_id":"one","cwd":"/work/shop","source":"startup"}"#;
@@ -74,6 +78,7 @@ pub(super) fn around(n: u8) -> Around {
         bound: BOUND,
         launched: None,
         stated: None,
+        closed: HEARD_WITHIN,
     }
 }
 
@@ -602,6 +607,16 @@ fn the_wait_at_a_point_that_the_harness_waits_for_leaves_room_in_the_budget_of_t
         ANSWER_WAIT,
         "a hook past its budget waits as at an async point"
     );
+    let closed_after = |input: &[u8], spent: u64| {
+        let clock = SimulatedClock::new(made);
+        clock.advance(hive_core::time::Duration::from_millis(spent).expect("a duration"));
+        here.waits_for("claude-code", input, &clock).1
+    };
+    let call = br#"{"hook_event_name":"PreToolUse","session_id":"one"}"#;
+    assert_eq!(closed_after(STOP, 0), CLOSED_WAIT);
+    assert_eq!(closed_after(STOP, 4_400), ms(100), "what the budget leaves");
+    assert_eq!(closed_after(STOP, 4_800), ANSWER_WAIT, "past the budget");
+    assert_eq!(closed_after(call, 4_800), CLOSED_WAIT, "no such point");
     assert!(
         ms(300) + ms(700) + KEEP_ROOM <= ms(1500),
         "the start, the wait and the room for a keep fit in the budget of SessionEnd"
@@ -1550,5 +1565,282 @@ mod taken_and_spooled {
             event["at"].as_str().unwrap_or_default(),
             event["data"]
         )
+    }
+}
+
+/// The input of the hook before a call of the tool `tool` in the session `session`.
+fn call_in(session: &str, tool: &str) -> Vec<u8> {
+    format!(
+        r#"{{"hook_event_name":"PreToolUse","session_id":"{session}","cwd":"/work/shop","tool_name":"{tool}","tool_input":{{}},"tool_use_id":"toolu_1"}}"#
+    )
+    .into_bytes()
+}
+
+/// Publishes in `home` the table of one rule on the point of a call, `no-bash`, which does what
+/// `unreachable` says where the list cannot be asked.
+fn publish_a_rule(home: &Path, unreachable: Unreachable) {
+    let when = When {
+        tool: vec!["Bash".to_owned()],
+        ..When::default()
+    };
+    publish_at(home, Point::ToolAboutToRun, when, unreachable);
+}
+
+/// Publishes the table as [`publish_a_rule`] does, of a rule on the point `at` that matches `when`.
+fn publish_at(home: &Path, at: Point, when: When, unreachable: Unreachable) {
+    let rule = Definition {
+        name: "no-bash".parse().expect("a name of a rule"),
+        at: vec![at],
+        when,
+        act: Act::Deny {
+            reason: "no command runs in the test".to_owned(),
+        },
+        unreachable,
+        reports: false,
+    };
+    let definitions = Definitions {
+        rules: vec![rule],
+        ..Definitions::default()
+    };
+    let (_rules, said) =
+        Rules::start(home, Ok(definitions), Arc::new(NoProfiles), false).expect("the asker starts");
+    assert_eq!(said, Vec::<String>::new(), "the table is written");
+}
+
+/// What the hook of a launch takes from around it, with the version `version` stated.
+fn of_the_launch(n: u8, version: &str) -> Around {
+    let words = ["claude-code", LAUNCHED_WORD];
+    let env = |name: &str| match name {
+        "HIVE_HARNESS_VERSION" => Some(version.into()),
+        _ => panic!("the shim reads {name}"),
+    };
+    Around {
+        stated: stated(CLAUDE_CODE, &words, &env),
+        ..around(n)
+    }
+}
+
+/// A release that the adapter was tested against.
+const TESTED: &str = "2.1.346";
+
+/// The refusal that the harness reads, and the reason in it.
+fn refusal(output: &[u8]) -> String {
+    let read: serde_json::Value = serde_json::from_slice(output)
+        .unwrap_or_else(|why| panic!("{why}: {}", String::from_utf8_lossy(output)));
+    let said = &read["hookSpecificOutput"];
+    assert_eq!(said["hookEventName"], "PreToolUse", "{read}");
+    assert_eq!(said["permissionDecision"], "deny", "{read}");
+    said["permissionDecisionReason"]
+        .as_str()
+        .expect("a reason")
+        .to_owned()
+}
+
+/// With no daemon, the hook of the launch refuses a call at a point that a rule closes, with a reason
+/// that names the rule, and keeps the input with the rule, the version and its wait. The rule is
+/// not asked, so a call that it would let go on is refused as well. The session has another id after
+/// a `/clear`, and the hook of the launch refuses there as before.
+#[test]
+fn with_no_daemon_the_shim_refuses_at_a_point_that_a_rule_closes() {
+    for (n, session, tool) in [(1, "one", "Bash"), (2, "one", "Read"), (3, "two", "Bash")] {
+        let home = Home::new("shim-closed").expect("a home of the test");
+        publish_a_rule(home.folder(), Unreachable::Closed);
+        let input = call_in(session, tool);
+        let (delivered, output) = shim_of(home.folder(), &input, &of_the_launch(n, TESTED));
+        assert!(matches!(delivered, Delivered::Spooled(_)), "{delivered:?}");
+        let why = refusal(&output);
+        assert!(why.contains("no-bash"), "the reason names the rule: {why}");
+        let kept = spooled_hook(home.folder(), n).expect("the spool keeps the input");
+        assert_eq!(kept.note.closed.as_deref(), Some("no-bash"));
+        assert_eq!(kept.note.stated.as_deref(), Some(TESTED));
+        assert!(kept.note.waited.is_some(), "the wait is measured");
+        assert_eq!(spooled_input(home.folder(), n), input);
+    }
+}
+
+/// Where the system gives no seed the input is not posted and not kept, and a point that a rule
+/// closes is refused all the same.
+#[test]
+fn with_no_seed_the_shim_refuses_at_a_point_that_a_rule_closes() {
+    let home = Home::new("shim-closed-seed").expect("a home of the test");
+    publish_a_rule(home.folder(), Unreachable::Closed);
+    let around = Around {
+        stamp: None,
+        ..of_the_launch(1, TESTED)
+    };
+    let (delivered, output) = shim_of(home.folder(), &call_in("one", "Bash"), &around);
+    assert_eq!(delivered, Delivered::Dropped(Dropped::NoSeed));
+    assert!(refusal(&output).contains("no-bash"));
+}
+
+/// The harness goes on, and the frame names no rule, where the point is open or has no rule, where
+/// there is no table, and at a hook that the rules do not answer: of setup, and of a version that is
+/// not tested.
+#[test]
+fn with_no_daemon_the_harness_goes_on_wherever_no_rule_closes_its_point() {
+    let call = call_in("one", "Bash");
+    let prompt = br#"{"hook_event_name":"UserPromptSubmit","session_id":"one","cwd":"/work/shop","prompt":"Count the pears."}"#.to_vec();
+    let launch = of_the_launch(1, TESTED);
+    let closed = Some(Unreachable::Closed);
+    for (what, rule, around, input, stated) in [
+        (
+            "an open rule",
+            Some(Unreachable::Open),
+            &launch,
+            &call,
+            Some(TESTED),
+        ),
+        ("no table", None, &launch, &call, Some(TESTED)),
+        (
+            "no rule on the point",
+            closed,
+            &launch,
+            &prompt,
+            Some(TESTED),
+        ),
+        ("the hook of setup", closed, &around(1), &call, None),
+        (
+            "an untested version",
+            closed,
+            &of_the_launch(1, "1.0.0"),
+            &call,
+            Some("1.0.0"),
+        ),
+    ] {
+        let home = Home::new("shim-open").expect("a home of the test");
+        if let Some(unreachable) = rule {
+            publish_a_rule(home.folder(), unreachable);
+        }
+        let (delivered, output) = shim_of(home.folder(), input, around);
+        assert!(
+            matches!(delivered, Delivered::Spooled(_)),
+            "{what}: {delivered:?}"
+        );
+        assert_eq!(output, b"", "{what}");
+        let kept = spooled_hook(home.folder(), 1).expect("the spool keeps the input");
+        assert_eq!(kept.note.closed, None, "{what}");
+        assert_eq!(kept.note.waited.is_some(), stated.is_some(), "{what}");
+        assert_eq!(kept.note.stated.as_deref(), stated, "{what}");
+    }
+}
+
+/// At a point that a rule closes the shim waits on past its own wait: an answer of the daemon that
+/// comes by then goes to the harness, and nothing is kept.
+#[test]
+fn an_answer_that_comes_late_at_a_closed_point_goes_to_the_harness() {
+    let daemon = Daemon::holding(answer("200 OK", GO_ON));
+    publish_a_rule(daemon.home.folder(), Unreachable::Closed);
+    let home = daemon.home.folder().to_owned();
+    // The first wait is over at once, so only the longer one takes the answer.
+    let around = Around {
+        wait: Duration::ZERO,
+        ..of_the_launch(1, TESTED)
+    };
+    let shim = thread::spawn(move || shim_of(&home, &call_in("one", "Bash"), &around));
+    let heard = daemon.heard();
+    assert!(
+        heard.contains(&format!("Hive-Harness-Version: {TESTED}\r\n")),
+        "the version is stated: {heard}"
+    );
+    daemon.let_go();
+    let (delivered, output) = shim.join().expect("the shim ends");
+    assert_eq!(
+        (delivered, output),
+        (Delivered::Answered, GO_ON.as_bytes().to_vec())
+    );
+    assert_eq!(
+        spooled_hook(daemon.home.folder(), 1),
+        None,
+        "nothing is kept"
+    );
+}
+
+/// At a point where the harness takes no refusal, a rule that closes it changes nothing: the shim
+/// waits no longer, writes nothing, and names no rule in the frame.
+#[test]
+fn a_closed_point_that_takes_no_refusal_has_no_longer_wait() {
+    let daemon = Daemon::start(None);
+    let home = daemon.home.folder();
+    publish_at(
+        home,
+        Point::ToolResultBack,
+        When::default(),
+        Unreachable::Closed,
+    );
+    let around = Around {
+        wait: Duration::ZERO,
+        closed: Duration::from_secs(5),
+        ..of_the_launch(1, TESTED)
+    };
+    let input = br#"{"hook_event_name":"PostToolUse","session_id":"one","cwd":"/work/shop","tool_name":"Bash","tool_input":{},"tool_response":{},"tool_use_id":"toolu_1"}"#;
+    let (delivered, output) = shim_of(home, input, &around);
+    assert!(matches!(delivered, Delivered::Spooled(_)), "{delivered:?}");
+    assert_eq!(output, b"");
+    let note = spooled_hook(home, 1).expect("the input is kept").note;
+    assert_eq!(note.closed, None);
+    let waited = note.waited.expect("the wait is measured");
+    assert!(waited.as_millis() < 5_000, "no longer wait: {waited:?}");
+}
+
+/// With no daemon a rule that closes the end of a turn or of a sub-agent refuses it once. The next
+/// end says that one was refused before: the shim lets it go, and the frame names the rule.
+#[test]
+fn with_no_daemon_an_end_that_a_rule_closes_is_refused_once() {
+    for (at, name) in [
+        (Point::AgentSaysDone, "Stop"),
+        (Point::WorkerStopped, "SubagentStop"),
+    ] {
+        let home = Home::new("shim-end").expect("a home of the test");
+        publish_at(home.folder(), at, When::default(), Unreachable::Closed);
+        for (n, before) in [(1, false), (2, true)] {
+            let input = format!(
+                r#"{{"hook_event_name":"{name}","session_id":"one","cwd":"/work/shop","agent_id":"a1","agent_type":"Explore","stop_hook_active":{before}}}"#
+            );
+            let (delivered, output) =
+                shim_of(home.folder(), input.as_bytes(), &of_the_launch(n, TESTED));
+            assert!(matches!(delivered, Delivered::Spooled(_)), "{delivered:?}");
+            let note = spooled_hook(home.folder(), n).expect("it is kept").note;
+            let named = (note.closed.as_deref(), note.let_go.as_deref());
+            if before {
+                assert_eq!(output, b"", "{name}: the second end goes");
+                assert_eq!(named, (None, Some("no-bash")), "{name}");
+            } else {
+                let read: serde_json::Value = serde_json::from_slice(&output).expect("an answer");
+                assert_eq!(read["decision"], "block", "{name}: {read}");
+                assert_eq!(named, (Some("no-bash"), None), "{name}");
+            }
+        }
+    }
+}
+
+/// A daemon that does not answer by the end of the longer wait, one that is busy, and one that
+/// refuses the input leave a closed point closed. An input that the daemon refused is dropped, as
+/// it is at every point.
+#[test]
+fn a_daemon_that_gives_no_answer_of_the_rules_leaves_a_closed_point_closed() {
+    for (said, dropped) in [
+        (None, false),
+        (Some(answer("503 Service Unavailable", "{}")), false),
+        (Some(answer("400 Bad Request", "{}")), true),
+    ] {
+        let what = format!("{said:?}");
+        let short = said.is_none();
+        let daemon = Daemon::start(said);
+        publish_a_rule(daemon.home.folder(), Unreachable::Closed);
+        let mut around = of_the_launch(1, TESTED);
+        if short {
+            around.wait = Duration::from_millis(1);
+            around.closed = Duration::from_millis(2);
+        }
+        let (delivered, output) = shim_of(daemon.home.folder(), &call_in("one", "Bash"), &around);
+        assert!(refusal(&output).contains("no-bash"), "{what}");
+        if dropped {
+            assert_eq!(delivered, Delivered::Dropped(Dropped::Refused), "{what}");
+        } else {
+            assert!(
+                matches!(delivered, Delivered::Spooled(_)),
+                "{what}: {delivered:?}"
+            );
+        }
     }
 }

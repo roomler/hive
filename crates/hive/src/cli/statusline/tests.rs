@@ -269,6 +269,7 @@ fn a_reading_is_posted_once_until_it_changes_or_its_session_ends() {
             bound: crate::daemon::spool::BOUND,
             launched: None,
             stated: None,
+            closed: crate::rules::fallback::CLOSED_WAIT,
         },
     );
     assert!(
