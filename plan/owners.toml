@@ -420,6 +420,7 @@ B28 = [
   "crates/hive-rules/src/guard/**",
   "crates/hive/src/cli/rules/**",
   "crates/hive/src/rules/**",
+  "crates/hive/tests/rules_budget.rs",
   "crates/hive-registry/src/kinds/rules/**",
   "crates/hive-registry/schemas/hive-rules.schema.json",
   "crates/hive-claude/src/reply/**",
