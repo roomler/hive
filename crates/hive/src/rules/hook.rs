@@ -22,6 +22,10 @@
 //! - The ids of the decisions are drawn from the seed of the hook's stamp under a label of their
 //!   own (`ids.rs`), so an input observed again keeps them, and asking moves no draw of the
 //!   observed events.
+//! - An input of the spool whose frame names the rule by which the shim closed its point gives one
+//!   decision, that rule's, as unreached ([`by_the_shim`]), and none where the point cannot refuse:
+//!   the shim then let the harness go on, as the daemon does where it cannot reach the list. The drain records it, with the id of
+//!   the shim's decision (`ids.rs`), beside whatever a daemon that answered too late decided.
 //! - A decision at the point of a call names the call by the observed `tool.called` or
 //!   `tool.finished` of the same input, so that it joins its end.
 //! - `took` is the time of the whole ask on the daemon's clock, in whole milliseconds (B28 D7).
@@ -30,11 +34,14 @@
 
 use hive_core::clock::{Clock, Entropy, NoEntropy, draw};
 use hive_core::event::{Data, Event, EventError, EventFields, EventId, Source, rule};
+use hive_core::name::RuleName;
 use hive_core::time::{Duration, Timestamp};
 use hive_rules::contract::{Ask, Go, Point};
-use hive_rules::list::asker::{Asked, Asker};
+use hive_rules::list::asker::{Asked, Asker, Unreached};
 use hive_rules::list::record::{self, Decision, Outcome};
 use hive_rules::points;
+
+use super::fallback::Fallback;
 
 /// What the list decided for one ask, and when the ask began and ended on the daemon's clock.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -85,6 +92,25 @@ pub fn decide(asker: &Asker, ask: Ask, within: std::time::Duration, clock: &dyn 
         decisions,
         started,
         ended,
+    }
+}
+
+/// What the shim decided of `ask` where no daemon answered it in time and the rule `rule` closed its
+/// point (`fallback.rs`), for the drain to record: that rule's decision, unreached, or none where the
+/// harness lets an answer refuse nothing there, so that the answer of the shim went on. The time of
+/// the wait of the shim is not known here, and the decision says none.
+pub fn by_the_shim(ask: Ask, rule: RuleName) -> Decided {
+    let asked = Asked::Unreached {
+        why: Unreached::Gone,
+        answer: Fallback::Closed(rule).answer(ask.point, ask.can),
+    };
+    let at = ask.at;
+    Decided {
+        decisions: decisions(ask.point, &asked),
+        asked,
+        ask,
+        started: at,
+        ended: at,
     }
 }
 
