@@ -11,8 +11,10 @@
 //!
 //! 1. An item that the inbox does not hold is not found.
 //! 2. An item that no longer waits is refused: it was answered, it expired or it was withdrawn.
-//!    An item that a standing rule took still waits, and the person's answer overturns or closes
-//!    it.
+//!    So is one that falls due by now ([`super::due::due`]) and whose expiry or withdrawal the
+//!    daemon has not written yet, such as a permission that the harness decided already: an answer
+//!    to it would reach nobody, and would be recorded as the person's. An item that a standing
+//!    rule took still waits, and the person's answer overturns or closes it.
 //! 3. An answer whose `seen` is not the event of the answer in force conflicts: someone answered
 //!    since the client read the item, a rule among them. A deferral names nothing that it saw.
 //! 4. An answer that names no option and no words, or an option that the item does not offer, is
@@ -24,6 +26,7 @@ use hive_core::event::EventId;
 use hive_core::needs::{NeedsYouId, NeedsYouKind};
 use hive_core::time::Timestamp;
 
+use super::due::{Due, falls};
 use super::item::{Entry, State};
 use super::record::Inbox;
 
@@ -32,7 +35,7 @@ use super::record::Inbox;
 pub struct Asked {
     /// The option chosen, by its place from 0, or `None`.
     pub choice: Option<u32>,
-    /// Whether it gives words of the person.
+    /// Whether it gives words of the person. An empty text, or one of whitespace alone, gives none.
     pub words: bool,
     /// The event of the answer in force that the client read, or `None` where it read none.
     pub seen: Option<EventId>,
@@ -45,6 +48,9 @@ pub enum Refusal {
     Unknown,
     /// The item no longer waits, and this is where it stands: `422 command_refused`.
     Closed(State),
+    /// The item falls due by now, and the daemon has not written it yet:
+    /// `422 command_refused`.
+    Falls(Due),
     /// The answer in force is not the one that the client read, and this is the one in force, or
     /// `None` where there is none: `409 command_conflict`.
     Conflict(Option<EventId>),
@@ -63,11 +69,18 @@ impl core::fmt::Display for Refusal {
         match self {
             Self::Unknown => f.write_str("The inbox holds no item of this id."),
             Self::Closed(state) => write!(f, "The item no longer waits: it {}.", closed(state)),
-            Self::Conflict(None) => {
-                f.write_str("The item was answered since it was read: read it again.")
+            Self::Falls(Due::Expire { .. }) => {
+                f.write_str("The item no longer waits: its deadline passed.")
             }
-            Self::Conflict(Some(_)) => f.write_str(
-                "The answer in force is not the one that was read: read the item again.",
+            Self::Falls(Due::Withdraw { .. }) => {
+                f.write_str("The item no longer waits: what it asked about went away.")
+            }
+            Self::Conflict(None) => f.write_str(
+                "The answer names one that was read, and none is in force: read the item again.",
+            ),
+            Self::Conflict(Some(event)) => write!(
+                f,
+                "The answer in force, {event}, is not the one that was read: read the item again."
             ),
             Self::Empty => f.write_str("An answer chooses an option, gives words, or both."),
             Self::NoSuchOption => f.write_str("The item offers no option at that place."),
@@ -79,34 +92,45 @@ impl core::fmt::Display for Refusal {
     }
 }
 
-/// How a state that no longer waits reads in a refusal.
-fn closed(state: &State) -> &'static str {
+/// How a state that no longer waits reads in a refusal. An answered item names the event of the
+/// answer in force, so that a client whose answer was lost, and that sends it again, can tell from
+/// it that its answer stands.
+fn closed(state: &State) -> String {
     match state {
-        State::Answered(_) => "was answered",
-        State::Expired { .. } => "expired",
-        State::Withdrawn { .. } => "was withdrawn, as what it asked about went away",
-        State::Open | State::Taken(_) => "waits",
+        State::Answered(given) => {
+            format!("was answered, and the answer in force is {}", given.event)
+        }
+        State::Expired { .. } => "expired".to_owned(),
+        State::Withdrawn { .. } => "was withdrawn, as what it asked about went away".to_owned(),
+        State::Open | State::Taken(_) => "waits".to_owned(),
     }
 }
 
-/// The item, where it still waits.
-fn waiting(inbox: &Inbox, item: NeedsYouId) -> Result<Entry, Refusal> {
+/// The item, where it still waits at `now`.
+fn waiting(inbox: &Inbox, item: NeedsYouId, now: Timestamp) -> Result<Entry, Refusal> {
     let entry = inbox.entry(item).ok_or(Refusal::Unknown)?;
     let state = entry.state();
-    if state.waits() {
-        Ok(entry)
-    } else {
-        Err(Refusal::Closed(state))
+    if !state.waits() {
+        return Err(Refusal::Closed(state));
+    }
+    match falls(inbox, &entry, now) {
+        Some(due) => Err(Refusal::Falls(due)),
+        None => Ok(entry),
     }
 }
 
-/// Whether the person's answer `asked` to `item` is written, as the module says.
+/// Whether the person's answer `asked` to `item` is written at `now`, as the module says.
 ///
 /// # Errors
 ///
 /// The first [`Refusal`] in the order of the module.
-pub fn answer(inbox: &Inbox, item: NeedsYouId, asked: &Asked) -> Result<Entry, Refusal> {
-    let entry = waiting(inbox, item)?;
+pub fn answer(
+    inbox: &Inbox,
+    item: NeedsYouId,
+    asked: &Asked,
+    now: Timestamp,
+) -> Result<Entry, Refusal> {
+    let entry = waiting(inbox, item, now)?;
     let in_force = entry.answer().map(|given| given.event);
     if asked.seen != in_force {
         return Err(Refusal::Conflict(in_force));
@@ -135,7 +159,7 @@ pub fn defer(
     until: Timestamp,
     now: Timestamp,
 ) -> Result<Entry, Refusal> {
-    let entry = waiting(inbox, item)?;
+    let entry = waiting(inbox, item, now)?;
     if until <= now {
         return Err(Refusal::Passed);
     }

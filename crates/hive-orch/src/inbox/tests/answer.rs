@@ -20,7 +20,7 @@ fn answer_event(minute: i64, n: u8) -> EventId {
 #[test]
 fn an_answer_to_an_item_that_waits_open_names_an_option_or_words() {
     let inbox = inbox_of(&[raised(1, 1, At::Installation, question(), None)]);
-    let fits = |choice, words| answer(&inbox, item(1), &asked(choice, words, None));
+    let fits = |choice, words| answer(&inbox, item(1), &asked(choice, words, None), at(3));
     assert!(fits(Some(0), false).is_ok());
     assert!(fits(Some(1), true).is_ok());
     assert!(fits(None, true).is_ok(), "words alone answer a question");
@@ -34,14 +34,15 @@ fn an_answer_to_an_item_that_waits_open_names_an_option_or_words() {
         answer(
             &inbox,
             item(1),
-            &asked(Some(0), false, Some(event_id(1, 9)))
+            &asked(Some(0), false, Some(event_id(1, 9))),
+            at(3)
         )
         .unwrap_err(),
         Refusal::Conflict(None),
         "an answer that read an answer where none is in force conflicts"
     );
     assert_eq!(
-        answer(&inbox, item(2), &asked(Some(0), false, None)).unwrap_err(),
+        answer(&inbox, item(2), &asked(Some(0), false, None), at(3)).unwrap_err(),
         Refusal::Unknown
     );
 }
@@ -54,14 +55,28 @@ fn the_person_overturns_a_rule_only_after_reading_its_answer() {
     ]);
     let taken = answer_event(31, 1);
     assert_eq!(
-        answer(&inbox, item(1), &asked(Some(1), false, None)).unwrap_err(),
+        answer(&inbox, item(1), &asked(Some(1), false, None), at(40)).unwrap_err(),
         Refusal::Conflict(Some(taken)),
         "the rule answered since the client read the item"
     );
-    assert!(answer(&inbox, item(1), &asked(Some(1), false, Some(taken))).is_ok());
+    assert!(answer(&inbox, item(1), &asked(Some(1), false, Some(taken)), at(40)).is_ok());
     assert!(
         defer(&inbox, item(1), at(90), at(40)).is_ok(),
         "a taken item waits"
+    );
+}
+
+/// A conflict names the event of the answer in force, or says that none is.
+#[test]
+fn a_conflict_says_which_answer_is_in_force() {
+    let taken = answer_event(31, 1);
+    assert_eq!(
+        Refusal::Conflict(Some(taken)).to_string(),
+        format!("The answer in force, {taken}, is not the one that was read: read the item again.")
+    );
+    assert_eq!(
+        Refusal::Conflict(None).to_string(),
+        "The answer names one that was read, and none is in force: read the item again."
     );
 }
 
@@ -77,14 +92,116 @@ fn an_item_that_no_longer_waits_takes_no_command() {
         withdrawn(3, 3, request),
     ];
     let inbox = inbox_of(&log);
-    for n in 1..=3 {
+    // An answered item names the answer in force, for a client that sends a lost answer again.
+    let words = [
+        format!(
+            "The item no longer waits: it was answered, and the answer in force is {}.",
+            answer_event(2, 1)
+        ),
+        "The item no longer waits: it expired.".to_owned(),
+        "The item no longer waits: it was withdrawn, as what it asked about went away.".to_owned(),
+    ];
+    for (n, said) in (1..=3).zip(words) {
         let seen = (n == 1).then(|| answer_event(2, 1));
-        let refused = answer(&inbox, item(n), &asked(Some(0), false, seen)).unwrap_err();
+        let refused = answer(&inbox, item(n), &asked(Some(0), false, seen), at(10)).unwrap_err();
         assert!(matches!(refused, Refusal::Closed(_)), "{n}: {refused:?}");
-        assert!(!refused.to_string().ends_with("it waits."), "{refused}");
+        assert_eq!(refused.to_string(), said, "{n}");
         let refused = defer(&inbox, item(n), at(90), at(10)).unwrap_err();
         assert!(matches!(refused, Refusal::Closed(_)), "{n}: {refused:?}");
+        assert_eq!(refused.to_string(), said, "{n}");
     }
+}
+
+/// A command that breaks several rules is refused by the first in the order of the module.
+#[test]
+fn the_checks_are_judged_in_their_order() {
+    let request = event_id(0, 77);
+    let permission = json!({"kind": "permission", "request": request});
+    let inbox = inbox_of(&[
+        raised(1, 1, At::Installation, question(), None),
+        answered(2, 1, person(), 0),
+        raised(1, 2, At::Installation, question(), None),
+        answered(31, 2, rule(), 0),
+        raised(1, 3, At::Session(1), permission, None),
+    ]);
+    // Closed comes before the conflict, before what the answer names, and before a time that has
+    // passed.
+    for wrong in [
+        asked(Some(0), false, None),
+        asked(Some(0), false, Some(event_id(1, 9))),
+        asked(None, false, None),
+        asked(Some(9), false, None),
+    ] {
+        let refused = answer(&inbox, item(1), &wrong, at(40)).unwrap_err();
+        assert!(
+            matches!(refused, Refusal::Closed(_)),
+            "{wrong:?}: {refused:?}"
+        );
+    }
+    let refused = defer(&inbox, item(1), at(5), at(40)).unwrap_err();
+    assert!(matches!(refused, Refusal::Closed(_)), "{refused:?}");
+    // The conflict comes before what the answer names.
+    let taken = Refusal::Conflict(Some(answer_event(31, 2)));
+    for wrong in [asked(None, false, None), asked(Some(9), false, None)] {
+        assert_eq!(answer(&inbox, item(2), &wrong, at(40)).unwrap_err(), taken);
+    }
+    let read = Some(event_id(1, 9));
+    assert_eq!(
+        answer(&inbox, item(3), &asked(None, true, read), at(40)).unwrap_err(),
+        Refusal::Conflict(None)
+    );
+    // An answer of nothing is refused as such, to a permission too.
+    assert_eq!(
+        answer(&inbox, item(3), &asked(None, false, None), at(40)).unwrap_err(),
+        Refusal::Empty
+    );
+    // An item that the inbox does not hold is not found, whatever else is wrong.
+    assert_eq!(
+        answer(&inbox, item(9), &asked(None, false, read), at(40)).unwrap_err(),
+        Refusal::Unknown
+    );
+    assert_eq!(
+        defer(&inbox, item(9), at(5), at(40)).unwrap_err(),
+        Refusal::Unknown
+    );
+}
+
+/// Between the harness's own decision of a permission and the tick that writes the withdrawal of
+/// its item, the item takes no answer: it would be recorded as the person's and reach nobody.
+#[test]
+fn an_item_that_fell_due_takes_no_command_before_the_tick_writes_it() {
+    let request = request_id(1, 1, 1, Some("call-1"));
+    let kind = json!({"kind": "permission", "request": request});
+    let inbox = inbox_of(&[
+        requested(1, 1, (1, 1), Some("call-1"), "Bash"),
+        raised(1, 1, At::Session(1), kind, None),
+        decided(5, 1, (1, 1), Some("call-1"), "allow"),
+        raised(1, 2, At::Installation, question(), Some(5)),
+    ]);
+    let yes = asked(Some(0), false, None);
+    assert!(answer(&inbox, item(1), &yes, at(4)).is_ok(), "before it");
+    assert!(answer(&inbox, item(2), &yes, at(4)).is_ok(), "before it");
+    let refused = answer(&inbox, item(1), &yes, at(5)).unwrap_err();
+    let cause = decided_id(5, 1, 1, Some("call-1"));
+    assert_eq!(
+        refused,
+        Refusal::Falls(Due::Withdraw {
+            item: item(1),
+            cause
+        })
+    );
+    assert_eq!(
+        refused.to_string(),
+        "The item no longer waits: what it asked about went away."
+    );
+    assert_eq!(defer(&inbox, item(1), at(90), at(5)).unwrap_err(), refused);
+    let refused = answer(&inbox, item(2), &yes, at(5)).unwrap_err();
+    assert_eq!(refused, Refusal::Falls(Due::Expire { item: item(2) }));
+    assert_eq!(
+        refused.to_string(),
+        "The item no longer waits: its deadline passed."
+    );
+    assert_eq!(defer(&inbox, item(2), at(90), at(5)).unwrap_err(), refused);
 }
 
 #[test]
@@ -93,10 +210,10 @@ fn a_permission_is_answered_with_an_option() {
     let kind = json!({"kind": "permission", "request": request});
     let inbox = inbox_of(&[raised(1, 1, At::Session(1), kind, None)]);
     assert_eq!(
-        answer(&inbox, item(1), &asked(None, true, None)).unwrap_err(),
+        answer(&inbox, item(1), &asked(None, true, None), at(3)).unwrap_err(),
         Refusal::NoChoice
     );
-    assert!(answer(&inbox, item(1), &asked(Some(1), true, None)).is_ok());
+    assert!(answer(&inbox, item(1), &asked(Some(1), true, None), at(3)).is_ok());
 }
 
 #[test]
@@ -121,6 +238,11 @@ fn an_item_is_put_aside_only_until_a_later_time() {
 fn every_refusal_says_why_in_a_sentence() {
     let refusals = [
         Refusal::Unknown,
+        Refusal::Falls(Due::Expire { item: item(1) }),
+        Refusal::Falls(Due::Withdraw {
+            item: item(1),
+            cause: event_id(1, 2),
+        }),
         Refusal::Conflict(None),
         Refusal::Conflict(Some(event_id(1, 1))),
         Refusal::Empty,

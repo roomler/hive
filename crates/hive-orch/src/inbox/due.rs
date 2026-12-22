@@ -74,7 +74,7 @@ pub fn cause(inbox: &Inbox, entry: &Entry) -> Option<Key> {
 }
 
 /// What is due of an item that waits, at `now`.
-fn falls(inbox: &Inbox, entry: &Entry, now: Timestamp) -> Option<Due> {
+pub(super) fn falls(inbox: &Inbox, entry: &Entry, now: Timestamp) -> Option<Due> {
     let item = entry.raised.id;
     let cause = cause(inbox, entry).filter(|(at, _)| *at <= now);
     let deadline = entry
@@ -146,7 +146,7 @@ pub trait Projects {
 ///
 /// A permission is never taken here, as `decide` answers none whose call it is not given: a rule's
 /// yes answers it when it is raised, from the words of its call, which the inbox does not hold.
-fn takes_at(
+pub fn take_of(
     inbox: &Inbox,
     entry: &Entry,
     rules: &[StandingRule],
@@ -220,7 +220,7 @@ pub fn takes(
     inbox
         .waiting()
         .iter()
-        .filter_map(|entry| takes_at(inbox, entry, rules, projects, now))
+        .filter_map(|entry| take_of(inbox, entry, rules, projects, now))
         .filter(|(at, _)| *at <= now)
         .map(|(_, take)| take)
         .collect()
@@ -237,7 +237,7 @@ pub fn next_take(
     inbox
         .waiting()
         .iter()
-        .filter_map(|entry| takes_at(inbox, entry, rules, projects, now))
+        .filter_map(|entry| take_of(inbox, entry, rules, projects, now))
         .map(|(at, _)| at)
         .filter(|at| *at > now)
         .min()
