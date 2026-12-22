@@ -498,6 +498,21 @@ test("the address names the run and the open card, and stands through a reload a
   });
 });
 
+test("an address that names no run says so over the list of runs, and no word of it is on the page", async () => {
+  await within(EP7.log, async (running, browser, tabs) => {
+    const tab = await tabOf(running, browser, tabs);
+    await release(running, checkpoints(EP7.log).at(-1)!);
+    await tab.goto(opening(`graph/${encodeURIComponent("Your session has ended")}/${encodeURIComponent("call 555 0100")}`, await running.code()));
+    await tab.until(await runs(running));
+    assert.deepEqual(await tab.texts("main .problem"), ["The address names no run. Pick one from the list."]);
+    assert.doesNotMatch((await tab.texts("body")).join(" "), /session has ended|555/);
+    await tab.click(`.picker li[data-id="${EP7.run}"] a`);
+    await tab.waitAddress(address(EP7.run));
+    await shows(tab, running, EP7.run);
+    assert.deepEqual(await tab.texts("main .problem"), []);
+  });
+});
+
 test("the list of runs shows the live and the ended runs that the API gives", async () => {
   for (const sample of SAMPLES) {
     await within(sample.log, async (running, browser, tabs) => {
