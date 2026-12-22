@@ -4,8 +4,15 @@
 //! there. It never repeats a text of the file, a value, a key, a tag or a name of a table: any of
 //! them may be a secret written in the wrong place, and `hive check` prints into the logs of CI. A
 //! message names the keys that the kind knows and what was expected, and the place points at what
-//! was found. The readers drop what serde writes of a value or a key found, and say a tag in words
-//! of their own (the module doc of `crate::format`), and a kind's check writes its own words.
+//! was found. There is one exception, on purpose: a problem of a rule may name the rule by its
+//! name once that is checked ([`hive_core::name::RuleName`]), and by nothing else of the file. A
+//! list refuses a rule by its name, and the person looks for that rule in the file. The name is no
+//! secret by its use: Hive prints it wherever the rule acts, in the events of its decisions and in
+//! `hive rules`. A name that does not check is a text like any other, so its rule is said by its
+//! place, `rule[n]`.
+//!
+//! The readers drop what serde writes of a value or a key found, and say a tag in words of their
+//! own (the module doc of `crate::format`), and a kind's check writes its own words.
 //!
 //! A problem holds the file and the message as they are, and what prints it hides nothing in them
 //! and shows nothing that is not there: a control character, a format character (the marks of

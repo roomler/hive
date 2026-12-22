@@ -781,14 +781,136 @@ fn seeded_line(line: &str, markdown: bool, way: usize, token: &str) -> String {
     }
 }
 
+/// A file of rules whose own check refuses each of its rules, so that a problem is said of the
+/// file wherever a token stands in it.
+const REFUSED_RULES: &str = r#"[cache_guard]
+large = 150000
+
+[[rule]]
+name = "look-at-each-call"
+at = ["tool.before_call"]
+do = "template"
+template = "look"
+runs = "agent"
+limit = "30m"
+
+[[rule]]
+name = "no-force-push"
+at = ["tool.before_call"]
+do = "deny"
+text = "a deny takes no text"
+unreachable = "closed"
+reports = true
+
+[rule.when]
+harness = "claude-code"
+typed = "person"
+tool = ["Bash"]
+class = ["execute"]
+input = ["push --force"]
+"#;
+
+/// The problems of the file of rules `text`.
+fn problems_of_rules(text: &str) -> Vec<Problem> {
+    let memory = hive_registry::file::Memory::new();
+    memory.write(
+        &PathBuf::from("installation").join("rules.toml"),
+        text.as_bytes(),
+    );
+    hive_registry::registry::load(
+        &hive_registry::kinds::every(),
+        &[Root::Home("installation".into())],
+        &memory,
+    )
+    .problems()
+    .to_vec()
+}
+
+/// A problem of the file of rules may name a rule by its checked name, and repeats nothing else of
+/// the file (the module doc of `hive_registry::problem`): no text in any place of a rule, in the
+/// form of a name as well, which a token of the test below never has, and no name that does not
+/// check.
+#[test]
+fn a_problem_of_the_rules_repeats_nothing_of_the_file_but_a_checked_name() {
+    // The line of each place of the file, and the line with a secret in it.
+    let places = [
+        ("large = 150000", "large = \"kept-secret\""),
+        ("name = \"no-force-push\"", "name = \"Kept Secret\""),
+        ("at = [\"tool.before_call\"]", "at = [\"kept.secret\"]"),
+        ("do = \"deny\"", "do = \"kept-secret\""),
+        ("template = \"look\"", "template = \"kept-secret\""),
+        ("runs = \"agent\"", "runs = \"kept-secret\""),
+        ("limit = \"30m\"", "limit = \"kept-secret\""),
+        (
+            "text = \"a deny takes no text\"",
+            "text = \"kept-secret\"\nreason = \"kept-secret\"",
+        ),
+        ("unreachable = \"closed\"", "unreachable = \"kept-secret\""),
+        ("reports = true", "reports = \"kept-secret\""),
+        ("harness = \"claude-code\"", "harness = \"kept-secret\""),
+        ("typed = \"person\"", "typed = \"kept-secret\""),
+        ("tool = [\"Bash\"]", "tool = [\"kept-secret\", \"\"]"),
+        ("class = [\"execute\"]", "class = [\"kept-secret\"]"),
+        (
+            "input = [\"push --force\"]",
+            "input = [\"kept-secret\", \"\"]",
+        ),
+    ];
+    let keys = REFUSED_RULES
+        .lines()
+        .filter_map(|line| line.split_once(" = "))
+        .map(|(key, _)| key)
+        .collect::<std::collections::BTreeSet<_>>();
+    let covered = places
+        .iter()
+        .filter_map(|(line, _)| line.split_once(" = "))
+        .map(|(key, _)| key)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(covered, keys, "a secret stands at each key of the file");
+    // The file reads, so that the check of the kind says each of these. A file that did not read
+    // would have one problem, of its reading, and no message of the kind would be held here.
+    let said: Vec<String> = problems_of_rules(REFUSED_RULES)
+        .into_iter()
+        .map(|problem| problem.message)
+        .collect();
+    assert_eq!(said.len(), 4, "{said:#?}");
+    for part in [
+        "an agent stands only on",
+        "needs `reason`",
+        "takes no `text`",
+        "fails open",
+    ] {
+        assert!(
+            said.iter().any(|said| said.contains(part)),
+            "{part}: {said:#?}"
+        );
+    }
+    for (line, with_a_secret) in places {
+        assert!(REFUSED_RULES.contains(line), "{line}");
+        let text = REFUSED_RULES.replace(line, with_a_secret);
+        let problems = problems_of_rules(&text);
+        assert!(!problems.is_empty(), "the file is refused:\n{text}");
+        for problem in problems {
+            assert!(
+                !problem.to_string().to_lowercase().contains("secret"),
+                "the problem `{problem}` repeats what stands at `{line}`"
+            );
+        }
+    }
+}
+
 #[test]
 fn no_message_repeats_a_value_a_key_a_table_or_a_tag_of_its_file() {
     use hive_registry::file::{Memory, Root};
     use hive_registry::kinds::every;
     use hive_registry::registry::load;
 
-    let fixtures = clean_fixtures();
+    let mut fixtures = clean_fixtures();
     assert!(fixtures.len() > 10, "the clean fixtures are read");
+    fixtures.push((
+        "installation/rules.toml".to_owned(),
+        REFUSED_RULES.to_owned(),
+    ));
     let held: Vec<(usize, usize)> = fixtures
         .iter()
         .enumerate()
