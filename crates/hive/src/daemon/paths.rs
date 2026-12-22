@@ -33,9 +33,12 @@
 //!   the host, the origin, the credential and the method, so a request that the door refuses for
 //!   its credential alone, `401 token_missing`, has passed the host and the origin. A request to a
 //!   page that passed the door, or was refused for that reason alone, is answered with the page
-//!   where it is a `GET`, and `405 method_not_allowed` with `Allow: GET` where it is not; one that
-//!   the door refused for any other reason is answered as the door said. So a page of another
-//!   site, and a name rebound to the loopback address, get no page either.
+//!   where it is a `GET`, and `405 method_not_allowed` with `Allow: GET` where it is not. One more
+//!   request is answered with a page: a person who opens a document of the web UI from elsewhere,
+//!   by the file of `hive open` or by a link, whose origin the door refuses (`ui.rs`, A page that
+//!   is opened from elsewhere). One that the door refused for any other reason is answered as the
+//!   door said. So a script, a frame and a form of another site, and a name rebound to the loopback
+//!   address, get no page.
 //! - **The key of the hooks on the path of a hook alone.** The door refuses the key of the hooks as
 //!   an unknown token, `401 token_refused`. Where the request is a `POST` to the path of a hook
 //!   and its credential is that key, the daemon admits it after the door (`hook_key.rs`, What it

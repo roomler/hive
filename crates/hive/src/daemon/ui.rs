@@ -23,6 +23,34 @@
 //! home, the constant: the page of the web UI carries the same text in a tag of its head but for
 //! `frame-ancestors`, which a tag cannot carry (block B17).
 //!
+//! # A page that is opened from elsewhere
+//!
+//! The door refuses a request that a browser says came from another site or another port. For the
+//! API that is the rule without an exception. A document of the web UI, `/` or a path under
+//! `/ui/` ([`is_document`]), has one: a person comes to it from elsewhere. `hive open` hands the
+//! browser a file that sends it on to the page, a link stands in a ticket or a chat, and for each
+//! of these every browser says `Sec-Fetch-Site: cross-site`. So a document is served after the
+//! door refused the origin of its request where all of this holds ([`opened_from_elsewhere`]):
+//!
+//! - the method is `GET`, and the path is a document and no file under `/assets/`;
+//! - the request has no `Origin`, which a fetch that would read the answer and a form that posts
+//!   carry;
+//! - `Sec-Fetch-Site` is `cross-site` or `same-site`, `Sec-Fetch-Mode` is `navigate` and
+//!   `Sec-Fetch-Dest` is `document`, each given once and written as a browser writes it. So the
+//!   browser puts the answer into a tab of its own, and into no frame, object or script.
+//!
+//! No page can write these headers: a browser sets every `Sec-` header and the `Origin` itself.
+//! The host is judged before the origin, so a name rebound to the loopback address is refused as
+//! before.
+//!
+//! It is safe for what a document is. It holds nothing of the person and is the same for everyone,
+//! so who gets it learns nothing from it. The page that opened it cannot read it, cannot frame it
+//! (`frame-ancestors 'none'`), and loses its handle to the window (the opener policy). What the page
+//! shows it asks of the API, as its own origin and with the credential that it keeps, which no
+//! other page reaches. **So a page may do nothing because it was opened**: whoever makes a link
+//! chooses the path, the query and the fragment. An address says what is shown and never what is
+//! done, and a command is sent by a click or a key of the person in the page.
+//!
 //! # The mode of development
 //!
 //! `hive daemon --dev [<origin>]` starts the door with the origin of the dev server among its
@@ -32,7 +60,8 @@
 //! server, so a person who opens the daemon's port lands on the UI with its reloads. Nothing passes
 //! through the daemon to the dev server: the daemon makes no request of its own.
 
-use hive_api::contract::door::headers;
+use hive_api::contract::door::{Asked, headers};
+use hive_api::contract::error::ErrorCode;
 use hive_api::server::Answer;
 
 /// One file of the web UI.
@@ -80,6 +109,47 @@ pub enum Served<'a> {
     Nothing,
 }
 
+/// Whether `path` is a document of the web UI: `/`, or a path under `/ui/`, where the router of the
+/// web UI keeps its views. Each gives `index.html`.
+pub fn is_document(path: &str) -> bool {
+    path == "/" || path.starts_with("/ui/")
+}
+
+/// Whether a page is served to a request that the door refused with `refused`. A page takes no
+/// credential, so a request that brought none has passed the host and the origin, and is served
+/// (the module doc of `paths.rs`). A request whose origin was refused is served where a person
+/// opened a document from elsewhere ([`opened_from_elsewhere`]). Every other refusal stands.
+pub fn served_after(refused: ErrorCode, asked: &Asked<'_>) -> bool {
+    match refused {
+        ErrorCode::TokenMissing => true,
+        ErrorCode::OriginRefused => opened_from_elsewhere(asked),
+        _ => false,
+    }
+}
+
+/// Whether a browser says of the request that it opens a document of the web UI in a tab, from a
+/// page of another site or another port (the module doc, A page that is opened from elsewhere). A
+/// header that is missing, given twice, or of any other text is no such word.
+fn opened_from_elsewhere(asked: &Asked<'_>) -> bool {
+    let given = |name: &str| {
+        let mut values = asked
+            .headers
+            .iter()
+            .filter(|(given, _)| given.eq_ignore_ascii_case(name))
+            .map(|(_, value)| *value);
+        (values.next(), values.next())
+    };
+    asked.method == "GET"
+        && is_document(asked.path)
+        && given("origin") == (None, None)
+        && matches!(
+            given("sec-fetch-site"),
+            (Some("cross-site" | "same-site"), None)
+        )
+        && given("sec-fetch-mode") == (Some("navigate"), None)
+        && given("sec-fetch-dest") == (Some("document"), None)
+}
+
 /// What `GET <path>` of a page gives, with `dev` the origin of the dev server in the mode of
 /// development: a file of [`ASSETS`].
 pub fn page<'a>(path: &str, dev: Option<&'a str>) -> Served<'a> {
@@ -92,7 +162,7 @@ pub fn page_of<'a>(assets: &'static [Asset], path: &str, dev: Option<&'a str>) -
     if let Some(origin) = dev {
         return Served::Dev { origin };
     }
-    let wanted = if path == "/" || path.starts_with("/ui/") {
+    let wanted = if is_document(path) {
         "index.html"
     } else if path.starts_with("/assets/") {
         path.trim_start_matches('/')
@@ -407,6 +477,217 @@ mod tests {
         );
     }
 
+    /// The headers of a browser that opens a document in a tab from a page of another site.
+    const FROM_ELSEWHERE: [(&str, &str); 3] = [
+        ("Sec-Fetch-Site", "cross-site"),
+        ("Sec-Fetch-Mode", "navigate"),
+        ("Sec-Fetch-Dest", "document"),
+    ];
+
+    /// Whether the door refused the origin of what was served.
+    fn refused_for_its_origin(served: HubServed) -> bool {
+        matches!(served, HubServed::Whole(answer) if answer.status == 403 && code(&answer) == Some(ErrorCode::OriginRefused))
+    }
+
+    /// Every combination of the four headers that say where a request comes from, each missing,
+    /// given with each word of a browser, in other letters, and twice, on a document, on a file of
+    /// the web UI, on routes of the API and on paths of the daemon's own. Of all those whose
+    /// `Sec-Fetch-Site` is not the daemon's own, the ones that open a document in a tab are served,
+    /// and the origin of every other is refused.
+    #[test]
+    fn of_the_requests_of_elsewhere_only_one_that_opens_a_document_in_a_tab_is_served() {
+        let test = Home::new("ui-elsewhere").expect("a folder of the test");
+        let mut hubbed = serving(built(&test), None);
+        let host = format!("127.0.0.1:{PORT}");
+        let own = format!("http://127.0.0.1:{PORT}");
+        let own_sites: [&[&str]; 3] = [&[], &["none"], &["same-origin"]];
+        let sites: [&[&str]; 11] = [
+            &[],
+            &["none"],
+            &["same-origin"],
+            &["same-site"],
+            &["cross-site"],
+            &["Cross-Site"],
+            &["elsewhere"],
+            &[""],
+            &["cross-site", "cross-site"],
+            &["none", "cross-site"],
+            &["cross-site, cross-site"],
+        ];
+        let modes: [&[&str]; 9] = [
+            &[],
+            &["navigate"],
+            &["Navigate"],
+            &["no-cors"],
+            &["cors"],
+            &["same-origin"],
+            &["websocket"],
+            &["navigate", "navigate"],
+            &["no-cors", "navigate"],
+        ];
+        let dests: [&[&str]; 11] = [
+            &[],
+            &["document"],
+            &["DOCUMENT"],
+            &["iframe"],
+            &["frame"],
+            &["object"],
+            &["embed"],
+            &["empty"],
+            &["script"],
+            &["document", "document"],
+            &["iframe", "document"],
+        ];
+        let origins: [&[&str]; 5] = [
+            &[],
+            &[own.as_str()],
+            &["null"],
+            &["https://site.example"],
+            &[""],
+        ];
+        let targets = [
+            ("GET", "/"),
+            ("GET", "/ui/"),
+            ("GET", "/ui/runs/one"),
+            ("HEAD", "/ui/runs/one"),
+            ("get", "/ui/runs/one"),
+            ("POST", "/ui/runs/one"),
+            ("GET", "/ui"),
+            ("GET", "/assets/index-1a2b3c.js"),
+            ("GET", "/index.html"),
+            ("GET", "/v1/installation"),
+            ("GET", "/v1/events/live"),
+            ("POST", "/v1/open"),
+            ("POST", "/hooks/claude-code"),
+            ("POST", "/daemon/stop"),
+        ];
+        let mut opened = Vec::new();
+        let mut asked = 0;
+        for site in sites {
+            for mode in modes {
+                for dest in dests {
+                    for origin in origins {
+                        let mut headers = vec![("Host", host.as_str())];
+                        for (name, values) in [
+                            ("Origin", origin),
+                            ("Sec-Fetch-Site", site),
+                            ("Sec-Fetch-Mode", mode),
+                            ("Sec-Fetch-Dest", dest),
+                        ] {
+                            headers.extend(values.iter().map(|value| (name, *value)));
+                        }
+                        let ours = own_sites.contains(&site)
+                            && (origin.is_empty() || origin == [own.as_str()]);
+                        for (method, path) in targets {
+                            asked += 1;
+                            let served = hubbed.hub.serve(&crate::daemon::hub::Request {
+                                method,
+                                path,
+                                query: "",
+                                headers: &headers,
+                                body: b"",
+                            });
+                            let page = matches!(served, HubServed::Asset(asset) if asset.path == "index.html");
+                            let refused = !page && refused_for_its_origin(served);
+                            if ours {
+                                assert!(
+                                    !refused,
+                                    "{method} {path} of the daemon's own page, or of a person who typed its address, is not refused for its origin: {headers:?}"
+                                );
+                            } else if page {
+                                opened.push((method, path, site, mode, dest, origin));
+                            } else {
+                                assert!(
+                                    refused,
+                                    "{method} {path} of elsewhere is refused for its origin: {headers:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(asked, 11 * 9 * 11 * 5 * 14, "every combination is asked");
+        let (mode, dest, no_origin): (&[&str], &[&str], &[&str]) =
+            (&["navigate"], &["document"], &[]);
+        let mut expected = Vec::new();
+        for site in [&["same-site"] as &[&str], &["cross-site"]] {
+            for path in ["/", "/ui/", "/ui/runs/one"] {
+                expected.push(("GET", path, site, mode, dest, no_origin));
+            }
+        }
+        assert_eq!(
+            opened, expected,
+            "these requests of elsewhere are served, and no other"
+        );
+    }
+
+    #[test]
+    fn a_document_opened_from_elsewhere_is_framed_by_nothing_and_leaves_its_opener() {
+        let test = Home::new("ui-opened").expect("a folder of the test");
+        let mut hubbed = serving(built(&test), None);
+        for path in ["/", "/ui/cockpit", "/ui/runs/one?project=two"] {
+            // The names of headers in any letters and any order, as each browser and version of HTTP
+            // writes them.
+            for upper in [false, true] {
+                let mut headers = FROM_ELSEWHERE.map(|(name, value)| {
+                    let name = if upper {
+                        name.to_ascii_uppercase()
+                    } else {
+                        name.to_ascii_lowercase()
+                    };
+                    (name, value)
+                });
+                headers.reverse();
+                let headers: Vec<(&str, &str)> = headers
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), *value))
+                    .collect();
+                let HubServed::Asset(asset) = got(&mut hubbed, path, &headers) else {
+                    panic!("{path} is opened from elsewhere: {headers:?}");
+                };
+                assert_eq!(asset.path, "index.html", "{path}");
+                let sent = headers_of(asset);
+                for (name, holds) in [
+                    ("Content-Security-Policy", "frame-ancestors 'none'"),
+                    ("Cross-Origin-Opener-Policy", "same-origin"),
+                ] {
+                    assert!(
+                        sent.iter()
+                            .any(|(named, value)| *named == name && value.contains(holds)),
+                        "{path} carries {name}: {holds}: {sent:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_rebound_name_gets_no_document_whatever_the_browser_says_of_the_request() {
+        let test = Home::new("ui-rebound").expect("a folder of the test");
+        let mut hubbed = serving(built(&test), None);
+        for host in [
+            format!("site.example:{PORT}"),
+            "127.0.0.1:1".to_owned(),
+            "127.0.0.1".to_owned(),
+        ] {
+            let mut headers = vec![("Host", host.as_str())];
+            headers.extend(FROM_ELSEWHERE);
+            let answer = whole(hubbed.hub.serve(&crate::daemon::hub::Request {
+                method: "GET",
+                path: "/ui/cockpit",
+                query: "",
+                headers: &headers,
+                body: b"",
+            }));
+            assert_eq!(
+                (answer.status, code(&answer)),
+                (403, Some(ErrorCode::HostRefused)),
+                "{host}"
+            );
+        }
+    }
+
     #[test]
     fn in_the_mode_of_development_a_page_is_sent_to_the_dev_server() {
         let test = Home::new("ui-dev").expect("a folder of the test");
@@ -434,6 +715,15 @@ mod tests {
                 answer.headers
             );
         }
+        let answer = whole(got(&mut hubbed, "/ui/cockpit", &FROM_ELSEWHERE));
+        assert_eq!(
+            answer.status, 307,
+            "a document that a person opens from elsewhere is sent to the dev server as well"
+        );
+        assert!(
+            refused_for_its_origin(got(&mut hubbed, "/assets/index-1a2b3c.js", &FROM_ELSEWHERE)),
+            "a file that is no document is refused to another site here too"
+        );
         let token = hubbed.token.clone();
         let answer = hubbed.ask("GET", "/v1/installation", &token, &[("Origin", dev)], b"");
         assert_eq!(
