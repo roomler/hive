@@ -3966,3 +3966,115 @@ fn an_interrupt_whose_record_is_not_known_to_be_kept_is_said_and_not_sent() {
         "an interrupt whose record was not known to be kept is sent: look at interrupt_ahead in crates/hive/src/daemon/launched/part.rs"
     );
 }
+
+/// A writer that holds each job while the test says so.
+struct Holding {
+    inner: Arc<dyn Write>,
+    holds: AtomicBool,
+    waits: AtomicUsize,
+}
+
+impl Holding {
+    fn before(inner: &Arc<dyn Write>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::clone(inner),
+            holds: AtomicBool::new(false),
+            waits: AtomicUsize::new(0),
+        })
+    }
+}
+
+impl Write for Holding {
+    fn write(&self, job: PartJob) -> Result<(), NotWritten> {
+        self.waits.fetch_add(1, Ordering::SeqCst);
+        let (_open, pause) = mpsc::channel::<()>();
+        while self.holds.load(Ordering::SeqCst) {
+            let _ = pause.recv_timeout(Duration::from_millis(10));
+        }
+        self.inner.write(job)
+    }
+
+    fn hand(&self, _: Handing) -> Result<Observed, NotWritten> {
+        Err(NotWritten::Lost)
+    }
+
+    fn ask_shadow(&self) {}
+
+    fn flight(&self) -> Arc<Flight> {
+        Arc::new(Flight::default())
+    }
+}
+
+/// A part that stops, as at a stop of the daemon, while its thread asks the writer for the record of
+/// a command does not take the session for ended: a prompt and a stop stay kept, and the next start
+/// does them.
+#[test]
+fn a_command_whose_record_is_asked_for_as_the_part_stops_is_done_by_the_next_start() {
+    for route in ["sessions.prompt", "sessions.stop"] {
+        let home = Home::new("launched-part-shut").expect("a folder");
+        let _ends = Ends(home.folder().to_owned());
+        let kit = installed(home.folder());
+        let (mut daemon, launched, session, folder) = one_session(&home, &kit, turns(3));
+        drop(launched);
+        let own = Arc::clone(&daemon.writer);
+        let writer = Holding::before(&own);
+        daemon.writer = Arc::clone(&writer) as Arc<dyn Write>;
+        let taken = Arc::new(Taken::default());
+        let mut again = part(every_seam(home.folder()), &kit, &taken);
+        daemon.start(&mut again);
+        daemon.within("the stream is read again", || {
+            taken.count(session) == stream_lines(&folder).len()
+        });
+        writer.holds.store(true, Ordering::SeqCst);
+        let asked = writer.waits.load(Ordering::SeqCst);
+        let body = if route == "sessions.prompt" {
+            text(CARRY)
+        } else {
+            serde_json::json!({})
+        };
+        daemon
+            .ask(&again, route, Some(session), &body)
+            .unwrap_or_else(|answer| panic!("{route} is refused: {}", answer.status));
+        daemon.within("the thread of the part asks for the record", || {
+            writer.waits.load(Ordering::SeqCst) > asked
+        });
+        let commands = again.commands();
+        std::thread::scope(|scope| {
+            scope.spawn(|| again.stop());
+            daemon.within("the part takes no command", || {
+                asked_of(
+                    &commands,
+                    "sessions.interrupt",
+                    Some(session),
+                    &serde_json::json!({}),
+                )
+                .is_err()
+            });
+            writer.holds.store(false, Ordering::SeqCst);
+        });
+        assert_eq!(
+            left_pending(&folder),
+            1,
+            "{route} is lost to the next start: look at held in crates/hive/src/daemon/launched/part.rs: {}",
+            daemon.diagnosed()
+        );
+        assert!(
+            !daemon.diagnosed().contains("the session ended"),
+            "{route}: {}",
+            daemon.diagnosed()
+        );
+        daemon.writer = own;
+        let mut next = part(every_seam(home.folder()), &kit, &Arc::default());
+        daemon.start(&mut next);
+        if route == "sessions.prompt" {
+            daemon.within("the next start sends the prompt", || {
+                replayed(&folder, CARRY)
+            });
+        } else {
+            daemon.within("the next start stops the session", || {
+                !folder.join(REACH).exists() && next.held().is_empty()
+            });
+        }
+        daemon.within("nothing of it is kept", || left_pending(&folder) == 0);
+    }
+}
