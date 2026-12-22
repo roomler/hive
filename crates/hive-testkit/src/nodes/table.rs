@@ -7,10 +7,14 @@
 //! where the selftest timed the hooks. Where is in the runner's own words alone, never in a text of
 //! the node: the step that failed, with the checks asked of a selftest that failed which its report
 //! does not say passed, or why the runner refused the node. Its second part is a row for each cell
-//! asked, with each system: `green` where a node of the cell's kind and of that system passed every
-//! check of the cell, `failed` where such a node ran and none passed them, `refused` where no such
-//! node ran and the runner refused one, `untested` where the check had no such node, and the block
-//! that checks a cell that the selftest does not.
+//! asked, with each system: `green` where a node of the cell's kind and of that system passed, and
+//! with it every check of the cell, `failed` where such a node ran and none passed, `refused` where
+//! no such node ran and the runner refused one, `untested` where the check had no such node, and the
+//! block that checks a cell that the selftest does not. A node that failed makes no cell green,
+//! whatever the checks of its report say.
+//!
+//! [`not_green`] says which of the cells asked are not green, and [`last_line`] says it in the last
+//! line of the program.
 
 use super::cells::{By, Cell, Kind, checks_for};
 use super::check::{NodeResult, Outcome};
@@ -50,7 +54,11 @@ pub fn table(results: &[NodeResult], cells: &[&Cell]) -> String {
     for cell in cells {
         text.push_str(&format!("| {} | {} |", cell.kind.row(), cell.phase));
         for system in NodeSystem::ALL {
-            text.push_str(&format!(" {} |", state(results, cell, system)));
+            let word = match cell.by {
+                By::Later(block) => format!("by {block}"),
+                By::Selftest(checks) => state(results, cell.kind, checks, system).name().to_owned(),
+            };
+            text.push_str(&format!(" {word} |"));
         }
         text.push('\n');
     }
@@ -94,16 +102,99 @@ pub fn row_names(results: &[NodeResult]) -> Vec<String> {
         .collect()
 }
 
-/// The state of `cell` for `system`: the module doc.
-fn state(results: &[NodeResult], cell: &Cell, system: NodeSystem) -> String {
-    let checks = match cell.by {
-        By::Later(block) => return format!("by {block}"),
-        By::Selftest(checks) => checks,
+/// The systems that a laptop or a desktop has. WSL is none of them: a node of it is a part of a
+/// computer of Windows, and a cell of it counts where such a node ran or was refused.
+const OF_A_DESKTOP: [NodeSystem; 3] = [NodeSystem::Windows, NodeSystem::MacOs, NodeSystem::Linux];
+
+/// The cells of `cells` that are not green, each in words that name no node, in the order of the
+/// table: a cell on a system where it failed or was refused, the cell of a laptop or desktop of each
+/// system on each system of [`OF_A_DESKTOP`] where it is untested, and each other cell that is
+/// untested on every system. A cell left to a later block ([`By::Later`]) is none of them, and
+/// [`last_line`] names it apart: it has no checks, so no report can be one of it. The change that
+/// gives it checks makes it [`By::Selftest`], and from then on it counts as any other.
+pub fn not_green(results: &[NodeResult], cells: &[&Cell]) -> Vec<String> {
+    let mut found = Vec::new();
+    for cell in cells {
+        let By::Selftest(checks) = cell.by else {
+            continue;
+        };
+        let row = cell.kind.row();
+        let states =
+            NodeSystem::ALL.map(|system| (system, state(results, cell.kind, checks, system)));
+        if states.iter().all(|(_, state)| *state == State::Untested) {
+            found.push(format!("{row}: untested"));
+            continue;
+        }
+        for (system, state) in states {
+            let falls_short = match state {
+                State::Green => false,
+                State::Failed | State::Refused => true,
+                State::Untested => cell.kind == Kind::Unmanaged && OF_A_DESKTOP.contains(&system),
+            };
+            if falls_short {
+                found.push(format!("{row} on {}: {}", system.name(), state.name()));
+            }
+        }
+    }
+    found
+}
+
+/// The last line of the program: the cells asked that are not green, or that each is, how many
+/// nodes failed or were refused, and the cells asked that a later block checks. It names no node.
+pub fn last_line(results: &[NodeResult], cells: &[&Cell]) -> String {
+    let not_green = not_green(results, cells);
+    let mut line = if not_green.is_empty() {
+        "every cell asked of the selftest is green".to_owned()
+    } else {
+        format!("not green: {}", not_green.join("; "))
     };
+    let fell = results
+        .iter()
+        .filter(|result| matches!(result.outcome, Outcome::Failed { .. } | Outcome::Refused(_)))
+        .count();
+    if fell > 0 {
+        line.push_str(&format!(". Nodes that failed or were refused: {fell}"));
+    }
+    let later: Vec<String> = cells
+        .iter()
+        .filter_map(|cell| match cell.by {
+            By::Later(block) => Some(format!("{} (by {block})", cell.kind.row())),
+            By::Selftest(_) => None,
+        })
+        .collect();
+    if !later.is_empty() {
+        line.push_str(&format!(". Not checked yet: {}", later.join("; ")));
+    }
+    line
+}
+
+/// How a cell that the selftest checks came out on a system: the module doc.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum State {
+    Green,
+    Failed,
+    Refused,
+    Untested,
+}
+
+impl State {
+    /// Its word in the table.
+    const fn name(self) -> &'static str {
+        match self {
+            State::Green => "green",
+            State::Failed => "failed",
+            State::Refused => "refused",
+            State::Untested => "untested",
+        }
+    }
+}
+
+/// The state on `system` of the cell of `kind` that the selftest checks with `checks`.
+fn state(results: &[NodeResult], kind: Kind, checks: &[&str], system: NodeSystem) -> State {
     let of_cell: Vec<&NodeResult> = results
         .iter()
         .filter(|result| {
-            result.node.tags.system == system && Kind::of(&result.node.tags).contains(&cell.kind)
+            result.node.tags.system == system && Kind::of(&result.node.tags).contains(&kind)
         })
         .collect();
     let ran: Vec<&NodeResult> = of_cell
@@ -115,19 +206,19 @@ fn state(results: &[NodeResult], cell: &Cell, system: NodeSystem) -> String {
         .iter()
         .any(|result| matches!(result.outcome, Outcome::Refused(_)));
     let green = ran.iter().any(|result| {
-        result.report.as_ref().is_some_and(|report| {
-            checks
-                .iter()
-                .all(|check| report.outcome_of(check) == Some(ReportOutcome::Passed))
-        })
+        result.outcome == Outcome::Passed
+            && result.report.as_ref().is_some_and(|report| {
+                checks
+                    .iter()
+                    .all(|check| report.outcome_of(check) == Some(ReportOutcome::Passed))
+            })
     });
     match (green, ran.is_empty(), refused) {
-        (true, _, _) => "green",
-        (false, false, _) => "failed",
-        (false, true, true) => "refused",
-        (false, true, false) => "untested",
+        (true, _, _) => State::Green,
+        (false, false, _) => State::Failed,
+        (false, true, true) => State::Refused,
+        (false, true, false) => State::Untested,
     }
-    .to_owned()
 }
 
 /// A text as it stands in a cell of a Markdown table: on one line, with each `|` escaped.
