@@ -265,7 +265,7 @@ impl EntryName {
     /// The name of the entry that keeps the key of the fingerprints of the matcher of the vault
     /// `vault` whose id is `id`, which no handle names: `hive/<vault id>/matcher.<key id>`, and
     /// the file `matcher.<key id>.key.age` of the encrypted file, which no value is in: the file
-    /// of a value ends in a mark of 16 hexadecimal digits and `.age`.
+    /// of a value ends in a mark of 16 hexadecimal digits and `.bound.age`, or `.age` alone.
     pub fn matcher(vault: &VaultId, id: KeyId) -> Self {
         Self {
             vault: vault.clone(),
@@ -288,8 +288,8 @@ impl EntryName {
     /// files of the vault `vault` whose id is `id`, which no handle names:
     /// `hive/<vault id>/file-key.<key id>`. The encrypted file never keeps it, since it would be
     /// encrypted to itself; its path [`EntryName::file`] is `file.<key id>.key.age`, which no
-    /// value is in, since the file of a value ends in a mark of 16 hexadecimal digits and `.age`,
-    /// and the encrypted file refuses it.
+    /// value is in, since the file of a value ends in a mark of 16 hexadecimal digits and
+    /// `.bound.age`, or `.age` alone, and the encrypted file refuses it.
     pub fn file_key(vault: &VaultId, id: KeyId) -> Self {
         Self {
             vault: vault.clone(),
@@ -354,27 +354,44 @@ impl EntryName {
     }
 
     /// The path of the encrypted file under the folder `files`: each name of the handle a folder,
-    /// the last a file of that name, the mark and the ending `.age`, as
-    /// `client/reports-db.<mark>.age`.
+    /// the last a file of that name, the mark and the ending `.bound.age`, as
+    /// `client/reports-db.<mark>.bound.age`. The ending says that the text of the file names its
+    /// entry ([`file`](mod@crate::backends::file)); a file made before that has another name
+    /// ([`EntryName::file_before`]).
     /// A name of a handle is safe as the name of a file on the three systems, so the path never
     /// leaves the folder. The key of the matcher is the file `matcher.<key id>.key.age`, or
     /// `matcher.key.age` without an id, whose name before `.age` ends in no mark.
     pub fn file(&self, files: &Path) -> PathBuf {
         let mut file = files.to_path_buf();
         match &self.of {
-            Of::Handle { handle, mark } => {
-                let mut names = handle.as_str().trim_start_matches("vault:").split('/');
-                let last = names.next_back().unwrap_or_default();
-                for name in names {
-                    file.push(name);
-                }
-                file.push(format!("{last}.{}.age", mark.as_str()));
-            }
+            Of::Handle { handle, mark } => return Self::file_of(files, handle, mark, "bound.age"),
             Of::Matcher(None) => file.push("matcher.key.age"),
             Of::Matcher(Some(id)) => file.push(format!("matcher.{id}.key.age")),
             Of::FileKey(None) => file.push("file.key.age"),
             Of::FileKey(Some(id)) => file.push(format!("file.{id}.key.age")),
         }
+        file
+    }
+
+    /// The path of the file of a value that was made before the text of a file named its entry,
+    /// as `client/reports-db.<mark>.age`, and none for a key: its file has one name, as a key is
+    /// held to the id that the vault records.
+    pub fn file_before(&self, files: &Path) -> Option<PathBuf> {
+        match &self.of {
+            Of::Handle { handle, mark } => Some(Self::file_of(files, handle, mark, "age")),
+            Of::Matcher(_) | Of::FileKey(_) => None,
+        }
+    }
+
+    /// The path of the file of the value of `handle` under `mark` with the ending `ending`.
+    fn file_of(files: &Path, handle: &Handle, mark: &Mark, ending: &str) -> PathBuf {
+        let mut file = files.to_path_buf();
+        let mut names = handle.as_str().trim_start_matches("vault:").split('/');
+        let last = names.next_back().unwrap_or_default();
+        for name in names {
+            file.push(name);
+        }
+        file.push(format!("{last}.{}.{ending}", mark.as_str()));
         file
     }
 }

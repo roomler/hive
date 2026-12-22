@@ -1,7 +1,7 @@
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use age::secrecy::ExposeSecret as _;
 use age::x25519;
@@ -69,15 +69,17 @@ fn value_part<'t>(text: &'t [u8], entry: &EntryName) -> &'t [u8] {
         .expect("the text names the entry of its file")
 }
 
-/// Writes `text` as the file of `entry`, encrypted to the key in the key file of `scratch`,
-/// after the first line `line`.
+/// Writes `text` as the one file of `entry`, under the name of a file made before the binding,
+/// encrypted to the key in the key file of `scratch`, after the first line `line`.
 fn written_as(scratch: &Scratch, entry: &EntryName, line: &str, text: &[u8]) {
     let key = identity_in_text(&std::fs::read(scratch.folder().file_key()).unwrap());
     let mut file = line.as_bytes().to_vec();
     file.extend(age::encrypt(&key.to_public(), text).unwrap());
-    PlainFiles
-        .write(&entry.file(&scratch.folder().files()), &file)
-        .unwrap();
+    let files = scratch.folder().files();
+    let path = entry.file_before(&files).expect("the file of a value");
+    PlainFiles.folder(path.parent().unwrap()).unwrap();
+    PlainFiles.write(&path, &file).unwrap();
+    PlainFiles.remove(&entry.file(&files)).unwrap();
 }
 
 /// The identity in the text of an identity file of age.
@@ -91,11 +93,18 @@ fn identity_in_text(text: &[u8]) -> x25519::Identity {
         .unwrap()
 }
 
-/// The plain files, which refuse to read the key file while `refuse` is set, as the files of a
-/// home refuse a key file that another user may read.
+/// The plain files, which refuse to read the file `refused`, as the files of a home refuse a file
+/// that another user may read.
 #[derive(Default)]
 struct RefusingFiles {
-    refuse: AtomicBool,
+    refused: Mutex<Option<PathBuf>>,
+}
+
+impl RefusingFiles {
+    /// Refuses the file at `path` from now on, or none.
+    fn refuse(&self, path: Option<PathBuf>) {
+        *self.refused.lock().unwrap() = path;
+    }
 }
 
 impl Files for RefusingFiles {
@@ -112,7 +121,7 @@ impl Files for RefusingFiles {
     }
 
     fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-        if self.refuse.load(Ordering::Relaxed) && path.ends_with("key.txt") {
+        if self.refused.lock().unwrap().as_deref() == Some(path) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "another user may read this file",
@@ -206,7 +215,7 @@ fn the_encrypted_file_reads_with_the_age_library_and_its_key_file() {
     let path = folder
         .files()
         .join("client")
-        .join("reports-db.0707070707070707.age");
+        .join("reports-db.0707070707070707.bound.age");
     assert_eq!(entry.file(&folder.files()), path);
     let file = std::fs::read(&path).unwrap();
     // The first line names the key that the vault records, and the file of age follows it.
@@ -282,6 +291,7 @@ fn a_file_in_the_place_of_another_entry_is_refused_and_never_read_as_its_value()
                     Err(BackendError::Failed(why)) => assert!(
                         why.contains(&asked.text())
                             && why.contains("was not made for it")
+                            && why.contains("from its backup, or rotate")
                             && !why.contains(other.account()),
                         "the refusal of the file of entry {from} names the entry {to} alone"
                     ),
@@ -318,7 +328,10 @@ fn a_file_made_before_the_binding_reads_as_it_is_and_the_next_write_binds_it() {
         assert!(
             matches!(
                 store.get(&entry),
-                Err(BackendError::Failed(why)) if why.contains(words) && !why.contains("invented")
+                Err(BackendError::Failed(why))
+                    if why.contains(words)
+                        && why.contains(&entry.text())
+                        && !why.contains("invented")
             ),
             "a file whose first line is {line:?} is refused"
         );
@@ -328,6 +341,74 @@ fn a_file_made_before_the_binding_reads_as_it_is_and_the_next_write_binds_it() {
     let file = std::fs::read(entry.file(&scratch.folder().files())).unwrap();
     assert_eq!(age_part(&file).0, id);
     assert_eq!(bytes(&store.get(&entry).unwrap()), bytes(&invented(21)));
+}
+
+/// A file made before the binding says nothing of its entry, so it is read under the name of such a
+/// file alone. In the place of a bound file it is refused, and beside one it is not read, also
+/// where the bound file is refused, so an old file of one handle never gives the value of a bound
+/// one. Where the bound file is taken away, a file under the older name is read as it always was.
+/// The next value of the entry and the removal of the entry take the older file away.
+#[test]
+fn a_file_made_before_the_binding_is_never_read_for_an_entry_that_has_a_bound_one() {
+    let scratch = Scratch::new("file-old-for-bound");
+    let files = scratch.folder().files();
+    let refusing = Arc::new(RefusingFiles::default());
+    let store = file_store(&scratch, refusing.clone());
+    let (narrow, wide) = (entry("vault:client/narrow"), entry("vault:client/wide"));
+    let (bound, older) = (wide.file(&files), wide.file_before(&files).unwrap());
+    let old = b"an invented value of the first";
+    store.put(&wide, &invented(40)).unwrap();
+    for line in [format!("{KEY_LINE}{}\n", recorded(&scratch)), String::new()] {
+        written_as(&scratch, &narrow, &line, old);
+        assert_eq!(bytes(&store.get(&narrow).unwrap()), old);
+        let from = narrow.file_before(&files).unwrap();
+        let kept = std::fs::read(&bound).unwrap();
+
+        // A file whose text names its entry reads under the older name as well, for its entry alone.
+        std::fs::rename(&bound, &older).unwrap();
+        assert_eq!(bytes(&store.get(&wide).unwrap()), bytes(&invented(40)));
+        let of_another = entry("vault:client/other");
+        std::fs::copy(&older, of_another.file_before(&files).unwrap()).unwrap();
+        assert!(
+            matches!(store.get(&of_another), Err(BackendError::Failed(why)) if why.contains("was not made for it"))
+        );
+        std::fs::remove_file(&older).unwrap();
+
+        std::fs::copy(&from, &bound).unwrap();
+        match store.get(&wide) {
+            Err(BackendError::Failed(why)) => assert!(
+                why.contains(&wide.text())
+                    && why.contains("was not made for it")
+                    && !why.contains("invented")
+                    && !why.contains(narrow.account()),
+                "the refusal names the entry asked for alone"
+            ),
+            Err(_) => panic!("an older file is refused in other words"),
+            Ok(_) => panic!("an older file is read in the place of a bound one"),
+        }
+
+        std::fs::write(&bound, &kept).unwrap();
+        std::fs::copy(&from, &older).unwrap();
+        assert_eq!(bytes(&store.get(&wide).unwrap()), bytes(&invented(40)));
+
+        refusing.refuse(Some(bound.clone()));
+        assert!(
+            matches!(store.get(&wide), Err(BackendError::Failed(why)) if why.contains("another user may read")),
+            "a bound file that is refused is not passed over for the older one"
+        );
+        refusing.refuse(None);
+
+        std::fs::remove_file(&bound).unwrap();
+        assert_eq!(bytes(&store.get(&wide).unwrap()), old);
+
+        store.put(&wide, &invented(41)).unwrap();
+        assert!(!older.exists(), "a value that is kept leaves no older file");
+        std::fs::copy(&from, &older).unwrap();
+        store.remove(&wide).unwrap();
+        assert!(!bound.exists() && !older.exists());
+        assert_eq!(store.get(&wide).err(), Some(BackendError::Missing));
+        store.put(&wide, &invented(40)).unwrap();
+    }
 }
 
 /// A value that begins as the line of an entry does is kept and read whole.
@@ -353,7 +434,7 @@ fn a_key_file_that_another_user_may_read_is_refused() {
     store.put(&entry, &invented(20)).unwrap();
     let key = std::fs::read(folder.file_key()).unwrap();
 
-    files.refuse.store(true, Ordering::Relaxed);
+    files.refuse(Some(folder.file_key()));
     for answer in [
         store.get(&entry).map(|_| ()),
         store.put(&entry, &invented(21)),
@@ -371,7 +452,7 @@ fn a_key_file_that_another_user_may_read_is_refused() {
         "no key is made in place of a refused one"
     );
 
-    files.refuse.store(false, Ordering::Relaxed);
+    files.refuse(None);
     assert_eq!(
         store.get(&entry).unwrap().expose(<[u8]>::to_vec),
         invented(20).expose(<[u8]>::to_vec)
@@ -446,6 +527,7 @@ fn a_file_that_names_another_key_than_the_vault_records_is_refused_with_its_caus
             why.contains("names the key")
                 && why.contains(mine)
                 && ids.iter().all(|id| why.contains(id.as_str()))
+                && why.contains(&entry.text())
                 && !why.contains("does not decrypt"),
             "the refusal names both keys, and is no decryption that failed"
         ),
@@ -460,14 +542,14 @@ fn a_file_that_names_another_key_than_the_vault_records_is_refused_with_its_caus
     std::fs::write(&to, &forged).unwrap();
     assert!(matches!(
         other.get(&entry),
-        Err(BackendError::Failed(why)) if why.contains("does not decrypt with the key that it names")
+        Err(BackendError::Failed(why)) if why.contains("does not decrypt with the key that it names") && why.contains(&entry.text())
     ));
 
     // A file that names a key while the vault records none says that the record is missing.
     std::fs::remove_file(two.folder().key_record()).unwrap();
     assert!(matches!(
         other.get(&entry),
-        Err(BackendError::Failed(why)) if why.contains("records no key") && why.contains("key.json")
+        Err(BackendError::Failed(why)) if why.contains("records no key") && why.contains("key.json") && why.contains(&entry.text())
     ));
 }
 
@@ -1122,7 +1204,10 @@ fn written_before_the_ids(
     identity: &x25519::Identity,
     value: &[u8],
 ) {
-    let path = entry.file(&scratch.folder().files());
+    let files = scratch.folder().files();
+    let path = entry
+        .file_before(&files)
+        .unwrap_or_else(|| entry.file(&files));
     PlainFiles.folder(path.parent().unwrap()).unwrap();
     PlainFiles
         .write(&path, &age::encrypt(&identity.to_public(), value).unwrap())
@@ -1380,7 +1465,9 @@ fn a_key_that_the_store_did_not_keep_is_said_and_no_value_is_written_under_it() 
     let entry = entry("vault:client/forgotten");
     assert!(matches!(
         store.put(&entry, &invented(8)),
-        Err(BackendError::Failed(why)) if why.contains("did not keep")
+        Err(BackendError::Failed(why))
+            if why.contains("did not keep")
+                && why.contains(&format!("hive/{}/file-key.", vault().as_str()))
     ));
     assert!(!entry.file(&scratch.folder().files()).exists());
     assert!(!scratch.folder().file_key().exists());
