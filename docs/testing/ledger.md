@@ -173,6 +173,7 @@ Row `command`. Each command of the table of commands that is in the binary, by i
 | `setup` | phase 1, B22 | none | [crates/hive/src/cli/rules/tests.rs](../../crates/hive/src/cli/rules/tests.rs) | tested |
 | `status` | phase 1, B15 | [crates/hive/fixtures/cli/cache.txt](../../crates/hive/fixtures/cli/cache.txt) | [crates/hive/src/cli/mod.rs](../../crates/hive/src/cli/mod.rs) | tested |
 | `statusline` | phase 1, B12 | none | [crates/hive/src/cli/hook/tests.rs](../../crates/hive/src/cli/hook/tests.rs) | tested |
+| `steer` | phase 2, B38 | none | [crates/hive/src/cli/steer/tests.rs](../../crates/hive/src/cli/steer/tests.rs) | tested |
 | `telemetry` | phase 1, B13 | none | [crates/hive/src/import/headers.rs](../../crates/hive/src/import/headers.rs) | tested |
 | `templates` | phase 3, B46 | none | none | waits for B46 |
 | `tree` | phase 1, B15 | [crates/hive/fixtures/cli/cache.txt](../../crates/hive/fixtures/cli/cache.txt) | [crates/hive/src/cli/mod.rs](../../crates/hive/src/cli/mod.rs) | tested |

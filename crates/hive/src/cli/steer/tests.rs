@@ -1,0 +1,432 @@
+//! `hive steer stop` and `hive steer pause` against a daemon of a unit test: what each prints in
+//! every state of the answer, what it asks of the daemon, and the question that a stop asks once
+//! more. And both through the client of the command line, over a socket, against the hub of the
+//! daemon with the setting steer on, which takes them ([`hub`]).
+
+mod hub;
+
+use std::cell::RefCell;
+use std::io;
+use std::path::Path;
+
+use hive_api::contract::{MAJOR, REVISION};
+use serde_json::json;
+
+use super::session::{self, Action, Daemon, KEPT};
+use crate::cli::client::{Answered, Api, Commanded, NothingListens};
+use crate::cli::code::Code;
+use crate::cli::look::fake::Fake;
+use crate::cli::out::{Out, Style};
+use crate::cli::words::{Asked, Call, Parsed, engine};
+
+/// The session of the tests.
+const SESSION: &str = "019af463-8f9b-7101-8203-040506070809";
+
+/// The event and the command of an answer that took a command.
+const EVENT: &str = "019af463-8f9b-7c00-8abc-000000000023";
+
+/// What a daemon of a test answers to a command.
+#[derive(Clone)]
+enum Then {
+    /// `202`, with the event [`EVENT`].
+    Took,
+    /// `409`, or `422`, with the problem `error`.
+    Problem(u16, &'static str),
+    /// Any other status, with the problem `error`, or a body that is no problem.
+    Other(u16, Option<&'static str>),
+    /// No answer: nothing listens.
+    Nothing,
+}
+
+/// A daemon of a test: the installation of [`Fake`], and one answer to every command.
+struct Stub {
+    fake: Fake,
+    then: Then,
+    /// Whether nothing listens, to the look as well.
+    down: bool,
+    /// Whether the daemon speaks the revision after this build's.
+    later: bool,
+    commands: RefCell<Vec<(String, Vec<u8>)>>,
+}
+
+impl Stub {
+    fn new(then: Then) -> Self {
+        Self {
+            fake: Fake::new(),
+            then,
+            down: false,
+            later: false,
+            commands: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+/// The problem `error` as the daemon writes it.
+fn problem(error: &str) -> hive_api::contract::error::Problem {
+    serde_json::from_value(json!({
+        "error": error,
+        "message": "refused by the test",
+        "parameter": null,
+        "cursor": null,
+    }))
+    .expect("a problem")
+}
+
+/// The error of a connection to a port at which nothing listens.
+fn nothing() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionRefused,
+        NothingListens { port: 43_210 },
+    )
+}
+
+impl Api for Stub {
+    fn get(&self, target: &str) -> io::Result<Answered> {
+        if self.down {
+            return Err(nothing());
+        }
+        let mut answered = self.fake.get(target)?;
+        if self.later && target == "/v1/installation" {
+            let mut installation: serde_json::Value =
+                serde_json::from_slice(&answered.body).expect("an installation");
+            installation["api"]["revision"] = json!(REVISION + 1);
+            answered.body = serde_json::to_vec(&installation).expect("an installation writes");
+        }
+        Ok(answered)
+    }
+}
+
+impl Daemon for Stub {
+    fn command(&self, target: &str, body: &[u8]) -> io::Result<Commanded> {
+        self.commands
+            .borrow_mut()
+            .push((target.to_owned(), body.to_vec()));
+        Ok(match &self.then {
+            Then::Took => Commanded::Accepted(
+                serde_json::from_value(json!({
+                    "command": EVENT,
+                    "event": EVENT,
+                    "cursor": "store.7",
+                }))
+                .expect("an answer that took a command"),
+            ),
+            Then::Problem(409, error) => Commanded::Conflict(problem(error)),
+            Then::Problem(_, error) => Commanded::Refused(problem(error)),
+            Then::Other(status, error) => Commanded::Other(Answered {
+                status: *status,
+                body: error.map_or_else(
+                    || b"not json".to_vec(),
+                    |error| serde_json::to_vec(&problem(error)).expect("a problem writes"),
+                ),
+            }),
+            Then::Nothing => return Err(nothing()),
+        })
+    }
+}
+
+/// What a run of a command line ended with: its code, its output and its errors.
+struct Ran {
+    code: Code,
+    output: String,
+    errors: String,
+}
+
+/// Runs `hive <words>` against `stub`, with `input` on its standard input, as the dispatcher runs
+/// a command of the table once the words read and the daemon is found.
+fn ran(stub: &dyn Daemon, words: &[&str], input: &[u8]) -> Ran {
+    ran_with(stub, words, &mut { input })
+}
+
+/// [`ran`], with `input` as the standard input.
+fn ran_with(stub: &dyn Daemon, words: &[&str], mut input: &mut dyn io::Read) -> Ran {
+    let (mut output, mut errors) = (Vec::new(), Vec::new());
+    let code = {
+        let Ok(Asked::Run(command, parsed)) = engine::read(crate::cli::COMMANDS, words) else {
+            panic!("hive {} reads", words.join(" "));
+        };
+        let action = match command.name {
+            "stop" => Action::Stop,
+            "pause" => Action::Pause,
+            other => panic!("hive steer {other} is no action of a session"),
+        };
+        let mut out = Out::new(&mut output, Style::PLAIN);
+        let mut call = Call {
+            home: Path::new("home"),
+            parsed: &parsed,
+            look: None,
+            out: &mut out,
+            errors: &mut errors,
+            input: &mut input,
+        };
+        match session::session_of(&mut call) {
+            Some(session) => session::act(&mut call, stub, action, session),
+            None => Code::Words,
+        }
+    };
+    Ran {
+        code,
+        output: String::from_utf8_lossy(&output).into_owned(),
+        errors: String::from_utf8_lossy(&errors).into_owned(),
+    }
+}
+
+/// The commands that `stub` was sent, by their targets.
+fn sent(stub: &Stub) -> Vec<String> {
+    stub.commands
+        .borrow()
+        .iter()
+        .map(|(target, body)| {
+            assert!(body.is_empty(), "a command of a session has no body");
+            target.clone()
+        })
+        .collect()
+}
+
+#[test]
+fn a_stop_with_yes_sends_the_command_and_says_the_event_that_records_it() {
+    let stub = Stub::new(Then::Took);
+    let ran = ran(&stub, &["steer", "stop", SESSION, "--yes"], b"");
+    assert_eq!(ran.code, Code::Done, "{}", ran.errors);
+    assert_eq!(
+        ran.output,
+        format!(
+            "The stop of the session {SESSION} is recorded as the event {EVENT}, and the daemon now ends its processes. Where that fails, the daemon's log says so.\n"
+        )
+    );
+    assert_eq!(ran.errors, "", "a stop with --yes asks nothing");
+    assert_eq!(sent(&stub), [format!("/v1/sessions/{SESSION}/stop")]);
+    assert_eq!(
+        stub.fake.asked(),
+        ["/v1/installation"],
+        "the look reads the installation before the command"
+    );
+}
+
+#[test]
+fn a_pause_asks_nothing_and_sends_the_interrupt() {
+    let stub = Stub::new(Then::Took);
+    let ran = ran(&stub, &["steer", "pause", SESSION], b"");
+    assert_eq!(ran.code, Code::Done, "{}", ran.errors);
+    assert_eq!(
+        ran.output,
+        format!(
+            "The pause of the session {SESSION} is recorded as the event {EVENT}, and the daemon now interrupts its turn. hive sessions shows its state, and where the interrupt was not sent, the daemon's log says so.\n"
+        )
+    );
+    assert_eq!(ran.errors, "");
+    assert_eq!(sent(&stub), [format!("/v1/sessions/{SESSION}/interrupt")]);
+}
+
+#[test]
+fn a_stop_asks_once_more_and_stops_on_yes_alone() {
+    let question = session::question(SESSION.parse().expect("an id"));
+    for (input, stops) in [
+        (&b"yes\n"[..], true),
+        (b"y\r\n", true),
+        (b"  YES  \n", true),
+        (b"no\n", false),
+        (b"yes please\n", false),
+        (b"\n", false),
+        (b"", false),
+        // A line with no end answers nothing: the input may have been cut.
+        (b"yes", false),
+        (b"y", false),
+    ] {
+        let stub = Stub::new(Then::Took);
+        let ran = ran(&stub, &["steer", "stop", SESSION], input);
+        let shown = String::from_utf8_lossy(input);
+        assert!(
+            ran.errors.starts_with(&question),
+            "the question comes first for {shown:?}: {}",
+            ran.errors
+        );
+        if stops {
+            assert_eq!(ran.code, Code::Done, "{shown:?}");
+            assert_eq!(sent(&stub).len(), 1, "{shown:?} stops");
+        } else {
+            assert_eq!(ran.code, Code::Failed, "{shown:?}");
+            assert!(sent(&stub).is_empty(), "{shown:?} sends nothing");
+            assert_eq!(ran.output, "");
+            assert!(
+                ran.errors.ends_with(&format!("hive steer stop: {KEPT}\n")),
+                "{}",
+                ran.errors
+            );
+        }
+    }
+}
+
+#[test]
+fn an_input_that_fails_or_never_ends_its_line_stops_nothing() {
+    /// An input that gives `yes` and then fails.
+    struct Fails(&'static [u8]);
+
+    impl io::Read for Fails {
+        fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+            match self.0.read(into)? {
+                0 => Err(io::Error::other("the test fails the input")),
+                read => Ok(read),
+            }
+        }
+    }
+
+    let mut long = vec![b' '; 4096];
+    long.extend_from_slice(b"yes\n");
+    let mut inputs: [(&str, Box<dyn io::Read>); 2] = [
+        ("yes and a failure", Box::new(Fails(b"yes"))),
+        ("a line past the bound", Box::new(io::Cursor::new(long))),
+    ];
+    for (case, input) in &mut inputs {
+        let stub = Stub::new(Then::Took);
+        let ran = ran_with(&stub, &["steer", "stop", SESSION], input.as_mut());
+        assert_eq!(ran.code, Code::Failed, "{case}");
+        assert!(sent(&stub).is_empty(), "{case} sends nothing");
+    }
+}
+
+#[test]
+fn a_daemon_of_a_later_revision_is_said_and_its_answer_that_does_not_read_ends_with_five() {
+    let newer = format!(
+        "hive steer pause: The daemon speaks revision {MAJOR}.{} of the API, and this build {MAJOR}.{REVISION}: what the later revision adds is not shown.\n",
+        REVISION + 1
+    );
+    for (then, code, said) in [
+        (Then::Took, Code::Done, ""),
+        (
+            Then::Other(202, None),
+            Code::Version,
+            "hive steer pause: The answer of sessions.interrupt does not read: the daemon is of a later revision of the API than this build.\n",
+        ),
+    ] {
+        let mut stub = Stub::new(then);
+        stub.later = true;
+        let ran = ran(&stub, &["steer", "pause", SESSION], b"");
+        assert_eq!(ran.code, code, "{}", ran.errors);
+        assert_eq!(ran.errors, format!("{newer}{said}"));
+    }
+}
+
+#[test]
+fn json_prints_the_answer_of_the_daemon() {
+    let stub = Stub::new(Then::Took);
+    let ran = ran(&stub, &["steer", "pause", SESSION, "--json"], b"");
+    assert_eq!(ran.code, Code::Done);
+    let printed: serde_json::Value = serde_json::from_str(&ran.output).expect("one line of JSON");
+    assert_eq!(
+        printed,
+        json!({"command": EVENT, "event": EVENT, "cursor": "store.7"})
+    );
+}
+
+#[test]
+fn every_refusal_ends_with_its_code_and_says_the_problem() {
+    for (then, code, said) in [
+        (
+            Then::Problem(422, "command_refused"),
+            Code::Failed,
+            "The daemon refused with 422 command_refused: refused by the test",
+        ),
+        (
+            Then::Problem(409, "command_conflict"),
+            Code::Failed,
+            "The daemon refused with 409 command_conflict: refused by the test",
+        ),
+        (
+            Then::Other(404, Some("not_found")),
+            Code::NotThere,
+            "The daemon refused with 404 not_found: refused by the test",
+        ),
+        (
+            Then::Other(501, Some("not_built")),
+            Code::Version,
+            "The daemon refused with 501 not_built: refused by the test",
+        ),
+        (
+            Then::Other(500, None),
+            Code::Failed,
+            "The answer of sessions.interrupt does not read.",
+        ),
+        (
+            Then::Other(202, None),
+            Code::Failed,
+            "The answer of sessions.interrupt does not read.",
+        ),
+        (
+            Then::Nothing,
+            Code::NoDaemon,
+            "No daemon answers at the port of the api.json of this home: hive daemon starts it.",
+        ),
+    ] {
+        let stub = Stub::new(then);
+        let ran = ran(&stub, &["steer", "pause", SESSION], b"");
+        assert_eq!(ran.code, code, "{said}");
+        assert_eq!(ran.output, "", "{said}");
+        assert_eq!(ran.errors, format!("hive steer pause: {said}\n"));
+    }
+}
+
+#[test]
+fn no_daemon_ends_with_three_before_the_question() {
+    let mut stub = Stub::new(Then::Took);
+    stub.down = true;
+    let ran = ran(&stub, &["steer", "stop", SESSION], b"yes\n");
+    assert_eq!(ran.code, Code::NoDaemon);
+    assert!(sent(&stub).is_empty());
+    assert!(
+        !ran.errors.contains("Type yes"),
+        "nothing is asked of the person without a daemon: {}",
+        ran.errors
+    );
+}
+
+#[test]
+fn a_word_that_is_no_id_of_a_session_ends_with_two_and_asks_nothing() {
+    // The engine holds the word to an id, so the line is wrong words before the command runs.
+    assert!(
+        engine::read(
+            crate::cli::COMMANDS,
+            &["steer", "stop", "editor-1", "--yes"]
+        )
+        .is_err(),
+        "a name is no id of a session"
+    );
+    // The command holds it as well, where a word reached it unread.
+    let parsed = Parsed {
+        path: vec!["steer", "stop"],
+        values: [
+            ("<session>", vec!["editor-1".to_owned()]),
+            ("--yes", vec![String::new()]),
+        ]
+        .into_iter()
+        .collect(),
+    };
+    let (mut output, mut errors) = (Vec::new(), Vec::new());
+    let mut out = Out::new(&mut output, Style::PLAIN);
+    let mut call = Call {
+        home: Path::new("home"),
+        parsed: &parsed,
+        look: None,
+        out: &mut out,
+        errors: &mut errors,
+        input: &mut io::empty(),
+    };
+    assert_eq!(session::session_of(&mut call), None);
+    assert_eq!(
+        String::from_utf8_lossy(&errors),
+        "hive steer stop: \"editor-1\" is no id of a session: hive sessions --json gives them.\n"
+    );
+}
+
+#[test]
+fn the_session_is_a_required_word_of_both_actions() {
+    for action in ["stop", "pause"] {
+        assert!(
+            engine::read(crate::cli::COMMANDS, &["steer", action]).is_err(),
+            "hive steer {action} without a session is wrong words"
+        );
+    }
+    assert!(
+        engine::read(crate::cli::COMMANDS, &["steer", "pause", SESSION, "--yes"]).is_err(),
+        "a pause asks nothing, so it takes no --yes"
+    );
+}
