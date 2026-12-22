@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { scopeOf, decide, outputOf, macosOf, foundOnMacos, askQueue, pagesRead, sourcesIn, main as scopeMain, CI_WORKFLOW, MACOS_TEST, MACOS_PLAN, RESTORED_WHOLE, FORGE_LIMIT_MS } from "./scope.mjs";
+import { scopeOf, decide, outputOf, macosOf, foundOnMacos, askQueue, pagesRead, sourcesIn, main as scopeMain, CI_WORKFLOW, MACOS_BUILDS, MACOS_UI, MACOS_PLAN, RESTORED_WHOLE, FORGE_LIMIT_MS } from "./scope.mjs";
 import { KEPT, profilesOf, prefixOf } from "./kept.mjs";
 import { affected, flagsOf, docFlagsOf, misplaced, PROGRAMS } from "./crates.mjs";
 import { commands, nothingToMeasure, warnings, cover, told, annotation } from "./cover.mjs";
@@ -530,9 +530,9 @@ test("a pull request is checked without macOS, and the merge queue checks every 
 });
 
 test("a push to the main branch has macOS unless the merge queue checked its commit there and left nothing to keep", () => {
-  assert.deepEqual(macosOf("push", "whole"), { macos: false, said: "The merge queue checked this commit on macOS and restored the kept build whole, so macOS is left out." });
+  assert.deepEqual(macosOf("push", "whole"), { macos: false, said: "The merge queue checked this commit on macOS and restored each kept build whole, so macOS is left out." });
   assert.deepEqual(macosOf("push", "light"), { macos: false, said: "The merge queue checked this commit on macOS and built nothing there, so macOS is left out." });
-  assert.deepEqual(macosOf("push", "partly"), { macos: true, said: "The merge queue checked this commit on macOS and does not say that it restored the kept build whole, so macOS runs, to keep the build anew." });
+  assert.deepEqual(macosOf("push", "partly"), { macos: true, said: "The merge queue checked this commit on macOS and does not say that it restored each kept build whole, so macOS runs, to keep them anew." });
   // Anything else has macOS: a job too many costs a runner, and a job too few leaves a commit
   // unchecked on macOS or a build that no later run restores.
   for (const queued of NOT_FOUND) assert.deepEqual(macosOf("push", queued), { macos: true, said: "No run of the merge queue is known to have checked this commit on macOS, so macOS runs." }, JSON.stringify(queued));
@@ -556,34 +556,52 @@ const OTHER_JOBS = [
   jobOf("test (windows-x86_64, shard 2)", "success", [[RESTORED_WHOLE, "skipped"]]),
   jobOf("checks", "success"),
 ];
+// The jobs of a run that checked a commit on macOS in full. Each job that restores a kept build has
+// the step that says so with this conclusion, or no such step where `restored` is null. `more`
+// gives a job by its name another conclusion, or other steps.
+const onMacos = (restored, more = {}) => [
+  ...OTHER_JOBS,
+  jobOf(MACOS_PLAN, more[MACOS_PLAN]?.conclusion ?? "success"),
+  jobOf(MACOS_UI, more[MACOS_UI]?.conclusion ?? "success"),
+  ...MACOS_BUILDS.map((name) => {
+    const { conclusion = "success", steps = restored === null ? [] : [[RESTORED_WHOLE, restored]] } = more[name] ?? {};
+    return jobOf(name, conclusion, [["Check out the change", "success"], ...steps]);
+  }),
+];
 
-test("what the merge queue found on macOS is read from the jobs of its run: a job that passed there, and the step that says the kept build was whole", () => {
-  const tests = (conclusion, ...steps) => [...OTHER_JOBS, jobOf(MACOS_TEST, conclusion, [["Check out the change", "success"], ...steps])];
-  assert.equal(foundOnMacos(tests("success", [RESTORED_WHOLE, "success"])), "whole");
-  assert.equal(foundOnMacos(tests("success", [RESTORED_WHOLE, "skipped"])), "partly", "the step was passed over: the kept build was missing or another one");
-  assert.equal(foundOnMacos(tests("success")), "partly", "a run of a workflow that had no such step");
-  assert.equal(foundOnMacos(tests("success", [RESTORED_WHOLE, "failure"])), "partly");
-  assert.equal(foundOnMacos(tests("success", [`${RESTORED_WHOLE}, or not`, "success"])), "partly", "a step of another name");
-  // A job that did not pass checked nothing, whatever its steps say.
-  for (const conclusion of ["failure", "cancelled", "skipped", "timed_out", null, undefined]) {
-    assert.equal(foundOnMacos(tests(conclusion, [RESTORED_WHOLE, "success"])), null, String(conclusion));
+test("what the merge queue found on macOS is read from the jobs of its run: every job that passed there, and the step that says a kept build was whole", () => {
+  assert.equal(foundOnMacos(onMacos("success")), "whole");
+  assert.equal(foundOnMacos(onMacos("skipped")), "partly", "the step was passed over: the kept builds were missing or other ones");
+  assert.equal(foundOnMacos(onMacos(null)), "partly", "a run of a workflow that had no such step");
+  // Each job that restores a kept build says it for itself: one that does not leaves the push macOS.
+  for (const name of MACOS_BUILDS) {
+    for (const steps of [[[RESTORED_WHOLE, "skipped"]], [[RESTORED_WHOLE, "failure"]], [], [[`${RESTORED_WHOLE}, or not`, "success"]]]) {
+      assert.equal(foundOnMacos(onMacos("success", { [name]: { steps } })), "partly", `${name}, with ${JSON.stringify(steps)}`);
+    }
+  }
+  // A run in which one job did not pass did not check the commit, whatever the steps say.
+  for (const conclusion of ["failure", "cancelled", "skipped", "timed_out", null]) {
+    for (const name of [...MACOS_BUILDS, MACOS_UI, MACOS_PLAN]) {
+      const jobs = onMacos("success").map((job) => (job.name === name ? { ...job, conclusion } : job));
+      assert.equal(foundOnMacos(jobs), null, `${name}: ${conclusion}`);
+    }
     assert.equal(foundOnMacos([...OTHER_JOBS, jobOf(MACOS_PLAN, conclusion)]), null, String(conclusion));
   }
-  // A light change: no test ran, and the plan and the docs were checked on macOS.
+  // A job that the run does not list did not pass either. The plan and the docs alone are the whole
+  // of a light change, and not of one that has another job on macOS.
+  for (const name of [...MACOS_BUILDS, MACOS_UI, MACOS_PLAN]) assert.equal(foundOnMacos(onMacos("success").filter((job) => job.name !== name)), null, `without ${name}`);
   assert.equal(foundOnMacos([...OTHER_JOBS, jobOf(MACOS_PLAN, "success")]), "light");
-  // Where both jobs are there, the tests are the ones that built something.
-  assert.equal(foundOnMacos([...tests("success"), jobOf(MACOS_PLAN, "success")]), "partly");
   assert.equal(foundOnMacos(OTHER_JOBS), null, "a run without a job on macOS");
   assert.equal(foundOnMacos([]), null);
-  assert.equal(foundOnMacos([{ name: MACOS_TEST, conclusion: "success" }]), "partly", "a job whose steps the forge left out");
+  assert.equal(foundOnMacos([MACOS_PLAN, MACOS_UI, ...MACOS_BUILDS].map((name) => ({ name, conclusion: "success" }))), "partly", "jobs whose steps the forge left out");
   // A job of a similar name is another job.
-  assert.equal(foundOnMacos([jobOf("test (macos-arm64, shard 2)", "success", [[RESTORED_WHOLE, "success"]]), jobOf("plan and docs (macos) ", "success")]), null);
+  assert.equal(foundOnMacos([...onMacos("success").filter((job) => job.name !== MACOS_PLAN), jobOf(`${MACOS_PLAN} `, "success")]), null);
 });
 
 test("a push asks the forge for the run of the merge queue with its commit, and anything it cannot learn leaves macOS in", () => {
   const sha = "0123456789abcdef0123456789abcdef01234567";
   const other = "f".repeat(40);
-  const whole = [...OTHER_JOBS, jobOf(MACOS_TEST, "success", [[RESTORED_WHOLE, "success"]])];
+  const whole = onMacos("success");
   // The forge as a table of answers by route. A route that the table lacks is an error of the forge.
   const forge = (runs, jobs = {}) => {
     const asked = [];
@@ -604,10 +622,10 @@ test("a push asks the forge for the run of the merge queue with its commit, and 
   assert.deepEqual(one.asked, [`repos/roomler/hive/actions/workflows/ci.yml/runs?event=merge_group&head_sha=${sha}&per_page=20`, "repos/roomler/hive/actions/runs/7/jobs?per_page=100"]);
   assert.deepEqual(one.said, []);
   assert.equal(forge({ workflow_runs: [run(7)] }, { 7: [...OTHER_JOBS, jobOf(MACOS_PLAN, "success")] }).found, "light");
-  assert.equal(forge({ workflow_runs: [run(7)] }, { 7: [...OTHER_JOBS, jobOf(MACOS_TEST, "success")] }).found, "partly");
+  assert.equal(forge({ workflow_runs: [run(7)] }, { 7: onMacos(null) }).found, "partly");
 
   // An entry that the queue dropped and built again: the run that checked the commit on macOS counts.
-  const two = forge({ workflow_runs: [run(9), run(8)] }, { 9: [...OTHER_JOBS, jobOf(MACOS_TEST, "cancelled")], 8: whole });
+  const two = forge({ workflow_runs: [run(9), run(8)] }, { 9: onMacos("success", { [MACOS_BUILDS[1]]: { conclusion: "cancelled" } }), 8: whole });
   assert.equal(two.found, "whole");
   assert.equal(two.asked.length, 3);
 
@@ -652,7 +670,7 @@ test("a push asks the forge for the run of the merge queue with its commit, and 
 test("the script reads the change for a pull request and the merge queue, and asks the forge for a push alone", () => {
   const sha = "0123456789abcdef0123456789abcdef01234567";
   const named = { GITHUB_REPOSITORY: "roomler/hive", GITHUB_SHA: sha };
-  const whole = [...OTHER_JOBS, jobOf(MACOS_TEST, "success", [[RESTORED_WHOLE, "success"]])];
+  const whole = onMacos("success");
   // The script with what it reads handed in. `reads` and `asks` hold what it read and what it asked.
   const script = (event, { paths = ["crates/hive-core/src/lib.rs"], jobs = whole, env = named } = {}) => {
     const reads = [];
@@ -673,15 +691,15 @@ test("the script reads the change for a pull request and the merge queue, and as
 
   const push = script("push");
   assert.deepEqual(push.written, [...everything, "macos=false"]);
-  assert.deepEqual(push.said, ["A run on push checks everything.", "The merge queue checked this commit on macOS and restored the kept build whole, so macOS is left out.", ...indented(push.written)]);
+  assert.deepEqual(push.said, ["A run on push checks everything.", "The merge queue checked this commit on macOS and restored each kept build whole, so macOS is left out.", ...indented(push.written)]);
   assert.deepEqual(push.asks, [`repos/roomler/hive/actions/workflows/ci.yml/runs?event=merge_group&head_sha=${sha}&per_page=20`, "repos/roomler/hive/actions/runs/7/jobs?per_page=100"]);
   assert.deepEqual(push.reads, [], "the change of a push is not read");
   const light = script("push", { jobs: [...OTHER_JOBS, jobOf(MACOS_PLAN, "success")] });
   assert.deepEqual(light.written, [...everything, "macos=false"]);
   assert.equal(light.said[1], "The merge queue checked this commit on macOS and built nothing there, so macOS is left out.");
-  const partly = script("push", { jobs: [...OTHER_JOBS, jobOf(MACOS_TEST, "success", [[RESTORED_WHOLE, "skipped"]])] });
+  const partly = script("push", { jobs: onMacos("skipped") });
   assert.deepEqual(partly.written, [...everything, "macos=true"]);
-  assert.equal(partly.said[1], "The merge queue checked this commit on macOS and does not say that it restored the kept build whole, so macOS runs, to keep the build anew.");
+  assert.equal(partly.said[1], "The merge queue checked this commit on macOS and does not say that it restored each kept build whole, so macOS runs, to keep them anew.");
   const unchecked = script("push", { jobs: OTHER_JOBS });
   assert.deepEqual(unchecked.written, [...everything, "macos=true"]);
   assert.equal(unchecked.said[1], "No run of the merge queue is known to have checked this commit on macOS, so macOS runs.");
@@ -817,38 +835,58 @@ test("the workflow has macOS where the scope says so and nowhere else, and the m
     assert.equal(found[1], when);
     return [JSON.parse(found[2]), JSON.parse(found[3])];
   };
-  const [planWith, planWithout] = lists(job("plan"), "needs.scope.outputs.macos == 'true' && needs.scope.outputs.rust == 'none'");
+  const macos = "needs.scope.outputs.macos == 'true'";
+  const [planWith, planWithout] = lists(job("plan"), macos);
   assert.deepEqual(planWithout.map((entry) => entry.system), ["linux", "windows"]);
   assert.deepEqual(planWith, [...planWithout, { system: "macos", runner: "macos-26" }]);
   const tests = job("test");
-  const [testWith, testWithout] = lists(tests, "needs.scope.outputs.macos == 'true'");
+  const [testWith, testWithout] = lists(tests, macos);
   const axis = (name) => tests.match(new RegExp(`^ {8}${name}: \\[(.+)\\]$`, "m"))[1].split(", ");
-  assert.deepEqual(testWithout.map((entry) => entry.system), axis("system"), "each system of the matrix has its runner");
-  assert.deepEqual(testWith, [...testWithout, { system: "macos-arm64", runner: "macos-26", shard: 1, shards: 1 }]);
+  // The shards of each system, as the matrix of GitHub makes them: a line of the list that names no
+  // shard gives its runner and its number of shards to the shards of the axis, and a line that names
+  // one that the axis lacks, or a system that it lacks, is a job of its own.
+  const shardsOf = (list) => {
+    const jobs = axis("system").flatMap((system) => axis("shard").map((shard) => ({ system, shard: Number(shard) })));
+    for (const { shard, ...line } of list) {
+      if (shard === undefined) for (const at of jobs) at.system === line.system && Object.assign(at, line);
+      else jobs.push({ shard, ...line });
+    }
+    return jobs;
+  };
+  const [shardsWith, shardsWithout] = [testWith, testWithout].map(shardsOf);
+  assert.deepEqual(testWithout.filter((entry) => entry.shard === undefined).map((entry) => entry.system), axis("system"), "each system of the matrix has its runner");
+  for (const shards of [shardsWith, shardsWithout]) {
+    for (const system of new Set(shards.map((entry) => entry.system))) {
+      const own = shards.filter((entry) => entry.system === system);
+      assert.deepEqual(own.map((entry) => entry.shard).sort(), own.map((_, at) => at + 1), `${system}: each shard once, from 1 on`);
+      for (const entry of own) assert.equal(entry.shards, own.length, `${system}, shard ${entry.shard}: the number of shards is that of its jobs, so that no test is left out`);
+      assert.equal(new Set(own.map((entry) => entry.runner)).size, 1, `${system} has one runner`);
+    }
+  }
+  const mac = shardsWith.filter((entry) => !axis("system").includes(entry.system));
+  assert.deepEqual(testWith, [...testWithout, ...testWith.slice(testWithout.length)], "the two lists differ in macOS alone");
+  assert.equal(mac.length, testWith.length - testWithout.length);
+  for (const entry of mac) assert.deepEqual([entry.system, entry.runner], ["macos-arm64", "macos-26"]);
+  assert.match(tests, /^ {10}SHARD: \$\{\{ matrix\.shard \}\}\n {10}SHARDS: \$\{\{ matrix\.shards \}\}$/m);
   assert.match(tests, /^ {4}if: needs\.scope\.outputs\.rust != 'none'$/m);
-  // The plan and the docs are checked on macOS in its test job, so a run with tests needs no second job there.
-  assert.match(tests, /^ {8}if: \$\{\{ !cancelled\(\) && matrix\.system == 'macos-arm64' \}\}\n {8}run: just plan tools$/m);
 
-  // A runner is named in those four lists, and in the one list of each of two jobs, and nowhere
-  // else, whatever it is called. A list without macOS names runners of Linux and Windows alone.
-  // The job of the examples in the documentation names one list, the systems and runners of the
-  // test job without macOS: the examples run on macOS in the one job of macOS, its test job. The
-  // job of the web UI names one list, of Linux and Windows: the web UI is checked on macOS in that
-  // job as well. Those four jobs are the only ones that take their runner from a matrix. So a run
-  // has at most one job on macOS, and none where the scope says no.
+  // A runner is named in the two lists of each of four jobs, and nowhere else, whatever it is
+  // called. The second list of each is the one without macOS and names runners of Linux and Windows
+  // alone, and the first adds macOS to it and nothing else. Those four jobs are the only ones that
+  // take their runner from a matrix. So a run has a job on macOS where the scope says so and none
+  // where it says no. The examples run on each system of the tests, on the same runner.
   const doctest = job("doctest");
-  const docFound = doctest.match(/^ {8}include: \$\{\{ fromJSON\('(\[.+\])'\) \}\}$/m);
-  assert.ok(docFound, "the job of the examples names its systems in one list");
-  const docOn = JSON.parse(docFound[1]);
-  assert.deepEqual(docOn, testWithout, "the examples run on each system of the test job but macOS, on the same runner");
+  const [docWith, docWithout] = lists(doctest, macos);
+  const systems = (shards) => [...new Map(shards.map(({ system, runner }) => [system, { system, runner }])).values()];
+  assert.deepEqual(docWith, systems(shardsWith), "the examples run on each system of the tests, on the same runner");
+  assert.deepEqual(docWithout, systems(shardsWithout));
   const ui = job("ui");
-  const uiFound = ui.match(/^ {8}include: \$\{\{ fromJSON\('(\[.+\])'\) \}\}$/m);
-  assert.ok(uiFound, "the job of the web UI names its systems in one list");
-  const uiOn = JSON.parse(uiFound[1]);
-  assert.deepEqual(uiOn.map((entry) => entry.system), ["linux", "windows"]);
+  const [uiWith, uiWithout] = lists(ui, macos);
+  assert.deepEqual(uiWithout.map((entry) => entry.system), ["linux", "windows"]);
+  assert.deepEqual(uiWith, [...uiWithout, { system: "macos", runner: "macos-26" }]);
   const runners = [...text.matchAll(/"runner":"([^"]*)"/g)].map((m) => m[1]);
-  assert.deepEqual(runners, [...planWith, ...planWithout, ...testWith, ...testWithout, ...docOn, ...uiOn].map((entry) => entry.runner));
-  for (const entry of [...planWithout, ...testWithout, ...docOn, ...uiOn]) assert.match(entry.runner, /^(ubuntu|windows)-[\w.-]+$/, `${entry.system} is no system of macOS`);
+  assert.deepEqual(runners, [...planWith, ...planWithout, ...testWith, ...testWithout, ...docWith, ...docWithout, ...uiWith, ...uiWithout].map((entry) => entry.runner));
+  for (const entry of [...planWithout, ...testWithout, ...docWithout, ...uiWithout]) assert.match(entry.runner, /^(ubuntu|windows)-[\w.-]+$/, `${entry.system} is no system of macOS`);
   assert.deepEqual(code.filter((line) => /(^|[\s{,])runner:/.test(line)), [], "no matrix names a runner in another form");
   const placed = [...text.matchAll(/^ {4}runs-on: (.+)$/gm)].map((found) => found[1]);
   assert.equal(placed.length, code.filter((line) => /runs-on:/.test(line)).length, "every job names its runner in one form");
@@ -856,10 +894,9 @@ test("the workflow has macOS where the scope says so and nowhere else, and the m
   const jobs = [...text.slice(text.indexOf("\njobs:\n")).matchAll(/^ {2}([\w-]+):$/gm)].map((m) => m[1]);
   assert.deepEqual(jobs, ["scope", "lint", "plan", "test", "doctest", "coverage", "ui", "checks"]);
   assert.deepEqual(jobs.filter((name) => /^ {4}runs-on: \$\{\{ matrix\.runner \}\}$/m.test(job(name))), ["plan", "test", "doctest", "ui"]);
-  // The examples in the documentation run for the crates whose tests run, as the tests choose
-  // them, where the change needs Rust: in the job `doctest` on Linux and Windows, and in the test
-  // job on macOS alone. A test shard of Linux or Windows runs its tests and not the examples, which
-  // took it past its limit, and no other step runs them.
+  // The examples in the documentation run for the crates whose tests run, as the tests choose them,
+  // where the change needs Rust, in the job `doctest` alone. A test shard runs its tests and not the
+  // examples, which took it past its limit, and no other step runs them.
   const examples = '        env:\n          FLAGS: \\$\\{\\{ steps\\.crates\\.outputs\\.doc \\}\\}\n        run: \\|\n          read -r -a flags <<<"\\$FLAGS"\n          just doctest "\\$\\{flags\\[@\\]\\}"\n';
   const chosen = '      - name: Choose the crates, those the change touches and those that depend on them\n        id: crates\n        env:\n          RUST: \\$\\{\\{ needs\\.scope\\.outputs\\.rust \\}\\}\n        run: node tools/ci/crates\\.mjs "\\$RUST"\n';
   for (const [name, body] of [["doctest", doctest], ["test", tests]]) {
@@ -867,24 +904,23 @@ test("the workflow has macOS where the scope says so and nowhere else, and the m
     assert.match(body, new RegExp(`^${chosen}`, "m"), `ci.yml, the job \`${name}\` chooses the crates of the change`);
   }
   assert.match(doctest, new RegExp(`^ {8}if: steps\\.crates\\.outputs\\.doc != ''\\n${examples}`, "m"));
-  assert.match(tests, new RegExp(`^ {8}if: matrix\\.system == 'macos-arm64' && steps\\.crates\\.outputs\\.doc != ''\\n${examples}`, "m"));
-  assert.equal(code.filter((line) => /\bjust doctest\b/.test(line)).length, 2, "no other step runs the examples");
+  assert.equal(code.filter((line) => /\bjust doctest\b/.test(line)).length, 1, "no other step runs the examples");
   assert.match(doctest, /^ {4}timeout-minutes: \d+$/m, "the job of the examples has a limit of its own");
-  // The flows run in Chromium wherever the web UI is checked: in its job, and on macOS in the test
-  // job where the change needs the web UI. The engine goes into a folder of the runner outside the
-  // checkout, and the recipe of the flows runs every check of `just ui` before them.
+  // The plan and the docs are checked in their job alone, and so is the web UI, whose flows run in
+  // Chromium. The engine goes into a folder of the runner outside the checkout, and the recipe of
+  // the flows runs every check of `just ui` before them.
   const engine = "        env:\n          PLAYWRIGHT_BROWSERS_PATH: \\$\\{\\{ runner\\.temp \\}\\}/browsers\n";
   assert.match(ui, /^ {4}if: needs\.scope\.outputs\.ui == 'true'$/m);
   assert.match(ui, new RegExp(`^${engine}        run: just ui-browsers chromium\n      - name: .+\n${engine}        run: just ui-ends chromium\n`, "m"));
-  const onMacos = "        if: \\$\\{\\{ !cancelled\\(\\) && matrix\\.system == 'macos-arm64' && needs\\.scope\\.outputs\\.ui == 'true' \\}\\}\n";
-  assert.match(tests, new RegExp(`^${onMacos}${engine}        run: just ui-browsers chromium\n      - name: .+\n${onMacos}${engine}        run: just ui-ends chromium\n`, "m"));
-  assert.equal(code.filter((line) => /run: just ui(-ends)?( |$)/.test(line)).length, 2, "no other step checks the web UI");
+  assert.equal(code.filter((line) => /run: just ui(-ends)?( |$)/.test(line)).length, 1, "no other step checks the web UI");
+  assert.deepEqual(code.filter((line) => /run: just plan/.test(line)), ["        run: just plan tools"], "no other step checks the plan and the docs");
 
-  // The run of a push finds the two jobs of macOS, and the step that says the kept build was
-  // restored whole, by the names that the script holds.
+  // The run of a push finds the jobs of macOS, and the step that says a kept build was restored
+  // whole, by the names that the script holds: every job that the run has there, and no other.
   const nameOf = (body, entry) => body.match(/^ {4}name: (.+)$/m)[1].replace(/\$\{\{ matrix\.(\w+) \}\}/g, (_, key) => entry[key]);
   assert.equal(nameOf(job("plan"), planWith.at(-1)), MACOS_PLAN);
-  assert.equal(nameOf(tests, testWith.at(-1)), MACOS_TEST);
+  assert.deepEqual([...mac.map((entry) => nameOf(tests, entry)), nameOf(doctest, docWith.at(-1))], MACOS_BUILDS);
+  assert.equal(nameOf(ui, uiWith.at(-1)), MACOS_UI);
   // The step that keeps a build is set in three lines and no more, and the step that says the
   // build was restored whole follows it. The kept build has one name for each system, whatever
   // event the run is on, so the merge queue restores what a push kept. A build is kept by a run on
@@ -892,21 +928,23 @@ test("the workflow has macOS where the scope says so and nowhere else, and the m
   // action stay as they come, so a build that was restored whole is the build of this state of all
   // that the action reads, and `prefix-key` adds cargo's build profiles in the root manifest, which
   // it does not read. The test of the kept builds below holds where that line comes from.
-  const keeps = [
+  const keeps = (key, save) => [
     "      - name: Keep what was built between runs",
     "        id: kept",
     "        uses: Swatinem/rust-cache@[0-9a-f]{40} # \\S+",
     "        with:",
     "          prefix-key: \\$\\{\\{ needs\\.scope\\.outputs\\.kept \\}\\}",
-    "          shared-key: test-\\$\\{\\{ matrix\\.system \\}\\}",
-    "          save-if: \\$\\{\\{ github\\.ref == 'refs/heads/main' && matrix\\.shard == 1 \\}\\}",
+    `          shared-key: ${key}-\\$\\{\\{ matrix\\.system \\}\\}`,
+    `          save-if: \\$\\{\\{ github\\.ref == 'refs/heads/main'${save} \\}\\}`,
     `(?:      # .*\\n)*      - name: ${RESTORED_WHOLE}`,
     "        if: steps\\.kept\\.outputs\\.cache-hit == 'true'",
     "        run: \\S.*",
   ];
-  assert.match(tests, new RegExp(`^${keeps.join("\\n")}$`, "m"), `ci.yml, the job \`test\`: the step that keeps a build has these lines and no more, and the step \`${RESTORED_WHOLE}\` follows it. Set it back to them, or change this test in the same change`);
-  assert.equal(code.filter((line) => line.includes(RESTORED_WHOLE)).length, 1, "one step has that name");
-  assert.equal(code.filter((line) => /^ *id: kept$/.test(line)).length, 1, "one step has that id");
+  for (const [name, body, save] of [["test", tests, " && matrix\\.shard == 1"], ["doctest", doctest, ""]]) {
+    assert.match(body, new RegExp(`^${keeps(name, save).join("\\n")}$`, "m"), `ci.yml, the job \`${name}\`: the step that keeps a build has these lines and no more, and the step \`${RESTORED_WHOLE}\` follows it. Set it back to them, or change this test in the same change`);
+  }
+  assert.equal(code.filter((line) => line.includes(RESTORED_WHOLE)).length, 2, "one step of each of the two jobs has that name");
+  assert.equal(code.filter((line) => /^ *id: kept$/.test(line)).length, 2, "one step of each of the two jobs has that id");
   // The runs of the pushes to the main branch go one after the other, and a newer push does not
   // cancel the one that runs, so a push that keeps a build finishes. Only the run of a pull
   // request is cancelled for a newer one.
@@ -914,12 +952,11 @@ test("the workflow has macOS where the scope says so and nowhere else, and the m
   assert.equal(code.filter((line) => /concurrency:|cancel-in-progress:/.test(line)).length, 2, "no job has a group of its own");
 
   // The merge of the coverage expects a report of every test job: one for each shard of each
-  // system of the matrix, and one more where the run has macOS.
+  // system, with macOS and without it.
   const coverage = job("coverage");
   const parts = coverage.match(/^ {10}PARTS: \$\{\{ needs\.scope\.outputs\.macos == 'true' && (\d+) \|\| (\d+) \}\}$/m);
   assert.ok(parts, "the number of reports follows the answer of the scope");
-  assert.equal(Number(parts[2]), axis("system").length * axis("shard").length);
-  assert.equal(Number(parts[1]), Number(parts[2]) + 1);
+  assert.deepEqual([Number(parts[1]), Number(parts[2])], [shardsWith.length, shardsWithout.length]);
   assert.match(coverage, /--expect "\$PARTS" /);
 
   // The required check holds the jobs that macOS is part of, and fails in the merge queue where
@@ -937,14 +974,15 @@ test("the workflow has macOS where the scope says so and nowhere else, and the m
 // ---- the start at logon
 
 // The tests of the start at logon register an entry with the system, so the variable that lets
-// them is set in the merge queue alone, on the last shard of each system, in the last step of the
-// test job, and nowhere else. The three steps before it ready a system each.
-test("the tests of the start at logon run in the merge queue alone, at the end of the last shard of each system's test job", () => {
+// them is set in the merge queue alone, on each system once, in the last step of the job of the
+// examples, whose plain build they share, and nowhere else. The three steps before it ready a
+// system each.
+test("the tests of the start at logon run in the merge queue alone, at the end of the job of the examples of each system", () => {
   const text = fs.readFileSync(path.join(root, ".github", "workflows", CI_WORKFLOW), "utf8").replace(/\r\n/g, "\n");
-  const tests = text.match(/^ {2}test:\n((?:(?: {4}.*)?\n)+)/m);
-  assert.ok(tests, "ci.yml has a job `test`");
+  const tests = text.match(/^ {2}doctest:\n((?:(?: {4}.*)?\n)+)/m);
+  assert.ok(tests, "ci.yml has a job `doctest`");
   const steps = tests[1].split(/^ {6}- name: /m).slice(1);
-  const when = "github\\.event_name == 'merge_group' && matrix\\.shard == matrix\\.shards";
+  const when = "github\\.event_name == 'merge_group'";
   const last = steps.at(-1);
   assert.match(last, new RegExp(`^The tests of the start at logon\\n {8}if: ${when}\\n {8}env:\\n {10}HIVE_LOGON_TESTS: "1"\\n`));
   assert.match(last, /^ {10}cargo test --locked -p hive --test daemon -- logon$/m);
@@ -1085,19 +1123,8 @@ test("a kept build is named by cargo's build profiles in the root manifest, whic
     steps += lines.length;
   }
   assert.equal(steps, 3, "ci.yml: three steps keep a build, the one of the lint, the one of the tests and the one of the examples. A step that keeps another is held in this test first");
-  // The step of the examples is held to its lines as well. Its build is plain, without coverage,
-  // so it has a shared part of its own for each system, and it is kept on the main branch alone.
-  const examples = [
-    "      - name: Keep what was built between runs",
-    "        uses: Swatinem/rust-cache@[0-9a-f]{40} # \\S+",
-    "        with:",
-    "          prefix-key: \\$\\{\\{ needs\\.scope\\.outputs\\.kept \\}\\}",
-    "          shared-key: doctest-\\$\\{\\{ matrix\\.system \\}\\}",
-    "          save-if: \\$\\{\\{ github\\.ref == 'refs/heads/main' \\}\\}",
-  ];
-  assert.match(jobs.get("doctest"), new RegExp(`^${examples.join("\\n")}\\n(?=(?:[ \\t]*\\n)* {6}[-#])`, "m"), "ci.yml, the job `doctest`: the step that keeps a build has these lines and no more. Set it back to them, or change this test in the same change");
-  // The step of the lint is held to its lines, as the one of the tests is above: it keeps a build
-  // where the change builds, and on the main branch alone.
+  // The step of the lint is held to its lines, as those of the tests and of the examples are above:
+  // it keeps a build where the change builds, and on the main branch alone.
   const lint = [
     "      - name: Keep what was built between runs",
     "        if: needs\\.scope\\.outputs\\.rust != 'none'",
