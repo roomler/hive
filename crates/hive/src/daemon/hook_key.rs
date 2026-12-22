@@ -76,6 +76,12 @@
 //! input ([`Keys::count`]): the same input gets the same answer again, and an error that the harness
 //! shows at each call would help nobody. A wrong or missing key stays `401`: it is a fault of the
 //! setup, which the person has to see.
+//!
+//! The launch of a session by Hive gives it hooks of its own at the points at which a rule can
+//! answer, and they run beside those that setup wrote. A command that setup wrote stands down there
+//! itself (`cli/hook/launched.rs`), and a hook of the type `http` cannot, since the harness posts it.
+//! The hub knows the two inputs of one firing by the ids of the harness and keeps the one that comes
+//! first (`twins.rs`). An input of the key without such a twin is kept, whoever started its session.
 
 use std::io;
 use std::path::{Path, PathBuf};

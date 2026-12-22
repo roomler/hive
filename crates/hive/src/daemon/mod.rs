@@ -25,6 +25,8 @@
 //!   names its input.
 //! - [`taken`]: the inputs of hooks that the daemon took, by their stamps, so that each is taken
 //!   once.
+//! - [`twins`]: the inputs of hooks that the daemon took of late, by the ids of the harness, so that
+//!   what two hooks of one firing hand over is kept once.
 //! - [`ends`]: the inputs of the hooks that ended a turn, kept while their sessions stand, so that
 //!   an end is taken again after a hook of its turn that reaches the daemon after it.
 //! - [`open`]: the calls and the requests that stand open in each session, which an adapter
@@ -112,6 +114,7 @@ pub mod stamp;
 pub mod starting;
 pub mod taken;
 pub mod telemetry;
+pub mod twins;
 pub mod ui;
 pub mod unseen;
 pub mod watch;
