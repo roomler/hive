@@ -22,7 +22,7 @@
 //! before it removes anything, so that `hive setup claude --undo` takes such hooks out first.
 //!
 //! `--detached` writes what the daemon says to the logs of the home (`logs.rs`) and, on Windows,
-//! lets go of the console that the system gave it. It is what `start` and the entries of `install`
+//! lets go of the console where the system gave it one. It is what `start` and the entries of `install`
 //! run. A daemon that runs detached and finds the home held by another ends with 0: the home is
 //! served, so an entry of `install` that starts again after a failure does not start again for
 //! that. `--dev` admits the origin of the dev server of the web UI (`ui.rs`). `--home` names the

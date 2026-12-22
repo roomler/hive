@@ -247,7 +247,7 @@ pub(crate) fn until(mut ready: impl FnMut() -> bool) -> bool {
 }
 
 /// The port of the daemon of the home, as its `api.json` names it, once it answers its proof.
-fn answering(home: &Path) -> Option<u16> {
+pub(crate) fn answering(home: &Path) -> Option<u16> {
     let client = Client::find(home).ok()?;
     let answered = client
         .ask("GET", "/v1/installation", b"", Duration::from_secs(10))

@@ -630,8 +630,10 @@ pub fn run(config: &Config, clock: Arc<dyn Clock>, entropy: Arc<dyn Entropy>) ->
 
 /// The console of the process on Windows, which a daemon that runs detached lets go of.
 mod console {
-    /// Lets go of the console that the system gave the process, so that the window of a start at
-    /// logon closes at once, and Hive stays one program. A process without one is left as it is.
+    /// Lets go of the console of the process: that of the shell that started it, or the one that a
+    /// Windows before Windows 11 24H2 makes for a start at logon, whose window then closes at once.
+    /// Since that version the manifest of the program (`build.rs`) keeps the system from making
+    /// one. A process without a console is left as it is.
     #[cfg(windows)]
     #[allow(
         unsafe_code,

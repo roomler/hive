@@ -13,11 +13,13 @@
 //! - the action: the program by its full path with `daemon --detached`, and the home where it is
 //!   not the default one (`--home`), through the arguments of `hive` alone, so no shell runs.
 //!
-//! A program of the console that the Task Scheduler starts gets a console window. `--detached`
-//! lets go of it as the first act of the daemon (`FreeConsole`), so the window shows for an
-//! instant at logon. Hive is one program (`plan/owners.toml` refuses a second), so a program of
-//! the windows subsystem that would show none is the person's decision. The daemon of a task stays
-//! the process of its task, so the task sees its end and starts it again after a failure.
+//! The daemon of a task shows no window. The manifest of the program (`build.rs`) asks Windows for
+//! no console where the program is started without one, so the Task Scheduler gives the daemon none,
+//! and the daemon waits for no terminal to open. A Windows before Windows 11 24H2 and Windows Server
+//! 2025 does not know that policy and gives the daemon a console, which `--detached` lets go of as
+//! the first act of the daemon (`FreeConsole`), so there a window may show for an instant at logon.
+//! The daemon of a task stays the process of its task, so the task sees its end and starts it again
+//! after a failure.
 //!
 //! The Task Scheduler gives a task no variables of its own, so the action names a home that is not
 //! the default one with the flag `--home` of `hive daemon`, quoted as a program of Windows reads
