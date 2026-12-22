@@ -75,6 +75,16 @@
    }
   },
   {
+   "asked": "/v1/inbox",
+   "answer": {
+    "cursor": "m1-7d7b556f2aa61d66.69",
+    "at": "2030-01-08T02:02:00.000Z",
+    "narrowed": null,
+    "items": [],
+    "next": null
+   }
+  },
+  {
    "asked": "/v1/runs?ended=false",
    "answer": {
     "cursor": "m1-7d7b556f2aa61d66.69",

@@ -21,6 +21,8 @@
 // - **A change of the chosen projects** makes everything stale, and the stream follows the new
 //   choice from the cursor of the load that follows. The head names the choice of the load that
 //   the panels show (`pageNow`), so that it never names a choice whose load is in flight or failed.
+// - **An inbox that was not read** leaves the rest of its load standing: the page says so, and the
+//   lists are asked again after `RETRY_MS`.
 // - **A load that fails** keeps the page of the load before, says what went wrong, and is tried
 //   again after `RETRY_MS`. A refused credential ends the stream, and the shell closes the door.
 
@@ -30,7 +32,7 @@ import { Refused } from "../../api/client.ts";
 import type { RunId } from "../../api/generated.ts";
 import { read, type Reading, shownNow, slept } from "../../shell/clock.ts";
 import type { Shell } from "../../shell/context.ts";
-import { all, type Mark } from "../../shell/live/marks.ts";
+import { all, join, type Mark, none } from "../../shell/live/marks.ts";
 import { Pacer } from "../../shell/live/pacer.ts";
 import { RETRY_MS } from "../../shell/live/store.ts";
 import { words } from "../../shell/filter/filter.ts";
@@ -88,6 +90,8 @@ export function follow(shell: Shell): Followed {
   const opened = new Set<RunId>();
   let cancelTick: (() => void) | null = null;
   let cancelRetry: (() => void) | null = null;
+  /** What the loads that failed marked, which is asked again at the end of the pause. */
+  let again: Mark = none();
   let stopped = false;
   /** Both clocks as the last tick read them, or as the last load anchored its time: the start of
    * the span in which the next tick tells a sleep of the system. */
@@ -116,11 +120,12 @@ export function follow(shell: Shell): Followed {
     // Both clocks as the first answer of the load came, which anchors the time of the load.
     const anchor: { at: Reading | null } = { at: null };
     try {
-      const next = await load(shell.api, { chosen, zone: zone(), opened }, mark, loaded.value, () => (anchor.at = read(shell.clock)).page);
+      const next = await load(shell.api, { chosen, zone: zone(), inbox: shell.installation.value.serves.includes("inbox"), opened }, mark, loaded.value, () => (anchor.at = read(shell.clock)).page);
       if (stopped) return;
       loaded.value = next;
       if (anchor.at !== null) since = anchor.at;
       problem.value = null;
+      if (next.inbox.read === "failed") retry(lists());
       tick();
       shell.live.start(next.cursor, chosen);
     } catch (error) {
@@ -133,13 +138,21 @@ export function follow(shell: Shell): Followed {
         error instanceof Refused
           ? `The daemon refused a request of this tab: ${error.message}`
           : "The daemon did not answer. The tab shows what it loaded last, and asks again.";
-      cancelRetry?.();
-      cancelRetry = shell.clock.after(RETRY_MS, () => {
-        cancelRetry = null;
-        pacer.want(mark);
-      });
+      retry(mark);
     }
   });
+
+  /** Asks `mark` again after a pause. Where a pause runs, `mark` is asked at its end with what waits
+   * for it already, so no load that failed is forgotten for one that failed after it. */
+  function retry(mark: Mark): void {
+    again = join(again, mark);
+    cancelRetry ??= shell.clock.after(RETRY_MS, () => {
+      const asked = again;
+      cancelRetry = null;
+      again = none();
+      pacer.want(asked);
+    });
+  }
 
   const unsubscribe = shell.live.subscribe((mark) => pacer.want(mark));
   const unwatch = watch(

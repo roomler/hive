@@ -31,7 +31,7 @@ const of = (panel: PanelName): CockpitPart[] => props.parts.filter((part) => par
     </p>
     <p v-if="page.nothing" class="nothing">Nothing has run on this installation yet. A session of a harness with the hooks of Hive appears here as it starts.</p>
     <div v-else class="panels">
-      <NeedsYou :rows="page.needs" :more="page.more.needs" :parts="of('needs')" />
+      <NeedsYou :rows="page.needs" :more="page.more.needs" :unread="page.inboxUnread" :parts="of('needs')" />
       <Runs :runs="page.runs" :live="page.live" :quiet="page.quiet" :more="page.more" :parts="of('runs')" @open="(run) => emit('open', run)" />
       <Limits :accounts="page.limits" :parts="of('limits')" />
       <Spend :spend="page.spend" :parts="of('spend')" />
@@ -52,6 +52,18 @@ const of = (panel: PanelName): CockpitPart[] => props.parts.filter((part) => par
 .cockpit p > span + span, .cockpit li > span + span, .cockpit dd > span + span { margin-left: 0.75em; }
 .cockpit .empty, .cockpit .more { color: var(--muted); }
 .cockpit ol { padding-left: 1.5em; }
+.cockpit li.unnumbered { list-style: none; }
+.cockpit li .elsewhere { color: var(--muted); }
+.cockpit .said { container-type: inline-size; }
+.cockpit .said .words { max-width: 72ch; max-height: 16em; overflow: auto; border-left: 3px solid var(--line); padding-left: 0.5em; }
+.cockpit .said .words p { white-space: pre-wrap; tab-size: 4; overflow-wrap: anywhere; margin: 0; }
+.cockpit .said .box { min-width: 0; margin: 0.25em 0; }
+.cockpit .said .options { list-style: none; padding: 0; }
+.cockpit .said .options li { display: grid; grid-template-columns: minmax(3em, max-content) minmax(0, 1fr); gap: 0 0.5em; margin: 0.5em 0; }
+.cockpit .said .rest, .cockpit .said .cut { color: var(--alarm-text); margin: 0; }
+/* Where the words would have a narrow column beside their label, the label stands above them. */
+@container (max-width: 28em) { .cockpit .said .options li { grid-template-columns: minmax(0, 1fr); } }
+.cockpit .said .missing { color: var(--alarm-text); }
 .cockpit .alarm, .cockpit .needs .state, .cockpit .waiting .state, .cockpit dd.at .level { color: var(--alarm-text); font-weight: 600; }
 .cockpit dd.near .level { color: var(--warn-text); font-weight: 600; }
 .cockpit .run.needs .state { color: var(--alarm-text); font-weight: 600; }
@@ -61,8 +73,8 @@ const of = (panel: PanelName): CockpitPart[] => props.parts.filter((part) => par
 .cockpit th, .cockpit td { text-align: left; padding: 0.1em 0.75em 0.1em 0; white-space: nowrap; }
 .cockpit .spend th[scope="row"] { white-space: normal; }
 .cockpit td.parts { white-space: normal; min-width: 14em; }
-.cockpit .summary > span, .cockpit h3, .cockpit .who, .cockpit .name, .cockpit .spend th[scope="row"] { min-width: 0; overflow-wrap: anywhere; }
-.cockpit li > span:not(.who):not(.name), .cockpit dd > span, .cockpit .today > span { white-space: nowrap; }
+.cockpit .summary > span, .cockpit h3, .cockpit .who, .cockpit .name, .cockpit .note, .cockpit .spend th[scope="row"] { min-width: 0; overflow-wrap: anywhere; }
+.cockpit li > span:not(.who):not(.name):not(.note), .cockpit dd > span, .cockpit .today > span { white-space: nowrap; }
 .cockpit .branch { font-family: var(--mono); white-space: pre; color: var(--muted); }
 .cockpit tr[data-level] th { font-weight: 400; }
 .cockpit dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.25em 0.75em; margin: 0.25em 0; }

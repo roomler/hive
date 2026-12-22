@@ -33,6 +33,8 @@ import type {
   CostKey,
   CostSum,
   CostTable,
+  InboxItemView,
+  InboxItemViewPage,
   Installation,
   LimitView,
   NodeViewPage,
@@ -54,6 +56,7 @@ export const PARTS = {
   titles: { name: "the titles of the panels", rows: ".cockpit h2", cells: "" },
   empty: { name: "the sentences of the empty panels", rows: ".cockpit .panel .empty", cells: "" },
   needs: { name: "Needs you", rows: ".cockpit .needs li[data-id]", cells: ":scope > span", id: "data-id" },
+  said: { name: "the words of the items of Needs you", rows: ".cockpit .needs li[data-id] > .said", cells: ".label, .words > p, .missing" },
   runs: { name: "Runs", rows: ".cockpit .runs article[data-id]", cells: ":scope > h3, :scope > .figures > span", id: "data-id" },
   agents: { name: "the agents of Runs", rows: ".cockpit .runs tbody > tr[data-id]", cells: "td:not(.parts), th", id: "data-id" },
   limits: { name: "Limits", rows: ".cockpit .limits .account[data-id]", cells: "h3, p > span, dt, dd > span", id: "data-id" },
@@ -151,6 +154,7 @@ export async function cockpit(server: Server, asking: Asking): Promise<Expected>
   const nodes = await ask<NodeViewPage>(`/v1/nodes${query(asking, "")}`);
   const projects = await ask<ProjectViewPage>("/v1/projects");
   const needs = await ask<SessionViewPage>(`/v1/sessions${query(asking, "needs_you=true")}`);
+  const inbox = installation.serves.includes("inbox") ? await ask<InboxItemViewPage>(`/v1/inbox${query(asking, "")}`) : null;
   const live = await ask<RunViewPage>(`/v1/runs${query(asking, "ended=false")}`);
   const answered = Date.parse(nodes.at);
   const today = dayOf(answered, zone);
@@ -174,7 +178,7 @@ export async function cockpit(server: Server, asking: Asking): Promise<Expected>
   const byRole = await cost("role,day");
   // No narrowing, no live run, no run that ended today and no account: whether any run ever ended
   // decides whether nothing has run, and a page of one with no time says it.
-  const everAsked = asking.projects === null && live.items.length === 0 && ended.items.length === 0 && accounts.items.length === 0;
+  const everAsked = asking.projects === null && live.items.length === 0 && ended.items.length === 0 && accounts.items.length === 0 && (inbox?.items ?? []).length === 0;
   const everEnded = everAsked ? await ask<RunViewPage>(`/v1/runs${query(asking, "ended=true&limit=1")}`) : null;
   const nothing = everEnded !== null && everEnded.items.length === 0;
 
@@ -208,12 +212,40 @@ export async function cockpit(server: Server, asking: Asking): Promise<Expected>
       { table: PARTS.nothing, rows: nothing ? [{ id: null, cells: [NOTHING_SENTENCE] }] : [] },
     ];
     if (nothing) {
-      for (const table of [PARTS.titles, PARTS.empty, PARTS.needs, PARTS.runs, PARTS.limits, PARTS.spend, PARTS.cache]) shown.push({ table, rows: [] });
+      for (const table of [PARTS.titles, PARTS.empty, PARTS.needs, PARTS.said, PARTS.runs, PARTS.limits, PARTS.spend, PARTS.cache]) shown.push({ table, rows: [] });
       return { cursor: nodes.cursor, endedSince, everAsked, now, nothing, ended: [], shown };
     }
 
-    // Needs you, in the order of the API.
-    const needRows: Row[] = needs.items.map((session) => {
+    // Needs you: the items of the inbox in its order, then the sessions that wait and that no item
+    // names; the sessions alone, in the order of the API, where the inbox is not served.
+    const items = inbox?.items ?? [];
+    const itemRow = (item: InboxItemView): Row => {
+      const name = item.run != null && item.agent != null ? agentName(item.run, item.agent) : null;
+      const cells = [name ?? item.session ?? item.agent ?? "Hive"];
+      if (item.run != null && item.project != null) cells.push(runPath(item.run, item.project));
+      else if (item.project != null) cells.push(pathOf(item.project));
+      cells.push(`${item.kind.kind === "done" ? "done, awaiting you" : item.kind.kind} ${since(Date.parse(item.raised_at), now)}`);
+      if (item.cold_at != null) {
+        const left = countdown(now, Date.parse(item.cold_at));
+        cells.push(left === null ? "cache cold" : `cold in ${left}`);
+      }
+      if (item.blocked > 0) cells.push(`${item.blocked} blocked`);
+      return { id: item.item, cells };
+    };
+    /** The words of an item, each beside what Hive says of it, and what is missing by name. */
+    const saidRow = (item: InboxItemView): Row => {
+      const cells = [item.said?.question?.text ?? "what it asks is missing"];
+      for (const place of item.options.keys()) {
+        const option = item.said?.options[place];
+        cells.push(`${place + 1}.${item.recommended === place ? " recommended" : ""}`, option?.text?.text ?? "the words of this option are missing");
+        cells.push("then", option?.then?.text ?? "what the agent then does is missing");
+      }
+      if (item.said?.answer != null) cells.push("answered", item.said.answer.text);
+      return { id: null, cells };
+    };
+    const unnamed = needs.items.filter((session) => !items.some((item) => item.state === "open" && item.session === session.session.id));
+    const needRows: Row[] = items.map(itemRow);
+    for (const session of unnamed) {
       const cells = [
         agentName(session.run, session.session.agent) ?? session.session.id,
         runPath(session.run, session.project),
@@ -223,8 +255,9 @@ export async function cockpit(server: Server, asking: Asking): Promise<Expected>
         const left = warmFor(session);
         cells.push(left === null ? "cache cold" : `cold in ${left}`, `cold start ${money(session.cache.cold_start)}`);
       }
-      return { id: session.session.id, cells };
-    });
+      if (inbox !== null) cells.push("cannot be answered here");
+      needRows.push({ id: session.session.id, cells });
+    }
 
     // Runs: the live ones in the order of the API, then those that ended today.
     const runRows: Row[] = [];
@@ -409,6 +442,7 @@ export async function cockpit(server: Server, asking: Asking): Promise<Expected>
         rows: [`Needs you (${needRows.length})`, `Runs (${live.items.length} live)`, "Limits", "Spend", "Cache"].map((title) => ({ id: null, cells: [title] })),
       },
       { table: PARTS.needs, rows: needRows },
+      { table: PARTS.said, rows: items.map(saidRow) },
       { table: PARTS.runs, rows: runRows },
       { table: PARTS.agents, rows: agentRows },
       { table: PARTS.limits, rows: limitRows },

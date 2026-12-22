@@ -7,7 +7,7 @@ exports[`Runs with no run, where the API cut the list of the runs that ended tod
 
 exports[`a list that the API cut says so: the count says + and the foot says that there are more 1`] = `
 <h2 id="needs-title">Needs you (1+)</h2>
-<p class="more">More sessions need you than are shown here.</p></section>
+<p class="more">More needs you than is shown here.</p></section>
 <h2 id="runs-title">Runs (1+ live)</h2>
 <p class="more">More runs are live than are shown here.</p>
 <p class="more">More runs ended today than are shown here.</p></section>
@@ -19,7 +19,7 @@ exports[`a list that the API cut says so: the count says + and the foot says tha
 exports[`a part of another block stands beside each row of its panel and at its foot 1`] = `
 <section aria-labelledby="needs-title" class="panel needs">
 <h2 id="needs-title">Needs you (1)</h2>
-<li data-id="01b8eec3-8040-74d5-907d-13a4b93e5f9f"><span class="who">reviewer</span> <span class="name">shop-backend/export-214</span> <span class="alarm">waiting 12m</span><button type="button" data-part="actions">Answer 01b8eec3</button></li></ol>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></li></ol></div><button type="button" data-part="actions" item="01b8eef3-1bc0-70d5-85e9-7d3ce5fec033">Answer 01b8eec3</button></li></ol>
 <p data-part="launch">A part at the foot</p></section>
 <article data-id="01b8ee4e-5040-7ead-a39c-b96328600a86" class="run needs">
 <p class="figures"><span>shop-backend</span> <span>3h12m</span> <span>agent time 7h40m</span> <span>$18.39</span> <span>tasks 4/6</span> <span class="state">needs you</span></p>
@@ -45,7 +45,35 @@ exports[`an unknown cost, the windows of D16 and the caches of D19 read as they 
 <section aria-labelledby="needs-title" class="panel needs">
 <h2 id="needs-title">Needs you (1)</h2>
 <ol>
-<li data-id="01b8eec3-8040-74d5-907d-13a4b93e5f9f"><span class="who">reviewer</span> <span class="name">shop-backend/export-214</span> <span class="alarm">waiting 12m</span></li></ol></section>
+<li data-id="01b8eef3-1bc0-70d5-85e9-7d3ce5fec033" value="1" class=""><span class="who">reviewer</span> <span class="name">shop-backend/export-214</span> <span class="alarm">question 12m</span> <span class="note">1 blocked</span>
+<div class="said">
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: the question" tabindex="0">
+<p dir="auto">Which way shall the agent go?</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
+<ol class="options">
+<li>
+<p class="label">1.</p>
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: option 1" tabindex="0">
+<p dir="auto">Option 1</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
+<p class="label">then</p>
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: what follows option 1" tabindex="0">
+<p dir="auto">The agent takes option 1.</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></li>
+<li>
+<p class="label">2.</p>
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: option 2" tabindex="0">
+<p dir="auto">Option 2</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
+<p class="label">then</p>
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: what follows option 2" tabindex="0">
+<p dir="auto">The agent takes option 2.</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></li></ol></div></li></ol></section>
 <section aria-labelledby="runs-title" class="panel runs">
 <h2 id="runs-title">Runs (1 live)</h2>
 <article data-id="01b8ee4e-5040-7ead-a39c-b96328600a86" class="run needs">
@@ -340,7 +368,7 @@ exports[`cache after 14 events 1`] = `
 <section aria-labelledby="needs-title" class="panel needs">
 <h2 id="needs-title">Needs you (1)</h2>
 <ol>
-<li data-id="01b9061d-e500-7465-943b-49216a17f060"><span class="who">analyst</span> <span class="name">research/cache</span> <span class="alarm">idle for you 7m</span> <span>cache cold</span> <span>cold start $0.05</span></li></ol></section>
+<li data-id="01b9061d-e500-7465-943b-49216a17f060" class="unnumbered"><span class="who">analyst</span> <span class="name">research/cache</span> <span class="alarm">idle for you 7m</span> <span>cache cold</span> <span>cold start $0.05</span> <span class="elsewhere">cannot be answered here</span></li></ol></section>
 <section aria-labelledby="runs-title" class="panel runs">
 <h2 id="runs-title">Runs (1 live)</h2>
 <article data-id="01b9061d-e500-7c4d-a41f-1bcc1b2182d7" class="run needs">
@@ -386,7 +414,7 @@ exports[`cache after 14 events, narrowed to its project 1`] = `
 <section aria-labelledby="needs-title" class="panel needs">
 <h2 id="needs-title">Needs you (1)</h2>
 <ol>
-<li data-id="01b9061d-e500-7465-943b-49216a17f060"><span class="who">analyst</span> <span class="name">research/cache</span> <span class="alarm">idle for you 7m</span> <span>cache cold</span> <span>cold start $0.05</span></li></ol></section>
+<li data-id="01b9061d-e500-7465-943b-49216a17f060" class="unnumbered"><span class="who">analyst</span> <span class="name">research/cache</span> <span class="alarm">idle for you 7m</span> <span>cache cold</span> <span>cold start $0.05</span> <span class="elsewhere">cannot be answered here</span></li></ol></section>
 <section aria-labelledby="runs-title" class="panel runs">
 <h2 id="runs-title">Runs (1 live)</h2>
 <article data-id="01b9061d-e500-7c4d-a41f-1bcc1b2182d7" class="run needs">
@@ -612,7 +640,7 @@ exports[`cache after 20 events 1`] = `
 <section aria-labelledby="needs-title" class="panel needs">
 <h2 id="needs-title">Needs you (1)</h2>
 <ol>
-<li data-id="01b9061d-e500-7465-943b-49216a17f060"><span class="who">analyst</span> <span class="name">research/cache</span> <span class="alarm">idle for you &lt;1m</span> <span>cold in 5m</span> <span>cold start $0.05</span></li></ol></section>
+<li data-id="01b9061d-e500-7465-943b-49216a17f060" class="unnumbered"><span class="who">analyst</span> <span class="name">research/cache</span> <span class="alarm">idle for you &lt;1m</span> <span>cold in 5m</span> <span>cold start $0.05</span> <span class="elsewhere">cannot be answered here</span></li></ol></section>
 <section aria-labelledby="runs-title" class="panel runs">
 <h2 id="runs-title">Runs (1 live)</h2>
 <article data-id="01b9061d-e500-7c4d-a41f-1bcc1b2182d7" class="run needs">
@@ -658,7 +686,7 @@ exports[`cache after 20 events, narrowed to its project 1`] = `
 <section aria-labelledby="needs-title" class="panel needs">
 <h2 id="needs-title">Needs you (1)</h2>
 <ol>
-<li data-id="01b9061d-e500-7465-943b-49216a17f060"><span class="who">analyst</span> <span class="name">research/cache</span> <span class="alarm">idle for you &lt;1m</span> <span>cold in 5m</span> <span>cold start $0.05</span></li></ol></section>
+<li data-id="01b9061d-e500-7465-943b-49216a17f060" class="unnumbered"><span class="who">analyst</span> <span class="name">research/cache</span> <span class="alarm">idle for you &lt;1m</span> <span>cold in 5m</span> <span>cold start $0.05</span> <span class="elsewhere">cannot be answered here</span></li></ol></section>
 <section aria-labelledby="runs-title" class="panel runs">
 <h2 id="runs-title">Runs (1 live)</h2>
 <article data-id="01b9061d-e500-7c4d-a41f-1bcc1b2182d7" class="run needs">
@@ -1096,8 +1124,37 @@ exports[`ep-8-plan after 6 events 1`] = `
 <p class="summary"><span>laptop</span> <span>0 nodes online</span> <span>projects: all</span> <span class="time">Wed 9 Jan  15:09</span></p>
 <div class="panels">
 <section aria-labelledby="needs-title" class="panel needs">
-<h2 id="needs-title">Needs you (0)</h2>
-<p class="empty">Nothing needs you.</p></section>
+<h2 id="needs-title">Needs you (1)</h2>
+<ol>
+<li data-id="01b90730-8d80-7ad9-8c94-e22ec8479e4b" value="1" class=""><span class="who">Hive</span> <span class="name">media/ep-8</span> <span class="alarm">plan 9m</span>
+<div class="said">
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: the question" tabindex="0">
+<p dir="auto">Shall the plan start?</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
+<ol class="options">
+<li>
+<p class="label">1. recommended</p>
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: option 1" tabindex="0">
+<p dir="auto">Option 1</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
+<p class="label">then</p>
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: what follows option 1" tabindex="0">
+<p dir="auto">The agent takes option 1.</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></li>
+<li>
+<p class="label">2.</p>
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: option 2" tabindex="0">
+<p dir="auto">Option 2</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
+<p class="label">then</p>
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: what follows option 2" tabindex="0">
+<p dir="auto">The agent takes option 2.</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></li></ol></div></li></ol></section>
 <section aria-labelledby="runs-title" class="panel runs">
 <h2 id="runs-title">Runs (1 live)</h2>
 <article data-id="01b90730-8d80-7442-b394-edb5d62b5b5f" class="run running">
@@ -1135,8 +1192,37 @@ exports[`ep-8-plan after 6 events, narrowed to its project 1`] = `
 <p class="summary"><span>laptop</span> <span>0 nodes online</span> <span>projects: media</span> <span class="time">Wed 9 Jan  15:09</span></p>
 <div class="panels">
 <section aria-labelledby="needs-title" class="panel needs">
-<h2 id="needs-title">Needs you (0)</h2>
-<p class="empty">Nothing needs you.</p></section>
+<h2 id="needs-title">Needs you (1)</h2>
+<ol>
+<li data-id="01b90730-8d80-7ad9-8c94-e22ec8479e4b" value="1" class=""><span class="who">Hive</span> <span class="name">media/ep-8</span> <span class="alarm">plan 9m</span>
+<div class="said">
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: the question" tabindex="0">
+<p dir="auto">Shall the plan start?</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
+<ol class="options">
+<li>
+<p class="label">1. recommended</p>
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: option 1" tabindex="0">
+<p dir="auto">Option 1</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
+<p class="label">then</p>
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: what follows option 1" tabindex="0">
+<p dir="auto">The agent takes option 1.</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></li>
+<li>
+<p class="label">2.</p>
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: option 2" tabindex="0">
+<p dir="auto">Option 2</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
+<p class="label">then</p>
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: what follows option 2" tabindex="0">
+<p dir="auto">The agent takes option 2.</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></li></ol></div></li></ol></section>
 <section aria-labelledby="runs-title" class="panel runs">
 <h2 id="runs-title">Runs (1 live)</h2>
 <article data-id="01b90730-8d80-7442-b394-edb5d62b5b5f" class="run running">
@@ -1296,7 +1382,35 @@ exports[`export-214 after 4332 events 1`] = `
 <section aria-labelledby="needs-title" class="panel needs">
 <h2 id="needs-title">Needs you (1)</h2>
 <ol>
-<li data-id="01b8eec3-8040-74d5-907d-13a4b93e5f9f"><span class="who">reviewer</span> <span class="name">shop-backend/export-214</span> <span class="alarm">waiting 12m</span></li></ol></section>
+<li data-id="01b8eef3-1bc0-70d5-85e9-7d3ce5fec033" value="1" class=""><span class="who">reviewer</span> <span class="name">shop-backend/export-214</span> <span class="alarm">question 12m</span> <span class="note">1 blocked</span>
+<div class="said">
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: the question" tabindex="0">
+<p dir="auto">Which way shall the agent go?</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
+<ol class="options">
+<li>
+<p class="label">1.</p>
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: option 1" tabindex="0">
+<p dir="auto">Option 1</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
+<p class="label">then</p>
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: what follows option 1" tabindex="0">
+<p dir="auto">The agent takes option 1.</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></li>
+<li>
+<p class="label">2.</p>
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: option 2" tabindex="0">
+<p dir="auto">Option 2</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
+<p class="label">then</p>
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: what follows option 2" tabindex="0">
+<p dir="auto">The agent takes option 2.</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></li></ol></div></li></ol></section>
 <section aria-labelledby="runs-title" class="panel runs">
 <h2 id="runs-title">Runs (1 live)</h2>
 <article data-id="01b8ee4e-5040-7ead-a39c-b96328600a86" class="run needs">
@@ -1364,7 +1478,35 @@ exports[`export-214 after 4332 events, narrowed to its project 1`] = `
 <section aria-labelledby="needs-title" class="panel needs">
 <h2 id="needs-title">Needs you (1)</h2>
 <ol>
-<li data-id="01b8eec3-8040-74d5-907d-13a4b93e5f9f"><span class="who">reviewer</span> <span class="name">shop-backend/export-214</span> <span class="alarm">waiting 12m</span></li></ol></section>
+<li data-id="01b8eef3-1bc0-70d5-85e9-7d3ce5fec033" value="1" class=""><span class="who">reviewer</span> <span class="name">shop-backend/export-214</span> <span class="alarm">question 12m</span> <span class="note">1 blocked</span>
+<div class="said">
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: the question" tabindex="0">
+<p dir="auto">Which way shall the agent go?</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
+<ol class="options">
+<li>
+<p class="label">1.</p>
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: option 1" tabindex="0">
+<p dir="auto">Option 1</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
+<p class="label">then</p>
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: what follows option 1" tabindex="0">
+<p dir="auto">The agent takes option 1.</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></li>
+<li>
+<p class="label">2.</p>
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: option 2" tabindex="0">
+<p dir="auto">Option 2</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div>
+<p class="label">then</p>
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: what follows option 2" tabindex="0">
+<p dir="auto">The agent takes option 2.</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></li></ol></div></li></ol></section>
 <section aria-labelledby="runs-title" class="panel runs">
 <h2 id="runs-title">Runs (1 live)</h2>
 <article data-id="01b8ee4e-5040-7ead-a39c-b96328600a86" class="run needs">

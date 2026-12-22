@@ -15,9 +15,10 @@ export interface CockpitPart {
   name: string;
   /** The panel that it stands in. */
   panel: PanelName;
-  /** Beside each row, given the row's `id`; in Runs beside each agent that has a live session of its
-   * own, and beside no other agent, so that what a part does reaches no other agent's session; or
-   * once at the foot of the panel. A part beside an agent is given the `id` of that session, and the
+  /** Beside each row, given the row's `id`, and in Needs you the `id` of the session that waits and
+   * the `item` of the inbox, each `null` where the row has none; in Runs beside each agent that has
+   * a live session of its own, and beside no other agent, so that what a part does reaches no other
+   * agent's session; or once at the foot of the panel. A part beside an agent is given the `id` of that session, and the
    * `number` and the `name` of the agent as the page shows them, which its buttons say in their
    * accessible names (`Stop #3 lead-legend`). It stands for that session alone: where the agent goes
    * on in another one, the part is drawn afresh. */
