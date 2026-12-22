@@ -48,19 +48,16 @@
 //!
 //! A project that the person keeps in the home is known by its folder alone, and the folders are
 //! found by a walk. So a folder at or below `projects` of the home that could not be listed, or that
-//! lies too deep, is a project file that does not read, and the problem names the folder. The
-//! registry keeps nothing of a kept project whose folder it no longer finds, so that holds after the
-//! file had read as well. A file there that is no project file says nothing of any project.
+//! lies too deep, is a project file that does not read, and the problem names the folder. A file
+//! there that is no project file says nothing of any project.
+//!
+//! A file whose folder can no longer be listed holds by its last definition as well, in the home and
+//! in a checkout, and a project that no file declares is refused then with the name of the folder. A
+//! project file under a wrong name, as `Project.toml`, is one that does not read.
 //!
 //! A checkout whose file never read, of a project that another checkout declares, is not known to
 //! be of it. The files that read hold the work then. A project whose file is gone is one that no
 //! file declares: where every project file reads it has no limits.
-//!
-//! **What is not held yet.** The registry keeps nothing of a file whose folder it can no longer list,
-//! though the file had read. So where the `.hive` of one checkout cannot be listed any more, its file
-//! holds nothing, and the files of the other checkouts of its project hold the work alone, with no
-//! word of it. The same goes for a project that the person keeps in the home and that a repository
-//! declares as well.
 //!
 //! What is known holds all the same ([`Unread::line`]): the lists and the caps of the projects below
 //! the file that does not read, and the caps of those above it, since a cap crosses every seal. The
@@ -359,14 +356,19 @@ impl Projects<'_> {
     }
 
     /// The problems of the project file of a root that gives no definition: those of the file
-    /// itself, and those of a folder that holds it and could not be read. None where the file
-    /// reads, where it read once, and where there is none.
+    /// itself, under its name in any case, and those of a folder that holds it and could not be
+    /// read. None where the file reads, where it read once, and where there is none.
     fn unread_of(&self, root: &Root) -> Vec<Problem> {
         if self.reads(root) {
             return Vec::new();
         }
-        let file = root.folder().join(PROJECT_FILE);
-        self.problems(|at, _| file.starts_with(at))
+        let folder = root.folder();
+        let is_file = |at: &Path| {
+            let name = at.file_name().and_then(|name| name.to_str());
+            at.parent() == Some(&folder)
+                && name.is_some_and(|name| name.eq_ignore_ascii_case(PROJECT_FILE))
+        };
+        self.problems(|at, _| folder.starts_with(at) || is_file(at))
     }
 
     /// The problems of the project files that the person keeps in a home, and of the folders that
