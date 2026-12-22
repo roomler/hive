@@ -164,9 +164,9 @@ fn go_on(
     said(ran, waits.then_some(hold), home, errors)
 }
 
-/// Writes what is left to say once the cockpit was left: the failure that ended it, and each call that
-/// had no answer then, also where the terminal failed. In a console of its own, which goes with the process, it is held with `hold` until
-/// it is read.
+/// Writes what is left to say once the cockpit was left, also where the terminal failed: the failure that
+/// ended it, each call that had no answer then, and what the person had to see to and had not seen. In a
+/// console of its own, which goes with the process, it is held with `hold` until it is read.
 fn said(
     ran: Result<wires::Left, Failed>,
     hold: Option<fn(&mut dyn Write)>,
@@ -175,17 +175,27 @@ fn said(
 ) -> ExitCode {
     // The terminal is restored before a failure is written, so the sentence stands on the
     // terminal as it was found.
-    let (unanswered, failed) = match ran {
-        Ok(wires::Left { unanswered, ended }) => (unanswered, ended.err().map(Failed::Terminal)),
+    let (said, failed) = match ran {
+        Ok(wires::Left {
+            unanswered,
+            unseen,
+            ended,
+        }) => {
+            let calls = unanswered.iter().map(|what| format!("{what}: {LEFT}"));
+            (
+                calls.chain(unseen).collect(),
+                ended.err().map(Failed::Terminal),
+            )
+        }
         Err(failed) => (Vec::new(), Some(failed)),
     };
     if let Some(failed) = &failed {
         let _ = writeln!(errors, "hive tui: {}", sentence(failed, home));
     }
-    for what in &unanswered {
-        let _ = writeln!(errors, "hive tui: {what}: {LEFT}");
+    for said in &said {
+        let _ = writeln!(errors, "hive tui: {said}");
     }
-    if let Some(hold) = hold.filter(|_| failed.is_some() || !unanswered.is_empty()) {
+    if let Some(hold) = hold.filter(|_| failed.is_some() || !said.is_empty()) {
         hold(errors);
     }
     if failed.is_some() {
@@ -446,6 +456,7 @@ mod tests {
         let ends = |calls: &[&str], ended, hold: Option<fn(&mut dyn Write)>| {
             let left = wires::Left {
                 unanswered: calls.iter().map(|call| (*call).to_owned()).collect(),
+                unseen: Vec::new(),
                 ended,
             };
             let mut errors = Vec::new();
@@ -464,6 +475,26 @@ mod tests {
             format!("{line}held")
         );
         assert_eq!(said(&[], Some(hold)), "");
+        // So is what no key took away yet, after the calls with no answer.
+        let mut errors = Vec::new();
+        let left = wires::Left {
+            unanswered: vec!["stop of reviewer".to_owned()],
+            unseen: vec!["pause of tester: Refused. No.".to_owned()],
+            ended: Ok(()),
+        };
+        let _ = super::said(Ok(left), Some(hold), home.folder(), &mut errors);
+        assert_eq!(
+            String::from_utf8(errors).unwrap(),
+            format!("{line}hive tui: pause of tester: Refused. No.\nheld")
+        );
+        let mut errors = Vec::new();
+        let left = wires::Left {
+            unanswered: Vec::new(),
+            unseen: vec!["pause of tester: Refused. No.".to_owned()],
+            ended: Ok(()),
+        };
+        let _ = super::said(Ok(left), Some(hold), home.folder(), &mut errors);
+        assert!(errors.ends_with(b"held"));
         // Where the terminal failed, the call is said all the same.
         let failed = Err(io::Error::other("no output"));
         let (code, said) = ends(&["stop of reviewer"], failed, Some(hold));

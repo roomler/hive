@@ -58,8 +58,9 @@
 //!   about to answer. A call that the daemon may have read
 //!   and that got no answer is unknown, and never said to have failed or not to be sent
 //!   ([`UNKNOWN`]). A person who quits while a call has no answer is told so: the cockpit leaves
-//!   once the daemon took it, and a second quit leaves at once ([`LEAVING`]). It does not leave with
-//!   words that the person has to see to and has not seen.
+//!   once the daemon took it, and a second quit leaves at once ([`leaving`]). A quit shows words that
+//!   the person has to see to and has not seen, and stays with them. What a second one leaves unseen
+//!   is said on the terminal, as every call with no answer is ([`Cockpit::unseen`]).
 //! - **A question is read before it is answered.** A panel of an extension takes no key that was read
 //!   sooner than [`SETTLE_MS`] after the end of the frame that first showed its question, or that
 //!   followed the last key that it passed over, but the two that leave it. A key carries the time at
@@ -154,9 +155,21 @@ pub enum Input {
     Answered {
         /// What the call does, as the extension named it ([`Ask::what`]).
         what: String,
-        /// That the daemon took it, or why not.
-        answer: Result<(), Asked>,
+        /// That the daemon took it, or how it ended instead.
+        answer: Result<(), Undone>,
     },
+}
+
+/// How a call of an extension ended that the daemon is not known to have taken, each with why, in
+/// words that end without a stop.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Undone {
+    /// Nothing of it went to the daemon.
+    NotSent(String),
+    /// The daemon refused it, and did nothing of it.
+    Refused(String),
+    /// The daemon may have read it, and so may have taken it.
+    NotKnown(String),
 }
 
 /// The number of a connection of the stream, which the cockpit gives as it asks for it, one more
@@ -251,7 +264,8 @@ pub struct Outcome {
     pub said: String,
     /// Whether the person has to see to it: it was refused, or it is not known.
     pub bad: bool,
-    /// How many more ends of calls stand behind it, each of which a key brings up.
+    /// How many calls more have words behind it, each of which a key brings up: what became of them,
+    /// or that they have no answer yet.
     pub more: usize,
 }
 
@@ -455,7 +469,7 @@ impl Cockpit {
     fn answered(
         &mut self,
         what: String,
-        answer: &Result<(), Asked>,
+        answer: &Result<(), Undone>,
         now: Timestamp,
         effects: &mut Vec<Effect>,
     ) {
@@ -467,11 +481,8 @@ impl Cockpit {
             self.outcomes.remove(at);
         }
         if self.leaving && answer.is_ok() {
-            self.note = self
-                .unanswered
-                .first()
-                .map(|call| Outcome::of(call, LEAVING, true));
-            if self.note.is_none() && !self.unseen() {
+            self.note = self.waits_to_leave();
+            if self.note.is_none() && !self.has_unseen() {
                 effects.push(Effect::Quit);
                 return;
             }
@@ -483,9 +494,9 @@ impl Cockpit {
         }
         let said = match answer {
             Ok(()) => TAKEN.to_owned(),
-            Err(Asked::Refused { title, .. }) => format!("Refused. {title}"),
-            Err(Asked::Broken(why)) => format!("{UNKNOWN} {why}"),
-            Err(asked) => format!("Not sent: {}.", why(asked)),
+            Err(Undone::Refused(why)) => format!("Refused. {why}"),
+            Err(Undone::NotKnown(why)) => format!("{UNKNOWN} {why}"),
+            Err(Undone::NotSent(why)) => format!("Not sent: {why}."),
         };
         self.outcomes
             .push(Outcome::of(&what, &said, answer.is_err()));
@@ -497,8 +508,28 @@ impl Cockpit {
     }
 
     /// Whether some words of a call that the person has to see to wait for their turn.
-    fn unseen(&self) -> bool {
+    fn has_unseen(&self) -> bool {
         self.outcomes.iter().any(|outcome| outcome.bad)
+    }
+
+    /// The words that the person had to see to and that no key took away yet, each behind the name of its
+    /// call, in the order in which they came. Of a cockpit that was left they were not seen, and the
+    /// terminal says them.
+    pub fn unseen(&self) -> Vec<String> {
+        let bad = self.outcomes.iter().filter(|outcome| outcome.bad);
+        bad.map(|outcome| format!("{}: {}", outcome.what, outcome.said))
+            .collect()
+    }
+
+    /// What is said to a person who quits while calls have no answer: under the name of the first of
+    /// them, with how many more there are.
+    fn waits_to_leave(&self) -> Option<Outcome> {
+        let first = self.unanswered.first()?;
+        Some(Outcome::of(
+            first,
+            &leaving(self.unanswered.len() - 1),
+            true,
+        ))
     }
 
     /// The place of the words of a call that stand on the frame, where no note does.
@@ -511,10 +542,12 @@ impl Cockpit {
     fn says(&mut self, effects: &mut Vec<Effect>) {
         let first = self.first();
         let call = first.and_then(|at| self.outcomes.get(at));
-        let ends = |(at, outcome): &(usize, &Outcome)| {
-            !outcome.pends() && (self.note.is_some() || Some(*at) != first)
+        // The words of a person who waits to leave say themselves how many calls have no answer.
+        let behind = |(at, outcome): &(usize, &Outcome)| match &self.note {
+            Some(_) => !(self.leaving && outcome.pends()),
+            None => Some(*at) != first,
         };
-        let more = self.outcomes.iter().enumerate().filter(ends).count();
+        let more = self.outcomes.iter().enumerate().filter(behind).count();
         let outcome = (self.note.as_ref().or(call)).map(|outcome| Outcome {
             more,
             ..outcome.clone()
@@ -713,10 +746,9 @@ impl Cockpit {
             Step::Say(said) => {
                 self.note = Some(Outcome::of("", &said, false));
             }
-            Step::Quit if !leaving && (!self.unanswered.is_empty() || self.unseen()) => {
+            Step::Quit if !leaving && (!self.unanswered.is_empty() || self.has_unseen()) => {
                 self.leaving = true;
-                let call = self.unanswered.first();
-                self.note = call.map(|call| Outcome::of(call, LEAVING, true));
+                self.note = self.waits_to_leave();
                 // The view closed what was open, so what is said stands where that stood.
                 draw(effects);
             }
@@ -954,15 +986,26 @@ pub const WAITING: &str = "It waits to be sent.";
 /// What is said of a call that goes to the daemon, until it is answered.
 pub const GOING: &str = "It is on its way to the daemon. No answer came yet.";
 
-/// What is said to a person who quits while a call has no answer.
-pub const LEAVING: &str = "No answer came yet. Hive leaves once the daemon took it. The same key once more leaves now, and what became of it is then not known.";
+/// What is said to a person who quits while a call has no answer, and `more` calls have none either.
+pub fn leaving(more: usize) -> String {
+    let (calls, them) = match more {
+        0 => (String::new(), "it"),
+        1 => (" to this call and one more".to_owned(), "them"),
+        more => (format!(" to this call and {more} more"), "them"),
+    };
+    format!(
+        "No answer came yet{calls}. Hive leaves once the daemon took {them}. The same key once more leaves now, and what became of {them} is then not known."
+    )
+}
 
 /// What is said of a call that the daemon took.
 pub const TAKEN: &str = "The daemon took it.";
 
-/// The first words where a call got no answer that reads after the daemon may have read it: it may
-/// have taken it, so the cockpit never says that it failed or that it was not sent.
-pub const UNKNOWN: &str = "Not known, so look at it before you ask again: no answer came, and the daemon may have taken it all the same:";
+/// The first words where the daemon may have read a call and did not say that it took it: it may have
+/// taken it, so the cockpit never says that it failed or that it was not sent. What came instead of
+/// that word, if anything, follows them.
+pub const UNKNOWN: &str =
+    "Not known, so look at it before you ask again: the daemon may have taken it all the same:";
 
 /// What the head says where the API gave no answer: short, since it stands beside the page.
 pub fn why(asked: &Asked) -> String {
@@ -1329,13 +1372,18 @@ mod tests {
     fn answers(
         cockpit: &mut Cockpit,
         what: &str,
-        answer: Result<(), Asked>,
+        answer: Result<(), Undone>,
         at: Timestamp,
     ) -> Vec<Effect> {
         let what = what.to_owned();
         let effects = cockpit.on(Input::Answered { what, answer }, at);
         frame(cockpit, &effects, at, WHOLE);
         effects
+    }
+
+    /// Why a call was not sent.
+    fn unsent() -> Undone {
+        Undone::NotSent("no daemon runs in this home".to_owned())
     }
 
     /// Two calls, `stop of a` and `stop of b`, of which neither is answered yet.
@@ -1350,8 +1398,18 @@ mod tests {
     }
 
     #[test]
+    fn the_words_of_a_call_that_is_not_known_deny_no_answer_that_came() {
+        let mut cockpit = two_calls();
+        let failed = Undone::NotKnown("the daemon answered 503: No".to_owned());
+        answers(&mut cockpit, "stop of a", Err(failed), at(1_000));
+        let said = "Not known, so look at it before you ask again: the daemon may have taken it all \
+                    the same: the daemon answered 503: No";
+        assert_eq!(outcome(&cockpit), Some(("stop of a", said, true)));
+    }
+
+    #[test]
     fn an_answer_takes_the_words_of_another_call_from_the_screen_only_after_a_key() {
-        let broken = || Err(Asked::Broken("the connection broke".to_owned()));
+        let broken = || Err(Undone::NotKnown("the connection broke".to_owned()));
         let unknown = format!("{UNKNOWN} the connection broke");
         for bad_first in [true, false] {
             let mut cockpit = two_calls();
@@ -1405,11 +1463,30 @@ mod tests {
     }
 
     #[test]
+    fn the_calls_that_have_no_answer_yet_are_counted_and_a_quit_says_how_many_they_are() {
+        let more = |cockpit: &Cockpit| cockpit.shown(&[]).outcome.map(|outcome| outcome.more);
+        let mut cockpit = two_calls();
+        assert_eq!(outcome(&cockpit), Some(("stop of b", GOING, false)));
+        assert_eq!(more(&cockpit), Some(1), "the call before is open as well");
+        // Why a key did nothing stands before both.
+        cockpit.note = Some(Outcome::of("", "Choose a row first.", false));
+        cockpit.says(&mut Vec::new());
+        assert_eq!(more(&cockpit), Some(2));
+        let mut cockpit = two_calls();
+        typed(&mut cockpit, Key::Char('q'), at(1_000));
+        let said = leaving(1);
+        assert_eq!(outcome(&cockpit), Some(("stop of a", said.as_str(), true)));
+        assert!(said.contains("to this call and one more."), "{said}");
+        assert_eq!(more(&cockpit), Some(0), "the words count them");
+        assert!(leaving(2).contains("to this call and 2 more."));
+    }
+
+    #[test]
     fn an_answer_that_comes_while_a_question_is_open_waits_behind_it() {
         let mut cockpit = asking();
         cockpit.unanswered.push("stop of a".to_owned());
         typed(&mut cockpit, Key::Char('z'), at(0));
-        answers(&mut cockpit, "stop of a", Err(Asked::NoDaemon), at(900));
+        answers(&mut cockpit, "stop of a", Err(unsent()), at(900));
         assert_eq!(outcome(&cockpit), None, "nothing covers the question");
         // The key that answers the question takes no words away that were not on the screen.
         assert!(asks(&typed(&mut cockpit, Key::Enter, at(1_000))));
@@ -1421,14 +1498,17 @@ mod tests {
     fn a_quit_names_the_call_that_has_no_answer_and_leaves_no_words_unseen() {
         let mut cockpit = two_calls();
         typed(&mut cockpit, Key::Char('q'), at(1_000));
-        assert_eq!(outcome(&cockpit), Some(("stop of a", LEAVING, true)));
+        assert_eq!(
+            outcome(&cockpit),
+            Some(("stop of a", leaving(1).as_str(), true))
+        );
         assert_eq!(
             answers(&mut cockpit, "stop of a", Ok(()), at(1_100)),
             [Effect::Draw]
         );
         assert_eq!(
             outcome(&cockpit),
-            Some(("stop of b", LEAVING, true)),
+            Some(("stop of b", leaving(0).as_str(), true)),
             "and not of the one that was taken"
         );
         assert!(answers(&mut cockpit, "stop of b", Ok(()), at(1_200)).contains(&Effect::Quit));
@@ -1441,7 +1521,7 @@ mod tests {
         // Two calls that failed: the first quit takes away the one that stood, and shows the other.
         let mut cockpit = two_calls();
         for what in ["stop of a", "stop of b"] {
-            answers(&mut cockpit, what, Err(Asked::NoDaemon), at(1_000));
+            answers(&mut cockpit, what, Err(unsent()), at(1_000));
         }
         assert_eq!(
             typed(&mut cockpit, Key::Char('q'), at(2_000)),
@@ -1450,6 +1530,33 @@ mod tests {
         assert_eq!(outcome(&cockpit).map(|(what, ..)| what), Some("stop of b"));
         assert!(typed(&mut cockpit, Key::Char('q'), at(3_000)).contains(&Effect::Quit));
 
+        // Of three, the second quit leaves with the last one unseen, and the binary is told of it.
+        let mut cockpit = two_calls();
+        cockpit.unanswered.push("stop of c".to_owned());
+        let refused = || Err(Undone::Refused("No.".to_owned()));
+        for what in ["stop of a", "stop of b", "stop of c"] {
+            answers(&mut cockpit, what, refused(), at(1_000));
+        }
+        assert_eq!(cockpit.unseen().len(), 3);
+        typed(&mut cockpit, Key::Char('q'), at(2_000));
+        assert!(typed(&mut cockpit, Key::Char('q'), at(3_000)).contains(&Effect::Quit));
+        assert_eq!(cockpit.unseen(), ["stop of c: Refused. No."]);
+        // In a window too small for the page no frame showed any.
+        let mut cockpit = two_calls();
+        cockpit.on(
+            Input::Answered {
+                what: "stop of a".to_owned(),
+                answer: refused(),
+            },
+            at(1_000),
+        );
+        for ms in [2_000, 3_000] {
+            cockpit.drawn(at(ms), SMALL);
+            cockpit.on(Input::Key(Key::Char('q'), at(ms)), at(ms));
+        }
+        assert_eq!(cockpit.unseen(), ["stop of a: Refused. No."]);
+        assert_eq!(cockpit.unanswered(), ["stop of b"]);
+
         // A quit from a question says so in the place of the question.
         let mut cockpit = two_calls();
         typed(&mut cockpit, Key::Char('z'), at(1_000));
@@ -1457,14 +1564,17 @@ mod tests {
             typed(&mut cockpit, Key::Ctrl('c'), at(1_100)),
             [Effect::Draw]
         );
-        assert_eq!(outcome(&cockpit), Some(("stop of a", LEAVING, true)));
+        assert_eq!(
+            outcome(&cockpit),
+            Some(("stop of a", leaving(1).as_str(), true))
+        );
         assert!(typed(&mut cockpit, Key::Ctrl('c'), at(1_200)).contains(&Effect::Quit));
 
         // So do words that waited behind the question.
         let mut cockpit = asking();
         cockpit.unanswered.push("stop of a".to_owned());
         typed(&mut cockpit, Key::Char('z'), at(0));
-        answers(&mut cockpit, "stop of a", Err(Asked::NoDaemon), at(900));
+        answers(&mut cockpit, "stop of a", Err(unsent()), at(900));
         assert_eq!(
             typed(&mut cockpit, Key::Ctrl('c'), at(1_000)),
             [Effect::Draw]
@@ -1496,7 +1606,7 @@ mod tests {
         let mut cockpit = two_calls();
         let failed = Input::Answered {
             what: "stop of a".to_owned(),
-            answer: Err(Asked::NoDaemon),
+            answer: Err(unsent()),
         };
         cockpit.on(failed, at(1_000));
         cockpit.drawn(at(1_000), SMALL);
@@ -1775,7 +1885,7 @@ mod tests {
             typed(&mut cockpit, Key::Enter, at(1_000));
             let effects = typed(&mut cockpit, Key::Char('q'), at(1_100));
             assert_eq!(effects, [Effect::Draw], "it does not leave in silence");
-            assert_eq!(outcome(&cockpit), Some((what, LEAVING, true)));
+            assert_eq!(outcome(&cockpit), Some((what, leaving(0).as_str(), true)));
             cockpit
         };
         // The daemon took it: the cockpit leaves.
@@ -1784,10 +1894,7 @@ mod tests {
         assert!(cockpit.unanswered().is_empty());
         // The daemon did not: the person stays, and reads why.
         let mut cockpit = quits();
-        let refused = Asked::Refused {
-            status: 422,
-            title: "No.".to_owned(),
-        };
+        let refused = Undone::Refused("No.".to_owned());
         let effects = cockpit.on(answered(Err(refused)), at(1_200));
         assert_eq!(effects, [Effect::Draw]);
         cockpit.drawn(at(1_200), WHOLE);
@@ -1806,7 +1913,7 @@ mod tests {
         typed(&mut cockpit, Key::Char('v'), at(1_200));
         let effects = typed(&mut cockpit, Key::Char('q'), at(1_300));
         assert_eq!(effects, [Effect::Draw]);
-        assert_eq!(outcome(&cockpit), Some((what, LEAVING, true)));
+        assert_eq!(outcome(&cockpit), Some((what, leaving(0).as_str(), true)));
     }
 
     #[test]
@@ -1828,19 +1935,17 @@ mod tests {
     #[test]
     fn what_became_of_a_call_stands_until_the_next_key_whatever_loads_meanwhile() {
         let title = "The setting steer of the installation is off.";
-        let refused = || Asked::Refused {
-            status: 422,
-            title: title.to_owned(),
-        };
+        let refused = || Undone::Refused(title.to_owned());
+        let not_known = || Undone::NotKnown("the connection broke".to_owned());
         let broken = || Asked::Broken("the connection broke".to_owned());
         let unknown = format!("{UNKNOWN} the connection broke");
         let what = "pause of reviewer, 01b8eec3";
         for (answer, said, bad) in [
             (Ok(()), TAKEN.to_owned(), false),
             (Err(refused()), format!("Refused. {title}"), true),
-            (Err(broken()), unknown, true),
+            (Err(not_known()), unknown, true),
             (
-                Err(Asked::NoDaemon),
+                Err(unsent()),
                 "Not sent: no daemon runs in this home.".to_owned(),
                 true,
             ),

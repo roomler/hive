@@ -190,16 +190,11 @@ pub(crate) mod tests {
     fn under_80_columns_the_screen_asks_for_80() {
         for (width, height) in [(79, 40), (80, 19), (40, 10)] {
             let drawn = sample_text(width, height);
-            let mut lines = drawn.lines();
-            let first = lines.next().unwrap_or_default();
-            assert!(
-                first.starts_with("The cockpit needs 80 columns"),
-                "{width} by {height}: {first:?}"
+            let words: Vec<&str> = drawn.split_whitespace().collect();
+            let needs = format!(
+                "The cockpit needs 80 columns and 20 rows: this terminal has {width} and {height}."
             );
-            assert!(
-                lines.all(str::is_empty),
-                "{width} by {height} holds one line:\n{drawn}"
-            );
+            assert_eq!(words.join(" "), needs, "{width} by {height}");
             assert_eq!(drawn.lines().count(), usize::from(height));
         }
         let drawn = sample_text(80, 20);
