@@ -23,7 +23,7 @@ use proptest::strategy::ValueTree;
 use serde_json::Value;
 
 use crate::event::model_request::{Attempt, Status};
-use crate::event::{EventError, ReadEvent, Version};
+use crate::event::{ErrorSort, EventError, ReadEvent, Version};
 use crate::finding::{FindingError, ProposalDecision, ProposedChange};
 use crate::needs::{Answer, NeedsError, NeedsYouItem, NeedsYouItemFields, RaisedItem};
 use crate::placement::Placement;
@@ -92,18 +92,25 @@ fn variant(value: &impl core::fmt::Debug) -> String {
         .collect()
 }
 
-/// The variants reached so far, by the enum of each.
+/// The variants reached so far, by the enum of each, and the sort of each error of an event.
 #[derive(Default)]
-struct Reached(BTreeMap<&'static str, BTreeSet<String>>);
+struct Reached {
+    variants: BTreeMap<&'static str, BTreeSet<String>>,
+    sorts: BTreeMap<String, ErrorSort>,
+}
 
 impl Reached {
     fn add(&mut self, error: &'static str, value: &impl core::fmt::Debug) {
-        self.0.entry(error).or_default().insert(variant(value));
+        self.variants
+            .entry(error)
+            .or_default()
+            .insert(variant(value));
     }
 
     /// An error of an event, and the error of a record that it carries.
     fn event(&mut self, error: &EventError) {
         self.add("EventError", error);
+        self.sorts.insert(variant(error), error.sort());
         match error {
             EventError::Spine(inner) => self.spine(inner),
             EventError::Needs(inner) => self.needs(inner),
@@ -550,7 +557,7 @@ fn every_variant_of_every_error_is_returned_for_a_generated_draw() {
     for (error, file) in ERRORS {
         let variants = declared(error, file);
         assert!(!variants.is_empty(), "{file} declares variants of {error}");
-        let got = reached.0.remove(error).unwrap_or_default();
+        let got = reached.variants.remove(error).unwrap_or_default();
         for name in &variants {
             let excused = UNREACHABLE
                 .iter()
@@ -583,4 +590,55 @@ fn every_variant_of_every_error_is_returned_for_a_generated_draw() {
         }
     }
     assert!(breaches.is_empty(), "{breaches:#?}");
+}
+
+/// The errors of form are the ones listed here, and every other error is a rule across fields with
+/// a reason of its own. An error that moves to the other sort is a change of what the exported
+/// schema states, so it is made here as well.
+#[test]
+fn an_error_of_an_event_is_one_of_form_or_a_rule_across_fields_with_its_reason() {
+    let mut reached = Reached::default();
+    reach_events(&mut reached);
+    // No draw reaches it, as UNREACHABLE says.
+    reached.event(&EventError::NoUpcast("a.kind"));
+    let (_, file) = ERRORS[0];
+    let variants = declared("EventError", file);
+    let sort_of = |name: &String| {
+        *reached
+            .sorts
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} is returned for a generated draw"))
+    };
+    let form: Vec<&String> = variants
+        .iter()
+        .filter(|name| sort_of(name) == ErrorSort::Form)
+        .collect();
+    assert_eq!(
+        form,
+        [
+            "KindName",
+            "VersionZero",
+            "NoUpcast",
+            "Data",
+            "Envelope",
+            "UnknownKind",
+            "NotVersion",
+            "LaterVersion",
+            "NoParts",
+            "Attempt",
+            "Status",
+            "Scope",
+        ]
+    );
+    let mut reasons = BTreeMap::new();
+    for name in &variants {
+        if let ErrorSort::Across(reason) = sort_of(name) {
+            assert!(
+                reason.len() > 40,
+                "{name} has a reason in words: {reason:?}"
+            );
+            let before = reasons.insert(reason, name);
+            assert_eq!(before, None, "the reason of {name} is its own");
+        }
+    }
 }
