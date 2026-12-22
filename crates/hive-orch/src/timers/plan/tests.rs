@@ -310,6 +310,50 @@ fn a_wish_whose_due_changed_replaces_its_timer() {
     );
 }
 
+/// A wish that goes back to a due time at which its timer fired is not set again, and the timer
+/// of the due time that it had since is cancelled as `unwanted`.
+#[test]
+fn a_wish_back_at_a_due_time_that_fired_is_not_set_again() {
+    let mut book = Book::new();
+    set_in(&mut book, 1, "cache", session(1), MINUTE);
+    fired_in(&mut book, 1, MINUTE);
+    set_in(&mut book, 2, "cache", session(1), 6 * MINUTE);
+    let back = Wish {
+        place: session(1),
+        key: None,
+        due: at(MINUTE),
+    };
+    let wants = [(job("cache"), Want::These(vec![back]))];
+    let steps = look(&book, &wants, at_look(2 * MINUTE, 0));
+    assert_eq!(
+        steps,
+        [cancel(timer(2), &job("cache"), CancelWhy::Unwanted)]
+    );
+}
+
+/// Of two live timers at the place of a wish, as while the firing of the first is in flight and
+/// its wish changed, the wish keeps the one of its own due time, whichever is due first, and sets
+/// none: look after look the same timer stands.
+#[test]
+fn a_wish_keeps_the_timer_of_its_due_time_beside_one_in_flight() {
+    let mut book = Book::new();
+    set_in(&mut book, 1, "cache", session(1), MINUTE);
+    set_in(&mut book, 2, "cache", session(1), 6 * MINUTE);
+    for (due, other) in [(6 * MINUTE, 1), (MINUTE, 2)] {
+        let wish = Wish {
+            place: session(1),
+            key: None,
+            due: at(due),
+        };
+        let wants = [(job("cache"), Want::These(vec![wish]))];
+        let steps = look(&book, &wants, at_look(0, 0));
+        assert_eq!(
+            steps,
+            [cancel(timer(other), &job("cache"), CancelWhy::Unwanted)]
+        );
+    }
+}
+
 /// A timer still to come that no longer keeps its rule, as after the clock was moved back, is
 /// replaced by one at the next time of the rule from now; a due one fires and is not replaced.
 #[test]

@@ -1,8 +1,11 @@
 //! The tests of the simulated clock: the scheduler driven in turns of a test's daemon
 //! ([`super::port::turn`]) over a store in memory, with the time given to each turn, so that a
 //! clock moved back or forward, a restart, an append that fails, a change of summer time or of
-//! the zone, and a whole year, run in a moment and on every system alike.
+//! the zone, and a whole year, run in a moment and on every system alike. A turn may hold the asks
+//! outside of its firings unanswered until the next turn, as the daemon answers them on tasks of
+//! their own, so that a look runs while their timers are in flight.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use hive_core::clock::{Draw, SeededEntropy, SimulatedClock};
@@ -13,9 +16,10 @@ use hive_store::contract::{Appended, MemoryStore, Store as _, StoreError, StoreI
 use hive_store::log::follow::Followers;
 use hive_testkit::runner::process::Deadline;
 use proptest::prelude::*;
+use proptest::test_runner::{TestCaseError, TestRunner};
 
 use super::book::Book;
-use super::drive::{Answer, Done, Driver, Run, Runner};
+use super::drive::{Answer, Ask, Done, Driver, Outside, Run, Runner, Stopped};
 use super::plan::{self, Firing, Want, Wish};
 use super::port::{Over, Port, Sources, turn};
 use super::record::{JobName, Place, TimerId, TimerKey, TimerOutcome};
@@ -85,6 +89,58 @@ impl Runner for Fixed {
     }
 }
 
+/// The jobs of the property: `every` each minute, done at once, and `these` with a wish at each
+/// session of `wished`, due at its time, which asks outside the process at each firing.
+#[derive(Default)]
+struct Asking {
+    wished: BTreeMap<u8, Timestamp>,
+    /// The timers whose asks were answered in the turn.
+    answered: Vec<TimerId>,
+}
+
+impl Runner for Asking {
+    fn wants(&self, _: &Book, _: &Followers, _: Timestamp) -> Vec<(JobName, Want)> {
+        let wishes = self
+            .wished
+            .iter()
+            .map(|(n, due)| Wish {
+                place: session(*n),
+                key: None,
+                due: *due,
+            })
+            .collect();
+        vec![
+            (job("every"), Want::Again(every(1))),
+            (job("these"), Want::These(wishes)),
+        ]
+    }
+
+    fn run(&mut self, firing: &Firing, _: &Followers, _: Timestamp) -> Run {
+        if firing.job == job("these") {
+            assert!(
+                self.wished
+                    .iter()
+                    .any(|(n, due)| session(*n) == firing.place && *due == firing.due),
+                "a timer fires that no wish stands for: {firing:?}, the wishes {:?}",
+                self.wished
+            );
+            return Run::Outside(Ask::Limits);
+        }
+        Run::Done(Done {
+            outcome: TimerOutcome::Ran,
+            texts: Vec::new(),
+        })
+    }
+
+    fn finish(&mut self, firing: &Firing, answer: Answer, _: &Followers, _: Timestamp) -> Done {
+        self.answered.push(firing.timer);
+        Done {
+            outcome: answer.outcome(),
+            texts: Vec::new(),
+        }
+    }
+}
+
 /// How the next append fails.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Fail {
@@ -132,6 +188,10 @@ struct Daemon {
     /// Every how many turns the index of the live timers is checked against every timer that
     /// the book knows, which a test of many turns makes rarer, or never, to keep within its time.
     check_every: u64,
+    /// Whether the next turn holds the asks outside of its firings unanswered.
+    holding: bool,
+    /// The firings whose asks outside a turn held, answered at the next turn after its look.
+    held: Vec<Outside>,
 }
 
 impl Daemon {
@@ -150,11 +210,15 @@ impl Daemon {
             entropy: SeededEntropy::new(1),
             turns: 0,
             check_every: 1,
+            holding: false,
+            held: Vec::new(),
         }
     }
 
     /// Opens again at the time it stands at: a new driver over a book read again from the store.
     fn restart(&mut self) {
+        // The asks of the process that ended are lost with it, their firings unwritten.
+        self.held.clear();
         self.starts += 1;
         self.entropy = SeededEntropy::new(self.starts);
         self.book = Book::bounded();
@@ -186,22 +250,28 @@ impl Daemon {
         );
     }
 
-    /// One turn at the time it stands at; a driver that stops opens again, as the daemon does.
-    fn turn(&mut self, jobs: &mut Fixed) {
+    /// One turn at the time it stands at; a driver that stops opens again, as the daemon does. A
+    /// turn that holds no ask and has none held is the turn of the port.
+    fn turn(&mut self, jobs: &mut dyn Runner) {
         let clock = SimulatedClock::new(self.now);
-        let sources = Sources {
-            clock: &clock,
-            entropy: &self.entropy,
-            answer: &|_| Answer::Done(1),
+        let turned = if self.holding || !self.held.is_empty() {
+            self.turn_holding(jobs, &clock)
+        } else {
+            let sources = Sources {
+                clock: &clock,
+                entropy: &self.entropy,
+                answer: &|_| Answer::Done(1),
+            };
+            turn(
+                &mut self.driver,
+                &mut self.port,
+                &mut self.book,
+                jobs,
+                self.now,
+                &sources,
+            )
         };
-        let turned = turn(
-            &mut self.driver,
-            &mut self.port,
-            &mut self.book,
-            jobs,
-            self.now,
-            &sources,
-        );
+        self.holding = false;
         if turned.is_err() {
             self.restart();
         }
@@ -211,6 +281,47 @@ impl Daemon {
         }
     }
 
+    /// One turn whose look runs while the firings that the turn before held are in flight: the
+    /// batches of the look, then the answers of the held asks, then those of the asks of the look,
+    /// or none of them where this turn holds its asks, and the book caught up. The look asks for no
+    /// firing whose ask is held: the store would keep one of the two answers, since a firing has
+    /// one id, but the work outside would be done twice.
+    fn turn_holding(
+        &mut self,
+        jobs: &mut dyn Runner,
+        clock: &SimulatedClock,
+    ) -> Result<(), Stopped> {
+        let seen = Followers::new();
+        let looked = self
+            .driver
+            .look(&self.book, &seen, jobs, self.now, (clock, &self.entropy))?;
+        for outside in &looked.outside {
+            assert!(
+                self.held
+                    .iter()
+                    .all(|held| held.firing.timer != outside.firing.timer),
+                "the timer {} is asked for again while its ask is in flight",
+                outside.firing.timer
+            );
+        }
+        for pending in looked.batches {
+            self.driver.written(self.port.append(pending.batch.texts))?;
+        }
+        let mut answered = std::mem::take(&mut self.held);
+        if self.holding {
+            self.held = looked.outside;
+        } else {
+            answered.extend(looked.outside);
+        }
+        for outside in answered {
+            let pending = self
+                .driver
+                .finish(outside, Answer::Done(1), &seen, jobs, self.now)?;
+            self.driver.written(self.port.append(pending.batch.texts))?;
+        }
+        self.port.catch_up(&mut self.book).map_err(Stopped::Store)
+    }
+
     /// Moves the time by `millis`, forward or back.
     fn moved(&mut self, millis: i64) {
         self.now = Timestamp::from_unix_millis(self.now.unix_millis() + millis)
@@ -218,7 +329,7 @@ impl Daemon {
     }
 
     /// Turns every `step` milliseconds until `until`.
-    fn run_until(&mut self, jobs: &mut Fixed, until: Timestamp, step: i64) {
+    fn run_until(&mut self, jobs: &mut dyn Runner, until: Timestamp, step: i64) {
         while self.now <= until {
             self.turn(jobs);
             self.moved(step);
@@ -278,6 +389,12 @@ enum Op {
     Restart,
     /// The next append fails, before or after its commit.
     Fails(Fail),
+    /// The next turn holds the asks outside of its firings unanswered until the turn after it.
+    Holds,
+    /// The job `these` wishes a timer at the session `n` that is due at once, the turn that fires
+    /// it holds its ask, and before the next look the wish is dropped, or changed to be due at a
+    /// minute after the start where one is given.
+    Flight(u8, Option<i64>),
 }
 
 /// The operations of the property.
@@ -290,69 +407,162 @@ fn op() -> impl Strategy<Value = Op> {
         Just(Op::Restart),
         Just(Op::Fails(Fail::Before)),
         Just(Op::Fails(Fail::After)),
+        Just(Op::Holds),
+        (0..4_u8, proptest::option::of(1..120_i64)).prop_map(|(n, due)| Op::Flight(n, due)),
     ]
 }
 
-/// The jobs of the property: `every` each minute, and `these` with the wishes it holds.
-fn jobs_of(wished: &BTreeMap<u8, i64>) -> Fixed {
-    let wishes = wished
-        .iter()
-        .map(|(n, due)| Wish {
-            place: session(*n),
-            key: None,
-            due: at(due * MINUTE),
-        })
-        .collect();
-    Fixed(vec![
-        (job("every"), Want::Again(every(1))),
-        (job("these"), Want::These(wishes)),
-    ])
+/// One case of the property: a daemon and its jobs, and what came of their asks.
+struct Case {
+    daemon: Daemon,
+    jobs: Asking,
+    /// The timers whose asks were answered in a turn that the store took whole.
+    answered: Vec<TimerId>,
+    /// The looks that ran while a firing was in flight whose wish was dropped, and those whose wish
+    /// was changed to another due time, one for each such firing.
+    dropped: u32,
+    changed: u32,
 }
 
-proptest! {
-    #![proptest_config(config())]
-
-    /// Whatever sets, cancels, restarts, clock jumps and failed appends come, no timer ends
-    /// twice, no wish fires twice for one due time at one place, and once the time has passed
-    /// every due time, every wish that stands has fired once and nothing due is left live.
-    #[test]
-    fn every_live_timer_fires_once_whatever_sets_cancels_restarts_and_jumps_come(
-        ops in proptest::collection::vec(op(), 1..40),
-    ) {
-        let mut daemon = Daemon::at(at(0));
-        let mut wished = BTreeMap::new();
-        for op in ops {
-            match op {
-                Op::Want(n, due) => {
-                    wished.insert(n, due);
-                }
-                Op::Drop(n) => {
-                    wished.remove(&n);
-                }
-                Op::Advance(seconds) => daemon.moved(seconds * 1_000),
-                Op::Jump(minutes) => daemon.moved(minutes * MINUTE),
-                Op::Restart => daemon.restart(),
-                Op::Fails(fail) => daemon.port.fail = Some(fail),
-            }
-            daemon.turn(&mut jobs_of(&wished));
-        }
-        let last = daemon.now.max(at(120 * MINUTE));
-        let until = Timestamp::from_unix_millis(last.unix_millis() + 3 * MINUTE).expect("an instant");
-        daemon.run_until(&mut jobs_of(&wished), until, 30_000);
-        // The last turn is at the time the daemon stands at.
-        daemon.turn(&mut jobs_of(&wished));
-
-        prop_assert_eq!(daemon.book.twice(), 0);
-        for n in 0..4 {
-            let dues = daemon.fired("these", Some(session(n)));
-            prop_assert!(once_each(&dues), "the session {} fired {:?}", n, dues);
-            if let Some(due) = wished.get(&n) {
-                prop_assert!(dues.contains(&at(due * MINUTE)), "the wish of {} at {} fired {:?}", n, due, dues);
+impl Case {
+    /// One turn of the daemon.
+    fn turn(&mut self) {
+        for held in &self.daemon.held {
+            let wish = self
+                .jobs
+                .wished
+                .iter()
+                .find(|(n, _)| session(**n) == held.firing.place);
+            match wish {
+                None => self.dropped += 1,
+                Some((_, due)) if *due != held.firing.due => self.changed += 1,
+                Some(_) => {}
             }
         }
-        let now = daemon.now;
-        prop_assert!(daemon.book.live().iter().all(|(_, entry)| entry.due > now));
+        let starts = self.daemon.starts;
+        self.daemon.turn(&mut self.jobs);
+        let answered = std::mem::take(&mut self.jobs.answered);
+        // An append that failed opens the daemon again, and the firing it held may be lost.
+        if self.daemon.starts == starts {
+            self.answered.extend(answered);
+        }
     }
+
+    /// What happens, then a turn: of a flight, its three.
+    fn play(&mut self, op: &Op) {
+        let minute = |due: i64| at(due * MINUTE);
+        match *op {
+            Op::Want(n, due) => {
+                self.jobs.wished.insert(n, minute(due));
+            }
+            Op::Drop(n) => {
+                self.jobs.wished.remove(&n);
+            }
+            Op::Advance(seconds) => self.daemon.moved(seconds * 1_000),
+            Op::Jump(minutes) => self.daemon.moved(minutes * MINUTE),
+            Op::Restart => self.daemon.restart(),
+            Op::Fails(fail) => self.daemon.port.fail = Some(fail),
+            Op::Holds => self.daemon.holding = true,
+            Op::Flight(n, then) => {
+                self.jobs.wished.insert(n, self.daemon.now);
+                self.turn();
+                self.daemon.holding = true;
+                self.turn();
+                match then {
+                    Some(due) => self.jobs.wished.insert(n, minute(due)),
+                    None => self.jobs.wished.remove(&n),
+                };
+            }
+        }
+        self.turn();
+    }
+
+    /// Plays the operations, then the time past every due time, and holds what the store has.
+    fn holds(&mut self, ops: &[Op]) -> Result<(), TestCaseError> {
+        for op in ops {
+            self.play(op);
+        }
+        let last = self.daemon.now.max(at(120 * MINUTE));
+        let until =
+            Timestamp::from_unix_millis(last.unix_millis() + 3 * MINUTE).expect("an instant");
+        while self.daemon.now <= until {
+            self.turn();
+            self.daemon.moved(30_000);
+        }
+        // The last turn is at the time the daemon stands at.
+        self.turn();
+
+        prop_assert_eq!(self.daemon.book.twice(), 0);
+        let whole = self.daemon.whole();
+        for timer in &self.answered {
+            prop_assert!(
+                whole.end(*timer).is_some_and(|end| end.fired.is_some()),
+                "the ask of the timer {} was answered, and the store holds no firing of it",
+                timer
+            );
+        }
+        for n in 0..4 {
+            let dues = self.daemon.fired("these", Some(session(n)));
+            prop_assert!(once_each(&dues), "the session {} fired {:?}", n, dues);
+            if let Some(due) = self.jobs.wished.get(&n) {
+                prop_assert!(
+                    dues.contains(due),
+                    "the wish of {} at {} fired {:?}",
+                    n,
+                    due,
+                    dues
+                );
+            }
+        }
+        let now = self.daemon.now;
+        prop_assert!(
+            self.daemon
+                .book
+                .live()
+                .iter()
+                .all(|(_, entry)| entry.due > now)
+        );
+        Ok(())
+    }
+}
+
+/// Whatever sets, cancels, restarts, clock jumps, failed appends and asks answered a turn late
+/// come: no timer ends twice, none is asked for again while its ask is in flight, and each whose
+/// ask was answered has its firing in the store, also where its wish was dropped or changed while
+/// the ask was in flight. No timer fires at a look at which no wish stands for it, no wish fires
+/// twice for one due time at one place, and once the time has passed every due time, every wish
+/// that stands has fired once and nothing due is left live.
+///
+/// The cases reach a wish dropped in flight, and one changed in flight, at least as often as half
+/// their number.
+#[test]
+fn every_live_timer_fires_once_whatever_sets_cancels_restarts_and_jumps_come() {
+    let config = config();
+    let cases = config.cases;
+    let dropped = Cell::new(0);
+    let changed = Cell::new(0);
+    let ops = proptest::collection::vec(op(), 1..40);
+    let result = TestRunner::new(config).run(&ops, |ops| {
+        let mut case = Case {
+            daemon: Daemon::at(at(0)),
+            jobs: Asking::default(),
+            answered: Vec::new(),
+            dropped: 0,
+            changed: 0,
+        };
+        let held = case.holds(&ops);
+        dropped.set(dropped.get() + case.dropped);
+        changed.set(changed.get() + case.changed);
+        held
+    });
+    if let Err(failure) = result {
+        panic!("{failure}");
+    }
+    let (dropped, changed) = (dropped.get(), changed.get());
+    assert!(
+        dropped >= cases / 2 && changed >= cases / 2,
+        "over {cases} cases a look met {dropped} firings in flight whose wish was dropped and {changed} whose wish was changed"
+    );
 }
 
 /// A clock moved back fires no timer twice and no due time twice after the move, and the job

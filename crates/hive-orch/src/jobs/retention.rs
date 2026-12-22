@@ -13,10 +13,10 @@
 //! [`Turns::rows`] gives one row of the family [`FAMILY`] for each ended turn of it, at the place
 //! of its end, and the projection forgets the group's turns. The job then reads the turns that
 //! memory holds and pages the rows of the folded turns oldest first, with the place of the last
-//! row read as the cursor of the next page ([`Folded`]), until it holds a slice, a row ends
-//! within the kept days, or the rows run out. Where memory holds a turn again, as when its group
-//! came back and its rows stay until the daemon removes them, memory decides and the row is
-//! passed over. So the turns that the job takes are the same whether their groups folded or not.
+//! row read as the cursor of the next page ([`FoldedTurns`]), until it holds a slice, a row
+//! ends within the kept days, or the rows run out. Where memory holds a turn again, as when its
+//! group came back and its rows stay until the daemon removes them, memory decides and the row
+//! is passed over. So the turns that the job takes are the same whether their groups folded or not.
 //!
 //! The kind of the summary comes with this policy, as a contract change in the name of B03, and
 //! the projections that count steps read it in their own blocks' names before the job may run;
@@ -70,7 +70,7 @@ pub const FAMILY: &str = "retention.turn";
 
 /// Where the job reads the rows of the folded turns ([`FAMILY`]): the oldest end first, and of
 /// two that ended at once the lesser id first, after a place where one is given, at most `limit`.
-pub trait Folded: Send {
+pub trait FoldedTurns: Send {
     /// A page of the rows of the folded turns.
     fn turns(&self, after: Option<Place>, limit: NonZeroUsize) -> Result<Vec<Row>, StoreError>;
 }
@@ -89,7 +89,7 @@ impl<R> Rows<R> {
     }
 }
 
-impl<R: FoldedRead + Send> Folded for Rows<R> {
+impl<R: FoldedRead + Send> FoldedTurns for Rows<R> {
     fn turns(&self, after: Option<Place>, limit: NonZeroUsize) -> Result<Vec<Row>, StoreError> {
         self.read.page(
             &self.mark,
@@ -106,7 +106,7 @@ impl<R: FoldedRead + Send> Folded for Rows<R> {
 pub struct Retention {
     at: Daily,
     keep: Duration,
-    folded: Option<Box<dyn Folded>>,
+    folded: Option<Box<dyn FoldedTurns>>,
 }
 
 impl core::fmt::Debug for Retention {
@@ -139,7 +139,7 @@ impl Retention {
 
     /// The job that reads the rows of the folded turns too.
     #[must_use]
-    pub fn reading(mut self, folded: Box<dyn Folded>) -> Self {
+    pub fn reading(mut self, folded: Box<dyn FoldedTurns>) -> Self {
         self.folded = Some(folded);
         self
     }
@@ -166,7 +166,7 @@ impl Retention {
 /// memory does not hold, the oldest first, at most [`SLICE`]: page by page, each after the place
 /// of the last row of the one before, until a row ends within the kept days or a page is short.
 fn folded_past(
-    folded: &dyn Folded,
+    folded: &dyn FoldedTurns,
     turns: &Turns,
     now: Timestamp,
     kept: Duration,

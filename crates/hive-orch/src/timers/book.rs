@@ -103,8 +103,8 @@ pub struct Book {
     /// The timers that stand at each run and session, by the place of their set and of their end:
     /// what folds with a group.
     placed: BTreeMap<Key, BTreeSet<TimerId>>,
-    /// Of each job, the timers of no place that a bounded book keeps once they ended: that whose end
-    /// came last and that of its latest firing.
+    /// Of each job, the timers of no place that a bounded book keeps once they ended: that whose
+    /// end came last and that of its latest firing.
     kept: BTreeMap<JobName, Kept>,
     /// Whether it lets the ended timers of no place go ([`Book::bounded`]).
     bounded: bool,
