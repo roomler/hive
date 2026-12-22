@@ -6,6 +6,7 @@
 pub mod adapter;
 pub mod background;
 pub mod carry;
+pub mod conversation;
 pub mod hooks;
 pub mod launch;
 pub mod render;

@@ -50,7 +50,9 @@ export function acceptAfter(plan, b, name) {
 
 export function load() {
   const owners = readOwners();
-  const source = [...foundations, ...see, ...steer, ...launch, ...spread, ...know];
+  // A block that joins the plan later takes the next free number and stands in the file of its phase, so
+  // the blocks are put into the order of their ids here.
+  const source = [...foundations, ...see, ...steer, ...launch, ...spread, ...know].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   const blocks = source.map((b) => ({
     after: [], labels: [], out: [], constraints: [], needs: [], platforms: [], open: [], refs: [], tests: [], ...b, owns: ownsOf(owners, b.id),
   }));

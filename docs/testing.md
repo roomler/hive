@@ -67,11 +67,11 @@ How many of each the blocks of the plan name. Each stands for a suite, not for a
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | **0 · Foundations** | 4 | 2 | 3 | 2 |  |  |  | 3 | 1 |  | 1 |  |  |  | 16 |
 | **1 · See** | 2 | 7 | 9 | 2 | 4 | 3 | 2 | 16 | 9 | 3 | 2 | 2 | 2 | 2 | 65 |
-| **2 · Steer** |  | 10 | 11 | 1 | 1 | 1 | 1 | 12 | 9 | 1 | 2 |  |  | 3 | 52 |
+| **2 · Steer** |  | 11 | 12 | 1 | 1 | 2 | 2 | 13 | 10 | 1 | 2 |  |  | 3 | 58 |
 | **3 · Launch** | 1 | 6 | 6 | 1 | 2 | 1 | 1 | 9 | 10 | 1 | 1 |  |  | 1 | 40 |
 | **4 · Spread** |  | 3 | 4 | 2 | 1 | 1 | 1 | 8 | 5 | 6 | 3 |  |  |  | 34 |
 | **5 · Know** |  | 4 | 4 |  |  | 1 | 1 | 4 | 4 | 1 | 1 |  |  | 1 | 21 |
-| **All** | **7** | **32** | **37** | **8** | **8** | **7** | **6** | **52** | **38** | **12** | **10** | **2** | **2** | **7** | **228** |
+| **All** | **7** | **33** | **38** | **8** | **8** | **8** | **7** | **53** | **39** | **12** | **10** | **2** | **2** | **7** | **234** |
 <!-- /generated:tests -->
 
 ## The test kit
@@ -207,6 +207,7 @@ An **end-to-end** test uses the binary as it is shipped. It is installed or star
 | 5 | [B65](https://github.com/roomler/hive/issues/65) · Memory: bounded, frozen, proposed and accepted | Propose, accept, and a fresh session that has the entry. |
 | 5 | [B66](https://github.com/roomler/hive/issues/66) · Brokered connections and the tool gateway | A scenario agent queries a fake database through a brokered connection, followed by the search for the planted values across everything Hive wrote. |
 | 5 | [B67](https://github.com/roomler/hive/issues/67) · Knowledge tab and the secrets view | Browser flows on a seeded daemon, and the no-value search over every route and page. |
+| 2 | B69 · The conversation of a session, read live | A session of the fake harness followed in the browser and on the command line. |
 <!-- /generated:endToEnd -->
 
 ## The three systems
@@ -259,6 +260,7 @@ What differs per system, by block:
 | [B53](https://github.com/roomler/hive/issues/53) · Node agent: dial out, queue, forward | Windows: a corporate proxy with its own certificate authority is in the system's trust store, not in a bundled one. A locked-down laptop may allow outbound connections only through that proxy.<br/>macOS: a node that sleeps closes its connection. Reconnection is the normal path.<br/>Linux: a node in a cluster has no session and no home directory to speak of. The data directory is given explicitly.<br/>WSL: a Windows machine with WSL is two nodes. |
 | [B56](https://github.com/roomler/hive/issues/56) · Generic ACP adapter (hive-acp) | Agents are started as child processes with pipes. On Windows some of them are scripts behind a launcher, and the adapter starts the launcher the vendor documents. |
 | [B60](https://github.com/roomler/hive/issues/60) · Packages, service modes, signing and self-update | Windows: the installer for one user must not ask for elevation. A service runs as the system account and has no profile of the person.<br/>macOS: notarisation takes minutes and can fail for reasons outside the build. A LaunchDaemon has no access to the person's keychain.<br/>Linux: a system unit and a user unit differ in where the data lives. Lingering is needed for a user unit to outlive a logout. |
+| B69 · The conversation of a session, read live | Windows: another program may hold the file open and share nothing, and the listing of a folder does not show how a file grows while its writer holds it open.<br/>macOS and Linux: a file is replaced by a rename while it is read, and an inode is given again.<br/>All: a home on a network folder. The reader looks at the length of the file on a timer and rests on no notice of the system. |
 <!-- /generated:systems -->
 
 WSL is treated as a node of its own. A Windows machine with WSL is two nodes.

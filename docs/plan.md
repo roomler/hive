@@ -7,11 +7,11 @@ The plan is written in Hive's own terms, as if Hive were building Hive. A block 
 Nothing is built yet, and every number on this page is an estimate. [Section 5](#5-estimates) says where the numbers come from and how far to trust them. They are replaced by measured ones as soon as phase 1 can measure.
 
 <!-- generated:facts -->
-- **68 blocks** in 6 phases, 12 waves. Size 604.5 units, of which 71 are fixes that daily use is expected to turn up.
-- **1,209 agent-hours**, with a range of 803 to 2,043.
-- **$12,100 in API-equivalent money** with tiers chosen by route, range $8,020 to $20,460. With every hour at `max`, as the work is done today: $16,930.
-- **22.8 build days** with 24 agents at work while phase 1 is built and 10 after it, 27.3 with 10 throughout. 19 of those days are the phases in daily use before the next one is switched on.
-- **83.5 h of the person's time**: gates, answers, sign-ins, and the acceptance of each phase.
+- **69 blocks** in 6 phases, 12 waves. Size 615.5 units, of which 72.5 are fixes that daily use is expected to turn up.
+- **1,231 agent-hours**, with a range of 818 to 2,080.
+- **$12,320 in API-equivalent money** with tiers chosen by route, range $8,180 to $20,840. With every hour at `max`, as the work is done today: $17,230.
+- **22.8 build days** with 24 agents at work while phase 1 is built and 10 after it, 27.5 with 10 throughout. 19 of those days are the phases in daily use before the next one is switched on.
+- **84 h of the person's time**: gates, answers, sign-ins, and the acceptance of each phase.
 <!-- /generated:facts -->
 
 - [1. What a block is](#1-what-a-block-is)
@@ -52,14 +52,14 @@ A checklist line names who may tick it, as on the [task and checklist](concepts/
 |---|---|---|---|---|
 | **0 · Foundations** | 15 | 1 | 0 | 6 |
 | **1 · See** | 53 | 4 | 4 | 14 |
-| **2 · Steer** | 42 | 2 | 2 | 8 |
+| **2 · Steer** | 48 | 2 | 2 | 9 |
 | **3 · Launch** | 35 | 1 | 3 | 6 |
 | **4 · Spread** | 25 | 0 | 9 | 6 |
 | **5 · Know** | 17 | 1 | 1 | 4 |
-| **All** | **187** | **9** | **19** | **44** |
+| **All** | **193** | **9** | **19** | **45** |
 <!-- /generated:checkers -->
 
-The last block of each phase is its **acceptance**. Its checklist is the "Done when" cell of the [phase table](architecture.md#12-phases), and it is closed by use, not by tests. It also carries the budget for the fixes that daily use turns up, set at 15 % of the phase's size.
+Each phase ends with its **acceptance**, the block that is done last whatever its number. Its checklist is the "Done when" cell of the [phase table](architecture.md#12-phases), and it is closed by use, not by tests. It also carries the budget for the fixes that daily use turns up, set at 15 % of the phase's size.
 
 What [Later](later.md) describes is not in the plan: use by several people, teleport, remote control, and answering from outside the home.
 
@@ -315,9 +315,10 @@ Each block is a ticket in the tracker, in the milestone of its phase. The tables
 | [B37](https://github.com/roomler/hive/issues/37) | Optimizer and proposals | 5 | B11 | B07 | B20, B27, B30, B32 | 9 | 18 | $170 ($120 to $270) | 3 | B |
 | [B38](https://github.com/roomler/hive/issues/38) | Cockpit for steering | 5 | B15, B16, B17 | B07 | B31, B33, B35, B36, B37 | 10 | 20 | $185 ($130 to $290) | 4 | B |
 | [B39](https://github.com/roomler/hive/issues/39) | Import and switch-off of the patch-work | 6 | B35 | B07 | B30, B38 | 6 | 12 | $115 ($69 to $230) | 2 | C |
-| [B40](https://github.com/roomler/hive/issues/40) | Accept phase 2 · Steer | 7 | every block of phase 2, and B23, B24 of phase 1 | B26 |  | 20 | 40 | $405 ($245 to $810) |  | C |
+| [B40](https://github.com/roomler/hive/issues/40) | Accept phase 2 · Steer | 7 | every block of phase 2, and B23, B24 of phase 1 | B26 |  | 21.5 | 43 | $435 ($260 to $875) |  | C |
+| B69 | The conversation of a session, read live | 5 | B13, B15, B16, B17 | B07 | B14, B18, B29 | 9.5 | 19 | $195 ($135 to $310) | 3 | B |
 
-14 blocks, size 128, 256 agent-hours, $2,590.
+15 blocks, size 139, 278 agent-hours, $2,820.
 
 ### 3 · Launch
 
@@ -374,7 +375,7 @@ Two labels mark what [decisions D23 and D24](architecture.md#13-decisions) ask f
 <!-- generated:labelled -->
 | Label | Means | Blocks | Which |
 |---|---|---|---|
-| `platform` | the block has work or tests that differ on Windows, macOS and Linux | 19 | [B02](https://github.com/roomler/hive/issues/2) [B06](https://github.com/roomler/hive/issues/6) [B07](https://github.com/roomler/hive/issues/7) [B08](https://github.com/roomler/hive/issues/8) [B09](https://github.com/roomler/hive/issues/9) [B12](https://github.com/roomler/hive/issues/12) [B13](https://github.com/roomler/hive/issues/13) [B14](https://github.com/roomler/hive/issues/14) [B16](https://github.com/roomler/hive/issues/16) [B22](https://github.com/roomler/hive/issues/22) [B25](https://github.com/roomler/hive/issues/25) [B29](https://github.com/roomler/hive/issues/29) [B32](https://github.com/roomler/hive/issues/32) [B43](https://github.com/roomler/hive/issues/43) [B46](https://github.com/roomler/hive/issues/46) [B47](https://github.com/roomler/hive/issues/47) [B53](https://github.com/roomler/hive/issues/53) [B56](https://github.com/roomler/hive/issues/56) [B60](https://github.com/roomler/hive/issues/60) |
+| `platform` | the block has work or tests that differ on Windows, macOS and Linux | 20 | [B02](https://github.com/roomler/hive/issues/2) [B06](https://github.com/roomler/hive/issues/6) [B07](https://github.com/roomler/hive/issues/7) [B08](https://github.com/roomler/hive/issues/8) [B09](https://github.com/roomler/hive/issues/9) [B12](https://github.com/roomler/hive/issues/12) [B13](https://github.com/roomler/hive/issues/13) [B14](https://github.com/roomler/hive/issues/14) [B16](https://github.com/roomler/hive/issues/16) [B22](https://github.com/roomler/hive/issues/22) [B25](https://github.com/roomler/hive/issues/25) [B29](https://github.com/roomler/hive/issues/29) [B32](https://github.com/roomler/hive/issues/32) [B43](https://github.com/roomler/hive/issues/43) [B46](https://github.com/roomler/hive/issues/46) [B47](https://github.com/roomler/hive/issues/47) [B53](https://github.com/roomler/hive/issues/53) [B56](https://github.com/roomler/hive/issues/56) [B60](https://github.com/roomler/hive/issues/60) B69 |
 | `nodes` | a line of its checklist is ticked by a script on a real node | 15 | [B12](https://github.com/roomler/hive/issues/12) [B22](https://github.com/roomler/hive/issues/22) [B25](https://github.com/roomler/hive/issues/25) [B26](https://github.com/roomler/hive/issues/26) [B32](https://github.com/roomler/hive/issues/32) [B40](https://github.com/roomler/hive/issues/40) [B47](https://github.com/roomler/hive/issues/47) [B52](https://github.com/roomler/hive/issues/52) [B53](https://github.com/roomler/hive/issues/53) [B54](https://github.com/roomler/hive/issues/54) [B55](https://github.com/roomler/hive/issues/55) [B58](https://github.com/roomler/hive/issues/58) [B60](https://github.com/roomler/hive/issues/60) [B62](https://github.com/roomler/hive/issues/62) [B68](https://github.com/roomler/hive/issues/68) |
 <!-- /generated:labelled -->
 
@@ -463,9 +464,9 @@ A wave is the set of blocks that can start at the same step: everything they sta
 | 2 | 3 | [B04](https://github.com/roomler/hive/issues/4) [B05](https://github.com/roomler/hive/issues/5) [B06](https://github.com/roomler/hive/issues/6) | 39 |
 | 3 | 1 | [B07](https://github.com/roomler/hive/issues/7) | 10 |
 | 4 | 22 | [B08](https://github.com/roomler/hive/issues/8) [B09](https://github.com/roomler/hive/issues/9) [B10](https://github.com/roomler/hive/issues/10) [B11](https://github.com/roomler/hive/issues/11) [B12](https://github.com/roomler/hive/issues/12) [B13](https://github.com/roomler/hive/issues/13) [B14](https://github.com/roomler/hive/issues/14) [B15](https://github.com/roomler/hive/issues/15) [B16](https://github.com/roomler/hive/issues/16) [B17](https://github.com/roomler/hive/issues/17) [B18](https://github.com/roomler/hive/issues/18) [B19](https://github.com/roomler/hive/issues/19) [B20](https://github.com/roomler/hive/issues/20) [B21](https://github.com/roomler/hive/issues/21) [B22](https://github.com/roomler/hive/issues/22) [B23](https://github.com/roomler/hive/issues/23) [B25](https://github.com/roomler/hive/issues/25) [B28](https://github.com/roomler/hive/issues/28) [B29](https://github.com/roomler/hive/issues/29) [B32](https://github.com/roomler/hive/issues/32) [B33](https://github.com/roomler/hive/issues/33) [B34](https://github.com/roomler/hive/issues/34) | 362 |
-| 5 | 9 | [B24](https://github.com/roomler/hive/issues/24) [B26](https://github.com/roomler/hive/issues/26) [B27](https://github.com/roomler/hive/issues/27) [B30](https://github.com/roomler/hive/issues/30) [B31](https://github.com/roomler/hive/issues/31) [B35](https://github.com/roomler/hive/issues/35) [B36](https://github.com/roomler/hive/issues/36) [B37](https://github.com/roomler/hive/issues/37) [B38](https://github.com/roomler/hive/issues/38) | 187 |
+| 5 | 10 | [B24](https://github.com/roomler/hive/issues/24) [B26](https://github.com/roomler/hive/issues/26) [B27](https://github.com/roomler/hive/issues/27) [B30](https://github.com/roomler/hive/issues/30) [B31](https://github.com/roomler/hive/issues/31) [B35](https://github.com/roomler/hive/issues/35) [B36](https://github.com/roomler/hive/issues/36) [B37](https://github.com/roomler/hive/issues/37) [B38](https://github.com/roomler/hive/issues/38) B69 | 206 |
 | 6 | 12 | [B39](https://github.com/roomler/hive/issues/39) [B41](https://github.com/roomler/hive/issues/41) [B42](https://github.com/roomler/hive/issues/42) [B43](https://github.com/roomler/hive/issues/43) [B44](https://github.com/roomler/hive/issues/44) [B45](https://github.com/roomler/hive/issues/45) [B46](https://github.com/roomler/hive/issues/46) [B47](https://github.com/roomler/hive/issues/47) [B48](https://github.com/roomler/hive/issues/48) [B49](https://github.com/roomler/hive/issues/49) [B50](https://github.com/roomler/hive/issues/50) [B51](https://github.com/roomler/hive/issues/51) | 203 |
-| 7 | 1 | [B40](https://github.com/roomler/hive/issues/40) | 40 |
+| 7 | 1 | [B40](https://github.com/roomler/hive/issues/40) | 43 |
 | 8 | 6 | [B52](https://github.com/roomler/hive/issues/52) [B53](https://github.com/roomler/hive/issues/53) [B54](https://github.com/roomler/hive/issues/54) [B56](https://github.com/roomler/hive/issues/56) [B59](https://github.com/roomler/hive/issues/59) [B60](https://github.com/roomler/hive/issues/60) | 143 |
 | 9 | 6 | [B55](https://github.com/roomler/hive/issues/55) [B57](https://github.com/roomler/hive/issues/57) [B58](https://github.com/roomler/hive/issues/58) [B61](https://github.com/roomler/hive/issues/61) [B63](https://github.com/roomler/hive/issues/63) [B67](https://github.com/roomler/hive/issues/67) | 92 |
 | 10 | 4 | [B62](https://github.com/roomler/hive/issues/62) [B64](https://github.com/roomler/hive/issues/64) [B65](https://github.com/roomler/hive/issues/65) [B66](https://github.com/roomler/hive/issues/66) | 82 |
@@ -481,12 +482,12 @@ The first column of figures is the order that was decided. The two after it are 
 <!-- generated:calendar -->
 | Agents at work at once | Build days, one phase ahead (D25) | One phase at a time | No gate between phases | Agent slots in use |
 |---|---|---|---|---|
-| 6 throughout | 41.4 | 49.6 | 41.2 | 71 % |
-| 10 throughout | 27.3 | 36.5 | 28.6 | 65 % |
-| 16 throughout | 23.7 | 31.1 | 24.0 | 46 % |
-| 24 throughout | 22.8 | 28.5 | 22.8 | 32 % |
-| 16 while phase 1 is built, then 10 | 23.7 | 34.6 | 25.1 | 63 % |
-| **24 while phase 1 is built, then 10** | **22.8** | 33.6 | 22.8 | 59 % |
+| 6 throughout | 41.4 | 50.2 | 41.2 | 72 % |
+| 10 throughout | 27.5 | 36.5 | 28.7 | 65 % |
+| 16 throughout | 23.7 | 31.1 | 23.8 | 47 % |
+| 24 throughout | 22.8 | 28.5 | 22.8 | 33 % |
+| 16 while phase 1 is built, then 10 | 23.7 | 34.7 | 23.8 | 64 % |
+| **24 while phase 1 is built, then 10** | **22.8** | 33.7 | 22.8 | 59 % |
 | no limit | 22.9 | 28.4 | 22.9 | at most 89 at once |
 <!-- /generated:calendar -->
 
@@ -496,7 +497,7 @@ With 24 while phase 1 is built, then 10:
 | Phase | Building starts on day | Built on day | In daily use on day |
 |---|---|---|---|
 | **0 · Foundations** | 0.0 | 2.2 | 2.2 (the freeze) |
-| **1 · See** | 2.2 | 5.3 | 6.8 |
+| **1 · See** | 2.2 | 5.4 | 6.8 |
 | **2 · Steer** | 3.7 | 5.8 | 13.8 |
 | **3 · Launch** | 6.8 | 10.9 | 16.8 |
 | **4 · Spread** | 13.8 | 16.7 | 20.8 |
@@ -507,21 +508,21 @@ With 10 agents throughout:
 | Phase | Building starts on day | Built on day | In daily use on day |
 |---|---|---|---|
 | **0 · Foundations** | 0.0 | 2.5 | 2.5 (the freeze) |
-| **1 · See** | 2.5 | 9.7 | 10.1 |
-| **2 · Steer** | 5.3 | 11.3 | 18.3 |
-| **3 · Launch** | 10.2 | 15.3 | 21.3 |
-| **4 · Spread** | 18.3 | 21.2 | 25.3 |
-| **5 · Know** | 21.3 | 23.1 | 27.3 |
+| **1 · See** | 2.5 | 9.9 | 10.1 |
+| **2 · Steer** | 5.3 | 11.5 | 18.5 |
+| **3 · Launch** | 10.4 | 15.3 | 21.5 |
+| **4 · Spread** | 18.5 | 21.5 | 25.5 |
+| **5 · Know** | 21.5 | 23.3 | 27.5 |
 <!-- /generated:phaseDays -->
 
 What the calendar says:
 
 <!-- generated:reading -->
 - **The calendar is mostly days of use.** 19 of the 22.8 days are the phases in daily use before the next one is switched on. No number of agents and no order of building shortens them: with no limit on agents the calendar still takes 22.9 days.
-- **Width pays while phase 1 is built, and hardly after it.** Wave 4, the first after the freeze, has 22 blocks. With 24 agents until phase 1 is built and 10 after it, the calendar is 22.8 days: 4.5 days less than with 10 agents throughout, and 0.0 more than with 24 throughout. More agents than that buy 0.0 days at most.
-- **Building one phase ahead saves 9.2 days** at 10 agents against one phase at a time, 25 % of that calendar.
+- **Width pays while phase 1 is built, and hardly after it.** Wave 4, the first after the freeze, has 22 blocks. With 24 agents until phase 1 is built and 10 after it, the calendar is 22.8 days: 4.7 days less than with 10 agents throughout, and 0.0 more than with 24 throughout. More agents than that buy 0.0 days at most.
+- **Building one phase ahead saves 9.0 days** at 10 agents against one phase at a time, 25 % of that calendar.
 - **Building further ahead gains nothing.** With no gate between the phases the recommended calendar takes 22.8 days, against 22.8 with the gate. In no row of the table is it more than 0.2 days shorter. A block built two phases ahead holds agents that the next acceptance is waiting for, and its phase is switched on no earlier.
-- **The wide stretch is short and dense.** It runs from the freeze on day 2.2 to day 5.3. In those 3.1 days about 494 agent-hours are worked, 160 a day against 53 a day over the whole calendar, and 29 blocks with 21.5 h of the person's time come to their gates. With 10 agents throughout, the same building takes 7.2 days.
+- **The wide stretch is short and dense.** It runs from the freeze on day 2.2 to day 5.4. In those 3.2 days about 516 agent-hours are worked, 161 a day against 54 a day over the whole calendar, and 30 blocks with 22.5 h of the person's time come to their gates. With 10 agents throughout, the same building takes 7.4 days.
 <!-- /generated:reading -->
 
 The width is bounded from outside, by three things the calendar does not model: the limits of the person's accounts, the hours the person has for gates, and CI. The recommended row asks the most of all three in the wide stretch, and nothing has measured yet whether the accounts carry that many agents at once. Phase 1 is the first thing that can.
@@ -583,7 +584,7 @@ The plan's 600 units are then about 600 changes of that size, and some 200,000 a
 | `standard` | deep 25 %, standard 65 %, fast 10 % | $9.65 | 31 |
 | `contract` | deep 70 %, standard 25 %, fast 5 % | $10.97 | 6 |
 | `critical` | max 40 %, deep 25 %, standard 30 %, fast 5 % | $11.68 | 6 |
-| `platform` | deep 35 %, standard 60 %, fast 5 % | $10.27 | 8 |
+| `platform` | deep 35 %, standard 60 %, fast 5 % | $10.27 | 9 |
 | `ui` | deep 20 %, standard 65 %, fast 15 % | $9.13 | 7 |
 | `research` | deep 35 %, standard 50 %, bulk 15 % | $9.42 | 5 |
 | `accept` | deep 50 %, standard 40 %, fast 10 % | $10.15 | 5 |
@@ -595,7 +596,7 @@ The plan's 600 units are then about 600 changes of that size, and some 200,000 a
 | Class | The block is | Range around the likely figure | Blocks |
 |---|---|---|---|
 | **A** | code over frozen contracts, tested by replay | 70 % to 130 % | 16 |
-| **B** | integration, a surface, or work that differs per operating system | 70 % to 160 % | 33 |
+| **B** | integration, a surface, or work that differs per operating system | 70 % to 160 % | 34 |
 | **C** | depends on a harness's behaviour, real machines, signing or another product | 60 % to 200 % | 19 |
 <!-- /generated:classes -->
 
@@ -610,22 +611,22 @@ The plan's 600 units are then about 600 changes of that size, and some 200,000 a
 |---|---|---|---|---|---|---|
 | **0 · Foundations** | 7 | 40.5 | 81 (57 to 118) | $855 ($600 to $1,240) | $1,130 | 4 h |
 | **1 · See** | 19 | 172.5 | 345 (228 to 583) | $3,380 ($2,230 to $5,730) | $4,830 | 19 h |
-| **2 · Steer** | 14 | 128 | 256 (170 to 440) | $2,590 ($1,720 to $4,460) | $3,580 | 21.5 h |
+| **2 · Steer** | 15 | 139 | 278 (185 to 476) | $2,820 ($1,880 to $4,830) | $3,890 | 22 h |
 | **3 · Launch** | 12 | 114 | 228 (154 to 370) | $2,270 ($1,530 to $3,670) | $3,190 | 13.5 h |
 | **4 · Spread** | 10 | 98 | 196 (124 to 368) | $1,970 ($1,240 to $3,710) | $2,740 | 18 h |
 | **5 · Know** | 6 | 51.5 | 103 (70 to 165) | $1,030 ($705 to $1,660) | $1,440 | 7.5 h |
-| **All** | **68** | **604.5** | **1,209** (803 to 2,043) | **$12,100** ($8,020 to $20,460) | **$16,930** | **83.5 h** |
+| **All** | **69** | **615.5** | **1,231** (818 to 2,080) | **$12,320** ($8,180 to $20,840) | **$17,230** | **84 h** |
 <!-- /generated:summary -->
 
 <!-- generated:tiers -->
 | Tier | Per agent-hour | Agent-hours | Share | Cost |
 |---|---|---|---|---|
 | `max` | $14 | 50 | 4 % | $705 |
-| `deep` | $12 | 391 | 32 % | $4,700 |
-| `standard` | $10 | 653 | 54 % | $6,530 |
-| `fast` | $1.50 | 103 | 9 % | $155 |
+| `deep` | $12 | 399 | 32 % | $4,790 |
+| `standard` | $10 | 665 | 54 % | $6,650 |
+| `fast` | $1.50 | 104 | 8 % | $155 |
 | `bulk` | $1.50 | 12 | 1 % | $18 |
-| **All** |  | **1,209** | 100 % | **$12,100** |
+| **All** |  | **1,231** | 100 % | **$12,320** |
 <!-- /generated:tiers -->
 
 "Cost at `max` throughout" is what the same hours cost when every one of them runs on the top tier, which is how this work is done today. The difference between the two columns is what the routes are expected to save, and phase 2 checks that expectation against a measurement.
@@ -669,11 +670,11 @@ Agents do the building. The person decides, signs in, and uses what was built.
 |---|---|---|---|---|
 | **0 · Foundations** | 4 h |  | 4 h | 6 |
 | **1 · See** | 13 h | 6 h | 19 h | 14 |
-| **2 · Steer** | 11.5 h | 10 h | 21.5 h | 8 |
+| **2 · Steer** | 12 h | 10 h | 22 h | 9 |
 | **3 · Launch** | 7.5 h | 6 h | 13.5 h | 6 |
 | **4 · Spread** | 10 h | 8 h | 18 h | 6 |
 | **5 · Know** | 3.5 h | 4 h | 7.5 h | 4 |
-| **All** |  |  | **83.5 h** | 44 |
+| **All** |  |  | **84 h** | 45 |
 <!-- /generated:person -->
 
 The figure for a block is the time for its gates and answers. The figure for an acceptance is the time the acceptance itself takes, not the days of ordinary work during which the phase is in use.
@@ -687,11 +688,11 @@ Every block brings its tests, and a block of phase 1 or later is not accepted in
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | **0 · Foundations** | 4 | 2 | 3 | 2 |  |  |  | 3 | 1 |  | 1 |  |  |  | 16 |
 | **1 · See** | 2 | 7 | 9 | 2 | 4 | 3 | 2 | 16 | 9 | 3 | 2 | 2 | 2 | 2 | 65 |
-| **2 · Steer** |  | 10 | 11 | 1 | 1 | 1 | 1 | 12 | 9 | 1 | 2 |  |  | 3 | 52 |
+| **2 · Steer** |  | 11 | 12 | 1 | 1 | 2 | 2 | 13 | 10 | 1 | 2 |  |  | 3 | 58 |
 | **3 · Launch** | 1 | 6 | 6 | 1 | 2 | 1 | 1 | 9 | 10 | 1 | 1 |  |  | 1 | 40 |
 | **4 · Spread** |  | 3 | 4 | 2 | 1 | 1 | 1 | 8 | 5 | 6 | 3 |  |  |  | 34 |
 | **5 · Know** |  | 4 | 4 |  |  | 1 | 1 | 4 | 4 | 1 | 1 |  |  | 1 | 21 |
-| **All** | **7** | **32** | **37** | **8** | **8** | **7** | **6** | **52** | **38** | **12** | **10** | **2** | **2** | **7** | **228** |
+| **All** | **7** | **33** | **38** | **8** | **8** | **8** | **7** | **53** | **39** | **12** | **10** | **2** | **2** | **7** | **234** |
 <!-- /generated:tests -->
 
 The numbers count the tests each block names in its ticket, by layer. Each stands for a suite, not for a single case.

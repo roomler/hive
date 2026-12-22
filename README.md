@@ -49,7 +49,7 @@ flowchart TB
 | [Glossary](GLOSSARY.md) | every term, with one meaning each |
 | [Concepts](docs/concepts/README.md) | the map, and one short page per concept |
 | [Architecture](docs/architecture.md) | principles, the system, how a session reaches Hive, code layout, phases, decisions |
-| [Build plan](docs/plan.md) | 68 blocks of work in waves, each a ticket with its own estimate, written as if Hive were building Hive |
+| [Build plan](docs/plan.md) | 69 blocks of work in waves, each a ticket with its own estimate, written as if Hive were building Hive |
 | [Testing](docs/testing.md) | the layers, the test kit, the three operating systems, real nodes, and what no test covers |
 | [Later](docs/later.md) | designed for and not built: several people, teleport, remote control |
 | [Contributing](CONTRIBUTING.md) | how a change is made: the commands, one change for one block, and who owns which path |
