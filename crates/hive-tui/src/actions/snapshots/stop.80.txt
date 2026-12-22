@@ -1,0 +1,30 @@
+ HIVE  laptop, 2 nodes online, projects: all                   Fri 4 Jan  10:00
++-+- stop reviewer? ---------------------------------------------------------+-+
+| |   agent    reviewer                                                      | |
+| |   run      shop/api/export                                               | |
++-|   session  019af232-b200-7301-8000-000000000000                          |-+
+| |   node     019af463-8f9b-7387-8203-040506070809                          | |
+| |                                                                          | |
+| |   It stops, with the processes that it started. This cannot be undone.   | |
+| |                                                                          | |
+| |   enter  stop it    any other key  leave it                              | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
++-|                                                                          |-+
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
++-+--------------------------------------------------------------------------+-+
+ j k  l h  enter  g G  ctrl+u ctrl+d  i inbox  p  ?  x  q quit  s stop  z pause
