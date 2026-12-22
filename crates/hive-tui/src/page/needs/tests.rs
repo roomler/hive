@@ -994,3 +994,67 @@ fn an_item_names_the_node_of_its_session_and_none_of_one_that_ended() {
     assert_eq!(row(2).on.as_deref(), Some(NODE_UNKNOWN));
     assert_eq!((row(3).session, &row(3).on), (None, &None));
 }
+
+#[test]
+fn a_panel_that_moves_the_words_has_every_line_and_says_of_a_cut_of_the_api_alone() {
+    let row = |cut: bool| {
+        let words = json!({"text": vec!["a"; LINES_MOST + 5].join("\n"), "cut": cut});
+        let mut item = of_reviewer();
+        item["said"] = json!({"question": words, "options": [], "answer": null});
+        page_of(table(vec![self::item(961, 1, item)], false)).needs_you[0].clone()
+    };
+    let marked = |lines: &[String]| {
+        lines
+            .iter()
+            .filter(|line| line.starts_with(MARK.trim()))
+            .count()
+    };
+    let (unseen, lines) = row(false).within(74, LINES_MOST);
+    assert!(!unseen.is_empty() && marked(&lines) == LINES_MOST);
+    let (unseen, lines) = row(false).whole(74);
+    assert!(
+        unseen.is_empty() && marked(&lines) == LINES_MOST + 5,
+        "{lines:?}"
+    );
+    let (unseen, lines) = row(true).whole(74);
+    let said = unseen.join(" ");
+    assert!(said.starts_with(CUT_BY_THE_API), "{said}");
+    assert!(!said.contains("lines"), "it shows every line: {said}");
+    assert!(
+        lines.iter().any(|line| line.contains("cut here")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_panel_that_moves_the_words_says_first_which_of_them_are_cut_or_missing() {
+    let (whole, cut) = (
+        |text: &str| json!({"text": text, "cut": false}),
+        |text: &str| json!({"text": text, "cut": true}),
+    );
+    let of = |question: Value, texts: Value, answer: Value| {
+        let mut item = of_reviewer();
+        item["options"] = options(1);
+        item["said"] = json!({"question": question, "options": texts, "answer": answer});
+        let row = page_of(table(vec![self::item(961, 1, item)], false)).needs_you[0].clone();
+        assert!(row.item.is_some(), "the item reads");
+        row.whole(74).0.join(" ")
+    };
+    let option = |text: Value, then: Value| json!([{"text": text, "then": then}]);
+    let all = || option(whole("o"), whole("t"));
+    assert_eq!(of(whole("q"), all(), Value::Null), "");
+    // The answer in force allows nothing any more, so a cut of it is no reason to wait.
+    assert_eq!(of(whole("q"), all(), cut("a")), "");
+    for (said, question, texts) in [
+        (CUT_BY_THE_API, cut("q"), all()),
+        (CUT_BY_THE_API, whole("q"), option(cut("o"), whole("t"))),
+        (CUT_BY_THE_API, whole("q"), option(whole("o"), cut("t"))),
+        (MISSING, Value::Null, all()),
+        (MISSING, whole("q"), option(Value::Null, whole("t"))),
+        (MISSING, whole("q"), option(whole("o"), Value::Null)),
+        (MISSING, whole("q"), json!([])),
+    ] {
+        let unseen = of(question.clone(), texts.clone(), Value::Null);
+        assert!(unseen.starts_with(said), "{question} {texts}: {unseen}");
+    }
+}

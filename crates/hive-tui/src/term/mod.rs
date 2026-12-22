@@ -219,10 +219,7 @@ impl Screen for Terminal {
 
     fn draw(&mut self, shown: &Shown<'_>) -> io::Result<Drawn> {
         let depth = self.depth;
-        let mut drawn = Drawn {
-            page: false,
-            open: false,
-        };
+        let mut drawn = Drawn::default();
         self.inner
             .draw(|frame| drawn = crate::draw::frame_in(frame, shown, depth))?;
         Ok(drawn)

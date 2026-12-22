@@ -69,6 +69,10 @@ pub const NO_WAY: &str = "how an answer goes back to it, this build does not kno
 pub const PARTIAL: &str =
     "Only the start of a text of this item is shown here, at most 2048 bytes and 40 lines.";
 
+/// What stands there where every line that the API gives is shown ([`NeedsRow::whole`]).
+pub const CUT_BY_THE_API: &str =
+    "Only the start of a text of this item is shown here, at most 2048 bytes.";
+
 /// What stands there where the server does not hold words of an item.
 pub const MISSING: &str = "Words of this item are missing here.";
 
@@ -159,13 +163,27 @@ impl NeedsRow {
     /// The lines under the row in `room` columns: the words of the item, where it stands, and how to
     /// reach the terminal that alone answers it.
     pub fn lines(&self, room: u16) -> Vec<String> {
-        let mut lines = self
+        let (mut unseen, lines) = self.within(room, LINES_MOST);
+        unseen.extend(lines);
+        unseen
+    }
+
+    /// The same lines with every row of the words, for a panel that moves them, in two parts: what
+    /// of the words is not shown, which is then what the API cut alone, and the rest.
+    pub fn whole(&self, room: u16) -> (Vec<String>, Vec<String>) {
+        self.within(room, usize::MAX)
+    }
+
+    /// The two parts, with at most `most` rows of each text.
+    fn within(&self, room: u16, most: usize) -> (Vec<String>, Vec<String>) {
+        let (unseen, mut lines) = self
             .item
             .as_ref()
-            .map_or(Vec::new(), |item| said(item, room));
+            .map(|item| said_in_parts(item, room, most))
+            .unwrap_or_default();
         lines.extend(noted(&self.notes, room));
         lines.extend(self.item.iter().flat_map(|item| attach(item, room)));
-        lines
+        (unseen, lines)
     }
 }
 
@@ -519,8 +537,15 @@ pub fn noted(notes: &[String], room: u16) -> Vec<String> {
 /// it goes on, [`ON`], and every other is Hive's own. An option keeps its number where its words are
 /// missing. What of them is not shown is said before them all.
 pub fn said(item: &InboxItemView, room: u16) -> Vec<String> {
+    let (mut unseen, lines) = said_in_parts(item, room, LINES_MOST);
+    unseen.extend(lines);
+    unseen
+}
+
+/// What [`Unseen`] says of the words of an item, and the words, at most `most` rows of each text.
+fn said_in_parts(item: &InboxItemView, room: u16, most: usize) -> (Vec<String>, Vec<String>) {
     let mut lines = Vec::new();
-    let mut unseen = Unseen::default();
+    let mut unseen = Unseen::of(most);
     let said = item.said.as_ref();
     let question = said.and_then(|said| said.question.as_ref());
     let what = Said {
@@ -557,10 +582,10 @@ pub fn said(item: &InboxItemView, room: u16) -> Vec<String> {
         };
         unseen.words(&mut lines, &what, then, room);
     }
-    let mut all = Vec::new();
+    let mut note = Vec::new();
     let notes = unseen.notes(item.session.is_some());
     if !notes.is_empty() {
-        wrap(&mut all, "", "", &notes.join(" "), room);
+        wrap(&mut note, "", "", &notes.join(" "), room);
     }
     if let Some(answer) = said.and_then(|said| said.answer.as_ref()) {
         // The answer in force allows nothing any more, so a cut of it is no reason to wait.
@@ -569,10 +594,9 @@ pub fn said(item: &InboxItemView, room: u16) -> Vec<String> {
             of: "the answer in force",
             none: "",
         };
-        Unseen::default().words(&mut lines, &what, Some(answer), room);
+        Unseen::of(most).words(&mut lines, &what, Some(answer), room);
     }
-    all.extend(lines);
-    all
+    (note, lines)
 }
 
 /// What Hive writes around one text of an item.
@@ -586,15 +610,25 @@ struct Said<'s> {
 }
 
 /// What of the words of an item is not shown.
-#[derive(Default)]
 struct Unseen {
+    /// The most rows that a text takes.
+    most: usize,
     /// The server does not hold a text.
     missing: bool,
-    /// The API cut a text, or it takes more than [`LINES_MOST`] lines.
+    /// The API cut a text, or it takes more than `most` rows.
     cut: bool,
 }
 
 impl Unseen {
+    /// Nothing yet, of texts of at most `most` rows.
+    fn of(most: usize) -> Self {
+        Self {
+            most,
+            missing: false,
+            cut: false,
+        }
+    }
+
     /// Adds `words` to `lines`, each line behind the lead, or blanks as wide, and [`MARK`]. Where
     /// there are none, that is said behind the lead with no mark, and so is a cut under them.
     fn words(
@@ -610,10 +644,10 @@ impl Unseen {
             wrap(lines, said.lead, &blanks, said.none, room);
             return;
         };
-        let long = set_in(lines, said.lead, &words.text, room, LINES_MOST);
+        let long = set_in(lines, said.lead, &words.text, room, self.most);
         self.cut |= words.cut || long;
         let after = if long {
-            format!("{LINES_MOST} lines")
+            format!("{} lines", self.most)
         } else if words.cut {
             format!("its first {WORDS_MOST} bytes")
         } else {
@@ -630,7 +664,11 @@ impl Unseen {
             notes.push(MISSING);
         }
         if self.cut {
-            notes.push(PARTIAL);
+            notes.push(if self.most == LINES_MOST {
+                PARTIAL
+            } else {
+                CUT_BY_THE_API
+            });
         }
         if !notes.is_empty() {
             notes.push(if in_session {
