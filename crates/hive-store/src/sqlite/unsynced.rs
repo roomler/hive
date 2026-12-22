@@ -38,6 +38,7 @@ use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
@@ -50,7 +51,7 @@ use rusqlite::{Connection, ErrorCode, OpenFlags};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
-use super::checkpoint::Bounds;
+use super::checkpoint::{After, AtCap, Bounds};
 use super::local::Roots;
 use super::{Durability, FILE, Opened, SqliteStore, Syncs, Temporary, moving, set_up};
 use crate::blobs::{FOLDER, clean};
@@ -74,7 +75,7 @@ pub(super) mod layer {
     use rusqlite::ffi;
 
     /// The name under which the layer is registered.
-    pub(super) const NAME: &CStr = c"hive-unsynced";
+    pub(in crate::sqlite) const NAME: &CStr = c"hive-unsynced";
 
     /// A sync of a file, as a layer of files of SQLite gives it.
     type Synced = unsafe extern "C" fn(*mut ffi::sqlite3_file, c_int) -> c_int;
@@ -263,7 +264,7 @@ pub(super) mod layer {
     static FAILED: AtomicU64 = AtomicU64::new(0);
 
     /// Registers the layer, once in the process, and not as the default.
-    pub(super) fn register() {
+    pub(in crate::sqlite) fn register() {
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
             // SAFETY: SQLite is started before its default layer is looked up, as its interface
@@ -369,7 +370,9 @@ pub(super) mod layer {
     }
 
     /// Syncs a database file through the layer of the system, once the model of the disk took it.
+    /// On the thread of a checkpointer, it runs first what a test set to run there.
     unsafe extern "C" fn flush(file: *mut ffi::sqlite3_file, flags: c_int) -> c_int {
+        held_in_a_pass(Held::Database);
         noted(file);
         match DATABASE.get().and_then(|database| database.synced) {
             // SAFETY: the file is a database file that the layer of the system opened, whose sync
@@ -413,9 +416,61 @@ pub(super) mod layer {
         }
     }
 
+    /// The file of a sync through the layer, at which a test holds a checkpointer.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(in crate::sqlite) enum Held {
+        /// The journal of write-ahead.
+        Journal,
+        /// The database file.
+        Database,
+    }
+
+    /// What a test runs at each sync through the layer on the thread of a checkpointer, where it
+    /// set something ([`in_a_pass`]).
+    static IN_A_PASS: Mutex<Option<Hold>> = Mutex::new(None);
+
+    /// What a test runs at a sync on the thread of a checkpointer.
+    type Hold = Arc<dyn Fn(Held) + Send + Sync>;
+
+    /// Runs `hold` at each sync through the layer on the thread of a checkpointer, with the file
+    /// that it syncs, until the guard that this gives is dropped. A checkpoint syncs the journal
+    /// before it copies it, and holds the lock of the checkpoint meanwhile: a wait in `hold` at the
+    /// journal is a copy of the journal that takes long, and one at the database file a sync of the
+    /// file that takes long.
+    pub(in crate::sqlite) fn in_a_pass(hold: impl Fn(Held) + Send + Sync + 'static) -> InAPass {
+        *IN_A_PASS.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(hold));
+        InAPass
+    }
+
+    /// Runs what a test set to run at a sync of `synced`, where this is the thread of a
+    /// checkpointer.
+    fn held_in_a_pass(synced: Held) {
+        if std::thread::current().name() != Some("hive-store-checkpoint") {
+            return;
+        }
+        let hold = IN_A_PASS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hold) = hold {
+            // A panic stops here, since SQLite, which called the layer, cannot unwind.
+            let _ = catch_unwind(AssertUnwindSafe(|| hold(synced)));
+        }
+    }
+
+    /// What [`in_a_pass`] gives: its drop ends what the test set to run.
+    pub(in crate::sqlite) struct InAPass;
+
+    impl Drop for InAPass {
+        fn drop(&mut self) {
+            *IN_A_PASS.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
+    }
+
     /// Fails the sync where a test asked for it, and gives it to the layer of the system
-    /// otherwise.
+    /// otherwise. On the thread of a checkpointer, it runs first what a test set to run there.
     unsafe extern "C" fn sync(file: *mut ffi::sqlite3_file, flags: c_int) -> c_int {
+        held_in_a_pass(Held::Journal);
         if FAIL_NEXT.swap(false, Ordering::SeqCst) {
             FAILED.fetch_add(1, Ordering::SeqCst);
             return ffi::SQLITE_IOERR_FSYNC;
@@ -1115,8 +1170,8 @@ fn torn(synced: &[u8], now: &[u8], draws: &mut Draws) -> Vec<u8> {
 /// within [`WAIT`].
 #[derive(Default)]
 struct Gate {
-    /// Whether the gate is open, and the passes that it holds.
-    state: Mutex<(bool, u32)>,
+    /// Whether the gate is open, the passes that it holds, and the passes that came to it.
+    state: Mutex<(bool, u32, u32)>,
     changed: Condvar,
 }
 
@@ -1131,6 +1186,7 @@ impl Gate {
     fn pass(&self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.1 += 1;
+        state.2 += 1;
         self.changed.notify_all();
         let (mut state, _) = self
             .changed
@@ -1152,6 +1208,24 @@ impl Gate {
             .wait_timeout_while(state, WAIT, |state| state.1 == 0)
             .unwrap_or_else(PoisonError::into_inner);
         assert!(!waited.timed_out(), "the gate holds a pass within {WAIT:?}");
+    }
+
+    /// The passes that came to the gate, held or let through.
+    fn came(&self) -> u32 {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).2
+    }
+
+    /// Waits until `passes` passes came to the gate, within [`WAIT`], and fails the test past it.
+    fn come(&self, passes: u32) {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (_state, waited) = self
+            .changed
+            .wait_timeout_while(state, WAIT, |state| state.2 < passes)
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            !waited.timed_out(),
+            "{passes} passes come to the gate within {WAIT:?}"
+        );
     }
 }
 
@@ -2300,4 +2374,642 @@ fn a_loss_of_power_leaves_the_commits_up_to_some_commit_where_the_checkpointer_c
             "the round {seed} saw too little: {losses:?}"
         );
     }
+}
+
+/// A hook is answered while the checkpointer copies a journal past its bound, however long the copy
+/// takes. The pass is held inside its checkpoint, at the sync of the journal before it copies, with
+/// the lock of the checkpoint taken: a copy that takes long. The writer tries to copy the rest
+/// itself past `most` after every group, and SQLite refuses each try at once while the pass holds
+/// the lock. So every hook is answered while the copy is held, until the journal holds more than
+/// `most` frames, and once the copy is let go the journal is copied whole and starts again.
+#[test]
+fn a_hook_is_answered_while_a_copy_of_a_journal_past_its_bound_takes_long() {
+    let _one = one_at_a_time();
+    let home = Home::new("unsynced-copy-held").expect("a home of the kit");
+    let mut store = opened(&home);
+    let bounds = Bounds { after: 4, most: 32 };
+    store.checkpoints.through(layer::NAME);
+    store.checkpoints.bound(bounds);
+    let copying = Arc::new(Gate::default());
+    let held = Arc::clone(&copying);
+    let in_a_pass = layer::in_a_pass(move |synced| {
+        if synced == layer::Held::Journal {
+            held.pass();
+        }
+    });
+    let settles = store.checkpoints.settles();
+    let (log, running) =
+        Log::start(store, NonZeroUsize::new(8).expect("8 is not 0")).expect("the writer starts");
+    let mut n = 0;
+    let hook = |n: u32| {
+        assert!(
+            seen(&log, &home, n, Durability::Written).commit.is_some(),
+            "the hook {n} is answered within {WAIT:?}"
+        );
+    };
+    while copying.held() == 0 {
+        n += 1;
+        assert!(
+            n < 2_000,
+            "a pass of the checkpointer is held inside its copy"
+        );
+        hook(n);
+    }
+    for _ in 0..40 {
+        n += 1;
+        hook(n);
+    }
+    assert_eq!(
+        copying.held(),
+        1,
+        "the pass is held inside its copy while the hooks are answered"
+    );
+    copying.set(true);
+    drop(in_a_pass);
+    let more = started_again(&log, &home, n, bounds.most, &settles);
+    let store = running.stop().expect("the writer thread stops");
+    let afters = store.checkpoints.afters();
+    let beside: Vec<u32> = afters[afters.len() - 40 - more..afters.len() - more]
+        .iter()
+        .map(|after| after.frames)
+        .collect();
+    assert!(
+        beside.windows(2).all(|two| two[0] < two[1]) && beside[39] > bounds.most,
+        "beside the held copy the journal only grew, past its bound of {} frames: {beside:?}",
+        bounds.most
+    );
+    store.close().expect("the store closes");
+}
+
+/// Waits until the checkpointer, whose hold the test let go, runs no pass and none is wanted, as
+/// `settles` does, however long the system takes for the syncs of its passes. Then hands hooks
+/// after the hook `n` until the journal holds less than `most` frames, as it does once it started
+/// again, and gives the hooks that this took. Past `most` the writer wakes no pass, so nothing
+/// refuses its copy after the first of them, and the second starts the journal again. It reads the
+/// journal from a connection of its own, which reads nothing and so holds nothing of the journal,
+/// and fails the test where the journal did not start again within 10 hooks.
+fn started_again(log: &Log, home: &Home, n: u32, most: u32, settles: &impl Fn(Duration)) -> usize {
+    settles(WAIT);
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let looks = Connection::open_with_flags(home.folder().join(FILE), flags)
+        .expect("a connection that looks at the journal opens");
+    for more in 1..=10 {
+        let _ = seen(log, home, n + more, Durability::Written);
+        let journal = super::checkpoint::Journal::of(&looks).expect("the journal reads");
+        if journal.is_some_and(|journal| journal.frames < most) {
+            return usize::try_from(more).unwrap_or_default();
+        }
+    }
+    panic!("once the hold is let go, the journal is copied whole and starts again");
+}
+
+/// Hands the hook `n`, a job that appends the end of the run `n` and is answered once it is
+/// written, and fails the test where it is not answered within [`WAIT`].
+fn hooked(log: &Log, home: &Home, n: u32) {
+    assert!(
+        seen(log, home, n, Durability::Written).commit.is_some(),
+        "the hook {n} is answered within {WAIT:?}"
+    );
+}
+
+/// What the writer did after each group so far, as a job of the writer reads it: a job that writes
+/// nothing, which the writer runs once it did what it does after every group before it.
+fn afters_so_far(log: &Log) -> Vec<After> {
+    let (answer, answered) = channel();
+    log.run_as(
+        Durability::Written,
+        |store: &mut SqliteStore| Ok(store.checkpoints.afters().to_vec()),
+        move |done| {
+            let _ = answer.send(done);
+        },
+    )
+    .expect("the writer thread runs");
+    answered
+        .recv_timeout(WAIT)
+        .expect("the job is answered")
+        .unwrap_or_else(|error| panic!("the job that reads what the writer did failed: {error}"))
+}
+
+/// The times that the journal started again among `afters`: a group after which it held fewer
+/// frames than after the group before.
+fn starts(afters: &[After]) -> usize {
+    afters
+        .windows(2)
+        .filter(|two| two[1].frames < two[0].frames)
+        .count()
+}
+
+/// The stretches of `afters` over which the journal held `most` frames or more: each from the group
+/// that brought it there to the last one before the journal started again.
+fn past_most(afters: &[After], most: u32) -> Vec<&[After]> {
+    let mut stretches = Vec::new();
+    let mut past: Option<usize> = None;
+    for (at, after) in afters.iter().enumerate() {
+        if at > 0
+            && after.frames < afters[at - 1].frames
+            && let Some(from) = past.take()
+        {
+            stretches.push(&afters[from..at]);
+        }
+        if after.frames >= most && past.is_none() {
+            past = Some(at);
+        }
+    }
+    stretches
+}
+
+/// What holds a pass of the checkpointer of a store at its sync of `at`, while the journal holds a
+/// few frames ([`Holder::hold`]).
+/// - Each pass waits at its start, before its checkpoint, while `start` is shut. Meanwhile no pass
+///   takes the lock of the checkpoint or of the file, so past `most` the writer copies the whole
+///   journal itself, and it never comes near the cap.
+/// - The sync of the journal is the first step of a copy. A pass held at the journal waits there
+///   at `holding`. A pass held at the database file comes to `journal` there, which stands open,
+///   and waits for the next commit, so that a commit overtakes it and the checkpointer syncs the
+///   file itself after the copy, and that sync waits at `holding`.
+struct Holder {
+    /// The file of the sync at which the pass is held.
+    at: layer::Held,
+    /// The frames from which the writer copies the rest itself.
+    most: u32,
+    /// Where each pass waits at its start.
+    start: Arc<Gate>,
+    /// Where a pass held at the database file comes to its sync of the journal.
+    journal: Arc<Gate>,
+    /// Where the pass is held.
+    holding: Arc<Gate>,
+}
+
+impl Holder {
+    /// Sets the holds on a store whose writer has not started, whose writer copies the rest of the
+    /// journal itself from `most` frames on, and gives the guard of the hold in the layer, whose
+    /// drop ends the hold for every pass that comes to a sync after it.
+    fn set(store: &SqliteStore, at: layer::Held, most: u32) -> (Self, layer::InAPass) {
+        let holder = Self {
+            at,
+            most,
+            start: Arc::default(),
+            journal: Arc::default(),
+            holding: Arc::default(),
+        };
+        holder.journal.set(true);
+        let start = Arc::clone(&holder.start);
+        store.checkpoints.hold(move || start.pass());
+        let (journal, holding, syncs) = (
+            Arc::clone(&holder.journal),
+            Arc::clone(&holder.holding),
+            store.syncs(),
+        );
+        let in_a_pass = layer::in_a_pass(move |synced| {
+            if synced == at {
+                holding.pass();
+            } else if synced == layer::Held::Journal {
+                // The commit after every one that ended as the pass came here, which the test
+                // hands once it saw the pass come.
+                let next = syncs.committed() + 1;
+                journal.pass();
+                syncs.reached(next, WAIT);
+            }
+        });
+        (holder, in_a_pass)
+    }
+
+    /// Lets a pass go through its start by the hooks after the hook `n`, and gives the hooks that
+    /// this took. It hands hooks, each followed by a job that reads what the writer did after it,
+    /// until a pass waits at its start and the writer copied nothing after the last hook, with the
+    /// journal under half of `most`: the frames since it last started again, which no copy took.
+    /// The writer is idle then. So the pass that it lets through its start finds frames to copy
+    /// and the lock of the checkpoint free, and comes to its sync of the journal. Held at the
+    /// database file, it waits there for one more hook, which brings the journal no further than
+    /// `most`. Every later pass goes through the start as it comes.
+    fn begin(&self, log: &Log, home: &Home, n: u32) -> u32 {
+        let mut more = 0;
+        loop {
+            more += 1;
+            assert!(
+                more < 2_000,
+                "a pass of the checkpointer waits at its start"
+            );
+            hooked(log, home, n + more);
+            let last = afters_so_far(log).last().copied();
+            if self.start.held() == 1
+                && last.is_some_and(|last| !last.copied && last.frames < self.most / 2)
+            {
+                break;
+            }
+        }
+        self.start.set(true);
+        if self.at == layer::Held::Database {
+            self.journal.come(1);
+            more += 1;
+            hooked(log, home, n + more);
+        }
+        more
+    }
+
+    /// Holds a pass at its sync of `at` by the hooks after the hook `n`, and gives the hooks that
+    /// this took ([`Self::begin`]).
+    fn hold(&self, log: &Log, home: &Home, n: u32) -> u32 {
+        let more = self.begin(log, home, n);
+        self.holding.holding();
+        more
+    }
+}
+
+/// A hook is answered while the checkpointer's sync of the database file takes long, and the writer
+/// copies nothing meanwhile. The sync of the file of a pass is held while the journal holds a few
+/// frames ([`Holder`]). Past `most` the writer would copy the rest itself after every group, a copy
+/// that would sync the file beside the held sync and wait for it. So it copies nothing while the
+/// sync is held, as a job of the writer reads before the sync is let go, every hook is answered,
+/// and once the sync is let go the journal is copied whole and starts again.
+#[test]
+fn a_hook_is_answered_while_the_checkpointer_syncs_the_file_for_long() {
+    let _one = one_at_a_time();
+    let home = Home::new("unsynced-file-sync-held").expect("a home of the kit");
+    let mut store = opened(&home);
+    let bounds = Bounds { after: 4, most: 32 };
+    store.checkpoints.through(layer::NAME);
+    store.checkpoints.bound(bounds);
+    let (holder, in_a_pass) = Holder::set(&store, layer::Held::Database, bounds.most);
+    let settles = store.checkpoints.settles();
+    let (log, running) =
+        Log::start(store, NonZeroUsize::new(8).expect("8 is not 0")).expect("the writer starts");
+    let mut n = holder.hold(&log, &home, 0);
+    let from = afters_so_far(&log).len();
+    for _ in 0..40 {
+        n += 1;
+        hooked(&log, &home, n);
+    }
+    let afters = afters_so_far(&log);
+    assert_eq!(
+        holder.holding.held(),
+        1,
+        "the sync of the file is held while the hooks are answered"
+    );
+    drop(in_a_pass);
+    holder.holding.set(true);
+    started_again(&log, &home, n, bounds.most, &settles);
+    let store = running.stop().expect("the writer thread stops");
+    let beside = &afters[from..];
+    assert!(
+        beside.iter().all(|after| !after.copied)
+            && beside
+                .last()
+                .is_some_and(|after| after.frames > bounds.most),
+        "beside the held sync the writer copied nothing, and the journal grew past its bound of {} \
+         frames: {beside:?}",
+        bounds.most
+    );
+    store.close().expect("the store closes");
+}
+
+/// The syncer's sync of the journal never runs beside the checkpointer's sync of the database file,
+/// and no commit waits for either. The sync of the file of a pass is held while the journal holds a
+/// few frames ([`Holder`]). The writer wakes the syncer once its queue is empty after a hook, and a
+/// pass of the syncer comes to the lock of the syncs, which the sync of the file holds, and waits
+/// there: it came to the lock, and took it no more. The hooks are answered all the while, and the
+/// store is synced no further, until the sync of the file is let go and the syncer syncs every
+/// commit before it.
+#[test]
+fn a_sync_of_the_journal_waits_for_the_checkpointers_sync_of_the_file_and_no_commit_waits() {
+    let _one = one_at_a_time();
+    let home = Home::new("unsynced-syncs-apart").expect("a home of the kit");
+    let mut store = opened(&home);
+    let bounds = Bounds {
+        after: 4,
+        most: u32::MAX,
+    };
+    store.checkpoints.through(layer::NAME);
+    store.checkpoints.bound(bounds);
+    let (holder, in_a_pass) = Holder::set(&store, layer::Held::Database, bounds.most);
+    // The passes of the syncer that came to the lock of the syncs, and those that took it: gates
+    // that stand open, and count.
+    let (came, took) = (Arc::new(Gate::default()), Arc::new(Gate::default()));
+    came.set(true);
+    took.set(true);
+    let (at_lock, in_lock) = (Arc::clone(&came), Arc::clone(&took));
+    store.syncer.at_lock(move |_| at_lock.pass());
+    store.syncer.in_lock(move || in_lock.pass());
+    let syncs = store.syncs();
+    let (log, running) =
+        Log::start(store, NonZeroUsize::new(8).expect("8 is not 0")).expect("the writer starts");
+    let mut n = holder.hold(&log, &home, 0);
+    // While the sync of the file holds the lock, no pass of the syncer takes it. The hook after the
+    // hold wakes the syncer, where no pass of it waits at the lock yet, and that pass comes to it.
+    let taken = took.came();
+    n += 1;
+    hooked(&log, &home, n);
+    came.come(taken + 1);
+    let through = syncs.synced_through();
+    for _ in 0..8 {
+        n += 1;
+        hooked(&log, &home, n);
+    }
+    let last = syncs.committed();
+    assert!(
+        holder.holding.held() == 1
+            && took.came() == taken
+            && syncs.synced_through() == through
+            && through < last,
+        "while the sync of the file is held the hooks are answered, and the syncer waits at the \
+         lock of the syncs and syncs nothing: synced through {} of {last}, and its passes took the \
+         lock {} times, where they had {taken} times before",
+        syncs.synced_through(),
+        took.came()
+    );
+    drop(in_a_pass);
+    holder.holding.set(true);
+    syncs.synced(last, WAIT);
+    let store = running.stop().expect("the writer thread stops");
+    store.close().expect("the store closes");
+}
+
+/// The bound of the journal is in time. Each pass of the checkpointer waits inside its copy for
+/// the next commit, so that the checkpointer syncs the file after every pass, and each of its syncs
+/// of the file lasts `LONG` commits: a checkpointer that keeps syncing. Past `most` the writer
+/// wakes the checkpointer no more, and tries to copy the rest itself after every group, which the
+/// pass or the sync of the file that runs refuses. So at the most the pass that runs and one that
+/// was wanted, each with its sync, end before the writer copies: every hook is answered, the
+/// journal starts again, and while it holds more than `most` frames the writer wakes the
+/// checkpointer no more and no more than two passes of the checkpointer end. The test hands hooks
+/// until the journal grew past `most`, where a pass or its sync refused the writer's copy, and
+/// started again, five times, however long the system takes for what the test does not hold of a
+/// pass, its copy and its syncs. The frames that the journal holds meanwhile are those that the
+/// groups add in the time of the two passes.
+#[test]
+fn the_journal_stays_within_its_bound_in_time_while_the_checkpointer_keeps_syncing() {
+    const LONG: u32 = 12;
+    /// The hooks that the test hands at the most, far more than five starts of the journal take.
+    const HOOKS: u32 = 20_000;
+    let _one = one_at_a_time();
+    let home = Home::new("unsynced-keeps-syncing").expect("a home of the kit");
+    let mut store = opened(&home);
+    let bounds = Bounds { after: 4, most: 32 };
+    store.checkpoints.through(layer::NAME);
+    store.checkpoints.bound(bounds);
+    // The bound holds with no cap behind it: at a cap the writer would wait for a pass that waits
+    // for its commits.
+    store.checkpoints.cap(u32::MAX);
+    let syncs = store.syncs();
+    let in_a_pass = layer::in_a_pass(move |synced| {
+        let commits = match synced {
+            layer::Held::Journal => 1,
+            layer::Held::Database => u64::from(LONG),
+        };
+        syncs.reached(syncs.committed() + commits, WAIT);
+    });
+    let (log, running) =
+        Log::start(store, NonZeroUsize::new(8).expect("8 is not 0")).expect("the writer starts");
+    let mut n = 0;
+    let refused = |afters: &[After]| {
+        past_most(afters, bounds.most)
+            .iter()
+            .filter(|past| past[past.len() - 1].frames > past[0].frames)
+            .count()
+    };
+    while refused(&afters_so_far(&log)) < 5 {
+        assert!(
+            n < HOOKS,
+            "the journal grows past its most and starts again five times within {HOOKS} hooks"
+        );
+        for _ in 0..10 {
+            n += 1;
+            hooked(&log, &home, n);
+        }
+    }
+    drop(in_a_pass);
+    // The hooks after it give the commits that a held pass or sync still waits for.
+    for more in 1..=2 * LONG {
+        hooked(&log, &home, n + more);
+    }
+    let store = running.stop().expect("the writer thread stops");
+    let afters = store.checkpoints.afters();
+    let (mut passes, mut wakes, mut longest) = (0, 0, 0);
+    for past in past_most(afters, bounds.most) {
+        let (first, last) = (past[0], past[past.len() - 1]);
+        passes = passes.max(last.passes - first.passes);
+        wakes = wakes.max(last.wakes - first.wakes);
+        longest = longest.max(last.frames);
+    }
+    assert!(
+        passes <= 2 && wakes == 0,
+        "the journal started again {} times, and while it held more than {} frames, the writer \
+         woke the checkpointer up to {wakes} times and up to {passes} passes of the checkpointer \
+         ended, where two may; it held at the most {longest} frames",
+        starts(afters),
+        bounds.most
+    );
+    store.close().expect("the store closes");
+}
+
+/// What the test of the cap hears: a step of the writer at the cap, or the end of the feeder, with
+/// the hooks that it handed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Heard {
+    Cap(AtCap),
+    Handed(u32),
+}
+
+/// The journal never holds more than its cap and a group, beside a pass of the checkpointer that is
+/// held, in its sync of the file or in its copy, while a stream of hooks never pauses, and at the
+/// cap the writer waits for that pass before it copies. The pass is held while the journal holds a
+/// few frames ([`Holder`]). Then a feeder hands hooks without waiting for their answers, so that
+/// the queue of the writer never empties, until the writer copied at the cap, however many hooks
+/// the writer gathers into a group.
+/// - Held in its sync of the file: past `most` the writer copies nothing while it is held, and the
+///   journal grows to the cap.
+/// - Held in its copy, with the lock of the checkpoint taken: past `most` SQLite refuses each copy
+///   of the writer, and the journal grows to the cap.
+///
+/// The test hears the steps of the writer at the cap in their order, and lets the pass go once the
+/// writer waits for it, or copies: the writer comes to the cap while the pass is held, waits for
+/// it, and copies once it ended, and no copy at the cap begins beside a pass. The journal never
+/// holds more than the cap and a group, and starts again after each copy at the cap.
+#[test]
+fn the_journal_never_passes_its_cap_by_more_than_a_group_beside_a_held_pass_of_the_checkpointer() {
+    for held in [layer::Held::Database, layer::Held::Journal] {
+        never_past_the_cap(held);
+    }
+}
+
+/// The test of the cap, with the pass of the checkpointer held at its sync of `at`.
+fn never_past_the_cap(at: layer::Held) {
+    const CAP: u32 = 128;
+    /// The hooks that the feeder hands at the most: far more than bring the journal from a few
+    /// frames to the cap, where the writer gathers up to 256 of them into a group.
+    const HOOKS: u32 = 20_000;
+    let _one = one_at_a_time();
+    let home = Home::new("unsynced-capped").expect("a home of the kit");
+    let mut store = opened(&home);
+    let bounds = Bounds { after: 4, most: 32 };
+    store.checkpoints.through(layer::NAME);
+    store.checkpoints.bound(bounds);
+    store.checkpoints.cap(CAP);
+    let (heard, hears) = channel();
+    let copied = Arc::new(AtomicBool::new(false));
+    let (at_cap, copies) = (heard.clone(), Arc::clone(&copied));
+    store.checkpoints.at_cap(move |step| {
+        let _ = at_cap.send(Heard::Cap(step));
+        // The feeder hands no hook after it learns of a copy at the cap, so the test hears its end
+        // after the copy.
+        if matches!(step, AtCap::Copies { .. }) {
+            copies.store(true, Ordering::SeqCst);
+        }
+    });
+    let (holder, in_a_pass) = Holder::set(&store, at, bounds.most);
+    let mut in_a_pass = Some(in_a_pass);
+    let (log, running) =
+        Log::start(store, NonZeroUsize::new(8).expect("8 is not 0")).expect("the writer starts");
+    let n = holder.hold(&log, &home, 0);
+    let (answer, answers) = channel();
+    let feeder = {
+        let log = log.clone();
+        std::thread::spawn(move || {
+            let mut handed = 0;
+            while handed < HOOKS && !copied.load(Ordering::SeqCst) {
+                handed += 1;
+                let answer = answer.clone();
+                log.run_as(
+                    Durability::Written,
+                    move |store: &mut SqliteStore| {
+                        store.append(vec![ended(n + handed).1]).map(|_| ())
+                    },
+                    move |done| {
+                        let _ = answer.send(done.is_ok());
+                    },
+                )
+                .expect("the writer thread runs");
+            }
+            let _ = heard.send(Heard::Handed(handed));
+        })
+    };
+    // Each step as the test heard it, with the passes that the gate held then. The gate opens once
+    // the writer waits at the cap or copies there, or the feeder handed every hook. The writer
+    // waits at the cap until the pass ends, so its next step is its copy, and the feeder ends after
+    // that copy, but where it handed every hook first.
+    let mut steps = Vec::new();
+    let handed = loop {
+        let step = hears
+            .recv_timeout(WAIT)
+            .expect("the writer copies at its cap, or the feeder hands every hook");
+        steps.push((step, holder.holding.held()));
+        if in_a_pass.is_some()
+            && matches!(
+                step,
+                Heard::Cap(AtCap::Waits | AtCap::Copies { .. }) | Heard::Handed(_)
+            )
+        {
+            drop(in_a_pass.take());
+            holder.holding.set(true);
+        }
+        if let Heard::Handed(handed) = step {
+            break handed;
+        }
+    };
+    feeder.join().expect("the feeder ends");
+    for _ in 0..handed {
+        assert!(
+            answers.recv_timeout(WAIT).expect("every hook is answered"),
+            "every hook is appended"
+        );
+    }
+    let store = running.stop().expect("the writer thread stops");
+    let afters = store.checkpoints.afters();
+    let group = afters
+        .windows(2)
+        .map(|two| match two[1].frames > two[0].frames {
+            true => two[1].frames - two[0].frames,
+            false => two[1].frames,
+        })
+        .max()
+        .unwrap_or_default();
+    let longest = afters
+        .iter()
+        .map(|after| after.frames)
+        .max()
+        .unwrap_or_default();
+    let grew = afters
+        .windows(2)
+        .filter(|two| two[0].frames >= CAP && two[1].frames >= two[0].frames)
+        .count();
+    let capped = afters.iter().filter(|after| after.capped).count();
+    let ordered = steps.starts_with(&[
+        (Heard::Cap(AtCap::Came { passing: true }), 1),
+        (Heard::Cap(AtCap::Waits), 1),
+    ]) && steps
+        .get(2)
+        .is_some_and(|(step, _)| *step == Heard::Cap(AtCap::Copies { passing: false }));
+    let beside = steps
+        .iter()
+        .any(|(step, _)| *step == Heard::Cap(AtCap::Copies { passing: true }));
+    assert!(
+        ordered && !beside && capped >= 1 && grew == 0 && longest < CAP + group,
+        "held at {at:?}: the writer came to its cap of {CAP} frames while the pass was held, waited \
+         for it, and copied once it ended, and no copy at the cap began beside a pass, as the \
+         steps that the test heard show, each with the passes held at the gate then: {steps:?}; it \
+         copied at the cap {capped} times, the journal grew past the cap after {grew} groups, and \
+         it held at the most {longest} frames, where a group wrote up to {group}"
+    );
+    store.close().expect("the store closes");
+}
+
+/// The checkpointer takes the lock of the syncs before its lock of the file, so that while it waits
+/// for a sync of the syncer it holds nothing that the writer tries. The syncer is held inside its
+/// first sync, with the lock of the syncs taken. Then a pass of the checkpointer begins while the
+/// journal holds a few frames, and a commit overtakes it ([`Holder`]), so that it comes to its sync
+/// of the file and waits there for the syncer. Past `most` the writer copies the rest itself all
+/// the same: while the syncer is held, every hook is answered and the journal starts again, three
+/// times after that pass began and before the test lets the syncer go, however long the system
+/// takes for the part of a pass that the test does not hold.
+/// Where the checkpointer took its lock of the file first, the writer could copy nothing once it
+/// waited, and the journal would only grow while the syncer is held.
+#[test]
+fn the_writer_copies_the_journal_while_the_checkpointer_waits_for_a_sync_of_the_syncer() {
+    /// The hooks that the test hands at the most, far more than three starts of the journal take.
+    const HOOKS: u32 = 10_000;
+    let _one = one_at_a_time();
+    let home = Home::new("unsynced-syncer-held").expect("a home of the kit");
+    let mut store = opened(&home);
+    let bounds = Bounds { after: 4, most: 32 };
+    store.checkpoints.through(layer::NAME);
+    store.checkpoints.bound(bounds);
+    // At a cap the writer would wait for the pass that waits for the syncer.
+    store.checkpoints.cap(u32::MAX);
+    let syncing = Arc::new(Gate::default());
+    let held = Arc::clone(&syncing);
+    store.syncer.in_lock(move || held.pass());
+    let (holder, in_a_pass) = Holder::set(&store, layer::Held::Database, bounds.most);
+    let (log, running) =
+        Log::start(store, NonZeroUsize::new(8).expect("8 is not 0")).expect("the writer starts");
+    // The writer wakes the syncer once its queue is empty after the hook.
+    let mut n = 1;
+    hooked(&log, &home, n);
+    syncing.holding();
+    n += holder.begin(&log, &home, n);
+    let from = afters_so_far(&log).len();
+    let mut afters = afters_so_far(&log);
+    while starts(&afters[from..]) < 3 {
+        assert!(
+            n < HOOKS,
+            "while the syncer was held the writer copied the journal past {} frames and it started \
+             again {} times within {HOOKS} hooks, after which it holds {} frames",
+            bounds.most,
+            starts(&afters[from..]),
+            afters.last().map_or(0, |after| after.frames)
+        );
+        for _ in 0..10 {
+            n += 1;
+            hooked(&log, &home, n);
+        }
+        afters = afters_so_far(&log);
+    }
+    assert_eq!(
+        syncing.held(),
+        1,
+        "the syncer is held inside its sync while the hooks are answered"
+    );
+    drop(in_a_pass);
+    syncing.set(true);
+    let store = running.stop().expect("the writer thread stops");
+    store.close().expect("the store closes");
 }

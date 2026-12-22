@@ -58,7 +58,7 @@ const WAIT: Duration = Duration::from_secs(60);
 const PAGE: NonZeroUsize = NonZeroUsize::new(512).expect("512 is not zero");
 
 /// A new store in a new home of the kit. The home goes once the store is closed.
-fn opened(word: &str) -> (Home, SqliteStore) {
+pub(super) fn opened(word: &str) -> (Home, SqliteStore) {
     let home = Home::new(word).expect("a home of the kit");
     let clock = SimulatedClock::new(Timestamp::MIN);
     let made = draw(&clock, &SeededEntropy::new(6)).expect("a seeded source never fails");
@@ -73,7 +73,7 @@ fn opened(word: &str) -> (Home, SqliteStore) {
 }
 
 /// The texts of `ep-7`.
-fn ep_7() -> Vec<String> {
+pub(super) fn ep_7() -> Vec<String> {
     Sample::Ep7.read().expect("the kit holds ep-7").texts
 }
 
@@ -82,7 +82,7 @@ fn ep_7() -> Vec<String> {
 /// project, is made anew for the day: its first 80 bits stay, with its version, its variant and
 /// its time, and its last 48 come from the id and the day. One id is made anew alike in every text
 /// of the day, so a day holds runs, sessions and names of its own.
-fn day(texts: &[String], day: u8) -> Vec<String> {
+pub(super) fn day(texts: &[String], day: u8) -> Vec<String> {
     if day == 0 {
         return texts.to_vec();
     }

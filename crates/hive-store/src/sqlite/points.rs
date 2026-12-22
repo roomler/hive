@@ -1,6 +1,6 @@
-//! The points at which the kill test stops a child process: every point of an append, of a group
-//! of the writer, of the opening and of a roll-up. Each is a call of [`reached`] in the code of
-//! the store, compiled in its tests alone.
+//! The points at which the kill test stops a child process: every point of an append, of a group of
+//! the writer, of a copy of the journal, of the opening and of a roll-up. Each is a call of
+//! [`reached`] in the code of the store, compiled in its tests alone.
 //!
 //! A child of the kill test is the test executable of this crate, started again with the test
 //! `sqlite::kill::child` and the variable [`PARK_AT`]. At the visit of the point that the variable
@@ -71,6 +71,14 @@ pub enum Point {
     StepsRemoved,
     /// The opening after an unclean stop sweeps the folder of the bodies.
     Swept,
+    /// A pass of the checkpointer copied frames of the journal into the database file, and did
+    /// not sync the file where a commit came during the pass.
+    JournalCopied,
+    /// The checkpointer synced the database file after a pass that copied a part of the journal.
+    FileSynced,
+    /// The writer copied the rest of the journal itself after a group, and no group started the
+    /// journal again.
+    WriterCopied,
 }
 
 impl Point {
@@ -100,6 +108,9 @@ impl Point {
         Self::SummaryWritten,
         Self::StepsRemoved,
         Self::Swept,
+        Self::JournalCopied,
+        Self::FileSynced,
+        Self::WriterCopied,
     ];
 
     /// The points of an append, in the order in which an append of a new event and of one that
@@ -119,6 +130,10 @@ impl Point {
         Self::Committed,
         Self::Answered,
     ];
+
+    /// The points of a copy of the journal beside appends: a pass of the checkpointer, its sync of
+    /// the database file, and the writer's own copy.
+    pub const COPY: &[Self] = &[Self::JournalCopied, Self::FileSynced, Self::WriterCopied];
 
     /// The name of the point, as [`PARK_AT`] names it.
     pub fn name(self) -> String {

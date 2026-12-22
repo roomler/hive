@@ -16,24 +16,47 @@
 //! The syncer is a thread of the store with a handle of its own to the file of the journal,
 //! `<file>-wal`, which it opens at its first sync. It syncs the file (`fdatasync` on Linux,
 //! `F_FULLFSYNC` on macOS, as `fullfsync` asks of a commit there, and `FlushFileBuffers` on
-//! Windows) when the writer wakes it: after a group committed without a sync, once the queue of
-//! the writer is empty, and at least once every [`EVERY`] groups of a stream that never empties
-//! it. A sync of the file covers every frame written to it before the sync began, through any
-//! handle: the cache of the system is the file's, not the handle's, which is also what SQLite rests
-//! on where a checkpoint of another connection syncs the journal before it copies it. A frame that
-//! a checkpoint copied whole into the database file, before the journal started again over it, is
-//! on the disk in that file: the checkpoint syncs the database file before it lets the journal
-//! start again, and the first commit after the start syncs the new head of the journal. So the
-//! store is synced through every commit that ended before the sync began: [`Syncs::synced_through`].
-//! A commit under `FULL` that changed a row moves it to itself. One that changed none returns at
-//! once, and writes and syncs nothing (`SqliteStore::commit_group`): it moves it to itself where
-//! the store is synced through the commit before it, and otherwise the writer answers the jobs of
-//! its group, which asked for a sync, once a pass of the syncer covered it, and wakes the syncer at
-//! once for it (`crate::log::writer`). A slow sync holds no commit, and no answer but those.
+//! Windows) when the writer wakes it: after a group committed without a sync, once the queue of the
+//! writer is empty, and at least once every [`EVERY`] groups of a stream that never empties it. Its
+//! sync waits for a sync of the database file by the checkpointer that runs, and that sync for its
+//! own, so that the two never run at once (`checkpoint`, # A sync of the file): a disk that one of
+//! them keeps busy makes the other as slow. A sync of the file covers every frame written to it
+//! before the sync began, through any handle: the cache of the system is the file's, not the
+//! handle's, which is also what SQLite rests on where a checkpoint of another connection syncs the
+//! journal before it copies it. A frame that a checkpoint copied whole into the database file,
+//! before the journal started again over it, is on the disk in that file: the checkpoint syncs the
+//! database file before it lets the journal start again, and the first commit after the start syncs
+//! the new head of the journal. So the store is synced through every commit that ended before the
+//! sync began: [`Syncs::synced_through`]. A commit under `FULL` that changed a row moves it to
+//! itself. One that changed none returns at once, and writes and syncs nothing
+//! (`SqliteStore::commit_group`): it moves it to itself where the store is synced through the
+//! commit before it, and otherwise the writer answers the jobs of its group, which asked for a
+//! sync, once a pass of the syncer covered it, and wakes the syncer at once for it
+//! (`crate::log::writer`). A slow sync holds no answer but those, and on Linux and macOS no commit;
+//! on Windows it holds the commits beside it (# A commit beside a sync).
 //!
 //! What a loss of power may take is the observations answered since the last sync: a tail of the
 //! commits, never one in the middle, since SQLite reads the journal up to the first frame that
 //! does not hold, and every frame holds a check of the frames before it.
+//!
+//! # A commit beside a sync
+//!
+//! On Windows a flush of a file holds the writes of every handle to that file for the last part of
+//! the flush, while it writes the pages of the file. On the machine of the bench of the store, a
+//! write of four frames beside a flush of 57 to 73 ms of 128 MiB was held 21 to 31 ms, whether the
+//! writes grew the file or went over written pages, and alike with `FlushFileBuffers` and with
+//! `NtFlushBuffersFileEx` asked to sync the data alone or not to flush the drive; beside a
+//! `FlushFileBuffers` of 111 to 191 ms of a file that the writes grew, 30 to 96 ms. Beside a flush
+//! of another file no write took longer than 1.9 ms. So a commit that meets a flush of the journal,
+//! the syncer's or the one that a checkpoint runs before it copies, waits for about the rest of it,
+//! and a flush that the disk makes slow makes the commits beside it as slow. In the bench of the
+//! store on Windows, the hooks answered after more than 100 ms waited for the writer's own copy of
+//! the journal, or for a commit that met a sync of the syncer or a pass of the checkpointer, up to
+//! 922 ms beside a sync of 927 ms, and in an hour of a stalling disk for commits that met neither
+//! as well. No flush of Windows spares the commit. A journal opened to write through to the disk is
+//! not held by a flush beside it, but each of its writes of four frames took 0.10 ms at the median
+//! in the probe, against 0.005 ms, and the store does not open it so. On Linux, in the same bench,
+//! no commit beside a sync took longer than 32 ms.
 //!
 //! # A sync that fails
 //!
@@ -159,6 +182,15 @@ struct State {
     /// it may hold the pass, and an error fails the sync.
     #[cfg(test)]
     seam: Option<Arc<dyn Fn() -> io::Result<()> + Send + Sync>>,
+    /// What a test runs at each sync of the syncer as it comes to the lock of the syncs, with
+    /// whether a sync of the database file holds the lock then (`checkpoint`, # A sync of the
+    /// file).
+    #[cfg(test)]
+    at_lock: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+    /// What a test runs at each sync of the syncer once it holds the lock of the syncs, before the
+    /// sync: it may hold the sync.
+    #[cfg(test)]
+    in_lock: Option<Arc<dyn Fn() + Send + Sync>>,
     /// The device and the inode of the file that the last sync of the syncer synced through its
     /// handle, which a test compares with the file of the name of the journal.
     #[cfg(all(test, unix))]
@@ -324,6 +356,9 @@ pub(super) struct Syncer {
     /// Whether a pass syncs the file, as every store but a test's does.
     synced: bool,
     shared: Arc<Shared>,
+    /// The lock of the flushes of the store's threads, which the syncer holds through its sync
+    /// (`checkpoint`).
+    flushes: Arc<Mutex<()>>,
     /// The thread of the syncer, once it started.
     thread: Option<JoinHandle<()>>,
     /// Whether the thread was started, or its start tried and failed.
@@ -346,13 +381,14 @@ impl Syncer {
     /// The syncer of the journal of a database file, whose thread starts at its first wake. One of
     /// a store that is not `synced`, which only a test opens, syncs nothing, and moves
     /// [`Syncs::synced_through`] all the same.
-    pub(super) fn new(file: &Path, synced: bool) -> Self {
+    pub(super) fn new(file: &Path, synced: bool, flushes: Arc<Mutex<()>>) -> Self {
         let mut journal = file.as_os_str().to_owned();
         journal.push("-wal");
         Self {
             journal: PathBuf::from(journal),
             synced,
             shared: Arc::default(),
+            flushes,
             thread: None,
             started: false,
             woke: 0,
@@ -431,12 +467,20 @@ impl Syncer {
     fn wake(&mut self) {
         if !self.started {
             self.started = true;
-            let (journal, synced, shared) =
-                (self.journal.clone(), self.synced, Arc::clone(&self.shared));
+            let (journal, synced, shared, flushes) = (
+                self.journal.clone(),
+                self.synced,
+                Arc::clone(&self.shared),
+                Arc::clone(&self.flushes),
+            );
             self.thread = std::thread::Builder::new()
                 .name("hive-store-syncer".to_owned())
                 .spawn(move || {
-                    if catch_unwind(AssertUnwindSafe(|| work(&journal, synced, &shared))).is_err() {
+                    if catch_unwind(AssertUnwindSafe(|| {
+                        work(&journal, synced, &shared, &flushes)
+                    }))
+                    .is_err()
+                    {
                         ended(&shared);
                     }
                 })
@@ -481,7 +525,7 @@ impl Drop for Syncer {
 /// synced through the last commit, or a sync failed: a pass that ran as the close came covers only
 /// the commits that ended before it began. Its handle of the journal opens at its first sync and
 /// closes as the thread ends.
-fn work(journal: &Path, synced: bool, shared: &Shared) {
+fn work(journal: &Path, synced: bool, shared: &Shared, flushes: &Mutex<()>) {
     let mut handle: Option<File> = None;
     loop {
         let commit = {
@@ -500,7 +544,7 @@ fn work(journal: &Path, synced: bool, shared: &Shared) {
             state.syncing = true;
             state.committed
         };
-        let done = pass(journal, synced, shared, &mut handle);
+        let done = pass(journal, synced, shared, flushes, &mut handle);
         let mut state = shared.lock();
         state.syncing = false;
         #[cfg(test)]
@@ -548,6 +592,7 @@ fn pass(
     journal: &Path,
     synced: bool,
     shared: &Shared,
+    flushes: &Mutex<()>,
     handle: &mut Option<File>,
 ) -> io::Result<()> {
     #[cfg(test)]
@@ -566,7 +611,31 @@ fn pass(
         Some(file) => file,
         None => handle.insert(own(journal)?),
     };
-    file.sync_data()?;
+    #[cfg(test)]
+    {
+        let at_lock = shared.lock().at_lock.clone();
+        if let Some(at_lock) = at_lock {
+            at_lock(matches!(
+                flushes.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+        }
+    }
+    let held = flushes.lock().unwrap_or_else(PoisonError::into_inner);
+    #[cfg(test)]
+    {
+        let in_lock = shared.lock().in_lock.clone();
+        if let Some(in_lock) = in_lock {
+            in_lock();
+        }
+    }
+    #[cfg(test)]
+    let span = super::bench::span();
+    let synced = file.sync_data();
+    #[cfg(test)]
+    super::bench::noted(super::bench::Noted::Sync, span, 0);
+    drop(held);
+    synced?;
     #[cfg(all(test, unix))]
     {
         use std::os::unix::fs::MetadataExt as _;
@@ -590,10 +659,28 @@ fn own(journal: &Path) -> io::Result<File> {
 /// What the tests of the store set and wait for.
 #[cfg(test)]
 impl Syncer {
+    /// The passes of the syncer that ended, and whether one runs.
+    pub(super) fn state(&self) -> (u64, bool) {
+        let state = self.shared.lock();
+        (state.passes, state.syncing)
+    }
+
     /// Runs `seam` at each pass of the syncer, before its sync, on the thread of the syncer: it may
     /// hold the pass, and an error fails the sync, which then does not run.
     pub(super) fn seam(&self, seam: impl Fn() -> io::Result<()> + Send + Sync + 'static) {
         self.shared.lock().seam = Some(Arc::new(seam));
+    }
+
+    /// Runs `at_lock` at each sync of the syncer as it comes to the lock of the syncs, on the
+    /// thread of the syncer, with whether a sync of the database file holds the lock then.
+    pub(super) fn at_lock(&self, at_lock: impl Fn(bool) + Send + Sync + 'static) {
+        self.shared.lock().at_lock = Some(Arc::new(at_lock));
+    }
+
+    /// Runs `in_lock` at each sync of the syncer once it holds the lock of the syncs, before the
+    /// sync, on the thread of the syncer: it may hold the sync.
+    pub(super) fn in_lock(&self, in_lock: impl Fn() + Send + Sync + 'static) {
+        self.shared.lock().in_lock = Some(Arc::new(in_lock));
     }
 }
 

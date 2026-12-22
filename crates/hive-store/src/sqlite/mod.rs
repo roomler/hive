@@ -40,11 +40,12 @@
 //! cleanly ([`SqliteStore::close`]).
 //!
 //! No commit copies the journal into the file: a checkpointer of the store does that beside the
-//! writer, on a connection and a thread of its own, and the writer copies the rest itself only
-//! where a stream of commits never pauses for it (`checkpoint`). A connection that reads the
-//! journal beside the writer, the checkpointer's, a reader's or one of another program, takes the
-//! lock of the writer for a moment where it reads the head of the index of the journal while a
-//! commit writes it, so the writer's connection takes such a lock again, from its opening on.
+//! writer, on a connection and a thread of its own, and syncs the file where SQLite does not, and
+//! the writer copies the rest itself only where a stream of commits never pauses for it
+//! (`checkpoint`). A connection that reads the journal beside the writer, the checkpointer's, a
+//! reader's or one of another program, takes the lock of the writer for a moment where it reads
+//! the head of the index of the journal while a commit writes it, so the writer's connection
+//! takes such a lock again, from its opening on.
 //!
 //! # One writer for as long as it lives
 //!
@@ -85,6 +86,8 @@ pub mod schema;
 pub mod syncer;
 
 mod append;
+#[cfg(test)]
+mod bench;
 mod bodies;
 mod checkpoint;
 mod folded;
@@ -535,12 +538,17 @@ impl SqliteStore {
         }
         // The work of the opening is done, with the default ([`Temporary`]).
         Temporary::Memory.set(&connection).map_err(failed)?;
+        let flushes = Arc::default();
         Ok(Opened {
             store: Self {
                 id,
                 blobs,
-                checkpoints: checkpoint::Checkpoints::new(file.clone(), care.synced),
-                syncer: syncer::Syncer::new(&file, care.synced),
+                checkpoints: checkpoint::Checkpoints::new(
+                    file.clone(),
+                    care.synced,
+                    Arc::clone(&flushes),
+                ),
+                syncer: syncer::Syncer::new(&file, care.synced, flushes),
                 level: match care.synced {
                     true => Level::Full,
                     false => Level::Off,
@@ -828,7 +836,35 @@ impl SqliteStore {
             return Err(error);
         }
         point!(Committing);
+        #[cfg(test)]
+        let met = bench::recording().then(|| {
+            (
+                bench::Span::start(),
+                self.syncer.state(),
+                self.checkpoints.state(),
+            )
+        });
         let committed = self.connection.execute_batch("COMMIT");
+        #[cfg(test)]
+        if let Some((span, (synced, syncing), (passed, passing))) = met {
+            let took = span.took();
+            let (synced_after, syncing_after) = self.syncer.state();
+            let (passed_after, passing_after) = self.checkpoints.state();
+            let frames = checkpoint::Journal::of(&self.connection)
+                .ok()
+                .flatten()
+                .map_or(0, |journal| journal.frames);
+            bench::note(
+                bench::Noted::Commit {
+                    restart: frames < self.checkpoints.last(),
+                    full: self.group.is_some_and(|group| group.syncs),
+                    sync: syncing || syncing_after || synced_after != synced,
+                    pass: passing || passing_after || passed_after != passed,
+                },
+                took,
+                frames,
+            );
+        }
         let group = self.group.take();
         let waiting = group.map_or(0, |group| group.waiting);
         match committed {

@@ -78,10 +78,12 @@ use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
 use super::backup::{self, Depth};
+use super::checkpoint::Bounds;
 use super::local::Roots;
 use super::points::{PARK_AT, Point};
 use super::rollup::RollUp;
 use super::schema::{self, Migration};
+use super::unsynced;
 use super::{Care, Durability, FILE, SqliteStore};
 use crate::blobs::{FOLDER, clean};
 use crate::contract::{
@@ -1173,8 +1175,41 @@ fn work(seed: u64, home: &Path) -> Result<Option<SqliteStore>, String> {
 /// flight, the jobs of every fourth wave handed as synced and those of the others as written, and
 /// says each answer. Once every batch is answered it stops the thread and gives the
 /// store back open, for the child to keep.
-fn appended(seed: u64, store: SqliteStore) -> Result<SqliteStore, String> {
+fn appended(seed: u64, mut store: SqliteStore) -> Result<SqliteStore, String> {
     let batches = batches(seed);
+    let copy = parked_in_a_copy();
+    // Where the child parks in a pass of the checkpointer, each pass says that it began, and
+    // waits inside its copy for the next commit: a commit comes during the pass, so SQLite leaves
+    // the sync of the file to the checkpointer. Each wave waits until a pass began, so that each
+    // wave after the first gives the commit that one pass waits for, and the child parks before
+    // its waves end, however the system runs the threads.
+    let (began, passes) = mpsc::channel();
+    let in_a_pass = copy.filter(|point| *point != Point::WriterCopied).map(|_| {
+        unsynced::layer::register();
+        store.checkpoints.through(unsynced::layer::NAME);
+        let syncs = store.syncs();
+        unsynced::layer::in_a_pass(move |synced| {
+            if synced == unsynced::layer::Held::Journal {
+                let next = syncs.committed() + 1;
+                let _ = began.send(());
+                syncs.reached(next, ROUND_WAIT);
+            }
+        })
+    });
+    if let Some(point) = copy {
+        // The journal is copied after a few groups: by the writer alone where the child parks in
+        // its copy, and by the checkpointer alone otherwise.
+        store.checkpoints.bound(match point {
+            Point::WriterCopied => Bounds {
+                after: u32::MAX,
+                most: 16,
+            },
+            _ => Bounds {
+                after: 2,
+                most: u32::MAX,
+            },
+        });
+    }
     let queue = NonZeroUsize::new(8).unwrap_or(NonZeroUsize::MIN);
     let (log, running) =
         Log::start(store, queue).map_err(|error| format!("the writer thread: {error}"))?;
@@ -1210,10 +1245,47 @@ fn appended(seed: u64, store: SqliteStore) -> Result<SqliteStore, String> {
             appended.map_err(|error| format!("the batch {n}: {error}"))?;
             say(&format!("answered {n}"));
         }
+        if in_a_pass.is_some() {
+            passes
+                .recv_timeout(ROUND_WAIT)
+                .map_err(|_| format!("no pass of the checkpointer began within {ROUND_WAIT:?}"))?;
+        }
+    }
+    if in_a_pass.is_some() {
+        // The pass parks once a commit comes during it, which the waves after the first gave.
+        stand_still();
     }
     running
         .stop()
         .map_err(|error| format!("the writer thread: {error}"))
+}
+
+/// The point of a copy of the journal at which this child parks, where it parks at one.
+fn parked_in_a_copy() -> Option<Point> {
+    let at = std::env::var(PARK_AT).ok()?;
+    Point::COPY
+        .iter()
+        .copied()
+        .find(|point| at.starts_with(&format!("{}:", point.name())))
+}
+
+/// One parked round for each point of a copy of the journal beside appends, at its third visit,
+/// with bounds of the journal that the batches of a round pass many times: a process ended after a
+/// pass of the checkpointer copied a part of the journal and left the file unsynced, after the
+/// checkpointer synced the file, or after the writer's own copy, loses nothing that was answered.
+/// Each pass of the checkpointer waits inside its copy for the next commit, so that a commit
+/// overtakes it, as a stream overtakes a pass.
+#[test]
+fn a_process_ended_at_any_point_of_a_copy_of_the_journal_loses_nothing_that_was_answered() {
+    for (at, point) in Point::COPY.iter().enumerate() {
+        let stop = Stop::Parked {
+            point: *point,
+            visit: 3,
+        };
+        if let Err(why) = round(300 + u64::try_from(at).unwrap_or_default(), stop) {
+            panic!("the round of {stop:?}: {why}");
+        }
+    }
 }
 
 /// One parked round for each point of an append, at its third visit, so that the groups before it
