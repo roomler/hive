@@ -95,7 +95,10 @@
 //! that far. Of the resources of a later phase whose routes are built behind the switch of their
 //! phase, it serves the inbox (`LATER` of `serve.rs`) and not `secrets`, as a server with that
 //! switch on that is built as far as the inbox, so the check asks the inbox as any resource that
-//! a server names and holds the routes of `secrets` to `501 not_built` on it.
+//! a server names and holds the routes of `secrets` to `501 not_built` on it. The same holds for
+//! `transcripts`, unless the mock was started with conversations (`Options::transcripts`): the seed
+//! log holds none, so the check asks their door, their paths and their refusals on a server that
+//! names them, and the tests of each server hold their answers.
 //!
 //! A server built further than the mock names a resource of a later phase that the mock leaves
 //! out, as `secrets` once the daemon serves the vault. The example of `installation.get` lets it
@@ -192,6 +195,8 @@
 //! A change that makes the seed log longer raises them in the same way, by what the follower and
 //! the walks of the check ask and open more on the longer log. The inbox, with the five events of
 //! its items in the seed log and the cases of its commands, raised the two counts by 917 and 205.
+//! The two routes of the conversations raised the two bounds by 163 and 2, what a run asks and opens
+//! of a server that names them. Of one that does not, as the mock without them, it asks 150.
 //!
 //! # The place of an ended stream
 //!
@@ -261,6 +266,7 @@ use hive_api::contract::router::{RouterSessionPage, RouterSessionView};
 use hive_api::contract::routes::{Answer as RouteAnswer, Method, ROUTES, Route};
 use hive_api::contract::secrets::{SecretOne, SecretPage};
 use hive_api::contract::tasks::{TaskPage, TaskView};
+use hive_api::contract::transcripts::{TranscriptFrame, TranscriptPage};
 use hive_api::contract::views::{
     AccountPage, ActorView, AgentPage, AgentView, Installation, NodePage, One, PlacementPage,
     ProjectPage, RunPage, RunTree, RunView, SessionPage, SessionView, Uses,
@@ -282,14 +288,14 @@ const UNKNOWN_CURSOR: &str = "check-unknown.0";
 /// connections of a run"): one for each request and stream, which a server that keeps no
 /// connection takes. It stands a route above what a run asks of the mock, and each route that the
 /// check gains raises it by what that route asks.
-pub const RUN_CONNECTIONS_MOST: u64 = 10_520;
+pub const RUN_CONNECTIONS_MOST: u64 = 10_683;
 
 /// The most connections that one run of the check opens against a server of the seed log that
 /// keeps the contract and keeps a connection wherever a request lets it, as the mock does,
 /// besides those that ask for a stream again (the module doc, "The connections of a run"). It
 /// stands a route above what a run opens against the mock, and each route that the check gains
 /// raises it by what that route opens.
-pub const KEPT_RUN_CONNECTIONS_MOST: u64 = 2_237;
+pub const KEPT_RUN_CONNECTIONS_MOST: u64 = 2_239;
 
 /// How long one run of [`run`] or [`run_asking`] asks: ten minutes, where a run against the mock
 /// takes seconds. When it runs out, the check asks nothing more and stops with what it found and a
@@ -2840,6 +2846,22 @@ pub fn held_to_route(example: &Example) -> Result<(), String> {
         "inbox.list" => through::<InboxPage>(&body),
         "inbox.get" => through::<One<InboxItemView>>(&body),
         "inbox.rules" => through::<RulePage>(&body),
+        "transcripts.get" => through::<TranscriptPage>(&body),
+        "transcripts.live" => {
+            let frames = body
+                .as_array()
+                .ok_or("the frames of the stream are a list")?;
+            frames
+                .iter()
+                .map(|frame| {
+                    let read = TranscriptFrame::read(&frame_text(frame))
+                        .map_err(|why| why.to_string())?
+                        .ok_or("a frame of no name of this build")?;
+                    Ok(frame_value(&read.text()))
+                })
+                .collect::<Result<Vec<Value>, String>>()
+                .map(Value::Array)
+        }
         "codes.make" => through::<CodeView>(&body),
         "open.redeem" => through::<Credential>(&body),
         "events.live" => {
@@ -3100,6 +3122,16 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
         (
             "sessions.stop",
             post(&format!("/v1/sessions/{session}/stop"), None),
+        ),
+        // The conversations, which the mock does not serve unless it is started with them: each
+        // example is 501 not_built.
+        (
+            "transcripts.get",
+            get(format!("/v1/transcripts/{session}?limit=20")),
+        ),
+        (
+            "transcripts.live",
+            get(format!("/v1/transcripts/{session}/live")),
         ),
         // The vault, which the mock does not serve, as a server with the switch of phase 2 off: each
         // example is 501 not_built.
@@ -3500,9 +3532,41 @@ mod tests {
         );
         assert_eq!(
             asked.unserved,
-            BTreeSet::from(["router", "secrets"]),
+            BTreeSet::from(["router", "secrets", "transcripts"]),
             "the check says which resources it left out, by their names, so that the test of a server holds them to those that it is not built for yet (Asked::unserved)"
         );
+    }
+
+    #[test]
+    fn the_check_passes_a_server_that_serves_the_conversations_and_asks_their_refusals() {
+        let api = super::super::serve::tests::start_with(|options| options.transcripts = Some(130));
+        let (failures, asked) = run_asking(
+            &api.address().to_string(),
+            api.token().as_str(),
+            &api.proof().text(),
+        );
+        assert!(
+            failures.is_empty(),
+            "the check fails the mock that serves the conversations:\n{}",
+            listed(&failures)
+        );
+        assert_eq!(asked.unserved, BTreeSet::from(["secrets"]));
+        for (route, param) in [
+            ("transcripts.get", "agent"),
+            ("transcripts.get", "before"),
+            ("transcripts.get", "limit"),
+            ("transcripts.live", "agent"),
+            ("transcripts.live", "after"),
+        ] {
+            assert!(
+                refusals::cases(ROUTES, None)
+                    .iter()
+                    .any(|case| case.on == route
+                        && case.class == refusals::Class::Unreadable
+                        && case.name.contains(param)),
+                "the check asks {route} no value of {param} that does not read"
+            );
+        }
     }
 
     #[test]
@@ -3659,14 +3723,14 @@ mod tests {
             .filter(|(_, example)| mock_leaves_out(&example.answer))
             .map(|(_, example)| example.route.as_str())
             .collect();
-        let secrets: BTreeSet<&str> = ROUTES
+        let left_out: BTreeSet<&str> = ROUTES
             .iter()
-            .filter(|route| route.resource == Resource::Secrets)
+            .filter(|route| matches!(route.resource, Resource::Secrets | Resource::Transcripts))
             .map(|route| route.id)
             .collect();
         assert_eq!(
-            left, secrets,
-            "the examples that the mock answers 501 not_built are those of secrets, which it leaves out"
+            left, left_out,
+            "the examples that the mock answers 501 not_built are those of secrets and transcripts, which it leaves out"
         );
     }
 

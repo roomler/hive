@@ -115,6 +115,17 @@ opaque_text! {
     Cursor
 }
 
+opaque_text! {
+    /// A place in one transcript, as a server writes it. Serialised as the text.
+    /// It is no position of the log: a cursor of the one is unknown to the other.
+    TranscriptCursor
+}
+
+opaque_text! {
+    /// The id of an item of a conversation within its transcript. Serialised as the text.
+    TranscriptItemId
+}
+
 /// The longest name of a store in a cursor, in characters.
 pub const STORE_MOST: usize = 63;
 

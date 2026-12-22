@@ -59,7 +59,16 @@ use super::{Check, Whole, stated};
 
 /// The parameters that the seed log cannot show, by route and name, each with the reason. Every
 /// other parameter of every route is asked by a case of the check.
-pub const SEED_CANNOT_SHOW: &[(&str, &str, &str)] = &[];
+pub const SEED_CANNOT_SHOW: &[(&str, &str, &str)] = &[
+    ("transcripts.get", "agent", NO_CONVERSATION),
+    ("transcripts.get", "before", NO_CONVERSATION),
+    ("transcripts.get", "limit", NO_CONVERSATION),
+    ("transcripts.live", "agent", NO_CONVERSATION),
+    ("transcripts.live", "after", NO_CONVERSATION),
+];
+
+/// Why the seed log shows none of what the parameters of a conversation give.
+const NO_CONVERSATION: &str = "the text of a conversation enters no event, so no log holds one: the refusals ask each value that does not read, and the tests of each server hold what it gives";
 
 /// The routes that the narrowing asks, with their paths.
 const LISTS: &[(&str, &str)] = &[
@@ -108,6 +117,9 @@ pub(super) enum Rule {
     /// A walk of the check asks it, and the narrowing does not: it pages a list, or starts a read
     /// of events after a cursor.
     Walked,
+    /// It reads a conversation, and the seed log holds none: the check asks its refusals, and the
+    /// tests of each server hold what it gives.
+    Conversation,
 }
 
 /// The one table of what each parameter of each route leaves, by route and parameter. Every
@@ -179,6 +191,11 @@ pub(super) const NARROWS: &[(&str, &str, Rule)] = &[
     ("cost.get", "by", Rule::Cost),
     ("cost.get", "from", Rule::Cost),
     ("cost.get", "to", Rule::Cost),
+    ("transcripts.get", "agent", Rule::Conversation),
+    ("transcripts.get", "before", Rule::Conversation),
+    ("transcripts.get", "limit", Rule::Conversation),
+    ("transcripts.live", "agent", Rule::Conversation),
+    ("transcripts.live", "after", Rule::Conversation),
 ];
 
 /// The rule of a parameter of a route in [`NARROWS`], or `None` where the table has none.
@@ -236,7 +253,10 @@ fn kept(asked: &Asked, row: &Row<'_>) -> bool {
                             .is_some_and(|rest| rest.starts_with('.'))
                 })
             }),
-            Some(Rule::Installation | Rule::Marks | Rule::Cost | Rule::Walked) | None => true,
+            Some(
+                Rule::Installation | Rule::Marks | Rule::Cost | Rule::Walked | Rule::Conversation,
+            )
+            | None => true,
         })
 }
 

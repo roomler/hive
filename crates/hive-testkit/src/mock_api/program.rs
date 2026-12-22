@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! hive-mock-api --log <folder> --home <folder> [--hold] [--origin <origin>]...
+//!     [--transcripts <lines>]
 //! ```
 //!
 //! It serves the golden log of `--log`, writes `api.json` into `--home`, and prints the address
@@ -12,6 +13,14 @@
 //! serves on until it is stopped. Each `--origin` is an origin of development that the door
 //! admits, such as `http://localhost:5173`.
 //!
+//! With `--transcripts` it serves the conversation of each session, made of invented words, whose
+//! transcript has that many lines at the start. Seven more lines of its standard input drive them:
+//! `append <n>` writes n lines more, `begin <n>` writes the first n bytes of a line with no end,
+//! `again <n>` gives line n again with other words, `replace <n>` puts another file of n lines in
+//! their place, `cut <n>` cuts them after line n, `hold-back <n>` holds their first n lines back, and
+//! `unread <why>` takes them away with a reason of the contract, such as `gone`, until `unread none`
+//! gives them back.
+//!
 //! A process that is killed removes nothing: `api.json` stays behind and names a port where no
 //! server listens, and a client that reads it finds no answer there. The next start in the same
 //! home writes `api.json` anew over the stale file. The program has no handler of signals.
@@ -20,11 +29,11 @@ use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use hive_api::contract::transcripts::UnreadWhy;
 use hive_testkit::mock_api::{MockApi, Options, draw};
 
 /// How the program is called.
-const USAGE: &str =
-    "usage: hive-mock-api --log <folder> --home <folder> [--hold] [--origin <origin>]...";
+const USAGE: &str = "usage: hive-mock-api --log <folder> --home <folder> [--hold] [--origin <origin>]... [--transcripts <lines>]";
 
 /// The options of the arguments, with the token drawn here, or what is wrong with them.
 fn options(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
@@ -32,6 +41,7 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
     let mut home = None;
     let mut hold = false;
     let mut origins = Vec::new();
+    let mut transcripts = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let mut value = |name: &str| {
@@ -43,6 +53,13 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--home" => home = Some(PathBuf::from(value("--home")?)),
             "--origin" => origins.push(value("--origin")?),
             "--hold" => hold = true,
+            "--transcripts" => {
+                let lines = value("--transcripts")?;
+                let read = lines.parse().map_err(|_| {
+                    format!("{lines:?} is no number of lines for --transcripts. {USAGE}")
+                })?;
+                transcripts = Some(read);
+            }
             other => return Err(format!("{other:?} is no option. {USAGE}")),
         }
     }
@@ -51,8 +68,21 @@ fn options(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
     Ok(Options {
         hold,
         origins,
+        transcripts,
         ..Options::new(log, home, draw())
     })
+}
+
+/// The reason that a line `unread` names, `Some(None)` for `none`, which gives the conversations
+/// back, and `None` for a word that is neither.
+fn reason(word: &str) -> Option<Option<UnreadWhy>> {
+    if word == "none" {
+        return Some(None);
+    }
+    serde_json::from_value(serde_json::Value::from(word))
+        .ok()
+        .filter(|why| *why != UnreadWhy::Other || word == "other")
+        .map(Some)
 }
 
 fn main() -> ExitCode {
@@ -85,9 +115,35 @@ fn main() -> ExitCode {
                 }
                 Err(_) => eprintln!("{n:?} is no number of events"),
             },
+            [
+                what @ ("append" | "begin" | "again" | "replace" | "cut" | "hold-back"),
+                n,
+            ] => match n.parse() {
+                Ok(n) => {
+                    match *what {
+                        "append" => api.append(n),
+                        "begin" => api.begin(n),
+                        "again" => api.again(n),
+                        "replace" => api.replace(n),
+                        "cut" => api.cut(n),
+                        _ => api.hold_back(n),
+                    }
+                    println!("{what} {n}");
+                }
+                Err(_) => eprintln!("{n:?} is no number of lines or of bytes"),
+            },
+            ["unread", why] => match reason(why) {
+                Some(reason) => {
+                    api.unread(reason);
+                    println!("unread {why}");
+                }
+                None => eprintln!("{why:?} is no reason of the contract, and is not none"),
+            },
             ["stop"] => return ExitCode::SUCCESS,
             [] => {}
-            _ => eprintln!("the lines it reads are release <n> and stop"),
+            _ => eprintln!(
+                "the lines it reads are release <n>, append <n>, begin <n>, again <n>, replace <n>, cut <n>, hold-back <n>, unread <why> and stop"
+            ),
         }
     }
     loop {
@@ -113,9 +169,27 @@ mod tests {
         assert_eq!(read.home, PathBuf::from("h"));
         assert!(read.hold, "the option --hold holds the log");
         assert_eq!(read.origins, ["http://localhost:5173"]);
-        for wrong in ["--log", "--home h", "--log l --home h --port 1"] {
+        assert_eq!(read.transcripts, None, "it serves no conversation unasked");
+        let read = options(args("--log l --home h --transcripts 130")).expect("options");
+        assert_eq!(read.transcripts, Some(130));
+        for wrong in [
+            "--log",
+            "--home h",
+            "--log l --home h --port 1",
+            "--log l --home h --transcripts",
+            "--log l --home h --transcripts many",
+        ] {
             let why = options(args(wrong)).expect_err(wrong);
             assert!(why.contains("usage: hive-mock-api"), "{why}");
         }
+    }
+
+    #[test]
+    fn a_reason_is_one_of_the_contract_or_none() {
+        assert_eq!(reason("none"), Some(None));
+        assert_eq!(reason("gone"), Some(Some(UnreadWhy::Gone)));
+        assert_eq!(reason("none_listed"), Some(Some(UnreadWhy::NoneListed)));
+        assert_eq!(reason("other"), Some(Some(UnreadWhy::Other)));
+        assert_eq!(reason("asleep"), None);
     }
 }

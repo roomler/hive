@@ -1057,6 +1057,36 @@
         ],
         "type": "object"
       },
+      "CallOutcome": {
+        "description": "How a call of a tool ended, as far as the line of its result says it. Serialised as its name, as\nthe events write it.",
+        "oneOf": [
+          {
+            "const": "ok",
+            "description": "The tool gave its result.",
+            "type": "string"
+          },
+          {
+            "const": "failed",
+            "description": "It failed, or the line says that it gave no result and not why.",
+            "type": "string"
+          },
+          {
+            "const": "refused",
+            "description": "The call never ran: somebody or a rule refused it.",
+            "type": "string"
+          },
+          {
+            "const": "interrupted",
+            "description": "It was cut off, as when its turn was interrupted.",
+            "type": "string"
+          },
+          {
+            "const": "other",
+            "description": "Another end, from a later revision.",
+            "type": "string"
+          }
+        ]
+      },
       "CaughtUp": {
         "description": "The data of a `caught_up` frame: the stream has given every event that the log held after the\ncursor when the client connected, and goes on with each one that comes.",
         "properties": {
@@ -1306,6 +1336,26 @@
           "expires_at"
         ],
         "type": "object"
+      },
+      "CompactedBy": {
+        "description": "What started a compaction. Serialised as its name.",
+        "oneOf": [
+          {
+            "const": "auto",
+            "description": "The harness, as the context filled.",
+            "type": "string"
+          },
+          {
+            "const": "manual",
+            "description": "The person or the agent, who asked for it.",
+            "type": "string"
+          },
+          {
+            "const": "other",
+            "description": "Something else, or something that the line does not say.",
+            "type": "string"
+          }
+        ]
       },
       "ComparedCost": {
         "description": "The requests of a session that are priced on both sides, as they ran and at the model decided,\nwith what they cost on each. A request whose cost is unknown on either side is left out of all\nthree, so that an unknown cost never counts as a saving. The saving is `measured` less\n`predicted`, and where `predicted` is the greater the decision would have cost that much more.\n\nSerialised as `{\"requests\":11,\"measured\":400000,\"predicted\":110000}`.",
@@ -2232,7 +2282,7 @@
           },
           {
             "const": "origin_refused",
-            "description": "The `Origin` or the `Sec-Fetch-Site` of the request is not the server's own. `403`.",
+            "description": "The `Origin` or the `Sec-Fetch-Site` of the request is not the server's own, or a process of a\nsession of a harness asks for what is the person's. `403`.",
             "type": "string"
           },
           {
@@ -2287,7 +2337,7 @@
           },
           {
             "const": "cursor_unknown",
-            "description": "A cursor of another store, or of a position this store does not have. `410`. On the live\nstream the same case is a `reset` frame instead.",
+            "description": "A cursor of another store, or of a position this store does not have, or of a place that a\ntranscript no longer holds. `410`. On a live stream the same case is a `reset` or a\n`transcript_reset` frame instead.",
             "type": "string"
           },
           {
@@ -3235,6 +3285,36 @@
           }
         ]
       },
+      "ImageFormat": {
+        "description": "The format of an image. Serialised as its name.",
+        "oneOf": [
+          {
+            "const": "png",
+            "description": "PNG.",
+            "type": "string"
+          },
+          {
+            "const": "jpeg",
+            "description": "JPEG.",
+            "type": "string"
+          },
+          {
+            "const": "gif",
+            "description": "GIF.",
+            "type": "string"
+          },
+          {
+            "const": "webp",
+            "description": "WebP.",
+            "type": "string"
+          },
+          {
+            "const": "other",
+            "description": "Another format, or one that the line does not say.",
+            "type": "string"
+          }
+        ]
+      },
       "InboxItemView": {
         "description": "One item: `GET /v1/inbox/{item}`, and each entry of `GET /v1/inbox`.",
         "properties": {
@@ -3549,6 +3629,220 @@
         ],
         "type": "object"
       },
+      "ItemContent": {
+        "description": "What an item is, by its `kind`.",
+        "oneOf": [
+          {
+            "description": "Words: a prompt, or what the agent says.",
+            "properties": {
+              "kind": {
+                "const": "words",
+                "type": "string"
+              },
+              "text": {
+                "$ref": "#/components/schemas/Shown",
+                "description": "The words."
+              }
+            },
+            "required": [
+              "kind",
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A thought of the agent.",
+            "properties": {
+              "kind": {
+                "const": "thinking",
+                "type": "string"
+              },
+              "text": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Shown"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The thought, or `null` where the harness keeps that there was one and not what it said."
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A call of a tool.",
+            "properties": {
+              "call": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ExternalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The harness's id of the call, which its result names, or `null`. It is written as the\nevents write the id of a tool's use, so a client finds the call of an event by it."
+              },
+              "input": {
+                "$ref": "#/components/schemas/Shown",
+                "description": "The input as the text of its JSON."
+              },
+              "kind": {
+                "const": "call",
+                "type": "string"
+              },
+              "tool": {
+                "$ref": "#/components/schemas/Shown",
+                "description": "The name of the tool."
+              }
+            },
+            "required": [
+              "kind",
+              "tool",
+              "input"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The result of a call.",
+            "properties": {
+              "call": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ExternalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The harness's id of the call that it answers, or `null`."
+              },
+              "kind": {
+                "const": "result",
+                "type": "string"
+              },
+              "outcome": {
+                "$ref": "#/components/schemas/CallOutcome",
+                "description": "How the call ended."
+              },
+              "text": {
+                "$ref": "#/components/schemas/Shown",
+                "description": "What the tool gave back, or what the harness says in its place."
+              }
+            },
+            "required": [
+              "kind",
+              "outcome",
+              "text"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "An image, which is said and never sent.",
+            "properties": {
+              "bytes": {
+                "$ref": "#/components/schemas/Count",
+                "description": "How long it is in the file, in bytes of its encoding there."
+              },
+              "format": {
+                "$ref": "#/components/schemas/ImageFormat",
+                "description": "Its format."
+              },
+              "kind": {
+                "const": "image",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "format",
+              "bytes"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "The harness made the context of the session shorter here. What stands before it is still in\nthe file, and is given like every line.",
+            "properties": {
+              "kind": {
+                "const": "compaction",
+                "type": "string"
+              },
+              "text": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/Shown"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The summary that the session goes on with, where the line holds it."
+              },
+              "trigger": {
+                "$ref": "#/components/schemas/CompactedBy",
+                "description": "What started it."
+              }
+            },
+            "required": [
+              "kind",
+              "trigger"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A line, or a part of one, that the server's build does not show. Its text is never given.",
+            "properties": {
+              "bytes": {
+                "$ref": "#/components/schemas/Count",
+                "description": "How long the line or the part is in the file, in bytes."
+              },
+              "kind": {
+                "const": "unknown",
+                "type": "string"
+              },
+              "shape": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ExternalId"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The type that the line or the part names, or `null` where it names none."
+              },
+              "why": {
+                "$ref": "#/components/schemas/LineUnknown",
+                "description": "Why."
+              }
+            },
+            "required": [
+              "kind",
+              "why",
+              "bytes"
+            ],
+            "type": "object"
+          },
+          {
+            "description": "A kind that this build does not know, from a later revision.",
+            "properties": {
+              "kind": {
+                "const": "other",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "ItemState": {
         "description": "Where an item stands. Serialised as its name.",
         "oneOf": [
@@ -3792,6 +4086,31 @@
               "name"
             ],
             "type": "object"
+          }
+        ]
+      },
+      "LineUnknown": {
+        "description": "Why a line, or a part of one, is not shown. Serialised as its name.",
+        "oneOf": [
+          {
+            "const": "form",
+            "description": "It has a form that the server's build does not know, as from a later version of the harness.",
+            "type": "string"
+          },
+          {
+            "const": "no_json",
+            "description": "The line is no JSON.",
+            "type": "string"
+          },
+          {
+            "const": "too_long",
+            "description": "The line is longer than the server reads.",
+            "type": "string"
+          },
+          {
+            "const": "other",
+            "description": "A reason that this build does not know, from a later revision.",
+            "type": "string"
           }
         ]
       },
@@ -4806,7 +5125,7 @@
                 "type": "null"
               }
             ],
-            "description": "The newest cursor of the store, for `cursor_unknown`, from which a client starts again."
+            "description": "The newest cursor of the store, for `cursor_unknown` of a cursor of the log, from which a client\nstarts again. For one of a transcript it is `null`: the client loads the newest page."
           },
           "error": {
             "$ref": "#/components/schemas/ErrorCode",
@@ -5253,6 +5572,11 @@
           {
             "const": "search",
             "description": "Reserved: the navigator over the knowledge base (phase 5).",
+            "type": "string"
+          },
+          {
+            "const": "transcripts",
+            "description": "The conversations of the sessions, read from the transcripts that their harness keeps\n(phase 2): built, and served by a server that reads them.",
             "type": "string"
           },
           {
@@ -6164,6 +6488,46 @@
         ],
         "type": "object"
       },
+      "SaidBy": {
+        "description": "Who said an item, as far as the transcript says it. Serialised as its name.",
+        "oneOf": [
+          {
+            "const": "person",
+            "description": "The person: the line says that a human wrote it.",
+            "type": "string"
+          },
+          {
+            "const": "agent",
+            "description": "The agent of the transcript.",
+            "type": "string"
+          },
+          {
+            "const": "tool",
+            "description": "A tool that the agent called.",
+            "type": "string"
+          },
+          {
+            "const": "harness",
+            "description": "The harness itself, such as a reminder that it adds or the note of a compaction.",
+            "type": "string"
+          },
+          {
+            "const": "caller",
+            "description": "The agent that started this worker, in the transcript of an in-session worker.",
+            "type": "string"
+          },
+          {
+            "const": "unstated",
+            "description": "Nobody that the line names, as of a prompt whose line does not say who gave it.",
+            "type": "string"
+          },
+          {
+            "const": "other",
+            "description": "One that this build does not know, from a later revision.",
+            "type": "string"
+          }
+        ]
+      },
       "ScheduleName": {
         "description": "The name of a schedule: a rule that starts runs or prompts an existing agent at set times.\nIt is unique within the project whose files declare the schedule, and among the\ninstallation's own schedules, so an actor that is a schedule names that project beside it,\nor none for one of the installation's own ([`Actor`](crate::actor::Actor)). In a run that\nproject is the run's or an ancestor of it: the types hold no tree, so they admit for a\nschedule what holds for a rule.",
         "maxLength": 64,
@@ -6856,6 +7220,36 @@
         "minimum": 0,
         "type": "integer"
       },
+      "Shown": {
+        "description": "One text of a conversation, as words to read: at most [`TEXT_MOST`] bytes of it.\n\nIts `Debug` says how long it is and never what it says, so that no log and no failure of a test\nshows the words of a conversation by accident.",
+        "properties": {
+          "bytes": {
+            "$ref": "#/components/schemas/Count",
+            "description": "How long the whole text is, in bytes of UTF-8, with the handles in place of the values."
+          },
+          "cut": {
+            "description": "Whether the text goes on past what is given here.",
+            "type": "boolean"
+          },
+          "masked": {
+            "description": "How many values of the vault were replaced by their handles in the whole text.",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "text": {
+            "description": "The text as the harness wrote it, with each value of the vault replaced by its handle. A\nclient draws it as text and acts on no markup, no escape and no mark of direction in it.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text",
+          "bytes",
+          "cut",
+          "masked"
+        ],
+        "type": "object"
+      },
       "Source": {
         "description": "How Hive learned of an event (`docs/concepts/event.md`).\n\nSerialised as `\"launch_stream\"`, `\"hook\"`, `\"telemetry\"`, `\"status_line\"`,\n`\"transcript_import\"` or `\"hive\"`. A source is open: a later build may name a new one, such as\na new surface of a harness, and this build keeps any name of the same grammar as it came\n([`Source::Other`]): 1 to 64 of `a` to `z`, `0` to `9` and `_`, with a letter first.",
         "maxLength": 64,
@@ -7494,6 +7888,260 @@
           }
         ]
       },
+      "TranscriptAppended": {
+        "description": "The data of a `transcript_appended` frame: what follows on what the stream gave before, or, where\nthe cursor is the one at which the stream stands already, items that it gives again.",
+        "properties": {
+          "cursor": {
+            "$ref": "#/components/schemas/TranscriptCursor",
+            "description": "The cursor after these items, which is the `id` of the frame."
+          },
+          "items": {
+            "description": "The items, in the order of the file. Empty where every line is a record of the harness's own.",
+            "items": {
+              "$ref": "#/components/schemas/TranscriptItem"
+            },
+            "type": "array"
+          },
+          "passed": {
+            "description": "How many lines beside them are records of the harness's own, which give no item.",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "cursor",
+          "items",
+          "passed"
+        ],
+        "type": "object"
+      },
+      "TranscriptCaughtUp": {
+        "description": "The data of a `transcript_caught_up` frame: the stream has given every whole line that the file\nheld after the cursor when the client connected, or when the file could be read again, and goes\non with each one that comes.",
+        "properties": {
+          "cursor": {
+            "$ref": "#/components/schemas/TranscriptCursor",
+            "description": "The cursor after the last whole line, which is the `id` of the frame."
+          }
+        },
+        "required": [
+          "cursor"
+        ],
+        "type": "object"
+      },
+      "TranscriptCursor": {
+        "description": "A place in one transcript, as a server writes it. Serialised as the text.\nIt is no position of the log: a cursor of the one is unknown to the other.",
+        "maxLength": 128,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9._-]{1,128}$",
+        "type": "string"
+      },
+      "TranscriptItem": {
+        "description": "One item of a conversation.",
+        "properties": {
+          "at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When the harness says that it was, or `null` where the line has no time."
+          },
+          "by": {
+            "$ref": "#/components/schemas/SaidBy",
+            "description": "Who said it."
+          },
+          "content": {
+            "$ref": "#/components/schemas/ItemContent",
+            "description": "What it is."
+          },
+          "id": {
+            "$ref": "#/components/schemas/TranscriptItemId",
+            "description": "Its id, the same in every read of the same file. A client keeps items by it."
+          },
+          "request": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExternalId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The harness's id of the model request that it came from, or `null`. The items of one request\nshare it."
+          }
+        },
+        "required": [
+          "id",
+          "by",
+          "content"
+        ],
+        "type": "object"
+      },
+      "TranscriptItemId": {
+        "description": "The id of an item of a conversation within its transcript. Serialised as the text.",
+        "maxLength": 128,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9._-]{1,128}$",
+        "type": "string"
+      },
+      "TranscriptPage": {
+        "description": "A page of a conversation: `GET /v1/transcripts/{session}`.",
+        "properties": {
+          "agent": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AgentId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The in-session worker whose own transcript this is, or `null` for the session's."
+          },
+          "at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "The time of the answer."
+          },
+          "held_back": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TranscriptUnread"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the lines of the file before this page are not given, on the page where `older` is\n`null` for that. It is `null` on every other page: with `older` `null` too, the page starts at\nthe first line of the file."
+          },
+          "items": {
+            "description": "The items, in the order of the file, oldest first. They may be none where `older` is not\n`null`: the page then holds lines that give no item, and the client goes on with `older`.",
+            "items": {
+              "$ref": "#/components/schemas/TranscriptItem"
+            },
+            "type": "array"
+          },
+          "newer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TranscriptCursor"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The cursor of the end of this page, to hand to the live stream as `after`."
+          },
+          "older": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TranscriptCursor"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The cursor to hand back as `before` for the lines before this page, or `null` where the server\ngives no line before it."
+          },
+          "passed": {
+            "description": "How many lines of this page are records of the harness's own, which give no item.",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session": {
+            "$ref": "#/components/schemas/SessionId",
+            "description": "The session."
+          },
+          "unfinished": {
+            "$ref": "#/components/schemas/Count",
+            "description": "How many bytes of a last line without an end stand after the newest page: the harness is\nwriting it. 0 where there is none, and on every page before the newest."
+          },
+          "unread": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TranscriptUnread"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why there is no conversation to read, or `null` where there is. Where it is not `null`,\n`items` is empty, and both cursors and `held_back` are `null`."
+          }
+        },
+        "required": [
+          "at",
+          "session",
+          "items",
+          "passed",
+          "unfinished"
+        ],
+        "type": "object"
+      },
+      "TranscriptReset": {
+        "description": "The data of a `transcript_reset` frame: the client drops what it holds and loads the newest page\nagain.",
+        "properties": {
+          "cursor": {
+            "$ref": "#/components/schemas/TranscriptCursor",
+            "description": "The cursor after which the stream goes on, which is the `id` of the frame."
+          },
+          "reason": {
+            "$ref": "#/components/schemas/TranscriptResetReason",
+            "description": "Why."
+          }
+        },
+        "required": [
+          "reason",
+          "cursor"
+        ],
+        "type": "object"
+      },
+      "TranscriptResetReason": {
+        "description": "Why what a client holds of a conversation no longer stands. Serialised as its name.",
+        "oneOf": [
+          {
+            "const": "cut",
+            "description": "The file ends before the place that the client had read to.",
+            "type": "string"
+          },
+          {
+            "const": "replaced",
+            "description": "The file is another one, or its lines before that place are no longer the same.",
+            "type": "string"
+          },
+          {
+            "const": "found",
+            "description": "There was no conversation to read since the stream began without a place, and now there is.",
+            "type": "string"
+          },
+          {
+            "const": "other",
+            "description": "A reason that this build does not know, from a later revision.",
+            "type": "string"
+          }
+        ]
+      },
+      "TranscriptUnread": {
+        "description": "There is no conversation to read, or no more of one: why, in a name and in words. It is the data\nof a frame `transcript_unread` as well.",
+        "properties": {
+          "says": {
+            "description": "The same as a sentence for the person, with what they can do about it.",
+            "type": "string"
+          },
+          "why": {
+            "$ref": "#/components/schemas/UnreadWhy",
+            "description": "Why."
+          }
+        },
+        "required": [
+          "why",
+          "says"
+        ],
+        "type": "object"
+      },
       "Trigger": {
         "description": "What starts a run.\n\nSerialised as `\"person\"`, `\"schedule\"`, `\"loop\"`, `\"ticket\"` or `\"run\"`.",
         "oneOf": [
@@ -7690,6 +8338,56 @@
           {
             "const": "other",
             "description": "A part that this build does not know, from a later revision.",
+            "type": "string"
+          }
+        ]
+      },
+      "UnreadWhy": {
+        "description": "Why there is no conversation to read. Serialised as its name.",
+        "oneOf": [
+          {
+            "const": "none_listed",
+            "description": "No transcript of it lies under a folder that the person listed.",
+            "type": "string"
+          },
+          {
+            "const": "not_looked",
+            "description": "The server has not looked through the listed folders yet.",
+            "type": "string"
+          },
+          {
+            "const": "gone",
+            "description": "The harness removed the file.",
+            "type": "string"
+          },
+          {
+            "const": "refused",
+            "description": "Another account could write the file or a folder above it, so the server reads none of it.",
+            "type": "string"
+          },
+          {
+            "const": "locked",
+            "description": "The system does not open the file at the moment.",
+            "type": "string"
+          },
+          {
+            "const": "other_node",
+            "description": "The session is of another node, and its transcript stays there.",
+            "type": "string"
+          },
+          {
+            "const": "no_reader",
+            "description": "No adapter of this build reads the transcripts of its harness.",
+            "type": "string"
+          },
+          {
+            "const": "unmasked",
+            "description": "The vault guards values and the server cannot tell them in a text, so it gives none.",
+            "type": "string"
+          },
+          {
+            "const": "other",
+            "description": "A reason that this build does not know, from a later revision.",
             "type": "string"
           }
         ]
@@ -7983,7 +8681,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.13.0"
+    "version": "1.14.0"
   },
   "openapi": "3.1.1",
   "paths": {
@@ -10392,7 +11090,7 @@
                 ]
               }
             },
-            "description": "The live stream: the events after a cursor, and then each event as it comes. The frames of text/event-stream, read with fetch: one retry, the backlog after the cursor or a reset, one caught_up, and each event as it comes, with a comment after every silence. The data of each frame is one line of JSON, as x-hive-frames says.",
+            "description": "The live stream: the events after a cursor, and then each event as it comes. The frames of text/event-stream, read with fetch: one retry, the backlog after the cursor or a reset, one caught_up, and then what comes, with a comment after every silence. The data of each frame is one line of JSON, as x-hive-frames says.",
             "headers": {
               "Cache-Control": {
                 "$ref": "#/components/headers/Cache-Control"
@@ -19392,6 +20090,673 @@
         ],
         "x-hive-credential": "any"
       }
+    },
+    "/v1/transcripts/{session}": {
+      "get": {
+        "operationId": "transcripts.get",
+        "parameters": [
+          {
+            "description": "the id of a session",
+            "example": "019af463-8f9b-7004-8203-040506070809",
+            "in": "path",
+            "name": "session",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "The in-session worker of the session whose own transcript is read, by id; without it, the session's own.",
+            "explode": false,
+            "in": "query",
+            "name": "agent",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/AgentId"
+            },
+            "style": "form"
+          },
+          {
+            "description": "The page holds the lines before this cursor, the older of a page; without it, the newest.",
+            "explode": false,
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/TranscriptCursor"
+            },
+            "style": "form"
+          },
+          {
+            "description": "The items at which the page ends: it may hold some more, or fewer where their text is long.",
+            "explode": false,
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "style": "form"
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TranscriptPage"
+                }
+              }
+            },
+            "description": "A page of the conversation of a session of this node, read from the harness's own transcript: the newest items, or those before a cursor. A session with no transcript to read is answered with the reason. A request of which the server can tell that a process of a session sent it is refused 403 origin_refused.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: bad_parameter, cursor_malformed, bad_body. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "bad_parameter",
+              "cursor_malformed",
+              "bad_body"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: token_missing, token_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "token_missing",
+              "token_refused"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: host_refused, origin_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "host_refused",
+              "origin_refused"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_found. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_found"
+            ]
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
+            "headers": {
+              "Allow": {
+                "$ref": "#/components/headers/Allow"
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "method_not_allowed"
+            ]
+          },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: cursor_unknown. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "cursor_unknown"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: body_too_large. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "body_too_large"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: internal. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
+            ]
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "A page of the conversation of a session of this node, read from the harness's own transcript: the newest items, or those before a cursor. A session with no transcript to read is answered with the reason. A request of which the server can tell that a process of a session sent it is refused 403 origin_refused.",
+        "tags": [
+          "transcripts"
+        ],
+        "x-hive-credential": "any"
+      }
+    },
+    "/v1/transcripts/{session}/live": {
+      "get": {
+        "operationId": "transcripts.live",
+        "parameters": [
+          {
+            "description": "the id of a session",
+            "example": "019af463-8f9b-7004-8203-040506070809",
+            "in": "path",
+            "name": "session",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "The in-session worker of the session whose own transcript is read, by id; without it, the session's own.",
+            "explode": false,
+            "in": "query",
+            "name": "agent",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/AgentId"
+            },
+            "style": "form"
+          },
+          {
+            "description": "The stream starts after this cursor, the newer of a page, or at the end of the file without it; the header Last-Event-ID comes before it.",
+            "explode": false,
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/TranscriptCursor"
+            },
+            "style": "form"
+          },
+          {
+            "description": "On a reconnect, the cursor of the last item that the client took. It comes before the query's after.",
+            "in": "header",
+            "name": "Last-Event-ID",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/TranscriptCursor"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/Hive-Nonce"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                },
+                "x-hive-frames": [
+                  {
+                    "data": {
+                      "$ref": "#/components/schemas/TranscriptAppended"
+                    },
+                    "description": "What the transcript holds after the cursor, as items, each in the place of the one of the same id that the client holds. A frame whose cursor is the one at which the stream stands already gives items again: one that the client does not hold stands after the one before it in the frame where the client holds that one, and is passed over elsewhere.",
+                    "event": "transcript_appended",
+                    "id": "the cursor after the last of its items"
+                  },
+                  {
+                    "data": {
+                      "$ref": "#/components/schemas/TranscriptReset"
+                    },
+                    "description": "What the client holds no longer stands: it loads the newest page again.",
+                    "event": "transcript_reset",
+                    "id": "the cursor after which the stream goes on"
+                  },
+                  {
+                    "data": {
+                      "$ref": "#/components/schemas/TranscriptCaughtUp"
+                    },
+                    "description": "Every whole line that the file held when the client connected, or when it could be read again, has been given. A client that holds no page loads the newest one.",
+                    "event": "transcript_caught_up",
+                    "id": "the cursor after the last whole line"
+                  },
+                  {
+                    "data": {
+                      "$ref": "#/components/schemas/TranscriptUnread"
+                    },
+                    "description": "There is no conversation to read, or not at the moment. The client keeps what it holds, the stream stays open, and once there is one it goes on where it stood, or with a transcript_reset.",
+                    "event": "transcript_unread",
+                    "id": null
+                  }
+                ]
+              }
+            },
+            "description": "The live stream of the conversation of a session of this node: the lines after a cursor, and then each line as the harness writes it. A request of which the server can tell that a process of a session sent it is refused 403 origin_refused. The frames of text/event-stream, read with fetch: one retry, the backlog after the cursor or a reset, one caught_up, and then what comes, with a comment after every silence. The data of each frame is one line of JSON, as x-hive-frames says.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-stream": {
+              "alive_after_ms": 15000,
+              "cut_off_ms": 30000,
+              "retry_ms": 2000,
+              "streams_most": 16
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: bad_parameter, cursor_malformed, bad_body. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "bad_parameter",
+              "cursor_malformed",
+              "bad_body"
+            ]
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: token_missing, token_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "token_missing",
+              "token_refused"
+            ]
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: host_refused, origin_refused. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "host_refused",
+              "origin_refused"
+            ]
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_found. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_found"
+            ]
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: method_not_allowed. ErrorCode says what each means.",
+            "headers": {
+              "Allow": {
+                "$ref": "#/components/headers/Allow"
+              },
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "method_not_allowed"
+            ]
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: body_too_large. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "body_too_large"
+            ]
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: internal. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "internal"
+            ]
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: not_built. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "not_built"
+            ]
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Refused, with a Problem whose error is one of: busy. ErrorCode says what each means.",
+            "headers": {
+              "Cache-Control": {
+                "$ref": "#/components/headers/Cache-Control"
+              },
+              "Hive-Proof": {
+                "$ref": "#/components/headers/Hive-Proof"
+              },
+              "X-Content-Type-Options": {
+                "$ref": "#/components/headers/X-Content-Type-Options"
+              }
+            },
+            "x-hive-codes": [
+              "busy"
+            ]
+          }
+        },
+        "security": [
+          {
+            "token": []
+          }
+        ],
+        "summary": "The live stream of the conversation of a session of this node: the lines after a cursor, and then each line as the harness writes it. A request of which the server can tell that a process of a session sent it is refused 403 origin_refused.",
+        "tags": [
+          "transcripts"
+        ],
+        "x-hive-credential": "any"
+      }
     }
   },
   "security": [
@@ -19465,6 +20830,9 @@
     },
     {
       "name": "secrets"
+    },
+    {
+      "name": "transcripts"
     }
   ],
   "x-hive-event-schema": "crates/hive-core/schema/event.schema.json",

@@ -48,6 +48,7 @@ use super::proof::{NONCE, NONCE_ABOUT, NONCE_PATTERN, PROOF, PROOF_ABOUT, PROOF_
 use super::query::Default;
 use super::resource::Resource;
 use super::routes::{Answer, Method, ROUTES, Route, SchemaFn, Takes, schema};
+use super::transcripts::VIEWERS_MOST;
 use super::{MAJOR, REVISION};
 
 /// The file of the document, from the root of the repository.
@@ -241,7 +242,7 @@ fn answered(route: &Route, generator: &mut SchemaGenerator) -> (String, Value) {
                 .collect();
             json!({
                 "description": format!(
-                    "{} The frames of {CONTENT_TYPE}, read with fetch: one retry, the backlog after the cursor or a reset, one caught_up, and each event as it comes, with a comment after every silence. The data of each frame is one line of JSON, as x-hive-frames says.",
+                    "{} The frames of {CONTENT_TYPE}, read with fetch: one retry, the backlog after the cursor or a reset, one caught_up, and then what comes, with a comment after every silence. The data of each frame is one line of JSON, as x-hive-frames says.",
                     route.summary
                 ),
                 "headers": answer_headers(route.answer.status()),
@@ -253,12 +254,20 @@ fn answered(route: &Route, generator: &mut SchemaGenerator) -> (String, Value) {
                     "retry_ms": RETRY_MS,
                     "alive_after_ms": ALIVE_AFTER_MS,
                     "cut_off_ms": CUT_OFF_MS,
-                    "streams_most": STREAMS_MOST,
+                    "streams_most": streams_most(route.resource),
                 },
             })
         }
     };
     (status, answer)
+}
+
+/// The streams of a resource that a server serves at once.
+fn streams_most(resource: Resource) -> usize {
+    match resource {
+        Resource::Transcripts => VIEWERS_MOST,
+        _ => STREAMS_MOST,
+    }
 }
 
 /// The parameter that every route takes alike: the nonce of a request that asks for the proof of
@@ -323,12 +332,19 @@ fn parameters(route: &Route, generator: &mut SchemaGenerator) -> Vec<Value> {
         }));
     }
     if matches!(route.answer, Answer::Stream(_)) {
+        // The cursor of a reconnect is of the kind that the stream takes by its query.
+        let after = route
+            .query
+            .params
+            .iter()
+            .find(|param| param.name == "after");
+        let cursor = after.map_or(schema::<Cursor> as SchemaFn, |param| param.value);
         parameters.push(json!({
             "name": LAST_EVENT_ID,
             "in": "header",
             "required": false,
             "description": "On a reconnect, the cursor of the last item that the client took. It comes before the query's after.",
-            "schema": made(generator, |generator| generator.subschema_for::<Cursor>()),
+            "schema": made(generator, cursor),
         }));
     }
     if matches!(route.answer, Answer::Accepted) {

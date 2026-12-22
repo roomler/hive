@@ -55,6 +55,7 @@ pub mod router;
 pub mod routes;
 pub mod secrets;
 pub mod tasks;
+pub mod transcripts;
 pub mod views;
 
 #[cfg(test)]
@@ -65,7 +66,7 @@ pub const MAJOR: u32 = 1;
 
 /// The revision within the major version. It is raised by every change that adds to the contract,
 /// in the same change, and it is the `info.version` of the document as `1.<revision>.0`.
-pub const REVISION: u32 = 13;
+pub const REVISION: u32 = 14;
 
 /// What every path starts with.
 pub const PREFIX: &str = "/v1";

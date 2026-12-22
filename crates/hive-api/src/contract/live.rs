@@ -119,6 +119,7 @@
 use std::collections::BTreeSet;
 
 use core::fmt;
+use core::str::FromStr;
 
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
@@ -135,7 +136,7 @@ use hive_core::id::{AgentId, NodeId, ProjectId, RunId, SessionId, TurnId};
 use hive_core::spine::Project;
 use hive_core::time::Timestamp;
 
-use super::cursor::{AnyUuid, Cursor};
+use super::cursor::{AnyUuid, Cursor, Malformed};
 use super::error::ErrorCode;
 use super::query::{BadParameter, EventsQuery, KindFilter, LiveQuery, ProjectSet};
 use super::routes::SchemaFn;
@@ -847,25 +848,7 @@ impl Frame {
     /// read as its kind, or whose `id` is not the cursor that its data names, is a [`BadFrame`].
     pub fn read(text: &str) -> Result<Option<Self>, BadFrame> {
         let bad = |why: &str| BadFrame(why.to_owned());
-        let mut fields = Fields::default();
-        for line in lines(text) {
-            if line.is_empty() {
-                continue;
-            }
-            if line.starts_with(':') {
-                fields.comment = true;
-                continue;
-            }
-            let (name, value) = line.split_once(':').unwrap_or((line, ""));
-            let value = value.strip_prefix(' ').unwrap_or(value);
-            match name {
-                "id" => fields.id = Some(value.to_owned()),
-                "event" => fields.event = Some(value.to_owned()),
-                "retry" => fields.retry = Some(value.to_owned()),
-                "data" => fields.data.push(value),
-                _ => {}
-            }
-        }
+        let fields = Fields::of(text);
         let data = fields.data.join("\n");
         let id_is = |cursor: &Cursor| match &fields.id {
             Some(id) if id == cursor.as_str() => Ok(()),
@@ -899,12 +882,12 @@ impl Frame {
 }
 
 /// Whether a text is a whole number of digits.
-fn whole(text: &str) -> bool {
+pub(super) fn whole(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// A value written as one line of JSON.
-fn json<T: Serialize>(value: &T) -> String {
+pub(super) fn json<T: Serialize>(value: &T) -> String {
     serde_json::to_string(value).expect("the data of a frame is written as JSON")
 }
 
@@ -915,12 +898,38 @@ fn data_of<T: serde::de::DeserializeOwned>(data: &str) -> Result<T, BadFrame> {
 
 /// The fields of a frame as they are read.
 #[derive(Default)]
-struct Fields<'a> {
-    id: Option<String>,
-    event: Option<String>,
-    retry: Option<String>,
-    data: Vec<&'a str>,
-    comment: bool,
+pub(super) struct Fields<'a> {
+    pub(super) id: Option<String>,
+    pub(super) event: Option<String>,
+    pub(super) retry: Option<String>,
+    pub(super) data: Vec<&'a str>,
+    pub(super) comment: bool,
+}
+
+impl<'a> Fields<'a> {
+    /// The fields of the text of one frame, by the rules that [`Frame::read`] names.
+    pub(super) fn of(text: &'a str) -> Self {
+        let mut fields = Self::default();
+        for line in lines(text) {
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with(':') {
+                fields.comment = true;
+                continue;
+            }
+            let (name, value) = line.split_once(':').unwrap_or((line, ""));
+            let value = value.strip_prefix(' ').unwrap_or(value);
+            match name {
+                "id" => fields.id = Some(value.to_owned()),
+                "event" => fields.event = Some(value.to_owned()),
+                "retry" => fields.retry = Some(value.to_owned()),
+                "data" => fields.data.push(value),
+                _ => {}
+            }
+        }
+        fields
+    }
 }
 
 /// Where a stream starts: after the cursor of the header [`LAST_EVENT_ID`] where the request has
@@ -929,10 +938,10 @@ struct Fields<'a> {
 /// header with the cursor of the last item that it took, so the header comes first. A header that
 /// is no cursor, or that is given twice, is `400 cursor_malformed`, with the name of the header as
 /// the parameter.
-pub fn start_after(
+pub fn start_after<C: Clone + FromStr<Err = Malformed>>(
     headers: &[(&str, &str)],
-    after: Option<&Cursor>,
-) -> Result<Option<Cursor>, BadParameter> {
+    after: Option<&C>,
+) -> Result<Option<C>, BadParameter> {
     let mut given = headers
         .iter()
         .filter(|(name, _)| name.eq_ignore_ascii_case(LAST_EVENT_ID))
@@ -1605,7 +1614,7 @@ mod tests {
     fn the_stream_starts_after_the_header_of_a_reconnect_before_the_query() {
         let query = at("m1.1");
         assert_eq!(start_after(&[], Some(&query)), Ok(Some(query.clone())));
-        assert_eq!(start_after(&[], None), Ok(None));
+        assert_eq!(start_after::<Cursor>(&[], None), Ok(None));
         let header = [("last-event-id", "m1.5"), ("host", "x")];
         assert_eq!(start_after(&header, Some(&query)), Ok(Some(at("m1.5"))));
         for bad in [

@@ -51,12 +51,14 @@ use super::live::{EventItem, EventPage, FRAMES, FrameKind};
 use super::query::{
     AgentsQuery, BadParameter, CostQuery, EventsQuery, FindingsQuery, FromPairs, InboxQuery,
     LiveQuery, MarkedQuery, NoQuery, Pairs, Param, PlacementsQuery, ProjectsQuery,
-    RouterSessionsQuery, RunsQuery, SessionsQuery, TasksQuery,
+    RouterSessionsQuery, RunsQuery, SessionsQuery, TasksQuery, TranscriptLiveQuery,
+    TranscriptQuery,
 };
 use super::resource::Resource;
 use super::router::RouterSessionPage;
 use super::secrets::{RotatedBody, ScopeBody, SecretOne, SecretPage, StoreBody, UseBody};
 use super::tasks::TaskPage;
+use super::transcripts::{TRANSCRIPT_FRAMES, TranscriptPage};
 use super::views::{
     AccountPage, ActorView, AgentPage, AgentView, Installation, NodePage, One, PlacementPage,
     ProjectPage, RunPage, RunTree, RunView, SessionPage, SessionView, Uses,
@@ -786,6 +788,42 @@ pub const ROUTES: &[Route] = &[
         summary: "Puts an item aside until a time, after which it waits again in its place. A time that has passed, or an item that is closed, is refused.",
     },
     Route {
+        id: "transcripts.get",
+        method: Method::Get,
+        path: "/v1/transcripts/{session}",
+        resource: Resource::Transcripts,
+        takes: Takes::Credential,
+        path_params: &[SESSION],
+        query: Query::of::<TranscriptQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<TranscriptPage>),
+        errors: &[
+            ErrorCode::BadParameter,
+            ErrorCode::CursorMalformed,
+            ErrorCode::CursorUnknown,
+            ErrorCode::NotFound,
+        ],
+        summary: "A page of the conversation of a session of this node, read from the harness's own transcript: the newest items, or those before a cursor. A session with no transcript to read is answered with the reason. A request of which the server can tell that a process of a session sent it is refused 403 origin_refused.",
+    },
+    Route {
+        id: "transcripts.live",
+        method: Method::Get,
+        path: "/v1/transcripts/{session}/live",
+        resource: Resource::Transcripts,
+        takes: Takes::Credential,
+        path_params: &[SESSION],
+        query: Query::of::<TranscriptLiveQuery>(),
+        request: None,
+        answer: Answer::Stream(TRANSCRIPT_FRAMES),
+        errors: &[
+            ErrorCode::BadParameter,
+            ErrorCode::CursorMalformed,
+            ErrorCode::NotFound,
+            ErrorCode::Busy,
+        ],
+        summary: "The live stream of the conversation of a session of this node: the lines after a cursor, and then each line as the harness writes it. A request of which the server can tell that a process of a session sent it is refused 403 origin_refused.",
+    },
+    Route {
         id: "codes.make",
         method: Method::Post,
         path: "/v1/codes",
@@ -996,6 +1034,8 @@ mod tests {
         ("inbox.get", "GET", "/v1/inbox/{item}"),
         ("inbox.answer", "POST", "/v1/inbox/{item}/answer"),
         ("inbox.defer", "POST", "/v1/inbox/{item}/defer"),
+        ("transcripts.get", "GET", "/v1/transcripts/{session}"),
+        ("transcripts.live", "GET", "/v1/transcripts/{session}/live"),
         ("codes.make", "POST", "/v1/codes"),
         ("open.redeem", "POST", "/v1/open"),
     ];

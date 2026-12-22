@@ -1,0 +1,18 @@
+{
+  "route": "transcripts.live",
+  "log": "seed",
+  "request": {
+    "method": "GET",
+    "target": "/v1/transcripts/01a24a96-b340-7008-8001-000000000000/live",
+    "body": null
+  },
+  "answer": {
+    "status": 501,
+    "body": {
+      "cursor": null,
+      "error": "not_built",
+      "message": "This server does not serve the resource transcripts yet: GET /v1/installation names those that it serves.",
+      "parameter": null
+    }
+  }
+}
