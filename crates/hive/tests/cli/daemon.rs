@@ -263,6 +263,16 @@ fn code_of(command: &str, serves: &[Resource]) -> i32 {
         // The asks of `hive jobs` (block B34), named by their routes: its module is built in the
         // change that adds the look.
         "jobs" => &["events.list"],
+        // The asks of `hive why` (block B36), named by their routes for the same reason: the
+        // decisions of the router, and the lists that name the runs, the projects, the nodes and
+        // the accounts of a decision.
+        "why" => &[
+            "placements.list",
+            "runs.tree",
+            "projects.list",
+            "nodes.list",
+            "accounts.list",
+        ],
         other => panic!("hive {other} is no look that this test knows: name its ASKS here"),
     };
     let served = asks
