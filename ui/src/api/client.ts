@@ -25,7 +25,7 @@
 import { browserId, COMMAND } from "./command.ts";
 import type { Accepted, Credential, Operations, Problem } from "./generated.ts";
 import type { Press } from "./press.ts";
-import { type Asked, type Command, type Read, ROUTES } from "./routes.ts";
+import { type Asked, type Command, type Read, ROUTES, type Streamed } from "./routes.ts";
 
 /** What sends a request: `window.fetch` in the page, a fake in a test. */
 export type Send = (target: string, init: RequestInit) => Promise<Response>;
@@ -149,8 +149,13 @@ export class Api {
   /** Opens the live stream after `after`, or after `lastId` where a reconnect names one, narrowed as
    * `query` says. The body is read by [`./stream.ts`]. */
   async live(query: Operations["events.live"]["query"], lastId: string | null, signal: AbortSignal): Promise<Response> {
+    return this.stream("events.live", { query }, lastId, signal);
+  }
+
+  /** Opens the stream of a route, which goes on after `lastId` where a reconnect names one. */
+  async stream<K extends Streamed>(id: K, ask: Ask<K>, lastId: string | null, signal: AbortSignal): Promise<Response> {
     const headers: Record<string, string> = lastId === null ? {} : { "Last-Event-ID": lastId };
-    return this.#ask(ROUTES["events.live"].path, { query }, { method: "GET", headers, signal }, true);
+    return this.#ask(ROUTES[id].path, ask, { method: "GET", headers, signal }, true);
   }
 
   async #ask(path: string, ask: { values?: object; query?: object }, init: RequestInit, credential: boolean): Promise<Response> {

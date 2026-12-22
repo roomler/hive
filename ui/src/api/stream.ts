@@ -1,5 +1,10 @@
 // The frames of the live stream, read from the body of its answer as it comes.
 //
+// The API has two streams, that of the events and that of a conversation, whose frames have names of
+// their own. `FieldReader` cuts the text of either into the fields of its frames, and `bodyOf` reads the
+// body of an answer through it. What is a frame of the events is said here, and what is one of a
+// conversation where the page reads it (`../transcript/`).
+//
 // A line ends at LF, at CRLF or at CR alone, also where a chunk of the body ends between the CR
 // and the LF of one end. A frame ends at an empty line. A frame holds `id`, `event`, `retry` and
 // `data` fields, and a line that starts with `:` is a comment. A frame of a name that this build
@@ -29,8 +34,8 @@ export function isStream(contentType: string | null): boolean {
   return contentType.split(";")[0]!.trim().toLowerCase() === CONTENT_TYPE;
 }
 
-/** The fields of one frame as they came. */
-interface Fields {
+/** The fields of one frame as they came. `comment` is whether a comment stood in it. */
+export interface Fields {
   id: string | null;
   event: string | null;
   retry: string | null;
@@ -42,14 +47,14 @@ function empty(): Fields {
   return { id: null, event: null, retry: null, data: [], comment: false };
 }
 
-/** Reads frames from the text of a body, chunk by chunk. */
-export class FrameReader {
+/** Reads the fields of frames from the text of a body, chunk by chunk. */
+export class FieldReader {
   #rest = "";
   #endedWithCr = false;
   #fields: Fields = empty();
 
-  /** The frames that end in `chunk`, with what came before it. */
-  push(chunk: string): Frame[] {
+  /** The fields of each frame that ends in `chunk`, with what came before it. */
+  push(chunk: string): Fields[] {
     // An empty chunk, as a body may bring or a character cut between two chunks gives, says
     // nothing, and leaves a CR at the end of the chunk before waiting for its LF.
     if (chunk === "") return [];
@@ -58,19 +63,20 @@ export class FrameReader {
     this.#endedWithCr = text.endsWith("\r");
     const lines = (this.#rest + text).split(/\r\n|\r|\n/);
     this.#rest = lines.pop() ?? "";
-    const frames: Frame[] = [];
+    const frames: Fields[] = [];
     for (const line of lines) {
-      const frame = this.#line(line);
-      if (frame !== null) frames.push(frame);
+      const fields = this.#line(line);
+      if (fields !== null) frames.push(fields);
     }
     return frames;
   }
 
-  #line(line: string): Frame | null {
+  /** The fields of the frame that `line` ends, or `null` where it ends none. */
+  #line(line: string): Fields | null {
     if (line === "") {
       const fields = this.#fields;
       this.#fields = empty();
-      return frameOf(fields);
+      return fields;
     }
     if (line.startsWith(":")) {
       this.#fields.comment = true;
@@ -85,12 +91,29 @@ export class FrameReader {
   }
 }
 
+/** The frames that both streams have, `retry` and the comment that shows the connection to live, or
+ * `null` where the fields make neither. */
+export function plainFrame(fields: Fields): { kind: "retry"; ms: number } | { kind: "alive" } | null {
+  if (fields.event !== null || fields.data.length > 0) return null;
+  if (fields.retry !== null && /^[0-9]+$/.test(fields.retry)) return { kind: "retry", ms: Number(fields.retry) };
+  return fields.id === null && fields.comment ? { kind: "alive" } : null;
+}
+
+/** Reads frames of the events from the text of a body, chunk by chunk. */
+export class FrameReader {
+  readonly #fields = new FieldReader();
+
+  /** The frames that end in `chunk`, with what came before it. */
+  push(chunk: string): Frame[] {
+    return this.#fields.push(chunk).flatMap((fields) => frameOf(fields) ?? []);
+  }
+}
+
 /** The frame that a set of fields makes, or `null` for one that the page passes over. */
 function frameOf(fields: Fields): Frame | null {
-  if (fields.retry !== null && /^[0-9]+$/.test(fields.retry) && fields.event === null && fields.data.length === 0) {
-    return { kind: "retry", ms: Number(fields.retry) };
-  }
-  if (fields.event === null && fields.data.length === 0 && fields.id === null) return fields.comment ? { kind: "alive" } : null;
+  const plain = plainFrame(fields);
+  if (plain !== null) return plain;
+  if (fields.event === null && fields.data.length === 0 && fields.id === null) return null;
   const known = fields.event === "event" || fields.event === "reset" || fields.event === "caught_up";
   if (!known) return { kind: "other", id: fields.id, event: fields.event };
   if (fields.id === null) return null;
@@ -105,12 +128,16 @@ function frameOf(fields: Fields): Frame | null {
   }
 }
 
-/** The frames of an answer of the stream, as its body comes. */
-export async function* framesOf(answer: Response): AsyncGenerator<Frame> {
+/** The frames of an answer of the stream of events, as its body comes. */
+export function framesOf(answer: Response): AsyncGenerator<Frame> {
+  return bodyOf(answer, new FrameReader());
+}
+
+/** What `frames` makes of the text of an answer of a stream, as its body comes. */
+export async function* bodyOf<F>(answer: Response, frames: { push(chunk: string): F[] }): AsyncGenerator<F> {
   if (!isStream(answer.headers.get("Content-Type")) || answer.body === null) {
     throw new Error("the answer is no stream");
   }
-  const frames = new FrameReader();
   const decoder = new TextDecoder();
   // A reader, and not `for await`: not every engine iterates a stream.
   const body = answer.body.getReader();

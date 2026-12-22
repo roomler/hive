@@ -2,7 +2,8 @@
 // which builds no mock and starts no browser. It takes the arguments of the mock and reads only
 // `--home` and `--origin`, listens on a port of the loopback that the system gives, writes the
 // `api.json` of the home, says the two lines of the mock, and answers `release <n>` and `stop` on its
-// input as the mock does. Every request it answers with 404.
+// input as the mock does, and `append <n>` where it was started with `--transcripts`. Every request it
+// answers with 404.
 //
 // Two arguments before those of the mock change what it does:
 //
@@ -53,5 +54,6 @@ for await (const line of createInterface({ input: process.stdin })) {
   if (line === "stop") break;
   const release = /^release (\d+)$/.exec(line);
   if (release !== null) process.stdout.write(`released ${release[1]}\n`);
+  if (/^append \d+$/.test(line)) process.stdout.write(value("--transcripts") === undefined ? "no conversation\n" : `${line}\n`);
 }
 server.close();

@@ -127,6 +127,27 @@ test("the port of the preview is held while the mock starts, so a mock that trie
   }
 });
 
+test("a flow gives the mock arguments of its own and the lines of its input, and fails where the mock does not say that it did as told", async () => {
+  const { parts, end } = standIns(0);
+  try {
+    const server = await mock("stand-in", parts, ["--transcripts", "7"]);
+    try {
+      await server.release?.(3);
+      await server.tell?.("append 2");
+    } finally {
+      await server.stop();
+    }
+    const without = await mock("stand-in", parts);
+    try {
+      await assert.rejects(without.tell!("append 2"), { message: 'the mock said "no conversation" to append 2' });
+    } finally {
+      await without.stop();
+    }
+  } finally {
+    await end();
+  }
+});
+
 test("a mock that ends before it says anything fails the server with its sentence, and is stopped with its home removed", async () => {
   const told = mkdtempSync(join(tmpdir(), "hive-ends-told-"));
   const file = join(told, "told.json");

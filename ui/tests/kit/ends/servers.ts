@@ -50,6 +50,9 @@ export interface Server {
   /** Releases the log up to `after` events, where the server is the mock. The daemon of a flow
    * holds one checkpoint, and has no `release`. */
   release?(after: number): Promise<void>;
+  /** Gives the mock a line of its standard input, as `append 3` for the conversations that it serves,
+   * and waits until it says that it did so. */
+  tell?(line: string): Promise<void>;
   /** A one-time code, made with the token of the home. */
   code(): Promise<string>;
   /** Asks the API at `target` with the token of the home, for the oracle of a flow. */
@@ -158,14 +161,15 @@ const built: Parts = {
 /** The mock on a golden log of the kit, `crates/hive-testkit/logs/<log>`, with nothing released,
  * and the preview of the build before it. Where another listener takes the port of the preview
  * before the preview binds it, what was started is stopped and the mock begins again on a new
- * port, at most `TRIES` times. */
-export async function mock(log: string, parts: Parts = built): Promise<Server> {
+ * port, at most `TRIES` times. `more` are arguments of the mock beside those that every flow gives, as
+ * `--transcripts 200`. */
+export async function mock(log: string, parts: Parts = built, more: readonly string[] = []): Promise<Server> {
   let port = 0;
   for (let attempt = 0; attempt < TRIES; attempt += 1) {
     const held = await hold();
     port = held.port;
     try {
-      return await begin(log, parts, held);
+      return await begin(log, parts, held, more);
     } catch (error) {
       await held.letGo();
       if (!taken(error, port)) throw error;
@@ -176,13 +180,13 @@ export async function mock(log: string, parts: Parts = built): Promise<Server> {
 
 /** The mock and the preview on the port that `held` holds, which is let go right before the
  * preview binds it. Where this fails, what it started is stopped and the port let go. */
-async function begin(log: string, parts: Parts, held: Held): Promise<Server> {
+async function begin(log: string, parts: Parts, held: Held, more: readonly string[]): Promise<Server> {
   const { port } = held;
   const origin = `http://127.0.0.1:${port}`;
   const [program, ...before] = parts.command();
   if (program === undefined) throw new Error("the mock has no program");
   const home = mkdtempSync(join(tmpdir(), "hive-ends-home-"));
-  const child = spawn(program, [...before, "--log", join(LOGS, log), "--home", home, "--hold", "--origin", origin], {
+  const child = spawn(program, [...before, "--log", join(LOGS, log), "--home", home, "--hold", "--origin", origin, ...more], {
     stdio: ["pipe", "pipe", "inherit"],
   });
   running.add(child);
@@ -239,14 +243,17 @@ async function begin(log: string, parts: Parts, held: Held): Promise<Server> {
       if (!answer.ok) throw new Error(`the mock answered ${answer.status} to ${method} ${target}: ${text}`);
       return JSON.parse(text) as unknown;
     };
+    /** Writes a line to the mock, and fails where it does not say `done`. */
+    const tell = async (told: string, done: string): Promise<void> => {
+      child.stdin?.write(`${told}\n`);
+      const said = await line();
+      if (said !== done) throw new Error(`the mock said ${JSON.stringify(said)} to ${told}`);
+    };
     return {
       origin,
       home,
-      async release(after) {
-        child.stdin?.write(`release ${after}\n`);
-        const said = await line();
-        if (said !== `released ${after}`) throw new Error(`the mock said ${JSON.stringify(said)} to release ${after}`);
-      },
+      release: (after) => tell(`release ${after}`, `released ${after}`),
+      tell: (told) => tell(told, told),
       async code() {
         return ((await ask("/v1/codes", "POST")) as { code: string }).code;
       },

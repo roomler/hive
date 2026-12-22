@@ -2,7 +2,7 @@
 // check to what the document says of that id. A route that the document gains needs no line here
 // until a tab of the page asks it. `agents.uses`, `events.list` and `findings.list` stand here for the
 // graph of B18 before it asks them, and `sessions.get`, `inbox.get` and the four commands for the actions
-// of the Cockpit, B38, before it sends them.
+// of the Cockpit, B38, before it sends them. The two of `transcripts` are for the view of a conversation.
 
 import type { Accepted, Operations } from "./generated.ts";
 
@@ -32,6 +32,8 @@ export const ROUTES = {
   "accounts.list": { method: "GET", path: "/v1/accounts" },
   "cost.get": { method: "GET", path: "/v1/cost" },
   "events.live": { method: "GET", path: "/v1/events/live" },
+  "transcripts.get": { method: "GET", path: "/v1/transcripts/{session}" },
+  "transcripts.live": { method: "GET", path: "/v1/transcripts/{session}/live" },
   "open.redeem": { method: "POST", path: "/v1/open" },
   "sessions.stop": { method: "POST", path: "/v1/sessions/{session}/stop" },
   "sessions.interrupt": { method: "POST", path: "/v1/sessions/{session}/interrupt" },
@@ -45,6 +47,11 @@ export type Asked = keyof typeof ROUTES;
 /** The id of a route that the page asks with `GET` and that answers one JSON body. */
 export type Read = {
   [K in Asked]: Operations[K]["method"] extends "GET" ? (Operations[K]["stream"] extends false ? K : never) : never;
+}[Asked];
+
+/** The id of a route that the page asks with `GET` and that answers a stream. */
+export type Streamed = {
+  [K in Asked]: Operations[K]["stream"] extends true ? K : never;
 }[Asked];
 
 /** The id of a route that is a command of the person: a `POST` that answers `202` with `Accepted`. */

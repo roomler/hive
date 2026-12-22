@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { type Frame, FrameReader, framesOf, isStream } from "../../src/api/stream.ts";
+import { bodyOf, FieldReader, type Frame, FrameReader, framesOf, isStream, plainFrame } from "../../src/api/stream.ts";
 
 const BODY = [
   "retry: 2000",
@@ -97,6 +97,14 @@ test("the frames of a body come whole where a chunk ends inside a character", as
   assert.ok(frame?.kind === "event" && frame.data.state === "unread");
   assert.equal(frame.data.unread.reason, "é");
   assert.equal(frame.id, "s.1");
+});
+
+test("another stream reads the fields of its own frames, and the two frames that both streams have", async () => {
+  const text = "retry: 3000\n\n: alive\n\nid: 9.c\nevent: words_came\ndata: {\"a\":\ndata: 1}\n\n";
+  const fields = [];
+  for await (const one of bodyOf(streamed([new TextEncoder().encode(text)]), new FieldReader())) fields.push(one);
+  assert.deepEqual(fields.map(plainFrame), [{ kind: "retry", ms: 3000 }, { kind: "alive" }, null]);
+  assert.deepEqual([fields[2]!.id, fields[2]!.event, fields[2]!.data], ["9.c", "words_came", ['{"a":', "1}"]]);
 });
 
 test("an answer that is no stream is refused before its body is read", async () => {
