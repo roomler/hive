@@ -14,12 +14,14 @@
 //! <folder>/running/<id>     one file for each process that runs, removed as the process ends
 //! <folder>/scripts/<id>.json  the script of each session that the harness can play
 //! <folder>/said/<id>        the count at which a session that is taken up again goes on
+//! <folder>/stream/<id>      what the processes of a session wrote on their standard output
 //! ```
 //!
 //! The program writes the journal, the files under `running/` and under `said/`, and the
-//! installer writes the version and the scripts. A process of a session writes its line under
-//! `running/` as it starts, writes it again with each line that it is sent, and removes it as it
-//! ends, by any way it ends but a kill. The count under `said/` is written as the session goes
+//! installer writes the version and the scripts, and what each process that it started wrote on its
+//! standard output, which is the stream where the session has one. A process of a session writes
+//! its line under `running/` as it starts, writes it again with each line that it is sent, and
+//! removes it as it ends, by any way it ends but a kill. The count under `said/` is written as the session goes
 //! past each step, before the conductor hears that the step is done, so that a process that takes
 //! the session up again says nothing twice.
 //!
@@ -274,6 +276,14 @@ impl Installed {
             .collect();
         running.sort();
         running.into_iter().map(|(_, line)| line).collect()
+    }
+
+    /// What the processes of a session that the installer started wrote on their standard output so
+    /// far, one process after another, each byte as it came: empty where they wrote nothing yet. The
+    /// last line may be in the middle of its write, and has no line feed until it is whole. A
+    /// process may have gone past a step whose line is not here yet.
+    pub fn stream(&self, session: &str) -> Vec<u8> {
+        fs::read(self.folder.join("stream").join(session)).unwrap_or_default()
     }
 
     /// The count at which a session that is taken up again goes on, 0 where it said nothing yet.
@@ -560,8 +570,8 @@ impl Install for Memory {
 /// where [`Folder::with_dialect`] names no other, with none of the variables of the fake harness that the test inherited, and with a conductor of its own
 /// on the loopback that grants each place as the session asks for it. So it plays freely, and it
 /// ends with the process of the test that started it, since a session whose conductor is gone
-/// ends. Its standard output, the stream, is read to its end and kept nowhere. A process that is
-/// left when the folder is dropped is killed.
+/// ends. Its standard output, the stream, is read to its end and kept in the folder, by the session
+/// ([`Installed::stream`]). A process that is left when the folder is dropped is killed.
 pub struct Folder {
     folder: PathBuf,
     program: PathBuf,
@@ -627,7 +637,7 @@ impl Folder {
         if folder.exists() {
             fs::remove_dir_all(&folder)?;
         }
-        for each in ["running", "scripts", "said"] {
+        for each in ["running", "scripts", "said", "stream"] {
             fs::create_dir_all(folder.join(each))?;
         }
         Ok(Self {
@@ -688,8 +698,16 @@ impl Folder {
         let (sender, heard) = mpsc::channel();
         let output = child.stdout.take();
         let ended = sender.clone();
+        let kept = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.folder.join("stream").join(session));
         thread::spawn(move || {
             if let Some(mut output) = output {
+                if let Ok(mut kept) = kept {
+                    let _ = io::copy(&mut output, &mut kept);
+                }
+                // What could not be kept is still read, so that the process never waits to write.
                 let _ = io::copy(&mut output, &mut io::sink());
             }
             let _ = ended.send(Heard::Ended);

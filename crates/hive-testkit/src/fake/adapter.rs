@@ -2267,6 +2267,96 @@ mod tests {
         );
     }
 
+    /// The installed harness in a folder keeps what each process of a session writes on its
+    /// standard output, by session: the whole stream once the process ended, and after it what a
+    /// process that takes the session up again writes. A session that it has no process of has an
+    /// empty stream.
+    #[test]
+    fn a_folder_keeps_the_stream_of_each_session_whole_and_apart() {
+        let scratch = live::Scratch::new();
+        let folder = Folder::new(scratch.path().join("installed"), live::the_program())
+            .unwrap_or_else(|error| panic!("the folder of the harness was not made: {error}"));
+        folder.install(Some(version_of("1.0.0")));
+        folder.script(example::script(vec![
+            (0, Step::Start { resumed_from: None }),
+            (1000, Step::Await(Awaited::Interrupt)),
+            (
+                2000,
+                Step::Prompt {
+                    text: "Go on.".into(),
+                    nobody: false,
+                },
+            ),
+            (3000, Step::Await(Awaited::Stop)),
+            (4000, Step::End { exit: 0 }),
+        ]));
+        let lines = |session: &str| {
+            let stream = folder.installed().stream(session);
+            assert!(
+                stream.is_empty() || stream.ends_with(b"\n"),
+                "the last line of the stream of {session} is not whole, though its process ended"
+            );
+            String::from_utf8_lossy(&stream)
+                .lines()
+                .map(|line| {
+                    serde_json::from_str::<serde_json::Value>(line)
+                        .unwrap_or_else(|error| panic!("a line of the stream is no JSON: {error}"))
+                })
+                .collect::<Vec<_>>()
+        };
+        // A stop that comes before a session is granted its first place ends it with nothing
+        // written, so each process is stopped only once it went past the steps of this count.
+        let play = |started: Started, sent: Option<&Came>, count: u64| {
+            folder
+                .start(&native::flags(&started))
+                .unwrap_or_else(|error| panic!("the session did not start: {error}"));
+            if let Some(came) = sent {
+                folder
+                    .send("coordinator", &native::input_of(came))
+                    .unwrap_or_else(|error| panic!("the session took no line: {error}"));
+            }
+            crate::runner::process::until(
+                core::time::Duration::from_secs(60),
+                core::time::Duration::from_millis(5),
+                || (folder.installed().said("coordinator") == count).then_some(()),
+            )
+            .unwrap_or_else(|| panic!("the session did not go on at the count {count}"));
+            folder
+                .end("coordinator")
+                .unwrap_or_else(|error| panic!("the session did not end: {error}"));
+        };
+        play(
+            Started {
+                session: Some("coordinator".into()),
+                ..Started::default()
+            },
+            None,
+            1,
+        );
+        let first = lines("coordinator");
+        assert!(
+            !first.is_empty(),
+            "the stream of the session is not kept: look at connected in crates/hive-testkit/src/fake/install.rs"
+        );
+        play(
+            Started {
+                resume: Some("coordinator".into()),
+                ..Started::default()
+            },
+            Some(&Came::Interrupt),
+            3,
+        );
+        let both = lines("coordinator");
+        assert!(
+            both.len() > first.len() && both.starts_with(&first),
+            "the stream of the process that took the session up again does not follow the one before: {both:?}"
+        );
+        assert!(
+            lines("another").is_empty(),
+            "a session that ran no process has a stream"
+        );
+    }
+
     /// The same calls of control give the same journal and the same processes, kept in memory and
     /// kept in a folder by the program: `--version` once for the token and once as the session
     /// starts, the start with its flags, each line sent, and the stop; one process while the
