@@ -629,13 +629,14 @@ export default [
     done: [
       ["script", "A fixture altered on purpose makes the canary open a ticket with the right diff."],
       ["script", "The smoke's totals match the provider's within 2 % for seven nights in a row. The nights may run inside the three days of use of B26, and the line holds before phase 2 is switched on: B24 is closed before B40 starts."],
-      ["person", "The API key is stored as a repository secret with a daily cap, by the person."],
+      ["person", "The API key is stored as the secret `CANARY_API_KEY` of the environment `canary`, with a daily cap, by the person."],
+      ["person", "The provider's report is read through workload identity federation, by the person: an organisation of the provider that holds only the canary's account, a rule bound to the environment `canary-provider`, and its ids in the variable `CANARY_FEDERATION` of the repository."],
     ],
     tests: [
       ["live", "The canary and the smoke, nightly, on Linux. Weekly on Windows and macOS."],
       ["integration", "The shape differ on seeded changes: a new key, a changed type, a missing event."],
     ],
-    needs: ["B12 and B13.", "B26 does not wait for this block, on the person's decision of 2026-12-17: its seven nights in a row may run inside the three days of use of B26, and B40 starts after it.", "An API account with a budget, and its key as a repository secret, from the person."],
+    needs: ["B12 and B13.", "B26 does not wait for this block, on the person's decision of 2026-12-17: its seven nights in a row may run inside the three days of use of B26, and B40 starts after it.", "An API account with a budget, and its key as the secret `CANARY_API_KEY` of the environment `canary`, from the person.", "The federation through which the smoke reads the provider's report, which the line of seven nights needs, from the person."],
     open: [["How large is the nightly cap?", "One US dollar. The smoke is a single short session."]],
     refs: ["docs/testing.md (no model in a test)", "docs/concepts/harness.md (capabilities)"],
   },

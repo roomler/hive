@@ -51,12 +51,12 @@ A checklist line names who may tick it, as on the [task and checklist](concepts/
 | Phase | a script | a verifier | a node | the person |
 |---|---|---|---|---|
 | **0 · Foundations** | 15 | 1 | 0 | 6 |
-| **1 · See** | 53 | 4 | 4 | 13 |
+| **1 · See** | 53 | 4 | 4 | 14 |
 | **2 · Steer** | 42 | 2 | 2 | 8 |
 | **3 · Launch** | 35 | 1 | 3 | 6 |
 | **4 · Spread** | 25 | 0 | 9 | 6 |
 | **5 · Know** | 17 | 1 | 1 | 4 |
-| **All** | **187** | **9** | **19** | **43** |
+| **All** | **187** | **9** | **19** | **44** |
 <!-- /generated:checkers -->
 
 The last block of each phase is its **acceptance**. Its checklist is the "Done when" cell of the [phase table](architecture.md#12-phases), and it is closed by use, not by tests. It also carries the budget for the fixes that daily use turns up, set at 15 % of the phase's size.
@@ -668,12 +668,12 @@ Agents do the building. The person decides, signs in, and uses what was built.
 | Phase | On its blocks | On its acceptance | Together | Checklist lines only the person can tick |
 |---|---|---|---|---|
 | **0 · Foundations** | 4 h |  | 4 h | 6 |
-| **1 · See** | 13 h | 6 h | 19 h | 13 |
+| **1 · See** | 13 h | 6 h | 19 h | 14 |
 | **2 · Steer** | 11.5 h | 10 h | 21.5 h | 8 |
 | **3 · Launch** | 7.5 h | 6 h | 13.5 h | 6 |
 | **4 · Spread** | 10 h | 8 h | 18 h | 6 |
 | **5 · Know** | 3.5 h | 4 h | 7.5 h | 4 |
-| **All** |  |  | **83.5 h** | 43 |
+| **All** |  |  | **83.5 h** | 44 |
 <!-- /generated:person -->
 
 The figure for a block is the time for its gates and answers. The figure for an acceptance is the time the acceptance itself takes, not the days of ordinary work during which the phase is in use.
