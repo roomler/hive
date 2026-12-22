@@ -159,6 +159,24 @@ fn install_starts_the_daemon_and_a_scenario_runs_through_the_command_line() {
         Some(0),
         "install starts the daemon now: {status:?}"
     );
+    // What the Task Scheduler gives back of the task is the task as it would be written, so that a
+    // second install leaves it as it is: with the least rights, and for its user to change.
+    #[cfg(windows)]
+    {
+        use hive::daemon::install::windows::{Found, Standing, standing, task, user};
+
+        let found = task(&entry.name()).expect("the Task Scheduler answers");
+        let Found::Task(task) = found else {
+            panic!("the task stands: {found:?}");
+        };
+        let user = user().expect("Windows names the user");
+        assert_eq!(
+            standing(&task, &entry, &user),
+            Standing::Right,
+            "{task:?} {user:?}"
+        );
+        assert!(!task.xml.contains("HighestAvailable"), "{task:?}");
+    }
     let again = run(home.folder(), &["daemon", "install"]);
     assert_eq!(again.code(), Some(0), "install is done twice: {again:?}");
     // The logon, as the system's own start of the entry stands for it.

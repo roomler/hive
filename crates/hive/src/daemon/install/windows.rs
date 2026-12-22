@@ -5,7 +5,12 @@
 //!
 //! - a logon trigger of the user alone (`<LogonTrigger><UserId>`), which a user may make without
 //!   elevation, where a trigger of any user needs it;
-//! - the principal: the user, `InteractiveToken`, `LeastPrivilege`;
+//! - the principal: the user, `InteractiveToken`, `LeastPrivilege`, whoever registers it: a task
+//!   that its user may change and that ran elevated would be a way to more rights;
+//! - who may change it: the user, SYSTEM and the administrators, and nobody else
+//!   ([`descriptor`]). Without that, a task that an elevated process registers, as one of a
+//!   session of OpenSSH of an administrator is, may be changed and removed by an elevated process
+//!   alone, and the terminal of the same user on the desktop is refused;
 //! - the user, in both places, by the SID of the token of this process
 //!   ([`crate::daemon::home::user_sid`]), and by no name: the variables that name a user are what
 //!   the program above set, and a session of OpenSSH has the workgroup in `USERDOMAIN`, which is
@@ -29,18 +34,67 @@
 //! the default one with the flag `--home` of `hive daemon`, quoted as a program of Windows reads
 //! its command line.
 //!
-//! The task of an entry is read with `/Query /TN <name> /XML ONE` ([`installed`]). That query
-//! fails alike for a task that is not there and for a Task Scheduler that did not answer, in words
-//! of the language of the system, so where it fails the list of every task, in the form of CSV
-//! and without a line of headings, tells the two apart: a task that the list does not name is not
-//! there, and a task that it names, or a list that failed as well, is an error (`installed_of`).
-//! A task is found and removed by its own name and read for its program alone, so an entry that an
-//! older Hive wrote, which names the user as `DOMAIN\name`, is found, removed and written anew as
-//! any other.
+//! A task is read through the interface of the Task Scheduler (`windows/scheduler.rs`): its XML, and
+//! who may change it. It is found and removed by its own name and read for its program alone, so an
+//! entry that an older Hive wrote, which names the user as `DOMAIN\name`, is found, removed and
+//! written anew as any other.
+//!
+//! An install reads the task that stands before it writes one ([`standing`]). A task that is as it
+//! would be written, with the rights that hold for it on this machine, is left as it is. What counts
+//! of its principal and its settings is listed by name ([`COUNTS`]), `Volatile` and
+//! `DisallowStartOnRemoteAppSession` among them; any other setting is no difference. Any other task
+//! is removed first and then written anew, since a task that is written over another keeps the
+//! rights of that one, though its XML gives back the new descriptor (measured on Windows 11). Where
+//! the new one is not made, the one before is put back. Where the Task Scheduler refuses the
+//! removal, as it does for a task that an elevated process of an older Hive registered, a task that
+//! starts this daemon as it should is kept with a warning, and one that does not is the error
+//! [`super::Locked`]. Both name the command that takes the task away.
+//!
+//! All users of a machine share the folder of the tasks. A task that runs as another user, or that
+//! this user may not read, is no entry of this one: it is neither changed nor removed, also by a
+//! process that may.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use super::Entry;
+
+#[cfg(windows)]
+mod scheduler;
+
+/// What stands under the name of a task.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Found {
+    /// No task.
+    No,
+    /// A task that this user may not read, so one of another user: a user may read the task that
+    /// runs as that user, whoever registered it.
+    Closed,
+    /// A task.
+    Task(Task),
+}
+
+/// A task as the Task Scheduler gives it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Task {
+    /// Its XML.
+    pub xml: String,
+    /// Who may read, change and remove it, as it holds on this machine, in the words of Windows for
+    /// a security descriptor, where they read.
+    pub rights: Option<String>,
+}
+
+/// The user of a task.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct User {
+    /// The SID, such as `S-1-5-21-...`.
+    pub sid: String,
+    /// The name, as `DOMAIN\name`, where Windows knows it: the Task Scheduler gives the user of a
+    /// trigger by it, whatever was written.
+    pub name: Option<String>,
+    /// The rights that Hive gives the task of the user ([`descriptor`]), as Windows writes them.
+    pub rights: String,
+}
 
 /// The XML of the task of an entry, for the user `user`: the text of the user's SID, such as
 /// `S-1-5-21-...`.
@@ -50,12 +104,14 @@ pub fn task_xml(entry: &Entry, user: &str) -> String {
     let program = escaped(&entry.program.to_string_lossy());
     let home = escaped(&entry.home.to_string_lossy());
     let arguments = escaped(&arguments(entry));
+    let descriptor = descriptor(&user);
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
     <Description>Starts the Hive daemon of the home {home} at the logon of its user.</Description>
     <URI>\{name}</URI>
+    <SecurityDescriptor>{descriptor}</SecurityDescriptor>
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>
@@ -103,6 +159,16 @@ pub fn task_xml(entry: &Entry, user: &str) -> String {
 </Task>
 "#
     )
+}
+
+/// Who may read, change and remove the task of the user `user`, a SID, in the words of Windows for a
+/// security descriptor: SYSTEM, the administrators and the user, each in full, and nobody by the
+/// folder of the task (`P`). The Task Scheduler adds that the user may read it, and gives the text
+/// back as it was written. It names no owner, which a user without elevation may not set.
+fn descriptor(user: &str) -> String {
+    const SYSTEM: &str = "S-1-5-18";
+    const ADMINISTRATORS: &str = "S-1-5-32-544";
+    format!("D:P(A;;FA;;;{SYSTEM})(A;;FA;;;{ADMINISTRATORS})(A;;FA;;;{user})")
 }
 
 /// The arguments of the program of the task: `daemon --detached`, and `--home` with the home where
@@ -161,93 +227,455 @@ fn escaped(text: &str) -> String {
     )
 )]
 fn program_of(xml: &str) -> Option<String> {
-    let start = xml.find("<Command>")? + "<Command>".len();
-    let end = start + xml[start..].find("</Command>")?;
-    Some(
-        xml[start..end]
-            .trim()
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&apos;", "'")
-            .replace("&amp;", "&"),
-    )
+    element(xml, "Command").map(unescaped)
 }
 
-/// The file of the XML that `schtasks.exe` reads, beside the files of the home: written in UTF-16
-/// with its mark, as the XML says, and removed once the task is registered.
-#[cfg(windows)]
-fn task_file(entry: &Entry, xml: &str) -> std::io::Result<std::path::PathBuf> {
-    let file = entry.home.join(format!("{}.task.xml", entry.name()));
-    let mut bytes = vec![0xff, 0xfe];
-    for unit in xml.encode_utf16() {
-        bytes.extend_from_slice(&unit.to_le_bytes());
+/// What the first element `name` of `xml` holds, as it is written there.
+fn element<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
+    let open = format!("<{name}");
+    let mut rest = xml;
+    loop {
+        rest = &rest[rest.find(&open)? + open.len()..];
+        // The name of another element may begin with this one.
+        if rest.starts_with(|next: char| next == '>' || next == '/' || next.is_whitespace()) {
+            break;
+        }
     }
-    std::fs::write(&file, bytes)?;
-    Ok(file)
+    let (tag, held) = rest.split_once('>')?;
+    if tag.ends_with('/') {
+        return Some("");
+    }
+    held.split_once(&format!("</{name}>")).map(|(held, _)| held)
+}
+
+/// The names of the elements in `xml`, sorted, but for `Enabled`, which the Task Scheduler leaves out
+/// where it is `true` and which is held by its value ([`COUNTS`]).
+fn elements(xml: &str) -> Vec<&str> {
+    let mut names: Vec<&str> = xml
+        .split('<')
+        .skip(1)
+        .filter_map(|tag| {
+            tag.split(|next: char| next == '>' || next == '/' || next.is_whitespace())
+                .next()
+        })
+        .filter(|name| !name.is_empty() && *name != "Enabled")
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+/// A text that XML holds, as it was before [`escaped`].
+fn unescaped(text: &str) -> String {
+    text.trim()
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// A task that stands under the name of an entry, held against the one that an install would write.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Standing {
+    /// It is as it would be written: an install leaves it as it is.
+    Right,
+    /// It starts this daemon at the logon of this user, with the least rights, and differs in what
+    /// is around that: who may change it, or a setting that lets it start all the same.
+    Serves,
+    /// It does not start this daemon as it should.
+    Other,
+}
+
+/// What of a task counts, by the element that holds it: the path of the element, what the Task
+/// Scheduler takes where the element is missing, as it leaves out what is the default, and whether
+/// the task starts the daemon as it should only where this is right.
+const COUNTS: [(&[&str], &str, bool); 21] = [
+    (&["Actions", "Exec", "Command"], "", true),
+    (&["Actions", "Exec", "Arguments"], "", true),
+    (&["Principals", "Principal", "LogonType"], "", true),
+    (
+        &["Principals", "Principal", "RunLevel"],
+        "LeastPrivilege",
+        true,
+    ),
+    (
+        &["Principals", "Principal", "ProcessTokenSidType"],
+        "default",
+        true,
+    ),
+    (&["Triggers", "LogonTrigger", "Enabled"], "true", true),
+    (&["Settings", "Enabled"], "true", true),
+    // A task that is volatile is gone at the next start of Windows.
+    (&["Settings", "Volatile"], "false", true),
+    (
+        &["Settings", "DisallowStartOnRemoteAppSession"],
+        "false",
+        true,
+    ),
+    (&["Actions", "Exec", "WorkingDirectory"], "", false),
+    (&["Settings", "MultipleInstancesPolicy"], "IgnoreNew", false),
+    (&["Settings", "DisallowStartIfOnBatteries"], "true", false),
+    (&["Settings", "StopIfGoingOnBatteries"], "true", false),
+    (&["Settings", "RunOnlyIfNetworkAvailable"], "false", true),
+    (&["Settings", "RunOnlyIfIdle"], "false", true),
+    (&["Settings", "AllowStartOnDemand"], "true", false),
+    (&["Settings", "Hidden"], "false", false),
+    (&["Settings", "ExecutionTimeLimit"], "PT72H", false),
+    (&["Settings", "Priority"], "7", false),
+    (&["Settings", "RestartOnFailure", "Interval"], "", false),
+    (&["Settings", "RestartOnFailure", "Count"], "", false),
+];
+
+impl User {
+    /// Whether `held`, the user that a task names, is this one: by the SID, or by the name.
+    fn is(&self, held: &str) -> bool {
+        held == self.sid
+            || self
+                .name
+                .as_ref()
+                .is_some_and(|name| name.to_lowercase() == held.to_lowercase())
+    }
+}
+
+/// What the element at `path` of `xml` holds, unescaped.
+fn at(xml: &str, path: &[&str]) -> Option<String> {
+    path.iter()
+        .try_fold(xml, |held, name| element(held, name))
+        .map(unescaped)
+}
+
+/// The user as whom the task `xml` runs, as the task names it: the Task Scheduler gives the SID,
+/// whatever was written.
+fn owner(xml: &str) -> Option<String> {
+    at(xml, &["Principals", "Principal", "UserId"])
+}
+
+/// Whether the rights `given` are those that Hive gives, `wanted`: the same entries, whatever their
+/// order. The Task Scheduler adds that the user may read the task, which the user may anyhow.
+fn as_given(given: &str, wanted: &str) -> bool {
+    let entries = |rights: &str| -> BTreeSet<String> {
+        rights
+            .split('(')
+            .skip(1)
+            .filter_map(|entry| entry.split(')').next())
+            .map(str::to_owned)
+            .collect()
+    };
+    let (given, wanted) = (entries(given), entries(wanted));
+    given.is_superset(&wanted)
+        && given
+            .difference(&wanted)
+            .all(|more| wanted.contains(&more.replace(";FR;", ";FA;")))
+}
+
+/// How the task that the Task Scheduler gave stands to the entry for `user`.
+///
+/// The user, as whom it runs and at whose logon it starts, is named by the SID or by the name. A
+/// task whose triggers or actions hold anything that an install does not write, as a second one, a
+/// delay or an end, is another, and so is one that differs in what starts it, by the list [`COUNTS`]. Its
+/// rights are those that hold on this machine, and not those of its XML. Rights that did not read
+/// are not right.
+pub fn standing(task: &Task, entry: &Entry, user: &User) -> Standing {
+    let xml = task.xml.as_str();
+    let wanted = task_xml(entry, &user.sid);
+    let read = |xml: &str, path: &[&str], missing: &str| {
+        at(xml, path).unwrap_or_else(|| missing.to_owned())
+    };
+    let logon = at(xml, &["Triggers", "LogonTrigger", "UserId"]);
+    if [owner(xml), logon]
+        .iter()
+        .any(|held| !held.as_ref().is_some_and(|held| user.is(held)))
+    {
+        return Standing::Other;
+    }
+    for part in ["Triggers", "Actions"] {
+        let holds = |xml| element(xml, part).map(elements);
+        if holds(xml) != holds(&wanted) {
+            return Standing::Other;
+        }
+    }
+    let mut stands = match &task.rights {
+        Some(rights) if as_given(rights, &user.rights) => Standing::Right,
+        _ => Standing::Serves,
+    };
+    for (path, missing, needed) in COUNTS {
+        if read(xml, path, missing) != read(&wanted, path, missing) {
+            if needed {
+                return Standing::Other;
+            }
+            stands = Standing::Serves;
+        }
+    }
+    stands
+}
+
+/// A file of an XML that `schtasks.exe` reads, beside the files of the home: written in UTF-16 with
+/// its mark, as the XML says. Its drop removes it.
+#[cfg(windows)]
+struct TaskFile(std::path::PathBuf);
+
+#[cfg(windows)]
+impl TaskFile {
+    /// The file of `xml` for the task `name` of the entry, one of its own for each `part` of an
+    /// install.
+    fn write(entry: &Entry, name: &str, part: &str, xml: &str) -> std::io::Result<Self> {
+        let file = Self(entry.home.join(format!("{name}.{part}.xml")));
+        let mut bytes = vec![0xff, 0xfe];
+        for unit in xml.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(&file.0, bytes)?;
+        Ok(file)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for TaskFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// The user that a task of this process names: the SID of its token, as Windows gives it
 /// (the module doc).
 #[cfg(windows)]
-fn user() -> std::io::Result<String> {
-    crate::daemon::home::user_sid().map_err(|error| {
+pub fn user() -> std::io::Result<User> {
+    let sid = crate::daemon::home::user_sid().map_err(|error| {
         std::io::Error::new(
             error.kind(),
             format!("Windows does not say which user this process runs as: {error}"),
         )
+    })?;
+    Ok(User {
+        name: scheduler::name_of(&sid),
+        rights: scheduler::as_windows_writes(&descriptor(&sid))?,
+        sid,
     })
 }
 
 #[cfg(windows)]
-/// Registers the task of an entry, and starts it where no daemon of the home runs.
+/// Registers the task of an entry, where it does not stand as it should, and starts it where no
+/// daemon of the home runs.
 pub fn register(entry: &Entry) -> std::io::Result<(super::Done, Vec<super::Warning>)> {
-    let was = installed(entry)?;
     let name = entry.name();
-    let file = task_file(entry, &task_xml(entry, &user()?))?;
-    let made = super::system(
+    let (done, warnings) = registered(
+        entry,
+        &user()?,
+        &task(&name)?,
+        |part, xml| TaskFile::write(entry, &name, part, xml),
+        || delete(&name),
+        |file| create(&name, file),
+    )?;
+    if !crate::daemon::command::answers(&entry.home) {
+        started(
+            &warnings,
+            || super::system("schtasks", ["/Run", "/TN", &name]).map(drop),
+            || crate::daemon::background::spawn_detached(&entry.program, &entry.home).map(drop),
+        )?;
+    }
+    Ok((done, warnings))
+}
+
+/// Starts the daemon by its task with `run`. A task that this user may not change may be one that
+/// this user may not start either: where `warnings` say so and the Task Scheduler refuses, the
+/// daemon is started with `spawn`, and runs now all the same.
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "the entries of Windows are registered on Windows alone, and by the tests everywhere"
+    )
+)]
+fn started(
+    warnings: &[super::Warning],
+    run: impl FnOnce() -> std::io::Result<()>,
+    spawn: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match run() {
+        Err(_) if !warnings.is_empty() => spawn(),
+        ran => ran,
+    }
+}
+
+/// Registers the task of the entry for `user` with `create`, where what stands under its name,
+/// `found`, is not that already (the module doc). One that stands goes first, with `delete`, so that
+/// its rights go with it, and is put back from its XML where the new one is not made. What `create`
+/// takes is written with `write`, by its part in the install and its XML, before anything is
+/// removed: a home that takes no file keeps the task that stands.
+///
+/// Where the Task Scheduler refuses the task with its descriptor, it is asked for the task without
+/// one, which it gives rights by who registers it.
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "the entries of Windows are registered on Windows alone, and by the tests everywhere"
+    )
+)]
+fn registered<F>(
+    entry: &Entry,
+    user: &User,
+    found: &Found,
+    write: impl Fn(&str, &str) -> std::io::Result<F>,
+    delete: impl FnOnce() -> std::io::Result<()>,
+    mut create: impl FnMut(&F) -> std::io::Result<()>,
+) -> std::io::Result<(super::Done, Vec<super::Warning>)> {
+    let task = own(entry, user, found)?;
+    let stands = task.map(|task| standing(task, entry, user));
+    if stands == Some(Standing::Right) {
+        return Ok((super::Done::AlreadyInstalled, Vec::new()));
+    }
+    let xml = task_xml(entry, &user.sid);
+    let plain = xml.replace(
+        &format!(
+            "    <SecurityDescriptor>{}</SecurityDescriptor>\n",
+            descriptor(&user.sid)
+        ),
+        "",
+    );
+    let (new, plain) = (write("task", &xml)?, write("plain", &plain)?);
+    let before = task.map(|task| write("before", &task.xml)).transpose()?;
+    if task.is_some()
+        && let Err(refused) = delete()
+    {
+        let locked = locked(entry, &refused);
+        return if stands == Some(Standing::Serves) {
+            Ok((
+                super::Done::AlreadyInstalled,
+                vec![super::Warning::Locked(locked)],
+            ))
+        } else {
+            Err(std::io::Error::other(locked))
+        };
+    }
+    if let Err(refused) = create(&new).or_else(|refused| create(&plain).map_err(|_| refused)) {
+        let Some(before) = before else {
+            return Err(refused);
+        };
+        let before = match create(&before) {
+            Ok(()) => "is put back".to_owned(),
+            Err(why) => format!("is removed, and was not put back: {why}"),
+        };
+        return Err(std::io::Error::other(format!(
+            "{refused}; the one that stood before {before}"
+        )));
+    }
+    let was = task.map_or(super::Installed::No, |task| installed_by(&task.xml));
+    Ok((done_of(&was, &entry.program), Vec::new()))
+}
+
+/// The task of `user` in `found`, or none where nothing stands. One of another user is the error
+/// [`super::Locked::Another`].
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "the entries of Windows are registered on Windows alone, and by the tests everywhere"
+    )
+)]
+fn own<'a>(entry: &Entry, user: &User, found: &'a Found) -> std::io::Result<Option<&'a Task>> {
+    let another = match found {
+        Found::No => return Ok(None),
+        Found::Closed => None,
+        Found::Task(task) => match owner(&task.xml) {
+            Some(owner) if user.is(&owner) => return Ok(Some(task)),
+            another => another,
+        },
+    };
+    Err(std::io::Error::other(super::Locked::Another {
+        name: entry.name(),
+        user: another,
+    }))
+}
+
+/// The task of the entry, which stands and which the Task Scheduler did not let this process
+/// change, for the reason `refused`.
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "the entries of Windows are registered on Windows alone, and by the tests everywhere"
+    )
+)]
+fn locked(entry: &Entry, refused: &std::io::Error) -> super::Locked {
+    let name = entry.name();
+    super::Locked::Own {
+        why: refused.to_string(),
+        remove: format!("schtasks /Delete /TN {name} /F"),
+        name,
+    }
+}
+
+#[cfg(windows)]
+/// Asks the Task Scheduler to make the task `name` from the XML in `file`.
+fn create(name: &str, file: &TaskFile) -> std::io::Result<()> {
+    super::system(
         "schtasks",
         [
             "/Create".as_ref(),
             "/XML".as_ref(),
-            file.as_os_str(),
+            file.0.as_os_str(),
             "/TN".as_ref(),
             name.as_ref(),
             "/F".as_ref(),
         ],
-    );
-    let _ = std::fs::remove_file(&file);
-    made?;
-    if !crate::daemon::command::answers(&entry.home) {
-        super::system("schtasks", ["/Run", "/TN", &name])?;
-    }
-    Ok((done_of(&was, &entry.program), Vec::new()))
+    )
+    .map(drop)
 }
 
 #[cfg(windows)]
 /// Unregisters the task of an entry.
 pub fn unregister(entry: &Entry) -> std::io::Result<super::Done> {
-    if installed(entry)? == super::Installed::No {
+    let name = entry.name();
+    unregistered(entry, &user()?, &task(&name)?, || delete(&name))
+}
+
+/// Removes the task of the entry for `user` with `delete`, where it is what `found` is. One that the
+/// Task Scheduler does not let go is the error [`super::Locked`].
+#[cfg_attr(
+    not(windows),
+    allow(
+        dead_code,
+        reason = "the entries of Windows are registered on Windows alone, and by the tests everywhere"
+    )
+)]
+fn unregistered(
+    entry: &Entry,
+    user: &User,
+    found: &Found,
+    delete: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<super::Done> {
+    if !matches!(own(entry, user, found), Ok(Some(_))) {
         return Ok(super::Done::NothingInstalled);
     }
-    super::system("schtasks", ["/Delete", "/TN", &entry.name(), "/F"])?;
+    delete().map_err(|refused| std::io::Error::other(locked(entry, &refused)))?;
     Ok(super::Done::Uninstalled)
 }
 
 #[cfg(windows)]
-/// The task of an entry, as the Task Scheduler has it: none where it names no task of that name,
-/// and an error where the Task Scheduler did not answer (the module doc).
+/// Asks the Task Scheduler to remove the task `name`.
+fn delete(name: &str) -> std::io::Result<()> {
+    super::system("schtasks", ["/Delete", "/TN", name, "/F"]).map(drop)
+}
+
+#[cfg(windows)]
+/// The task of an entry, as the Task Scheduler has it: none where it has no task of that name, or
+/// one of another user, and an error where the Task Scheduler did not answer.
 pub fn installed(entry: &Entry) -> std::io::Result<super::Installed> {
-    let name = entry.name();
-    installed_of(
-        &name,
-        super::system("schtasks", ["/Query", "/TN", &name, "/XML", "ONE"]),
-        || super::system("schtasks", ["/Query", "/FO", "CSV", "/NH"]),
-    )
+    let found = task(&entry.name())?;
+    Ok(match own(entry, &user()?, &found) {
+        Ok(Some(task)) => installed_by(&task.xml),
+        _ => super::Installed::No,
+    })
 }
 
-/// The task `name`, by the answer of the query of its XML, `queried`, and where that failed, by
-/// the list of every task in the form of CSV that `list` gives (the module doc).
+#[cfg(windows)]
+/// What stands under the name `name` in the root folder of the Task Scheduler.
+pub fn task(name: &str) -> std::io::Result<Found> {
+    scheduler::read(name)
+}
+
+/// What a task whose XML is `task` says of the entry: the program that it runs.
 #[cfg_attr(
     not(windows),
     allow(
@@ -255,49 +683,9 @@ pub fn installed(entry: &Entry) -> std::io::Result<super::Installed> {
         reason = "the tasks of Windows are read on Windows alone, and by the tests everywhere"
     )
 )]
-fn installed_of(
-    name: &str,
-    queried: std::io::Result<String>,
-    list: impl FnOnce() -> std::io::Result<String>,
-) -> std::io::Result<super::Installed> {
-    let failed = match queried {
-        Ok(xml) => {
-            return Ok(program_of(&xml).map_or(super::Installed::No, |program| {
-                super::Installed::Yes {
-                    program: program.into(),
-                }
-            }));
-        }
-        Err(failed) => failed,
-    };
-    match list() {
-        Ok(tasks) if !lists(&tasks, name) => Ok(super::Installed::No),
-        Ok(_) => Err(std::io::Error::other(format!(
-            "the Task Scheduler names the task {name} and did not give it: {failed}"
-        ))),
-        Err(listed) => Err(std::io::Error::other(format!(
-            "the Task Scheduler did not give the task {name}: {failed}; nor its list of tasks: {listed}"
-        ))),
-    }
-}
-
-/// Whether the list of tasks `tasks`, one line of CSV for each, with no head, names the task
-/// `name` of the root folder, where `/Create /TN <name>` makes it: its first field is `\<name>`,
-/// in any case, as the Task Scheduler names tasks.
-#[cfg_attr(
-    not(windows),
-    allow(
-        dead_code,
-        reason = "the tasks of Windows are read on Windows alone, and by the tests everywhere"
-    )
-)]
-fn lists(tasks: &str, name: &str) -> bool {
-    tasks.lines().any(|line| {
-        line.trim_start()
-            .strip_prefix('"')
-            .and_then(|rest| rest.split_once('"'))
-            .and_then(|(task, _)| task.strip_prefix('\\'))
-            .is_some_and(|task| task.eq_ignore_ascii_case(name))
+fn installed_by(task: &str) -> super::Installed {
+    program_of(task).map_or(super::Installed::No, |program| super::Installed::Yes {
+        program: program.into(),
     })
 }
 
@@ -353,6 +741,7 @@ mod tests {
             "<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>",
             "<Hidden>true</Hidden>",
             "<Priority>5</Priority>",
+            "<SecurityDescriptor>D:P(A;;FA;;;S-1-5-18)(A;;FA;;;S-1-5-32-544)(A;;FA;;;S-1-5-21-1000000001-1000000002-1000000003-1001)</SecurityDescriptor>",
             r"<Command>C:\Program Files\Hive\hive.exe</Command>",
             r#"<Arguments>daemon --detached --home &quot;C:\Users\dev\Work &amp; Play\hive home&quot;</Arguments>"#,
         ] {
@@ -384,7 +773,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_user_of_a_task_is_the_sid_of_the_process_and_no_name_of_a_variable() {
-        let user = user().unwrap_or_else(|why| panic!("Windows names the user: {why}"));
+        let user = user()
+            .unwrap_or_else(|why| panic!("Windows names the user: {why}"))
+            .sid;
         let whoami = Path::new(&std::env::var_os("SystemRoot").expect("the folder of Windows"))
             .join("System32")
             .join("whoami.exe");
@@ -410,10 +801,7 @@ mod tests {
         let entry = entry(r"C:\Hive\hive.exe", r"C:\hive home");
         let older = task_xml(&entry, r"EXAMPLE\dev");
         assert!(older.contains(r"<UserId>EXAMPLE\dev</UserId>"));
-        let was = installed_of(&entry.name(), Ok(older), || {
-            panic!("a query that answered asks for no list")
-        })
-        .expect("the task reads");
+        let was = installed_by(&older);
         assert_eq!(
             was,
             Installed::Yes {
@@ -423,63 +811,546 @@ mod tests {
         assert_eq!(done_of(&was, &entry.program), Done::AlreadyInstalled);
     }
 
-    /// A query of a task that failed is told apart by the list of every task: a task that the list
-    /// does not name is not there, and one that it names, or a list that failed too, is an error,
-    /// so that a failure of the Task Scheduler is never read as a task that is not there.
+    /// The invented user of the tests, with a name that is not ASCII.
+    fn dev() -> User {
+        User {
+            sid: USER.to_owned(),
+            name: Some("EXAMPLE\\d\u{e9}v".to_owned()),
+            rights: descriptor(USER),
+        }
+    }
+
+    /// The task of `xml` with the rights that the Task Scheduler gives one that Hive wrote anew: those
+    /// of the descriptor, in another order, and that the user may read it.
+    fn right_task(xml: &str) -> Task {
+        Task {
+            xml: xml.to_owned(),
+            rights: Some(format!(
+                "D:(A;;FA;;;S-1-5-18)(A;;FA;;;{USER})(A;;FA;;;S-1-5-32-544)(A;;FR;;;{USER})"
+            )),
+        }
+    }
+
+    /// The rights of a task that an elevated process registered with no descriptor, or wrote over one
+    /// that it had registered so, as measured on Windows 11: its user may read it, and no more.
+    fn locked_rights() -> Option<String> {
+        Some(format!(
+            "D:(A;ID;0x1f019f;;;S-1-5-32-544)(A;ID;0x1f019f;;;S-1-5-18)(A;ID;FA;;;S-1-5-32-544)(A;;FR;;;{USER})"
+        ))
+    }
+
+    /// The file of a task in a test: its XML itself.
+    #[expect(clippy::unnecessary_wraps, reason = "a write of a file may fail")]
+    fn as_text(_: &str, xml: &str) -> std::io::Result<String> {
+        Ok(xml.to_owned())
+    }
+
+    /// How a task of `xml` with the right rights stands.
+    fn stands(xml: &str, entry: &Entry) -> Standing {
+        standing(&right_task(xml), entry, &dev())
+    }
+
+    /// The entry of the tests of what stands, with its task as an install writes it.
+    fn written() -> (Entry, String) {
+        let entry = entry(r"C:\Hive\hive.exe", r"C:\hive home");
+        let task = task_xml(&entry, USER);
+        (entry, task)
+    }
+
+    /// `task` with `to` in the place of `from`, which it holds.
+    fn with(task: &str, from: &str, to: &str) -> String {
+        assert!(task.contains(from), "the task holds {from}:\n{task}");
+        task.replace(from, to)
+    }
+
+    /// The task never runs elevated, whoever registers it and whoever may change it: a task that
+    /// its user may change and that ran with the highest rights would be a way to more rights. A
+    /// task that does is none that an install leaves or keeps.
     #[test]
-    fn a_task_that_does_not_answer_is_an_error_and_one_that_is_not_listed_is_none() {
+    fn a_task_that_its_user_may_change_runs_with_the_least_rights() {
+        let (entry, task) = written();
+        assert!(task.contains(&descriptor(USER)));
+        assert_eq!(task.matches("<RunLevel>").count(), 1);
+        assert!(task.contains("<RunLevel>LeastPrivilege</RunLevel>"));
+        assert!(!task.contains("HighestAvailable"));
+        let elevated = with(&task, "LeastPrivilege", "HighestAvailable");
+        assert_eq!(stands(&elevated, &entry), Standing::Other);
+    }
+
+    /// The rights that hold for a task are what counts, and not the descriptor of its XML, which the
+    /// Task Scheduler gives back though the task kept the rights of the one that it was written over.
+    /// Such a task locks its user out on the desktop, and was right by its text.
+    #[test]
+    fn the_rights_that_hold_for_a_task_are_what_counts() {
+        let (entry, xml) = written();
+        assert!(xml.contains(&descriptor(USER)));
+        let with_rights = |rights: Option<String>| {
+            let xml = xml.clone();
+            standing(&Task { xml, rights }, &entry, &dev())
+        };
+        let given = right_task(&xml).rights.expect("rights");
+        assert_eq!(with_rights(Some(given.clone())), Standing::Right);
+        assert_eq!(with_rights(Some(descriptor(USER))), Standing::Right);
+        for rights in [
+            None,
+            locked_rights(),
+            Some("D:".to_owned()),
+            Some("D:NO_ACCESS_CONTROL".to_owned()),
+            // Anyone else may change it, or the user may not.
+            Some(format!("{given}(A;;FA;;;S-1-1-0)")),
+            Some(format!("{given}(D;;FA;;;{USER})")),
+            Some(with(&given, &format!("(A;;FA;;;{USER})"), "")),
+        ] {
+            assert_eq!(with_rights(rights.clone()), Standing::Serves, "{rights:?}");
+        }
+    }
+
+    /// What stands is right as it was written, also where the Task Scheduler leaves out what is the
+    /// default, and serves where only what is around the start of the daemon differs.
+    #[test]
+    fn a_task_is_held_by_what_counts() {
+        const OTHER: &str = "S-1-5-21-1000000001-1000000002-1000000003-1002";
+        let (entry, task) = written();
+        assert_eq!(stands(&task, &entry), Standing::Right);
+        let mut spare = with(&task, "      <RunLevel>LeastPrivilege</RunLevel>\n", "");
+        spare = with(
+            &spare,
+            "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n",
+            "",
+        );
+        spare = with(&spare, "<Enabled>true</Enabled>", "");
+        assert_eq!(
+            stands(&spare, &entry),
+            Standing::Right,
+            "a default that is left out is no difference"
+        );
+        let trigger = format!("<Enabled>true</Enabled>\n      <UserId>{USER}</UserId>");
+        for (from, to, wanted) in [
+            ("<Priority>5</Priority>", "", Standing::Serves),
+            ("PT0S", "PT72H", Standing::Serves),
+            (
+                trigger.as_str(),
+                "<Enabled>true</Enabled><UserId>Example\\D\u{c9}V</UserId>",
+                Standing::Right,
+            ),
+            (
+                trigger.as_str(),
+                r"<Enabled>true</Enabled><UserId>EXAMPLE\other</UserId>",
+                Standing::Other,
+            ),
+            // A trigger of any user.
+            (trigger.as_str(), "<Enabled>true</Enabled>", Standing::Other),
+            (USER, OTHER, Standing::Other),
+            ("hive.exe", "other.exe", Standing::Other),
+            ("daemon --detached", "daemon", Standing::Other),
+            (
+                "<Enabled>true</Enabled>",
+                "<Enabled>false</Enabled>",
+                Standing::Other,
+            ),
+            // The task itself is switched off, and its trigger is not.
+            (
+                "<Enabled>true</Enabled>\n    <Hidden>",
+                "<Enabled>false</Enabled>\n    <Hidden>",
+                Standing::Other,
+            ),
+            (
+                r"<WorkingDirectory>C:\hive home",
+                r"<WorkingDirectory>C:\elsewhere",
+                Standing::Serves,
+            ),
+            // What an install does not write, and what keeps the task from starting the daemon: gone at
+            // the next start of Windows, not in a session of remote programs, and a lesser token.
+            (
+                "<WakeToRun>",
+                "<Volatile>true</Volatile><WakeToRun>",
+                Standing::Other,
+            ),
+            (
+                "<WakeToRun>",
+                "<DisallowStartOnRemoteAppSession>true</DisallowStartOnRemoteAppSession><WakeToRun>",
+                Standing::Other,
+            ),
+            (
+                "<RunLevel>",
+                "<ProcessTokenSidType>none</ProcessTokenSidType><RunLevel>",
+                Standing::Other,
+            ),
+            // A setting that is not in the list.
+            (
+                "<WakeToRun>",
+                "<UseUnifiedSchedulingEngine>true</UseUnifiedSchedulingEngine><WakeToRun>",
+                Standing::Right,
+            ),
+            ("InteractiveToken", "Password", Standing::Other),
+            ("LogonTrigger>", "BootTrigger>", Standing::Other),
+            (
+                "</Exec>",
+                "</Exec><Exec><Command>other.exe</Command></Exec>",
+                Standing::Other,
+            ),
+            (
+                "</LogonTrigger>",
+                "</LogonTrigger><LogonTrigger><Enabled>true</Enabled></LogonTrigger>",
+                Standing::Other,
+            ),
+            (
+                "</LogonTrigger>",
+                "<Delay>PT10H</Delay></LogonTrigger>",
+                Standing::Other,
+            ),
+            (
+                "</LogonTrigger>",
+                "<EndBoundary>2026-01-01T00:00:00</EndBoundary></LogonTrigger>",
+                Standing::Other,
+            ),
+            (
+                "<RunOnlyIfIdle>false",
+                "<RunOnlyIfIdle>true",
+                Standing::Other,
+            ),
+            (
+                "<RunOnlyIfNetworkAvailable>false",
+                "<RunOnlyIfNetworkAvailable>true",
+                Standing::Other,
+            ),
+            (
+                "<Exec>",
+                "<ComHandler><ClassId>{00000000-0000-0000-0000-000000000000}</ClassId></ComHandler><Exec>",
+                Standing::Other,
+            ),
+            (
+                "</LogonTrigger>",
+                "</LogonTrigger><TimeTrigger><StartBoundary>2026-01-01T00:00:00</StartBoundary></TimeTrigger>",
+                Standing::Other,
+            ),
+            (
+                "</LogonTrigger>",
+                "<StartBoundary>2036-01-01T00:00:00</StartBoundary></LogonTrigger>",
+                Standing::Other,
+            ),
+            (
+                "</LogonTrigger>",
+                "<Repetition><Interval>PT1H</Interval></Repetition></LogonTrigger>",
+                Standing::Other,
+            ),
+            (
+                "<AllowStartOnDemand>true",
+                "<AllowStartOnDemand>false",
+                Standing::Serves,
+            ),
+        ] {
+            assert_eq!(
+                stands(&with(&task, from, to), &entry),
+                wanted,
+                "{from} as {to}"
+            );
+        }
+        let trigger_of_another = with(
+            &task,
+            &trigger,
+            &format!("<Enabled>true</Enabled><UserId>{OTHER}</UserId>"),
+        );
+        assert_eq!(stands(&trigger_of_another, &entry), Standing::Other);
+        assert_eq!(stands("", &entry), Standing::Other);
+    }
+
+    /// A home and a program with letters outside ASCII are held as any other.
+    #[test]
+    fn a_task_of_a_path_outside_ascii_is_right_as_it_was_written() {
+        let entry = entry(
+            "C:\\M\u{fc}ller\\hive.exe",
+            "C:\\M\u{fc}ller\\\u{416}\u{436} home",
+        );
+        let task = task_xml(&entry, USER);
+        assert_eq!(stands(&task, &entry), Standing::Right);
+        for (from, to) in [("ller\\hive.exe", "ler\\hive.exe"), ("\u{416}", "\u{417}")] {
+            assert_ne!(stands(&with(&task, from, to), &entry), Standing::Right);
+        }
+    }
+
+    /// An install asks for nothing where the task is right, and removes any other before it writes
+    /// one, since a task written over another keeps its rights. Where the removal is refused, it
+    /// keeps a task that starts the daemon and says how to take it away, and fails with that for any
+    /// other.
+    #[test]
+    fn a_task_that_is_right_is_left_and_one_that_is_locked_names_the_way_out() {
+        use std::cell::RefCell;
+        use std::io;
+
+        use super::super::{Done, Locked, Warning};
+
+        let (entry, right) = written();
+        let plain = with(
+            &right,
+            &format!(
+                "    <SecurityDescriptor>{}</SecurityDescriptor>\n",
+                descriptor(USER)
+            ),
+            "",
+        );
+        // As an elevated process of an older Hive registered it, and as one wrote over that.
+        let older = Found::Task(Task {
+            xml: plain.clone(),
+            rights: locked_rights(),
+        });
+        let over = Found::Task(Task {
+            xml: right.clone(),
+            rights: locked_rights(),
+        });
+        let other = Found::Task(right_task(&with(&right, "hive.exe", "older.exe")));
+        let error = || io::Error::other("schtasks ended with 1: ERROR: x");
+
+        let left = registered(
+            &entry,
+            &dev(),
+            &Found::Task(right_task(&right)),
+            as_text,
+            || panic!("nothing is removed"),
+            |_| panic!("nothing is written"),
+        );
+        assert_eq!(left.expect("done"), (Done::AlreadyInstalled, Vec::new()));
+
+        // What is asked, in order: a removal as "delete", and a task that is written by its XML. The
+        // Task Scheduler of the test refuses a descriptor where `plain_alone` is set.
+        for plain_alone in [false, true] {
+            for (found, done) in [
+                (&Found::No, Done::Installed),
+                (&older, Done::AlreadyInstalled),
+                (&over, Done::AlreadyInstalled),
+                (&other, Done::Installed),
+            ] {
+                let asked = RefCell::new(Vec::new());
+                let made = registered(
+                    &entry,
+                    &dev(),
+                    found,
+                    as_text,
+                    || {
+                        asked.borrow_mut().push("delete".to_owned());
+                        Ok(())
+                    },
+                    |xml| {
+                        asked.borrow_mut().push(xml.to_owned());
+                        if plain_alone && xml.contains("SecurityDescriptor") {
+                            return Err(error());
+                        }
+                        Ok(())
+                    },
+                );
+                assert_eq!(made.expect("done"), (done, Vec::new()));
+                let mut wanted = Vec::new();
+                if *found != Found::No {
+                    wanted.push("delete".to_owned());
+                }
+                wanted.push(right.clone());
+                if plain_alone {
+                    wanted.push(plain.clone());
+                }
+                assert_eq!(asked.into_inner(), wanted);
+            }
+        }
+
+        let remove = format!("schtasks /Delete /TN {} /F", entry.name());
+        let locked = Locked::Own {
+            name: entry.name(),
+            why: "schtasks ended with 1: ERROR: x".to_owned(),
+            remove: remove.clone(),
+        };
+        let refused = |found: &Found| {
+            registered(
+                &entry,
+                &dev(),
+                found,
+                as_text,
+                || Err(error()),
+                |_| panic!("nothing is written over a locked task"),
+            )
+        };
+        for found in [&older, &over] {
+            assert_eq!(
+                refused(found).expect("the task is kept"),
+                (
+                    Done::AlreadyInstalled,
+                    vec![Warning::Locked(locked.clone())]
+                )
+            );
+        }
+        let failed = refused(&other).expect_err("it is locked");
+        assert_eq!(Locked::of(&failed), Some(&locked));
+        assert!(
+            failed.to_string().contains(&remove),
+            "the error names the way out: {failed}"
+        );
+        let gone = unregistered(&entry, &dev(), &older, || Err(error())).expect_err("it stays");
+        assert_eq!(
+            Locked::of(&gone),
+            Some(&locked),
+            "an uninstall names it too"
+        );
+        assert_eq!(
+            unregistered(&entry, &dev(), &older, || Ok(())).ok(),
+            Some(Done::Uninstalled)
+        );
+    }
+
+    /// An install that removed the task that stood and cannot make the new one puts the one before
+    /// back, and says so, or that it could not.
+    #[test]
+    fn a_task_that_is_not_made_anew_is_put_back() {
+        use std::io;
+
+        use super::super::Locked;
+
+        let (entry, right) = written();
+        let before = with(&right, "hive.exe", "older.exe");
+        let found = Found::Task(right_task(&before));
+        for (back, says) in [(true, "is put back"), (false, "was not put back: no room")] {
+            let mut made = Vec::new();
+            let failed = registered(
+                &entry,
+                &dev(),
+                &found,
+                as_text,
+                || Ok(()),
+                |xml| {
+                    made.push(xml.to_owned());
+                    if *xml != before {
+                        return Err(io::Error::other("the new one is refused"));
+                    }
+                    if back {
+                        Ok(())
+                    } else {
+                        Err(io::Error::other("no room"))
+                    }
+                },
+            )
+            .expect_err("it is refused");
+            assert_eq!(made.last(), Some(&before));
+            assert_eq!(Locked::of(&failed), None);
+            let said = failed.to_string();
+            assert!(
+                said.starts_with("the new one is refused") && said.contains(says),
+                "{said}"
+            );
+        }
+        // A home that takes no file keeps the task that stands: every file is there first.
+        for part in ["task", "plain", "before"] {
+            let full = registered(
+                &entry,
+                &dev(),
+                &found,
+                |written, xml| {
+                    if written == part {
+                        return Err(io::Error::other("no room"));
+                    }
+                    as_text(written, xml)
+                },
+                || panic!("nothing is removed"),
+                |_| panic!("nothing is made"),
+            )
+            .expect_err("the file does not write");
+            assert_eq!(full.to_string(), "no room");
+        }
+        let alone = registered(
+            &entry,
+            &dev(),
+            &Found::No,
+            as_text,
+            || panic!("none stands"),
+            |_| Err(io::Error::other("it is refused")),
+        )
+        .expect_err("it is refused");
+        assert_eq!(alone.to_string(), "it is refused", "none stood before");
+        assert_eq!(Locked::of(&alone), None);
+    }
+
+    /// A task that is kept though this user may not change it may be one that this user may not
+    /// start: the daemon is started without it then, and by the task alone in every other case.
+    #[test]
+    fn a_kept_task_that_does_not_start_the_daemon_is_no_failure() {
         use std::cell::Cell;
         use std::io;
 
-        use super::super::Installed;
+        use super::super::{Locked, Warning};
 
-        let tasks = "\"\\Example Update Task\",\"12/15/2026 1:00:00 PM\",\"Ready\"\r\n\"\\Example\\hive-daemon\",\"N/A\",\"Ready\"\r\n\"\\HIVE-DAEMON-0A1B2C3D\",\"N/A\",\"Running\"\r\n";
-        let xml = task_xml(&entry(r"C:\Hive\hive.exe", r"C:\hive home"), USER);
-        let failed = || Err(io::Error::other("schtasks ended with 1: a message"));
-        let listed = Cell::new(0);
-        let list = |answer: io::Result<&'static str>| {
-            let listed = &listed;
-            move || {
-                listed.set(listed.get() + 1);
-                answer.map(str::to_owned)
-            }
-        };
-        assert_eq!(
-            installed_of("hive-daemon", Ok(xml), list(Ok(tasks))).ok(),
-            Some(Installed::Yes {
-                program: r"C:\Hive\hive.exe".into()
-            }),
-            "a task that the query gives is read from its XML"
+        let locked = [Warning::Locked(Locked::Own {
+            name: "hive-daemon".to_owned(),
+            why: "x".to_owned(),
+            remove: "y".to_owned(),
+        })];
+        for (warnings, runs, spawns, done) in [
+            (&locked[..], false, true, true),
+            (&locked[..], true, false, true),
+            (&[], false, false, false),
+            (&[], true, false, true),
+        ] {
+            let spawned = Cell::new(false);
+            let ended = started(
+                warnings,
+                || {
+                    if runs {
+                        Ok(())
+                    } else {
+                        Err(io::Error::other("refused"))
+                    }
+                },
+                || {
+                    spawned.set(true);
+                    Ok(())
+                },
+            );
+            assert_eq!(
+                (spawned.get(), ended.is_ok()),
+                (spawns, done),
+                "{warnings:?}"
+            );
+        }
+    }
+
+    /// The task of another user under the name of the entry, or one that this user may not read, is
+    /// never written over or removed, and no word tells the person to delete it.
+    #[test]
+    fn a_task_of_another_user_is_not_touched() {
+        use super::super::{Done, Locked};
+
+        const OTHER: &str = "S-1-5-21-1000000001-1000000002-1000000003-1002";
+        let (entry, right) = written();
+        let theirs = task_xml(&entry, OTHER);
+        let nobodys = with(
+            &right,
+            &format!("<Principal id=\"Author\">\n      <UserId>{USER}</UserId>"),
+            "<Principal id=\"Author\">",
         );
-        assert_eq!(listed.get(), 0, "a query that answered asks for no list");
-        assert_eq!(
-            installed_of("hive-daemon", failed(), list(Ok(tasks))).ok(),
-            Some(Installed::No),
-            "a task of the root folder that the list does not name is not there; one of a folder below it is another task"
-        );
-        let named = installed_of("hive-daemon-0a1b2c3d", failed(), list(Ok(tasks)));
-        assert!(
-            named.is_err(),
-            "a task that the list names, in any case, and that the query did not give is an error: {named:?}"
-        );
-        let unlisted = installed_of(
-            "hive-daemon",
-            failed(),
-            list(Err(io::Error::other("schtasks did not run"))),
-        );
-        assert!(
-            unlisted.is_err(),
-            "a query and a list that both failed are an error: {unlisted:?}"
-        );
-        assert_eq!(listed.get(), 3, "each failed query asks for the list once");
-        assert!(!lists("", "hive-daemon"), "an empty list names no task");
-        assert!(
-            !lists(
-                "\"\\hive-daemon-0a1b2c3d\",\"N/A\",\"Ready\"",
-                "hive-daemon"
-            ),
-            "a task whose name begins with the name is another task"
-        );
+        for (found, whose) in [
+            (Found::Task(right_task(&theirs)), Some(OTHER.to_owned())),
+            (Found::Task(right_task(&nobodys)), None),
+            (Found::Closed, None),
+        ] {
+            let refused = registered(
+                &entry,
+                &dev(),
+                &found,
+                as_text,
+                || panic!("nothing is removed"),
+                |_| panic!("nothing is written"),
+            )
+            .expect_err("it is another user's");
+            assert_eq!(
+                Locked::of(&refused),
+                Some(&Locked::Another {
+                    name: entry.name(),
+                    user: whose
+                })
+            );
+            let said = refused.to_string();
+            assert!(
+                said.contains("that of another user") && !said.contains("/Delete"),
+                "{said}"
+            );
+            let left = unregistered(&entry, &dev(), &found, || panic!("nothing is removed"));
+            assert_eq!(left.ok(), Some(Done::NothingInstalled));
+        }
     }
 
     /// The query of a task that is not there reads as no task, and asks the Task Scheduler alone:

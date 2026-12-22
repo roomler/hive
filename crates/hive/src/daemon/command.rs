@@ -15,6 +15,9 @@
 //!   also where it was installed.
 //! - `hive daemon uninstall` stops it and removes every entry that `install` made. It ends with 0,
 //!   also where nothing was installed.
+//! - Both end with 1 where an entry stands that this user may not change, once they have said how it
+//!   is taken away and done the rest: the daemon runs, or is stopped. Their last line says so
+//!   ([`REST_DONE`]), by which setup and undo go on.
 //!
 //! Where the home holds a key of the hooks of the type `http` (`hook_key.rs`), a profile of the
 //! home may send its hooks to the daemon in that form, and each such hook is lost while the daemon
@@ -57,7 +60,7 @@ use serde_json::Value;
 
 use super::background::{Spawned, program, spawn_detached};
 use super::hook_key;
-use super::install::{self, Done, Entry, Warning};
+use super::install::{self, Done, Entry, Locked, Warning};
 use super::kept::read_kept;
 use super::listen::{self, Config, HomeHeld};
 use super::lock::HomeLock;
@@ -73,6 +76,10 @@ pub const USAGE: &str = "usage: hive daemon [--until-stdin-ends] [--detached] [-
 /// The code of `hive daemon status` where no daemon of the home runs, as the status of a service
 /// says it on Linux.
 pub const NOT_RUNNING: u8 = 3;
+
+/// How the last line of the errors of `install` and `uninstall` ends where the entry of the home is one
+/// that this user may not change (`install::Locked`), and all else is done.
+pub const REST_DONE: &str = "all else is done";
 
 /// How long `start` waits for a daemon that says nothing to answer, and `stop` for the lock of the
 /// home to be free. A daemon that says that it starts (`starting.rs`) is waited for as long as it
@@ -219,11 +226,12 @@ pub fn run(
         Command::Install => installed(
             home,
             &mut install::install,
+            &mut start,
             &mut || pause(LOOK_PAUSE),
             output,
             errors,
         ),
-        Command::Uninstall => uninstalled(home, output, errors),
+        Command::Uninstall => uninstalled(home, &mut install::uninstall, output, errors),
     }
 }
 
@@ -258,12 +266,16 @@ fn entry_of(home: &Path, words: &str, errors: &mut dyn Write) -> Option<Entry> {
 /// What registers an entry on the system, as [`install::install`] does.
 type Register<'a> = dyn FnMut(&Entry) -> io::Result<(Done, Vec<Warning>)> + 'a;
 
+/// What starts the daemon of a home, as [`start`] does.
+type Starts<'a> = dyn FnMut(&Path, &mut dyn Write, &mut dyn Write) -> ExitCode + 'a;
+
 /// `hive daemon install`: registers the entry of the home, which starts the daemon now where none
 /// runs, and waits until the daemon answers ([`awaited`]). `register` makes the entry on the system,
-/// and `pauses` waits between two looks.
+/// `starts` starts the daemon beside an entry that is locked, and `pauses` waits between two looks.
 fn installed(
     home: &Path,
     register: &mut Register<'_>,
+    starts: &mut Starts<'_>,
     pauses: &mut dyn FnMut(),
     output: &mut dyn Write,
     errors: &mut dyn Write,
@@ -279,11 +291,19 @@ fn installed(
                 "hive daemon install: the entry {} was not registered: {error}",
                 entry.name()
             );
-            return ExitCode::FAILURE;
+            return not_done(&error, "install", errors, |errors| {
+                starts(&entry.home, output, errors)
+            });
         }
     };
     for warning in warnings {
         match warning {
+            Warning::Locked(locked) => {
+                let _ = writeln!(
+                    output,
+                    "hive daemon: the entry starts this daemon and is left as it is, but {locked}. hive daemon install then registers one that this user may change"
+                );
+            }
             Warning::NoLingering => {
                 let _ = writeln!(
                     output,
@@ -325,9 +345,30 @@ fn installed(
     ExitCode::FAILURE
 }
 
-/// `hive daemon uninstall`: removes the entry of the home, and then stops its daemon. The data and
-/// the logs of the home stay.
-fn uninstalled(home: &Path, output: &mut dyn Write, errors: &mut dyn Write) -> ExitCode {
+/// The end of the command `words`, an `install` or `uninstall` whose entry failed with `error`: always
+/// a failure. Where the entry is one that this user may not change, the `rest` of the command is done
+/// all the same, and the last line says so where that went well.
+fn not_done(
+    error: &io::Error,
+    words: &str,
+    errors: &mut dyn Write,
+    rest: impl FnOnce(&mut dyn Write) -> ExitCode,
+) -> ExitCode {
+    if Locked::of(error).is_some() && rest(errors) == ExitCode::SUCCESS {
+        let _ = writeln!(errors, "hive daemon {words}: {REST_DONE}");
+    }
+    ExitCode::FAILURE
+}
+
+/// `hive daemon uninstall`: removes the entry of the home with `unregister`, and then stops its
+/// daemon, also where the entry is one that this user may not remove. The data and the logs of the
+/// home stay.
+fn uninstalled(
+    home: &Path,
+    unregister: &mut dyn FnMut(&Entry) -> io::Result<Done>,
+    output: &mut dyn Write,
+    errors: &mut dyn Write,
+) -> ExitCode {
     let Some(entry) = entry_of(home, "uninstall", errors) else {
         return ExitCode::FAILURE;
     };
@@ -340,7 +381,7 @@ fn uninstalled(home: &Path, output: &mut dyn Write, errors: &mut dyn Write) -> E
         );
         return ExitCode::FAILURE;
     }
-    let done = match install::uninstall(&entry) {
+    let done = match unregister(&entry) {
         Ok(done) => done,
         Err(error) => {
             let _ = writeln!(
@@ -348,7 +389,9 @@ fn uninstalled(home: &Path, output: &mut dyn Write, errors: &mut dyn Write) -> E
                 "hive daemon uninstall: the entry {} was not removed: {error}",
                 entry.name()
             );
-            return ExitCode::FAILURE;
+            return not_done(&error, "uninstall", errors, |errors| {
+                stop(&entry.home, &mut || pause(LOOK_PAUSE), output, errors)
+            });
         }
     };
     let said = match done {
@@ -1089,6 +1132,7 @@ mod tests {
                 registered += 1;
                 Ok((Done::Installed, Vec::new()))
             },
+            &mut |_, _, _| panic!("the entry starts the daemon"),
             &mut || {
                 pauses += 1;
                 daemon();
@@ -1111,6 +1155,94 @@ mod tests {
             errors.contains("said that it starts, and did not answer within 15 s"),
             "{errors}"
         );
+    }
+
+    /// An entry that this user may not change ends the command once the rest is done, which its last
+    /// line says, with the command that takes the entry away. Any other failure ends it at once.
+    #[test]
+    fn a_locked_entry_is_said_with_the_way_out_and_the_rest_is_done() {
+        let remove = "schtasks /Delete /TN hive-daemon /F";
+        let locked = Locked::Own {
+            name: "hive-daemon".to_owned(),
+            why: "schtasks ended with 1: ERROR: x".to_owned(),
+            remove: remove.to_owned(),
+        };
+        let home = Home::new("locked-entry").expect("a home of the test");
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        let code = uninstalled(
+            home.folder(),
+            &mut |_| Err(io::Error::other(locked.clone())),
+            &mut output,
+            &mut errors,
+        );
+        let output = String::from_utf8_lossy(&output).into_owned();
+        let errors = String::from_utf8_lossy(&errors).into_owned();
+        assert_eq!(code, ExitCode::FAILURE, "{errors}");
+        assert!(errors.trim_end().ends_with(REST_DONE), "{errors}");
+        assert!(output.contains("no daemon runs in"), "{output}");
+        assert_eq!(errors.matches(remove).count(), 1, "{errors}");
+
+        // An install over it starts the daemon, once.
+        let mut started = 0;
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        let code = installed(
+            home.folder(),
+            &mut |_| Err(io::Error::other(locked.clone())),
+            &mut |of, _, _| {
+                started += 1;
+                assert!(of.ends_with(home.folder().file_name().expect("a name")));
+                ExitCode::SUCCESS
+            },
+            &mut || panic!("no entry is waited for"),
+            &mut output,
+            &mut errors,
+        );
+        let errors = String::from_utf8_lossy(&errors).into_owned();
+        assert_eq!((code, started), (ExitCode::FAILURE, 1), "{errors}");
+        assert!(errors.trim_end().ends_with(REST_DONE), "{errors}");
+        assert_eq!(errors.matches(remove).count(), 1, "{errors}");
+
+        let mut errors = Vec::new();
+        for (error, rest) in [
+            (io::Error::other(locked), Some(ExitCode::FAILURE)),
+            (io::Error::other("no answer"), None),
+        ] {
+            let code = not_done(&error, "install", &mut errors, |_| {
+                rest.expect("nothing is done after another failure")
+            });
+            assert_eq!(code, ExitCode::FAILURE);
+        }
+        assert!(errors.is_empty(), "no word says that the rest is done");
+    }
+
+    /// An install that keeps a locked entry says so, and how it is taken away.
+    #[test]
+    fn an_install_that_keeps_a_locked_entry_says_how_it_is_taken_away() {
+        let home = Home::new("kept-entry").expect("a home of the test");
+        let remove = "schtasks /Delete /TN hive-daemon /F";
+        let locked = Locked::Own {
+            name: "hive-daemon".to_owned(),
+            why: "schtasks ended with 1: ERROR: x".to_owned(),
+            remove: remove.to_owned(),
+        };
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        let code = installed(
+            home.folder(),
+            &mut |_| {
+                Ok((
+                    Done::AlreadyInstalled,
+                    vec![Warning::Locked(locked.clone())],
+                ))
+            },
+            &mut |_, _, _| panic!("the entry starts the daemon"),
+            &mut || {},
+            &mut output,
+            &mut errors,
+        );
+        let output = String::from_utf8_lossy(&output).into_owned();
+        assert_eq!(output.matches(remove).count(), 1, "{output}");
+        assert!(output.contains("is left as it is"), "{output}");
+        assert_eq!(code, ExitCode::FAILURE, "no daemon of the test answers");
     }
 
     /// A stop says that the hooks of the form http are lost while the daemon is down, and an

@@ -3,6 +3,7 @@
   <RegistrationInfo>
     <Description>Starts the Hive daemon of the home C:\Users\dev\Work &amp; Play\hive home at the logon of its user.</Description>
     <URI>\hive-daemon-c8fb532d</URI>
+    <SecurityDescriptor>D:P(A;;FA;;;S-1-5-18)(A;;FA;;;S-1-5-32-544)(A;;FA;;;S-1-5-21-1000000001-1000000002-1000000003-1001)</SecurityDescriptor>
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>

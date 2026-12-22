@@ -18,6 +18,10 @@
 //! - **No elevation.** The task runs as the user, with the least rights, on the user's own logon
 //!   trigger. The agent lives in the user's session. The unit is a user unit. Nothing is written
 //!   outside the user's own folders and the user's own tasks.
+//! - **Its user may change it.** On Windows an elevated process of the user, as a session of OpenSSH
+//!   of an administrator is, registers a task that the user's own terminal may change and remove
+//!   too. An entry that is right is left as it is. One that this user may not change is said, with
+//!   the command that takes it away ([`Locked`]).
 //! - **It starts, and keeps running.** The task starts on battery and stays on battery, has no
 //!   limit of time (the default limit of a task ends it after three days), starts no second
 //!   instance, and starts again after a failure, three times a minute apart. The agent and the
@@ -101,7 +105,59 @@ pub enum Done {
 pub enum Warning {
     /// Linux: lingering is off, so the daemon ends at logout.
     NoLingering,
+    /// Windows: the entry starts the daemon as it should, and this user may not change it.
+    Locked(Locked),
 }
+
+/// An entry that stands and that this user may not change or remove: on Windows, a task that a
+/// process that ran as administrator registered. `install` and `uninstall` give it as what an
+/// [`io::Error`] holds ([`Locked::of`]).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Locked {
+    /// The entry of this user, which the system did not let this process change.
+    Own {
+        /// The name of the entry.
+        name: String,
+        /// What the system said.
+        why: String,
+        /// The command that takes the entry away, in a terminal that runs as administrator.
+        remove: String,
+    },
+    /// The entry of another user, which Hive neither changes nor removes.
+    Another {
+        /// The name of the entry.
+        name: String,
+        /// The user, by the SID, where this user may read whose it is.
+        user: Option<String>,
+    },
+}
+
+impl Locked {
+    /// The entry that `error` says is locked, where it says so.
+    pub fn of(error: &io::Error) -> Option<&Self> {
+        error.get_ref()?.downcast_ref()
+    }
+}
+
+impl std::fmt::Display for Locked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Own { name, why, remove } => write!(
+                f,
+                "this user may not change the entry {name}, as where a terminal that ran as administrator registered it ({why}). In a terminal run as administrator, this takes it away: {remove}"
+            ),
+            Self::Another { name, user } => {
+                write!(f, "the entry {name} is that of another user")?;
+                if let Some(user) = user {
+                    write!(f, ", {user},")?;
+                }
+                f.write_str(" and stays as it is")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Locked {}
 
 /// What the system has of the entry of a home now.
 #[derive(Clone, PartialEq, Eq, Debug)]
