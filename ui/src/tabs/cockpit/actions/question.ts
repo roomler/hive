@@ -73,7 +73,7 @@ export class Question {
   confirm(press: Press): void {
     const asked = this.asked.value;
     if (asked === null || this.waits() !== null) return;
-    void this.#commands.send(press, asked.row.id, { action: asked.action, who: whoSaid(asked.row, this.where.value), panel: asked.panel });
+    void this.#commands.send(press, { action: asked.action, on: asked.row.id }, { who: whoSaid(asked.row, this.where.value), panel: asked.panel });
     this.keep();
   }
 

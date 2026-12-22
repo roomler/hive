@@ -12,7 +12,7 @@ import { Press } from "../../src/api/press.ts";
 import type { Accepted } from "../../src/api/generated.ts";
 import { all, type Mark } from "../../src/shell/live/marks.ts";
 import { RELOAD_GAP_MS } from "../../src/shell/live/pacer.ts";
-import { Commands, FOLLOW_MINUTES, type Held, SEND_MS } from "../../src/tabs/cockpit/actions/commands.ts";
+import { Commands, FOLLOW_MINUTES, type Held, SEND_MS, type Order } from "../../src/tabs/cockpit/actions/commands.ts";
 import { AGAIN_MOST_MS, AGAIN_MS, READ_MS } from "../../src/tabs/cockpit/actions/follow.ts";
 import { Question } from "../../src/tabs/cockpit/actions/question.ts";
 import { aboutOf, type Action, broke, namesOf, openOf, questionOf, type Row, saidOf, type Stand, whoSaid } from "../../src/tabs/cockpit/actions/steer.ts";
@@ -74,7 +74,7 @@ function page(...answers: (Accepted | Error | Promise<Accepted>)[]) {
     await moved(RELOAD_GAP_MS);
   };
   const stand = (session = SESSION): Stand | undefined => commands.held.value.get(session)?.stand;
-  const send = (action: Action, session = SESSION, panel: Held["panel"] = "needs"): Promise<void> => commands.send(press(), session, { action, who: WHO, panel });
+  const send = (action: Action, session = SESSION, panel: Held["panel"] = "needs"): Promise<void> => commands.send(press(), { action, on: session }, { who: WHO, panel });
   return { commands, question, sent, asked, daemon, marked, moved, stand, send, listeners, clock };
 }
 
@@ -271,33 +271,43 @@ test("nothing waits to look again once the question closes", async () => {
 });
 
 test("a command that hung until the page gave it up is sent no second time, whatever the person did meanwhile", async () => {
-  for (const meanwhile of ["nothing", "put away", "another command"] as const) {
-    const sent: string[] = [];
-    let breaks: () => void = () => undefined;
-    const clock = new HandClock();
-    const api = new Api((target, init) => {
-      if (init.method !== "POST") return Promise.reject(new TypeError("network"));
-      sent.push(target);
-      if (sent.length > 1) return Promise.resolve(new Response(JSON.stringify(TAKEN), { status: 202 }));
-      return new Promise((_, fail) => (breaks = () => fail(new TypeError("network"))));
-    }, { token: () => "t1" });
-    const commands = new Commands({ api, live: { subscribe: () => () => undefined }, clock });
-    const send = (action: Action): Promise<void> => commands.send(press(), SESSION, { action, who: WHO, panel: "needs" });
-    const stopping = send("stop");
-    clock.move(SEND_MS);
-    assert.equal(commands.held.value.get(SESSION)?.stand.at, "unknown");
-    if (meanwhile === "put away") commands.putAway(SESSION);
-    if (meanwhile === "another command") await send("pause");
-    breaks();
-    await stopping;
-    const paths = [`/v1/sessions/${SESSION}/stop`, `/v1/sessions/${SESSION}/interrupt`];
-    assert.deepEqual(sent, paths.slice(0, meanwhile === "another command" ? 2 : 1), meanwhile);
+  const item = "01b8eef3-1bc0-70d5-85e9-000000000001";
+  const pairs: { first: Order; next: Order; paths: [string, string] }[] = [
+    { first: { action: "stop", on: SESSION }, next: { action: "pause", on: SESSION }, paths: [`/v1/sessions/${SESSION}/stop`, `/v1/sessions/${SESSION}/interrupt`] },
+    {
+      first: { action: "answer", on: item, body: { choice: 0, text: null, seen: null } },
+      next: { action: "answer", on: item, body: { choice: 1, text: null, seen: null } },
+      paths: [`/v1/inbox/${item}/answer`, `/v1/inbox/${item}/answer`],
+    },
+  ];
+  for (const { first, next, paths } of pairs) {
+    for (const meanwhile of ["nothing", "put away", "another command"] as const) {
+      const sent: string[] = [];
+      let breaks: () => void = () => undefined;
+      const clock = new HandClock();
+      const api = new Api((target, init) => {
+        if (init.method !== "POST") return Promise.reject(new TypeError("network"));
+        sent.push(target);
+        if (sent.length > 1) return Promise.resolve(new Response(JSON.stringify(TAKEN), { status: 202 }));
+        return new Promise((_, fail) => (breaks = () => fail(new TypeError("network"))));
+      }, { token: () => "t1" });
+      const commands = new Commands({ api, live: { subscribe: () => () => undefined }, clock });
+      const send = (order: Order): Promise<void> => commands.send(press(), order, { who: WHO, panel: "needs" });
+      const sending = send(first);
+      clock.move(SEND_MS);
+      assert.equal(commands.held.value.get(first.on)?.stand.at, "unknown");
+      if (meanwhile === "put away") commands.putAway(first.on);
+      if (meanwhile === "another command") await send(next);
+      breaks();
+      await sending;
+      assert.deepEqual(sent, paths.slice(0, meanwhile === "another command" ? 2 : 1), `${first.action}, ${meanwhile}`);
+    }
   }
   // While the page still waits, it goes once more.
   let sends = 0;
   const api = new Api(() => ((sends += 1) === 1 ? Promise.reject(new TypeError("network")) : Promise.resolve(new Response(JSON.stringify(TAKEN), { status: 202 }))), { token: () => "t1" });
   const commands = new Commands({ api, live: { subscribe: () => () => undefined }, clock: new HandClock() });
-  await commands.send(press(), SESSION, { action: "stop", who: WHO, panel: "needs" });
+  await commands.send(press(), { action: "stop", on: SESSION }, { who: WHO, panel: "needs" });
   assert.deepEqual([sends, commands.held.value.get(SESSION)?.stand.at], [2, "taken"]);
 });
 

@@ -1,18 +1,16 @@
 <!-- The question of the page (`question.ts`), as a dialog over it. It stands outside every list, so that no
 move, change or leaving of a row touches it, and its place depends on nothing beside it, so that no
 figure that grows moves its answer from under the pointer. It gives each name a line of its own behind
-its label, so that no name of an agent or a run reads as words of Hive's. It takes the focus to its
-words, on which no key does anything, so that a key which is held down on the button that asked neither
-answers it nor closes it, and gives the focus back to that button, or to the heading of the panel where
-that went. Its answer is the one control that sends a command (`Send`), which takes no press that began
+its label, so that no name of an agent or a run reads as words of Hive's. Where its focus goes stands in
+`dialog.ts`. Its answer is the one control that sends a command (`Send`), which takes no press that began
 before the question stood. Where the answer waits, the reason stands before it, on a line that is
 always there. -->
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from "vue";
+import { computed, useId } from "vue";
 
 import type { Press } from "../../../api/press.ts";
 import Send from "../../../shell/send/Send.vue";
-import { back } from "./focus.ts";
+import { useDialog } from "./dialog.ts";
 import type { Asked } from "./question.ts";
 import { aboutOf, namesOf, questionOf, type Where, whoSaid } from "./steer.ts";
 
@@ -20,30 +18,15 @@ import { aboutOf, namesOf, questionOf, type Where, whoSaid } from "./steer.ts";
 const props = defineProps<{ asked: Asked; where: Where; waits: string | null }>();
 const emit = defineEmits<{ keep: []; confirm: [press: Press] }>();
 
-const dialog = ref<HTMLDialogElement | null>(null);
-const words = ref<HTMLElement | null>(null);
+const { dialog, words, closed } = useDialog(
+  () => props.asked,
+  () => emit("keep"),
+);
 const id = useId();
 
 const stops = computed(() => props.asked.action === "stop");
 const names = computed(() => namesOf(props.asked.row, props.where));
 const name = computed(() => `${stops.value ? "Stop" : "Pause"} ${whoSaid(props.asked.row, props.where)}?`);
-
-let opener: Element | null = null;
-function opens(): void {
-  if (dialog.value?.open === false) {
-    opener = document.activeElement;
-    dialog.value.showModal();
-  }
-  words.value?.focus();
-}
-onMounted(opens);
-watch(() => props.asked, opens, { flush: "post" });
-onBeforeUnmount(() => back(opener, dialog.value));
-
-/** The engine closed the dialog by itself, as on a second Escape. */
-function closed(event: Event): void {
-  if (event.target === dialog.value) emit("keep");
-}
 </script>
 
 <template>

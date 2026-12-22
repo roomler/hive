@@ -1,5 +1,5 @@
 // The actions on one session, stop and pause: how a question names the session, and what the page
-// says of a command.
+// says of a command. What is said of a command on an item of the inbox stands here too (`answer.ts`).
 //
 // Each is a command of the API with the person as its actor, as on the command line (`hive steer`)
 // and in the terminal UI: `sessions.stop` and `sessions.interrupt`. Each asks once more before it is
@@ -10,6 +10,10 @@ import { plain } from "../model/page.ts";
 
 /** An action on a session. */
 export type Action = "stop" | "pause";
+
+/** What a command does: an action on a session, or the answer to an item of the inbox, or putting the item
+ * aside. */
+export type Deed = Action | "answer" | "aside";
 
 /** What became of a command. */
 export type Stand =
@@ -76,12 +80,17 @@ export function namesOf(row: Row, where: Where): [label: string, name: string][]
   return names;
 }
 
-/** A session in one sentence, by the same names. */
-export function whoSaid(row: Row, where: Where): string {
+/** The agent and the run of a row, as a sentence names them. */
+export function agentSaid(row: Omit<Row, "id">): string[] {
   const agent = row.name === undefined ? [] : [`${row.number === undefined ? "" : `#${row.number} `}${quoted(row.name)}`];
   const run = row.run === undefined || row.run === "" ? [] : [quoted(row.run)];
+  return [...agent, ...run];
+}
+
+/** A session in one sentence, by the same names. */
+export function whoSaid(row: Row, where: Where): string {
   const node = row.node != null ? [`node ${quoted(row.node)}`] : where === "lost" ? ["on a node that this page does not know"] : [];
-  return [...agent, ...run, `session ${shortOf(row.id)}`, ...node].join(", ");
+  return [...agentSaid(row), `session ${shortOf(row.id)}`, ...node].join(", ");
 }
 
 /** What the person is asked before an action. */
@@ -96,6 +105,37 @@ export function aboutOf(action: Action, names: readonly (readonly [string, strin
   return JSON.stringify([questionOf(action), names]);
 }
 
+/** The words of each command: what it is, before the name of what it acts on, and as it is done. */
+const WORDS: Record<Deed, { of: string; sending: string; taken: string; done: string; on: string }> = {
+  stop: {
+    of: "stop of",
+    sending: "Sending the stop.",
+    taken: "The stop is recorded, and the daemon now ends its processes. Where that fails, the daemon's log says so.",
+    done: "stopped",
+    on: "session",
+  },
+  pause: {
+    of: "pause of",
+    sending: "Sending the pause.",
+    taken: "The pause is recorded, and the daemon now interrupts the turn. Where that fails, the daemon's log says so.",
+    done: "paused",
+    on: "session",
+  },
+  answer: { of: "answer to", sending: "Sending the answer.", taken: "The answer is recorded.", done: "answered", on: "item" },
+  aside: { of: "putting aside of", sending: "Putting the item aside.", taken: "The item is put aside.", done: "put aside", on: "item" },
+};
+
+/** A command by what it is and what it acts on, inside a sentence. */
+export function nameOf(deed: Deed, who: string): string {
+  return `${WORDS[deed].of} ${who}`;
+}
+
+/** What a command is, at the start of a sentence, before the name of what it acts on. */
+export function titleOf(deed: Deed): string {
+  const { of } = WORDS[deed];
+  return of.charAt(0).toUpperCase() + of.slice(1);
+}
+
 /** What is said of a stop once its session was asked for `minutes` long: `seen` is how many minutes after the
  * stop the daemon last answered about it, which was always that it did not end, or `null` where it never
  * did. */
@@ -108,14 +148,12 @@ export function openOf(minutes: number, seen: number | null): string {
 }
 
 /** What the page says of a command. */
-export function saidOf(action: Action, stand: Stand): string {
+export function saidOf(deed: Deed, stand: Stand): string {
   switch (stand.at) {
     case "sending":
-      return action === "stop" ? "Sending the stop." : "Sending the pause.";
+      return WORDS[deed].sending;
     case "taken":
-      return action === "stop"
-        ? "The stop is recorded, and the daemon now ends its processes. Where that fails, the daemon's log says so."
-        : "The pause is recorded, and the daemon now interrupts the turn. Where that fails, the daemon's log says so.";
+      return WORDS[deed].taken;
     case "ended":
       return "The session ended.";
     case "gone":
@@ -129,10 +167,10 @@ export function saidOf(action: Action, stand: Stand): string {
  * the first send. A command is sent a second time where the first send brought no answer, and the
  * daemon may have taken that one, whatever it says to the second (`again`). It may have taken one that
  * it answered with a failure of its own, too. */
-export function broke(action: Action, error: unknown): Stand {
-  const done = action === "stop" ? "stopped" : "paused";
-  if (!(error instanceof Refused)) return { at: "unknown", why: `The daemon did not answer, so the session may be ${done} all the same.` };
+export function broke(deed: Deed, error: unknown): Stand {
+  const { done, on } = WORDS[deed];
+  if (!(error instanceof Refused)) return { at: "unknown", why: `The daemon did not answer, so the ${on} may be ${done} all the same.` };
   const said = error.problem?.message ?? `The daemon answered ${error.status}.`;
   if (!error.again && error.status < 500) return { at: "refused", why: `Not ${done}. ${said}` };
-  return { at: "unknown", why: `${said} The session may be ${done} all the same${error.again ? ", since the command was sent before that and brought no answer" : ""}.` };
+  return { at: "unknown", why: `${said} The ${on} may be ${done} all the same${error.again ? ", since the command was sent before that and brought no answer" : ""}.` };
 }

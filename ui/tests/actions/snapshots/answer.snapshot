@@ -1,0 +1,622 @@
+exports[`the buttons of an item: an answer on its way 1`] = `
+<div class="steer answer">
+<button type="button" aria-label="Answer the item of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000, node &quot;w2&quot;" aria-disabled="true">Answer</button>
+<button type="button" aria-label="Put aside the item of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000, node &quot;w2&quot;" aria-disabled="true">Put aside</button>
+<p class="became">Sending the answer.</p></div>
+`;
+
+exports[`the buttons of an item: answered 1`] = `
+<div class="steer answer">
+<button type="button" aria-label="Answer the item of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000, node &quot;w2&quot;" aria-disabled="false">Answer</button>
+<button type="button" aria-label="Put aside the item of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000, node &quot;w2&quot;" aria-disabled="false">Put aside</button>
+<p class="became">The answer is recorded. Your own words were not sent with it. They still stand in the field of the item.</p>
+<button type="button" aria-label="Put away what became of the answer to item 3 of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000, node &quot;w2&quot;">Put away</button></div>
+`;
+
+exports[`the buttons of an item: put aside 1`] = `
+<div class="steer answer">
+<button type="button" aria-label="Answer the item of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000, node &quot;w2&quot;" aria-disabled="false">Answer</button>
+<button type="button" aria-label="Put aside the item of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000, node &quot;w2&quot;" aria-disabled="false">Put aside</button>
+<p class="became">The item is put aside.</p>
+<button type="button" aria-label="Put away what became of the putting aside of item 3 of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000, node &quot;w2&quot;">Put away</button></div>
+`;
+
+exports[`the buttons of an item: ready 1`] = `
+<div class="steer answer">
+<button type="button" aria-label="Answer the item of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000, node &quot;w2&quot;" aria-disabled="false">Answer</button>
+<button type="button" aria-label="Put aside the item of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000, node &quot;w2&quot;" aria-disabled="false">Put aside</button></div>
+`;
+
+exports[`the buttons of an item: refused 1`] = `
+<div class="steer answer">
+<button type="button" aria-label="Answer the item of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000, node &quot;w2&quot;" aria-disabled="false">Answer</button>
+<button type="button" aria-label="Put aside the item of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000, node &quot;w2&quot;" aria-disabled="false">Put aside</button>
+<p class="alarm became">Not answered. The item has expired.</p>
+<button type="button" aria-label="Put away what became of the answer to item 3 of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000, node &quot;w2&quot;">Put away</button></div>
+`;
+
+exports[`the dialog of an item: a permission 1`] = `
+
+<dialog class="asks item" aria-label="Answer item 3 of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000, node &quot;w2&quot;">
+<div class="body" tabindex="0" role="group" aria-label="The item">
+<p class="of" tabindex="-1">Answer item 3</p>
+<dl>
+<div><dt>item</dt><dd><bdi>3, permission, open</bdi></dd></div>
+<div><dt>agent</dt><dd><bdi>reviewer</bdi></dd></div>
+<div><dt>run</dt><dd><bdi>shop/export-214</bdi></dd></div>
+<div><dt>session</dt><dd><bdi>00000000</bdi></dd></div>
+<div><dt>node</dt><dd><bdi>w2</bdi></dd></div></dl>
+<div class="said">
+<div data-of="the question">
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: the question" tabindex="0">
+<p dir="auto">rm -r build</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></div>
+<ol class="options">
+<li>
+<p class="label">1.</p>
+<div data-of="option 1">
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: option 1" tabindex="0">
+<p dir="auto">allow</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></div>
+<p class="label">then</p>
+<div data-of="what follows option 1">
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: what follows option 1" tabindex="0">
+<p dir="auto">What follows.</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></div>
+<div class="does">
+<span class="send">
+<button aria-describedby="v-0-1" type="button" aria-disabled="true">Answer 1</button></span>
+<p id="v-0-1" class="why">It waits until the whole item was in sight.</p></div></li>
+<li>
+<p class="label">2.</p>
+<div data-of="option 2">
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: option 2" tabindex="0">
+<p dir="auto">deny</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></div>
+<p class="label">then</p>
+<div data-of="what follows option 2">
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: what follows option 2" tabindex="0">
+<p dir="auto">What follows.</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></div>
+<div class="does">
+<span class="send">
+<button aria-describedby="v-0-2" type="button">Answer 2</button></span>
+<p id="v-0-2" class="why"></p></div></li></ol></div></div>
+<div class="foot">
+<button type="button">Close</button>
+<p class="alarm" role="status"></p>
+<p class="alarm more">It waits until you have seen the whole item. A refusal need not wait.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 4 more. Scroll up to it. A refusal need not wait.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 4 more. Scroll down to it. A refusal need not wait.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 4 more. Move to it. A refusal need not wait.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 4 more. Zoom out, as no whole line of it fits. A refusal need not wait.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 4 more. Leave it in sight for a moment. A refusal need not wait.</p>
+<p class="hidden" role="status"></p></div>
+<span class="round" tabindex="0"></span></dialog>
+`;
+
+exports[`the dialog of an item: a permission that cannot be given here 1`] = `
+
+<dialog class="asks item" aria-label="Answer item 3 of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000, node &quot;w2&quot;">
+<div class="body" tabindex="0" role="group" aria-label="The item">
+<p class="of" tabindex="-1">Answer item 3</p>
+<dl>
+<div><dt>item</dt><dd><bdi>3, permission, open</bdi></dd></div>
+<div><dt>agent</dt><dd><bdi>reviewer</bdi></dd></div>
+<div><dt>run</dt><dd><bdi>shop/export-214</bdi></dd></div>
+<div><dt>session</dt><dd><bdi>00000000</bdi></dd></div>
+<div><dt>node</dt><dd><bdi>w2</bdi></dd></div></dl>
+<p class="alarm unseen">Words of this item are missing here. Do not answer before you have read the whole.</p>
+<p class="alarm only">Not all of what this permission asks is shown here, so it cannot be allowed here. It is allowed in the session itself.</p>
+<div class="said">
+<div data-of="the question">
+<p class="missing">what it asks is missing</p></div>
+<ol class="options">
+<li>
+<p class="label">2.</p>
+<div data-of="option 2">
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: option 2" tabindex="0">
+<p dir="auto">deny</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></div>
+<p class="label">then</p>
+<div data-of="what follows option 2">
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: what follows option 2" tabindex="0">
+<p dir="auto">What follows.</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></div>
+<div class="does">
+<span class="send">
+<button aria-describedby="v-0-2" type="button">Answer 2</button></span>
+<p id="v-0-2" class="why"></p></div></li></ol></div></div>
+<div class="foot">
+<button type="button">Close</button>
+<p class="alarm" role="status"></p>
+<p class="alarm more">It waits until you have seen the whole item. A refusal need not wait.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 2 more. Scroll up to it. A refusal need not wait.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 2 more. Scroll down to it. A refusal need not wait.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 2 more. Move to it. A refusal need not wait.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 2 more. Zoom out, as no whole line of it fits. A refusal need not wait.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 2 more. Leave it in sight for a moment. A refusal need not wait.</p>
+<p class="hidden" role="status"></p></div>
+<span class="round" tabindex="0"></span></dialog>
+`;
+
+exports[`the dialog of an item: an answer in force 1`] = `
+
+<dialog class="asks item" aria-label="Answer item 3 of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000, node &quot;w2&quot;">
+<div class="body" tabindex="0" role="group" aria-label="The item">
+<p class="of" tabindex="-1">Answer item 3</p>
+<dl>
+<div><dt>item</dt><dd><bdi>3, question, open</bdi></dd></div>
+<div><dt>agent</dt><dd><bdi>reviewer</bdi></dd></div>
+<div><dt>run</dt><dd><bdi>shop/export-214</bdi></dd></div>
+<div><dt>session</dt><dd><bdi>00000000</bdi></dd></div>
+<div><dt>node</dt><dd><bdi>w2</bdi></dd></div></dl>
+<div class="said">
+<div data-of="the question">
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: the question" tabindex="0">
+<p dir="auto">Go on?</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></div>
+<p class="label">answered with option 2</p>
+<div data-of="the answer in force">
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: the answer in force" tabindex="0">
+<p dir="auto">Not yet.</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></div></div>
+<div class="own">
+<label>In your own words <textarea rows="3" autocomplete="off"></textarea></label>
+<div class="does">
+<span class="send">
+<button aria-describedby="v-0-own" type="button" aria-disabled="true">Send</button></span>
+<p id="v-0-own" class="why">It waits until the whole item was in sight.</p></div></div></div>
+<div class="foot">
+<button type="button">Close</button>
+<p class="alarm" role="status"></p>
+<p class="alarm more">It waits until you have seen the whole item.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: the answer in force and 1 more. Scroll up to it.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: the answer in force and 1 more. Scroll down to it.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: the answer in force and 1 more. Move to it.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: the answer in force and 1 more. Zoom out, as no whole line of it fits.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: the answer in force and 1 more. Leave it in sight for a moment.</p>
+<p class="hidden" role="status"></p></div>
+<span class="round" tabindex="0"></span></dialog>
+`;
+
+exports[`the dialog of an item: an answer of a rule 1`] = `
+
+<dialog class="asks item" aria-label="Answer item 3 of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000, node &quot;w2&quot;">
+<div class="body" tabindex="0" role="group" aria-label="The item">
+<p class="of" tabindex="-1">Answer item 3</p>
+<dl>
+<div><dt>item</dt><dd><bdi>3, question, taken</bdi></dd></div>
+<div><dt>agent</dt><dd><bdi>reviewer</bdi></dd></div>
+<div><dt>run</dt><dd><bdi>shop/export-214</bdi></dd></div>
+<div><dt>session</dt><dd><bdi>00000000</bdi></dd></div>
+<div><dt>node</dt><dd><bdi>w2</bdi></dd></div></dl>
+<p class="alarm unseen">Words of this item are missing here. Do not answer before you have read the whole.</p>
+<div class="said">
+<div data-of="the question">
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: the question" tabindex="0">
+<p dir="auto">Keep the retry?</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></div>
+<ol class="options">
+<li>
+<p class="label">1.</p>
+<div data-of="option 1">
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: option 1" tabindex="0">
+<p dir="auto">Keep it</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></div>
+<p class="label">then</p>
+<div data-of="what follows option 1">
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: what follows option 1" tabindex="0">
+<p dir="auto">Nothing moves.</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></div>
+<div class="does">
+<span class="send">
+<button aria-describedby="v-0-1" type="button" aria-disabled="true">Answer 1</button></span>
+<p id="v-0-1" class="why">It waits until the whole item was in sight.</p></div></li>
+<li>
+<p class="label">2. recommended</p>
+<div data-of="option 2">
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: option 2" tabindex="0">
+<p dir="auto">Drop it</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></div>
+<p class="label">then</p>
+<div data-of="what follows option 2">
+<p class="missing">what the agent then does is missing</p></div>
+<div class="does">
+<span class="send">
+<button aria-describedby="v-0-2" type="button" aria-disabled="true">Answer 2</button></span>
+<p id="v-0-2" class="why">It waits until the whole item was in sight.</p></div></li></ol>
+<p class="label">answered with option 2 by the rule late-yes, and open to be overturned</p></div>
+<div class="own">
+<label>In your own words <textarea rows="3" autocomplete="off"></textarea></label>
+<div class="does">
+<span class="send">
+<button aria-describedby="v-0-own" type="button" aria-disabled="true">Send</button></span>
+<p id="v-0-own" class="why">It waits until the whole item was in sight.</p></div></div></div>
+<div class="foot">
+<button type="button">Close</button>
+<p class="alarm" role="status"></p>
+<p class="alarm more">It waits until you have seen the whole item.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 4 more. Scroll up to it.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 4 more. Scroll down to it.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 4 more. Move to it.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 4 more. Zoom out, as no whole line of it fits.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 4 more. Leave it in sight for a moment.</p>
+<p class="hidden" role="status"></p></div>
+<span class="round" tabindex="0"></span></dialog>
+`;
+
+exports[`the dialog of an item: not read 1`] = `
+
+<dialog class="asks item" aria-label="Answer the item of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000, node &quot;w2&quot;">
+<div class="body" tabindex="0" role="group" aria-label="The item">
+<p class="of" tabindex="-1">Answer the item</p>
+<dl>
+<div><dt>agent</dt><dd><bdi>reviewer</bdi></dd></div>
+<div><dt>run</dt><dd><bdi>shop/export-214</bdi></dd></div>
+<div><dt>session</dt><dd><bdi>00000000</bdi></dd></div>
+<div><dt>node</dt><dd><bdi>w2</bdi></dd></div></dl>
+<p role="alert" class="alarm">The item was not read. The daemon answered 502. The page asks for it again.</p></div>
+<div class="foot">
+<button type="button">Close</button>
+<p class="alarm" role="status"></p>
+<p class="alarm more"></p>
+<p class="hidden" role="status"></p></div>
+<span class="round" tabindex="0"></span></dialog>
+`;
+
+exports[`the dialog of an item: on its way 1`] = `
+
+<dialog class="asks item" aria-label="Answer the item of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000, node &quot;w2&quot;">
+<div class="body" tabindex="0" role="group" aria-label="The item">
+<p class="of" tabindex="-1">Answer the item</p>
+<dl>
+<div><dt>agent</dt><dd><bdi>reviewer</bdi></dd></div>
+<div><dt>run</dt><dd><bdi>shop/export-214</bdi></dd></div>
+<div><dt>session</dt><dd><bdi>00000000</bdi></dd></div>
+<div><dt>node</dt><dd><bdi>w2</bdi></dd></div></dl>
+<p role="status">Reading the item.</p></div>
+<div class="foot">
+<button type="button">Close</button>
+<p class="alarm" role="status"></p>
+<p class="alarm more"></p>
+<p class="hidden" role="status"></p></div>
+<span class="round" tabindex="0"></span></dialog>
+`;
+
+exports[`the dialog of an item: options with no words 1`] = `
+
+<dialog class="asks item" aria-label="Answer item 3 of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000, node &quot;w2&quot;">
+<div class="body" tabindex="0" role="group" aria-label="The item">
+<p class="of" tabindex="-1">Answer item 3</p>
+<dl>
+<div><dt>item</dt><dd><bdi>3, question, open</bdi></dd></div>
+<div><dt>agent</dt><dd><bdi>reviewer</bdi></dd></div>
+<div><dt>run</dt><dd><bdi>shop/export-214</bdi></dd></div>
+<div><dt>session</dt><dd><bdi>00000000</bdi></dd></div>
+<div><dt>node</dt><dd><bdi>w2</bdi></dd></div></dl>
+<p class="alarm unseen">Words of this item are missing here. Do not answer before you have read the whole.</p>
+<div class="said">
+<div data-of="the question">
+<p class="missing">what it asks is missing</p></div>
+<ol class="options">
+<li>
+<p class="label">1.</p>
+<div data-of="option 1">
+<p class="missing">the words of this option are missing</p></div>
+<p class="label">then</p>
+<div data-of="what follows option 1">
+<p class="missing">what the agent then does is missing</p></div>
+<div class="does">
+<span class="send">
+<button aria-describedby="v-0-1" type="button" aria-disabled="true">Answer 1</button></span>
+<p id="v-0-1" class="why">It waits until the whole item was in sight.</p></div></li>
+<li>
+<p class="label">2. recommended</p>
+<div data-of="option 2">
+<p class="missing">the words of this option are missing</p></div>
+<p class="label">then</p>
+<div data-of="what follows option 2">
+<p class="missing">what the agent then does is missing</p></div>
+<div class="does">
+<span class="send">
+<button aria-describedby="v-0-2" type="button" aria-disabled="true">Answer 2</button></span>
+<p id="v-0-2" class="why">It waits until the whole item was in sight.</p></div></li></ol></div>
+<div class="own">
+<label>In your own words <textarea rows="3" autocomplete="off"></textarea></label>
+<div class="does">
+<span class="send">
+<button aria-describedby="v-0-own" type="button" aria-disabled="true">Send</button></span>
+<p id="v-0-own" class="why">It waits until the whole item was in sight.</p></div></div></div>
+<div class="foot">
+<button type="button">Close</button>
+<p class="alarm" role="status"></p>
+<p class="alarm more">It waits until you have seen the whole item.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 4 more. Scroll up to it.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 4 more. Scroll down to it.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 4 more. Move to it.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 4 more. Zoom out, as no whole line of it fits.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 4 more. Leave it in sight for a moment.</p>
+<p class="hidden" role="status"></p></div>
+<span class="round" tabindex="0"></span></dialog>
+`;
+
+exports[`the dialog of an item: the options, with words of the person's own 1`] = `
+
+<dialog class="asks item" aria-label="Answer item 3 of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000, node &quot;w2&quot;">
+<div class="body" tabindex="0" role="group" aria-label="The item">
+<p class="of" tabindex="-1">Answer item 3</p>
+<dl>
+<div><dt>item</dt><dd><bdi>3, question, open</bdi></dd></div>
+<div><dt>agent</dt><dd><bdi>reviewer</bdi></dd></div>
+<div><dt>run</dt><dd><bdi>shop/export-214</bdi></dd></div>
+<div><dt>session</dt><dd><bdi>00000000</bdi></dd></div>
+<div><dt>node</dt><dd><bdi>w2</bdi></dd></div></dl>
+<p class="alarm unseen">Words of this item are missing here. Do not answer before you have read the whole.</p>
+<div class="said">
+<div data-of="the question">
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: the question" tabindex="0">
+<p dir="auto">Keep the retry?</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></div>
+<ol class="options">
+<li>
+<p class="label">1.</p>
+<div data-of="option 1">
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: option 1" tabindex="0">
+<p dir="auto">Keep it</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></div>
+<p class="label">then</p>
+<div data-of="what follows option 1">
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: what follows option 1" tabindex="0">
+<p dir="auto">Nothing moves.</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></div>
+<div class="does">
+<span class="send">
+<button aria-describedby="v-0-1" type="button" aria-disabled="true">Answer 1</button></span>
+<p id="v-0-1" class="why">It waits until the whole item was in sight.</p></div></li>
+<li>
+<p class="label">2. recommended</p>
+<div data-of="option 2">
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: option 2" tabindex="0">
+<p dir="auto">Drop it</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></div>
+<p class="label">then</p>
+<div data-of="what follows option 2">
+<p class="missing">what the agent then does is missing</p></div>
+<div class="does">
+<span class="send">
+<button aria-describedby="v-0-2" type="button" aria-disabled="true">Answer 2</button></span>
+<p id="v-0-2" class="why">It waits until the whole item was in sight.</p></div></li></ol></div>
+<div class="own">
+<label>In your own words <textarea rows="3" autocomplete="off">Not on Friday.</textarea></label>
+<div class="does">
+<span class="send">
+<button aria-describedby="v-0-own" type="button" aria-disabled="true">Send</button></span>
+<p id="v-0-own" class="why">It waits until the whole item was in sight.</p></div></div></div>
+<div class="foot">
+<button type="button">Close</button>
+<p class="alarm" role="status"></p>
+<p class="alarm more">It waits until you have seen the whole item.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 4 more. Scroll up to it.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 4 more. Scroll down to it.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 4 more. Move to it.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 4 more. Zoom out, as no whole line of it fits.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 4 more. Leave it in sight for a moment.</p>
+<p class="hidden" role="status"></p></div>
+<span class="round" tabindex="0"></span></dialog>
+`;
+
+exports[`the dialog of an item: the terminal alone 1`] = `
+
+<dialog class="asks item" aria-label="Answer item 3 of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000, node &quot;w2&quot;">
+<div class="body" tabindex="0" role="group" aria-label="The item">
+<p class="of" tabindex="-1">Answer item 3</p>
+<dl>
+<div><dt>item</dt><dd><bdi>3, question, open</bdi></dd></div>
+<div><dt>agent</dt><dd><bdi>reviewer</bdi></dd></div>
+<div><dt>run</dt><dd><bdi>shop/export-214</bdi></dd></div>
+<div><dt>session</dt><dd><bdi>00000000</bdi></dd></div>
+<div><dt>node</dt><dd><bdi>w2</bdi></dd></div></dl>
+<p class="alarm unseen">Words of this item are missing here. Do not answer before you have read the whole.</p>
+<p class="alarm only">This item is answered in the terminal of its session alone. This command attaches to it: <code>claude --resume abc</code></p>
+<div class="said">
+<div data-of="the question">
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: the question" tabindex="0">
+<p dir="auto">Keep the retry?</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></div></div></div>
+<div class="foot">
+<button type="button">Close</button>
+<p class="alarm" role="status"></p>
+<p class="alarm more"></p>
+<p class="hidden" role="status"></p></div>
+<span class="round" tabindex="0"></span></dialog>
+`;
+
+exports[`the dialog of an item: the times 1`] = `
+
+<dialog class="asks item" aria-label="Put aside item 3 of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000, node &quot;w2&quot;">
+<div class="body" tabindex="0" role="group" aria-label="The item">
+<p class="of" tabindex="-1">Put aside item 3</p>
+<dl>
+<div><dt>item</dt><dd><bdi>3, question, open</bdi></dd></div>
+<div><dt>agent</dt><dd><bdi>reviewer</bdi></dd></div>
+<div><dt>run</dt><dd><bdi>shop/export-214</bdi></dd></div>
+<div><dt>session</dt><dd><bdi>00000000</bdi></dd></div>
+<div><dt>node</dt><dd><bdi>w2</bdi></dd></div></dl>
+<p>It stays open, and stands at the end of the list until then.</p>
+<div class="does">
+<span class="send">
+<button aria-describedby="v-0-30" type="button">For 30 minutes</button></span>
+<p id="v-0-30" class="why"></p></div>
+<div class="does">
+<span class="send">
+<button aria-describedby="v-0-120" type="button">For 2 hours</button></span>
+<p id="v-0-120" class="why"></p></div>
+<div class="does">
+<span class="send">
+<button aria-describedby="v-0-480" type="button">For 8 hours</button></span>
+<p id="v-0-480" class="why"></p></div>
+<div class="does">
+<span class="send">
+<button aria-describedby="v-0-1440" type="button">For a day</button></span>
+<p id="v-0-1440" class="why"></p></div></div>
+<div class="foot">
+<button type="button">Close</button>
+<p class="alarm" role="status"></p>
+<p class="alarm more"></p>
+<p class="hidden" role="status"></p></div>
+<span class="round" tabindex="0"></span></dialog>
+`;
+
+exports[`the dialog of an item: withdrawn 1`] = `
+
+<dialog class="asks item" aria-label="Answer item 3 of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000, node &quot;w2&quot;">
+<div class="body" tabindex="0" role="group" aria-label="The item">
+<p class="of" tabindex="-1">Answer item 3</p>
+<dl>
+<div><dt>item</dt><dd><bdi>3, question, open</bdi></dd></div>
+<div><dt>agent</dt><dd><bdi>reviewer</bdi></dd></div>
+<div><dt>run</dt><dd><bdi>shop/export-214</bdi></dd></div>
+<div><dt>session</dt><dd><bdi>00000000</bdi></dd></div>
+<div><dt>node</dt><dd><bdi>w2</bdi></dd></div></dl>
+<p class="alarm unseen">Words of this item are missing here. Do not answer before you have read the whole.</p>
+<div class="said">
+<div data-of="the question">
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: the question" tabindex="0">
+<p dir="auto">Keep the retry?</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></div>
+<ol class="options">
+<li>
+<p class="label">1.</p>
+<div data-of="option 1">
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: option 1" tabindex="0">
+<p dir="auto">Keep it</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></div>
+<p class="label">then</p>
+<div data-of="what follows option 1">
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: what follows option 1" tabindex="0">
+<p dir="auto">Nothing moves.</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></div>
+<div class="does">
+<span class="send">
+<button aria-describedby="v-0-1" type="button" aria-disabled="true">Answer 1</button></span>
+<p id="v-0-1" class="why">It takes no answer now, as the foot says.</p></div></li>
+<li>
+<p class="label">2. recommended</p>
+<div data-of="option 2">
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: option 2" tabindex="0">
+<p dir="auto">Drop it</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></div>
+<p class="label">then</p>
+<div data-of="what follows option 2">
+<p class="missing">what the agent then does is missing</p></div>
+<div class="does">
+<span class="send">
+<button aria-describedby="v-0-2" type="button" aria-disabled="true">Answer 2</button></span>
+<p id="v-0-2" class="why">It takes no answer now, as the foot says.</p></div></li></ol></div>
+<div class="own">
+<label>In your own words <textarea rows="3" autocomplete="off"></textarea></label>
+<div class="does">
+<span class="send">
+<button aria-describedby="v-0-own" type="button" aria-disabled="true">Send</button></span>
+<p id="v-0-own" class="why">It takes no answer now, as the foot says.</p></div></div></div>
+<div class="foot">
+<button type="button">Close</button>
+<p class="alarm" role="status">This item was withdrawn.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 4 more. Scroll up to it.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 4 more. Scroll down to it.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 4 more. Move to it.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 4 more. Zoom out, as no whole line of it fits.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 4 more. Leave it in sight for a moment.</p>
+<p class="hidden" role="status"></p></div>
+<span class="round" tabindex="0"></span></dialog>
+`;
+
+exports[`the dialog of an item: words that the API cut 1`] = `
+
+<dialog class="asks item" aria-label="Answer item 3 of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000, node &quot;w2&quot;">
+<div class="body" tabindex="0" role="group" aria-label="The item">
+<p class="of" tabindex="-1">Answer item 3</p>
+<dl>
+<div><dt>item</dt><dd><bdi>3, question, open</bdi></dd></div>
+<div><dt>agent</dt><dd><bdi>reviewer</bdi></dd></div>
+<div><dt>run</dt><dd><bdi>shop/export-214</bdi></dd></div>
+<div><dt>session</dt><dd><bdi>00000000</bdi></dd></div>
+<div><dt>node</dt><dd><bdi>w2</bdi></dd></div></dl>
+<p class="alarm unseen">Words of this item are missing here. Only the first 2048 bytes of a text of this item are shown here. Do not answer before you have read the whole.</p>
+<div class="said">
+<div data-of="the question">
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: the question" tabindex="0">
+<p dir="auto">Go on?</p></div>
+<p class="cut">Cut here: the question goes on after its first 2048 bytes.</p>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></div>
+<ol class="options">
+<li>
+<p class="label">1.</p>
+<div data-of="option 1">
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: option 1" tabindex="0">
+<p dir="auto">Yes</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></div>
+<p class="label">then</p>
+<div data-of="what follows option 1">
+<p class="missing">what the agent then does is missing</p></div>
+<div class="does">
+<span class="send">
+<button aria-describedby="v-0-1" type="button" aria-disabled="true">Answer 1</button></span>
+<p id="v-0-1" class="why">It waits until the whole item was in sight.</p></div></li>
+<li>
+<p class="label">2. recommended</p>
+<div data-of="option 2">
+<div class="box">
+<div class="words" role="group" aria-label="The agent&#39;s words: option 2" tabindex="0">
+<p dir="auto">No</p></div>
+<p class="rest">Part of this text may be out of sight: scroll in its box to the end.</p></div></div>
+<p class="label">then</p>
+<div data-of="what follows option 2">
+<p class="missing">what the agent then does is missing</p></div>
+<div class="does">
+<span class="send">
+<button aria-describedby="v-0-2" type="button" aria-disabled="true">Answer 2</button></span>
+<p id="v-0-2" class="why">It waits until the whole item was in sight.</p></div></li></ol></div>
+<div class="own">
+<label>In your own words <textarea rows="3" autocomplete="off"></textarea></label>
+<div class="does">
+<span class="send">
+<button aria-describedby="v-0-own" type="button" aria-disabled="true">Send</button></span>
+<p id="v-0-own" class="why">It waits until the whole item was in sight.</p></div></div></div>
+<div class="foot">
+<button type="button">Close</button>
+<p class="alarm" role="status"></p>
+<p class="alarm more">It waits until you have seen the whole item.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 4 more. Scroll up to it.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 4 more. Scroll down to it.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 4 more. Move to it.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 4 more. Zoom out, as no whole line of it fits.</p>
+<p class="alarm room" aria-hidden="true">Not seen long enough: what follows option 2 and 4 more. Leave it in sight for a moment.</p>
+<p class="hidden" role="status"></p></div>
+<span class="round" tabindex="0"></span></dialog>
+`;
