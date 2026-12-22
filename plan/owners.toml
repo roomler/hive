@@ -466,7 +466,7 @@ B34 = ["crates/hive-orch/src/timers/**", "crates/hive-orch/src/jobs/**", "crates
 
 B35 = ["crates/hive-orch/src/rotation/**", "crates/hive-orch/src/handoff/**", "crates/hive-orch/src/pack/**", "crates/hive/src/cli/rotate/**"]
 
-B36 = ["crates/hive-router/src/enforce/**", "crates/hive-router/src/budget/**", "crates/hive-router/src/escalate/**", "crates/hive/src/cli/why/**"]
+B36 = ["crates/hive-router/src/enforce/**", "crates/hive-router/src/budget/**", "crates/hive-router/src/escalate/**", "crates/hive-router/tests/holds.rs", "crates/hive/src/cli/why/**"]
 
 B37 = ["crates/hive-analyse/src/optimizer/**", "crates/hive-analyse/src/proposals/**"]
 

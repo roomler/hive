@@ -15,23 +15,49 @@
 //! cost. The enforcement raises one item for the person per place and day, or per run, that names
 //! their models and their count.
 //!
-//! What is left of a budget is its cap less what its place spent, and nothing once the spend has
-//! reached the cap ([`Standing::left`]). The least that is left of the budgets that hold a piece of
-//! work is what the router weighs as the budget of its state ([`left`], `State::budget`). A dial
-//! costs what one million output tokens of its model cost, in the same micro-dollars, so a tier
-//! fits where that much is left, the router lowers a tier that does not fit, and where no tier fits
-//! it places nothing (`NoPlacement::OverBudget`). The budget that leaves the least is then the one
-//! that refused the work ([`binding`]), and the event of a reached budget names its place, its cap
-//! and what was spent.
+//! What is left of a budget is its cap less what its place spent and what is held of it, and
+//! nothing once the two have reached the cap ([`Standing::left`]). The least that is left of the
+//! budgets that hold a piece of work is what the router weighs as the budget of its state
+//! ([`left`], `State::budget`). A dial costs what one million output tokens of its model cost, in
+//! the same micro-dollars, so a tier fits where that much is left, the router lowers a tier that
+//! does not fit, and where no tier fits it places nothing (`NoPlacement::OverBudget`). Which budget
+//! is named as the one that refused the work is for `crate::enforce::Bound` to say, and the event
+//! of a reached budget names its place, its cap and what was spent.
 //!
 //! A budget refuses new work only. A session that runs is never stopped by it, so a worker in the
 //! middle of a step finishes the step, and work that asks once the budget is reached is refused.
-//! Nothing is reserved for work that was placed and has not spent yet: pieces of work that start at
-//! the same time are weighed against the same spend, and each passes where one does. So a place may
-//! spend more than its cap, by at most what the work that runs already and the work that was placed
-//! before the cap was reached may still spend, and what its requests of unknown cost cost. One start
-//! alone can pass the cap too, since a dial is the price of one million output tokens and no cap on
-//! what the work spends. A reservation at the placement would narrow that, and is not built.
+//!
+//! **What is held.** Work that was placed and of which no request is counted yet has spent nothing
+//! and is about to, so the price of its model is held for it in each budget that it stands in
+//! ([`Hold`], [`Spending::held`]). Of ten pieces of work that start at the same time with money for
+//! one, the first starts at its tier, and each of the others is lowered to what is left then or
+//! asked again later. What is held is no spend: a budget is not reached by it. A hold ends with the
+//! first of these:
+//!
+//! - the first request of the work is counted, also one of unknown cost: from then on the budgets
+//!   count what the work spends;
+//! - the agent that does the work ended, or its session did, with no request counted;
+//! - the work did not start, since the launch failed, or the harness or the person refused it;
+//! - [`HELD_FOR`] has passed since the work was placed, by the time of the decision that asks. No
+//!   end that nobody saw stops other work for longer than that.
+//!
+//! Both times are of the clock of the node, which may be set while a hold stands. A clock that is
+//! set back keeps the hold for as much longer. A jump that leaves the hold [`HELD_FOR`] or more away,
+//! on either side, as a sleep of the machine does, ends it at once, and what it held may then go to
+//! other work, though its own has not spent yet. Work that waits for a person's yes may wait for
+//! longer than its hold counts, so it is asked for again once the yes is there.
+//!
+//! What is held is read before what is spent. A request that is counted between the two is in both
+//! for that one decision, which may then refuse for a moment, and is never in neither, which would
+//! let work pass the cap.
+//!
+//! What is held is on no record. A daemon that starts again holds nothing, and counts what was spent
+//! from the log as before.
+//!
+//! A place may still spend more than its cap, by at most what the work that runs already and the
+//! work that was placed before the cap was reached may still spend, and what its requests of unknown
+//! cost cost. One start alone can pass the cap too, since a dial is the price of one million output
+//! tokens and no cap on what the work spends.
 //!
 //! **The account comes last.** The router chooses the account of a launch, and may choose another
 //! for a rotation, so its budget cannot be weighed before the router is asked. The caller, which is
@@ -52,7 +78,7 @@
 //! Nothing here reads a clock, a file or a store: the time of the decision, the zone and what each
 //! place spent are handed in.
 
-use hive_core::cost::{Count, Money};
+use hive_core::cost::{Count, MAX_EXACT, Money};
 use hive_core::id::{AccountId, ProjectId, RunId};
 use hive_core::time::Timestamp;
 use hive_store::projections::cost::day::{Day, Zone};
@@ -151,8 +177,58 @@ impl Spent {
     }
 }
 
+/// The most milliseconds for which a hold counts, ten minutes: the first request of a piece of work
+/// is long counted then, or the work has ended or never started and nobody said so.
+pub const HELD_FOR: u64 = 600_000;
+
+/// What a budget holds for one piece of work that was placed and has not spent yet.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Hold {
+    /// The price of the model that it starts on ([`crate::enforce::Placed::hold`]).
+    pub price: Money,
+    /// When it was placed.
+    pub since: Timestamp,
+}
+
+/// What is held of a place.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Held {
+    /// The sum of the holds.
+    pub money: Money,
+    /// When the oldest of them was taken, of those with a price above nothing.
+    pub since: Timestamp,
+}
+
+/// What the holds of a place come to at the time of a decision, or `None` where none counts. A hold
+/// that is [`HELD_FOR`] or more away from that time counts no more, on either side of it. Whoever
+/// keeps the holds lets go of such a one, so that it does not count again where the clock was set
+/// back and comes near it once more. A hold of a price of nothing holds nothing, and does not say
+/// since when.
+pub fn held(holds: impl IntoIterator<Item = Hold>, at: Timestamp) -> Option<Held> {
+    let now = at.unix_millis();
+    holds
+        .into_iter()
+        .filter(|hold| hold.price > Money::ZERO)
+        .filter(|hold| now.abs_diff(hold.since.unix_millis()) < HELD_FOR)
+        .map(|hold| Held {
+            money: hold.price,
+            since: hold.since,
+        })
+        .reduce(|all, next| {
+            let sum = all.money.micros().saturating_add(next.money.micros());
+            Held {
+                // A sum past the largest amount is that amount, which leaves nothing of any budget.
+                money: Money::from_micros(sum.min(MAX_EXACT)).unwrap_or(all.money),
+                since: all.since.min(next.since),
+            }
+        })
+}
+
 /// What each place has spent. A place counts each of its requests once, by whatever way the run or
 /// the project of the request stands below it.
+///
+/// Where the two may change between two reads, whoever counts the first request of a piece of work
+/// adds it to the spend before it ends the hold. [`holding`] reads what is held first.
 pub trait Spending {
     /// What a run and every run below it have spent over their lives, each request counted once.
     fn run(&self, run: RunId) -> Spent;
@@ -160,6 +236,11 @@ pub trait Spending {
     fn project(&self, project: ProjectId, day: Day) -> Spent;
     /// What an account spent on a day.
     fn account(&self, account: AccountId, day: Day) -> Spent;
+    /// What is held of a place at the time of a decision, as [`held`] sums it: a hold for each
+    /// piece of work at or below the place that was placed and whose hold has not ended (the module
+    /// doc, what is held), each piece once. It is held of the budget of whatever day asks, since
+    /// that work spends once it starts.
+    fn held(&self, place: Place, at: Timestamp) -> Option<Held>;
 }
 
 /// A budget that holds a piece of work, with the day that the work counts on where it is a budget
@@ -172,13 +253,21 @@ pub struct Standing {
     pub day: Option<Day>,
     /// What its place has spent, over the run or on the day, with its requests of unknown cost.
     pub spent: Spent,
+    /// What is held of it for work that was placed and has not spent yet.
+    pub held: Option<Held>,
 }
 
 impl Standing {
-    /// What is left of the budget, in micro-dollars: its cap less the money known to be spent, and
-    /// nothing once that has reached the cap. Where the spend is not whole ([`Spent::is_whole`]),
-    /// it is the most that may be left.
+    /// What is left of the budget, in micro-dollars: its cap less the money known to be spent and
+    /// what is held, and nothing once the two have reached the cap. Where the spend is not whole
+    /// ([`Spent::is_whole`]), it is the most that may be left.
     pub fn left(&self) -> u64 {
+        let held = self.held.map_or(0, |held| held.money.micros());
+        self.unspent().saturating_sub(held)
+    }
+
+    /// What would be left were nothing held, in micro-dollars.
+    pub fn unspent(&self) -> u64 {
         self.budget
             .cap
             .micros()
@@ -186,7 +275,7 @@ impl Standing {
     }
 
     /// Whether the money known to be spent has reached the cap. The requests of unknown cost never
-    /// reach it by themselves.
+    /// reach it by themselves, and neither does what is held.
     pub fn reached(&self) -> bool {
         self.spent.money >= self.budget.cap
     }
@@ -242,10 +331,13 @@ pub fn holding(
     let mut hold = |place: Place, day: Option<Day>, spent: &dyn Fn() -> Spent| {
         let before = standing.len();
         for budget in budgets.iter().filter(|budget| budget.place == place) {
+            // What is held is read before the spend (the module doc).
+            let held = spending.held(place, work.at);
             standing.push(Standing {
                 budget: *budget,
                 day,
                 spent: spent(),
+                held,
             });
         }
         standing.len() > before
@@ -294,14 +386,14 @@ pub fn holding(
 /// of the router's state. `None` where no budget holds it.
 ///
 /// It does not refuse by itself where nothing is left: a dial that costs nothing still fits the
-/// router's budget of 0. So the enforcement asks [`Standing::reached`] of the budget that binds
-/// ([`binding`]) before it asks the router, and refuses the work where it says so.
+/// router's budget of 0. So the enforcement asks [`Standing::reached`] of each budget before it
+/// asks the router, and refuses the work where one says so.
 pub fn left(standing: &[Standing]) -> Option<u64> {
     standing.iter().map(Standing::left).min()
 }
 
-/// The budget that leaves the least, the first of those that leave the same: the one that refuses
-/// the work where the router places nothing within it. `None` where no budget holds the work.
+/// The budget that leaves the least, with what is held taken off, the first of those that leave the
+/// same. `None` where no budget holds the work.
 pub fn binding(standing: &[Standing]) -> Option<&Standing> {
     standing.iter().reduce(|least, next| {
         if next.left() < least.left() {
@@ -360,6 +452,7 @@ mod tests {
     struct Book {
         runs: BTreeMap<RunId, Spent>,
         days: BTreeMap<(Place, Day), Spent>,
+        held: BTreeMap<Place, Vec<Hold>>,
     }
 
     impl Spending for Book {
@@ -376,6 +469,10 @@ mod tests {
             let place = Place::Account(account);
             self.days.get(&(place, day)).copied().unwrap_or(Spent::NONE)
         }
+
+        fn held(&self, place: Place, at: Timestamp) -> Option<Held> {
+            held(self.held.get(&place)?.iter().copied(), at)
+        }
     }
 
     fn budget(place: Place, cap: &str) -> Budget {
@@ -383,6 +480,35 @@ mod tests {
             place,
             cap: dollars(cap),
         }
+    }
+
+    #[test]
+    fn a_hold_counts_for_a_run_above_and_for_the_day_after_it_was_taken() {
+        let hold = |since: i64| Hold {
+            price: dollars("25"),
+            since: at(since),
+        };
+        let left = |place: Place, work: &Work<'_>, since: i64| {
+            let mut book = Book::default();
+            book.held.insert(place, vec![hold(since)]);
+            let holding = holding(&[budget(place, "30")], work, &Zone::utc(), &book);
+            let left = holding.standing.iter().map(Standing::left);
+            left.collect::<Vec<_>>()
+        };
+        let mut work = Work {
+            runs: &[run(1), run(2)],
+            runs_whole: true,
+            projects: &[project(1)],
+            accounts: &[],
+            at: at(LATE),
+        };
+        assert_eq!(left(Place::Run(run(2)), &work, LATE), [5_000_000]);
+        // Asked two minutes after midnight, for what was placed four minutes before it.
+        let minutes = |count: i64| LATE + count * 60_000;
+        work.at = at(minutes(32));
+        assert_ne!(Zone::utc().day(work.at), Zone::utc().day(at(minutes(26))));
+        let of_project = left(Place::Project(project(1)), &work, minutes(26));
+        assert_eq!(of_project, [5_000_000]);
     }
 
     #[test]
@@ -419,6 +545,97 @@ mod tests {
                 .is_empty(),
             "the budget of one run holds no other"
         );
+    }
+
+    #[test]
+    fn what_is_held_of_a_place_leaves_less_and_reaches_no_budget() {
+        let places = [
+            Place::Run(run(1)),
+            Place::Project(project(1)),
+            Place::Account(account(1)),
+        ];
+        let work = Work {
+            runs: &[run(1)],
+            runs_whole: true,
+            projects: &[project(1)],
+            accounts: &[account(1)],
+            at: at(LATE),
+        };
+        let mut book = Book::default();
+        book.runs.insert(run(1), spent("30"));
+        for (place, price) in places.into_iter().zip(["25", "100", "5"]) {
+            let hold = Hold {
+                price: dollars(price),
+                since: at(LATE - 1_000),
+            };
+            book.held.insert(place, vec![hold]);
+        }
+        let budgets = places.map(|place| budget(place, "100"));
+        let standing = holding(&budgets, &work, &Zone::utc(), &book).standing;
+        let read: Vec<(u64, u64, bool)> = standing
+            .iter()
+            .map(|one| (one.left(), one.unspent(), one.reached()))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (45_000_000, 70_000_000, false),
+                (0, 100_000_000, false),
+                (95_000_000, 100_000_000, false),
+            ]
+        );
+        assert_eq!(left(&standing), Some(0));
+        assert_eq!(
+            binding(&standing).map(|one| one.budget.place),
+            Some(places[1])
+        );
+    }
+
+    #[test]
+    fn a_hold_counts_for_ten_minutes_by_the_time_of_the_decision() {
+        let bound = i64::try_from(HELD_FOR).unwrap_or(i64::MAX);
+        assert_eq!(bound, 600_000);
+        let hold = |price: &str, since: i64| Hold {
+            price: dollars(price),
+            since: at(LATE + since),
+        };
+        let sum = |holds: &[Hold]| {
+            held(holds.iter().copied(), at(LATE))
+                .map(|held| (held.money, held.since.unix_millis() - LATE))
+        };
+        assert_eq!(sum(&[]), None);
+        assert_eq!(
+            sum(&[hold("5", -2_000), hold("25", -90_000), hold("15", 0)]),
+            Some((dollars("45"), -90_000)),
+            "the sum, since the oldest"
+        );
+        // One of a price of nothing holds nothing, and is not the oldest.
+        assert_eq!(sum(&[hold("0", -90_000)]), None);
+        assert_eq!(
+            sum(&[hold("0", -90_000), hold("25", -2_000)]),
+            Some((dollars("25"), -2_000))
+        );
+        // One placed ten minutes ago counts no more, and neither does one that a clock set back
+        // since then left in the time to come.
+        for (since, counts) in [
+            (1 - bound, true),
+            (-bound, false),
+            (bound - 1, true),
+            (bound, false),
+        ] {
+            assert_eq!(sum(&[hold("5", since)]).is_some(), counts, "{since} ms");
+        }
+        assert_eq!(
+            sum(&[hold("5", -bound), hold("25", -1_000)]),
+            Some((dollars("25"), -1_000)),
+            "one that counts no more is not the oldest"
+        );
+        // A sum past the largest amount leaves nothing of any budget.
+        let most = Hold {
+            price: Money::from_micros(MAX_EXACT).unwrap_or(Money::ZERO),
+            since: at(LATE),
+        };
+        assert_eq!(sum(&[most, most]), Some((most.price, 0)));
     }
 
     #[test]

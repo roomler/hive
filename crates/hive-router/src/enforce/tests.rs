@@ -19,7 +19,7 @@ use proptest::test_runner::TestCaseError;
 
 use super::accounts::Step;
 use super::*;
-use crate::budget::{OfAccount, Spent};
+use crate::budget::{HELD_FOR, Held, Hold, OfAccount, Spent, held};
 use crate::contract::{Dial, Headroom, NodeState, Policy, Retry, Route, Share, Warm};
 use crate::rules::order::{Level as File, RuleDef};
 use crate::rules::{Rules, draw};
@@ -119,11 +119,12 @@ fn step(seed: u8, sealed: bool, accounts: Option<Vec<AccountSelector>>) -> Step 
 }
 
 /// What each place has spent, in micro-dollars, on the day `day` or, where it is `None`, on every
-/// day, and nothing where no line says it.
+/// day, and what is held of it, and nothing where no line says it.
 #[derive(Clone, Debug, Default)]
 struct Book {
     spent: Vec<(Place, u64)>,
     day: Option<Day>,
+    held: Vec<(Place, Hold)>,
 }
 
 impl Book {
@@ -148,6 +149,11 @@ impl Spending for Book {
 
     fn account(&self, account: AccountId, day: Day) -> Spent {
         self.of(Place::Account(account), Some(day))
+    }
+
+    fn held(&self, place: Place, at: Timestamp) -> Option<Held> {
+        let of = self.held.iter().filter(|(one, _)| *one == place);
+        held(of.map(|(_, hold)| *hold), at)
     }
 }
 
@@ -186,6 +192,8 @@ struct Desk {
     retry: Option<Retry>,
     /// The budget of the router's state, which is not read.
     of_the_state: Option<u64>,
+    /// The price of a model that no dial of the policy names.
+    other_price: u64,
 }
 
 fn some_left() -> Headroom {
@@ -233,6 +241,7 @@ impl Desk {
             warm: None,
             retry: None,
             of_the_state: None,
+            other_price: UNPRICED,
         }
     }
 
@@ -243,6 +252,21 @@ impl Desk {
             cap: micros(100),
         });
         self.book.spent.push((place, 100 - left));
+        self
+    }
+
+    /// What is held of a place since two seconds.
+    fn holds(self, place: Place, price: u64) -> Self {
+        self.holds_since(place, price, 2_000)
+    }
+
+    /// What is held of a place since so many milliseconds.
+    fn holds_since(mut self, place: Place, price: u64, since: i64) -> Self {
+        let hold = Hold {
+            price: micros(price),
+            since: after(-since),
+        };
+        self.book.held.push((place, hold));
         self
     }
 
@@ -341,6 +365,11 @@ impl Desk {
                 budgets: &self.budgets,
                 zone: &self.zone,
                 spending: &self.book,
+                price: &|model| {
+                    let mut dials = self.policy.dials.iter();
+                    let dial = dials.find(|dial| dial.model == *model);
+                    dial.map_or(self.other_price, |dial| dial.cost)
+                },
             },
         )
     }
@@ -428,7 +457,8 @@ fn ran(tier: Tier, account: Option<AccountRef>) -> Placement {
 /// An answer in words, all of it, so that a test that reads one reads what was left out as well:
 /// the account and the tier, or what refused the work, then what lowered the tier, what the router
 /// said, each account left out with why, and whether the lists could not be asked. A budget is named
-/// by its place, with `+pin` where it names the pin, and `+price` where a price is the cure.
+/// by its place, with `+pin` where it names the pin, `+price` where a price is the cure, and `+wait`
+/// where time is.
 fn read(got: &Result<Placed, Refused>) -> String {
     let named = |account: Option<&AccountRef>| match account {
         None => "nobody knows".to_owned(),
@@ -448,6 +478,7 @@ fn read(got: &Result<Placed, Refused>) -> String {
         let cure = match bound.cure {
             Cure::Cap => "",
             Cure::Price => "+price",
+            Cure::Wait => "+wait",
         };
         format!("{place}{pin}{cure}")
     };
@@ -473,10 +504,10 @@ fn read(got: &Result<Placed, Refused>) -> String {
     match got {
         Ok(placed) => {
             let chosen = placed.decision.chosen();
-            let lowered = placed
-                .lowered
-                .as_ref()
-                .map_or(String::new(), |by| format!("; lowered by {}", budget(by)));
+            let lowered = placed.lowered.iter();
+            let lowered: String = lowered
+                .map(|by| format!("; lowered by {}", budget(by)))
+                .collect();
             let lists = match placed.lists {
                 OfLists::Asked => "",
                 OfLists::Unknown => "; the lists could not be asked",
@@ -508,6 +539,16 @@ fn read(got: &Result<Placed, Refused>) -> String {
             let files = problems.iter().map(|one| one.file.as_str());
             format!("refused: {:?} does not read", files.collect::<Vec<_>>())
         }
+        Err(Refused::Held {
+            bound,
+            tier,
+            left_out,
+            ..
+        }) => format!(
+            "asked again {tier:?} for the budget of {}{}",
+            budget(bound),
+            without(left_out)
+        ),
         Err(Refused::NoAccount { parent: None }) => "refused: no account".to_owned(),
         Err(Refused::NoAccount { parent }) => {
             format!("refused: the parent's is {}", named(parent.as_ref()))
@@ -1041,6 +1082,126 @@ fn an_account_that_is_used_up_is_passed_over_and_told_with_its_reset() {
 }
 
 #[test]
+fn what_is_held_lowers_a_tier_and_a_refusal_by_it_alone_says_so() {
+    let desk = |unspent: u64, held: u64| {
+        Desk::new()
+            .left(of_project(), unspent)
+            .holds(of_project(), held)
+    };
+    for (unspent, held, plain, pinned) in [
+        (100, 75, "client at Deep", "client at Deep"),
+        (
+            60,
+            40,
+            "client at Standard; lowered by the project+wait",
+            "asked again Deep for the budget of the project+pin+wait",
+        ),
+        (
+            60,
+            60,
+            "asked again Deep for the budget of the project+wait",
+            "asked again Deep for the budget of the project+wait",
+        ),
+        // What is spent lowers the tier too, and what is held lowers it further, or not.
+        (
+            20,
+            10,
+            "client at Fast; lowered by the project; lowered by the project+wait",
+            "refused Deep by the budget of the project+pin",
+        ),
+        (
+            24,
+            5,
+            "client at Standard; lowered by the project",
+            "refused Deep by the budget of the project+pin",
+        ),
+        // A pin that would not fit with nothing held either is named, however much is held.
+        (
+            24,
+            20,
+            "asked again Deep for the budget of the project+wait",
+            "refused Deep by the budget of the project+pin",
+        ),
+        // Where what is spent refuses the work, nothing that is held changes the answer.
+        (
+            4,
+            60,
+            "refused Deep by the budget of the project",
+            "refused Deep by the budget of the project",
+        ),
+        (
+            0,
+            60,
+            "refused Deep by the budget of the project",
+            "refused Deep by the budget of the project",
+        ),
+    ] {
+        let case = format!("{unspent} unspent, {held} held");
+        assert_eq!(desk(unspent, held).launch(), plain, "{case}");
+        assert_eq!(desk(unspent, held).pinned().launch(), pinned, "{case}, pin");
+    }
+    assert_eq!(
+        desk(60, 60).worker(seeded(2)),
+        "asked again Deep for the budget of the project+wait"
+    );
+}
+
+#[test]
+fn what_is_held_lowers_the_tier_of_a_worker() {
+    let desk = Desk::new().left(of_account(2), 30).holds(of_account(2), 15);
+    assert_eq!(
+        desk.worker(seeded(2)),
+        "own at Standard; lowered by own+wait"
+    );
+}
+
+#[test]
+fn a_refusal_beside_what_is_held_names_the_budget_that_would_refuse_with_nothing_held() {
+    let run = Place::Run(run());
+    // The run leaves the least, and all of that is held; the project has too little unspent.
+    let desk = |project: u64| {
+        Desk::new()
+            .left(run, 100)
+            .holds(run, 97)
+            .left(of_project(), project)
+    };
+    assert_eq!(
+        desk(20).pinned().launch(),
+        "refused Deep by the budget of the project+pin"
+    );
+    assert_eq!(
+        desk(4).launch(),
+        "refused Deep by the budget of the project"
+    );
+    // With enough unspent in each, the one that leaves the least is what the work waits for, and
+    // not the one of which the least is unspent, with a pin and without.
+    assert_eq!(
+        desk(50).holds(of_project(), 46).launch(),
+        "asked again Deep for the budget of the run+wait"
+    );
+    assert_eq!(
+        Desk::new()
+            .left(run, 100)
+            .holds(run, 80)
+            .left(of_project(), 50)
+            .holds(of_project(), 24)
+            .pinned()
+            .launch(),
+        "asked again Deep for the budget of the run+pin+wait"
+    );
+    // The spend of the project lowers the tier, and what is held of the run leaves less and lowers
+    // it no further.
+    assert_eq!(
+        Desk::new()
+            .left(run, 100)
+            .holds(run, 84)
+            .left(of_project(), 20)
+            .launch(),
+        "client at Standard; lowered by the project"
+    );
+}
+
+#[test]
 fn a_placement_says_which_budgets_were_weighed_for_it() {
     let desk = || Desk::new().left(of_account(2), 100);
     let weighed = |got: Result<Placed, Refused>| {
@@ -1059,6 +1220,362 @@ fn a_placement_says_which_budgets_were_weighed_for_it() {
         placement: found(seeded(2)),
     };
     assert_eq!(weighed(desk().place(worker)), (OfAccount::Held, 1));
+}
+
+#[test]
+fn of_two_budgets_of_one_account_the_one_with_the_least_unspent_is_named_where_all_is_held() {
+    // Of the first 8 are unspent, and of the second fewer. What is held leaves nothing of either.
+    for (second, pinned) in [(96, false), (98, true)] {
+        let mut desk = Desk::new().left(of_account(1), 8).holds(of_account(1), 60);
+        desk.budgets.push(Budget {
+            place: of_account(1),
+            cap: micros(second),
+        });
+        if pinned {
+            desk = desk.pinned();
+        }
+        let placed = desk.place(For::Launch);
+        let left_out = placed.as_ref().map(|placed| placed.left_out.as_slice());
+        let Ok([only]) = left_out else {
+            panic!("one account left out: {placed:?}");
+        };
+        let bound = only.bound();
+        assert_eq!(
+            bound.map(|bound| (bound.standing.budget.cap, bound.pin.is_some(), bound.cure)),
+            Some((micros(second), pinned, Cure::Cap)),
+            "{second}"
+        );
+    }
+}
+
+#[test]
+fn a_reached_budget_refuses_beside_one_that_is_held_whole() {
+    let run = Place::Run(run());
+    let mut desk = Desk::new()
+        .left(run, 100)
+        .holds(run, 100)
+        .left(of_project(), 0);
+    assert_eq!(desk.launch(), "refused Deep by the budget of the project");
+    // A tier that costs nothing fits what is held whole, and no reached budget.
+    desk = desk.costs(Tier::Deep, 0);
+    assert_eq!(desk.launch(), "refused Deep by the budget of the project");
+    desk.budgets.pop();
+    assert_eq!(desk.launch(), "client at Deep");
+}
+
+#[test]
+fn a_launch_goes_on_from_an_account_whose_budget_is_held() {
+    let desk = |first: u64, second: u64| {
+        Desk::new()
+            .left(of_account(1), 100)
+            .holds(of_account(1), first)
+            .left(of_account(2), 100)
+            .holds(of_account(2), second)
+    };
+    assert_eq!(
+        desk(100, 0).launch(),
+        "own at Deep; not client: the budget of client+wait"
+    );
+    // The work waits for the first of those that hold their money.
+    assert_eq!(
+        desk(100, 96).launch(),
+        "asked again Deep for the budget of client+wait; not client: the budget of client+wait; not own: the budget of own+wait"
+    );
+    // One that is reached is not what it waits for.
+    let mut reached = desk(0, 100);
+    reached.book.spent.push((of_account(1), 100));
+    assert_eq!(
+        reached.launch(),
+        "asked again Deep for the budget of own+wait; not client: the budget of client; not own: the budget of own+wait"
+    );
+}
+
+#[test]
+fn an_answer_says_what_is_held_of_each_budget_that_it_names() {
+    let held = |standing: &Standing| standing.held.map(|held| held.money);
+    let desk = |unspent: u64, held: u64| {
+        Desk::new()
+            .left(of_project(), unspent)
+            .holds(of_project(), held)
+    };
+    let got = placed(desk(100, 30).place(For::Launch));
+    assert_eq!(held(&got.holding.standing[0]), Some(micros(30)));
+    // The spend alone refuses it, and what is held is told all the same.
+    let of_refusal = |desk: Desk| match desk.place(For::Launch) {
+        Err(Refused::Budget {
+            bound, left_out, ..
+        }) => {
+            let of_accounts: Vec<Option<Money>> = left_out
+                .iter()
+                .filter_map(LeftOut::bound)
+                .map(|bound| held(&bound.standing))
+                .collect();
+            (held(&bound.standing), of_accounts)
+        }
+        got => panic!("a refusal for a budget: {got:?}"),
+    };
+    assert_eq!(
+        of_refusal(desk(24, 20).pinned()),
+        (Some(micros(20)), vec![])
+    );
+    assert_eq!(of_refusal(desk(0, 20)), (Some(micros(20)), vec![]));
+    assert_eq!(of_refusal(desk(4, 0)), (None, vec![]), "nothing is held");
+    let spent = Desk::new()
+        .left(of_account(1), 4)
+        .holds(of_account(1), 3)
+        .left(of_account(2), 0)
+        .holds(of_account(2), 7);
+    assert_eq!(
+        of_refusal(spent),
+        (Some(micros(3)), vec![Some(micros(3)), Some(micros(7))])
+    );
+}
+
+#[test]
+fn each_budget_of_one_place_is_less_by_what_is_held() {
+    let mut desk = Desk::new().left(of_project(), 100).holds(of_project(), 25);
+    desk.budgets.push(Budget {
+        place: of_project(),
+        cap: micros(30),
+    });
+    assert_eq!(
+        desk.pinned().launch(),
+        "asked again Deep for the budget of the project+pin+wait"
+    );
+}
+
+#[test]
+fn the_budget_that_work_waits_for_is_one_whose_hold_binds() {
+    // What the run holds loses the cache, and the only account is refused for what it holds
+    // itself: with nothing held of the run the work would wait all the same.
+    let mut desk = Desk::new()
+        .order(&[2])
+        .left(Place::Run(run()), 100)
+        .holds(Place::Run(run()), 80)
+        .left(of_account(2), 20)
+        .holds(of_account(2), 20);
+    assert_eq!(
+        desk.warm(Tier::Deep, seeded(2)),
+        "asked again Deep for the budget of own+wait; not own: the budget of own+wait"
+    );
+    // The spend refuses the first account, which holds something as well, and a hold the second.
+    let spent = Desk::new()
+        .left(of_account(1), 4)
+        .holds(of_account(1), 2)
+        .left(of_account(2), 100)
+        .holds(of_account(2), 100);
+    assert_eq!(
+        spent.launch(),
+        "asked again Deep for the budget of own+wait; not client: the budget of client; not own: the budget of own+wait"
+    );
+    // The account before stands in no order, and what it spent lost the cache, by one budget or by
+    // two. Its hold gone the work goes nowhere, and the other account's hold gone it is placed.
+    let before = || {
+        Desk::new()
+            .order(&[1])
+            .left(of_account(2), 20)
+            .holds(of_account(2), 20)
+            .left(of_account(1), 100)
+            .holds(of_account(1), 100)
+    };
+    let waits = "asked again Deep for the budget of client+wait; not own: the budget of own+wait; not client: the budget of client+wait";
+    assert_eq!(before().warm(Tier::Deep, seeded(2)), waits);
+    let mut two = before();
+    two.budgets.push(Budget {
+        place: of_account(2),
+        cap: micros(101),
+    });
+    assert_eq!(two.warm(Tier::Deep, seeded(2)), waits);
+    // With a third account that is held as well no hold makes the work wait by itself. The first of
+    // the order is the one that it waits for.
+    let mut third = before()
+        .order(&[1, 3])
+        .left(of_account(3), 100)
+        .holds(of_account(3), 100);
+    assert_eq!(
+        third.warm(Tier::Deep, seeded(2)),
+        "asked again Deep for the budget of client+wait; not own: the budget of own+wait; not client: the budget of client+wait; not third: the budget of third+wait"
+    );
+    // Where the account before is one of the order and two budgets of it lost the cache, it waits its
+    // turn there.
+    let mut turn = before().order(&[1, 2]);
+    turn.budgets.push(Budget {
+        place: of_account(2),
+        cap: micros(101),
+    });
+    assert_eq!(turn.warm(Tier::Deep, seeded(2)), waits);
+    // Two budgets hold the cache of a session at a tier that the project's spend lowers the work to.
+    // The project holds too little to lose it.
+    let mut further = Desk::new()
+        .order(&[1])
+        .left(of_project(), 20)
+        .holds(of_project(), 2)
+        .left(of_account(2), 100)
+        .holds(of_account(2), 90);
+    assert_eq!(
+        further.warm(Tier::Standard, seeded(2)),
+        "asked again Deep for the budget of own+wait"
+    );
+    // Where the project holds the other account back too, each of the two makes the work wait by
+    // itself, and the one of the account before does not.
+    let mut three = before().left(of_project(), 100).holds(of_project(), 100);
+    assert_eq!(
+        three.warm(Tier::Deep, seeded(2)),
+        "asked again Deep for the budget of the project+wait"
+    );
+}
+
+#[test]
+fn what_is_held_moves_no_rotation_off_its_warm_cache() {
+    for (place, name) in [
+        (of_account(2), "own"),
+        (of_project(), "the project"),
+        (Place::Run(run()), "the run"),
+    ] {
+        // It leaves a lower tier, and none.
+        for held in [80, 100] {
+            let desk = || Desk::new().left(place, 100).holds(place, held);
+            let waits = format!("asked again Deep for the budget of {name}+wait");
+            assert_eq!(desk().warm(Tier::Deep, seeded(2)), waits, "{held} held");
+            // Where the only other account is used up for hours, seconds are enough all the same,
+            // and so they are where the account before stands in no order.
+            let mut other = desk().order(&[1]).used_up(1, after(2 * HOUR));
+            assert_eq!(other.warm(Tier::Deep, seeded(2)), waits, "{held} held");
+        }
+        // What is held leaves the tier.
+        let mut fits = Desk::new().left(place, 100).holds(place, 75);
+        assert_eq!(fits.warm(Tier::Deep, seeded(2)), "own at Deep");
+    }
+    // With its cache cold it takes its account as a launch does.
+    let desk = || {
+        Desk::new()
+            .left(of_account(2), 100)
+            .holds(of_account(2), 80)
+    };
+    assert_eq!(desk().cold(Tier::Deep, seeded(2)), "client at Deep");
+    // What is spent loses the cache, whatever is held.
+    assert_eq!(
+        Desk::new()
+            .left(of_account(2), 20)
+            .holds(of_account(2), 10)
+            .warm(Tier::Deep, seeded(2)),
+        "client at Deep; not own: the budget of own"
+    );
+    // A pin that waits is told as one.
+    assert_eq!(
+        desk().pinned().warm(Tier::Deep, seeded(2)),
+        "asked again Deep for the budget of own+pin+wait"
+    );
+}
+
+#[test]
+fn a_refusal_for_what_is_held_says_since_when() {
+    let desk = Desk::new()
+        .left(of_project(), 50)
+        .holds_since(of_project(), 25, 3_000)
+        .holds_since(of_project(), 25, 90_000)
+        .holds_since(of_account(1), 25, 200_000);
+    let Err(Refused::Held { since, bound, .. }) = desk.place(For::Launch) else {
+        panic!("it is asked again: {}", desk.launch());
+    };
+    assert_eq!(since, after(-90_000), "the oldest of the budget it names");
+    assert_eq!(bound.standing.held.map(|held| held.money), Some(micros(50)));
+    let mut rotation = desk;
+    rotation.warm = Some(Warm::new(session(), after(HOUR)));
+    let got = rotation.place(For::Rotation {
+        of: session(),
+        placement: ran(Tier::Deep, seeded(2)),
+    });
+    assert!(
+        matches!(got, Err(Refused::Held { since, .. }) if since == after(-90_000)),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn of_ten_starts_in_turn_one_starts_at_its_tier_with_money_for_one() {
+    // The caller takes the hold of what is placed before the next is asked for.
+    let start = |desk: &mut Desk| {
+        let got = desk.place(For::Launch);
+        if let Ok(placed) = &got {
+            let price = placed.hold.unwrap_or_else(|| panic!("a price"));
+            let since = after(-1_000);
+            desk.book.held.push((of_project(), Hold { price, since }));
+        }
+        read(&got)
+    };
+    let mut pinned = Desk::new().left(of_project(), 30).pinned();
+    let got: Vec<String> = (0..10).map(|_| start(&mut pinned)).collect();
+    assert_eq!(got[0], "client at Deep");
+    let waits = "asked again Deep for the budget of the project+pin+wait";
+    assert_eq!(got[1..], vec![waits; 9]);
+    // The first request of the first is counted, or the first ended: the next one starts.
+    pinned.book.held.clear();
+    assert_eq!(start(&mut pinned), "client at Deep");
+    // A plain rule is lowered to what is left, and then waits as well.
+    let mut plain = Desk::new().left(of_project(), 30);
+    let got: Vec<String> = (0..10).map(|_| start(&mut plain)).collect();
+    assert_eq!(got[0], "client at Deep");
+    assert_eq!(got[1], "client at Fast; lowered by the project+wait");
+    let waits = "asked again Deep for the budget of the project+wait";
+    assert_eq!(got[2..], vec![waits; 8]);
+}
+
+#[test]
+fn the_time_of_a_wait_is_that_of_the_budget_that_it_names() {
+    let got = Desk::new()
+        .left(of_account(1), 25)
+        .holds_since(of_account(1), 25, 2_000)
+        .left(of_account(2), 25)
+        .holds_since(of_account(2), 25, 9_000)
+        .place(For::Launch);
+    let Err(Refused::Held { bound, since, .. }) = got else {
+        panic!("{got:?}")
+    };
+    assert_eq!(
+        (bound.standing.budget.place, since),
+        (of_account(1), after(-2_000))
+    );
+}
+
+#[test]
+fn a_hold_that_nobody_ended_stops_no_work_for_longer_than_its_bound() {
+    let bound = i64::try_from(HELD_FOR).unwrap_or(i64::MAX);
+    let desk = |since: i64| {
+        Desk::new()
+            .left(of_project(), 25)
+            .holds_since(of_project(), 25, since)
+    };
+    assert_eq!(
+        desk(bound - 1).launch(),
+        "asked again Deep for the budget of the project+wait"
+    );
+    assert_eq!(desk(bound).launch(), "client at Deep");
+}
+
+#[test]
+fn a_placement_says_what_is_held_for_it() {
+    let hold = |desk: &Desk| placed(desk.place(For::Launch)).hold;
+    assert_eq!(hold(&Desk::new()), Some(micros(25)));
+    let lowered = Desk::new().left(of_project(), 20);
+    assert_eq!(hold(&lowered), Some(micros(15)), "the lowered tier's");
+    // No amount is known for a model with no price.
+    assert_eq!(hold(&Desk::new().costs(Tier::Deep, UNPRICED)), None);
+    // A rotation with a warm cache keeps the model of the session before, which no dial names any
+    // more: it is that one's price.
+    let mut kept = Desk::new();
+    kept.policy.dials[0].model = DialSetting::try_from("deep-2".to_owned())
+        .unwrap_or_else(|error| panic!("a model: {error:?}"));
+    kept.warm = Some(Warm::new(session(), after(HOUR)));
+    for (price, holds) in [(40, Some(micros(40))), (UNPRICED, None)] {
+        kept.other_price = price;
+        let got = placed(kept.place(For::Rotation {
+            of: session(),
+            placement: ran(Tier::Deep, seeded(2)),
+        }));
+        assert_eq!(got.decision.chosen().model.as_str(), "deep-1");
+        assert_eq!(got.hold, holds);
+    }
 }
 
 #[test]
@@ -1326,7 +1843,8 @@ const NAMES: [&str; 2] = ["client", "own"];
 
 /// The limits that a world is held to: which of its rules are pins, the line, how the accounts
 /// are tagged, whether the person's list holds the account of the session before, which dials have
-/// no price, the cap and the spend of each budget, and whether a file above the line does not read.
+/// no price, the cap and the spend of each budget, what is held of its place, and whether a file
+/// above the line does not read.
 #[derive(Clone, Debug)]
 struct Drawn {
     pins: Vec<bool>,
@@ -1336,6 +1854,7 @@ struct Drawn {
     unpriced: Vec<bool>,
     budgets: Vec<Option<(u64, u64)>>,
     unread: bool,
+    held: Vec<Option<u64>>,
 }
 
 /// Any limits. Where they are `near`, fewer of them refuse everything, and a budget leaves nothing,
@@ -1362,9 +1881,10 @@ fn drawn(near: bool) -> impl Strategy<Value = Drawn> {
         // The run's, up to three projects', then the accounts'.
         proptest::collection::vec(proptest::option::weighted(often(0.5, 0.4), budget), 8),
         proptest::bool::weighted(0.05),
+        proptest::collection::vec(proptest::option::weighted(0.4, 1_u64..=100), 8),
     )
         .prop_map(
-            |(pins, line, tags, before, unpriced, budgets, unread)| Drawn {
+            |(pins, line, tags, before, unpriced, budgets, unread, held)| Drawn {
                 pins,
                 line,
                 tags,
@@ -1372,6 +1892,7 @@ fn drawn(near: bool) -> impl Strategy<Value = Drawn> {
                 unpriced,
                 budgets,
                 unread,
+                held,
             },
         )
 }
@@ -1408,6 +1929,7 @@ fn files(routes: &[Route], pinned: &[bool]) -> Levels {
 
 /// A world with its limits, asked one account at a time: what `place` has to answer, said another
 /// way.
+#[derive(Clone)]
 struct Asked<'a> {
     world: &'a draw::World,
     levels: &'a Levels,
@@ -1421,6 +1943,8 @@ struct Asked<'a> {
     book: Book,
     run: RunId,
     projects: Vec<ProjectId>,
+    /// Whether what is held counts.
+    holds: bool,
 }
 
 impl Asked<'_> {
@@ -1448,20 +1972,32 @@ impl Asked<'_> {
             })
     }
 
-    /// What is left of each budget that holds the work on an account.
-    fn left(&self, account: Option<AccountId>) -> Vec<u64> {
+    /// The least that is left of the budgets that hold the work on an account, `None` inside where
+    /// none does, or `None` where one of them is spent.
+    fn left(&self, account: Option<AccountId>) -> Option<Option<u64>> {
         let holds = |place: Place| match place {
             Place::Run(run) => run == self.run,
             Place::Project(project) => self.projects.contains(&project),
             Place::Account(one) => Some(one) == account,
         };
-        let budgets = self.budgets.iter().filter(|one| holds(one.place));
-        budgets
-            .map(|one| {
-                let spent = self.book.of(one.place, None).money.micros();
-                one.cap.micros().saturating_sub(spent)
-            })
-            .collect()
+        let mut least: Option<u64> = None;
+        for one in self.budgets.iter().filter(|one| holds(one.place)) {
+            let spent = self.book.of(one.place, None).money.micros();
+            let unspent = one
+                .cap
+                .micros()
+                .checked_sub(spent)
+                .filter(|left| *left > 0)?;
+            let held = self
+                .book
+                .held
+                .iter()
+                .filter(|(place, _)| *place == one.place);
+            let held: u64 = held.map(|(_, hold)| hold.price.micros()).sum();
+            let left = unspent.saturating_sub(if self.holds { held } else { 0 });
+            least = Some(least.map_or(left, |least| least.min(left)));
+        }
+        Some(least)
     }
 
     /// The router's decision on some accounts within what is left on `account`, unless a budget is
@@ -1472,11 +2008,7 @@ impl Asked<'_> {
         warm: bool,
         account: Option<AccountId>,
     ) -> Option<Decision> {
-        let left = self.left(account);
-        if left.contains(&0) {
-            return None;
-        }
-        self.routes(accounts, warm, left.into_iter().min())
+        self.routes(accounts, warm, self.left(account)?)
     }
 
     /// The router's decision on some accounts within a budget, unless that lowers a pin.
@@ -1535,8 +2067,17 @@ impl Asked<'_> {
         (!kept && keeps(&order)).then_some(id)
     }
 
+    /// The same where nothing is held.
+    fn with_nothing_held(&self) -> Self {
+        Self {
+            holds: false,
+            ..self.clone()
+        }
+    }
+
     /// The placement that the work has to get, or `None` where it has to be refused: the account of
-    /// the session before where the cache keeps it, and else the first of the order that takes it.
+    /// the session before where the cache keeps it, none where it would with nothing held, and else
+    /// the first of the order that takes it.
     fn expected(&self) -> Option<Decision> {
         let order = self.order();
         let before = match &self.world.request.for_ {
@@ -1556,16 +2097,19 @@ impl Asked<'_> {
             return None;
         }
         let id = self.id(before);
-        let kept = |account: Option<AccountId>| {
-            let decision = self.takes(&order, true, account)?;
-            let kept = decision.chosen().reason.account == Some(AccountSource::Kept {});
-            kept.then_some(decision)
+        let kept = |asked: &Self| {
+            let on = |account: Option<AccountId>| {
+                let decision = asked.takes(&order, true, account)?;
+                let kept = decision.chosen().reason.account == Some(AccountSource::Kept {});
+                kept.then_some(decision)
+            };
+            on(None).and_then(|_| on(id)).filter(|_| asked.may(id))
         };
-        if self.may(id)
-            && kept(None).is_some()
-            && let Some(decision) = kept(id)
-        {
+        if let Some(decision) = kept(self) {
             return Some(decision);
+        }
+        if kept(&self.with_nothing_held()).is_some() {
+            return None;
         }
         if self.world.accounts.is_empty() && self.may(None) {
             return self.takes(&[], false, id);
@@ -1578,7 +2122,7 @@ impl Asked<'_> {
 
 /// Holds the answer for a world to what [`Asked::expected`] says, and what is said beside it to the
 /// case, and gives the answer in words.
-fn held(mut world: draw::World, drawn: &Drawn) -> Result<String, TestCaseError> {
+fn checked(mut world: draw::World, drawn: &Drawn) -> Result<String, TestCaseError> {
     let levels = files(&world.policy.routes, &drawn.pins);
     world.policy.routes = levels.routes();
     for (dial, unpriced) in world.policy.dials.iter_mut().zip(&drawn.unpriced) {
@@ -1634,7 +2178,14 @@ fn held(mut world: draw::World, drawn: &Drawn) -> Result<String, TestCaseError> 
         .chain(projects.iter().copied().map(Place::Project))
         .chain(ids.iter().copied().map(Place::Account));
     let (mut budgets, mut book) = (Vec::new(), Book::default());
-    for (place, budget) in places.zip(&drawn.budgets) {
+    for ((place, budget), price) in places.zip(&drawn.budgets).zip(&drawn.held) {
+        if let Some(price) = price {
+            let hold = Hold {
+                price: micros(*price),
+                since: world.now,
+            };
+            book.held.push((place, hold));
+        }
         if let Some((cap, spent)) = budget {
             budgets.push(Budget {
                 place,
@@ -1657,11 +2208,19 @@ fn held(mut world: draw::World, drawn: &Drawn) -> Result<String, TestCaseError> 
         book: book.clone(),
         run,
         projects: projects.clone(),
+        holds: true,
+    };
+    let price = |model: &DialSetting| {
+        let mut dials = world.policy.dials.iter();
+        let dial = dials.find(|dial| dial.model == *model);
+        dial.map_or(UNPRICED, |dial| dial.cost)
     };
     let pins = pins(&levels);
     let problems = [problem()];
     let (zone, router) = (Zone::utc(), Rules::new(world.policy.clone()));
-    let answer = |budgets: &[Budget]| {
+    let answer_of = |budgets: &[Budget], holds: &dyn Fn(Place) -> bool| {
+        let mut book = book.clone();
+        book.held.retain(|(place, _)| holds(*place));
         let work = Work {
             runs: &[run],
             runs_whole: true,
@@ -1683,10 +2242,24 @@ fn held(mut world: draw::World, drawn: &Drawn) -> Result<String, TestCaseError> 
             budgets,
             zone: &zone,
             spending: &book,
+            price: &price,
         };
         place(&router, &world.request, &world.state(), &work, &limits)
     };
-    let got = answer(&budgets);
+    let answer = |budgets: &[Budget], holds: bool| answer_of(budgets, &|_| holds);
+    // Whether the work is placed without the budget, or stands before it with no other beside it.
+    let binds = |bound: &Bound, holds: bool| {
+        let named = bound.standing.budget;
+        let mut others = budgets.clone();
+        others.retain(|one| *one != named);
+        let left_out = |placed: &Placed| {
+            let mut bounds = placed.left_out.iter().filter_map(LeftOut::bound);
+            bounds.any(|bound| bound.standing.budget == named)
+        };
+        answer(&others, holds).is_ok()
+            || answer(&[named], holds).map_or(true, |placed| left_out(&placed))
+    };
+    let got = answer(&budgets, true);
     let decided = got.as_ref().ok().map(|placed| placed.decision.clone());
     prop_assert_eq!(&decided, &asked.expected(), "{:?}", got);
     let worker = matches!(world.request.for_, For::Worker { .. });
@@ -1703,17 +2276,49 @@ fn held(mut world: draw::World, drawn: &Drawn) -> Result<String, TestCaseError> 
             };
             prop_assert_eq!(placed.lists, lists);
             prop_assert!(worker || placed.lists == OfLists::Asked);
-            // The budget that lowered the tier leaves less than the tier costs.
+            prop_assert_eq!(placed.hold, Money::from_micros(price(&chosen.model)).ok());
+            // The budgets that lowered the tier: the one that does so by what is spent leaves less
+            // unspent than the tier costs, and one that does so by what is held leaves less than
+            // the tier costs that the spend leaves.
             let from = chosen.reason.downgraded_from;
-            prop_assert_eq!(placed.lowered.is_some(), from.is_some());
-            if let (Some(bound), Some(from)) = (&placed.lowered, from) {
-                let dial = world
-                    .policy
-                    .dial(&chosen.harness, from)
-                    .map(|dial| dial.cost);
-                prop_assert!(dial.is_some_and(|cost| cost > bound.standing.left()));
-                prop_assert_eq!(bound.cure == Cure::Price, dial == Some(UNPRICED));
+            prop_assert_eq!(placed.lowered.is_empty(), from.is_none());
+            let cost = |tier: Tier| {
+                let dial = world.policy.dial(&chosen.harness, tier);
+                dial.map_or(UNPRICED, |dial| dial.cost)
+            };
+            let weighed = if chosen.account.is_none() {
+                before.as_ref().and_then(|before| asked.id(Some(before)))
+            } else {
+                id
+            };
+            let mut state = world.state();
+            state.budget = asked.with_nothing_held().left(weighed).flatten();
+            state.accounts = &[];
+            state.warm = None;
+            let spent = router.route(&world.request, &state).ok();
+            let by_spend = spent.as_ref().map(|decision| decision.chosen());
+            let by_spend = by_spend.map(|chosen| (chosen.tier, chosen.reason.downgraded_from));
+            let mut expected = Vec::new();
+            if let (Some((_, Some(from))), Some(from_now)) = (by_spend, from) {
+                prop_assert_eq!(from, from_now);
+                expected.push(if cost(from) == UNPRICED {
+                    Cure::Price
+                } else {
+                    Cure::Cap
+                });
+            }
+            if by_spend.is_some_and(|(tier, _)| tier != chosen.tier) {
+                expected.push(Cure::Wait);
+            }
+            let cures: Vec<Cure> = placed.lowered.iter().map(|bound| bound.cure).collect();
+            prop_assert_eq!(cures, expected, "{:?}", placed);
+            for bound in &placed.lowered {
                 prop_assert_eq!(&bound.pin, &None);
+                let (tier, left) = match (bound.cure, by_spend) {
+                    (Cure::Wait, Some((tier, _))) => (tier, bound.standing.left()),
+                    _ => (from.unwrap_or(chosen.tier), bound.standing.unspent()),
+                };
+                prop_assert!(cost(tier) > left, "{:?} leaves the tier", bound);
             }
             // Each account of the order that would have taken the work before this one, were
             // there no list, no budget and no end of its window, was left out.
@@ -1721,7 +2326,7 @@ fn held(mut world: draw::World, drawn: &Drawn) -> Result<String, TestCaseError> 
                 let lost = asked.lost_to_its_window();
                 let free = Asked {
                     budgets: Vec::new(),
-                    ..asked
+                    ..asked.clone()
                 };
                 for one in world
                     .accounts
@@ -1780,35 +2385,44 @@ fn held(mut world: draw::World, drawn: &Drawn) -> Result<String, TestCaseError> 
                 }
             }
         }
-        // The budget that is named binds: the work is placed without it, or it stands in the way
-        // with no other beside it. With each that refuses it out of the way in turn the work is
-        // placed, unless the router said what else stands in the way.
-        Err(Refused::Budget { bound, .. }) => {
-            let named = bound.standing.budget;
-            let others: Vec<Budget> = budgets
-                .iter()
-                .copied()
-                .filter(|one| *one != named)
-                .collect();
-            let binds = answer(&others).is_ok()
-                || match answer(&[named]) {
-                    Ok(placed) => placed
-                        .left_out
-                        .iter()
-                        .filter_map(LeftOut::bound)
-                        .any(|bound| bound.standing.budget == named),
-                    Err(_) => true,
-                };
+        // It would be placed were nothing held, and the budget that it names holds something that
+        // binds: without that hold the work is placed, or with that hold alone it is not.
+        Err(Refused::Held { bound, since, .. }) => {
+            prop_assert!(asked.with_nothing_held().expected().is_some(), "{:?}", got);
+            prop_assert_eq!(bound.cure, Cure::Wait);
+            prop_assert!(!bound.standing.reached());
+            let held = bound.standing.held;
+            prop_assert_eq!(held.map(|held| held.since), Some(*since));
+            prop_assert!(held.is_some_and(|held| held.money > Money::ZERO));
+            let place = bound.standing.budget.place;
+            let without = answer_of(&budgets, &|one| one != place);
+            let alone = answer_of(&budgets, &|one| one == place);
+            let binds = without.is_ok() || alone.is_err();
             prop_assert!(binds, "{:?} does not bind", got);
+        }
+        // The budget that is named binds. With each that refuses it out of the way in turn the work is
+        // placed, unless the router said what else stands in the way. What is held changes nothing
+        // of it.
+        Err(Refused::Budget {
+            bound, left_out, ..
+        }) => {
+            // What is held of each budget that it names is said.
+            let bounds = left_out.iter().filter_map(LeftOut::bound);
+            for one in core::iter::once(&**bound).chain(bounds) {
+                let place = one.standing.budget.place;
+                prop_assert_eq!(one.standing.held, book.held(place, world.now));
+            }
+            prop_assert_eq!(read(&got), read(&answer(&budgets, false)));
+            prop_assert!(binds(bound, false), "{:?} does not bind", got);
             // A higher cap is the cure where the highest lets the work through: at its whole tier
             // where the budget lowered it, which lost the cache, and else at any.
             let highest = asked.routes(&[], false, Some(UNPRICED - 1));
             let whole = |one: &Decision| one.chosen().reason.downgraded_from.is_none();
-            let left = bound.standing.left();
+            let left = bound.standing.unspent();
             let lowered = left > 0 && asked.routes(&[], false, Some(left)).is_some();
             let cap_helps = highest.is_some_and(|one| !lowered || whole(&one));
             prop_assert_eq!(bound.cure == Cure::Cap, cap_helps);
-            let (mut now, mut said) = (got.clone(), false);
+            let (mut now, mut said) = (answer(&budgets, false), false);
             while let Err(Refused::Budget { bound, router, .. }) = &now {
                 let refused = bound.standing.budget;
                 let before = budgets.len();
@@ -1819,7 +2433,7 @@ fn held(mut world: draw::World, drawn: &Drawn) -> Result<String, TestCaseError> 
                     "{:?} is no budget of these",
                     refused
                 );
-                now = answer(&budgets);
+                now = answer(&budgets, false);
             }
             prop_assert!(said || now.is_ok(), "{:?} and then {:?}", got, now);
         }
@@ -1829,7 +2443,7 @@ fn held(mut world: draw::World, drawn: &Drawn) -> Result<String, TestCaseError> 
         }
         // With no budget it is refused all the same.
         Err(refused) => {
-            let free = answer(&[]);
+            let free = answer(&[], true);
             prop_assert!(free.is_err(), "{:?} is no budget's: {:?}", refused, free);
         }
     }
@@ -1928,7 +2542,7 @@ proptest! {
         world in draw::world(),
         drawn in drawn(false),
     ) {
-        held(world, &drawn)?;
+        checked(world, &drawn)?;
     }
 
     /// The same where the limits decide most of the answers.
@@ -1937,7 +2551,7 @@ proptest! {
         world in near(),
         drawn in drawn(true),
     ) {
-        held(world, &drawn)?;
+        checked(world, &drawn)?;
     }
 }
 
@@ -1957,7 +2571,7 @@ fn the_worlds_near_their_limits_reach_every_kind_of_answer() {
             .unwrap_or_else(|error| panic!("a world: {error}"))
             .current();
         let rotation = matches!(world.request.for_, For::Rotation { .. });
-        let read = held(world, &drawn).unwrap_or_else(|error| panic!("{error}"));
+        let read = checked(world, &drawn).unwrap_or_else(|error| panic!("{error}"));
         answers.push((rotation, read));
     }
     let count = |of: &dyn Fn(bool, &str) -> bool| {
@@ -1965,13 +2579,14 @@ fn the_worlds_near_their_limits_reach_every_kind_of_answer() {
         each.filter(|(rotation, read)| of(*rotation, read)).count()
     };
     let has = |text: &'static str| count(&move |_, read| read.contains(text));
-    let placed = |text: &'static str| {
-        count(&move |_, read| !read.starts_with("refused") && read.contains(text))
-    };
+    let placed =
+        |text: &'static str| count(&move |_, read| read.contains(" at ") && read.contains(text));
     for (what, reached) in [
         ("a tier lowered", placed("lowered by")),
         ("a tier with no price lowered", placed("+price")),
         ("a pin refused", has("+pin")),
+        ("a tier lowered by what is held", placed("+wait")),
+        ("work that is asked for again", has("asked again")),
         (
             "an account left out for its budget",
             placed(": the budget of"),
@@ -1980,9 +2595,7 @@ fn the_worlds_near_their_limits_reach_every_kind_of_answer() {
         ("an account that is used up", placed(": used up")),
         (
             "a rotation that left its account",
-            count(&|rotation, read| {
-                rotation && !read.starts_with("refused") && read.contains("; not ")
-            }),
+            count(&|rotation, read| rotation && read.contains(" at ") && read.contains("; not ")),
         ),
         (
             "a budget beside a reset",

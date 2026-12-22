@@ -30,10 +30,18 @@
 //!   project may use is asked, in the person's order. So the budget of one account refuses a
 //!   launch or a rotation only where no other account is left to take it. A worker runs on the
 //!   account of its parent's session and on no other.
+//! - **What is held** for work that was placed and has not spent yet (`crate::budget`, what is held)
+//!   counts as what is spent where a tier is lowered and where a launch goes on to the next account,
+//!   and the answer says so of each ([`Cure::Wait`]). By itself it refuses nothing for good. Where
+//!   the work would be placed were nothing held the refusal is [`Refused::Held`], and the same work
+//!   may be asked for again. Else the refusal is the one that the work gets with nothing held, and
+//!   its budgets say what is held of them all the same ([`Standing::held`]).
 //! - **The cache of a rotation** keeps its account where the router keeps it within the budgets of
 //!   the runs and the projects, and the budget of that account leaves the same tier. Where it does
 //!   not, the cache is lost, and the accounts are asked in the person's order as for a launch, the
-//!   one of the session before in its place among them.
+//!   one of the session before in its place among them. What is held is gone in a while and moves no
+//!   session off a warm cache: a rotation that would keep its cache were nothing held is asked
+//!   again.
 //!
 //! No account is passed over in silence: the answer names each that was left out and why, one that
 //! is used up with the time of its reset ([`LeftOut`]), and the budget that lowered a tier
@@ -57,10 +65,11 @@
 //! session or rewrites the spawn applies the decision and records it at its level.
 
 use hive_core::account::Account;
+use hive_core::cost::Money;
 use hive_core::id::{AccountId, ProjectId};
 use hive_core::name::RuleName;
 use hive_core::placement::{
-    AccountRef, AccountSource, Placement, PlacementFields, Tier, TierSource,
+    AccountRef, AccountSource, DialSetting, Placement, PlacementFields, Tier, TierSource,
 };
 use hive_core::time::Timestamp;
 use hive_registry::problem::Problem;
@@ -113,8 +122,11 @@ pub struct Limits<'a> {
     pub budgets: &'a [Budget],
     /// The zone of the installation, whose days the budgets count by.
     pub zone: &'a Zone,
-    /// What each place has spent.
+    /// What each place has spent, and what is held of it.
     pub spending: &'a dyn Spending,
+    /// What a model costs, as [`crate::tiers::cost_of`] says at the time of the decision and as the
+    /// dials of the router's policy have it.
+    pub price: &'a dyn Fn(&DialSetting) -> u64,
 }
 
 impl Limits<'_> {
@@ -161,13 +173,22 @@ impl Limits<'_> {
 /// account out.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Bound {
-    /// The budget, with what was spent. Of several it is the first that is reached, or else the one
-    /// that leaves the least.
+    /// The budget, with what was spent and what is held. Of several it is the first that is reached,
+    /// or else the one of which the least is unspent. Where what is held decides it is the one that
+    /// leaves the least.
     pub standing: Standing,
     /// The pin that gave the tier, where a lower tier would have fitted what is left.
     pub pin: Option<Pin>,
     /// What would let the work through.
     pub cure: Cure,
+}
+
+impl Bound {
+    /// Since when the budget holds what binds the work, where it binds it by what is held alone.
+    fn waits(&self) -> Option<Timestamp> {
+        let held = self.standing.held.filter(|_| self.cure == Cure::Wait);
+        held.map(|held| held.since)
+    }
 }
 
 /// What would let work through that a budget lowers, refuses or leaves an account out for.
@@ -178,6 +199,9 @@ pub enum Cure {
     /// A price: the table has none for the model of the tier, so the tier costs more than every
     /// budget and no cap lets it through. The person gives the model a price.
     Price,
+    /// Time: what is spent would let the work through, and what is held for other work does not.
+    /// The person changes nothing.
+    Wait,
 }
 
 /// An account that a placement passed over: the one of the session before a rotation, whose cache
@@ -248,8 +272,10 @@ pub struct Placed {
     /// is told to the person, and [`Holding::account`] and [`Holding::runs`] say where the budget of
     /// an account, or of a run above, could not be weighed.
     pub holding: Holding,
-    /// The budget that lowered the tier, where one did.
-    pub lowered: Option<Bound>,
+    /// The budgets that lowered the tier, none where none did: the one that lowers it by what is
+    /// spent, then the one that lowers it, or lowers it further, by what is held alone
+    /// ([`Cure::Wait`]).
+    pub lowered: Vec<Bound>,
     /// Each account that was passed over for the one that the decision names: the one of the session
     /// before, then those of the order that a budget left out, as they were asked, then those before
     /// it in the order that the project may not use or that are used up. A budget among them that is
@@ -258,6 +284,15 @@ pub struct Placed {
     pub left_out: Vec<LeftOut>,
     /// Whether the account could be held to the lists and the seals.
     pub lists: OfLists,
+    /// What each budget that holds the work holds for it until it spends: the price of the model
+    /// that the decision names, which is the model of the session before where a rotation keeps it.
+    /// `None` where the price table has none for that model: no amount is known to be held then, so
+    /// the caller holds nothing, and the requests of the work count as ones of unknown cost.
+    ///
+    /// It is what the caller holds at `enforce`. Work at `advise` may start on another model than
+    /// the decided one, and the caller holds the price of the model that it really starts on
+    /// ([`Limits::price`]).
+    pub hold: Option<Money>,
 }
 
 /// Why a piece of work is not placed.
@@ -278,6 +313,23 @@ pub enum Refused {
         router: Option<NoPlacement>,
         /// Each account that was left out, in the order of [`Placed::left_out`], and none where the
         /// budget lost the cache of the session before, since no other account is asked then.
+        left_out: Vec<LeftOut>,
+    },
+    /// What is held for other work refuses it, and it would be placed were nothing held. No budget
+    /// is reached and nobody has to change one, so nothing is recorded, and the same work is asked
+    /// for again in a while.
+    Held {
+        /// The budget: the first that refuses the work, or an account, by what is held and whose hold
+        /// binds: with that hold gone the work is placed. Where no single one is so, it is the first
+        /// that holds the work back, by itself or together with others.
+        bound: Box<Bound>,
+        /// When the oldest of what it holds was taken. No hold counts for longer than
+        /// [`crate::budget::HELD_FOR`], so a caller that still gets this answer for work that it
+        /// first asked for longer ago than that tells the person that the budget is always taken.
+        since: Timestamp,
+        /// The tier that the rules gave the work.
+        tier: Tier,
+        /// Each account that was left out, in the order of [`Placed::left_out`].
         left_out: Vec<LeftOut>,
     },
     /// No account that the project may use can take it: the person has listed accounts and the
@@ -313,10 +365,21 @@ pub enum Refused {
 /// `work` names the runs and the projects of the request. Its accounts are not read, since an account
 /// is weighed once a decision names it.
 ///
+/// **One after the other.** The caller asks and takes the hold of what is placed
+/// ([`Placed::hold`]) in one step, under one lock, before the next piece of work is asked for. Two
+/// that are asked for side by side are weighed against the same money, and both are placed where it
+/// is enough for one.
+///
+/// A hold is not kept for work that waits for a person. Work that was placed and then waits for
+/// their yes, for longer than [`crate::budget::HELD_FOR`] as it may, is asked for again once the yes
+/// is there, and its hold is taken then.
+///
 /// # Errors
 ///
 /// [`Refused`] says what stands in the way. Where an account was left out for its budget and the
-/// router places the work on none of those that are left, that budget is what stands in the way.
+/// router places the work on none of those that are left, that budget is what stands in the way. A
+/// refusal beside what is held is the one that the work gets with nothing held, or
+/// [`Refused::Held`] where it is placed then.
 pub fn place<R: Router>(
     router: &R,
     request: &Request,
@@ -330,17 +393,15 @@ pub fn place<R: Router>(
         state,
         work,
         limits,
+        holds: Holds::All,
     };
-    match (&request.for_, limits.line) {
-        (For::Observed { .. }, _) => Err(Refused::ByHand),
-        (For::Worker { placement, .. }, _) => question.worker(account_of(placement)),
-        (For::Rotation { .. } | For::Launch, Line::Unread { problems, .. }) => {
-            Err(Refused::Unread {
-                problems: problems.to_vec(),
-            })
-        }
-        (For::Rotation { placement, .. }, _) => question.rotation(account_of(placement)),
-        (For::Launch, _) => question.in_order(question.tier()?, None, None),
+    let refused = match question.answer() {
+        Err(refused) => refused,
+        placed => return placed,
+    };
+    match question.with(Holds::None).answer() {
+        Err(alone) => Err(alone),
+        Ok(_) => Err(question.held(refused)),
     }
 }
 
@@ -351,6 +412,31 @@ struct Question<'a, R> {
     state: &'a State<'a>,
     work: &'a Work<'a>,
     limits: &'a Limits<'a>,
+    /// Whose holds count. The standings say what is held all the same, so an answer with nothing held
+    /// tells it too.
+    holds: Holds,
+}
+
+/// The places whose holds count in an answer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Holds {
+    /// Each.
+    All,
+    /// None, so what is spent alone decides.
+    None,
+    /// Each but this one.
+    But(Place),
+}
+
+impl Holds {
+    /// Whether the holds of a place count.
+    fn count(self, of: Place) -> bool {
+        match self {
+            Self::All => true,
+            Self::None => false,
+            Self::But(place) => place != of,
+        }
+    }
 }
 
 /// What lost the cache that would have kept a rotation on the account of the session before.
@@ -366,28 +452,30 @@ struct Lost {
 enum Fit {
     /// All of it.
     Whole,
-    /// A lower tier.
-    Lowered(Bound),
+    /// A lower tier, for these budgets ([`Placed::lowered`]).
+    Lowered(Vec<Bound>),
     /// Nothing.
     Refused(Bound),
 }
 
 impl Fit {
-    /// The budget that binds, where one does.
-    fn bound(self) -> Option<Bound> {
+    /// The budgets that bind.
+    fn bounds(self) -> Vec<Bound> {
         match self {
-            Self::Whole => None,
-            Self::Lowered(bound) | Self::Refused(bound) => Some(bound),
+            Self::Whole => Vec::new(),
+            Self::Lowered(bounds) => bounds,
+            Self::Refused(bound) => vec![bound],
         }
     }
 }
 
 /// What one budget of the router's state makes of the tier that the rules gave.
+#[derive(PartialEq, Eq)]
 enum Within {
     /// It fits.
     Whole,
-    /// It is lowered.
-    Lowered,
+    /// It is lowered to this one.
+    Lowered(Tier),
     /// It would be lowered, and a pin gave it.
     Pinned(Pin),
     /// Neither it nor a lower one fits.
@@ -397,11 +485,87 @@ enum Within {
 impl Within {
     /// Whether the work is placed within it.
     fn places(&self) -> bool {
-        matches!(self, Self::Whole | Self::Lowered)
+        matches!(self, Self::Whole | Self::Lowered(_))
     }
 }
 
 impl<R: Router> Question<'_, R> {
+    /// The same question where the holds of these places count.
+    fn with(&self, holds: Holds) -> Self {
+        Self { holds, ..*self }
+    }
+
+    /// The refusal of work that is placed with nothing held. It names the first budget with whose hold
+    /// gone the work is placed, or the first that holds it back where no single one does: that is the
+    /// one of a run or a project where one refuses the work, which its hold alone does.
+    fn held(&self, refused: Refused) -> Refused {
+        let Refused::Budget {
+            bound,
+            tier,
+            left_out,
+            router,
+        } = refused
+        else {
+            return refused;
+        };
+        let bounds = core::iter::once(&*bound).chain(left_out.iter().filter_map(LeftOut::bound));
+        let waits: Vec<(&Bound, Timestamp)> = bounds
+            .filter_map(|bound| Some((bound, bound.waits()?)))
+            .collect();
+        let binds = waits.iter().find(|(bound, _)| {
+            let gone = Holds::But(bound.standing.budget.place);
+            self.with(gone).answer().is_ok()
+        });
+        match binds.or(waits.first()).copied() {
+            Some((bound, since)) => Refused::Held {
+                bound: Box::new(bound.clone()),
+                since,
+                tier,
+                left_out,
+            },
+            None => Refused::Budget {
+                bound,
+                tier,
+                left_out,
+                router,
+            },
+        }
+    }
+
+    /// The answer, with what is held counted or not.
+    fn answer(&self) -> Result<Placed, Refused> {
+        match (&self.request.for_, self.limits.line) {
+            (For::Observed { .. }, _) => Err(Refused::ByHand),
+            (For::Worker { placement, .. }, _) => self.worker(account_of(placement)),
+            (For::Rotation { .. } | For::Launch, Line::Unread { problems, .. }) => {
+                Err(Refused::Unread {
+                    problems: problems.to_vec(),
+                })
+            }
+            (For::Rotation { placement, .. }, _) => self.rotation(account_of(placement)),
+            (For::Launch, _) => self.in_order(self.tier()?, None, None),
+        }
+    }
+
+    /// A placement, with what is held for it.
+    fn placed(
+        &self,
+        decision: Decision,
+        holding: Holding,
+        lowered: Vec<Bound>,
+        left_out: Vec<LeftOut>,
+    ) -> Placed {
+        let price = (self.limits.price)(&decision.chosen().model);
+        Placed {
+            decision,
+            holding,
+            lowered,
+            left_out,
+            lists: OfLists::Asked,
+            hold: Money::from_micros(price).ok(),
+        }
+    }
+
     /// What the router says on some accounts, with a cache and within a budget.
     fn ask(
         &self,
@@ -436,7 +600,7 @@ impl<R: Router> Question<'_, R> {
         let reason = &decision.chosen().reason;
         match (reason.downgraded_from, self.limits.pin(&reason.tier)) {
             (None, _) => Within::Whole,
-            (Some(_), None) => Within::Lowered,
+            (Some(_), None) => Within::Lowered(decision.chosen().tier),
             (Some(_), Some(pin)) => Within::Pinned(pin),
         }
     }
@@ -454,6 +618,20 @@ impl<R: Router> Question<'_, R> {
         (holding, fit)
     }
 
+    /// Some budgets with the holds that count, and no other.
+    fn counted(&self, standing: &[Standing]) -> Vec<Standing> {
+        let counted = standing.iter().map(|one| Standing {
+            held: one.held.filter(|_| self.holds.count(one.budget.place)),
+            ..*one
+        });
+        counted.collect()
+    }
+
+    /// The least that some budgets leave.
+    fn left(&self, standing: &[Standing]) -> Option<u64> {
+        left(&self.counted(standing))
+    }
+
     /// What some budgets leave of the tier.
     fn fit(&self, standing: &[Standing]) -> Fit {
         let cure = |cap_helps: bool| if cap_helps { Cure::Cap } else { Cure::Price };
@@ -466,19 +644,41 @@ impl<R: Router> Question<'_, R> {
                 cure: cure(most().places()),
             });
         }
-        let Some(least) = binding(standing) else {
+        let unspent = standing.iter().min_by_key(|one| one.unspent());
+        let counted = self.counted(standing);
+        let least = binding(&counted)
+            .and_then(|least| standing.iter().find(|one| one.budget == least.budget));
+        let (Some(unspent), Some(least)) = (unspent, least) else {
             return Fit::Whole;
         };
-        let bound = |pin: Option<Pin>, cap_helps: bool| Bound {
-            standing: *least,
+        let bound = |standing: &Standing, pin: Option<Pin>, cure: Cure| Bound {
+            standing: *standing,
             pin,
-            cure: cure(cap_helps),
+            cure,
         };
-        match self.within(least.left()) {
-            Within::Whole => Fit::Whole,
-            Within::Lowered => Fit::Lowered(bound(None, matches!(most(), Within::Whole))),
-            Within::Pinned(pin) => Fit::Refused(bound(Some(pin), most().places())),
-            Within::Over => Fit::Refused(bound(None, most().places())),
+        let spent = self.within(unspent.unspent());
+        let mut lowered = match &spent {
+            Within::Whole => Vec::new(),
+            Within::Lowered(_) => vec![bound(unspent, None, cure(most() == Within::Whole))],
+            Within::Pinned(pin) => {
+                return Fit::Refused(bound(unspent, Some(pin.clone()), cure(most().places())));
+            }
+            Within::Over => return Fit::Refused(bound(unspent, None, cure(most().places()))),
+        };
+        // What is spent places the work, so what is held alone decides where the answer is another.
+        match self
+            .left(standing)
+            .map_or(Within::Whole, |left| self.within(left))
+        {
+            Within::Pinned(pin) => return Fit::Refused(bound(least, Some(pin), Cure::Wait)),
+            Within::Over => return Fit::Refused(bound(least, None, Cure::Wait)),
+            left if left != spent => lowered.push(bound(least, None, Cure::Wait)),
+            _ => {}
+        }
+        if lowered.is_empty() {
+            Fit::Whole
+        } else {
+            Fit::Lowered(lowered)
         }
     }
 
@@ -512,13 +712,10 @@ impl<R: Router> Question<'_, R> {
                 left_out: Vec::new(),
             });
         }
-        match self.ask(self.state.accounts, None, left(&holding.standing)) {
+        match self.ask(self.state.accounts, None, self.left(&holding.standing)) {
             Ok(decision) => Ok(Placed {
-                decision,
-                holding,
-                lowered: fit.bound(),
-                left_out: Vec::new(),
                 lists,
+                ..self.placed(decision, holding, fit.bounds(), Vec::new())
             }),
             Err(why) => Err(Refused::NotPlaced {
                 why,
@@ -528,18 +725,35 @@ impl<R: Router> Question<'_, R> {
     }
 
     /// The placement of a rotation of a session that ran on `before`: on that account where the
-    /// cache keeps it and its budgets leave the tier, and else as [`Self::in_order`] says.
+    /// cache keeps it and its budgets leave the tier, and else as [`Self::in_order`] says. One that
+    /// would keep its cache were nothing held is asked again.
     fn rotation(&self, before: Option<&AccountRef>) -> Result<Placed, Refused> {
         let tier = self.tier()?;
         let id = before.and_then(|named| self.limits.id(named));
-        match self.kept(before, id) {
-            Ok(placed) => Ok(placed),
-            Err(lost) => self.in_order(tier, id, lost),
+        let lost = match self.kept(before, id) {
+            Ok(placed) => return Ok(placed),
+            Err(lost) => lost,
+        };
+        if self.holds != Holds::None && self.with(Holds::None).kept(before, id).is_ok() {
+            let bounds = self.weigh(id).1.bounds();
+            let held = bounds
+                .into_iter()
+                .find_map(|bound| Some((bound.waits()?, bound)));
+            if let Some((since, bound)) = held {
+                return Err(Refused::Held {
+                    bound: Box::new(bound),
+                    since,
+                    tier,
+                    left_out: Vec::new(),
+                });
+            }
         }
+        self.in_order(tier, id, lost)
     }
 
     /// The placement of a rotation on the account of the session before, whose id is `id`, where the
-    /// cache keeps it. Else what lost the cache, where there was one to lose.
+    /// cache keeps it. Else what lost the cache, where there was one to lose: the lists, the end of
+    /// what the account has left, its budget, or the budget of a run or a project.
     fn kept(
         &self,
         before: Option<&AccountRef>,
@@ -573,23 +787,17 @@ impl<R: Router> Question<'_, R> {
             return Err(Some(lost(Why::NotAllowed, false)));
         }
         let (holding, fit) = self.weigh(id);
-        let bound = if within {
+        let bounds = if within {
             if !matches!(fit, Fit::Refused(_))
                 && let Some(decision) = self.keeps(&open, &holding.standing)
             {
-                return Ok(Placed {
-                    decision,
-                    holding,
-                    lowered: fit.bound(),
-                    left_out: Vec::new(),
-                    lists: OfLists::Asked,
-                });
+                return Ok(self.placed(decision, holding, fit.bounds(), Vec::new()));
             }
-            fit.bound()
+            fit.bounds()
         } else {
-            of_shared.bound()
+            of_shared.bounds()
         };
-        Err(bound.map(|bound| {
+        Err(bounds.into_iter().next().map(|bound| {
             let mut others = holding.standing;
             others.retain(|one| *one != bound.standing);
             let alone = !matches!(self.fit(&others), Fit::Refused(_))
@@ -601,7 +809,9 @@ impl<R: Router> Question<'_, R> {
     /// What the router says of a rotation on some accounts, within what some budgets leave, where
     /// the cache keeps it on the account of the session before.
     fn keeps(&self, accounts: &[AccountState], standing: &[Standing]) -> Option<Decision> {
-        let decision = self.ask(accounts, self.state.warm, left(standing)).ok()?;
+        let decision = self
+            .ask(accounts, self.state.warm, self.left(standing))
+            .ok()?;
         let source = &decision.chosen().reason.account;
         matches!(source, Some(AccountSource::Kept {})).then_some(decision)
     }
@@ -695,15 +905,10 @@ impl<R: Router> Question<'_, R> {
                 }
                 continue;
             }
-            match self.ask(&open, None, left(&holding.standing)) {
+            match self.ask(&open, None, self.left(&holding.standing)) {
                 Ok(decision) => {
-                    return Ok(Placed {
-                        decision,
-                        holding,
-                        lowered: fit.bound(),
-                        left_out: self.passed(left_out, weighed),
-                        lists: OfLists::Asked,
-                    });
+                    let left_out = self.passed(left_out, weighed);
+                    return Ok(self.placed(decision, holding, fit.bounds(), left_out));
                 }
                 Err(why) => break Some(why),
             }
