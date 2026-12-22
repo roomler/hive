@@ -7125,7 +7125,7 @@ mod tests {
             at: at(Duration::ZERO),
             most: Bounds::DAEMON.ruled,
         };
-        let due = super::super::ruled::Due::of(since, HARNESS, Point::ToolAboutToRun);
+        let due = super::super::ruled::Due::of(since, HARNESS, Point::ToolAboutToRun, false);
         assert!(
             due.left(at(Bounds::DAEMON.ruled)).is_zero(),
             "no ask begins"

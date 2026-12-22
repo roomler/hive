@@ -16,8 +16,8 @@ use hive_core::id::{ExternalId, RANDOM_BYTES};
 use hive_core::name::RuleName;
 use hive_core::time::Timestamp;
 use hive_rules::contract::{
-    Action, Answer as RuleAnswer, Answered, Ask, Point, Rule, Runner, SanitizerRules, Unreachable,
-    Verdict,
+    Action, Answer as RuleAnswer, Answered, Ask, Can, Point, Rule, Runner, SanitizerRules, Subject,
+    Unreachable, Verdict,
 };
 use hive_rules::guard::{self, GuardSettings, answers};
 use hive_rules::list::Ordered;
@@ -37,6 +37,7 @@ use crate::daemon::ruled::{Launches, Since};
 use crate::daemon::spool::Note;
 use crate::daemon::stamp::{STAMP, Stamp};
 use crate::rules::daemon::Rules;
+use crate::rules::fallback::CLOSED_WAIT;
 use crate::rules::ids::RuleEntropy;
 use crate::rules::making::{Definitions, NoProfiles};
 use crate::rules::order::Settings;
@@ -502,6 +503,8 @@ fn two_hooks_of_one_firing_write_one_decision_and_the_one_that_asks_is_answered(
 enum Does {
     /// It never matches.
     Nothing,
+    /// It says of which tool it is asked, and does not match.
+    Says(std::sync::mpsc::Sender<ExternalId>),
     Panics,
     Refuses,
     /// It moves the clock by the time, and refuses.
@@ -510,7 +513,7 @@ enum Does {
     Waits(Mutex<std::sync::mpsc::Receiver<()>>),
 }
 
-/// A rule at the point where a call is about to run.
+/// A rule at the points where a call is about to run and where its result came back.
 struct Toy {
     name: RuleName,
     unreachable: Unreachable,
@@ -522,7 +525,7 @@ impl Rule for Toy {
         &self.name
     }
     fn points(&self) -> &[Point] {
-        &[Point::ToolAboutToRun]
+        &[Point::ToolAboutToRun, Point::ToolResultBack]
     }
     fn runs(&self) -> Runner {
         Runner::Code
@@ -536,9 +539,15 @@ impl Rule for Toy {
     fn answered(&self) -> Answered {
         Answered::Home
     }
-    fn evaluate(&self, _: &Ask) -> Option<Verdict> {
+    fn evaluate(&self, ask: &Ask) -> Option<Verdict> {
         match &self.does {
             Does::Nothing => return None,
+            Does::Says(asked) => {
+                if let Subject::ToolCall { tool, .. } = &ask.subject {
+                    let _ = asked.send(tool.clone());
+                }
+                return None;
+            }
             Does::Panics => panic!("the rule {} panics on purpose", self.name),
             Does::Refuses => {}
             Does::Moves(clock, by) => {
@@ -632,6 +641,17 @@ impl Hubbed {
     /// Serves the hook `body` with the stamp of `n`, whose request came `ago` before now by the
     /// clock of the hub, within `most` in all.
     fn posted_ago(&mut self, n: u8, ago: Duration, most: Duration, body: &[u8]) -> Answer {
+        self.posted_ago_of(HARNESS, &[], (n, ago, most), body)
+    }
+
+    /// Posts a hook of `harness` as [`Hubbed::posted_ago`] does, with the headers `more`.
+    fn posted_ago_of(
+        &mut self,
+        harness: &str,
+        more: &[(&str, &str)],
+        (n, ago, most): (u8, Duration, Duration),
+        body: &[u8],
+    ) -> Answer {
         let host = format!("127.0.0.1:{PORT}");
         let (token, stamp) = (self.token.clone(), stamp(n).text());
         let now = self.hub.clock.now().unix_millis();
@@ -640,12 +660,18 @@ impl Hubbed {
             at: Timestamp::from_unix_millis(now - ago).expect("a time"),
             most,
         };
+        let mut headers = vec![
+            ("Host", host.as_str()),
+            ("Authorization", &token),
+            (STAMP, &stamp),
+        ];
+        headers.extend_from_slice(more);
         let served = self.hub.serve_since(
             &Request {
                 method: "POST",
-                path: &format!("/hooks/{HARNESS}"),
+                path: &format!("/hooks/{harness}"),
                 query: "",
-                headers: &[("Host", &host), ("Authorization", &token), (STAMP, &stamp)],
+                headers: &headers,
                 body,
             },
             since,
@@ -665,39 +691,109 @@ impl Hubbed {
     }
 }
 
-/// Where the queue took the time of an answer, no rule is asked: the answer is the refusal of the
-/// rule at the point that fails closed, recorded as unreached, or the one that goes on, which is
-/// not recorded. The hub says so and names no rule that held it up.
+/// Where the queue took the time of an answer at a point that no rule closes, no rule is asked: the
+/// answer is the one that goes on, which is not recorded. The hub says so and names no rule that
+/// held it up.
 #[test]
-fn an_ask_whose_time_the_queue_took_is_decided_as_its_rules_declare() {
+fn an_ask_whose_time_the_queue_took_goes_on_where_no_rule_closes_its_point() {
     let last = ANSWER_WAIT * 2 / 3 - Duration::from_millis(1);
-    for (first, closes) in [(Unreachable::Closed, true), (Unreachable::Open, false)] {
-        for ago in [MOST, last] {
-            let home = Home::new("asked-queued").expect("a home of the test");
-            let mut hub = native(Some(first_and(&home, first, Does::Panics)));
-            let (diagnostics, said) = crate::daemon::diagnostics::Diagnostics::new();
-            hub.hub.diagnostics = diagnostics;
-            let answer = hub.posted_ago(1, ago, MOST, &before_call(1_000, "Bash"));
-            assert_eq!(answer.status, 200, "{ago:?}: {answer:?}");
-            let body = String::from_utf8_lossy(&answer.body).into_owned();
-            assert_eq!(
-                body.contains("could not ask the rule first"),
-                closes,
-                "{body}"
-            );
-            let expected = ("first".to_owned(), Done::Unreached);
-            assert_eq!(
-                hub.decided(),
-                vec![expected; usize::from(closes)],
-                "{ago:?}"
-            );
-            let said = said.taken();
-            assert!(
-                said.contains("the list of rules gave no answer in time"),
-                "{said}"
-            );
-            assert!(!said.contains("panicked"), "no rule is asked: {said}");
-        }
+    for ago in [MOST, last] {
+        let home = Home::new("asked-queued").expect("a home of the test");
+        let mut hub = native(Some(first_and(&home, Unreachable::Open, Does::Panics)));
+        let (diagnostics, said) = crate::daemon::diagnostics::Diagnostics::new();
+        hub.hub.diagnostics = diagnostics;
+        let answer = hub.posted_ago(1, ago, MOST, &before_call(1_000, "Bash"));
+        assert_eq!(answer.status, 200, "{ago:?}: {answer:?}");
+        let body = String::from_utf8_lossy(&answer.body).into_owned();
+        assert!(!body.contains("could not ask"), "{body}");
+        assert_eq!(hub.decided(), [], "{ago:?}");
+        let said = said.taken();
+        assert!(
+            said.contains("the list of rules gave no answer in time"),
+            "{said}"
+        );
+        assert!(!said.contains("panicked"), "no rule is asked: {said}");
+    }
+}
+
+/// Where nothing is left of the time of an answer, the list is not even asked with no time to
+/// wait: the first tool of which the rule hears is the one of the call after it.
+#[test]
+fn a_call_with_no_time_left_does_not_reach_the_rules() {
+    let home = Home::new("asked-nothing-left").expect("a home of the test");
+    let (says, asked) = std::sync::mpsc::channel();
+    let mut hub = native(Some(first_and(&home, Unreachable::Open, Does::Says(says))));
+    for (n, ago, most, tool) in [(1, MOST, MOST, "Bash"), (2, Duration::ZERO, WITHIN, "Read")] {
+        let answer = hub.posted_ago(n, ago, most, &before_call(i64::from(n) * 1_000, tool));
+        assert_eq!(answer.status, 200, "{tool}: {answer:?}");
+    }
+    let first = asked.recv_timeout(WITHIN).expect("the second is asked");
+    assert_eq!(first.as_str(), "Read");
+}
+
+/// At a point that a rule closes, the shim waits longer and then refuses, so the rules are still
+/// asked while it waits, less the last third: a call that the queue held up past the wait at an
+/// open point reaches them. How fast the rule answers is a matter of the machine, so the test
+/// holds that it is asked, and not what comes of it.
+#[test]
+fn a_call_that_the_queue_held_up_at_a_closed_point_is_still_asked() {
+    let last = CLOSED_WAIT * 2 / 3 - Duration::from_millis(1);
+    for ago in [MOST, ANSWER_WAIT, last] {
+        let home = Home::new("asked-longer").expect("a home of the test");
+        let (says, asked) = std::sync::mpsc::channel();
+        let mut hub = native(Some(first_and(
+            &home,
+            Unreachable::Closed,
+            Does::Says(says),
+        )));
+        let answer = hub.posted_ago(1, ago, MOST, &before_call(1_000, "Bash"));
+        assert_eq!(answer.status, 200, "{ago:?}: {answer:?}");
+        asked.recv_timeout(WITHIN).expect("the rule is asked");
+    }
+}
+
+/// The hub asks for longer only where the harness takes a refusal. Claude Code takes none of the
+/// result of a call: its shim waits there no longer for a rule that fails closed, so what comes
+/// after that wait is not asked.
+#[test]
+fn a_point_where_the_harness_takes_no_refusal_is_due_as_an_open_one() {
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    let call = of_claude_code("toolu_1", "just test");
+    let result = String::from_utf8(call.clone())
+        .expect("an input of text")
+        .replace("PreToolUse", "PostToolUse")
+        .into_bytes();
+    for (input, ago, status) in [
+        (&call, ANSWER_WAIT, 200),
+        (&result, Duration::ZERO, 200),
+        (&result, ANSWER_WAIT, 503),
+    ] {
+        let home = Home::new("asked-takes").expect("a home of the test");
+        let rules = first_and(&home, Unreachable::Closed, Does::Nothing);
+        let mut hub = hub(Arc::new(ClaudeCode::observing()), Some(rules));
+        hub.hub.launched_by(Launched::with("asked", tested));
+        let states = [(HARNESS_VERSION, tested)];
+        let answer = hub.posted_ago_of("claude-code", &states, (1, ago, MOST), input);
+        assert_eq!(answer.status, status, "{ago:?}: {answer:?}");
+    }
+}
+
+/// A rule closes its own point alone, where it fails closed and the harness takes a refusal.
+#[test]
+fn a_rule_closes_a_point_where_the_harness_takes_a_refusal() {
+    let any = Can::new(true, true, true, true);
+    let none = Can::new(false, true, true, true);
+    let (call, prompt) = (Point::ToolAboutToRun, Point::PromptSubmitted);
+    for (first, point, can, closed) in [
+        (Unreachable::Closed, call, any, true),
+        (Unreachable::Closed, call, none, false),
+        (Unreachable::Closed, prompt, any, false),
+        (Unreachable::Open, call, any, false),
+    ] {
+        let home = Home::new("asked-closes").expect("a home of the test");
+        let rules = first_and(&home, first, Does::Nothing);
+        let is = crate::daemon::ruled::closes(rules.asker(), point, can);
+        assert_eq!(is, closed, "{first:?} at {point:?} with {can:?}");
     }
 }
 
@@ -705,20 +801,28 @@ fn an_ask_whose_time_the_queue_took_is_decided_as_its_rules_declare() {
 /// list was asked, nothing is answered but `503`, and the log holds the call and no decision.
 #[test]
 fn an_ask_that_comes_too_late_for_the_shim_is_answered_with_nothing_and_decides_nothing() {
-    let line = ANSWER_WAIT * 2 / 3;
-    for in_the_ask in [false, true] {
+    let (open, closed) = (Unreachable::Open, Unreachable::Closed);
+    for (first, in_the_ask) in [(open, false), (open, true), (closed, false), (closed, true)] {
+        let wait = if first == closed {
+            CLOSED_WAIT
+        } else {
+            ANSWER_WAIT
+        };
         let home = Home::new("asked-late").expect("a home of the test");
         let mut hub = native(None);
         let clock = Arc::new(SimulatedClock::new(hub.hub.clock.now()));
         hub.hub.clock = Arc::clone(&clock) as Arc<dyn hive_core::clock::Clock>;
         let does = if in_the_ask {
-            Does::Moves(clock, ANSWER_WAIT)
+            Does::Moves(clock, wait)
         } else {
             Does::Refuses
         };
-        hub.hub
-            .ruled_by(first_and(&home, Unreachable::Closed, does), WITHIN);
-        let ago = if in_the_ask { Duration::ZERO } else { line };
+        hub.hub.ruled_by(first_and(&home, first, does), WITHIN);
+        let ago = if in_the_ask {
+            Duration::ZERO
+        } else {
+            wait * 2 / 3 + Duration::from_millis(1)
+        };
         let answer = hub.posted_ago(1, ago, WITHIN, &before_call(1_000, "Bash"));
         assert_eq!(answer.status, 503, "{answer:?}");
         let events = hub.events();
@@ -735,7 +839,7 @@ fn an_ask_waits_for_no_longer_than_what_is_left() {
     let home = Home::new("asked-cut").expect("a home of the test");
     let (held, holds) = std::sync::mpsc::channel::<()>();
     let slow = Does::Waits(Mutex::new(holds));
-    let mut hub = native(Some(first_and(&home, Unreachable::Closed, slow)));
+    let mut hub = native(Some(first_and(&home, Unreachable::Open, slow)));
     let answer = hub.posted_ago(
         1,
         Duration::ZERO,
@@ -743,7 +847,7 @@ fn an_ask_waits_for_no_longer_than_what_is_left() {
         &before_call(1_000, "Bash"),
     );
     assert_eq!(answer.status, 200, "{answer:?}");
-    assert_eq!(hub.decided(), [("first".to_owned(), Done::Unreached)]);
+    assert_eq!(hub.decided(), [], "the call goes on");
     drop(held);
 }
 
