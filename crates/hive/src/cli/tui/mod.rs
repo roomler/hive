@@ -2,10 +2,11 @@
 //!
 //! The command finds the daemon of the home through `api.json`, as every client does, and ends
 //! with the code 1 and the sentence of `hive tree` where there is none, or where it does not
-//! answer. It ends with the code 2 where its standard output is no terminal. Otherwise it narrows
-//! and loads the first page before it takes the terminal, so that Ctrl+C ends the command while a
-//! load waits, then takes the terminal ([`hive_tui::term`]) and at once runs the cockpit
-//! ([`hive_tui::cockpit::drive`]) on four threads:
+//! answer. It ends with the code 2 where its standard output is no terminal, but on Windows, where a
+//! person started it without a console, from a shortcut or the Run box, it opens one of its own
+//! (`console.rs`). Otherwise it narrows and loads the first page before it takes the terminal, so
+//! that Ctrl+C ends the command while a load waits, then takes the terminal ([`hive_tui::term`]) and
+//! at once runs the cockpit ([`hive_tui::cockpit::drive`]) on four threads:
 //!
 //! - this one, which waits on one channel for what comes, and draws;
 //! - the keys, which reads the terminal's events and sends keys and sizes;
@@ -25,6 +26,7 @@
 //! [`SystemClock`]: crate::daemon::sources::SystemClock
 
 pub mod api;
+mod console;
 pub mod remember;
 pub mod stream;
 pub mod wires;
@@ -120,22 +122,49 @@ pub fn narrowing(
 }
 
 /// Runs the cockpit of `home` in this terminal: 0 where the person quit, 1 with a sentence where
-/// it could not start or its terminal failed, 2 where the standard output is no terminal.
+/// it could not start or its terminal failed, 2 where the standard output is no terminal and it opens
+/// no console of its own (`console.rs`). A failure in a console of its own waits there until it is
+/// read.
 pub fn start(home: &Path, options: &Options, errors: &mut dyn Write) -> ExitCode {
+    let mut own = None;
     if !io::stdout().is_terminal() {
-        let _ = writeln!(
-            errors,
-            "hive tui: {}",
-            sentence(&Failed::NotATerminal, home)
-        );
-        return ExitCode::from(2);
+        own = console::open();
+        if own.is_none() {
+            let _ = writeln!(
+                errors,
+                "hive tui: {}",
+                sentence(&Failed::NotATerminal, home)
+            );
+            return ExitCode::from(2);
+        }
     }
+    go_on(own, home, options, errors, console::hold)
+}
+
+/// Runs the cockpit in the terminal that the command was started in, or in a console of its own
+/// (`own`, what [`console::open`] gave), where a failure is held with `hold`. A console whose
+/// streams did not open starts no cockpit: that is the failure.
+fn go_on(
+    own: Option<io::Result<()>>,
+    home: &Path,
+    options: &Options,
+    errors: &mut dyn Write,
+    hold: fn(&mut dyn Write),
+) -> ExitCode {
+    let waits = own.is_some();
+    let ran = own
+        .unwrap_or(Ok(()))
+        .map_err(Failed::Terminal)
+        .and_then(|()| on_terminal(home, options));
     // The terminal is restored before a failure is written, so the sentence stands on the
     // terminal as it was found.
-    match on_terminal(home, options) {
+    match ran {
         Ok(()) => ExitCode::SUCCESS,
         Err(failed) => {
             let _ = writeln!(errors, "hive tui: {}", sentence(&failed, home));
+            if waits {
+                hold(errors);
+            }
             ExitCode::FAILURE
         }
     }
@@ -268,6 +297,26 @@ mod tests {
         let all = narrowing(home.folder(), &options(&["--project="]), &projects).unwrap();
         assert_eq!(all, ProjectSet::default());
         assert_eq!(remember::read(home.folder()), None);
+    }
+
+    /// A console of its own whose streams do not open is there to be read: the failure is written
+    /// and held, and the code is 1, not the 2 of a start without a terminal.
+    #[test]
+    fn a_console_whose_streams_do_not_open_says_so_and_is_held() {
+        let home = Home::new("tui-streams").unwrap();
+        let mut errors = Vec::new();
+        let code = go_on(
+            Some(Err(io::Error::other("no input"))),
+            home.folder(),
+            &options(&[]),
+            &mut errors,
+            |errors| writeln!(errors, "held").unwrap(),
+        );
+        assert_eq!(
+            String::from_utf8(errors).unwrap(),
+            "hive tui: the terminal failed: no input.\nheld\n"
+        );
+        assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::FAILURE));
     }
 
     #[test]

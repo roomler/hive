@@ -29,6 +29,7 @@ use std::thread;
 use std::time::Duration;
 
 use hive_testkit::mock_api::logs;
+use hive_testkit::runner::home::Home;
 use hive_testkit::runner::server::Server;
 use hive_tui::term;
 use portable_pty::{ChildKiller, CommandBuilder, ExitStatus, MasterPty, PtySize};
@@ -606,6 +607,20 @@ fn ctrl_c_ends_the_cockpit_while_its_first_load_waits() {
     );
     assert!(!status.success(), "Ctrl+C ends the command: {status:?}");
     assert!(term::restored(&pty.seen), "the terminal is as found");
+}
+
+/// A failure in a terminal that the cockpit did not open ends at once and asks for no key: the
+/// sentence stays there after the program, and the shell goes on.
+#[test]
+fn a_failure_in_the_terminal_of_a_shell_waits_for_no_key() {
+    let home = Home::new("tui-no-daemon").expect("a home of the test");
+    let mut pty = Pty::start(cockpit(home.folder()), 120, 40);
+    // Words without a space, which ConPTY may draw as a move of the cursor.
+    pty.until(0, &["daemon"], START_WAIT);
+    let status = pty.finish(WAIT);
+    let text = plain(&pty.seen);
+    assert_eq!(status.exit_code(), 1, "{status:?}; the text:\n{text}");
+    assert!(!text.contains("Enter"), "{text}");
 }
 
 #[test]
