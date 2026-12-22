@@ -1,18 +1,24 @@
 //! The tests of the stream of a launched session.
 
 use hive_adapter::{
-    Cx, Input, Known, Observed, OpenCall, OpenRequest, Skipped, Standing, Tree, Warning,
+    Cx, Declaration, Input, Known, Observed, OpenCall, OpenRequest, Skipped, Standing, Tree,
+    Warning,
 };
+use hive_core::account::Limit;
 use hive_core::clock::{SeededEntropy, SimulatedClock};
-use hive_core::event::{Data, EventId, Source, permission, session, tool};
-use hive_core::id::{AgentId, ExternalId, NodeId, RANDOM_BYTES, RunId, SessionId, TurnId};
+use hive_core::event::{Data, EventId, KindName, Source, permission, session, tool};
+use hive_core::id::{
+    AccountFingerprint, AgentId, ExternalId, NodeId, RANDOM_BYTES, RunId, SessionId, TurnId,
+};
+use hive_core::placement::AccountRef;
 use hive_core::spine::EndCause;
 use hive_core::time::Timestamp;
 use proptest::prelude::*;
 use serde_json::{Value, json};
 
 use super::{
-    ANOTHER_SESSION, NO_CALL, NOT_A_LINE, NOT_OPEN, Waiting, Waits, init_version, observe, waits,
+    ANOTHER_SESSION, NO_CALL, NOT_A_LINE, NOT_OPEN, Waiting, Waits, init_version, limits, observe,
+    waits,
 };
 use crate::adapter::{declaration, harness};
 
@@ -57,6 +63,8 @@ fn turn() -> TurnId {
 struct Launched {
     started: bool,
     calls: Vec<(&'static str, &'static str)>,
+    /// The account that Hive gave the session, where it knows one.
+    account: Option<AccountRef>,
     /// The tools of the requests that stand, of the session's agent at the turn of the tests.
     requests: Vec<&'static str>,
 }
@@ -66,6 +74,7 @@ impl Launched {
         Self {
             started: false,
             calls: Vec::new(),
+            account: None,
             requests: Vec::new(),
         }
     }
@@ -74,6 +83,7 @@ impl Launched {
         Self {
             started: true,
             calls,
+            account: None,
             requests: Vec::new(),
         }
     }
@@ -84,6 +94,7 @@ impl Launched {
         Self {
             started: true,
             calls,
+            account: None,
             requests,
         }
     }
@@ -100,6 +111,10 @@ impl Known for Launched {
 
     fn started(&self, session: SessionId) -> bool {
         self.started && session == session_id()
+    }
+
+    fn account(&self, session: SessionId) -> Option<AccountRef> {
+        self.account.clone().filter(|_| session == session_id())
     }
 
     fn standing(&self, session: SessionId) -> Standing {
@@ -124,6 +139,16 @@ impl Known for Launched {
 
 /// What the stream makes of a line of the session of the tests, with this version stated beside it.
 fn observed_with(line: &[u8], known: &dyn Known, stated: Option<&str>) -> Observed {
+    observed_as(&declaration(), line, known, stated)
+}
+
+/// As [`observed_with`], under another declaration.
+fn observed_as(
+    declaration: &Declaration,
+    line: &[u8],
+    known: &dyn Known,
+    stated: Option<&str>,
+) -> Observed {
     let clock = SimulatedClock::new(start());
     let entropy = SeededEntropy::new(7);
     let cx = Cx::new(node(), &clock, &entropy, known);
@@ -132,7 +157,7 @@ fn observed_with(line: &[u8], known: &dyn Known, stated: Option<&str>) -> Observ
             .unwrap_or_else(|error| panic!("{text} is a version: {error:?}"))
     });
     let input = Input::new(&Source::LaunchStream, line).with_stated(stated.as_ref());
-    observe(&declaration(), input, &external(SESSION), &cx)
+    observe(declaration, input, &external(SESSION), &cx)
 }
 
 fn observed(line: &Value, known: &dyn Known) -> Observed {
@@ -498,7 +523,6 @@ fn the_lines_that_the_hooks_say_give_nothing() {
         json!({ "type": "user", "session_id": SESSION, "parent_tool_use_id": null,
             "message": { "content": [{ "type": "tool_result", "tool_use_id": CALL }] } }),
         json!({ "type": "result", "subtype": "success", "session_id": SESSION }),
-        json!({ "type": "rate_limit_event", "session_id": SESSION }),
         json!({ "type": "control_response", "response": { "subtype": "success" } }),
         json!({ "type": "system", "subtype": "compact_boundary", "session_id": SESSION }),
         json!({ "type": "control_request", "request_id": "r1", "request": { "subtype": "hook_callback" } }),
@@ -507,6 +531,63 @@ fn the_lines_that_the_hooks_say_give_nothing() {
         let observed = observed(&line, &known);
         assert_eq!(observed.events, [], "{line}");
         assert_eq!(observed.skipped, [], "{line}");
+    }
+}
+
+/// A limit in the stream is the account's that Hive gave the session, where the declaration names
+/// the stream as its writer. Where Hive knows no account the line gives no event and no error, and
+/// where another source is the writer the line gives nothing, as each line that is another's to say.
+#[test]
+fn a_limit_is_written_for_the_account_of_the_session_by_its_one_writer() {
+    let account = AccountRef::Fingerprint {
+        fingerprint: AccountFingerprint::try_from(String::from("3f9a0c12b7e4d561"))
+            .unwrap_or_else(|error| panic!("a fingerprint: {error}")),
+    };
+    let line = bytes(&json!({
+        "type": "rate_limit_event",
+        "session_id": SESSION,
+        "rate_limit_info": {
+            "status": "allowed_warning",
+            "rateLimitType": "five_hour",
+            "resetsAt": START_MS / 1000 + 60,
+            "utilization": 0.875,
+        },
+    }));
+    let written_by = |source: Option<Source>| {
+        let mut declared = declaration();
+        let writers = &mut declared.writers.unkeyed;
+        writers.remove(&KindName::of::<Limit>());
+        writers.extend(source.map(|source| (KindName::of::<Limit>(), source)));
+        declared
+    };
+    let known = |account: Option<AccountRef>| Launched {
+        account,
+        ..Launched::new()
+    };
+    let stream = written_by(Some(Source::LaunchStream));
+
+    let placed = known(Some(account.clone()));
+    let observed = observed_as(&stream, &line, &placed, Some(TESTED));
+    assert_eq!(observed.skipped, []);
+    let [event] = observed.events.as_slice() else {
+        panic!("one reading: {observed:?}");
+    };
+    assert_eq!(event.source, Source::LaunchStream);
+    assert_eq!((event.run, event.agent, event.session), (None, None, None));
+    let Data::AccountLimitObserved(limit) = &event.data else {
+        panic!("a limit: {event:?}");
+    };
+    assert_eq!(limit.account, account);
+    assert_eq!(limit.used.parts(), 875_000);
+
+    let observed = observed_as(&stream, &line, &known(None), Some(TESTED));
+    assert_eq!(observed.events, []);
+    assert_eq!(observed.skipped, [limits::NO_ACCOUNT]);
+
+    for source in [None, Some(Source::StatusLine)] {
+        let observed = observed_as(&written_by(source), &line, &placed, Some(TESTED));
+        assert_eq!(observed.events, []);
+        assert_eq!(observed.skipped, []);
     }
 }
 

@@ -21,17 +21,21 @@ use hive::daemon::hub::NotWritten;
 use hive::daemon::launched::commands::{
     Asked, Bodies, Commands, LaunchSeams, Placed, Placing, Profiles, Recording, Workspaces,
 };
-use hive::daemon::launched::keeper::{Ask, REACH, Reach, Record, STREAM, TREE, Tell, start_of};
+use hive::daemon::launched::keeper::{
+    ARRIVED, Ask, REACH, Reach, Record, STREAM, TREE, Tell, start_of,
+};
 use hive::daemon::launched::part::{
-    ACT_MOST, Answers, Given, Intake, KEPT, Keeper, LAUNCHING, Launched, Launching, NotHeld,
-    Outcome, PENDING, Pending, SESSIONS,
+    ACT_MOST, Answers, Given, Intake, KEPT, Keeper, LAUNCHING, LIMITS, Launched, Launching,
+    NotHeld, Outcome, PENDING, Pending, SESSIONS,
 };
 use hive::daemon::launched::spawn::{AGAIN_MOST, KeeperSpawn};
 use hive::daemon::live::{Growth, Watch};
 use hive::daemon::parts::{Known, Log, Part, With};
 use hive::daemon::served::{Decided, Flight, Handing, PartJob, Write, Writing};
 use hive::daemon::sources::SystemClock;
-use hive_adapter::{AdapterLevel, Capability, Cx, Known as KnownSessions, Launch, Observed, Tree};
+use hive_adapter::{
+    AdapterLevel, Capability, Cx, HarnessVersion, Known as KnownSessions, Launch, Observed, Tree,
+};
 use hive_api::contract::launch::LaunchBody;
 use hive_api::contract::proof::ProofKey;
 use hive_api::server::Answer;
@@ -42,13 +46,15 @@ use hive_claude::launch::control::{Definitions, Logins, Observing};
 use hive_claude::launch::env::Login;
 use hive_claude::launch::spawn::Spawn as _;
 use hive_claude::setup::{Entries, Form, STATUS_WORDS};
+use hive_core::account::Limit;
 use hive_core::actor::Actor;
 use hive_core::body::BodyRef;
 use hive_core::clock::{Clock, SeededEntropy, SimulatedClock};
-use hive_core::event::EventId;
 use hive_core::event::permission::PermissionVerdict;
+use hive_core::event::{Data, EventId, KindName, Source};
 use hive_core::id::{
-    AgentId, ExternalId, NodeId, PersonId, ProjectId, RANDOM_BYTES, RunId, SessionId, WorkspaceId,
+    AccountFingerprint, AgentId, ExternalId, NodeId, PersonId, ProjectId, RANDOM_BYTES, RunId,
+    SessionId, WorkspaceId,
 };
 use hive_core::placement::{AccountRef, Placement, PlacementFields};
 use hive_core::spine::EndCause;
@@ -252,6 +258,22 @@ impl Taken {
             .collect()
     }
 
+    /// The account and the time of each limit that the intake took of `session`.
+    fn limited(&self, session: SessionId) -> Vec<(AccountRef, Timestamp)> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&session)
+            .into_iter()
+            .flatten()
+            .flat_map(|(_, observed)| observed.events.iter())
+            .filter_map(|event| match &event.data {
+                Data::AccountLimitObserved(limit) => Some((limit.account.clone(), event.at)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The most observations of `session` that one reader gave: as many as its stream holds lines
     /// once one reader gave it whole, whatever another gave.
     fn by_one(&self, session: SessionId) -> usize {
@@ -279,8 +301,8 @@ impl Taken {
     }
 }
 
-/// Hive knows nothing of any session.
-struct Unknown;
+/// Hive knows nothing of any session, but the account of each where one is given.
+struct Unknown(Option<AccountRef>);
 
 impl KnownSessions for Unknown {
     fn session(&self, _: &ExternalId) -> Option<Tree> {
@@ -294,10 +316,15 @@ impl KnownSessions for Unknown {
     fn started(&self, _: SessionId) -> bool {
         false
     }
+
+    fn account(&self, _: SessionId) -> Option<AccountRef> {
+        self.0.clone()
+    }
 }
 
-/// The context of the tests: a clock that stands, entropy of a seed, and nothing known.
-struct Standing;
+/// The context of the tests: a clock that stands, entropy of a seed, and nothing known but the
+/// account of each session, where one is given.
+struct Standing(Option<AccountRef>);
 
 impl Observing for Standing {
     fn with(&self, observe: &mut dyn FnMut(&Cx<'_>)) {
@@ -307,13 +334,21 @@ impl Observing for Standing {
             NodeId::new(at(), [7; RANDOM_BYTES]),
             &clock,
             &entropy,
-            &Unknown,
+            &Unknown(self.0.clone()),
         ));
     }
 }
 
 /// The placement of the tests: one run, a new agent for each launch.
 struct Placements(Mutex<u8>);
+
+/// The account under which the tests place their sessions.
+fn placed_account() -> AccountRef {
+    AccountRef::Fingerprint {
+        fingerprint: AccountFingerprint::try_from(String::from("3f9a0c12b7e4d561"))
+            .expect("a fingerprint"),
+    }
+}
 
 impl Placing for Placements {
     fn place(&self, _asked: &LaunchBody) -> io::Result<Placed> {
@@ -328,7 +363,7 @@ impl Placing for Placements {
                 workspace: WorkspaceId::new(at(), [4; RANDOM_BYTES]),
                 model: None,
                 effort: None,
-                account: None,
+                account: Some(placed_account()),
             })
             .expect("a placement"),
         })
@@ -522,16 +557,31 @@ fn part_able(
     keeper: Keeper,
     able: &[Capability],
 ) -> Launched {
+    part_knowing(None, seams, intake, keeper, able)
+}
+
+/// The part of [`part_able`], in a daemon that knows this account of every session.
+fn part_knowing(
+    account: Option<AccountRef>,
+    seams: LaunchSeams,
+    intake: Arc<dyn Intake>,
+    keeper: Keeper,
+    able: &[Capability],
+) -> Launched {
     let mut declared = declaration();
     for capability in able {
         declared
             .capabilities
             .insert(*capability, BTreeSet::from([AdapterLevel::Exec]));
     }
+    declared
+        .writers
+        .unkeyed
+        .insert(KindName::of::<Limit>(), Source::LaunchStream);
     Launched::new(Given {
         keeper,
         declaration: declared,
-        observing: Arc::new(Standing),
+        observing: Arc::new(Standing(account)),
         intake,
         entropy: Arc::new(SeededEntropy::new(SEED.fetch_add(1, Ordering::SeqCst))),
         seams,
@@ -3529,6 +3579,456 @@ fn a_prompt_sent_before_the_kill_is_done_and_holds_back_none_after_it() {
         replays(&folder, CARRY) == 1 && left_pending(&folder) == 0
     });
     assert_eq!(replays(&folder, COUNT), 1);
+}
+
+/// The part says with which version it launched a session, by the harness's own id of it, while it
+/// holds the session and again after a restart, and says nothing of any other.
+#[test]
+fn the_part_says_the_version_of_the_sessions_that_it_holds_alone() {
+    let home = Home::new("launched-part-version").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let (daemon, launched, session, folder) = one_session(&home, &kit, turns(1));
+    let kept: hive::daemon::launched::part::Kept =
+        serde_json::from_slice(&std::fs::read(folder.join(KEPT)).expect("what is kept"))
+            .expect("it reads");
+    let reach: serde_json::Value = serde_json::from_str(&kept.reach).expect("the reach reads");
+    let named = reach["session"].as_str().expect("the harness's id");
+    let version = HarnessVersion::from_reported(VERSION).ok();
+    let versions = launched.versions();
+    assert_eq!(versions.of(HARNESS, named), version);
+    assert_eq!(versions.of("orchard", named), None, "another harness");
+    let another = "1b4e28ba-2fa1-41d2-883f-0016d3cca427";
+    assert_eq!(versions.of(HARNESS, another), None, "another session");
+
+    left_kept(&daemon, launched, &[]);
+    assert_eq!(versions.of(HARNESS, named), None, "the part does not run");
+    let taken = Arc::new(Taken::default());
+    let mut again = part(every_seam(home.folder()), &kit, &taken);
+    daemon.start(&mut again);
+    assert_eq!(again.versions().of(HARNESS, named), version);
+
+    daemon
+        .ask(
+            &again,
+            "sessions.stop",
+            Some(session),
+            &serde_json::json!({}),
+        )
+        .unwrap_or_else(|answer| panic!("the stop is refused: {}", answer.status));
+    daemon.within("the part holds the stopped session no more", || {
+        again.held().is_empty()
+    });
+    assert_eq!(again.versions().of(HARNESS, named), None, "it ended");
+}
+
+/// A limit in the stream of a launched session is of the account under which Hive placed it, also
+/// for the part that takes the session up after a restart. That part reads the stream from its
+/// first byte, and gives no limit a second time: only one that no part took, with the time at which
+/// its line came, however long before that was.
+#[test]
+fn a_limit_in_the_stream_is_taken_once_for_the_account_that_the_session_was_placed_under() {
+    let home = Home::new("launched-part-limit").expect("a folder");
+    let _ends = Ends(home.folder().to_owned());
+    let kit = installed(home.folder());
+    let mut steps = turns(1);
+    steps.insert(
+        1,
+        Step::Limit {
+            window: "five_hour".into(),
+            used_percent: 87,
+            resets_at_ms: 60_000,
+        },
+    );
+    let daemon = Daemon::new(home.folder()).with_kit(&kit, steps);
+    let taken = Arc::new(Taken::default());
+    let mut launched = part(every_seam(home.folder()), &kit, &taken);
+    daemon.start(&mut launched);
+    let session = daemon
+        .ask(
+            &launched,
+            "sessions.launch",
+            None,
+            &launch_body("Pick the apples."),
+        )
+        .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status))
+        .expect("a launch names its session");
+    daemon.within("the limit is taken", || !taken.limited(session).is_empty());
+    let folder = kept_folders(home.folder())
+        .remove(&session)
+        .expect("the launched session is kept for the next start");
+    drop(launched);
+    let limits = taken.limited(session);
+    assert!(
+        limits
+            .iter()
+            .all(|limit| *limit == (placed_account(), at())),
+        "a limit is of another account, or later than now: {limits:?}"
+    );
+    let told = stream_lines(&folder).len();
+
+    // Every line is given again, and no limit.
+    let whole = |taken: &Arc<Taken>| {
+        let mut again = part(every_seam(home.folder()), &kit, taken);
+        daemon.start(&mut again);
+        daemon.within("the stream is given again", || taken.count(session) >= told);
+        drop(again);
+        taken.limited(session)
+    };
+    assert_eq!(
+        whole(&Arc::default()),
+        [],
+        "a limit was given a second time: look at came in crates/hive/src/daemon/launched/part.rs"
+    );
+
+    // A part that went before it took a limit leaves it to the next, which gives it with the time
+    // at which its line came, an hour before.
+    let untaken = || {
+        let file = folder.join(LIMITS);
+        let mut kept: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).expect("the place")).expect("it reads");
+        kept["taken"] = 0.into();
+        std::fs::write(&file, kept.to_string()).expect("the place before the limits");
+    };
+    let times = || std::fs::read_to_string(folder.join(ARRIVED)).expect("the times");
+    daemon.within("each line has its time", || {
+        times().lines().count() == stream_lines(&folder).len()
+    });
+    let before = at().unix_millis() - 3_600_000;
+    let earlier: String = times()
+        .lines()
+        .map(|line| line.split_once(' ').expect("a byte and a time").0)
+        .map(|begins| format!("{begins} {before}\n"))
+        .collect();
+    std::fs::write(folder.join(ARRIVED), earlier).expect("the times of an hour before");
+    untaken();
+    let came = Timestamp::from_unix_millis(before).expect("a time");
+    assert_eq!(
+        whole(&Arc::default()),
+        vec![(placed_account(), came); limits.len()],
+        "a limit does not have the time at which its line came"
+    );
+}
+
+/// Leaves in `home` the session `n` of the account of the tests, whose keeper is gone, with these
+/// lines of its stream, each with the time at which it came where one was kept.
+fn gone_with(home: &Home, n: u8, lines: &[(serde_json::Value, Option<i64>)]) -> SessionId {
+    let declared = hive_claude::adapter::declaration();
+    let named = format!("1b4e28ba-2fa1-41d2-883f-0016d3cca42{n}");
+    let external = ExternalId::from_reported(&named).expect("an id");
+    let scope = match declared.session_ids {
+        hive_adapter::IdScope::Node => Some(NodeId::new(at(), [7; RANDOM_BYTES])),
+        hive_adapter::IdScope::Everywhere => None,
+    };
+    let session = SessionId::derived(&declared.harness, scope, &external);
+    let folder = home.folder().join(SESSIONS).join(format!("session-{n}"));
+    kept_with_a_line(&folder, session);
+    let mut kept: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(folder.join(KEPT)).expect("the record"))
+            .expect("it reads");
+    kept["reach"] = serde_json::json!({
+        "session": named,
+        "version": VERSION,
+        "process": folder.to_str().expect("a folder of UTF-8"),
+    })
+    .to_string()
+    .into();
+    std::fs::write(folder.join(KEPT), kept.to_string()).expect("the record");
+    let (mut stream, mut times) = (String::new(), String::new());
+    for (line, came) in lines {
+        if let Some(came) = came {
+            times.push_str(&format!("{} {came}\n", stream.len()));
+        }
+        stream.push_str(&format!("{line}\n"));
+    }
+    std::fs::write(folder.join(STREAM), stream).expect("the stream");
+    std::fs::write(folder.join(ARRIVED), times).expect("the times");
+    let limits = serde_json::json!({ "account": placed_account(), "taken": 0 });
+    std::fs::write(folder.join(LIMITS), limits.to_string()).expect("the account");
+    reach_left(&folder, NO_PROCESS);
+    tree_left(
+        &folder,
+        &Record {
+            harness: NO_PROCESS,
+            start: None,
+            keeper_start: None,
+            boot: None,
+        },
+    );
+    session
+}
+
+/// A line that tells a limit of the window of five hours, with its reset this many seconds after
+/// the time of the tests.
+fn limit_line(status: &str, share: f64, reset: i64) -> serde_json::Value {
+    serde_json::json!({
+        "type": "rate_limit_event",
+        "rate_limit_info": {
+            "status": status,
+            "rateLimitType": "five_hour",
+            "resetsAt": at().unix_millis() / 1_000 + reset,
+            "utilization": share,
+        },
+    })
+}
+
+/// An intake that keeps the share and the time of each limit in the order in which they come, and
+/// refuses once: the observation before which it took this many.
+struct RefusesOnce {
+    limits: Mutex<Vec<(u32, i64)>>,
+    left: Mutex<Option<usize>>,
+}
+
+impl Intake for RefusesOnce {
+    fn take(&self, _session: SessionId, observed: Observed) -> io::Result<()> {
+        let mut left = self.left.lock().unwrap_or_else(PoisonError::into_inner);
+        *left = match *left {
+            Some(0) => {
+                *left = None;
+                return Err(io::Error::other("no room for a moment"));
+            }
+            left => left.map(|left| left - 1),
+        };
+        for event in &observed.events {
+            if let Data::AccountLimitObserved(limit) = &event.data {
+                self.limits
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((limit.used.parts(), event.at.unix_millis()));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What the intake takes of the limits of the sessions left in `home`, which refuses once after
+/// `left` observations.
+fn limits_left(home: &Home, left: Option<usize>) -> Vec<(u32, i64)> {
+    let daemon = Daemon::new(home.folder());
+    let intake = Arc::new(RefusesOnce {
+        limits: Mutex::default(),
+        left: Mutex::new(left),
+    });
+    let mut launched = part_with(
+        LaunchSeams::default(),
+        Arc::clone(&intake) as Arc<dyn Intake>,
+        helper(home.folder(), AGAIN_MOST),
+    );
+    daemon.start(&mut launched);
+    daemon.within("each stream is given", || launched.held().is_empty());
+    drop(launched);
+    intake
+        .limits
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
+/// Two sessions of one account told their limits while no daemon ran. Whichever the part takes up
+/// first, each limit has the time at which its line came, so that the later one counts.
+#[test]
+fn a_limit_that_came_while_no_daemon_ran_has_its_own_time() {
+    let now = at().unix_millis();
+    let (early, late) = (now - 7_200_000, now - 60_000);
+    let share = |share| limit_line("allowed_warning", share, 3_600);
+    for (first, second) in [((0.4, early), (0.9, late)), ((0.9, late), (0.4, early))] {
+        let home = Home::new("launched-part-limit-times").expect("a folder");
+        gone_with(&home, 1, &[(share(first.0), Some(first.1))]);
+        gone_with(&home, 2, &[(share(second.0), Some(second.1))]);
+        let mut limits = limits_left(&home, None);
+        limits.sort_by_key(|(_, came)| *came);
+        assert_eq!(limits, [(400_000, early), (900_000, late)]);
+    }
+}
+
+/// The intake refuses one line for a moment. What it did not take is given again, each limit once:
+/// none before that line a second time, and none after it lost.
+#[test]
+fn a_line_that_the_intake_refuses_loses_no_limit_and_repeats_none() {
+    let now = at().unix_millis();
+    let line = |share| {
+        (
+            limit_line("allowed_warning", share, 3_600),
+            Some(now - 1_000),
+        )
+    };
+    for refused in 0..4 {
+        let home = Home::new("launched-part-limit-refused").expect("a folder");
+        let first = (serde_json::json!({ "type": "system" }), Some(now - 1_000));
+        gone_with(&home, 1, &[first, line(0.4), line(0.5), line(0.6)]);
+        assert_eq!(
+            limits_left(&home, Some(refused)),
+            [400_000, 500_000, 600_000].map(|share| (share, now - 1_000)),
+            "the intake refused the line {refused}: look at took in crates/hive/src/daemon/launched/part.rs"
+        );
+    }
+}
+
+/// Another account than that of the tests.
+fn another_account() -> AccountRef {
+    AccountRef::Fingerprint {
+        fingerprint: AccountFingerprint::try_from("a".repeat(16)).expect("a fingerprint"),
+    }
+}
+
+/// The limits of the sessions left in `home` that a daemon takes which knows `account` of each
+/// session.
+fn limits_knowing(home: &Home, account: Option<AccountRef>) -> Arc<Taken> {
+    let daemon = Daemon::new(home.folder());
+    let taken = Arc::new(Taken::default());
+    let mut launched = part_knowing(
+        account,
+        LaunchSeams::default(),
+        Arc::clone(&taken) as Arc<dyn Intake>,
+        helper(home.folder(), AGAIN_MOST),
+        &[],
+    );
+    daemon.start(&mut launched);
+    daemon.within("each stream is given", || launched.held().is_empty());
+    taken
+}
+
+/// Of three sessions that the part holds at once, each limit is of the account of its own session,
+/// and that of a session whose account nobody knows is of none, whichever of the three that is: the
+/// part reads them one after another, and lets each go at its end. What the part keeps for the
+/// limits of a session goes with it.
+#[test]
+fn a_limit_is_never_of_the_account_of_another_session() {
+    let came = at().unix_millis() - 1_000;
+    let time = Timestamp::from_unix_millis(came).expect("a time");
+    let lines = [(limit_line("allowed", 0.5, 3_600), Some(came))];
+    let accounts = [placed_account(), another_account()];
+    for unknown in 1..=3 {
+        let home = Home::new("launched-part-limit-accounts").expect("a folder");
+        let mut known = accounts.iter().cycle();
+        let sessions = [1, 2, 3].map(|n| {
+            let session = gone_with(&home, n, &lines);
+            let folder = home.folder().join(SESSIONS).join(format!("session-{n}"));
+            let kept = folder.join(LIMITS);
+            if n == unknown {
+                std::fs::remove_file(&kept).expect("no account");
+                return (session, kept, vec![]);
+            }
+            let account = known.next().expect("an account");
+            let limits = serde_json::json!({ "account": account, "taken": 0 });
+            std::fs::write(&kept, limits.to_string()).expect("the account");
+            (session, kept, vec![(account.clone(), time)])
+        });
+        let taken = limits_knowing(&home, None);
+        for (session, kept, expected) in sessions {
+            assert_eq!(
+                taken.limited(session),
+                expected,
+                "the account of the session {unknown} is not known: look at Answered::account in crates/hive/src/daemon/launched/part.rs"
+            );
+            assert!(
+                expected.is_empty() || !kept.exists(),
+                "the limits of a session that is forgotten are kept: look at forget in crates/hive/src/daemon/launched/part.rs"
+            );
+        }
+    }
+}
+
+/// Where what is kept for the limits of a session does not read, none of its limits is given, also
+/// where the daemon knows an account: what was given of them before is not known. Where nothing is
+/// kept, as of a session of an earlier build, the account is the daemon's, and an old limit whose
+/// time nobody kept is still none of now.
+#[test]
+fn a_limit_of_a_session_whose_limits_do_not_read_or_have_no_time_is_not_given() {
+    let came = at().unix_millis() - 1_000;
+    let time = Timestamp::from_unix_millis(came).expect("a time");
+    let cut = r#"{"account":{"fingerpr"#;
+    for (kept, came, expected) in [
+        (Some(""), Some(came), vec![]),
+        (Some(cut), Some(came), vec![]),
+        (None, Some(came), vec![(another_account(), time)]),
+        (None, None, vec![]),
+    ] {
+        let home = Home::new("launched-part-limit-unread").expect("a folder");
+        let session = gone_with(&home, 1, &[(limit_line("allowed", 0.5, 3_600), came)]);
+        let folder = home.folder().join(SESSIONS).join("session-1");
+        std::fs::remove_file(folder.join(LIMITS)).expect("what was kept");
+        if let Some(kept) = kept {
+            std::fs::write(folder.join(LIMITS), kept).expect("a file that does not read");
+        }
+        if came.is_none() {
+            std::fs::remove_file(folder.join(ARRIVED)).expect("the times");
+        }
+        let taken = limits_knowing(&home, Some(another_account()));
+        assert_eq!(
+            taken.limited(session),
+            expected,
+            "{kept:?} is kept and the line came at {came:?}: look at came in crates/hive/src/daemon/launched/part.rs"
+        );
+    }
+}
+
+/// A limit whose time nobody kept gives no reading, and says so; but for a refusal whose reset is
+/// ahead, which holds until then. One of a window that was reset since gives none, whatever its
+/// time and its status.
+#[test]
+fn a_limit_without_its_time_or_of_a_window_that_was_reset_gives_no_reading() {
+    let now = at().unix_millis();
+    let mut endless = limit_line("rejected", 1.0, 0);
+    endless["rate_limit_info"]["resetsAt"] = serde_json::Value::Null;
+    let no_time = hive_claude::launch::stream::limits::NO_TIME;
+    let was_reset = hive_claude::launch::stream::limits::WAS_RESET;
+    for (line, came, expected) in [
+        (limit_line("allowed", 1.0, 3_600), None, Err(&no_time)),
+        (
+            limit_line("rejected", 0.5, 3_600),
+            None,
+            Ok((1_000_000, now)),
+        ),
+        (limit_line("rejected", 0.5, 0), None, Err(&was_reset)),
+        (endless.clone(), None, Err(&no_time)),
+        (endless, Some(now - 5), Ok((1_000_000, now - 5))),
+        (
+            limit_line("rejected", 0.5, -1),
+            Some(now - 5_000),
+            Err(&was_reset),
+        ),
+        (
+            limit_line("allowed", 0.5, -1),
+            Some(now - 5_000),
+            Err(&was_reset),
+        ),
+        (
+            limit_line("allowed", 0.5, 1),
+            Some(now - 5_000),
+            Ok((500_000, now - 5_000)),
+        ),
+        (
+            limit_line("allowed", 0.5, 1),
+            Some(now + 5_000),
+            Ok((500_000, now)),
+        ),
+    ] {
+        let home = Home::new("launched-part-limit-untimed").expect("a folder");
+        let session = gone_with(&home, 1, &[(line.clone(), came)]);
+        let daemon = Daemon::new(home.folder());
+        let taken = Arc::new(Taken::default());
+        let mut launched = part(LaunchSeams::default(), home.folder(), &taken);
+        daemon.start(&mut launched);
+        daemon.within("the stream is given", || launched.held().is_empty());
+        drop(launched);
+        let all = taken.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let told = all.get(&session).into_iter().flatten();
+        let (mut limits, mut skipped) = (Vec::new(), Vec::new());
+        for (_, observed) in told {
+            skipped.extend(&observed.skipped);
+            for event in &observed.events {
+                if let Data::AccountLimitObserved(limit) = &event.data {
+                    limits.push((limit.used.parts(), event.at.unix_millis()));
+                }
+            }
+        }
+        let what = format!("{line} that came at {came:?}");
+        match expected {
+            Ok(limit) => assert_eq!((limits, skipped), (vec![limit], vec![]), "{what}"),
+            Err(why) => assert_eq!((limits, skipped), (vec![], vec![why]), "{what}"),
+        }
+    }
 }
 
 /// An interrupt goes ahead of a prompt that waits for its keeper, is tried once and is said, and is

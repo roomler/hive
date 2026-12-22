@@ -10,11 +10,11 @@
 //! | `system` `init` | `session.started` where Hive holds no start of the session, as `SessionStart` writes it; `session.reported` on the start with the model and the account of the session; `session.given` on the start with its tools, servers, skills and mode of permissions | the start derived from the session's id, as the hook derives it; each report on the start, from the stream |
 //! | `control_request` `can_use_tool` | `permission.requested` of the call that waits, at the agent and the turn of that call | derived from the `tool_use_id` |
 //! | `system` `permission_denied` | `permission.decided` as `deny` and `tool.finished` as `refused`, as `PermissionDenied` writes them | derived from the `tool_use_id` |
+//! | `rate_limit_event` | `account.limit_observed` of the account that Hive gave the session, where the declaration names the stream as the writer of that kind, by the rules of [`limits`] | made |
 //!
 //! Every other line gives nothing, and no skip: the calls and their ends, the turns and their
 //! ends are the hooks'. A model request is not written yet: no line of the stream names the
-//! prompt of its turn as the hooks name it, which the live sitting confirms. Nor is a reading of
-//! the limits, a kind without a key whose one writer the declaration names.
+//! prompt of its turn as the hooks name it, which the live sitting confirms.
 //!
 //! A request names no session and no turn. The session is the launch's, which the reader of the
 //! launch gives; the agent and the turn are those of the call that waits, which the hook
@@ -37,7 +37,8 @@
 //! program before it started the session. A version that is tested gives the token of the session
 //! ([`Observed::tested`]); another, or none, is observed with a warning and gives no token.
 //!
-//! The harness states no time on these lines, so the time of an event is the clock's.
+//! The harness states no time on these lines, so the time of an event is the clock's. The control
+//! gives a limit the time at which its line came ([`super::control::Observing::came`]).
 //!
 //! The control reads the same lines for the requests that wait for Hive's answer ([`waits`]): a
 //! `can_use_tool` opens one under the `tool_use_id` of its call, with the `request_id` and the
@@ -48,6 +49,8 @@
 use hive_adapter::{
     Cx, Declaration, HarnessVersion, Input, Observed, OpenCall, Seen, Skipped, Tree, Warning,
 };
+use hive_core::account::Limit;
+use hive_core::clock::draw;
 use hive_core::event::workspace::Folder;
 use hive_core::event::{
     Data, Event, EventFields, EventId, EventKey, Kind, KindName, ReportKey, Source, permission,
@@ -59,6 +62,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::hooks::class;
+
+pub mod limits;
 
 #[cfg(test)]
 mod tests;
@@ -96,6 +101,8 @@ enum Line {
     System(System),
     /// A request of the harness that waits for Hive's answer.
     ControlRequest(ControlRequest),
+    /// A limit of the account ([`limits`]).
+    RateLimitEvent,
     /// A line of a type that the reader takes nothing of.
     #[serde(other)]
     Other,
@@ -305,6 +312,10 @@ pub fn observe(
             place.asked(request.tool_name, request.tool_use_id, &mut observed);
             None
         }
+        Line::RateLimitEvent if place.writes::<Limit>() => {
+            place.limit(input.bytes, &mut observed);
+            None
+        }
         _ => None,
     };
     let seen = Seen::new(
@@ -395,6 +406,45 @@ impl Place<'_> {
         };
         let id = self.keyed::<permission::Requested>(harness_id);
         write(observed, self.of_call(&open, id, requested.into()));
+    }
+
+    /// Whether the declaration names the stream as the one writer of a kind with no key.
+    fn writes<K: Kind>(&self) -> bool {
+        let writers = &self.declaration.writers.unkeyed;
+        writers.get(&KindName::of::<K>()) == Some(&Source::LaunchStream)
+    }
+
+    /// A limit of the account of the session, where the line tells one ([`limits::read`]). It
+    /// belongs to no run, and its id is made.
+    fn limit(&self, line: &[u8], observed: &mut Observed) {
+        let limit = match limits::read(line, self.cx.known.account(self.tree.session)) {
+            Ok(limit) => limit,
+            Err(skipped) => {
+                observed.skipped.push(skipped);
+                return;
+            }
+        };
+        let Ok(drawn) = draw(self.cx.clock, self.cx.entropy) else {
+            observed.skipped.push(Skipped::NoId {
+                what: "a limit of the account",
+            });
+            return;
+        };
+        write(
+            observed,
+            EventFields {
+                id: drawn.id(EventId::new),
+                at: self.cx.clock.now(),
+                node: self.cx.node,
+                source: Source::LaunchStream,
+                run: None,
+                agent: None,
+                session: None,
+                turn: None,
+                actor: None,
+                data: limit.into(),
+            },
+        );
     }
 
     /// A call that the harness refused: the decision `deny`, and its end as `refused`.

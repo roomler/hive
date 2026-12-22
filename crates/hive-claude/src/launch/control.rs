@@ -78,18 +78,19 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use hive_adapter::{
     Capability, CarryOver, Control, ControlError, Cx, Declaration, HarnessVersion, Input, Launch,
-    Launched, Reach, Sink, Steer, Tested, Untested,
+    Launched, Reach, Sink, Skipped, Steer, Tested, Untested,
 };
-use hive_core::event::Source;
 use hive_core::event::permission::PermissionVerdict;
+use hive_core::event::{Data, Event, Source};
 use hive_core::id::ExternalId;
 use hive_core::placement::{AccountRef, Placement, PlacementFields};
+use hive_core::time::Timestamp;
 
 use super::args::Definition;
 use super::env::{Login, anthropic_folder, make_anthropic_folder};
 use super::profile::{LOCAL, PROJECT, SETTINGS, Settings, Where};
 use super::spawn::{Held, Lines, Spawn};
-use super::stream::{Waiting, Waits};
+use super::stream::{Waiting, Waits, limits};
 use super::{Refused, Start, native, plan, stream};
 use crate::carry::{Carried, carried};
 use crate::{render, steer};
@@ -113,6 +114,30 @@ pub trait Definitions: Send + Sync {
 pub trait Observing: Send + Sync {
     /// Runs `observe` with the context as it stands now.
     fn with(&self, observe: &mut dyn FnMut(&Cx<'_>));
+
+    /// What is known of the line of the session `session` that begins at byte `at` of its stream
+    /// and tells a limit of the account, read at `now`. A session taken up again is read from the
+    /// first byte of its stream, and a limit has no id by which the store would know it again, so a
+    /// context that reads a stream again says which of its lines it gave. The sink takes what the
+    /// line says next, on the same thread. A context that reads each stream once, as its lines
+    /// come, gives every one the time `now`.
+    fn came(&self, session: &ExternalId, at: u64, now: Timestamp) -> Came {
+        let _ = (session, at);
+        Came::At(now)
+    }
+}
+
+/// When the line of a stream that tells a limit of the account came ([`Observing::came`]). It can be
+/// long before the line is read, and of two readings of one window the later one counts: an old
+/// share with the time of now would take the place of a newer one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Came {
+    /// At this time.
+    At(Timestamp),
+    /// At a time that nobody kept.
+    Unknown,
+    /// In a reading before this one, which gave it: it is given no second time.
+    Given,
 }
 
 /// What the control of Claude Code is built from: its seams, each of which the daemon gives and a
@@ -568,8 +593,46 @@ impl Reader {
     }
 }
 
+impl Reader {
+    /// The event of the line that begins at `at`, where it is one of a limit with the time at which
+    /// the line came, and any other as it is. None where the limit was given before, where its
+    /// window was reset since, or where nobody kept its time, but for a refusal whose reset is
+    /// ahead: until then it stays true, whatever its age, and has the time of now.
+    fn limit(
+        &self,
+        at: u64,
+        line: &[u8],
+        event: Event,
+        skipped: &mut Vec<Skipped>,
+    ) -> Option<Event> {
+        let Data::AccountLimitObserved(limit) = &event.data else {
+            return Some(event);
+        };
+        let now = event.at;
+        let came = self.observing.came(&self.session, at, now);
+        if came == Came::Given {
+            return None;
+        }
+        if limit.resets_at.is_some_and(|reset| reset <= now) {
+            skipped.push(limits::WAS_RESET);
+            return None;
+        }
+        let at = match came {
+            Came::At(came) => came,
+            _ if limit.resets_at.is_some() && limits::refused(line) => now,
+            _ => {
+                skipped.push(limits::NO_TIME);
+                return None;
+            }
+        };
+        let mut fields = event.into_fields();
+        fields.at = at;
+        Event::new(fields).ok()
+    }
+}
+
 impl Lines for Reader {
-    fn line(&self, _at: u64, line: &[u8]) {
+    fn line(&self, at: u64, line: &[u8]) {
         let stated = {
             let mut version = self.version.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(named) = stream::init_version(line, &self.session) {
@@ -583,7 +646,11 @@ impl Lines for Reader {
         self.observing.with(&mut |cx: &Cx<'_>| {
             observed = Some(stream::observe(&self.declaration, input, &self.session, cx));
         });
-        if let Some(observed) = observed {
+        if let Some(mut observed) = observed {
+            let events = std::mem::take(&mut observed.events).into_iter();
+            observed.events = events
+                .filter_map(|event| self.limit(at, line, event, &mut observed.skipped))
+                .collect();
             self.sink.take(observed);
         }
     }
