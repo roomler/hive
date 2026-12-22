@@ -28,6 +28,7 @@ import { type Browser, engineOf, type Tab } from "../../kit/ends/driver.ts";
 import { launch } from "../../kit/ends/playwright.ts";
 import { opening, type Server, server } from "../../kit/ends/servers.ts";
 import { differing, timed } from "../record.ts";
+import { laidOut } from "./laid.ts";
 import { type Bar, BARS, type Expected, finds, graph, heard, type Heard, outside, READER, runs, timeline } from "./oracle.ts";
 
 /** The engine of this run. */
@@ -126,11 +127,12 @@ async function open(running: Server, tab: Tab, run: string, card: string | null 
   await tab.goto(opening(`graph/${run}${card === null ? "" : `/${card}`}`, await running.code()));
 }
 
-/** Waits until the page draws what the oracle gives, and a reader hears each card as it says, and
- * gives that. */
+/** Waits until the page draws what the oracle gives, laid out at the width of its canvas, and a reader
+ * hears each card as it says, and gives that. */
 async function shows(tab: Tab, running: Server, run: string, folded: ReadonlySet<string> | null = null, open: string | null = null): Promise<Expected> {
   const expected = await graph(running, run, folded);
   await tab.until(expected.shown);
+  await laidOut(tab);
   assert.deepEqual(await tab.run<Heard[]>(READER), heard(expected), "a reader hears each card by its level, its place and its name");
   const selected = await tab.run<string[]>(`[...document.querySelectorAll(".canvas [aria-selected=true]")].map((card) => card.dataset.card)`);
   assert.deepEqual(selected, open === null ? [] : [open], "the open card is the one selected");
