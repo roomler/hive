@@ -543,6 +543,91 @@ pub enum Form {
     },
 }
 
+impl Consequence {
+    /// Its name, as a file writes it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Publishes => "publishes",
+            Self::Merges => "merges",
+            Self::Deletes => "deletes",
+        }
+    }
+}
+
+impl Form {
+    /// The form in the words of its file: `yes`, `recommended` or `ask`, and what it names, as
+    /// `recommended = { kinds = ["question"], after = "30m" }`. A list that names nothing is left
+    /// out, and a wait is in the longest unit that holds it whole.
+    pub fn says(&self) -> String {
+        let list = |key: &str, texts: Vec<String>| {
+            let quoted: Vec<String> = texts.iter().map(|text| quoted(text)).collect();
+            (!texts.is_empty()).then(|| format!("{key} = [{}]", quoted.join(", ")))
+        };
+        let classes = |classes: &[ToolClass]| {
+            list("classes", classes.iter().map(ToString::to_string).collect())
+        };
+        let patterns = |patterns: &[Pattern]| {
+            let texts = patterns.iter().map(|pattern| pattern.as_str().to_owned());
+            list("patterns", texts.collect())
+        };
+        let consequences = |key: &str, named: &[Consequence]| {
+            list(key, named.iter().map(|one| one.name().to_owned()).collect())
+        };
+        let (form, parts) = match self {
+            Self::Yes {
+                classes: of,
+                patterns: matched,
+                also,
+            } => (
+                "yes",
+                vec![classes(of), patterns(matched), consequences("also", also)],
+            ),
+            Self::Recommended { kinds, after } => (
+                "recommended",
+                vec![
+                    list("kinds", kinds.clone()),
+                    Some(format!("after = \"{}\"", wait_text(*after))),
+                ],
+            ),
+            Self::Ask {
+                classes: of,
+                patterns: matched,
+                consequences: named,
+            } => (
+                "ask",
+                vec![
+                    classes(of),
+                    patterns(matched),
+                    consequences("consequences", named),
+                ],
+            ),
+        };
+        let parts: Vec<String> = parts.into_iter().flatten().collect();
+        if parts.is_empty() {
+            format!("{form} = {{}}")
+        } else {
+            format!("{form} = {{ {} }}", parts.join(", "))
+        }
+    }
+}
+
+/// A text as a string of TOML: in `"`, with `\` and `"` escaped. A pattern holds no control
+/// character.
+fn quoted(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// A wait as a file writes it, in the longest unit that holds it whole. A rule waits whole seconds
+/// ([`wait`]).
+fn wait_text(wait: Duration) -> String {
+    let seconds = wait.as_millis() / 1_000;
+    let (unit, of) = [("d", 86_400), ("h", 3_600), ("m", 60)]
+        .into_iter()
+        .find(|(_, of)| seconds >= *of && seconds.is_multiple_of(*of))
+        .unwrap_or(("s", 1));
+    format!("{}{unit}", seconds / of)
+}
+
 /// A rule as its file declares it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct RuleDefinition {
@@ -583,10 +668,28 @@ pub struct StandingRule {
     pub form: Form,
 }
 
-/// The rules in force in a snapshot: the installation's first, then those of each project's file,
-/// each in the order of its file. A path of `projects` that names no project holds in none, and a
-/// rule of a project's file whose project did not load holds nowhere and is left out.
+/// A standing rule in force, with where it stands.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DeclaredRule {
+    /// The rule.
+    pub rule: StandingRule,
+    /// The file that declares it, as a problem of the registry names it.
+    pub file: String,
+    /// The line of the file at which it stands, from 1.
+    pub line: u32,
+}
+
+/// The rules in force in a snapshot, as [`declared`] gives them, without where each stands.
 pub fn in_force(snapshot: &Snapshot) -> Vec<StandingRule> {
+    let declared = declared(snapshot);
+    declared.into_iter().map(|declared| declared.rule).collect()
+}
+
+/// The rules in force in a snapshot, each with where it stands: the installation's first, then
+/// those of each project's file, each in the order of its file. A path of `projects` that names no
+/// project holds in none, and a rule of a project's file whose project did not load holds nowhere
+/// and is left out.
+pub fn declared(snapshot: &Snapshot) -> Vec<DeclaredRule> {
     let projects: Vec<(ProjectPath, ProjectId)> = snapshot
         .all::<ProjectKind>()
         .iter()
@@ -603,7 +706,11 @@ pub fn in_force(snapshot: &Snapshot) -> Vec<StandingRule> {
                 None => continue,
             },
         };
-        for rule in &one.definition.rules {
+        let file = snapshot.shown(&one.origin, &one.path).unwrap_or_default();
+        // A file that is made holds every rule that it writes, so the place of a rule in the
+        // definition is its place in the file.
+        for (index, rule) in one.definition.rules.iter().enumerate() {
+            let place = snapshot.place(&one.origin, &one.path, &Places::item("rule", index));
             let scope = match declared_by {
                 Some(id) => Scope::Projects(vec![id]),
                 None if rule.projects.is_empty() => Scope::Everywhere,
@@ -615,11 +722,15 @@ pub fn in_force(snapshot: &Snapshot) -> Vec<StandingRule> {
                         .collect(),
                 ),
             };
-            rules.push(StandingRule {
-                name: rule.name.clone(),
-                project: declared_by,
-                scope,
-                form: rule.form.clone(),
+            rules.push(DeclaredRule {
+                rule: StandingRule {
+                    name: rule.name.clone(),
+                    project: declared_by,
+                    scope,
+                    form: rule.form.clone(),
+                },
+                file: file.to_owned(),
+                line: place.line,
             });
         }
     }

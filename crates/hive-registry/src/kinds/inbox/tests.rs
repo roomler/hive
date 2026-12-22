@@ -320,3 +320,65 @@ fn a_rule_taken_out_of_the_file_is_in_force_no_longer() {
     let after = in_force(&loaded(Some(&without), None));
     assert_eq!(after, before[1..]);
 }
+
+#[test]
+fn a_rule_in_force_names_its_file_and_its_line() {
+    let home =
+        "# Mine.\n[[rule]]\nname = \"first\"\nask = {}\n\n[[rule]]\nname = \"second\"\nask = {}\n";
+    let snapshot = loaded(Some(home), Some("[[rule]]\nname = \"own\"\nask = {}\n"));
+    let declared = declared(&snapshot);
+    let rules: Vec<StandingRule> = declared.iter().map(|one| one.rule.clone()).collect();
+    assert_eq!(
+        rules,
+        in_force(&snapshot),
+        "the same rules in the same order"
+    );
+    let origin = Origin::Root(Root::Home(Path::new("home").to_owned()));
+    let path = FilePath::new("inbox.toml").expect("a path");
+    let homes = snapshot
+        .shown(&origin, &path)
+        .expect("the file of the home");
+    let stands: Vec<(&str, u32)> = declared
+        .iter()
+        .map(|one| (one.rule.name.as_str(), one.line))
+        .collect();
+    assert_eq!(stands, [("first", 2), ("second", 6), ("own", 1)]);
+    assert_eq!([&declared[0].file, &declared[1].file], [homes, homes]);
+    assert!(
+        declared[2].file.contains("repo") && declared[2].file != homes,
+        "{}",
+        declared[2].file
+    );
+}
+
+#[test]
+fn a_form_says_itself_in_the_words_of_its_file() {
+    let written = [
+        r#"yes = { classes = ["execute", "read"], patterns = ["cargo test*", "say \"a\\b\""], also = ["deletes"] }"#,
+        r#"yes = { classes = ["read"] }"#,
+        r#"recommended = { kinds = ["question", "failure"], after = "30m" }"#,
+        r#"recommended = { kinds = ["limit"], after = "90s" }"#,
+        r#"recommended = { kinds = ["limit"], after = "2h" }"#,
+        r#"recommended = { kinds = ["limit"], after = "30d" }"#,
+        r#"ask = { consequences = ["publishes", "merges", "deletes"] }"#,
+        r#"ask = { classes = ["write"], patterns = ["*"] }"#,
+        "ask = {}",
+    ];
+    for form in written {
+        let read = rules(&loaded(
+            Some(&format!("[[rule]]\nname = \"one\"\n{form}\n")),
+            None,
+        ));
+        assert_eq!(read[0].form.says(), form);
+    }
+    let longer = rules(&loaded(
+        Some(
+            "[[rule]]\nname = \"one\"\nrecommended = { kinds = [\"limit\"], after = \"3600s\" }\n",
+        ),
+        None,
+    ));
+    assert!(
+        longer[0].form.says().ends_with("after = \"1h\" }"),
+        "a wait is said in the longest unit that holds it whole"
+    );
+}
