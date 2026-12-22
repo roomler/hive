@@ -55,12 +55,28 @@ fn loaded_with(home: Option<&str>, repository: Option<&str>, kept: Option<&str>)
     )
 }
 
-/// The line, the column and the code of each problem.
+/// The line, the column and the code of each problem, but for the rules that wait for the person
+/// ([`waiting`]), which are no fault of their file.
 fn said(snapshot: &Snapshot) -> Vec<(u32, u32, Code)> {
     snapshot
         .problems()
         .iter()
+        .filter(|problem| problem.code != Code::NotBuilt)
         .map(|problem| (problem.line, problem.column, problem.code))
+        .collect()
+}
+
+/// The file and the line of each rule that the check says waits for the person's confirmation, each
+/// a warning.
+fn waiting(snapshot: &Snapshot) -> Vec<(String, u32)> {
+    let waits = |problem: &&Problem| problem.code == Code::NotBuilt;
+    let said: Vec<&Problem> = snapshot.problems().iter().filter(waits).collect();
+    for problem in &said {
+        assert_eq!(problem.severity, crate::problem::Severity::Warning);
+        assert!(problem.message.contains("not in force"), "{problem}");
+    }
+    said.iter()
+        .map(|problem| (problem.file.clone(), problem.line))
         .collect()
 }
 
@@ -126,6 +142,20 @@ fn other() -> ProjectId {
 
 /// The example of the module doc.
 const EXAMPLE: &str = "[[rule]]\nname = \"tests\"\nprojects = [\"shop\"]\nyes = { classes = [\"execute\"], patterns = [\"cargo test*\", \"cargo nextest run*\"] }\n\n[[rule]]\nname = \"questions-after-half-an-hour\"\nrecommended = { kinds = [\"question\"], after = \"30m\" }\n\n[[rule]]\nname = \"never-quietly\"\nask = { consequences = [\"publishes\", \"merges\", \"deletes\"] }\n";
+
+/// A rule that answers for the person reads and does nothing until the person confirmed it, and the
+/// check says so at each: of the three forms the `yes` and the `recommended`, and of a project's
+/// file, which may only ask, none.
+#[test]
+fn a_rule_that_answers_is_said_to_wait_for_the_person() {
+    let asks = "[[rule]]\nname = \"own\"\nask = {}\n";
+    let home = Path::new("home").join("inbox.toml").display().to_string();
+    assert_eq!(
+        waiting(&loaded_with(Some(EXAMPLE), Some(asks), Some(asks))),
+        [(home.clone(), 1), (home, 6)]
+    );
+    assert_eq!(waiting(&loaded(Some(asks), None)), []);
+}
 
 #[test]
 fn a_rules_file_reads_its_three_forms() {

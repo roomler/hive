@@ -42,6 +42,13 @@
 //!   a `recommended` there would let the session answer for the person. A rule of a project's file
 //!   holds in its project, and names no `projects`.
 //!
+//! # A rule that waits for the person
+//!
+//! A session can write the file of the home as well. So the daemon takes a rule that answers for the
+//! person, a `yes` or a `recommended`, only once the person confirmed it, which no build asks for
+//! yet (`docs/concepts/needs-you.md`, Standing rules). Such a rule reads, and does nothing. The check
+//! says so with a warning of the code `not_built` at the rule, so that nobody relies on it.
+//!
 //! The registry makes each rule; [`in_force`] gives the rules of a snapshot with their projects
 //! found, which the inbox of `hive-orch` decides with. A rule is taken back by taking it out of its
 //! file: the next snapshot holds it no longer.
@@ -151,7 +158,19 @@ impl Kind for InboxKind {
             .collect();
         for one in snapshot.all::<Self>() {
             let shown = snapshot.shown(&one.origin, &one.path).unwrap_or_default();
-            for rule in &one.definition.rules {
+            // A file that is made holds every rule that it writes, so the place of a rule in the
+            // definition is its place in the file.
+            for (index, rule) in one.definition.rules.iter().enumerate() {
+                if rule.form.answers() {
+                    let at = snapshot.place(&one.origin, &one.path, &Places::item("rule", index));
+                    problems.push(Problem::warning(
+                        shown,
+                        at.line,
+                        at.column,
+                        Code::NotBuilt,
+                        "the rule is not in force: a `yes` or a `recommended` waits for the person's confirmation, which no build asks for yet, and until then its items stay the person's",
+                    ));
+                }
                 for (path, at) in &rule.projects {
                     if !known.contains(path) {
                         problems.push(Problem::warning(
@@ -572,6 +591,15 @@ impl Consequence {
 }
 
 impl Form {
+    /// Whether a rule of this form answers for the person, by a yes or by taking a recommendation,
+    /// and so waits for the person's confirmation.
+    pub fn answers(&self) -> bool {
+        match self {
+            Self::Yes { .. } | Self::Recommended { .. } => true,
+            Self::Ask { .. } => false,
+        }
+    }
+
     /// The form in the words of its file: `yes`, `recommended` or `ask`, and what it names, as
     /// `recommended = { kinds = ["question"], after = "30m" }`. A list that names nothing is left
     /// out, and a wait is in the longest unit that holds it whole.

@@ -1,12 +1,13 @@
 //! The takes of a standing rule that takes the recommendation of an item after a wait, and the way
 //! back of an item that decides whether a rule may answer it.
 
+use hive_core::event::tool::ToolClass;
 use hive_core::id::ProjectId;
 use hive_core::name::RuleName;
 use hive_core::time::Duration;
 
 use super::super::due::{Projects, Take, next_take, takes};
-use super::super::rules::{Form, Scope, StandingRule};
+use super::super::rules::{Consequence, Form, Scope, StandingRule};
 use super::super::way::{Way, way};
 use super::*;
 
@@ -293,18 +294,43 @@ fn nothing_is_taken_of_a_run_whose_project_is_not_known() {
 }
 
 /// A permission is never taken by the tick, as the rules answer none whose call they are not given:
-/// a rule's yes answers it from the words of its call.
+/// a rule's yes answers it from the words of its call. So neither a rule that takes the
+/// recommendation of a permission at once does, nor one that says yes to every class with every
+/// consequence, whether a session asked or none did, so that an answer has a way.
 #[test]
 fn the_tick_never_takes_a_permission() {
-    let rule = StandingRule {
-        form: Form::Recommended {
-            kinds: vec!["permission".to_owned(), "question".to_owned()],
-            after: Duration::from_millis(0).expect("a wait"),
-        },
-        ..after(0, Scope::Everywhere)
+    let recommended = Form::Recommended {
+        kinds: vec!["permission".to_owned(), "question".to_owned()],
+        after: Duration::from_millis(0).expect("a wait"),
+    };
+    let yes = Form::Yes {
+        classes: vec![ToolClass::Read, ToolClass::Write, ToolClass::Execute],
+        patterns: Vec::new(),
+        also: vec![
+            Consequence::Publishes,
+            Consequence::Merges,
+            Consequence::Deletes,
+        ],
     };
     let request = event_id(0, 77);
     let kind = json!({"kind": "permission", "request": request});
-    let inbox = inbox_of(&[launched(0, 1), raised(0, 1, At::Session(1), kind, None)]);
-    assert!(takes(&inbox, &[rule], &NoProjects, at(30)).is_empty());
+    for form in [recommended, yes] {
+        let rule = StandingRule {
+            form,
+            ..after(0, Scope::Everywhere)
+        };
+        for place in [At::Session(1), At::Installation] {
+            let inbox = inbox_of(&[launched(0, 1), raised(0, 1, place, kind.clone(), None)]);
+            let rules = std::slice::from_ref(&rule);
+            assert!(
+                takes(&inbox, rules, &NoProjects, at(30)).is_empty(),
+                "{rule:?}"
+            );
+            assert_eq!(
+                next_take(&inbox, rules, &NoProjects, at(0)),
+                None,
+                "{rule:?}"
+            );
+        }
+    }
 }
