@@ -1,0 +1,111 @@
+exports[`the buttons: a pause is recorded 1`] = `
+<div class="steer"><span class="id">session 00000000</span>
+<button type="button" aria-label="Stop &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000" aria-disabled="false">Stop</button>
+<button type="button" aria-label="Pause &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000" aria-disabled="false">Pause</button>
+<p class="became">The pause is recorded, and the daemon now interrupts the turn. Where that fails, the daemon&#39;s log says so.</p>
+<button type="button" aria-label="Put away what became of the pause of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000">Put away</button></div>
+`;
+
+exports[`the buttons: a pause on its way 1`] = `
+<div class="steer"><span class="id">session 00000000</span>
+<button type="button" aria-label="Stop &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000" aria-disabled="true">Stop</button>
+<button type="button" aria-label="Pause &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000" aria-disabled="true">Pause</button>
+<p class="became">Sending the pause.</p></div>
+`;
+
+exports[`the buttons: a stop is recorded 1`] = `
+<div class="steer"><span class="id">session 00000000</span>
+<button type="button" aria-label="Stop &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000" aria-disabled="false">Stop</button>
+<button type="button" aria-label="Pause &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000" aria-disabled="false">Pause</button>
+<p class="became">The stop is recorded, and the daemon now ends its processes. Where that fails, the daemon&#39;s log says so.</p>
+<button type="button" aria-label="Put away what became of the stop of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000">Put away</button></div>
+`;
+
+exports[`the buttons: a stop on its way 1`] = `
+<div class="steer"><span class="id">session 00000000</span>
+<button type="button" aria-label="Stop &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000" aria-disabled="true">Stop</button>
+<button type="button" aria-label="Pause &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000" aria-disabled="true">Pause</button>
+<p class="became">Sending the stop.</p></div>
+`;
+
+exports[`the buttons: not known 1`] = `
+<div class="steer"><span class="id">session 00000000</span>
+<button type="button" aria-label="Stop &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000" aria-disabled="false">Stop</button>
+<button type="button" aria-label="Pause &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000" aria-disabled="false">Pause</button>
+<p class="alarm became">The daemon did not answer, so the session may be stopped all the same.</p>
+<button type="button" aria-label="Put away what became of the stop of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000">Put away</button></div>
+`;
+
+exports[`the buttons: ready 1`] = `
+<div class="steer"><span class="id">session 00000000</span>
+<button type="button" aria-label="Stop &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000" aria-disabled="false">Stop</button>
+<button type="button" aria-label="Pause &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000" aria-disabled="false">Pause</button></div>
+`;
+
+exports[`the buttons: refused 1`] = `
+<div class="steer"><span class="id">session 00000000</span>
+<button type="button" aria-label="Stop &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000" aria-disabled="false">Stop</button>
+<button type="button" aria-label="Pause &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000" aria-disabled="false">Pause</button>
+<p class="alarm became">Not stopped. The setting steer is off.</p>
+<button type="button" aria-label="Put away what became of the stop of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000">Put away</button></div>
+`;
+
+exports[`the buttons: the daemon no longer knows the session 1`] = `
+<div class="steer"><span class="id">session 00000000</span>
+<button type="button" aria-label="Stop &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000" aria-disabled="false">Stop</button>
+<button type="button" aria-label="Pause &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000" aria-disabled="false">Pause</button>
+<p class="alarm became">The daemon no longer knows the session.</p>
+<button type="button" aria-label="Put away what became of the stop of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000">Put away</button></div>
+`;
+
+exports[`the buttons: the session did not end in time 1`] = `
+<div class="steer"><span class="id">session 00000000</span>
+<button type="button" aria-label="Stop &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000" aria-disabled="false">Stop</button>
+<button type="button" aria-label="Pause &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000" aria-disabled="false">Pause</button>
+<p class="alarm became">The session has not ended 10 minutes later. Look at it.</p>
+<button type="button" aria-label="Put away what became of the stop of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000">Put away</button></div>
+`;
+
+exports[`the buttons: the session ended 1`] = `
+<div class="steer"><span class="id">session 00000000</span>
+<button type="button" aria-label="Stop &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000" aria-disabled="false">Stop</button>
+<button type="button" aria-label="Pause &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000" aria-disabled="false">Pause</button>
+<p class="became">The session ended.</p>
+<button type="button" aria-label="Put away what became of the stop of &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000">Put away</button></div>
+`;
+
+exports[`the question: a pause asks once more 1`] = `
+<dialog class="asks" aria-label="Pause &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000, on a node that this page does not know?" aria-describedby="v-0 v-0-names">
+<p id="v-0" tabindex="-1">Pause this session? Its turn is interrupted, and it waits for its next prompt.</p><dl id="v-0-names">
+<div><dt>agent</dt><dd><bdi>reviewer</bdi></dd></div>
+<div><dt>run</dt><dd><bdi>shop/export-214</bdi></dd></div>
+<div><dt>session</dt><dd><bdi>00000000</bdi></dd></div>
+<div><dt>node</dt><dd><bdi>not known to this page</bdi></dd></div></dl>
+<p class="why" role="status"></p>
+<button type="button">Leave it</button><span class="send">
+<button class="" type="button">Pause it</button></span></dialog>
+`;
+
+exports[`the question: a stop asks once more 1`] = `
+<dialog class="asks" aria-label="Stop #3 &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000, node &quot;w2&quot;?" aria-describedby="v-0 v-0-names">
+<p id="v-0" tabindex="-1">Stop this session, with the processes that it started? A stop cannot be undone.</p><dl id="v-0-names">
+<div><dt>agent</dt><dd><bdi>#3 reviewer</bdi></dd></div>
+<div><dt>run</dt><dd><bdi>shop/export-214</bdi></dd></div>
+<div><dt>session</dt><dd><bdi>00000000</bdi></dd></div>
+<div><dt>node</dt><dd><bdi>w2</bdi></dd></div></dl>
+<p class="why" role="status"></p>
+<button type="button">Leave it</button><span class="send">
+<button class="alarm" type="button">Stop it</button></span></dialog>
+`;
+
+exports[`the question: a stop waits for the node 1`] = `
+<dialog class="asks" aria-label="Stop &quot;reviewer&quot;, &quot;shop/export-214&quot;, session 00000000?" aria-describedby="v-0 v-0-names">
+<p id="v-0" tabindex="-1">Stop this session, with the processes that it started? A stop cannot be undone.</p><dl id="v-0-names">
+<div><dt>agent</dt><dd><bdi>reviewer</bdi></dd></div>
+<div><dt>run</dt><dd><bdi>shop/export-214</bdi></dd></div>
+<div><dt>session</dt><dd><bdi>00000000</bdi></dd></div>
+<div><dt>node</dt><dd><bdi>asking for it</bdi></dd></div></dl>
+<p class="why" role="status">The answer waits until the page knows the node.</p>
+<button type="button">Leave it</button><span class="send">
+<button class="alarm" type="button" aria-disabled="true">Stop it</button></span></dialog>
+`;
