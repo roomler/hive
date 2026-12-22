@@ -100,9 +100,24 @@
 //! differ, and where the first was not asked, since it stated no version, the rules are asked of
 //! the second, and its batch holds their decisions alone. An ask
 //! that the list did not answer is said on the standard error, a line for each rule and minute at
-//! the most (`ruled.rs`). An input of the spool is never asked: its shim answered the harness by
-//! the table of the rules (`crate::rules::fallback`), and the harness has gone on. A hub given no
-//! rules answers every ask as a list where no rule matches.
+//! the most (`ruled.rs`).
+//!
+//! An input of the spool is never asked: its shim answered the harness by the table of the rules
+//! (`crate::rules::fallback`), and the harness has gone on. Where a rule closed the point, the
+//! frame of the hook names it, and the job writes that decision of the shim
+//! (`crate::rules::hook::by_the_shim`), with an id of its own. It does so for an input that the hub
+//! took before as well: a daemon that answered too late may have decided on that input, and both
+//! decisions are facts of the log, of which the one of the shim was applied. Any other decision
+//! of that daemon is written again as one of the shim that the answer went on without, since the
+//! shim keeps a hook in the spool only where it handed no answer to the harness. The job looks those
+//! decisions up in the log by their ids, which derive from the stamp of the hook (`ruled.rs`), so
+//! a start of the daemon in between changes nothing. The ids are the same at each pass, so the store
+//! holds each decision once. Where the shim let the end of a turn go that a rule closed, since the
+//! harness had been refused it before, the frame names that rule as well, and the job writes its
+//! refusal as one that the end went on without. A permission that the late daemon refused then waits for the person,
+//! and its item is raised. One that the shim refused waits for nobody, and the item that the late
+//! daemon raised for it is withdrawn. A hub given no rules answers every ask as a
+//! list where no rule matches.
 //!
 //! # A fold that fails
 //!
@@ -249,7 +264,7 @@ use super::parts::Serve;
 use super::paths::{Own, installation_only};
 use super::quiet::{Due, Look, Quiet, Spent};
 use super::router::{NoPolicies, Policies, Routed, Routing, Writing, decisions};
-use super::ruled::{self, Answers, Launches, NotReached, Ruled, Since, Unasked};
+use super::ruled::{self, Answers, ByTheShim, Launches, NotReached, Ruled, Since, Unasked};
 use super::served::{
     Command, Decided, Flight, Found, Handing, Ledger, On, PartJob, Reply, Sent, Serving, Viewing,
 };
@@ -1231,11 +1246,13 @@ struct Switched {
 }
 
 /// What the inbox writes after the events of a job, where its setting is on (`inbox.rs`): the
-/// items that the writer's own copy of the inbox raises now, at the time of `around`, then what
-/// falls due, and then what the standing rules take, both at the time of the clock of the daemon,
-/// whatever time the hook of the job states. Each goes through the ingest and catches the writer's
-/// views up after it, so that what falls due reads the items just raised and no rule takes an item
-/// that just expired. It gives what it appended, which is nothing where the setting is off.
+/// items that the writer's own copy of the inbox raises now, at the time of `around`, then the
+/// withdrawal of those about the requests of `refusal`, which the shim of the input refused, then
+/// what falls due, and then what the standing rules take, the last two at the time of the clock of
+/// the daemon, whatever time the hook of the job states. Each goes through the ingest and catches
+/// the writer's views up after it, so that what falls due reads the items just raised, and no item
+/// that was just withdrawn expires or is taken by a rule. It gives what it appended, which is
+/// nothing where the setting is off.
 fn inboxed<S: Store>(
     switched: Option<&Switched>,
     viewed: &mut Viewed,
@@ -1243,6 +1260,7 @@ fn inboxed<S: Store>(
     view: Viewing<S>,
     (ingest, node): (Ingest, NodeId),
     around: &Around<'_>,
+    refusal: Option<&items::Refusal>,
 ) -> Result<Vec<Appended>, StoreError> {
     let Some(Switched {
         sanitizer,
@@ -1289,6 +1307,18 @@ fn inboxed<S: Store>(
         );
         viewed.catch_up(writer, view)?;
         standing.raised(&new, &viewed.inbox, now);
+    }
+    let refused = match refusal {
+        Some(refusal) => items::withdraws(&viewed.inbox, refusal, &words).map_err(unwritten)?,
+        None => Vec::new(),
+    };
+    if !refused.is_empty() {
+        appended.extend(
+            ingest
+                .take_given(refused.into(), &viewed.tree, writer, around)
+                .map_err(not_taken)?,
+        );
+        viewed.catch_up(writer, view)?;
     }
     let due = items::falls_due(&viewed.inbox, now, &words).map_err(unwritten)?;
     if !due.is_empty() {
@@ -2906,6 +2936,7 @@ where
                 view,
                 (ingest, node),
                 &around,
+                None,
             )?;
             *lock(&giving) = Some(observed);
             Ok(Took::Written)
@@ -3324,6 +3355,10 @@ where
         // A hook of the spool was answered by its shim, so no rule is asked of it (the module
         // doc, The rules).
         let rules = self.rules.clone().zip(since);
+        let shim = match origin {
+            Origin::Spooled(note) => Some(ruled::Shim::of(note)),
+            Origin::Posted(_) => None,
+        };
         let followers = Arc::clone(&self.followers);
         let asks_within = self.asks_within;
         let launches = self.launches.clone();
@@ -3473,6 +3508,20 @@ where
                 decides: !decisions.is_empty(),
             });
             let answered = stamp.filter(|_| asked).map(|stamp| (stamp, ruled.clone()));
+            // What the shim did of a hook of the spool, with ids apart from those of a daemon that
+            // decided on the same input too late.
+            let mut by_the_shim = Ok(ByTheShim::default());
+            if let Some(((shim, ask), stamp)) = shim.zip(ask.clone()).zip(stamp) {
+                view(writer, &mut |reader| {
+                    let (ask, shim) = (ask.clone(), shim.clone());
+                    by_the_shim = ruled::by_the_shim(ask, shim, stamp, &events, reader);
+                });
+            }
+            let ByTheShim {
+                events: by_the_shim,
+                refusal,
+            } = by_the_shim?;
+            let refusal = refusal.map(|decision| items::Refusal::of(&events, decision));
             // The process of the harness that the hook named, with the sessions that its events
             // name, which the job watches once it took the input (`watch.rs`).
             let process = process.map(|id| {
@@ -3488,23 +3537,41 @@ where
                 }
             };
             if again {
+                // What was decided of the input is all that its batch holds: the take before it, of
+                // this input or of the other hook of its firing, wrote what the harness did.
+                let mut decided = decisions;
+                let corrected = !by_the_shim.is_empty();
+                decided.extend(by_the_shim);
+                let mut decided = if decided.is_empty() {
+                    Vec::new()
+                } else {
+                    let handed = Handed {
+                        events: decided,
+                        seen: Vec::new(),
+                    };
+                    let named = &adapter.declaration().harness;
+                    let around = taking.around(declarations.as_ref());
+                    ingest
+                        .take_given_of(Some(named), handed, &viewed.tree, writer, &around)
+                        .map_err(not_taken)?
+                };
+                // The answer of the daemon did not reach the harness: a permission that it refused
+                // waits for the person, unless the shim refused it too.
+                if corrected {
+                    viewed.settled.take(&events, refusal.is_some());
+                    let around = taking.around(declarations.as_ref());
+                    decided.extend(inboxed(
+                        inbox.as_ref(),
+                        &mut viewed,
+                        writer,
+                        view,
+                        (ingest, node),
+                        &around,
+                        refusal.as_ref(),
+                    )?);
+                }
                 watched(process);
                 if let Some(stamp) = stamp.filter(|_| twin.is_some()) {
-                    // What the rules decided of it is all that its batch holds: the first of the
-                    // two wrote what the harness did.
-                    let decided = if decisions.is_empty() {
-                        Vec::new()
-                    } else {
-                        let handed = Handed {
-                            events: decisions,
-                            seen: Vec::new(),
-                        };
-                        let named = &adapter.declaration().harness;
-                        let around = taking.around(declarations.as_ref());
-                        ingest
-                            .take_given_of(Some(named), handed, &viewed.tree, writer, &around)
-                            .map_err(not_taken)?
-                    };
                     // Its shim may have kept it in the spool as well, and its twin is known no more.
                     *lock(&recorded) = Some(stamp);
                     let at = decided
@@ -3531,9 +3598,10 @@ where
                     })),
                 });
             }
-            let is_refused = matches!(ruled.answer.go, Go::Refused { .. });
+            let is_refused = refusal.is_some() || matches!(ruled.answer.go, Go::Refused { .. });
             viewed.settled.take(&events, is_refused);
             events.extend(decisions);
+            events.extend(by_the_shim);
             let seen: Vec<SeenSession> = seen.into_iter().map(seen_of).collect();
             // A session that starts below a checkout has the registry add the checkout before
             // its run is filed (`Checkouts`).
@@ -3594,6 +3662,7 @@ where
                 view,
                 (ingest, node),
                 &around,
+                refusal.as_ref(),
             )?);
             drop(hiding);
             drop(kept_ends);
@@ -3964,6 +4033,7 @@ where
                 view,
                 (ingest, node),
                 &around,
+                None,
             )?;
             Ok(Took::Lost)
         };
@@ -4188,6 +4258,7 @@ where
                 view,
                 (ingest, node),
                 &around,
+                None,
             )?;
             Ok(Took::Lost)
         };
@@ -4440,6 +4511,7 @@ where
                 view,
                 (ingest, node),
                 &around,
+                None,
             )?;
             Ok(Took::Fell)
         };

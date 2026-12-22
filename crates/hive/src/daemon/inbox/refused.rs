@@ -14,6 +14,13 @@
 //! another time ([`in_the_log`]). It costs the same however long the session is, since the thread
 //! of the writer waits for it. A decision that a rule only reports, or that the harness could not
 //! take, refused nothing. A rule that holds a request leaves it to the person, so its item stands.
+//!
+//! Where the refusal did not reach the harness in time, the hook comes from the spool, and its job
+//! takes the refusal back (`ruled.rs`, [`by_the_shim`](crate::daemon::ruled::by_the_shim)). That
+//! stands anywhere behind the request, so it is looked up by its id, which derives from the id of
+//! the refusal, and no log is read for it. The shim may have refused the request itself, by the rule
+//! that closed the point: that decision stands right behind what is taken back, so the read goes on
+//! from there.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
@@ -25,6 +32,8 @@ use hive_rules::contract::Point;
 use hive_rules::points;
 use hive_store::contract::{Entry, Reader, Scope, StoreError};
 use uuid::Uuid;
+
+use crate::daemon::ruled::taken_back_at;
 
 /// The events behind a request that one read of the log gives: more than the rules that decide on
 /// one request, so that one read finds the end.
@@ -84,7 +93,7 @@ pub fn in_the_log(reader: &dyn Reader, request: &Request) -> Result<bool, StoreE
     };
     let scope = Scope::Session(request.session);
     let mut after = Some(asked.position);
-    loop {
+    'behind: loop {
         let page = reader
             .read(&scope, after.as_ref(), PAGE)
             .map_err(StoreError::new)?;
@@ -99,7 +108,11 @@ pub fn in_the_log(reader: &dyn Reader, request: &Request) -> Result<bool, StoreE
                 return Ok(false);
             }
             if refuses(event) {
-                return Ok(true);
+                let Some(back) = taken_back_at(event, reader)? else {
+                    return Ok(true);
+                };
+                after = Some(back);
+                continue 'behind;
             }
         }
         if !page.more {
@@ -123,6 +136,7 @@ fn refuses(event: &Event) -> bool {
 mod tests {
     use std::cell::Cell;
 
+    use hive_core::clock::draw;
     use hive_core::event::EventId;
     use hive_core::id::{ProjectId, RunId};
     use hive_core::name::RunName;
@@ -132,6 +146,8 @@ mod tests {
     };
 
     use super::*;
+    use crate::daemon::stamp::StampClock;
+    use crate::rules::ids::RuleEntropy;
 
     /// An id of the kind `T` from the number `n`.
     fn id<T: core::str::FromStr>(n: u32) -> T {
@@ -301,6 +317,35 @@ mod tests {
             texts.extend(behind);
             texts.extend(of(0x2000, 30));
             assert_eq!(refused(texts, &[1]), (vec![is], 1));
+        }
+    }
+
+    /// A refusal that the shim took back refused nothing, wherever in the log that stands. The read
+    /// goes on behind it, where the refusal of the shim itself is.
+    #[test]
+    fn a_refusal_that_the_shim_took_back_refused_nothing() {
+        let of = |n: u32| (n..n + 200).map(|n| decided(n, 30, PERMISSION, "deny", "applied"));
+        for (own, is, pages) in [
+            (None, false, 2),
+            (
+                Some(decided(3, 20, PERMISSION, "deny", "unreached")),
+                true,
+                2,
+            ),
+        ] {
+            let made: EventId = id(2);
+            let clock = StampClock(request(1).at);
+            let back: EventId = draw(&clock, &RuleEntropy::of_the_shim(*made.as_bytes()))
+                .expect("an id")
+                .id(EventId::new);
+            let back = decided(4, 20, PERMISSION, "deny", "unable")
+                .replace(&id::<EventId>(4).to_string(), &back.to_string());
+            let mut texts = vec![asked(1), decided(2, 20, PERMISSION, "deny", "applied")];
+            texts.extend(of(0x1000));
+            texts.push(back);
+            texts.extend(own);
+            texts.extend(of(0x2000));
+            assert_eq!(refused(texts, &[1]), (vec![is], pages));
         }
     }
 

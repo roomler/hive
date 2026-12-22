@@ -10,7 +10,7 @@ use hive_adapter::{
 };
 use hive_claude::adapter::ClaudeCode;
 use hive_core::clock::SimulatedClock;
-use hive_core::event::rule::{Asked, Done};
+use hive_core::event::rule::{Asked, By, Done};
 use hive_core::event::{Data, Event, EventId, ReadEvent};
 use hive_core::id::{ExternalId, RANDOM_BYTES};
 use hive_core::name::RuleName;
@@ -911,6 +911,265 @@ fn a_hook_of_the_spool_asks_no_rule() {
         "the call is in the log: {events:?}"
     );
     assert_eq!(decisions(&events), []);
+}
+
+/// The note of a hook whose point the rule `no-bash` closed after the shim waited 250 ms.
+fn closed_by_no_bash() -> Note {
+    Note {
+        closed: Some("no-bash".to_owned()),
+        waited: Some(hive_core::time::Duration::from_millis(250).expect("a wait")),
+        ..Note::default()
+    }
+}
+
+/// A hook of the spool whose point a rule closed has the decision of its shim in the log, after the
+/// call that it names: unreached, by the shim, with the time that the shim waited. A second pass
+/// over the hook writes nothing more.
+#[test]
+fn a_hook_of_the_spool_whose_point_a_rule_closed_has_the_decision_of_its_shim() {
+    let home = Home::new("asked-shim").expect("a home of the test");
+    let mut hub = native(Some(no_bash(&home)));
+    let call = before_call(1_000, "Bash");
+    hub.spooled(1, &closed_by_no_bash(), &call);
+    let events = hub.events();
+    let [(event, decided)] = decisions(&events)[..] else {
+        panic!("one decision: {events:?}");
+    };
+    assert_eq!(decided.rule.as_str(), "no-bash");
+    assert_eq!(
+        (decided.asked, decided.done),
+        (Asked::Deny, Done::Unreached)
+    );
+    assert_eq!(
+        (decided.by, decided.took.as_millis()),
+        (Some(By::Shim), 250)
+    );
+    assert!(decided.call.is_some(), "the call is named");
+    let of = |wanted: &Event| events.iter().position(|other| other.id == wanted.id);
+    let called = events
+        .iter()
+        .find(|event| matches!(event.data, Data::ToolCalled(_)))
+        .expect("the call is in the log");
+    assert!(of(called) < of(event), "after its call: {events:?}");
+    let texts = hub.texts();
+    hub.spooled(1, &closed_by_no_bash(), &call);
+    assert_eq!(hub.texts(), texts, "a second pass writes nothing");
+}
+
+/// A daemon that answered a hook too late decided on it, and its shim did as well: the log holds
+/// both decisions, and a count that takes the one of the shim where there is one counts what was
+/// applied, once for the input.
+#[test]
+fn a_hook_that_a_late_daemon_decided_too_holds_both_decisions_and_the_shims_counts() {
+    let home = Home::new("asked-late").expect("a home of the test");
+    let mut hub = native(Some(no_bash(&home)));
+    let call = before_call(1_000, "Bash");
+    assert!(matches!(hub.posted(1, &call), Reply::Refused { .. }));
+    let before = hub.texts();
+    hub.spooled(1, &closed_by_no_bash(), &call);
+    let after = hub.texts();
+    assert_eq!(after[..before.len()], before[..], "nothing written changes");
+    assert_eq!(
+        after.len(),
+        before.len() + 1,
+        "the decision of the shim alone"
+    );
+    let events = hub.events();
+    let both = decisions(&events);
+    assert_eq!(
+        both.iter()
+            .map(|(_, decided)| (decided.by, decided.done))
+            .collect::<Vec<_>>(),
+        [(None, Done::Applied), (Some(By::Shim), Done::Unreached)]
+    );
+    assert_ne!(both[0].0.id, both[1].0.id, "each has an id of its own");
+    assert_eq!(both[0].1.call, both[1].1.call, "of one call");
+    let applied: Vec<Done> = both
+        .iter()
+        .filter(|(_, decided)| {
+            decided.by.is_some()
+                || !both
+                    .iter()
+                    .any(|(_, other)| other.by.is_some() && other.call == decided.call)
+        })
+        .map(|(_, decided)| decided.done)
+        .collect();
+    assert_eq!(
+        applied,
+        [Done::Unreached],
+        "the one of the shim was applied"
+    );
+}
+
+/// A daemon that answered a hook too late recorded what it decided as applied, and the shim, which
+/// no rule had refuse, let the call go on: the log then says of each such decision, as the shim,
+/// that the answer went on without it. A second pass writes nothing more. A daemon that started in
+/// between knows no answer that it gave, and finds the decision in the log.
+#[test]
+fn what_a_late_daemon_decided_is_taken_back_where_the_shim_let_it_go_on() {
+    for starts_again in [false, true] {
+        taken_back(starts_again);
+    }
+}
+
+/// One case of the test above: the memory of the answers is empty where the daemon `starts_again`.
+fn taken_back(starts_again: bool) {
+    let home = Home::new("asked-taken-back").expect("a home of the test");
+    let mut hub = native(Some(no_bash(&home)));
+    let call = before_call(1_000, "Bash");
+    assert!(matches!(hub.posted(1, &call), Reply::Refused { .. }));
+    if starts_again {
+        hub.hub.ruled = Arc::default();
+    }
+    let waited = hive_core::time::Duration::from_millis(30).expect("a wait");
+    let note = Note {
+        waited: Some(waited),
+        ..Note::default()
+    };
+    hub.spooled(1, &note, &call);
+    let events = hub.events();
+    let both = decisions(&events);
+    let said: Vec<_> = (both.iter())
+        .map(|(_, decided)| (decided.by, decided.asked, decided.done))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            (None, Asked::Deny, Done::Applied),
+            (Some(By::Shim), Asked::Deny, Done::Unable)
+        ]
+    );
+    assert_eq!(both[1].1.took, waited, "after the wait of the shim");
+    assert_eq!(both[0].1.call, both[1].1.call, "of one call");
+    let texts = hub.texts();
+    hub.spooled(1, &note, &call);
+    assert_eq!(hub.texts(), texts, "a second pass writes nothing");
+}
+
+/// Where the shim refused by the rule that closed the point, and a late daemon had refused by
+/// another, the decision of the daemon is taken back and the refusal of the shim follows it.
+#[test]
+fn a_refusal_of_another_rule_is_taken_back_before_the_one_of_the_shim() {
+    let home = Home::new("asked-another").expect("a home of the test");
+    let mut hub = native(Some(no_bash(&home)));
+    let call = before_call(1_000, "Bash");
+    assert!(matches!(hub.posted(1, &call), Reply::Refused { .. }));
+    let note = Note {
+        closed: Some("closes".to_owned()),
+        ..closed_by_no_bash()
+    };
+    hub.spooled(1, &note, &call);
+    let events = hub.events();
+    let said: Vec<_> = (decisions(&events).iter())
+        .map(|(_, decided)| (decided.rule.as_str().to_owned(), decided.by, decided.done))
+        .collect();
+    let shim = Some(By::Shim);
+    assert_eq!(
+        said,
+        [
+            ("no-bash".to_owned(), None, Done::Applied),
+            ("no-bash".to_owned(), shim, Done::Unable),
+            ("closes".to_owned(), shim, Done::Unreached),
+        ]
+    );
+}
+
+/// What a hook of the spool takes back is what a daemon decided of its own stamp. A hook that was
+/// answered as the first of its firing has no decision of its own, and that of the first, whose
+/// answer reached the harness, stands.
+#[test]
+fn a_hook_of_the_spool_takes_back_no_decision_of_the_other_hook_of_its_firing() {
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    for (first_states, back) in [(true, 0), (false, 1)] {
+        let home = Home::new("asked-other").expect("a home of the test");
+        let mut hub = hub(Arc::new(ClaudeCode::observing()), Some(no_bash(&home)));
+        hub.hub.launched_by(Launched::with("asked", tested));
+        let input = of_claude_code("toolu_1", "just test");
+        let token = hub.token.clone();
+        for (n, states) in [(1, first_states), (2, true)] {
+            let stamp = stamp(n).text();
+            let mut headers = vec![(STAMP, stamp.as_str())];
+            headers.extend(states.then_some((HARNESS_VERSION, tested)));
+            let answer = hub.ask("POST", "/hooks/claude-code", &token, &headers, &input);
+            assert_eq!(answer.status, 200, "{answer:?}");
+        }
+        let note = Note {
+            stated: Some(tested.to_owned()),
+            ..Note::default()
+        };
+        hub.spooled_of("claude-code", 2, &note, &input);
+        let done: Vec<Done> = hub.decided().into_iter().map(|(_, done)| done).collect();
+        let unable = done.iter().filter(|done| **done == Done::Unable).count();
+        assert_eq!((done.len(), unable), (1 + back, back), "{first_states}");
+    }
+}
+
+/// A decision that the harness could not take came about for nobody, so there is nothing to take
+/// back.
+#[test]
+fn a_decision_that_the_harness_could_not_take_is_not_taken_back() {
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    let home = Home::new("asked-unable").expect("a home of the test");
+    let add = Act::AddContext {
+        text: ADDED.to_owned(),
+    };
+    let rules = one_rule(&home, "adds", Point::PermissionRequested, Some("Bash"), add);
+    let mut hub = hub(Arc::new(ClaudeCode::observing()), Some(rules));
+    hub.hub.launched_by(Launched::with("asked", tested));
+    let input = serde_json::json!({
+        "hook_event_name": "PermissionRequest",
+        "session_id": "asked",
+        "prompt_id": "p1",
+        "tool_name": "Bash",
+        "tool_input": { "command": "just test" },
+    });
+    let input = input.to_string().into_bytes();
+    let (token, stamp) = (hub.token.clone(), stamp(1).text());
+    let headers = [(STAMP, stamp.as_str()), (HARNESS_VERSION, tested)];
+    let answer = hub.ask("POST", "/hooks/claude-code", &token, &headers, &input);
+    assert_eq!(answer.status, 200, "{answer:?}");
+    let expected = [("adds".to_owned(), Done::Unable)];
+    assert_eq!(hub.decided(), expected);
+    let note = Note {
+        stated: Some(tested.to_owned()),
+        ..Note::default()
+    };
+    hub.spooled_of("claude-code", 1, &note, &input);
+    assert_eq!(hub.decided(), expected, "nothing is taken back");
+}
+
+/// The end of a turn that a rule closed and that the shim let go, since it had been refused before,
+/// has the refusal of that rule in the log as one that the end went on without.
+#[test]
+fn an_end_that_the_shim_let_go_has_the_decision_of_the_rule_that_closed_it() {
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    let mut hub = hub(Arc::new(ClaudeCode::observing()), None);
+    hub.hub.launched_by(Launched::with("asked", tested));
+    let input = serde_json::json!({
+        "hook_event_name": "Stop",
+        "session_id": "asked",
+        "prompt_id": "p1",
+        "stop_hook_active": true,
+    });
+    let input = input.to_string().into_bytes();
+    let note = Note {
+        stated: Some(tested.to_owned()),
+        let_go: Some("ends-with-tests".to_owned()),
+        ..Note::default()
+    };
+    for pass in ["the first pass", "a second pass"] {
+        hub.spooled_of("claude-code", 1, &note, &input);
+        let events = hub.events();
+        let [(_, decided)] = decisions(&events)[..] else {
+            panic!("{pass}: one decision: {events:?}");
+        };
+        assert_eq!(decided.rule.as_str(), "ends-with-tests", "{pass}");
+        assert_eq!(
+            (decided.by, decided.asked, decided.done),
+            (Some(By::Shim), Asked::Deny, Done::Unable),
+            "{pass}"
+        );
+    }
 }
 
 /// The hub reads the cache of the session from the projections for the cache guard: a prompt that

@@ -70,20 +70,26 @@ use std::collections::{BTreeMap, VecDeque};
 
 use hive_adapter::HarnessVersion;
 use hive_claude::adapter::HARNESS;
+use hive_core::clock::draw;
+use hive_core::event::rule::{self, Done};
+use hive_core::event::{Data, Event, EventFields, EventId, ReadEvent, Source};
 use hive_core::name::RuleName;
-use hive_core::time::Timestamp;
+use hive_core::time::{self, Timestamp};
 use hive_rules::contract::{Answer, Answered, Ask, Go, Point, Subject, Typed};
 use hive_rules::guard::CacheNow;
 use hive_rules::list::asker::{Asked, Asker, Unreached};
+use hive_rules::list::record::Outcome;
 use hive_rules::points;
+use hive_store::contract::{Position, Reader, StoreError, Stored};
 use hive_store::log::follow::Followers;
 use hive_store::projections::cost::Cost;
 use serde::Deserialize;
 
 use super::spool::Note;
-use super::stamp::Stamp;
+use super::stamp::{Stamp, StampClock};
 use crate::cli::hook::{ANSWER_WAIT, HARNESS_VERSION, WAITED_ANSWER_WAIT};
-use crate::rules::hook::{Decided, decisions};
+use crate::rules::hook::{self as way_back, Decided, decisions};
+use crate::rules::ids::RuleEntropy;
 
 /// The most inputs whose answers the hub knows again: far more than the harnesses of a node have
 /// under way at once. The oldest goes first.
@@ -369,6 +375,159 @@ pub fn known(
         .filter(|launched| *launched == stated)
 }
 
+/// What the shim did of a hook of the spool, which no daemon answered in time.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Shim {
+    /// The rule by which it refused what passes, as the frame names it. `None` where no rule closed
+    /// the point, and where the name is no name of a rule, which no table of the rules holds: the
+    /// harness went on.
+    pub closed: Option<RuleName>,
+    /// The rule that closed the point where the shim let the end of a turn go all the same, since
+    /// the harness had been refused it before.
+    pub let_go: Option<RuleName>,
+    /// How long it waited for the daemon, or no time where the frame says none, as one of an older
+    /// shim.
+    pub waited: time::Duration,
+}
+
+impl Shim {
+    /// What the frame `note` says.
+    pub fn of(note: &Note) -> Self {
+        let named = |rule: &Option<String>| rule.as_deref().and_then(|rule| rule.parse().ok());
+        Self {
+            closed: named(&note.closed),
+            let_go: named(&note.let_go),
+            waited: note.waited.unwrap_or(time::Duration::ZERO),
+        }
+    }
+}
+
+/// What the job of a hook of the spool records of its shim.
+#[derive(Default, Debug)]
+pub struct ByTheShim {
+    /// The decisions, in the order of the log: those of a late daemon that are taken back, and then
+    /// the refusal of the shim. A read that finds one taken back finds the refusal behind it.
+    pub events: Vec<Event>,
+    /// The refusal of the shim, by its time and id, where it refused what passed.
+    pub refusal: Option<(Timestamp, EventId)>,
+}
+
+/// What is recorded of the input `ask` with `stamp`, which `shim` answered: the refusal of the rule
+/// that closed the point, and each decision of a daemon on that input that did not come about, as
+/// one that the answer went on without. So is the refusal of the rule that closed the end of a turn
+/// which the shim let go. The shim keeps a hook in the spool only where it handed no
+/// answer of a daemon to the harness.
+///
+/// The ids of the decisions of a daemon derive from the stamp, so each is looked up by its id in
+/// the log that `reader` reads, whichever daemon made it and whenever. A second hook of the same
+/// firing has a stamp of its own. Where both hooks were asked of the rules, and the answer to the
+/// second reached the harness while the first went into the spool, the decision on the first is
+/// taken back, though what it asked for came about through the second. No launch of Hive gives a
+/// harness two such hooks.
+///
+/// # Errors
+///
+/// Where a read of the log fails, or a decision makes no event.
+pub fn by_the_shim(
+    ask: Ask,
+    shim: Shim,
+    stamp: Stamp,
+    observed: &[Event],
+    reader: &dyn Reader,
+) -> Result<ByTheShim, StoreError> {
+    let waited = shim.waited;
+    let mut refusal = None;
+    let mut own = Vec::new();
+    let is_let_go = shim.closed.is_none();
+    if let Some(rule) = shim.closed.or(shim.let_go) {
+        let mut decided = way_back::by_the_shim(ask, rule, waited);
+        if is_let_go {
+            for decision in &mut decided.decisions {
+                decision.outcome = Outcome::Unable;
+            }
+        }
+        let ids = RuleEntropy::of_the_shim(stamp.seed);
+        own = way_back::events(&decided, observed, &StampClock(stamp.at), &ids)
+            .map_err(StoreError::new)?;
+        if !is_let_go && matches!(decided.asked.answer().go, Go::Refused { .. }) {
+            refusal = own.first().map(|event| (event.at, event.id));
+        }
+    }
+    let mut events = Vec::new();
+    let ids = RuleEntropy::of(stamp.seed);
+    while let Some(made) = drawn(stamp.at, &ids, reader)? {
+        let ReadEvent::Read(made) = &made.event else {
+            continue;
+        };
+        let Data::RuleDecided(decision) = &made.data else {
+            continue;
+        };
+        let stands = own.iter().any(|event| match &event.data {
+            Data::RuleDecided(own) => own.rule == decision.rule,
+            _ => false,
+        });
+        if decision.done != Done::Unable && !stands {
+            events.push(taken_back(made, decision, waited)?);
+        }
+    }
+    events.extend(own);
+    Ok(ByTheShim { events, refusal })
+}
+
+/// The event that takes back `decision`, which the event `made` holds: the same decision as one of
+/// the shim, which `waited` so long, that the answer went on without.
+fn taken_back(
+    made: &Event,
+    decision: &rule::Decided,
+    waited: time::Duration,
+) -> Result<Event, StoreError> {
+    let id = draw(&StampClock(made.at), &taking_back(made.id)).map_err(StoreError::new)?;
+    let decided = rule::Decided {
+        done: Done::Unable,
+        took: waited,
+        ..decision.clone()
+    };
+    Event::new(EventFields {
+        id: id.id(EventId::new),
+        at: made.at,
+        node: made.node,
+        source: Source::Hive,
+        run: made.run,
+        agent: made.agent,
+        session: made.session,
+        turn: made.turn,
+        actor: None,
+        data: Data::RuleDecided(decided.made_by_the_shim()),
+    })
+    .map_err(StoreError::new)
+}
+
+/// Where the log that `reader` reads takes the decision of the event `made` back, or `None` where it
+/// stands as it was written: one look by the id, which derives from the id of the decision.
+///
+/// # Errors
+///
+/// Where the read fails.
+pub fn taken_back_at(made: &Event, reader: &dyn Reader) -> Result<Option<Position>, StoreError> {
+    let held = drawn(made.at, &taking_back(made.id), reader)?;
+    Ok(held.map(|held| held.position))
+}
+
+/// The source of the id of the event that takes the decision `made` back.
+fn taking_back(made: EventId) -> RuleEntropy {
+    RuleEntropy::of_the_shim(*made.as_bytes())
+}
+
+/// The event of the log that `reader` reads whose id is the next draw of `ids` at the time `at`.
+fn drawn(
+    at: Timestamp,
+    ids: &RuleEntropy,
+    reader: &dyn Reader,
+) -> Result<Option<Stored>, StoreError> {
+    let id = draw(&StampClock(at), ids).map_err(StoreError::new)?;
+    reader.get(id.uuid())
+}
+
 /// Whether the cache guard may read the cache of the session of `ask` (the module doc).
 pub fn reads_the_cache(ask: &Ask) -> bool {
     matches!(
@@ -569,6 +728,43 @@ mod tests {
             None,
             "given twice"
         );
+    }
+
+    /// What the frame of a hook of the spool says that its shim did.
+    #[test]
+    fn a_frame_names_the_rule_that_closed_its_point_and_the_wait_of_the_shim() {
+        let wait = time::Duration::from_millis(250).expect("a wait");
+        let none = time::Duration::ZERO;
+        let named = Some("no-bash".parse::<RuleName>().expect("a name"));
+        for (closed, waited, rule, time) in [
+            (Some("no-bash"), Some(wait), named.clone(), wait),
+            (Some("no-bash"), None, named, none),
+            (None, Some(wait), None, wait),
+            (Some("No Bash"), Some(wait), None, wait),
+        ] {
+            let note = Note {
+                closed: closed.map(str::to_owned),
+                waited,
+                ..Note::default()
+            };
+            let said = Shim {
+                closed: rule.clone(),
+                let_go: None,
+                waited: time,
+            };
+            assert_eq!(Shim::of(&note), said, "{note:?}");
+            let let_go = Note {
+                closed: None,
+                let_go: note.closed.clone(),
+                ..note
+            };
+            let said = Shim {
+                closed: None,
+                let_go: rule,
+                ..said
+            };
+            assert_eq!(Shim::of(&let_go), said, "{let_go:?}");
+        }
     }
 
     #[test]

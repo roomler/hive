@@ -46,7 +46,9 @@
 //! and nothing falls due. The projection follows the log all the same, as it decides nothing.
 //!
 //! A request for a permission that a rule refused raises nothing: the harness has its answer
-//! ([`refused`]).
+//! ([`refused`]). Where a daemon took the hook of the request too late and raised an item, and the
+//! shim of the hook had refused it, the job that takes the hook from the spool withdraws the item
+//! ([`withdraws`]).
 //!
 //! # Words
 //!
@@ -410,6 +412,49 @@ fn raised(raise: Raise, blobs: &mut dyn Blobs, around: &Around<'_>) -> Result<Ev
         None,
         Data::NeedsYouRaised(item),
     )
+}
+
+/// The refusal of requests for a permission by the shim of their hook, which no daemon answered in
+/// time.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Refusal {
+    /// The requests.
+    requests: Vec<EventId>,
+    /// When the shim refused them, and its decision in the log.
+    decision: (Timestamp, EventId),
+}
+
+impl Refusal {
+    /// The refusal by `decision` of the requests that `events`, those of one hook, hold.
+    pub fn of(events: &[Event], decision: (Timestamp, EventId)) -> Self {
+        let requests = events
+            .iter()
+            .filter(|event| matches!(event.data, Data::PermissionRequested(_)))
+            .map(|event| event.id)
+            .collect();
+        Self { requests, decision }
+    }
+}
+
+/// The events that withdraw each item that waits about a request of `refusal`: a daemon that took
+/// the hook too late raised it, and the harness has the refusal of the shim and asks nobody.
+pub fn withdraws(
+    inbox: &Inbox,
+    refusal: &Refusal,
+    around: &Around<'_>,
+) -> Result<Vec<Event>, Unwritten> {
+    let (at, cause) = refusal.decision;
+    let items = (refusal.requests.iter()).flat_map(|request| inbox.items_about(*request));
+    items
+        .filter_map(|item| inbox.entry(item))
+        .filter(|entry| entry.state().waits())
+        .map(|entry| {
+            let item = entry.raised.id;
+            let place = (entry.run, entry.agent, entry.session, entry.turn);
+            let withdrawn = Data::NeedsYouWithdrawn(Withdrawn { item, cause });
+            event(around, at, place, None, withdrawn)
+        })
+        .collect()
 }
 
 /// The events of what falls due at `now` by the clock of the daemon: the expiry of an item at its
