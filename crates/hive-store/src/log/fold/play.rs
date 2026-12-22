@@ -168,10 +168,19 @@ impl Projection for Toy {
     }
 }
 
-impl Parted for Toy {
-    fn ended(&self, before: Timestamp) -> Vec<Group> {
-        self.runs
-            .iter()
+std::thread_local! {
+    /// How many runs [`Toy`] looked at on this thread to say which ended.
+    pub(crate) static LOOKED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+impl Toy {
+    /// The groups of the runs given that ended before `before`.
+    fn ended_of<'t>(
+        &'t self,
+        runs: impl Iterator<Item = (&'t RunId, &'t RunTrack)>,
+        before: Timestamp,
+    ) -> Vec<Group> {
+        runs.inspect(|_| LOOKED.set(LOOKED.get() + 1))
             .filter(|(_, track)| {
                 track.ended
                     && track.last.is_some_and(|last| last < before)
@@ -193,6 +202,26 @@ impl Parted for Toy {
                 group
             })
             .collect()
+    }
+}
+
+impl Parted for Toy {
+    fn ended(&self, before: Timestamp) -> Vec<Group> {
+        self.ended_of(self.runs.iter(), before)
+    }
+
+    fn ended_among(&self, keys: &BTreeSet<Key>, before: Timestamp) -> Vec<Group> {
+        let of_run = |key: &Key| match key {
+            Key::Run(run) => self.runs.get_key_value(run),
+            _ => None,
+        };
+        let of_session = |(_, track): &(&RunId, &RunTrack)| {
+            let mut sessions = track.sessions.iter();
+            sessions.any(|session| keys.contains(&Key::Session(*session)))
+        };
+        let mut held: BTreeMap<&RunId, &RunTrack> = keys.iter().filter_map(of_run).collect();
+        held.extend(self.runs.iter().filter(of_session));
+        self.ended_of(held.into_iter(), before)
     }
 
     fn forget(&mut self, group: &Group) {
@@ -1629,6 +1658,16 @@ impl Parted for Sessions {
                 group
             })
             .collect()
+    }
+
+    /// The groups of the sessions given, and of no other.
+    fn ended_among(&self, keys: &BTreeSet<Key>, before: Timestamp) -> Vec<Group> {
+        let mut groups = self.ended(before);
+        groups.retain(|group| {
+            let mut of = group.sessions.iter().map(|session| Key::Session(*session));
+            keys.contains(&Key::Run(group.run)) || of.any(|key| keys.contains(&key))
+        });
+        groups
     }
 
     fn forget(&mut self, group: &Group) {

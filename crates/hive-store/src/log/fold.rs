@@ -268,6 +268,20 @@ pub trait Parted {
         Vec::new()
     }
 
+    /// Of the groups that [`Parted::ended`] gives, those of the runs and the sessions of `keys`, and
+    /// maybe others, in the same order. A rebuild asks this after each page of
+    /// the log, with the runs and the sessions whose group may have ended since the page before
+    /// (`follow/refold/due.rs`), so a projection that names groups finds them from the keys, at the
+    /// cost of their groups and not of all that stands. By default it gives every group that ended.
+    ///
+    /// Only where one projection alone names groups may it give one that is not of `keys`. The groups
+    /// that several name are joined by their run, and one that the others were not asked for would
+    /// fold without what they hold of it. A part of a group of `keys` is asked for with its group.
+    fn ended_among(&self, keys: &BTreeSet<Key>, before: Timestamp) -> Vec<Group> {
+        let _ = keys;
+        self.ended(before)
+    }
+
     /// Forgets every run, agent and session of a group, and what it holds of them alone.
     fn forget(&mut self, group: &Group);
 

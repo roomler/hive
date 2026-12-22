@@ -15,8 +15,8 @@ use super::*;
 use crate::contract::{MemoryStore, StoreId, Writer};
 use crate::log::fold::Key;
 use crate::log::fold::play::{
-    self, Bench, Ends, Sessions, again, answers, event, fold_at, folding, followers, golden_logs,
-    latest, play, session_answers, short_hold,
+    self, Bench, Ends, LOOKED, Sessions, again, answers, event, fold_at, folding, followers,
+    golden_logs, latest, play, session_answers, short_hold,
 };
 use crate::log::fold::tests::{at, id, mark, run, session};
 use crate::log::fold::{Folded, MemoryFolds, RECORDS, durable, record_key};
@@ -1281,4 +1281,148 @@ fn a_restart_writes_again_a_group_whose_record_differs() {
         Some(held),
         "a record that differs from the projection's is written again"
     );
+}
+
+/// How many runs a rebuild looks at over a log of `runs` runs, one an hour, of which every second
+/// one ends and the others stand for good, read in pages of ten events. It holds the rebuild to
+/// one that never folds and to a peak of memory that is what stands, as before.
+fn looked_over(runs: u64) -> usize {
+    let mut log = store(600);
+    let hour = |n: u64, minute: i64| {
+        let start = at(0, 0).unix_millis();
+        let n = i64::try_from(n).expect("a small number");
+        Timestamp::from_unix_millis(start + n * 3_600_000 + minute * 60_000).expect("a time")
+    };
+    let mut texts = Vec::new();
+    for n in 1..=runs {
+        let (of, its) = (Some(run(n)), Some(session(n)));
+        texts.push(event(4 * n, hour(n, 0), of, its, "toy.step"));
+        texts.push(event(4 * n + 1, hour(n, 1), of, its, "toy.step"));
+        if n % 2 == 0 {
+            texts.push(event(4 * n + 2, hour(n, 2), of, its, "toy.ended"));
+        }
+    }
+    log.append(texts).expect("the store in memory appends");
+    let reader = log.reader();
+    let mut rows = MemoryFolds::default();
+    let mut rebuilt = followers(true).in_pages(NonZeroUsize::new(10).expect("ten"));
+    LOOKED.set(0);
+    let done = rebuilt
+        .rebuild_folded(
+            &reader,
+            &SimulatedClock::new(hour(runs + 48, 0)),
+            &mut folding(),
+            &mark("build-1"),
+            &mut rows,
+            answers,
+        )
+        .expect("the rebuild reads");
+    let looked = LOOKED.get();
+    let ended = usize::try_from(runs / 2).expect("a small number");
+    assert_eq!((done.written, done.kept), (ended, 0));
+    let again = {
+        let mut again = followers(true).in_pages(NonZeroUsize::new(10).expect("ten"));
+        again
+            .rebuild_folded(
+                &reader,
+                &SimulatedClock::new(hour(runs + 48, 0)),
+                &mut folding(),
+                &mark("build-1"),
+                &mut rows,
+                answers,
+            )
+            .expect("the rebuild reads")
+    };
+    assert_eq!((again.written, again.kept), (0, ended), "the rows are kept");
+    looked
+}
+
+/// A rebuild looks at each group that ended about once, and at every group that stands once, on
+/// the last page: the runs that it looks at grow with the log and not with its square. A look at
+/// every group after every page made the start of a daemon take minutes on a long log in which
+/// many sessions never ended.
+#[test]
+fn a_rebuild_looks_at_what_may_have_ended_and_not_at_every_group_after_every_page() {
+    let (short, long) = (looked_over(200), looked_over(800));
+    // Half of the runs ended and are looked at once, and what stands is looked at at the end.
+    assert!(short <= 2 * 200, "{short} looks over 200 runs");
+    assert!(long <= 2 * 800, "{long} looks over 800 runs");
+}
+
+/// What a log of [`late_days`] holds beside its days, each a way in which a group folds later than
+/// its end alone says.
+#[derive(Clone, Copy, Debug)]
+enum Late {
+    /// A session goes on after its end: once late in its day, and then with an earlier time.
+    GoesOn,
+    /// A session of three days ago, whose group folded, is named again.
+    ComesBack,
+    /// [`Late::ComesBack`], and the first event of the log is dated 400 days ahead of the last day.
+    ComesBackAfterOneAhead,
+}
+
+/// The texts of [`days`], and the events of `late` in each day.
+fn late_days(count: u64, late: Late) -> Vec<String> {
+    let mut texts = Vec::new();
+    let mut n = 1_000_000;
+    let mut more = |texts: &mut Vec<String>, day: u64, hour: i64, of: u64| {
+        n += 1;
+        let day = i64::try_from(day).expect("a small number");
+        let of = Some(session(of));
+        texts.push(event(n, at(day, hour), None, of, "toy.step"));
+    };
+    if matches!(late, Late::ComesBackAfterOneAhead) {
+        more(&mut texts, count + 400, 0, 1);
+    }
+    for (day, of_day) in (0..count).zip(days(count).chunks(16)) {
+        texts.extend_from_slice(of_day);
+        let first = 100 + day * 4;
+        match late {
+            Late::GoesOn => {
+                more(&mut texts, day, 22, first);
+                more(&mut texts, day, 10, first);
+            }
+            Late::ComesBack | Late::ComesBackAfterOneAhead => {
+                if day >= 3 {
+                    more(&mut texts, day, 12, first - 12);
+                }
+            }
+        }
+    }
+    texts
+}
+
+/// A group that goes on after its end, or that a later event brings back, folds once the hold has
+/// passed its last event, and not on the last page alone, also after an event dated ahead of the
+/// clock. So the peak of a rebuild is the same for a log of eight times the days, and the pass
+/// forgets what it kept of a group once the group folds.
+#[test]
+fn the_memory_of_a_rebuild_stays_flat_where_groups_fold_later_than_they_ended() {
+    let mark = mark("build-1");
+    for late in [Late::GoesOn, Late::ComesBack, Late::ComesBackAfterOneAhead] {
+        let mut seen = Vec::new();
+        for count in [20, 160] {
+            let mut log = store(700 + count);
+            log.append(late_days(count, late))
+                .expect("the store in memory appends");
+            let end = at(i64::try_from(count).expect("a small number"), 0);
+            let mut rows = MemoryFolds::default();
+            let mut pass = Pass::new(&mark, day_hold().before_at(end), &mut rows);
+            pass.hold = Some(day_hold());
+            let mut peak = 0;
+            sessions_followers(8)
+                .refold(
+                    &log.reader(),
+                    &mut pass,
+                    &mut session_answers,
+                    &mut |followers, _| peak = peak.max(held(followers)),
+                )
+                .expect("the rebuild folds");
+            seen.push((peak, pass.due.len()));
+        }
+        assert_eq!(
+            seen[0], seen[1],
+            "{late:?}: the peak and the keys kept, over 20 and over 160 days"
+        );
+    }
 }
