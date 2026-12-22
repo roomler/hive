@@ -29,7 +29,7 @@
 //! - [`open`]: the calls and the requests that stand open in each session, which an adapter
 //!   closes where its harness ends a turn.
 //! - [`watch`]: the process of the harness of each session, watched so that a session whose
-//!   harness is gone without an end ends `lost`.
+//!   harness is gone without an end ends `lost`, and kept in the home over a restart.
 //! - [`quiet`]: the looks of the importer of transcripts, so that a session that no hook watches
 //!   and whose transcript stays quiet for an hour ends `lost`.
 //! - [`unseen`]: the sessions that nothing sees, which end `lost` a day after their last event and

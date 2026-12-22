@@ -1532,6 +1532,14 @@ where
         *lock(&self.taken) = taken;
     }
 
+    /// Takes up the watch of the harnesses that the daemons of `home` kept (`watch/kept.rs`), in
+    /// place of the empty one with which the hub was made, and keeps it there from now on: the
+    /// daemon asks for it before it serves.
+    pub fn keep_watch(&mut self, home: &Path) {
+        let watched = Watched::of_home(home, self.clock.as_ref(), &self.diagnostics);
+        *lock(&self.watch) = watched;
+    }
+
     /// The record of the hooks that the hub took, which the stop closes once the writer of the
     /// store has ended (`Taken::close`, `listen.rs`).
     pub fn takes(&self) -> Arc<Mutex<Taken>> {
