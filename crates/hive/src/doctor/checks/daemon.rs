@@ -6,7 +6,10 @@
 //!   daemon answers (`fail`, stale: `hive daemon start`); an answer without the proof (`fail`,
 //!   another program holds the port); an `api.json` that the user does not own (`fail`, with the
 //!   message of `NotOwn`); a daemon of another build than this program (`warn` where only the
-//!   build differs, `fail` where the version of the API differs: `hive daemon restart`).
+//!   build differs, `fail` where the version of the API differs: `hive daemon restart`). A daemon
+//!   that starts, which says so in a file of the home (`crate::daemon::starting::word`) and answers
+//!   `503` meanwhile, or nobody: a `warn` that says how far it is and advises to wait, never to
+//!   start it again, which would begin the whole start again. `web` and `roundtrip` skip.
 //! - `web`: `GET /` of the daemon answers 200 with an HTML page, the embedded web UI (block
 //!   B17). A `404` is a build without the web UI, a `warn` that says so. `skip` where `daemon`
 //!   failed.
@@ -40,6 +43,7 @@ use super::{Given, needs};
 use crate::cli::client::{Answered, Client, NotTheDaemon};
 use crate::daemon::home::{HOME_VAR, NotOwn};
 use crate::daemon::hub::HOOKS;
+use crate::daemon::starting;
 use crate::doctor::machine::CHILD_MOST;
 use crate::doctor::report::{Check, Findings, Id};
 
@@ -61,10 +65,70 @@ fn ask(
     target: &str,
     body: &[u8],
 ) -> Result<Answered, Check> {
-    let client = Client::find(&given.home).map_err(|error| found_none(given, id, &error))?;
-    client
-        .ask(method, target, body, ASK_WAIT)
-        .map_err(|error| answered_none(id, &error))
+    let found = Client::find(&given.home).map_err(|error| found_none(given, id, &error));
+    let answered = found.and_then(|client| {
+        client
+            .ask(method, target, body, ASK_WAIT)
+            .map_err(|error| answered_none(id, &error))
+    });
+    judged(given, id, answered)
+}
+
+/// What a question came to, where the daemon may be in its start: it answers `503` then, or nobody.
+/// The word of the start is read after the question, so a daemon that got ready in between has
+/// answered, or its `503` stands without a word.
+fn judged(given: &Given<'_>, id: Id, answered: Result<Answered, Check>) -> Result<Answered, Check> {
+    let busy = match &answered {
+        Ok(answer) if answer.status != BUSY => return answered,
+        Ok(_) => Some(is_busy(id)),
+        Err(_) => None,
+    };
+    match starts(given, id).or(busy) {
+        Some(check) => Err(check),
+        None => answered,
+    }
+}
+
+/// The finding of a `503` of a daemon that says no more that it starts.
+fn is_busy(id: Id) -> Check {
+    if id != Id::Daemon {
+        return Check::skip(
+            id,
+            "needs the daemon, which was busy, as at the end of its start",
+        );
+    }
+    Check::warn(
+        id,
+        "the daemon of the home answered that it is busy, as at the end of its start",
+        WAIT,
+    )
+}
+
+/// The status of an answer of a daemon that starts.
+const BUSY: u16 = 503;
+
+/// The advice while a daemon starts: a restart would begin the whole start again.
+const WAIT: &str =
+    "wait until it is ready, which hive daemon status says, and run hive doctor again";
+
+/// The finding of a daemon of the home that starts, where one does: a `warn` of the check `daemon`,
+/// since nothing is wrong with it, and a `skip` of a check that needs its answer.
+fn starts(given: &Given<'_>, id: Id) -> Option<Check> {
+    let word = starting::word(&given.home)?;
+    if id != Id::Daemon {
+        return Some(Check::skip(
+            id,
+            format!("needs the daemon, which starts: {}", word.step),
+        ));
+    }
+    Some(Check::warn(
+        id,
+        format!(
+            "the daemon of the home starts, the process {}: {}. It answers once it is ready",
+            word.process.id, word.step
+        ),
+        WAIT,
+    ))
 }
 
 /// The finding of a home whose `api.json` names no daemon.
@@ -294,6 +358,59 @@ mod tests {
     use super::*;
     use crate::doctor::report::State;
     use crate::doctor::testing::Fake;
+
+    /// A home whose daemon is in its start is no home without one: the check says how far it is, and
+    /// the checks that need its answer skip. The word of a process that is gone counts for nothing.
+    #[test]
+    fn a_daemon_that_starts_is_said_to_start_with_its_count() {
+        let home = hive_testkit::runner::home::Home::new("doctor-starts").expect("a home");
+        let machine = Fake::in_folder(home.folder());
+        let given = machine.given(home.folder());
+        let none = daemon(&given, &[]);
+        assert_eq!(none.state, State::Fail, "{none:?}");
+        assert!(none.says.contains("no daemon runs"), "{none:?}");
+        let this = crate::daemon::sources::process(std::process::id()).expect("this process");
+        let step = starting::Step::Reads {
+            read: 120,
+            of: 1800,
+        };
+        let word = |process| starting::Word { process, step };
+        starting::write_word(home.folder(), &word(this)).expect("the word is written");
+        let starts = daemon(&given, &[]);
+        assert_eq!(starts.state, State::Warn, "{starts:?}");
+        assert!(
+            starts.says.contains("starts") && starts.says.contains("120 of its 1800 events"),
+            "{starts:?}"
+        );
+        assert!(!starts.says.contains("no daemon runs"), "{starts:?}");
+        let advice = starts.advice.clone().expect("an advice");
+        assert!(advice.starts_with("wait"), "{starts:?}");
+        assert!(!advice.contains("restart"), "{starts:?}");
+        // One that answers while it starts says the same.
+        let answer = |status| {
+            let body = Vec::new();
+            Ok(Answered { status, body })
+        };
+        assert_eq!(judged(&given, Id::Daemon, answer(503)), Err(starts.clone()));
+        assert_eq!(judged(&given, Id::Daemon, answer(200)), answer(200));
+        let done = [starts];
+        for check in [web(&given, &done), roundtrip(&given, &done)] {
+            assert_eq!(check.state, State::Skip, "{check:?}");
+            assert!(check.says.contains("120 of its 1800"), "{check:?}");
+        }
+        let gone = crate::daemon::sources::Process {
+            made: this.made ^ 1,
+            ..this
+        };
+        starting::write_word(home.folder(), &word(gone)).expect("the word is written");
+        assert_eq!(daemon(&given, &[]).state, State::Fail);
+        // Its start ended between the answer and the look at the word.
+        let ended = judged(&given, Id::Daemon, answer(503)).expect_err("it is busy");
+        assert_eq!(ended.state, State::Warn, "{ended:?}");
+        assert_eq!(ended.advice, Some(advice));
+        let skips = judged(&given, Id::Web, answer(503)).expect_err("it is busy");
+        assert_eq!(skips.state, State::Skip, "{skips:?}");
+    }
 
     #[test]
     fn the_roundtrip_skips_where_the_daemon_or_the_database_failed() {
