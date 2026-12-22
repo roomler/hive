@@ -13,22 +13,40 @@
 //! comes after the end cannot be closed as that end would have closed it from what the log holds,
 //! since the log holds no reason of an end.
 //!
-//! So the daemon keeps the input of each hook whose events end a turn (`turn.ended`), with the
-//! turn, the agent and the time of the end and the stamp of the hook ([`KeptEnd`]), and a later
-//! input whose stamp is at or before the time of that end, and which opens a call or a request in
-//! that turn, is taken as if it had come first (`hub.rs`, The ends taken again): the end is not
-//! told to the adapter at that input (`hive_adapter::Known::turn_ends`), and once the input is
-//! taken, the job takes the input of the end again, under the stamp of the end, telling the adapter
-//! that what the late input opened stands. The adapter then closes it as the end closed what stood
-//! at its first take: under the ids and at the time of the end, where the take of the end again
-//! writes the rest of what its first take wrote, which the store keeps once. The record of the
-//! takes takes each input once (`taken.rs`); this second take of an end is made inside the job of
-//! the late input and never through the take of a hook, so the end, where it comes again itself,
-//! writes nothing.
+//! So the daemon keeps of the input of each hook whose events end a turn (`turn.ended`) what the
+//! end is read from ([What it keeps](#what-it-keeps-of-an-input)), with the turn, the agent and the
+//! time of the end and the stamp of the hook ([`KeptEnd`]), and a later input whose stamp is at or
+//! before the time of that end, and which opens a call or a request in that turn, is taken as if it
+//! had come first (`hub.rs`, The ends taken again): the end is not told to the adapter at that
+//! input (`hive_adapter::Known::turn_ends`), and once the input is taken, the job takes the input
+//! of the end again, under the stamp of the end, telling the adapter that what the late input
+//! opened stands. The adapter then closes it as the end closed what stood at its first take: under
+//! the ids and at the time of the end, where the take of the end again writes the rest of what its
+//! first take wrote, which the store keeps once. The record of the takes takes each input once
+//! (`taken.rs`); this second take of an end is made inside the job of the late input and never
+//! through the take of a hook, so the end, where it comes again itself, writes nothing.
 //!
 //! An end is taken again only where the projection of what stands open holds it (`open.rs`), so an
 //! end whose group did not commit is passed over. Where the daemon holds no input of the end, the
 //! adapter is told the end, and closes the late input as its own rule says.
+//!
+//! # What it keeps of an input
+//!
+//! An input says more than its end: the last words of the model, the details of an error. Such a
+//! text can hold a value of the vault, and this record is to hold none. So the daemon keeps the
+//! keys that the adapter reads of an end and no other ([`needed`]): the point, the ids of the
+//! session, the prompt and the worker, the folder and the name of an error, each of which the
+//! first take of the end gave to the log; that the person interrupted, and that the reason is the
+//! one of a refused question. A folder or an error that the adapter does not give to the log, as the
+//! error of a turn that did not fail, is not kept. What the adapter makes of the rest is what it
+//! made of the whole.
+//!
+//! What stands in another key is walked past, as the adapter does, so an end is kept whatever a key
+//! that nobody reads holds. An input of a harness whose keys the daemon does not know is not kept,
+//! and its end is then told to the adapter as an end whose input the daemon does not hold.
+//!
+//! A daemon of an earlier build wrote whole inputs. Such a file is read as any other, cut to the
+//! same keys in memory, and goes when it is due.
 //!
 //! # The record
 //!
@@ -56,8 +74,13 @@ use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use hive_core::id::{AgentId, SessionId, TurnId};
+use hive_claude::adapter::HARNESS;
+use hive_claude::hooks::payload::PERMISSION_DENIED;
+use hive_claude::hooks::point::HookPoint;
+use hive_core::event::workspace::Folder;
+use hive_core::id::{AgentId, ExternalId, SessionId, TurnId};
 use hive_core::time::Timestamp;
+use serde_json::value::RawValue;
 
 use super::home::{create_own, make_own_folder, read_own};
 use super::stamp::Stamp;
@@ -86,8 +109,43 @@ pub struct KeptEnd {
     pub stamp: Stamp,
     /// The harness of the hook, by the name of its path.
     pub harness: String,
-    /// The input as the harness gave it.
+    /// The input as the harness gave it, which the record cuts to what it keeps of it
+    /// ([`needed`]).
     pub input: Vec<u8>,
+}
+
+/// What the record keeps of `input`, an input of a hook of `harness` that ended a turn: the keys
+/// that the adapter reads of an end, where it gives what stands in them to the log, and of
+/// `source` and `reason` the one word that it tells from the others (the module doc, What it keeps
+/// of an input). `None` for a harness whose keys the daemon does not know, and for an input that is
+/// no object. What stands in every other key is walked past and not read, as the adapter does, so
+/// that no text of the harness in a key that nobody reads takes the end from the record.
+fn needed(harness: &str, input: &[u8]) -> Option<Vec<u8>> {
+    if harness != HARNESS {
+        return None;
+    }
+    let keys: BTreeMap<String, &RawValue> = serde_json::from_slice(input).ok()?;
+    let text = |value: &RawValue| serde_json::from_str::<String>(value.get()).ok();
+    let failed = keys
+        .get("hook_event_name")
+        .and_then(|point| text(point))
+        .is_some_and(|point| point == HookPoint::StopFailure.name());
+    let kept: BTreeMap<&str, String> = keys
+        .iter()
+        .filter_map(|(key, value)| {
+            let said = text(value)?;
+            let keeps = match key.as_str() {
+                "hook_event_name" | "session_id" | "prompt_id" | "agent_id" => true,
+                "cwd" => Folder::new(&said).is_ok(),
+                "error" => failed && ExternalId::from_reported(&said).is_ok(),
+                "source" => said == "user",
+                "reason" => said == PERMISSION_DENIED,
+                _ => false,
+            };
+            keeps.then_some((key.as_str(), said))
+        })
+        .collect();
+    serde_json::to_vec(&kept).ok()
 }
 
 /// The inputs of the ends of the turns of each session that stands (the module doc).
@@ -162,9 +220,14 @@ impl Ends {
         (ends, said)
     }
 
-    /// Keeps the input of an end of a turn of `session`, and writes it to the record of the home.
-    /// An end that it holds already, by its stamp, its turn and its agent, is kept once.
+    /// Keeps of the input of an end of a turn of `session` what the end is read from
+    /// ([`needed`]), and writes that to the record of the home. An end that it holds already, by its
+    /// stamp, its turn and its agent, is kept once.
     pub fn keep(&mut self, session: SessionId, end: KeptEnd) {
+        let Some(input) = needed(&end.harness, &end.input) else {
+            return;
+        };
+        let end = KeptEnd { input, ..end };
         let ends = self.held.entry(session).or_default();
         if ends
             .iter()
@@ -340,15 +403,24 @@ fn from_file(stamp: Stamp, bytes: &[u8]) -> Option<(SessionId, KeptEnd)> {
         agent: serde_json::from_value(field("agent")?).ok()?,
         at: serde_json::from_value(field("at")?).ok()?,
         stamp,
+        input: needed(
+            value.get("harness")?.as_str()?,
+            value.get("input")?.as_str()?.as_bytes(),
+        )?,
         harness: value.get("harness")?.as_str()?.to_owned(),
-        input: value.get("input")?.as_str()?.as_bytes().to_vec(),
     };
     Some((session, end))
 }
 
 #[cfg(test)]
 mod tests {
-    use hive_core::id::RANDOM_BYTES;
+    use hive_adapter::{Adapter as _, Cx, Input, Known, Tree};
+    use hive_claude::adapter::ClaudeCode;
+    use hive_core::clock::{SeededEntropy, SimulatedClock};
+    use hive_core::event::{Data, Source};
+    use hive_core::id::{ExternalId, NodeId, PersonId, RANDOM_BYTES};
+    use hive_core::spine::EndCause;
+    use hive_testkit::canary::Canary;
     use hive_testkit::runner::home::Home;
 
     use super::*;
@@ -374,7 +446,7 @@ mod tests {
                 seed: [n; SEED_BYTES],
             },
             harness: "claude-code".to_owned(),
-            input: format!(r#"{{"hook_event_name":"Interrupt","n":{n}}}"#).into_bytes(),
+            input: format!(r#"{{"hook_event_name":"Interrupt","prompt_id":"p{n}"}}"#).into_bytes(),
         }
     }
 
@@ -432,6 +504,202 @@ mod tests {
                 Some(kept)
             );
         }
+    }
+
+    /// The inputs that end a turn, each with `text` in every key of it that holds a text of the
+    /// model, of the harness or of a tool.
+    fn inputs(text: &str) -> Vec<String> {
+        let common = r#""session_id":"s1","prompt_id":"p1","cwd":"/work/shop","agent_id":"a1""#;
+        let said = format!(
+            r#""last_assistant_message":"{text}","transcript_path":"/work/{text}","background_tasks":[{{"command":"{text}"}}],"later":{{"{text}":"{text}"}}"#
+        );
+        [
+            r#""hook_event_name":"Stop""#.to_owned(),
+            format!(
+                r#""hook_event_name":"StopFailure","error":"rate_limit","error_details":"{text}""#
+            ),
+            r#""hook_event_name":"Interrupt","source":"user","reason":"permission_denied""#
+                .to_owned(),
+            format!(r#""hook_event_name":"Interrupt","source":"{text}","reason":"{text}""#),
+        ]
+        .map(|own| format!("{{{common},{own},{said}}}"))
+        .to_vec()
+    }
+
+    /// No file of the record holds a text of an input that its end is not read from, and nor does
+    /// the record in memory, also where an earlier build wrote the input whole, whose file is read
+    /// once and goes when it is due.
+    #[test]
+    fn no_value_in_the_input_of_an_end_stands_in_the_record() {
+        let home = Home::new("ends-canary").expect("a home of the test");
+        let folder = home.folder().join(TAKEN).join(FOLDER);
+        let canary = Canary::new(14, 1);
+        let value = String::from_utf8(canary.values()[0].clone()).expect("a canary value is text");
+        let kept: Vec<KeptEnd> = (1..)
+            .zip(inputs(&value))
+            .map(|(n, input)| KeptEnd {
+                input: input.into_bytes(),
+                ..end(n, i64::from(n) * 10)
+            })
+            .collect();
+        let (mut ends, _) = Ends::open(home.folder());
+        for end in &kept {
+            ends.keep(session(1), end.clone());
+        }
+        let found = canary
+            .search_tree(home.folder(), &[])
+            .expect("the home reads");
+        assert!(found.is_empty(), "the record holds the value: {found:?}");
+        let held = |ends: &Ends| -> Vec<KeptEnd> {
+            kept.iter()
+                .map(|end| {
+                    ends.of(session(1), end.turn, end.agent, end.at)
+                        .expect("the record holds the end")
+                        .clone()
+                })
+                .collect()
+        };
+        let cut = held(&ends);
+        for end in &cut {
+            assert!(canary.search("the record", &end.input).is_empty());
+        }
+        drop(ends);
+        for end in &kept {
+            fs::remove_file(folder.join(name(end))).expect("the file of the end goes");
+            write(&folder, session(1), end).expect("an earlier build writes the whole input");
+        }
+        let (mut ends, said) = Ends::open(home.folder());
+        assert!(said.is_empty(), "{said:?}");
+        assert_eq!(held(&ends), cut, "a whole input is cut as it is read");
+        let gone = ends.forget(|_| Some(at(1_000)), at(1_000));
+        assert_eq!(gone.len(), kept.len());
+        assert!(gone.remove().is_none());
+        let found = canary
+            .search_tree(home.folder(), &[])
+            .expect("the home reads");
+        assert!(found.is_empty(), "a file outlasts its end: {found:?}");
+    }
+
+    /// What stands in a key that nobody reads takes no end from the record, however odd it is: the
+    /// adapter walks past it, and so does the record, also in a file of an earlier build, which goes
+    /// when it is due.
+    #[test]
+    fn a_key_that_nobody_reads_takes_no_end_from_the_record() {
+        let odd = [
+            r#""half of a character: \ud83c""#.to_owned(),
+            format!("{}{}", "[".repeat(300), "]".repeat(300)),
+            "1e999".to_owned(),
+        ];
+        let canary = Canary::new(14, 2);
+        let value = String::from_utf8(canary.values()[0].clone()).expect("a canary value is text");
+        for (n, odd) in (1..).zip(odd) {
+            let home = Home::new("ends-odd").expect("a home of the test");
+            let input = format!(
+                r#"{{"session_id":"s1","prompt_id":"p1","hook_event_name":"Stop","said":"{value}","later":{odd}}}"#
+            );
+            let whole = KeptEnd {
+                input: input.into_bytes(),
+                ..end(n, 10)
+            };
+            let (mut ends, _) = Ends::open(home.folder());
+            ends.keep(session(1), whole.clone());
+            assert!(
+                ends.holds(session(1), whole.turn, whole.agent, whole.at),
+                "{odd}"
+            );
+            drop(ends);
+            let folder = home.folder().join(TAKEN).join(FOLDER);
+            fs::remove_file(folder.join(name(&whole))).expect("the file of the end goes");
+            write(&folder, session(1), &whole).expect("an earlier build writes the whole input");
+            let (mut ends, said) = Ends::open(home.folder());
+            assert!(said.is_empty(), "{said:?}");
+            assert!(
+                ends.forget(|_| Some(at(1_000)), at(1_000))
+                    .remove()
+                    .is_none()
+            );
+            let found = canary
+                .search_tree(home.folder(), &[])
+                .expect("the home reads");
+            assert!(found.is_empty(), "a file outlasts its end: {found:?}");
+        }
+    }
+
+    /// The record keeps no folder and no error that the adapter gives not to the log: the error of a
+    /// turn that did not fail, one that is too long for a name, and a folder that no system has.
+    #[test]
+    fn what_the_adapter_does_not_give_to_the_log_is_not_kept() {
+        let kept = |own: &str| {
+            let input = format!(r#"{{"session_id":"s1","prompt_id":"p1",{own}}}"#);
+            let cut = needed(HARNESS, input.as_bytes()).expect("the input reads");
+            String::from_utf8(cut).expect("the cut input is text")
+        };
+        let long = "e".repeat(ExternalId::MAX_LEN + 1);
+        for own in [
+            r#""hook_event_name":"Stop","error":"what was said""#,
+            &format!(r#""hook_event_name":"StopFailure","error":"{long}""#),
+            r#""hook_event_name":"StopFailure","error":"""#,
+            r#""hook_event_name":"StopFailure","error":{"type":"rate_limit"}"#,
+        ] {
+            assert!(!kept(own).contains("error"), "{own}");
+        }
+        let failed = kept(r#""hook_event_name":"StopFailure","error":"rate_limit","cwd":"/work""#);
+        assert!(failed.contains(r#""error":"rate_limit""#), "{failed}");
+        assert!(failed.contains(r#""cwd":"/work""#), "{failed}");
+        for folder in [r#""""#, r#""/work/\u0000/said""#, "7"] {
+            let cut = kept(&format!(r#""hook_event_name":"Stop","cwd":{folder}"#));
+            assert!(!cut.contains("cwd"), "{cut}");
+        }
+    }
+
+    /// What the daemon knows of the sessions where Hive launched none.
+    struct Nothing;
+
+    impl Known for Nothing {
+        fn session(&self, _harness_id: &ExternalId) -> Option<Tree> {
+            None
+        }
+
+        fn ended(&self, _session: SessionId) -> Option<EndCause> {
+            None
+        }
+
+        fn started(&self, _session: SessionId) -> bool {
+            true
+        }
+    }
+
+    /// The adapter makes of what the record keeps what it made of the whole input, and an input of
+    /// a harness that the daemon does not know is not kept.
+    #[test]
+    fn what_the_record_keeps_gives_the_end_of_the_whole_input() {
+        let read = |input: &[u8]| {
+            let (clock, entropy) = (SimulatedClock::new(at(0)), SeededEntropy::new(14));
+            let node = NodeId::new(at(0), [3; RANDOM_BYTES]);
+            let person = PersonId::new(at(0), [4; RANDOM_BYTES]);
+            let cx = Cx::new(node, &clock, &entropy, &Nothing).with_person(Some(person));
+            let observed = ClaudeCode::observing()
+                .observe(Input::new(&Source::Hook, input), &cx)
+                .expect("the adapter reads the input");
+            assert!(
+                observed
+                    .events
+                    .iter()
+                    .any(|event| matches!(event.data, Data::TurnEnded(_))),
+                "the input ends a turn"
+            );
+            format!(
+                "{:?} {:?} {:?}",
+                observed.events, observed.seen, observed.skipped
+            )
+        };
+        for input in inputs("what was said") {
+            let cut = needed(HARNESS, input.as_bytes()).expect("the input reads");
+            assert!(cut.len() < input.len());
+            assert_eq!(read(&cut), read(input.as_bytes()), "{input}");
+        }
+        assert_eq!(needed("another-harness", inputs("")[0].as_bytes()), None);
+        assert_eq!(needed(HARNESS, b"no input of a hook"), None);
     }
 
     /// The ends of a session whose end came at or after them go with their files, and so do those

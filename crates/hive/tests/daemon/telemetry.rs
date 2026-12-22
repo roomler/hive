@@ -1097,9 +1097,9 @@ fn telemetry_held_ahead_of_the_import_of_the_transcript_counts_each_request_once
     );
     let said = stop(daemon);
     assert_eq!(
-        said.matches(NEW_WORD).count(),
-        1,
-        "the daemon names the new word once:\n{said}"
+        (said.matches(UNKNOWN_SAID).count(), said.contains(NEW_WORD)),
+        (1, false),
+        "the daemon says once that a new word came, and does not repeat it:\n{said}"
     );
     let Skipped::Unreadable { what: counted } = UNKNOWN_SOURCE else {
         panic!(
@@ -1186,8 +1186,8 @@ fn a_body_taken_in_parts_holds_each_request_once_and_sent_again_doubles_nothing(
 }
 
 /// That telemetry holds requests of a word of `query_source` that the adapter does not know is
-/// said once for the life of the daemon, whatever the word: a word that is no name, which the
-/// receiver of block B13 does not name, shows too, and the requests are written and counted.
+/// said once for the life of the daemon, whatever the word, and no line repeats the word, which no
+/// matcher passed. The requests are written and counted.
 #[test]
 fn requests_of_a_word_that_is_no_name_are_said_once() {
     let daemon = daemon_with(|_| {});
@@ -1210,9 +1210,5 @@ fn requests_of_a_word_that_is_no_name_are_said_once() {
         1,
         "that such requests come is said once:\n{said}"
     );
-    assert_eq!(
-        said.matches(NEW_WORD).count(),
-        1,
-        "the word that is a name is named once:\n{said}"
-    );
+    assert!(!said.contains(NEW_WORD), "the word is repeated:\n{said}");
 }

@@ -113,6 +113,7 @@ pub mod ruled;
 pub mod served;
 #[cfg(windows)]
 pub mod session;
+pub mod skips;
 pub mod sources;
 pub mod spool;
 pub mod stamp;

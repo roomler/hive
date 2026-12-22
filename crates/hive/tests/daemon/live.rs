@@ -122,7 +122,7 @@ pub(super) fn hook(daemon: &impl Server, body: &str) {
 }
 
 /// A hook of Claude Code posted with its stamp, as the shim posts it, and answered.
-fn stamped_hook(daemon: &impl Server, stamp: &Stamp, body: &str) {
+pub(super) fn stamped_hook(daemon: &impl Server, stamp: &Stamp, body: &str) {
     let more = format!("{STAMP}: {}\r\n", stamp.text());
     let (status, answer) = ask_with(daemon, "POST", "/hooks/claude-code", &more, body);
     assert_eq!(

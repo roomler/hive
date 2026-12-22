@@ -67,13 +67,12 @@
 //! `400`. It splits a body that the reader of block B13 reads into requests of their own, each
 //! with the resource and the scope of its records as the body wrote them, in the order of the
 //! records, and leaves whole a body that the reader does not read, which it then refuses whole. A
-//! request of a word of `query_source` that the adapter does not know is named once in what the
-//! receiver says (decision D19 of block B13), where the word is a name and fewer than its bound
-//! were named before; its skip, which counts such a request in what the adapter observed, is not
-//! said for each request. That such requests come is said once for the life of the daemon instead,
-//! whatever their words, so that a word that is no name, or one past the bound, shows too. The hub
-//! says it once a job that holds such a request is kept ([`Received::said_once`]), so that a job
-//! that is not kept leaves it to the next.
+//! request of a word of `query_source` that the adapter does not know is counted by a skip in what
+//! the adapter observed, which is not said for each request. That such requests come is said once
+//! for the life of the daemon instead, whatever their words. No line repeats such a word, since no
+//! matcher of the vault passed it (`skips.rs`), and the lines of the receiver of block B13, which
+//! name each once, are not said. The hub says it once a job that holds such a request is kept
+//! ([`Received::said_once`]), so that a job that is not kept leaves it to the next.
 //!
 //! An exporter retries an answer of `429` and `503` and drops a batch on `400`. So a busy keeper is
 //! answered `503` with `Retry-After`, and a body that does not read `400`.
@@ -234,16 +233,16 @@ impl Receiver for Joined {
                 "it is no request of OTLP logs as JSON".to_owned(),
             ));
         }
-        // Not said for each request: its word is named once where it is a name, and that such
-        // requests come is said once for the life of the daemon, once a job that holds one is kept
-        // (the module doc, Claude Code).
+        // Not said for each request, and its word is not named: that such requests come is said
+        // once for the life of the daemon, once a job that holds one is kept (the module doc,
+        // Claude Code).
         let unknown = observed.skipped.contains(&UNKNOWN_SOURCE);
         observed
             .skipped
             .retain(|skipped| *skipped != UNKNOWN_SOURCE);
         let said_once = if unknown {
             vec![format!(
-                "hive daemon: telemetry of {} holds requests of a query_source that the adapter does not know: they are written from telemetry as side requests and counted, each such word that is a name is named once, and this is said once",
+                "hive daemon: telemetry of {} holds requests of a query_source that the adapter does not know: they are written from telemetry as side requests and counted, no such word is repeated here, and this is said once",
                 self.harness()
             )]
         } else {
@@ -251,7 +250,7 @@ impl Receiver for Joined {
         };
         Ok(Received {
             observed,
-            said: received.said,
+            said: Vec::new(),
             said_once,
         })
     }
@@ -364,18 +363,15 @@ struct ScopeLogs<'a> {
 }
 
 /// The line that the daemon says of a reading of a body of telemetry of `harness` that the
-/// adapter skipped (the module doc).
+/// adapter skipped (the module doc). An event that the adapter does not read is said by
+/// `skips::event_line`.
 pub fn skip_line(harness: &str, skipped: &Skipped) -> String {
     let why = match skipped {
-        Skipped::PointNotRead { point } => {
-            return format!(
-                "hive daemon: telemetry of {harness} was skipped in part: the adapter does not read the event {point}, and its later records are skipped without a word"
-            );
-        }
         Skipped::BadId { what } => format!("{what} is no external id"),
         Skipped::Unreadable { what } => format!("{what} is not read"),
         Skipped::NoId { what } => format!("no id could be made for {what}"),
-        other => format!("{other:?}"),
+        // Any other is said with none of its words, which may be of the input.
+        _ => "a reading for which this build has no words".to_owned(),
     };
     format!("hive daemon: telemetry of {harness} was skipped in part: {why}")
 }
