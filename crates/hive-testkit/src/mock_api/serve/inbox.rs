@@ -2,9 +2,10 @@
 //! them, and what it answers to the two commands of the inbox.
 //!
 //! An item stands as its events leave it, each by its time and then its id. It is raised by
-//! `needs_you.raised`, and its number counts the raises from 1. Its latest `needs_you.answered` is
-//! the answer in force: the item is answered where the person gave it and taken where a standing
-//! rule did. `needs_you.expired` and `needs_you.withdrawn` close it. Its latest
+//! `needs_you.raised`, and its number counts the raises from 1. The answer in force is the person's
+//! latest `needs_you.answered`, or a standing rule's latest where the person gave none, so a rule
+//! never replaces what the person said: the item is answered where the person gave it and taken where
+//! a rule did. `needs_you.expired` and `needs_you.withdrawn` close it. Its latest
 //! `needs_you.deferred` puts it aside while its time is after the `at` of the answer. Its project
 //! is that of its run in the views, and its cache goes cold when that of its session does.
 //!
@@ -125,7 +126,10 @@ pub fn items(
                 else {
                     continue;
                 };
-                view.state = if matches!(by, Decider::Rule { .. }) {
+                if by.is_rule() && view.state == ItemState::Answered {
+                    continue;
+                }
+                view.state = if by.is_rule() {
                     ItemState::Taken
                 } else {
                     ItemState::Answered
@@ -261,8 +265,10 @@ mod tests {
     use hive_api::contract::inbox::{AnswerRequest, WORDS_MOST};
     use hive_core::actor::Actor;
     use hive_core::id::{AgentId, PersonId, RANDOM_BYTES};
+    use hive_core::time::Timestamp;
+    use serde_json::{Value, json};
 
-    use super::{Command, refused, waits};
+    use super::{Command, ItemState, items, refused, waits};
     use crate::mock_api::golden::GoldenLog;
     use crate::mock_api::{check, seed};
 
@@ -296,6 +302,72 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The person's answer stands whatever a standing rule says before or after it, and a rule's
+    /// stands where the person gave none, its latest where it gave more than one.
+    #[test]
+    fn an_answer_of_a_rule_never_replaces_the_answer_of_the_person() {
+        let log = GoldenLog::read(&seed::folder()).expect("the seed log reads");
+        let last = log.views.checkpoints.last().expect("a checkpoint");
+        let held = usize::try_from(last.after).expect("a count of texts");
+        let at = log.texts[..held]
+            .iter()
+            .position(|text| text.contains("needs_you.answered"))
+            .expect("the seed log holds an answer of the person");
+        let persons: Value = serde_json::from_str(&log.texts[at]).expect("an event");
+        // The same answer by a rule, `minutes` after the person's or before it.
+        let rules = |n: u8, minutes: i64| {
+            let mut event = persons.clone();
+            let id = persons["id"].as_str().expect("an id");
+            event["id"] = format!("{}{n:02x}", &id[..id.len() - 2]).into();
+            let time: Timestamp =
+                serde_json::from_value(persons["at"].clone()).expect("the time of the answer");
+            let time = Timestamp::from_unix_millis(time.unix_millis() + minutes * 60_000)
+                .expect("a time near it");
+            event["at"] = serde_json::to_value(time).expect("a time");
+            event["actor"] = json!({ "kind": "rule", "rule": "take-the-advice", "project": null });
+            event
+        };
+        let read = |persons: Option<&Value>, rules: &[Value]| {
+            let mut texts = log.texts[..held].to_vec();
+            texts.remove(at);
+            texts.extend(persons.into_iter().chain(rules).map(Value::to_string));
+            let taken = vec![true; texts.len()];
+            let after = u32::try_from(texts.len()).expect("a count of texts");
+            let item = &persons_item(&log.texts[at]);
+            items(&texts, &taken, after, &last.views, last.at)
+                .into_iter()
+                .find(|view| view.item.to_string() == *item)
+                .expect("the item of the answer")
+        };
+        let (before, after) = (rules(0xa1, -1), rules(0xa2, 1));
+        for by_rules in [
+            vec![],
+            vec![before.clone()],
+            vec![after.clone()],
+            vec![before.clone(), after.clone()],
+        ] {
+            let view = read(Some(&persons), &by_rules);
+            let given = view.answer.as_ref().expect("an answer in force");
+            assert_eq!(view.state, ItemState::Answered, "{by_rules:?}");
+            assert_eq!(given.event.to_string(), persons["id"], "{by_rules:?}");
+            assert!(!waits(&view), "{by_rules:?}");
+        }
+        let view = read(None, &[before, after.clone()]);
+        let given = view.answer.as_ref().expect("an answer in force");
+        assert_eq!(view.state, ItemState::Taken);
+        assert_eq!(
+            given.event.to_string(),
+            after["id"],
+            "the latest of the rule"
+        );
+    }
+
+    /// The item that the text of an answer names.
+    fn persons_item(text: &str) -> String {
+        let event: Value = serde_json::from_str(text).expect("an event");
+        event["data"]["item"].as_str().expect("an item").to_owned()
     }
 
     /// Only the person answers an item: an agent's answer to an item that waits, which the
