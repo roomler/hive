@@ -131,10 +131,7 @@ mod tests {
     }
 
     fn decided(level: Level, source: TierSource) -> Decided {
-        Decided {
-            placement: chosen(Tier::Standard, source),
-            level,
-        }
+        Decided::by_the_router(chosen(Tier::Standard, source), level)
     }
 
     /// The decisions, each for an agent of its own.
@@ -261,9 +258,9 @@ mod tests {
 
     #[test]
     fn an_agent_that_climbs_two_rungs_escalates_twice() {
-        let climbed = |tier: Tier| Decided {
-            placement: chosen(tier, again("reviewers", Some(1))),
-            level: Level::Enforce,
+        let climbed = |tier: Tier| {
+            let chosen = chosen(tier, again("reviewers", Some(1)));
+            Decided::by_the_router(chosen, Level::Enforce)
         };
         let log = [
             decided(Level::Enforce, first("reviewers", Some(1))),
