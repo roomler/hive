@@ -4,7 +4,9 @@
 //! Each fault is seeded into a clean install of its own ([`Clean`]), with the daemon of this
 //! build serving the home but where the fault is of the daemon. The check of the fault must give
 //! its state and say what it found, and no other check may fail. A fault that a system cannot hold
-//! (a download mark on Linux) gives `skip` there.
+//! (a download mark on Linux) gives `skip` there. Then the test does what the advice says, with the
+//! commands that it names, and the check must be better than before, with no other that fails: an
+//! advice that leads nowhere, or breaks something else, fails the test.
 
 use std::fs;
 use std::io::{Seek as _, SeekFrom, Write as _};
@@ -22,7 +24,7 @@ use hive_core::time::Timestamp;
 use hive_store::sqlite::local::Roots;
 use serde_json::json;
 
-use super::seeded::{Clean, NOW, Pretender, Put, set_up};
+use super::seeded::{Clean, NOW, Pretender, Put, hive};
 
 /// A seeded fault (the module doc).
 pub(crate) struct Fault {
@@ -42,6 +44,9 @@ pub(crate) struct Fault {
     pub(crate) put: Put,
     /// Seeds the fault into a clean install.
     pub(crate) seed: fn(&mut Clean),
+    /// Does what the advice says, or `None` where it asks for what no test has: a newer Hive, a
+    /// backup, a folder that no sync client copies, or nothing at all.
+    pub(crate) follow: Option<fn(&mut Clean)>,
 }
 
 fn fail(_: System) -> State {
@@ -72,6 +77,7 @@ pub(crate) const FAULTS: [Fault; 20] = [
         serving: true,
         put: Put::Linked,
         seed: binary_gone,
+        follow: Some(set_up_from_the_download),
     },
     Fault {
         name: "another hive is first on the path",
@@ -82,6 +88,7 @@ pub(crate) const FAULTS: [Fault; 20] = [
         serving: true,
         put: Put::Linked,
         seed: another_hive_first,
+        follow: Some(folder_first_on_the_path),
     },
     Fault {
         name: "an old binary is left beside the installed one",
@@ -92,6 +99,7 @@ pub(crate) const FAULTS: [Fault; 20] = [
         serving: true,
         put: Put::Linked,
         seed: old_binary_beside,
+        follow: Some(set_up_again),
     },
     Fault {
         name: "the binary bears the mark of a download",
@@ -102,6 +110,7 @@ pub(crate) const FAULTS: [Fault; 20] = [
         serving: true,
         put: Put::Copied,
         seed: download_mark,
+        follow: Some(mark_taken_off),
     },
     Fault {
         name: "others may write the home",
@@ -112,6 +121,7 @@ pub(crate) const FAULTS: [Fault; 20] = [
         serving: true,
         put: Put::Linked,
         seed: others_may_write,
+        follow: Some(home_of_the_user_alone),
     },
     Fault {
         name: "the home lies in a synced folder",
@@ -122,6 +132,7 @@ pub(crate) const FAULTS: [Fault; 20] = [
         serving: true,
         put: Put::Linked,
         seed: synced,
+        follow: None,
     },
     Fault {
         name: "a newer hive wrote the database",
@@ -132,6 +143,7 @@ pub(crate) const FAULTS: [Fault; 20] = [
         serving: true,
         put: Put::Linked,
         seed: newer_database,
+        follow: None,
     },
     Fault {
         name: "a page of the database is damaged",
@@ -142,6 +154,7 @@ pub(crate) const FAULTS: [Fault; 20] = [
         serving: true,
         put: Put::Linked,
         seed: damaged_page,
+        follow: None,
     },
     Fault {
         name: "the folder of the bodies does not list",
@@ -152,6 +165,7 @@ pub(crate) const FAULTS: [Fault; 20] = [
         serving: true,
         put: Put::Linked,
         seed: bodies_do_not_list,
+        follow: Some(bodies_a_folder_again),
     },
     Fault {
         name: "an entry of the bodies does not read",
@@ -162,6 +176,7 @@ pub(crate) const FAULTS: [Fault; 20] = [
         serving: true,
         put: Put::Linked,
         seed: entry_does_not_read,
+        follow: Some(entry_given_back),
     },
     Fault {
         name: "no daemon runs",
@@ -172,6 +187,7 @@ pub(crate) const FAULTS: [Fault; 20] = [
         serving: false,
         put: Put::Linked,
         seed: nothing,
+        follow: Some(Clean::start),
     },
     Fault {
         name: "the api file names a port that nobody answers",
@@ -182,6 +198,7 @@ pub(crate) const FAULTS: [Fault; 20] = [
         serving: false,
         put: Put::Linked,
         seed: stale_port,
+        follow: Some(Clean::start),
     },
     Fault {
         name: "another program holds the port without the proof",
@@ -192,16 +209,18 @@ pub(crate) const FAULTS: [Fault; 20] = [
         serving: false,
         put: Put::Linked,
         seed: pretender,
+        follow: Some(port_free_and_started),
     },
     Fault {
         name: "the harness is of a version that was not tested",
         check: Id::Harness,
         state: warn,
         says: "0.0.1",
-        advice: "use a tested version of Claude Code",
+        advice: "nothing is to be done",
         serving: true,
         put: Put::Linked,
         seed: untested_version,
+        follow: None,
     },
     Fault {
         name: "a point of the hooks is missing",
@@ -212,16 +231,18 @@ pub(crate) const FAULTS: [Fault; 20] = [
         serving: true,
         put: Put::Linked,
         seed: point_missing,
+        follow: Some(set_up_again),
     },
     Fault {
         name: "the hooks name another program",
         check: Id::Hooks,
         state: fail,
         says: "another program",
-        advice: "run hive setup again, which names the installed program",
+        advice: "again, which names the installed program",
         serving: true,
         put: Put::Linked,
         seed: hooks_of_another_program,
+        follow: Some(set_up_again),
     },
     Fault {
         name: "the project's settings turn every hook off",
@@ -232,6 +253,7 @@ pub(crate) const FAULTS: [Fault; 20] = [
         serving: true,
         put: Put::Linked,
         seed: project_turns_hooks_off,
+        follow: Some(project_lets_hooks_run),
     },
     Fault {
         name: "the clock is behind the build",
@@ -242,6 +264,7 @@ pub(crate) const FAULTS: [Fault; 20] = [
         serving: true,
         put: Put::Linked,
         seed: clock_behind,
+        follow: Some(clock_right),
     },
     Fault {
         name: "a proxy takes the loopback address",
@@ -252,6 +275,7 @@ pub(crate) const FAULTS: [Fault; 20] = [
         serving: true,
         put: Put::Linked,
         seed: proxy_without_exceptions,
+        follow: Some(loopback_spared),
     },
     Fault {
         name: "the file of trusted certificates is missing",
@@ -262,6 +286,7 @@ pub(crate) const FAULTS: [Fault; 20] = [
         serving: true,
         put: Put::Linked,
         seed: trust_file_missing,
+        follow: Some(trust_file_there),
     },
 ];
 
@@ -441,8 +466,123 @@ fn untested_version(clean: &mut Clean) {
         .expect("a version that was not tested");
 }
 
+/// `hive setup` of the installed program, for the profile of the test.
+fn set_up_again(clean: &mut Clean) {
+    let (program, profile) = (clean.program.clone(), clean.profile.clone());
+    clean.setup(&program, &[], Some(&profile));
+}
+
+/// `hive setup` of a download, for the profile of the test.
+fn set_up_from_the_download(clean: &mut Clean) {
+    let profile = clean.profile.clone();
+    clean.setup(&hive(), &[], Some(&profile));
+}
+
+fn folder_first_on_the_path(clean: &mut Clean) {
+    let path = clean.machine.vars.get("PATH").cloned().expect("a path");
+    let mut folders = vec![clean.program.parent().expect("a folder").to_owned()];
+    folders.extend(std::env::split_paths(&path));
+    clean
+        .machine
+        .set("PATH", std::env::join_paths(folders).expect("a path"));
+}
+
+fn mark_taken_off(clean: &mut Clean) {
+    match System::here() {
+        System::Windows => {
+            let stream = format!("{}:Zone.Identifier", clean.program.display());
+            fs::remove_file(stream).expect("the mark is taken off");
+        }
+        System::MacOs => {
+            let status = std::process::Command::new("/usr/bin/xattr")
+                .args(["-d", "com.apple.quarantine"])
+                .arg(&clean.program)
+                .status()
+                .expect("xattr runs");
+            assert!(status.success(), "xattr takes the mark off");
+        }
+        System::Linux => {}
+    }
+}
+
+fn home_of_the_user_alone(clean: &mut Clean) {
+    let home = clean.home();
+    #[cfg(unix)]
+    let status = std::process::Command::new("chmod")
+        .arg("go-w")
+        .arg(&home)
+        .status()
+        .expect("chmod runs");
+    #[cfg(windows)]
+    let status = std::process::Command::new("icacls")
+        .arg(&home)
+        .args(["/remove", "*S-1-1-0"])
+        .stdout(std::process::Stdio::null())
+        .status()
+        .expect("icacls runs");
+    assert!(status.success(), "the home is its user's alone");
+}
+
+fn bodies_a_folder_again(clean: &mut Clean) {
+    let folder = clean.home().join(hive_store::blobs::FOLDER);
+    fs::remove_file(&folder).expect("the file goes");
+    fs::create_dir(&folder).expect("the folder of the bodies");
+}
+
+fn entry_given_back(clean: &mut Clean) {
+    #[cfg(windows)]
+    clean.held.clear();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let entry = clean
+            .home()
+            .join(hive_store::blobs::FOLDER)
+            .join("sha256")
+            .join("ab")
+            .join("c".repeat(62));
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o600))
+            .expect("the mode of the entry");
+    }
+}
+
+fn port_free_and_started(clean: &mut Clean) {
+    clean.pretender = None;
+    clean.start();
+}
+
+fn project_lets_hooks_run(clean: &mut Clean) {
+    let file = clean.machine.here.join(".claude").join("settings.json");
+    fs::write(file, "{}").expect("the project's settings");
+}
+
+fn clock_right(clean: &mut Clean) {
+    clean.machine.clock = SimulatedClock::new(Timestamp::from_unix_millis(NOW).expect("a time"));
+}
+
+fn loopback_spared(clean: &mut Clean) {
+    for name in ["NO_PROXY", "no_proxy"] {
+        clean.machine.set(name, "localhost,127.0.0.1");
+    }
+}
+
+fn trust_file_there(clean: &mut Clean) {
+    let file = clean.folder().join("missing.pem");
+    fs::write(
+        file,
+        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+    )
+    .expect("the certificates");
+}
+
 fn point_missing(clean: &mut Clean) {
-    let mut settings = set_up(&clean.program, &clean.home());
+    // The entries of a real `hive setup claude`, whose record in the home the undo of them reads.
+    let file = clean.profile.join("settings.json");
+    fs::remove_file(&file).expect("the settings of the test go");
+    let (program, profile) = (clean.program.clone(), clean.profile.clone());
+    clean.done(&program, &["setup", "claude"], Some(&profile));
+    let mut settings: serde_json::Value =
+        serde_json::from_slice(&fs::read(&file).expect("the settings")).expect("JSON");
     let hooks = settings["hooks"].as_object_mut().expect("the hooks");
     let first = hooks.keys().next().cloned().expect("a point");
     hooks.remove(&first);
@@ -450,8 +590,18 @@ fn point_missing(clean: &mut Clean) {
 }
 
 fn hooks_of_another_program(clean: &mut Clean) {
-    let other = clean.folder().join("other").join("hive");
-    write_settings(clean, &set_up(&other, &clean.home()));
+    // A setup under a prefix, for this home and this profile: a copy of the program is put in
+    // another folder, and the hooks name it.
+    fs::remove_file(clean.profile.join("settings.json")).expect("the settings of the test go");
+    let (prefix, home) = (clean.folder().join("other"), clean.home());
+    let profile = clean.profile.clone();
+    let words = [
+        "--prefix",
+        prefix.to_str().expect("a path of the test is text"),
+        "--home",
+        home.to_str().expect("a path of the test is text"),
+    ];
+    clean.setup(&hive(), &words, Some(&profile));
 }
 
 fn write_settings(clean: &Clean, settings: &serde_json::Value) {
@@ -523,6 +673,20 @@ fn wrong(fault: &Fault, system: System) -> Vec<String> {
             wrong.push(format!(
                 "{}: {} fails as well: {}",
                 fault.name, other.id, other.says
+            ));
+        }
+    }
+    let Some(follow) = fault.follow.filter(|_| state != State::Skip) else {
+        return wrong;
+    };
+    follow(&mut clean);
+    let after = clean.report();
+    for check in &after.checks {
+        let better = check.id != fault.check || check.state < found.state;
+        if check.state == State::Fail || !better {
+            wrong.push(format!(
+                "{}: with its advice followed, {:?}, {} gives {} and says {:?}",
+                fault.name, found.advice, check.id, check.state, check.says
             ));
         }
     }

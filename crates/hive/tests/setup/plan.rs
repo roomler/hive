@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use hive::setup::harness::Profile;
 use hive::setup::layout::Layout;
 use hive::setup::record::{FileDone, HarnessDone, LogonDone, PathDone, Record};
-use hive::setup::steps::{Found, Options, Outcome, Plan, State, Step, plan};
+use hive::setup::steps::{Found, Options, Outcome, Plan, State, Step, next_of_the_harness, plan};
 use hive_core::place::System;
 use hive_testkit::runner::home::Home;
 
@@ -439,4 +439,23 @@ fn dry_run_prints_the_steps_and_does_nothing() {
         "{outcome:?}"
     );
     assert_eq!(listed(test.folder()), before, "a dry run writes nothing");
+}
+
+#[test]
+fn the_next_step_names_the_profile_and_how_claude_code_makes_it() {
+    let mut found = found(false);
+    let work = full(&["work", "a profile"]);
+    found.profiles = vec![(work.clone(), Profile::NoFolder)];
+    let options = Options {
+        profiles: vec![work.clone()],
+        ..Options::default()
+    };
+    let next = next_of_the_harness(&options, &found).expect("a next step");
+    let work = work.display();
+    for part in [
+        format!("CLAUDE_CONFIG_DIR set to {work}"),
+        format!("hive setup claude --config-dir \"{work}\""),
+    ] {
+        assert!(next.contains(&part), "{part}: {next}");
+    }
 }

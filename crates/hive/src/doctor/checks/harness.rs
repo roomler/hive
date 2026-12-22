@@ -1,10 +1,13 @@
 //! The checks of the harness: `harness` and `hooks`. They read the settings of a profile, and
 //! write nothing.
 //!
-//! - `harness`: `claude` on the path, run with `--version` in a child. Its version, the first word
+//! - `harness`: `claude` on the path, or else where its own installer puts it ([`INSTALLED`]), run
+//!   with `--version` in a child. Its version, the first word
 //!   of its output that starts with a digit, read by `hive_claude::versions::reported`, inside a
 //!   range of `hive_claude::versions::tested` is a `pass`; outside them a `warn` that names the
-//!   tested versions; no `claude` on the path is a `warn`, since the hooks wait for the day it is
+//!   tested versions and says that nothing is to be done, since Hive observes every version alike
+//!   and only a session that it launches needs a tested one; a `claude` that is not on the path is
+//!   a `warn`, and so is no `claude` at all, since the hooks wait for the day it is
 //!   installed; a `claude` that does not answer is a `fail`, and so is one whose answer names no
 //!   version. `skip` where this build names no tested version.
 //! - `hooks`: what turns Hive's hooks off, then each profile. `disableAllHooks` that is `true` in
@@ -12,7 +15,9 @@
 //!   project's `.claude/settings.json` and `.claude/settings.local.json` of the folder that the
 //!   doctor runs in, is a `fail` that names the file, and so is `allowManagedHooksOnly` in the
 //!   managed settings. A project's settings whose `statusLine` takes the place of Hive's are a
-//!   `warn` that names the file. In each profile, every point of
+//!   `warn` that names the file. A profile is no project: in the user's home folder, where a
+//!   terminal starts, the `.claude/settings.json` is the profile's own, and is read as that alone.
+//!   In each profile, every point of
 //!   `hive_claude::hooks::point::HookPoint::READ` (by its name, as `crate::setup::joins::read_points`
 //!   gives them) holds a handler that
 //!   `hive_claude::setup::is_hive_handler` takes as Hive's, naming the installed program and this
@@ -20,8 +25,11 @@
 //!   line is Hive's (`hive_claude::setup::is_hive_status_line`), or another that the person chose
 //!   (`warn`). A managed or project settings file that cannot be opened, read or parsed, or that
 //!   holds more than [`SETTINGS_MOST`] bytes, is a `fail` that names the file and the error, as a
-//!   profile's own is: what it holds may turn the hooks off. `skip` where no profile is to be
-//!   read, and where this build names no point.
+//!   profile's own is: what it holds may turn the hooks off. A profile without one entry of Hive's
+//!   is a `fail` that says `hive setup claude`, since Hive sees no session there. A profile whose
+//!   folder is not there is a `fail` where Claude Code is installed, which makes the folder as it
+//!   first runs, and a `warn` where it is not. `skip` where the person passed `--no-harness` to
+//!   setup, and where this build names no point.
 
 use std::fs;
 use std::io;
@@ -29,17 +37,42 @@ use std::path::{Path, PathBuf};
 
 use hive_claude::setup::HOME_WORD;
 use hive_claude::versions::{reported, tested};
+use hive_core::place::System;
 use serde_json::Value;
 
-use super::{Given, is_the, on_path};
-use crate::doctor::machine::CHILD_MOST;
+use super::{Given, is_the, on_path, runnable};
+use crate::doctor::machine::{CHILD_MOST, Machine};
 use crate::doctor::report::{Check, Findings, Id, State};
+use crate::setup::harness::{
+    CONFIG_VAR, first, named as named_words, parsed, profiles, standing, typed_names,
+};
 // The points of the hooks and the tests of a handler and of a status line are read as setup reads
 // them.
 use crate::setup::joins::{is_hive_handler, is_hive_status_line, read_points};
 
 /// The program of Claude Code on the path.
 pub const CLAUDE: &str = "claude";
+
+/// The folder below the user's into which the installer of Claude Code puts the program, on every
+/// system. On Windows that installer leaves the path as it is, and says to add the folder by hand.
+pub const INSTALLED: [&str; 2] = [".local", "bin"];
+
+/// The program of Claude Code, and whether the path finds it: the first on the path, or else the
+/// one that its installer put below the user's folder.
+pub fn claude(machine: &dyn Machine) -> Option<(PathBuf, bool)> {
+    if let Some(program) = on_path(machine, CLAUDE) {
+        return Some((program, true));
+    }
+    let name = match machine.system() {
+        System::Windows => format!("{CLAUDE}.exe"),
+        System::MacOs | System::Linux => CLAUDE.to_owned(),
+    };
+    let program = INSTALLED
+        .iter()
+        .fold(machine.user()?, |folder, part| folder.join(part))
+        .join(name);
+    runnable(&program).then_some((program, false))
+}
 
 /// The file of the settings of a profile and of a project.
 pub const SETTINGS: &str = "settings.json";
@@ -72,11 +105,14 @@ pub fn harness(given: &Given<'_>, done: &[Check]) -> Check {
             "this build names no version of Claude Code that it was tested against",
         );
     }
-    let Some(program) = on_path(given.machine, CLAUDE) else {
+    let Some((program, found_by_path)) = claude(given.machine) else {
         return Check::warn(
             Id::Harness,
             "Claude Code is not on the path: Hive's hooks wait for the day it is installed",
-            "install Claude Code, and run hive doctor again",
+            format!(
+                "{}; where it is installed, put its folder on the path",
+                first(&[])
+            ),
         );
     };
     let ran = match given
@@ -118,27 +154,77 @@ pub fn harness(given: &Given<'_>, done: &[Check]) -> Check {
             }
         })
         .collect();
-    match version {
-        Some(version) if ranges.iter().any(|range| range.holds(&version)) => Check::pass(
-            Id::Harness,
-            format!("Claude Code {version} is a version that Hive was tested against"),
-        ),
-        Some(version) => Check::warn(
-            Id::Harness,
-            format!(
-                "Claude Code {version} is not a version that Hive was tested against ({}): Hive observes its sessions and steers none",
-                names.join(", ")
-            ),
-            "use a tested version of Claude Code, or a release of Hive that was tested against this one",
-        ),
-        None => Check::fail(
+    let Some(version) = version else {
+        return Check::fail(
             Id::Harness,
             format!(
                 "the version of claude cannot be read: claude --version said {:?}",
                 text.trim().chars().take(120).collect::<String>()
             ),
             "run claude --version, and install Claude Code again where it says no version",
-        ),
+        );
+    };
+    let mut findings = Findings::of(Id::Harness);
+    if ranges.iter().any(|range| range.holds(&version)) {
+        findings.pass(format!(
+            "Claude Code {version} is a version that Hive was tested against"
+        ));
+    } else {
+        findings.warn(
+            format!(
+                "Claude Code {version} is not among the versions that Hive was tested against ({}). Hive observes its sessions as those of every other version, and only a session that Hive launches needs a tested one",
+                names.join(", ")
+            ),
+            "nothing is to be done for the sessions that you start yourself",
+        );
+    }
+    if !found_by_path {
+        let folder = program.parent().unwrap_or(&program).display();
+        findings.warn(
+            format!("its folder {folder} is not on the path, so a terminal does not find claude"),
+            format!("put {folder} on the path, and open a new terminal"),
+        );
+    }
+    findings.check()
+}
+
+/// Whether the folder `.claude` in `here` is a profile of the person: one that the checks read, one
+/// of the record, or the one of the environment, which is the one of the user's folder where no
+/// variable names another. Where one does, the harness reads the one of the user's folder as the
+/// settings of a project. Two spellings of a folder, and a folder reached through a link, are one.
+fn is_profile(given: &Given<'_>, folder: &Path) -> bool {
+    let recorded = given
+        .record
+        .as_ref()
+        .map_or(&[][..], |record| record.profiles());
+    given
+        .profiles
+        .iter()
+        .chain(recorded)
+        .cloned()
+        .chain(usual(given.machine))
+        .any(|profile| is_the(&profile, folder))
+}
+
+/// The profile that the environment names, or the one of the user's folder: the one that
+/// `hive setup claude` sets up without more words. `None` where neither is known.
+pub fn usual(machine: &dyn Machine) -> Option<PathBuf> {
+    let user = machine.user();
+    let named = machine
+        .var(CONFIG_VAR)
+        .is_some_and(|folder| !folder.is_empty());
+    (named || user.is_some())
+        .then(|| profiles(&[], &|name| machine.var(name), &user.unwrap_or_default()))
+        .and_then(|profiles| profiles.into_iter().next())
+}
+
+/// The words after `hive setup` and `hive setup claude` that name `profile`: none where the
+/// commands take it by themselves.
+fn words_of(given: &Given<'_>, profile: &Path) -> String {
+    if usual(given.machine).is_some_and(|usual| is_the(&usual, profile)) {
+        String::new()
+    } else {
+        named_words(profile)
     }
 }
 
@@ -155,7 +241,7 @@ fn settings(file: &Path) -> Option<Result<Value, String>> {
     Some(
         bytes
             .map_err(|error| error.to_string())
-            .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|error| error.to_string())),
+            .and_then(|bytes| parsed(&bytes).map_err(|error| error.to_string())),
     )
 }
 
@@ -167,13 +253,25 @@ fn is_true(settings: &Value, key: &str) -> bool {
 /// The check `hooks`.
 pub fn hooks(given: &Given<'_>, done: &[Check]) -> Check {
     let _ = done;
-    if given.profiles.is_empty() {
-        return Check::skip(
-            Id::Hooks,
-            "setup was asked to set up no harness, and no --config-dir names a profile",
-        );
-    }
     let machine = given.machine;
+    if given.profiles.is_empty() {
+        let not_asked = given
+            .record
+            .as_ref()
+            .is_some_and(|record| record.harness_asked == Some(false));
+        return if not_asked {
+            Check::skip(
+                Id::Hooks,
+                "setup was run with --no-harness, so Hive sees no session of Claude Code: hive setup claude sets a profile up",
+            )
+        } else {
+            Check::warn(
+                Id::Hooks,
+                "the user's folder is not known, so neither is the profile of Claude Code",
+                "set HOME (USERPROFILE on Windows), or name the profile with --config-dir",
+            )
+        };
+    }
     let mut findings = Findings::of(Id::Hooks);
     for file in machine.managed_settings() {
         match settings(&file) {
@@ -197,16 +295,33 @@ pub fn hooks(given: &Given<'_>, done: &[Check]) -> Check {
             ),
         }
     }
+    // The files that are said already to turn every hook off.
+    let mut off = Vec::new();
     if let Ok(here) = machine.here() {
-        for name in [SETTINGS, LOCAL_SETTINGS] {
-            let file = here.join(PROJECT).join(name);
+        let folder = here.join(PROJECT);
+        // The settings of a profile are read below as the profile's. A `settings.local.json` is
+        // no file of a profile: the harness reads one for the sessions of its folder alone.
+        let names = if is_profile(given, &folder) {
+            &[LOCAL_SETTINGS][..]
+        } else {
+            &[SETTINGS, LOCAL_SETTINGS][..]
+        };
+        // Where the variable names another profile, the harness reads the one of the user's folder
+        // here as the settings of a project. It is the user's own all the same: its status line is
+        // no project's, and hooks that it turns off are off.
+        let users = machine
+            .user()
+            .is_some_and(|user| is_the(&user.join(PROJECT), &folder));
+        let whose = if users { "the user's" } else { "the project's" };
+        for name in names {
+            let file = folder.join(name);
             let project = match settings(&file) {
                 None => continue,
                 Some(Ok(project)) => project,
                 Some(Err(error)) => {
                     findings.fail(
                         format!(
-                            "the project's {} cannot be read: {error}. It may turn every hook off",
+                            "{whose} {} cannot be read: {error}. It may turn every hook off",
                             file.display()
                         ),
                         format!("mend the JSON of {}, or take the file out", file.display()),
@@ -215,15 +330,22 @@ pub fn hooks(given: &Given<'_>, done: &[Check]) -> Check {
                 }
             };
             if is_true(&project, "disableAllHooks") {
+                off.push(file.clone());
                 findings.fail(
                     format!(
-                        "the project's {} turns every hook off (disableAllHooks)",
+                        "{whose} {} turns every hook off (disableAllHooks)",
                         file.display()
                     ),
                     format!("take disableAllHooks out of {}", file.display()),
                 );
             }
-            if project.get("statusLine").is_some() {
+            let own = project.get("statusLine").is_some_and(|line| {
+                !line
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_hive_status_line)
+            });
+            if own && !users {
                 findings.warn(
                     format!("the project's {} sets a status line of its own, which takes the place of Hive's in that project", file.display()),
                     format!("take statusLine out of {}, where the project does not need its own", file.display()),
@@ -242,8 +364,18 @@ pub fn hooks(given: &Given<'_>, done: &[Check]) -> Check {
     }
     let program = given.program().ok();
     for profile in &given.profiles {
-        profile_hooks(given, profile, program.as_deref(), &mut findings);
+        profile_hooks(given, profile, program.as_deref(), &off, &mut findings);
     }
+    for profile in &given.beside {
+        let mut beside = Findings::of(Id::Hooks);
+        profile_hooks(given, profile, program.as_deref(), &off, &mut beside);
+        findings.milder(beside);
+    }
+    let looked = given.profiles.len() + given.beside.len();
+    findings.pass(format!(
+        "{looked} {} of Claude Code looked at",
+        if looked == 1 { "profile" } else { "profiles" }
+    ));
     findings.check()
 }
 
@@ -252,30 +384,62 @@ fn profile_hooks(
     given: &Given<'_>,
     profile: &Path,
     program: Option<&Path>,
+    off: &[PathBuf],
     findings: &mut Findings,
 ) {
     let file = profile.join(SETTINGS);
-    let profile_settings = match settings(&file) {
-        None => {
+    let words = words_of(given, profile);
+    if !profile.is_dir() {
+        // `hive setup claude` refuses a folder that is not there: Claude Code makes it.
+        if claude(given.machine).is_some() {
+            let variable = if words.is_empty() {
+                String::new()
+            } else {
+                format!(" with {CONFIG_VAR} set to that folder")
+            };
             findings.fail(
                 format!(
-                    "{} is not there: Hive's hooks are not set in the profile",
-                    file.display()
+                    "Claude Code is installed and has not made its folder {} yet, so Hive's hooks are not set and Hive sees no session",
+                    profile.display()
                 ),
-                "set them with hive setup",
+                format!("run claude once{variable}, which makes the folder, and then run hive setup claude{words}"),
             );
-            return;
+        } else {
+            findings.warn(
+                format!(
+                    "no Claude Code is here yet, neither its program nor its folder {}: Hive sees no session until it is installed and Hive's hooks are set",
+                    profile.display()
+                ),
+                if words.is_empty() {
+                    first(&[])
+                } else {
+                    first(&[profile.to_path_buf()])
+                },
+            );
         }
+        return;
+    }
+    let profile_settings = match settings(&file) {
+        None => Value::Null,
         Some(Err(error)) => {
             findings.fail(
                 format!("{} does not read as JSON: {error}", file.display()),
-                format!("mend {}, and run hive setup", file.display()),
+                format!(
+                    "mend the JSON of {}, and run hive doctor again",
+                    file.display()
+                ),
             );
             return;
         }
         Some(Ok(value)) => value,
     };
-    if is_true(&profile_settings, "disableAllHooks") {
+    // What setup would be refused for comes before each advice to run it.
+    let standing = standing(profile, &given.home, given.machine.user().as_deref());
+    let advised = |setup: String| match &standing {
+        Some(why) => format!("{why}, and then {setup}"),
+        None => setup,
+    };
+    if is_true(&profile_settings, "disableAllHooks") && !off.contains(&file) {
         findings.fail(
             format!("{} turns every hook off (disableAllHooks)", file.display()),
             format!("take disableAllHooks out of {}", file.display()),
@@ -311,6 +475,20 @@ fn profile_hooks(
             }
         }
     }
+    let status_line = profile_settings
+        .get("statusLine")
+        .and_then(|line| line.get("command"))
+        .and_then(Value::as_str);
+    if missing.len() == read_points().count() && !status_line.is_some_and(is_hive_status_line) {
+        findings.fail(
+            format!(
+                "{} holds none of Hive's hooks: Hive sees no session of Claude Code there",
+                file.display()
+            ),
+            format!("set them with hive setup claude{words}"),
+        );
+        return;
+    }
     if !missing.is_empty() {
         findings.fail(
             format!(
@@ -318,7 +496,7 @@ fn profile_hooks(
                 file.display(),
                 missing.join(", ")
             ),
-            "set it with hive setup",
+            advised(format!("set it with hive setup{words}")),
         );
     }
     if !programs.is_empty() {
@@ -332,7 +510,9 @@ fn profile_hooks(
                 file.display(),
                 names.join(", ")
             ),
-            "run hive setup again, which names the installed program",
+            advised(format!(
+                "run hive setup{words} again, which names the installed program"
+            )),
         );
     }
     if !homes.is_empty() {
@@ -352,53 +532,48 @@ fn profile_hooks(
                 given.home.display(),
                 names.join(", ")
             ),
-            "run hive setup again under this home",
+            advised(format!("run hive setup{words} again under this home")),
         );
     }
-    match profile_settings
-        .get("statusLine")
-        .and_then(|line| line.get("command"))
-        .and_then(Value::as_str)
-    {
+    match status_line {
         Some(command) if is_hive_status_line(command) => {}
         Some(_) => findings.warn(
             format!("the status line of {} is not Hive's: Hive does not learn the profile of a session there", file.display()),
-            "run hive setup again, which runs the person's status line inside Hive's",
+            format!("run hive setup{words} again, which runs the person's status line inside Hive's"),
         ),
         None => findings.fail(
             format!("{} has no status line: Hive does not learn the profile of a session there", file.display()),
-            "set it with hive setup",
+            format!("set it with hive setup{words}"),
         ),
     }
     if !findings.failed() {
+        let whole = status_line.is_some_and(is_hive_status_line);
         findings.pass(format!(
-            "{} holds Hive's hooks and status line",
-            file.display()
+            "{} holds Hive's hooks{}",
+            file.display(),
+            if whole { " and status line" } else { "" }
         ));
     }
 }
 
 /// The program and the home that a handler of Hive's names: its `command`, and the word after
-/// `--home` in its `args`, or in its `command` where it has no `args`.
+/// `--home` in its `args`. Without `args` a shell reads the `command`, and both stand in it, in
+/// quotes where the person wrote some.
 fn named(handler: &Value) -> (Option<PathBuf>, Option<PathBuf>) {
     let command = handler.get("command").and_then(Value::as_str);
-    let words: Vec<&str> = match handler.get("args").and_then(Value::as_array) {
-        Some(args) => args.iter().filter_map(Value::as_str).collect(),
-        None => command
-            .map(|command| command.split_whitespace().collect())
-            .unwrap_or_default(),
+    let Some(args) = handler.get("args").and_then(Value::as_array) else {
+        return command
+            .and_then(typed_names)
+            .map_or((command.map(PathBuf::from), None), |(program, home)| {
+                (Some(PathBuf::from(program)), home.map(PathBuf::from))
+            });
     };
+    let words: Vec<&str> = args.iter().filter_map(Value::as_str).collect();
     let home = words
         .windows(2)
         .find(|pair| pair[0] == HOME_WORD)
         .map(|pair| PathBuf::from(pair[1]));
-    let program = match handler.get("args") {
-        Some(_) => command.map(PathBuf::from),
-        None => command
-            .and_then(|command| command.split_whitespace().next())
-            .map(PathBuf::from),
-    };
-    (program, home)
+    (command.map(PathBuf::from), home)
 }
 
 /// Whether the home that a hook names is the home of the doctor: none for the default home, and
@@ -475,10 +650,153 @@ mod tests {
     }
 
     #[test]
-    fn no_profile_skips() {
+    fn only_the_word_of_the_person_skips_the_hooks() {
         let folder = Folder::new("no-profile");
         let machine = Fake::in_folder(&folder.0);
-        assert_eq!(hooks(&machine.given(&folder.0), &[]).state, State::Skip);
+        let mut given = machine.given(&folder.0);
+        let mut record = crate::doctor::testing::record(&folder.0.join("hive"));
+        given.record = Some(record.clone());
+        let asked = hooks(&given, &[]);
+        assert_eq!(asked.state, State::Skip, "{asked:?}");
+        assert!(asked.says.contains("--no-harness"), "{asked:?}");
+        for said in [None, Some(true)] {
+            record.harness_asked = said;
+            given.record = Some(record.clone());
+            let unknown = hooks(&given, &[]);
+            assert_eq!(unknown.state, State::Warn, "{said:?}: {unknown:?}");
+            assert!(!unknown.says.contains("--no-harness"), "{unknown:?}");
+        }
+    }
+
+    /// Writes a program that may be run.
+    fn program_at(file: &Path) {
+        fs::create_dir_all(file.parent().expect("a folder")).expect("its folder");
+        fs::write(file, b"a program").expect("the program");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(file, fs::Permissions::from_mode(0o755)).expect("its mode");
+        }
+    }
+
+    #[test]
+    fn a_claude_that_its_installer_left_off_the_path_is_found_and_said() {
+        let folder = Folder::new("off-the-path");
+        let mut machine = Fake::in_folder(&folder.0);
+        let gone = harness(&machine.given(&folder.0), &[]);
+        assert_eq!(gone.state, State::Warn, "{gone:?}");
+        assert!(
+            gone.advice.as_deref().is_some_and(|advice| advice
+                .contains("install Claude Code, run claude once, and then run hive setup claude")),
+            "{gone:?}"
+        );
+        let name = format!("{CLAUDE}{}", std::env::consts::EXE_SUFFIX);
+        let bin = folder.0.join(".local").join("bin");
+        program_at(&bin.join(&name));
+        let version = format!("{} (Claude Code)", tested()[0].first);
+        machine.children.insert(name, (Some(0), version));
+        let off = harness(&machine.given(&folder.0), &[]);
+        assert_eq!(off.state, State::Warn, "{off:?}");
+        assert!(
+            off.says.contains("is not on the path")
+                && off
+                    .advice
+                    .as_deref()
+                    .is_some_and(|advice| advice.contains(&bin.display().to_string())
+                        && !advice.contains("install Claude Code")),
+            "{off:?}"
+        );
+        machine.set("PATH", &bin);
+        machine.set("PATHEXT", ".exe");
+        let on = harness(&machine.given(&folder.0), &[]);
+        assert_eq!(on.state, State::Pass, "the advice followed: {on:?}");
+    }
+
+    #[test]
+    fn a_profile_is_no_project_and_a_project_is_no_profile() {
+        let folder = Folder::new("home-folder");
+        let program = folder.0.join("hive");
+        let home = folder.0.join("home");
+        fs::write(&program, b"the program").expect("the program");
+        fs::create_dir_all(&home).expect("the home");
+        let (mut machine, profile) = with_profile(&folder.0, &set_up(&program, &home));
+        machine.this = program.clone();
+        // The user's own profile, in the folder where a terminal starts.
+        let own = folder.0.join(PROJECT);
+        fs::create_dir_all(&own).expect("the user's profile");
+        fs::write(own.join(SETTINGS), r#"{"statusLine": {"command": "mine"}}"#).expect("a file");
+        machine.here = folder.0.clone();
+        for profiles in [vec![profile.clone()], vec![profile.clone(), own.clone()]] {
+            let mut given = machine.given(&home);
+            given.record = Some(crate::doctor::testing::record(&program));
+            given.profiles = profiles;
+            let check = hooks(&given, &[]);
+            assert!(!check.says.contains("the project's"), "{check:?}");
+        }
+        // The profile that the environment names, where the terminal stands above it.
+        let other = folder.0.join("elsewhere").join(PROJECT);
+        fs::create_dir_all(&other).expect("a folder");
+        fs::write(
+            other.join(SETTINGS),
+            r#"{"statusLine": {"command": "mine"}}"#,
+        )
+        .expect("a file");
+        machine.here = folder.0.join("elsewhere");
+        let mut given = machine.given(&home);
+        given.record = Some(crate::doctor::testing::record(&program));
+        given.profiles = vec![profile.clone()];
+        let project = hooks(&given, &[]);
+        assert_eq!(
+            project.state,
+            State::Warn,
+            "a project of its own: {project:?}"
+        );
+        machine.set(CONFIG_VAR, &other);
+        // The profile of the user's folder is a project's settings where the variable names another.
+        fs::write(own.join(SETTINGS), r#"{"disableAllHooks": true}"#).expect("a file");
+        machine.here = folder.0.clone();
+        let mut given = machine.given(&home);
+        given.record = Some(crate::doctor::testing::record(&program));
+        given.profiles = vec![profile.clone()];
+        let off = hooks(&given, &[]);
+        assert_eq!(off.state, State::Fail, "{off:?}");
+        assert!(off.says.contains("the user's"), "{off:?}");
+        fs::write(own.join(SETTINGS), r#"{"statusLine": {"command": "mine"}}"#).expect("a file");
+        let line = hooks(&given, &[]);
+        assert_eq!(
+            line.state,
+            State::Pass,
+            "the user's status line is no project's: {line:?}"
+        );
+        machine.here = folder.0.join("elsewhere");
+        let mut given = machine.given(&home);
+        given.record = Some(crate::doctor::testing::record(&program));
+        given.profiles = vec![profile];
+        let named = hooks(&given, &[]);
+        assert_eq!(named.state, State::Pass, "{named:?}");
+        // The settings.local.json there are of the sessions of that folder alone.
+        fs::write(other.join(LOCAL_SETTINGS), r#"{"disableAllHooks": true}"#).expect("a file");
+        let local = hooks(&given, &[]);
+        assert_eq!(local.state, State::Fail, "{local:?}");
+    }
+
+    #[test]
+    fn the_advice_on_a_profile_that_is_not_there_names_it() {
+        let folder = Folder::new("not-there");
+        let program = folder.0.join("hive");
+        let machine = Fake::in_folder(&folder.0);
+        let work = folder.0.join("a profile");
+        let mut given = machine.given(&folder.0.join("home"));
+        given.record = Some(crate::doctor::testing::record(&program));
+        given.profiles = vec![work.clone()];
+        let advice = hooks(&given, &[]).advice.expect("an advice");
+        let work = work.display();
+        for part in [
+            format!("{CONFIG_VAR} set to {work}"),
+            format!("hive setup claude --config-dir \"{work}\""),
+        ] {
+            assert!(advice.contains(&part), "{part}: {advice}");
+        }
     }
 
     #[test]
@@ -561,6 +879,7 @@ mod tests {
         let other = hooks(&given, &[]);
         assert_eq!(other.state, State::Warn, "{other:?}");
         assert!(other.says.contains("is not Hive's"), "{other:?}");
+        assert!(!other.says.contains("hooks and status line"), "{other:?}");
     }
 
     #[test]

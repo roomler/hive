@@ -22,7 +22,9 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use hive::daemon::lock::HomeLock;
 use hive::doctor::checks::{self, Given};
+use hive::doctor::command;
 use hive::doctor::machine::{Installed, Machine, Ran, Real, SystemProxy, run_child};
 use hive::doctor::report::Report;
 use hive::setup::layout::Layout;
@@ -53,7 +55,7 @@ pub(crate) const BUILT_AT: &str = "1893456000";
 /// each takes, on a machine that builds and tests in many processes at once.
 pub(crate) const WITHIN: Duration = Duration::from_secs(120);
 
-/// The most that a test waits for `hive doctor` to end as a child. A run starts the program, and
+/// The most that a test waits for `hive doctor`, or another command, to end as a child. A run starts the program, and
 /// through it the shim of the roundtrip and the fake harness, each a copy new to the system: on a
 /// machine whose processors were all busy with some fifty compilers, a run took from 45 to over
 /// 120 seconds, where it takes a few on a quiet one.
@@ -310,6 +312,28 @@ pub(crate) struct Clean {
     pub(crate) profile: PathBuf,
     /// The time of the build that the checks are given.
     pub(crate) built_at: Option<&'static str>,
+    /// Whether a command of the test may have started a daemon of the home, which the drop stops:
+    /// setup starts one of its own in the place of the daemon that the install began with.
+    started: AtomicBool,
+    /// The folder that the person moved the home to, where they did.
+    moved: Option<PathBuf>,
+}
+
+impl Drop for Clean {
+    /// Ends each daemon that the test or its setup started, and looks that the home has none.
+    fn drop(&mut self) {
+        if !self.started.load(Ordering::SeqCst) {
+            return;
+        }
+        let _ = self.hive(&hive(), &["daemon", "stop"], None);
+        let home = self.home();
+        let runs = HomeLock::probe(&home).unwrap_or(false);
+        assert!(
+            !runs || thread::panicking(),
+            "a daemon of the test still runs in {}",
+            home.display()
+        );
+    }
 }
 
 /// The `hive` of this build.
@@ -448,11 +472,60 @@ impl Clean {
             fake,
             profile,
             built_at: Some(BUILT_AT),
+            started: AtomicBool::new(false),
+            moved: None,
         }
+    }
+
+    /// Starts the daemon of the home as a person does, with `hive daemon start`.
+    pub(crate) fn start(&mut self) {
+        let program = self.program.clone();
+        self.done(&program, &["daemon", "start"], None);
+    }
+
+    /// Stops the daemon that a command of the test started, and moves the home to `folder`.
+    pub(crate) fn move_home(&mut self, folder: &Path) {
+        self.done(&hive(), &["daemon", "stop"], None);
+        self.started.store(false, Ordering::SeqCst);
+        copied(&self.home(), folder);
+        self.moved = Some(folder.to_owned());
+    }
+
+    /// `hive setup` of `program` with `words`, which leaves the path and the start at logon of the
+    /// person alone, for the profile that the test names or for the one of the user's folder of
+    /// the test. Gives what it said.
+    pub(crate) fn setup(
+        &mut self,
+        program: &Path,
+        words: &[&str],
+        profile: Option<&Path>,
+    ) -> String {
+        let mut all = vec!["setup", "--no-path", "--no-logon"];
+        all.extend(words);
+        self.done(program, &all, profile)
+    }
+
+    /// A command of Hive that must end with 0, and what it said.
+    pub(crate) fn done(&self, program: &Path, words: &[&str], profile: Option<&Path>) -> String {
+        let (code, output, errors) = self.hive(program, words, profile);
+        assert_eq!(code, Some(0), "hive {words:?}: {output}\n{errors}");
+        output
+    }
+
+    /// The report of `hive doctor` without a word, in this process: the profiles are those that
+    /// the record of the home or the environment of the machine names.
+    pub(crate) fn as_typed(&self) -> Report {
+        checks::run(
+            &command::given(&self.machine, &self.home(), &command::Asked::default()),
+            &[],
+        )
     }
 
     /// The home.
     pub(crate) fn home(&self) -> PathBuf {
+        if let Some(moved) = &self.moved {
+            return moved.clone();
+        }
         match (&self.daemon, &self.alone) {
             (Some(daemon), _) => daemon.home().to_owned(),
             (None, Some(alone)) => alone.folder().to_owned(),
@@ -471,7 +544,9 @@ impl Clean {
             machine: &self.machine,
             home: self.home(),
             record: None,
+            record_unread: None,
             profiles: vec![self.profile.clone()],
+            beside: Vec::new(),
             hive: env!("CARGO_PKG_VERSION"),
             built_at: self.built_at,
         }
@@ -485,8 +560,25 @@ impl Clean {
     /// `hive doctor` with these words, run as the installed program in a child with the
     /// environment of the install: its exit code, its output and its errors.
     pub(crate) fn command(&self, words: &[&str]) -> (Option<i32>, String, String) {
-        let mut command = Command::new(&self.program);
-        command.arg("doctor").args(words);
+        let mut all = vec!["doctor"];
+        all.extend(words);
+        self.hive(&self.program, &all, Some(&self.profile))
+    }
+
+    /// `program` with these words, run in a child with the environment of the install, where
+    /// `profile` is the profile that `CLAUDE_CONFIG_DIR` names, or none: its exit code, its output
+    /// and its errors.
+    pub(crate) fn hive(
+        &self,
+        program: &Path,
+        words: &[&str],
+        profile: Option<&Path>,
+    ) -> (Option<i32>, String, String) {
+        if words.first() == Some(&"setup") || words == ["daemon", "start"] {
+            self.started.store(true, Ordering::SeqCst);
+        }
+        let mut command = Command::new(program);
+        command.args(words);
         for name in NOT_INHERITED {
             command.env_remove(name);
         }
@@ -496,8 +588,11 @@ impl Clean {
         command
             .env("HIVE_HOME", self.home())
             .env("HOME", &self.machine.user)
-            .env("USERPROFILE", &self.machine.user)
-            .env("CLAUDE_CONFIG_DIR", &self.profile)
+            .env("USERPROFILE", &self.machine.user);
+        if let Some(profile) = profile {
+            command.env("CLAUDE_CONFIG_DIR", profile);
+        }
+        command
             .current_dir(&self.machine.here)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -508,8 +603,8 @@ impl Clean {
         });
         let output = came
             .recv_timeout(DOCTOR_WITHIN)
-            .expect("hive doctor ends within the wait")
-            .expect("hive doctor starts");
+            .expect("hive ends within the wait")
+            .expect("hive starts");
         (
             output.status.code(),
             String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -527,6 +622,20 @@ impl Clean {
             folder.join("project"),
             self.home(),
         ]
+    }
+}
+
+/// Copies the folder `from` with all that it holds to `to`.
+fn copied(from: &Path, to: &Path) {
+    fs::create_dir_all(to).expect("the folder is made");
+    for entry in fs::read_dir(from).expect("the folder lists") {
+        let entry = entry.expect("an entry").path();
+        let target = to.join(entry.file_name().expect("a name"));
+        if entry.is_dir() {
+            copied(&entry, &target);
+        } else {
+            fs::copy(&entry, &target).expect("the file is copied");
+        }
     }
 }
 

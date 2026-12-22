@@ -19,8 +19,9 @@
 //! | no folder of the profile | nothing, and setup says so |
 //!
 //! `setup claude` refuses a folder that is not there, and setup makes none: a folder of Claude
-//! Code's is Claude Code's to make. A person who installs Claude Code after Hive runs `hive setup`
-//! again, and `hive doctor` says so until they do. The harness's own program is not needed.
+//! Code's is Claude Code's to make. A person who installs Claude Code after Hive runs `hive setup
+//! claude` then, as the end of setup says, and `hive doctor` says so until they do. The harness's
+//! own program is not needed.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -31,7 +32,10 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use super::binary::same_file;
-use super::joins::{is_hive_handler, is_hive_status_line, read_points};
+use super::joins::{
+    OsFiles, home_node, is_hive_handler, is_hive_status_line, profile_key, read_kept, read_points,
+    record_folder,
+};
 
 /// The words of block B12's command, after the program.
 pub const WORDS: [&str; 2] = ["setup", "claude"];
@@ -83,6 +87,16 @@ pub fn profiles(
     vec![folder]
 }
 
+/// The JSON of a settings file, which may begin with a byte order mark: Claude Code and block B12's
+/// setup read one that does. A blank file holds no settings.
+pub fn parsed(bytes: &[u8]) -> serde_json::Result<Value> {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Value::Object(serde_json::Map::new()));
+    }
+    serde_json::from_slice(bytes)
+}
+
 /// Reads what the settings of a profile hold of Hive, for the installed program and the home that
 /// the entries name: `None` for the default home, which the entries do not name.
 pub fn read(profile: &Path, program: &Path, home: Option<&Path>) -> Profile {
@@ -97,7 +111,7 @@ pub fn read(profile: &Path, program: &Path, home: Option<&Path>) -> Profile {
             return Profile::Unreadable(format!("{} does not read: {error}", file.display()));
         }
     };
-    let settings: Value = match serde_json::from_slice(&bytes) {
+    let settings: Value = match parsed(&bytes) {
         Ok(settings) => settings,
         Err(error) => {
             return Profile::Unreadable(format!("{} is no JSON: {error}", file.display()));
@@ -153,11 +167,14 @@ pub fn read(profile: &Path, program: &Path, home: Option<&Path>) -> Profile {
     }
 }
 
-/// The binary and the home that a hook of the form with no shell names: `None` for another form.
+/// The binary and the home that a hook names, in the form with no shell or in the one with a shell:
+/// `None` for another form.
 fn hook_names(handler: &Value) -> Option<(String, Option<String>)> {
     let command = handler.get("command")?.as_str()?;
-    let args: Vec<&str> = handler
-        .get("args")?
+    let Some(args) = handler.get("args") else {
+        return typed_names(command);
+    };
+    let args: Vec<&str> = args
         .as_array()?
         .iter()
         .map(Value::as_str)
@@ -168,6 +185,14 @@ fn hook_names(handler: &Value) -> Option<(String, Option<String>)> {
         _ => return None,
     };
     Some((command.to_owned(), home))
+}
+
+/// The binary and the home that a hook in the form with a shell names, whose last words are Hive's,
+/// without the quotes that a person writes: `None` for another form.
+pub fn typed_names(command: &str) -> Option<(String, Option<String>)> {
+    let (binary, rest) = command.rsplit_once(&format!(" {}", HOOK_ARGS.join(" ")))?;
+    let home = rest.trim().strip_prefix(HOME_WORD).map(unquoted);
+    Some((unquoted(binary), home))
 }
 
 /// The binary and the home that Hive's status line names, unquoted as the shell of the harness
@@ -183,11 +208,17 @@ fn status_names(command: &str) -> (String, Option<String>) {
     (unquoted(binary), home)
 }
 
-/// A word of a status line without its quotes: `'...'` with `'\''` in it for a POSIX shell, or
+/// A word of a command without its quotes: `"..."`, `'...'` with `'\''` in it for a POSIX shell, or
 /// `& '...'` and `'...'` with `''` in it for PowerShell.
 fn unquoted(word: &str) -> String {
     let word = word.trim();
     let word = word.strip_prefix("& ").unwrap_or(word);
+    let double = word
+        .strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'));
+    if let Some(inner) = double {
+        return inner.to_owned();
+    }
     match word
         .strip_prefix('\'')
         .and_then(|inner| inner.strip_suffix('\''))
@@ -200,12 +231,18 @@ fn unquoted(word: &str) -> String {
 /// Whether the text of an entry names the program: as it is, or with the forward slashes that the
 /// status line writes on Windows, or as one file.
 fn names(text: &str, program: &Path) -> bool {
-    let named = if cfg!(windows) {
+    let named = path_of(text);
+    named == program || same_file(&named, program)
+}
+
+/// The path that a word of an entry names, in the spelling of the system: the status line writes
+/// forward slashes on Windows.
+fn path_of(text: &str) -> PathBuf {
+    if cfg!(windows) {
         PathBuf::from(text.replace('/', "\\"))
     } else {
         PathBuf::from(text)
-    };
-    named == program || same_file(&named, program)
+    }
 }
 
 /// Whether the home that an entry names is the home that it should name.
@@ -215,6 +252,92 @@ fn homes(named: Option<&str>, home: Option<&Path>) -> bool {
         (Some(named), Some(home)) => names(named, home),
         _ => false,
     }
+}
+
+/// Whether two paths name one profile: the same text, or one folder, as another spelling of it or a
+/// link to it does.
+pub fn same_profile(one: &Path, other: &Path) -> bool {
+    one == other || same_file(one, other)
+}
+
+/// The words that name a profile on a line that a person types, as every shell reads them.
+pub fn named(profile: &Path) -> String {
+    format!(" --config-dir \"{}\"", profile.display())
+}
+
+/// What a person does where Claude Code is not there yet, for the profiles that they name, or none
+/// for the one of the environment. Claude Code makes the folder of the profile that its variable
+/// names.
+pub fn first(profiles: &[PathBuf]) -> String {
+    let runs: Vec<String> = profiles
+        .iter()
+        .map(|profile| {
+            format!(
+                "run claude once with {CONFIG_VAR} set to {}",
+                profile.display()
+            )
+        })
+        .collect();
+    let runs = if runs.is_empty() {
+        "run claude once".to_owned()
+    } else {
+        runs.join(", ")
+    };
+    let named: String = profiles.iter().map(|profile| named(profile)).collect();
+    format!("install Claude Code, {runs}, and then run hive setup claude{named}")
+}
+
+/// Whether the home keeps block B12's record of the profile, from which undo puts the person's
+/// status line back. What does not read counts as one: undo itself says what is wrong with it.
+pub fn keeps(home: &Path, profile: &Path) -> bool {
+    match home_node(home) {
+        Ok(Some(node)) => profile_key(&OsFiles, node, profile).is_some_and(|key| {
+            !matches!(read_kept(&OsFiles, &record_folder(home, &key)), Ok(None))
+        }),
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
+/// Why neither undo nor another setup of the profile comes to its end under `home`, with what the
+/// person does first: its status line is Hive's, and the home keeps no record of what stood there
+/// before, which another home may ([`keeps`]). `None` where nothing stands in the way.
+pub fn standing(profile: &Path, home: &Path, user: Option<&Path>) -> Option<String> {
+    let file = profile.join(SETTINGS);
+    let settings = parsed(&fs::read(&file).ok()?).ok()?;
+    let command = settings
+        .get("statusLine")?
+        .get("command")?
+        .as_str()
+        .filter(|command| is_hive_status_line(command))?;
+    if keeps(home, profile) {
+        return None;
+    }
+    let (_, named_home) = status_names(command);
+    let other = named_home
+        .map(|other| path_of(&other))
+        .or_else(|| user.map(|user| user.join(".hive")))
+        .filter(|other| other != home && !same_file(other, home) && keeps(other, profile));
+    let first = other.map_or_else(
+        || {
+            format!(
+                "first take statusLine out of {}, or write a command of your own there",
+                file.display()
+            )
+        },
+        |other| {
+            format!(
+                "the home {other} keeps it: first run hive setup claude --undo{} with HIVE_HOME set to {other}, which puts it back",
+                named(profile),
+                other = other.display()
+            )
+        },
+    );
+    Some(format!(
+        "the status line of {} is Hive's, and the home {} keeps no record of what stood there before; {first}",
+        file.display(),
+        home.display()
+    ))
 }
 
 /// The words of the child for one profile: `setup claude --config-dir <profile>`, with `--undo`
@@ -373,6 +496,26 @@ mod tests {
         assert!(
             matches!(read(&profile, &program, None), Profile::Unreadable(why) if why.contains("no JSON object"))
         );
+        for bytes in [&b""[..], b"\xEF\xBB\xBF\n", b"\xEF\xBB\xBF{}"] {
+            fs::write(profile.join(SETTINGS), bytes).expect("the settings are written");
+            assert_eq!(read(&profile, &program, None), Profile::Clear, "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn a_hook_in_the_form_with_a_shell_is_read_without_its_quotes() {
+        let named = |home: Option<&str>| Some(("/a b/hive".to_owned(), home.map(str::to_owned)));
+        for (command, names) in [
+            ("\"/a b/hive\" hook claude-code", named(None)),
+            (
+                "& '/a b/hive' hook claude-code --home '/c d'",
+                named(Some("/c d")),
+            ),
+            ("/a b/hive hook claude-code --home /c", named(Some("/c"))),
+            ("/a b/hive statusline", None),
+        ] {
+            assert_eq!(typed_names(command), names, "{command}");
+        }
     }
 
     #[test]
