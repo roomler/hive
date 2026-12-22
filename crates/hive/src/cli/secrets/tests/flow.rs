@@ -20,7 +20,7 @@ use hive_vault::handles::EntryName;
 use hive_vault::scope::{Line, Step, Tree, UseOf};
 use hive_vault::vault::{Add, Vault};
 
-use crate::cli::client::{Answered, Commanded};
+use crate::cli::client::{Answered, Commanded, Unsure};
 use crate::cli::code::Code;
 use crate::cli::secrets::command::{Daemon, World, run, segment};
 use crate::cli::secrets::prompt::Input;
@@ -44,6 +44,12 @@ enum Does {
     Fails,
     /// It answers the list, and no command.
     Silent,
+    /// It answers the list, and of the two sends of a command the second alone, which it refuses,
+    /// `422`.
+    RefusesTheSecond,
+    /// It records each command and ends before it answers. The command is sent again to the daemon
+    /// that is started in its place, which does not know its id any more.
+    Restarts,
     /// It answers the list, and each command `202` with a body that does not read.
     Unread,
     /// It answers the list, and lets another command change the handle of each command before
@@ -272,6 +278,19 @@ impl Daemon for TestDaemon<'_> {
     fn command(&self, target: &str, body: &[u8]) -> io::Result<Commanded> {
         match self.0.does {
             Does::Hub | Does::NotBuilt => {}
+            Does::RefusesTheSecond => {
+                let said = Commanded::Refused(problem(ErrorCode::CommandRefused));
+                return Err(io::Error::other(Unsure { said }));
+            }
+            // The answer of the daemon that ends is lost. The kit gives each command an id of its
+            // own, so the second is one that the daemon in its place never saw.
+            Does::Restarts => {
+                let first = self.0.joined.ask("POST", target, body, true);
+                assert_eq!(
+                    first.status, 202,
+                    "the daemon that ends recorded the command"
+                );
+            }
             Does::Refuses => return Ok(Commanded::Refused(problem(ErrorCode::CommandRefused))),
             Does::Conflicts => {
                 return Ok(Commanded::Conflict(problem(ErrorCode::CommandConflict)));
@@ -305,7 +324,7 @@ impl Daemon for TestDaemon<'_> {
         }
         let answer = self.0.joined.ask("POST", target, body, true);
         let problem = || serde_json::from_slice::<Problem>(&answer.body).expect("a problem");
-        Ok(match answer.status {
+        let commanded = match answer.status {
             202 => Commanded::Accepted(
                 serde_json::from_slice::<Accepted>(&answer.body).expect("an accepted command"),
             ),
@@ -315,7 +334,11 @@ impl Daemon for TestDaemon<'_> {
                 status,
                 body: answer.body.clone(),
             }),
-        })
+        };
+        if self.0.does == Does::Restarts && answer.status != 202 {
+            return Err(io::Error::other(Unsure { said: commanded }));
+        }
+        Ok(commanded)
     }
 }
 
@@ -685,6 +708,88 @@ fn a_removal_that_the_daemon_finds_never_stored_stands_and_says_so() {
     assert!(test.joined.events("secret.removed").is_empty());
     test.joined
         .no_value_anywhere(&[("the output", &output), ("the errors", errors.as_bytes())]);
+}
+
+/// A daemon that recorded a command, ended before it answered and was started again does not know
+/// the command as it is sent the second time. A rotation and a new scope fit the book as they did,
+/// so they are recorded again, and the change stands. A removal is answered `404`, as the log holds
+/// the handle no more: it stands as well, since the log says that the handle is removed.
+#[test]
+fn a_change_recorded_by_a_daemon_that_ended_before_it_answered_stands() {
+    let mut test = Test::new("secrets-restarts", Does::Hub);
+    let mut said = Vec::new();
+    let (code, _, errors) = test.run(&["add", "vault:acme/kept", "--everywhere"], &test.value(0));
+    assert_eq!(code, Code::Done, "{errors}");
+    test.does = Does::Restarts;
+    for (words, kind) in [
+        (&["rotated", "vault:acme/kept"][..], "secret.rotated"),
+        (
+            &[
+                "scope",
+                "vault:acme/kept",
+                "--node",
+                "019af463-8f9b-7001-8203-040506070809",
+            ][..],
+            "secret.scoped",
+        ),
+    ] {
+        let (code, output, errors) = test.run(words, &test.value(1));
+        assert_eq!(code, Code::Done, "{words:?}: {errors}");
+        assert_eq!(test.joined.events(kind).len(), 2, "{words:?}");
+        said.extend_from_slice(&output);
+    }
+    assert_eq!(found(&test, &test.value(1)), [handle("acme/kept")]);
+
+    let (code, output, errors) = test.run(&["remove", "vault:acme/kept"], b"");
+    said.extend_from_slice(&output);
+    assert_eq!(code, Code::Failed, "{errors}");
+    assert!(
+        errors.contains("404")
+            && errors.contains("recorded the removal the first time")
+            && errors.contains("the vault keeps the removal")
+            && !errors.contains("taken back"),
+        "{errors}"
+    );
+    assert_eq!(
+        test.stood(By::Book).records().unwrap(),
+        [],
+        "the vault holds a handle that the log says is removed"
+    );
+    assert!(entries(&test).iter().all(|entry| is_matcher(entry)));
+    assert_eq!(test.joined.events("secret.removed").len(), 1);
+    test.joined
+        .no_value_anywhere(&[("the output", &said), ("the errors", errors.as_bytes())]);
+}
+
+/// A second send that the daemon refuses says nothing of the first: the change is taken back, a
+/// removal as well, and the words say that the daemon answered, and that what it did is not known.
+#[test]
+fn a_command_refused_at_its_second_send_is_said_to_be_not_known() {
+    let mut test = Test::new("secrets-second-refused", Does::Hub);
+    let (code, _, errors) = test.run(&["add", "vault:acme/kept", "--everywhere"], &test.value(0));
+    assert_eq!(code, Code::Done, "{errors}");
+    let before = test.stood(By::Book).records().unwrap();
+    test.does = Does::RefusesTheSecond;
+    for words in [
+        &["add", "vault:acme/new", "--everywhere"][..],
+        &["remove", "vault:acme/kept"],
+    ] {
+        let (code, output, errors) = test.run(words, &test.value(1));
+        assert_eq!(code, Code::Failed, "{words:?}: {errors}");
+        assert!(output.is_empty(), "{words:?}");
+        assert!(
+            errors.contains("whether the daemon did the command is not known")
+                && errors.contains("its log holds an event that the vault does not")
+                && errors.contains("The change was taken back")
+                && !errors.contains("did not answer"),
+            "{words:?}: {errors}"
+        );
+        assert_eq!(
+            test.stood(By::Book).records().unwrap(),
+            before,
+            "{words:?}: the vault is as it was"
+        );
+    }
 }
 
 /// In a home that holds no vault, no command but an add that stands makes one: the list and the

@@ -29,6 +29,9 @@
 //!    read and ends with 1. Where the daemon did not take it, a refusal (`422`), a conflict
 //!    (`409`), any other answer, or no answer, the change is taken back ([`Vault::undo`]), so
 //!    that the book keeps no change that the log does not hold, and the command ends with 1.
+//!    A removal that the daemon answers `404` stands, as its log does not hold the handle as
+//!    stored: it never did, or the daemon recorded the removal, was started again before it
+//!    answered, and knew the command no more as it was sent the second time ([`Unsure`]).
 //!    Where another command changed the handle meanwhile, the undo leaves what that command made,
 //!    and the command says so, and which entry of a value left its store or stays. Where the undo
 //!    did not run, as another command held the vault or the book did not read or write, the
@@ -55,7 +58,7 @@ use super::list;
 use super::prompt::Input;
 use super::value::{self, NoValue};
 use super::words::{self, Asked, USAGE};
-use crate::cli::client::{Answered, Client, Commanded, NothingListens, WAIT};
+use crate::cli::client::{Answered, Client, Commanded, NothingListens, Unsure, WAIT};
 use crate::cli::code::Code;
 use crate::cli::words::Streams;
 use crate::vault::{By, NotOpened, delivered_by, said};
@@ -385,6 +388,12 @@ fn changed(world: &dyn World, asked: Asked, streams: &mut Streams<'_>) -> Result
         {
             return finished(&vault, change, Some(NOT_STORED), streams);
         }
+        // So does a `404` to the second send of a removal whose first had no answer: the daemon may
+        // have recorded it before it was started again, and an undo would put back a record that the
+        // log says is removed.
+        Err(error) if matches!(change, Change::Removed(_)) && no_longer_stored(&error) => {
+            return finished(&vault, change, Some(NO_LONGER_STORED), streams);
+        }
         Ok(answered) => (
             format!(
                 "the daemon did not take the command: {}",
@@ -392,14 +401,23 @@ fn changed(world: &dyn World, asked: Asked, streams: &mut Streams<'_>) -> Result
             ),
             true,
         ),
-        Err(error) => (
-            format!(
-                "the daemon did not answer the command ({}); where it recorded it after all, its \
-                 log holds an event that the vault does not",
-                unanswered(&error).1
-            ),
-            false,
-        ),
+        Err(error) => {
+            let why = if Unsure::of(&error).is_some() {
+                error.to_string()
+            } else {
+                format!(
+                    "the daemon did not answer the command ({})",
+                    unanswered(&error).1
+                )
+            };
+            (
+                format!(
+                    "{why}; where it recorded it after all, its log holds an event that the vault \
+                     does not"
+                ),
+                false,
+            )
+        }
     };
     let log = if answered {
         "the log holds no event of"
@@ -451,6 +469,18 @@ fn unmade(vault: Vault, made: bool) -> Option<String> {
 /// What a removal that the daemon answered `404` says.
 const NOT_STORED: &str = "the daemon answered 404: its log holds no record of the handle as \
                           stored, so it records no removal; the vault keeps the removal";
+
+/// What a removal says that the daemon answered `404` as it was sent the second time.
+const NO_LONGER_STORED: &str = "the command had no answer, and as it was sent again the daemon \
+                                answered 404: its log does not hold the handle as stored, since \
+                                it recorded the removal the first time or never held the handle; \
+                                the vault keeps the removal";
+
+/// Whether `error` says that the daemon answered the second send of a command `404`.
+fn no_longer_stored(error: &io::Error) -> bool {
+    Unsure::of(error)
+        .is_some_and(|unsure| matches!(unsure.said, Commanded::Other(Answered { status: 404, .. })))
+}
 
 /// What a change whose command the daemon took with an answer that did not read says.
 const UNREAD: &str = "the daemon took the command, 202, but its answer did not read as the event \
