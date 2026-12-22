@@ -24,7 +24,9 @@
 //! its volume and its file id of 128 bits (`FileIdInfo`), or the index of 64 bits that
 //! `GetFileInformationByHandle` gives where the file system has no id of 128 bits, and elsewhere
 //! its device and its inode. It is the same through a rename and for every hard link of a file,
-//! and another for a copy. The index of 64 bits is taken as it is: the file systems that give no
+//! and another for a copy. Linux gives the inode of a deleted file or folder to a new one, often at
+//! once, so there the identity holds the time of its birth as well, which no user can set and which
+//! nothing changes later, where the file system tells it: ext4, XFS, Btrfs and tmpfs do. The index of 64 bits is taken as it is: the file systems that give no
 //! id of 128 bits and whose index does not last, FAT and exFAT, keep no rights, and what keeps no
 //! rights any account may write, so the import reads nothing there.
 //!
@@ -42,6 +44,7 @@
 //! modes its owner, its mode and on Linux its access ACL and its file system, and on Windows its
 //! owner and its DACL.
 
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read as _, Seek as _};
@@ -114,6 +117,23 @@ pub struct Identity {
     pub volume: u64,
     /// The file id on Windows, the inode elsewhere.
     pub file: u128,
+    /// On Linux the time of its birth, in nanoseconds since 1970, where the file system tells it,
+    /// since a new file may get the inode of a deleted one. `None` elsewhere, and in an identity
+    /// that a memory of the import kept before it held the time.
+    pub born: Option<u128>,
+}
+
+impl Identity {
+    /// The identity without the time of its birth.
+    pub fn unborn(self) -> Self {
+        Self { born: None, ..self }
+    }
+
+    /// Whether `identities` hold this identity, or hold it without the time of its birth, as a
+    /// memory kept it before it held the time.
+    pub fn among(self, identities: &BTreeSet<Self>) -> bool {
+        identities.contains(&self) || identities.contains(&self.unborn())
+    }
 }
 
 impl Handle {
@@ -447,13 +467,33 @@ mod system {
         }
     }
 
-    /// The device and the inode of what `file` holds.
+    /// The device and the inode of what `file` holds, and on Linux the time of its birth.
     pub(super) fn identity(file: &File) -> io::Result<Identity> {
-        let metadata = file.metadata()?;
-        Ok(Identity {
+        Ok(identified(&file.metadata()?))
+    }
+
+    /// The identity that `metadata` gives.
+    fn identified(metadata: &fs::Metadata) -> Identity {
+        Identity {
             volume: metadata.dev(),
             file: u128::from(metadata.ino()),
-        })
+            born: born(metadata),
+        }
+    }
+
+    /// The time of birth that `metadata` gives, `None` where the file system does not tell it.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn born(metadata: &fs::Metadata) -> Option<u128> {
+        let created = metadata.created().ok()?;
+        let since = created.duration_since(std::time::UNIX_EPOCH).ok()?;
+        Some(since.as_nanos())
+    }
+
+    /// No time of birth: APFS gives no inode again, and the time of birth of a file there is the
+    /// user's to set.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn born(_: &fs::Metadata) -> Option<u128> {
+        None
     }
 
     /// Looks at the entry `name` of the folder that `folder` holds, as itself, by an open of it
@@ -521,10 +561,7 @@ mod system {
             ));
         };
         Ok(Glimpse {
-            identity: Identity {
-                volume: metadata.dev(),
-                file: u128::from(metadata.ino()),
-            },
+            identity: identified(metadata),
             kind,
             own: Some(folders::owned_by(metadata.uid())),
         })
@@ -842,6 +879,7 @@ mod system {
             return Ok(Identity {
                 volume: info.VolumeSerialNumber,
                 file: u128::from_le_bytes(info.FileId.Identifier),
+                born: None,
             });
         }
         let mut index = BY_HANDLE_FILE_INFORMATION::default();
@@ -853,6 +891,7 @@ mod system {
         Ok(Identity {
             volume: u64::from(index.dwVolumeSerialNumber),
             file: u128::from(index.nFileIndexHigh) << 32 | u128::from(index.nFileIndexLow),
+            born: None,
         })
     }
 
@@ -874,6 +913,79 @@ mod system {
                 (text(r"\??\"), &absolute[..])
             };
         Ok(prefix.into_iter().chain(rest.iter().copied()).collect())
+    }
+}
+
+/// Deletes the file at `path` and writes a new file with `bytes` at `to`, on the same file system,
+/// that got its inode and was born at another time. Whether one did: another test may take the
+/// inode first, and not every file system gives one again.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn given_again(path: &Path, to: &Path, bytes: &[u8]) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    /// The files with another inode that are made at most, each kept so that the next gets another.
+    const OTHERS: usize = 64;
+    let deleted = std::fs::metadata(path).unwrap();
+    let mut kept = Vec::new();
+    std::fs::remove_file(path).unwrap();
+    // In the folder of the deleted file, near which ext4 looks for a free inode.
+    let new = path.with_extension("new");
+    let got = loop {
+        std::fs::write(&new, bytes).unwrap();
+        let written = std::fs::metadata(&new).unwrap();
+        if written.ino() != deleted.ino() {
+            if kept.len() == OTHERS {
+                std::fs::remove_file(&new).unwrap();
+                break false;
+            }
+            let other = path.with_extension(format!("other-{}", kept.len()));
+            std::fs::rename(&new, &other).unwrap();
+            kept.push(other);
+        } else if written.created().unwrap() == deleted.created().unwrap() {
+            // Within one tick of the clock of the file system: made again until it moved on.
+            std::fs::remove_file(&new).unwrap();
+        } else {
+            std::fs::rename(&new, to).unwrap();
+            break true;
+        }
+    };
+    for other in kept {
+        std::fs::remove_file(other).unwrap();
+    }
+    got
+}
+
+/// Plays `round` in a home of its own until one says that a new file got the inode of a deleted one
+/// ([`given_again`]). On ext4, which gives an inode again at once, one of the rounds must; another
+/// file system may never do so, and there is then nothing to test.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn in_rounds(name: &str, round: impl Fn(&hive_testkit::runner::home::Home) -> bool) {
+    const ROUNDS: usize = 50;
+    let mut ext4 = false;
+    for _ in 0..ROUNDS {
+        let home = hive_testkit::runner::home::Home::new(name).unwrap();
+        if round(&home) {
+            return;
+        }
+        ext4 = file_system(home.folder()) == libc::EXT4_SUPER_MAGIC;
+    }
+    assert!(!ext4, "no new file got the inode of a deleted one");
+}
+
+/// The magic number of the file system that holds `path`.
+#[cfg(all(test, target_os = "linux"))]
+#[allow(
+    unsafe_code,
+    reason = "the standard library does not name a file system"
+)]
+fn file_system(path: &Path) -> libc::__fsword_t {
+    use std::os::unix::ffi::OsStrExt as _;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    let mut read = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: the path is a text ended by a zero that outlives the call, which writes one `statfs`
+    // into `read`; every bit pattern of zeros is a `statfs`.
+    unsafe {
+        assert_eq!(libc::statfs(path.as_ptr(), read.as_mut_ptr()), 0);
+        read.assume_init().f_type
     }
 }
 
@@ -1217,6 +1329,30 @@ mod tests {
             Handle::listed(&folder).unwrap().identity().unwrap(),
             listed.identity().unwrap()
         );
+    }
+
+    /// A new file that gets the inode of a deleted one has another identity, and it is found among
+    /// identities only by its own, or by one kept without the time of birth.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_file_with_the_inode_of_a_deleted_one_has_another_identity() {
+        in_rounds("import-handle-given-again", |home| {
+            let folder = home.folder().join("projects");
+            fs::create_dir_all(&folder).unwrap();
+            let path = folder.join("a.jsonl");
+            fs::write(&path, b"{}\n").unwrap();
+            let listed = Handle::listed(&folder).unwrap();
+            let deleted = held(&listed, "a.jsonl").identity().unwrap();
+            if !given_again(&path, &path, b"{}\n") {
+                return false;
+            }
+            let new = held(&listed, "a.jsonl").identity().unwrap();
+            assert_eq!(new.unborn(), deleted.unborn(), "the inode is given again");
+            assert_ne!(new, deleted);
+            assert!(!new.among(&BTreeSet::from([deleted])));
+            assert!(new.among(&BTreeSet::from([deleted.unborn()])));
+            true
+        });
     }
 
     /// A handle reads what it opened: a name that is put on another file after the open, and
