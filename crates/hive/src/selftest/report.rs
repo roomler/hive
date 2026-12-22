@@ -19,7 +19,7 @@
 //!
 //! ```json
 //! {"selftest":1,"version":"0.1.0","system":"linux","arch":"x86_64","identity":"user",
-//!  "stand":"stand-in","within_s":240,"took_ms":41210,"outcome":"passed","swept":{...},
+//!  "stand":"b22","within_s":240,"took_ms":41210,"outcome":"passed","swept":{...},
 //!  "checks":[{"check":"setup","outcome":"passed","took_ms":3120,"said":null}, ...],
 //!  "tree":{...},"hooks":{...},"load_p99_ms":null,"load_budget_ms":null,
 //!  "load_floor_p99_ms":null,"restart":{...},
@@ -42,6 +42,13 @@ pub const FORM: u32 = 1;
 
 /// The most characters of what a report says of a child.
 pub const SAID_MOST: usize = 200;
+
+/// The characters of the start of a sentence that a cut keeps. The rest of [`SAID_MOST`] is its end:
+/// a sentence of a child says first what failed, and last why.
+const SAID_START: usize = 80;
+
+/// What stands in a cut sentence for what is left out.
+const LEFT_OUT: &str = "...";
 
 /// The most entries of each list of a report, before one more that counts the rest.
 pub const LIST_MOST: usize = 16;
@@ -238,7 +245,7 @@ pub struct Report {
     pub arch: String,
     /// The kind of user it ran as, or `unknown` where that did not read.
     pub identity: String,
-    /// `stand-in` or `b22` ([`super::steps::Stand`]).
+    /// `b22`, or `stand-in` from a build before the commands of block B22 ([`super::steps::STAND`]).
     pub stand: String,
     /// The bound of the run, in seconds, and what it took, in milliseconds.
     pub within_s: u64,
@@ -281,7 +288,7 @@ impl Report {
                 .identity
                 .map_or("unknown", |identity| identity.name())
                 .to_owned(),
-            stand: STAND.name().to_owned(),
+            stand: STAND.to_owned(),
             within_s: asked.within.as_secs(),
             took_ms: 0,
             outcome: Outcome::Failed,
@@ -528,7 +535,7 @@ fn bound_list(list: &mut Vec<String>) {
     }
 }
 
-/// A sentence cut to its first line and to [`SAID_MOST`] characters, with every character of
+/// A sentence cut to its first line and, in its middle, to [`SAID_MOST`] characters, with every character of
 /// control made a space.
 pub fn cut(text: &str) -> String {
     let line = text
@@ -540,20 +547,23 @@ pub fn cut(text: &str) -> String {
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    if plain.chars().count() <= SAID_MOST {
+    let long = plain.chars().count();
+    if long <= SAID_MOST {
         return plain;
     }
-    let mut kept: String = plain.chars().take(SAID_MOST - 3).collect();
-    kept.push_str("...");
+    let end = SAID_MOST - SAID_START - LEFT_OUT.len();
+    let mut kept: String = plain.chars().take(SAID_START).collect();
+    kept.push_str(LEFT_OUT);
+    kept.extend(plain.chars().skip(long - end));
     kept
 }
 
-/// What a report replaces in what it says of a child: the paths of the prefix and of the user's
-/// home, in each spelling that an output gives them, and the names of the user and of the node, the
-/// domain of a fully qualified name of the node on its own too, and each domain of the user that
-/// Windows keeps, which may name an organisation: `USERDOMAIN`, as `ZORBCORP\quux` does, that of a
-/// roaming profile in `USERDOMAIN_ROAMINGPROFILE`, and the DNS domain in `USERDNSDOMAIN`, as
-/// `corp.zorbcorp.example`.
+/// What a report replaces in what it says of a child: the paths of the prefix, of the selftest's own
+/// program and of the user's home, in each spelling that an output gives them, and the names of the
+/// user and of the node, the domain of a fully qualified name of the node on its own too, and each
+/// domain of the user that Windows keeps, which may name an organisation: `USERDOMAIN`, as
+/// `ZORBCORP\quux` does, that of a roaming profile in `USERDOMAIN_ROAMINGPROFILE`, and the DNS
+/// domain in `USERDNSDOMAIN`, as `corp.zorbcorp.example`.
 ///
 /// The domain is replaced whole as `<domain>`, and so is each of its labels where an output says it
 /// alone, such as the name of an organisation in `node.zorbcorp.example`. A label of
@@ -614,6 +624,7 @@ pub const COMMON_LABELS: &[&str] = &[
     "org",
     "prefix",
     "private",
+    "program",
     "site",
     "test",
     "user",
@@ -683,6 +694,10 @@ impl Plain {
         };
         if let Some(prefix) = prefix {
             spell(&prefix.to_string_lossy(), "<prefix>");
+        }
+        // `hive setup` names the binary that it installs, which may lie outside the home.
+        if env.program.is_absolute() {
+            spell(&env.program.to_string_lossy(), "<program>");
         }
         for home in ["USERPROFILE", "HOME"] {
             if let Some(home) = var(home) {
@@ -831,6 +846,7 @@ mod tests {
                 .map(|(name, value)| ((*name).to_owned(), OsString::from(value)))
                 .collect::<BTreeMap<_, _>>(),
             identity: Some(Identity::User),
+            elevated: false,
             nodes: Vec::new(),
             short_homes: Vec::new(),
         }
@@ -1052,6 +1068,34 @@ mod tests {
                 "{system:?}: the name of the node, its first part and its domain are replaced"
             );
         }
+    }
+
+    #[test]
+    fn a_long_sentence_keeps_its_start_and_its_end() {
+        let text = format!(
+            "hive setup ended with 1: hive setup: stopped: {}: the file holds no JSON",
+            "a/path/".repeat(60)
+        );
+        let kept = cut(&text);
+        assert_eq!(kept.chars().count(), SAID_MOST);
+        assert!(kept.starts_with("hive setup ended with 1: hive setup: stopped: a/path/"));
+        assert!(kept.ends_with("a/path/: the file holds no JSON"), "{kept}");
+        assert_eq!(kept.matches(LEFT_OUT).count(), 1);
+        assert_eq!(cut(&kept), kept, "a sentence that was cut stays as it is");
+        let whole = "\u{e9}".repeat(SAID_MOST);
+        assert_eq!(cut(&whole), whole);
+        assert_eq!(cut(&format!("{whole}\u{e9}")).chars().count(), SAID_MOST);
+    }
+
+    #[test]
+    fn the_path_of_the_program_is_replaced_where_it_lies_outside_the_home() {
+        let mut env = env(&[("HOME", "/home/quux")], System::Linux);
+        let program = std::env::temp_dir().join("zorb deploy").join("hive");
+        env.program = program.clone();
+        assert_eq!(
+            Plain::of(&env, None).said(&format!("write the bytes of {} here", program.display())),
+            "write the bytes of <program> here"
+        );
     }
 
     /// A label of the domain is replaced where an output says it alone, as the name of an

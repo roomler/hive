@@ -15,7 +15,9 @@
 //! or a folder above it, removes each again at its end where it is empty.
 //!
 //! **A prefix** is `run-<id>` under the root, where `<id>` is twelve hexadecimal digits drawn from
-//! the source of randomness, so that two selftests of one user never share one. It holds:
+//! the source of randomness, so that two selftests of one user never share one. It holds these, of
+//! which the selftest makes all but `bin` and `home`: those are made by `hive setup` and removed by its
+//! undo, as on a node that has no Hive yet:
 //!
 //! | Folder | Holds |
 //! |---|---|
@@ -42,7 +44,8 @@
 //!   made its folder and not yet its marker is young.
 //!
 //! The daemon of a leftover is stopped, and its entry at logon removed where its marker names one
-//! or does not read, each by the leftover's own binary in its `bin` (`hive daemon stop` and
+//! or does not read, each by the leftover's own binary in its `bin`, or by this one where that does
+//! not start, as where a policy of the node forbids it (`hive daemon stop` and
 //! `hive daemon uninstall` of block B14, with the leftover's home), which finds the daemon of that
 //! home through its lock and its `daemon.json`, so that no process is ended by an id that the
 //! system may have given again. A marker that does not read may have named an entry, as one cut
@@ -175,13 +178,7 @@ impl Prefix {
         };
         let prefix = Self { folder };
         let made = (|| {
-            for made in [
-                prefix.bin(),
-                prefix.home(),
-                prefix.harness(),
-                prefix.work(),
-                prefix.temp(),
-            ] {
+            for made in [prefix.harness(), prefix.work(), prefix.temp()] {
                 fs::create_dir(prefix.hold(&made)?)?;
             }
             prefix.write_marker(&Marker {
@@ -287,14 +284,25 @@ impl Prefix {
     pub fn remove(self) -> io::Result<()> {
         remove_folder(&self.folder)
     }
+
+    /// Removes the file `file` of the prefix, tried again as [`Prefix::remove`] says.
+    pub(super) fn remove_file(&self, file: &Path) -> io::Result<()> {
+        let file = self.hold(file)?;
+        removed(&|| fs::remove_file(&file))
+    }
 }
 
 /// Removes `folder` with all it holds, as [`Prefix::remove`] says.
 fn remove_folder(folder: &Path) -> io::Result<()> {
+    removed(&|| fs::remove_dir_all(folder))
+}
+
+/// Asks for a removal until it is done, as [`Prefix::remove`] says.
+fn removed(remove: &dyn Fn() -> io::Result<()>) -> io::Result<()> {
     let mut tries = 0;
     loop {
         tries += 1;
-        match fs::remove_dir_all(folder) {
+        match remove() {
             Ok(()) => return Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) if tries >= REMOVE_TRIES => return Err(error),
@@ -428,7 +436,7 @@ fn clear(
         if registered && let Err(why) = take_back_logon(&leftover, env, &children, clock) {
             kept = Some(why);
         }
-        running = ended_with_0(&leftover, env, &children, clock, &["daemon", "stop"]);
+        running = stop_daemon(&leftover, env, &children, clock);
     } else if registered {
         kept = Some("it has no binary to remove it".to_owned());
     }
@@ -446,8 +454,26 @@ fn clear(
     remove_folder(folder).map_err(|error| error.to_string())
 }
 
-/// Asks the binary in `bin` of `prefix` for `words`, with the home of `prefix`, bounded by
-/// [`SWEEP_BOUND`].
+/// Starts a program through `start`: `installed`, and `this` where it is a full path and
+/// `installed` does not start. The error is that of `installed` where neither starts.
+fn by_either<T>(
+    installed: PathBuf,
+    this: &Path,
+    start: &mut dyn FnMut(PathBuf) -> io::Result<T>,
+) -> io::Result<T> {
+    start(installed).or_else(|error| {
+        if this.is_absolute() {
+            start(this.to_path_buf()).map_err(|_| error)
+        } else {
+            Err(error)
+        }
+    })
+}
+
+/// Asks the binary in `bin` of `prefix` for `words`, or this one where that does not start
+/// ([`by_either`]), with the home of `prefix`, bounded by [`SWEEP_BOUND`]. It runs in the folder of the
+/// played session, as each child but the doctor: what a child leaves in the prefix itself would stand
+/// among the files that undo takes back. A leftover that lost that folder is asked in its own.
 fn ask_leftover(
     prefix: &Prefix,
     env: &Env,
@@ -455,14 +481,26 @@ fn ask_leftover(
     clock: &dyn Clock,
     words: &[&str],
 ) -> io::Result<process::Ran> {
-    let child = Child {
-        program: process::in_prefix(prefix, env.system),
-        args: process::words(words),
-        folder: prefix.folder().to_path_buf(),
-        input: Vec::new(),
-        bound: SWEEP_BOUND,
+    let work = prefix.work();
+    let folder = if work.is_dir() {
+        work
+    } else {
+        prefix.folder().to_path_buf()
     };
-    process::run(&child, children, clock)
+    by_either(
+        process::in_prefix(prefix, env.system),
+        &env.program,
+        &mut |program| {
+            let child = Child {
+                program,
+                args: process::words(words),
+                folder: folder.clone(),
+                input: Vec::new(),
+                bound: SWEEP_BOUND,
+            };
+            process::run(&child, children, clock)
+        },
+    )
 }
 
 /// `hive daemon uninstall` of block B14 by the binary of `prefix`, with its home, bounded by
@@ -479,6 +517,21 @@ pub fn take_back_logon(
     clock: &dyn Clock,
 ) -> Result<(), String> {
     ended_with_0(prefix, env, children, clock, &["daemon", "uninstall"])
+}
+
+/// `hive daemon stop` of block B14 with the home of `prefix`, by its binary or by this one, bounded
+/// by [`SWEEP_BOUND`]. It ends with 0 where no daemon runs, too.
+///
+/// # Errors
+///
+/// Why the daemon may still run.
+pub fn stop_daemon(
+    prefix: &Prefix,
+    env: &Env,
+    children: &Children,
+    clock: &dyn Clock,
+) -> Result<(), String> {
+    ended_with_0(prefix, env, children, clock, &["daemon", "stop"])
 }
 
 /// Asks the binary of `prefix` for `words`, as [`ask_leftover`] does: the sentence of why where
@@ -517,6 +570,7 @@ mod tests {
 
     use super::super::check::Check;
     use super::super::identity::Identity;
+    use super::super::process::tests::{LEAVES, env_with, leaves_a_file, prefix};
     use super::*;
 
     fn at(millis: i64) -> Timestamp {
@@ -532,6 +586,7 @@ mod tests {
                 .map(|(name, value)| ((*name).to_owned(), OsString::from(value)))
                 .collect::<BTreeMap<_, _>>(),
             identity: Some(Identity::User),
+            elevated: false,
             nodes: Vec::new(),
             short_homes: Vec::new(),
         }
@@ -660,8 +715,11 @@ mod tests {
         );
         prefix.mark_logon(None).expect("the entry is taken out");
         assert_eq!(prefix.marker().expect("the marker reads").logon, None);
-        for made in ["bin", "home", "harness", "work", "temp"] {
+        for made in ["harness", "work", "temp"] {
             assert!(folder.join(made).is_dir(), "the prefix holds {made}");
+        }
+        for setups in [prefix.bin(), prefix.home()] {
+            assert!(!setups.exists(), "{} is setup's to make", setups.display());
         }
         prefix.remove().expect("the prefix is removed");
         assert!(!folder.exists(), "the prefix is gone");
@@ -838,6 +896,46 @@ mod tests {
     /// followed and never swept: the folder and the link stay. On Windows the link is a junction,
     /// which a user may make without the right to make a symbolic link.
     #[test]
+    fn this_binary_is_started_only_where_the_installed_one_does_not_start() {
+        let installed = PathBuf::from("installed");
+        let this = std::env::temp_dir().join("this");
+        let refuse = |name: &str| io::Error::new(io::ErrorKind::PermissionDenied, name.to_owned());
+        let asked = |this: &Path, starts: &[&Path]| {
+            let mut asked = Vec::new();
+            let ran = by_either(installed.clone(), this, &mut |program| {
+                asked.push(program.clone());
+                if starts.contains(&program.as_path()) {
+                    Ok(program)
+                } else {
+                    Err(refuse(&program.display().to_string()))
+                }
+            });
+            (ran.map_err(|error| error.to_string()), asked)
+        };
+        assert_eq!(
+            asked(&this, &[&installed, &this]),
+            (Ok(installed.clone()), vec![installed.clone()])
+        );
+        assert_eq!(
+            asked(&this, &[&this]),
+            (Ok(this.clone()), vec![installed.clone(), this.clone()])
+        );
+        assert_eq!(
+            asked(&this, &[]),
+            (
+                Err("installed".to_owned()),
+                vec![installed.clone(), this.clone()]
+            ),
+            "what is said is why the installed one did not start"
+        );
+        assert_eq!(
+            asked(Path::new("hive"), &[Path::new("hive")]),
+            (Err("installed".to_owned()), vec![installed.clone()]),
+            "a name alone is never looked for on the path"
+        );
+    }
+
+    #[test]
     fn a_link_is_never_swept() {
         let home = Home::new("selftest-link").expect("a folder of the test");
         let root = home.folder().join(ROOT_NAME);
@@ -884,6 +982,29 @@ mod tests {
             "the folder that the link names is whole"
         );
         assert!(fs::symlink_metadata(&link).is_ok(), "the link itself stays");
+    }
+
+    /// What a child leaves in its folder at the stop lies in the folder of the played session, and in
+    /// the prefix itself only where a leftover lost that folder: it is still asked there, since a child
+    /// does not start in a folder that is not there.
+    #[test]
+    fn a_leftover_is_asked_in_the_folder_of_the_session_and_without_it_in_its_own() {
+        let (home, prefix) = prefix("selftest-asked-in");
+        let mut env = env_with(&[]);
+        env.program = leaves_a_file(home.folder());
+        let children = Children::of(&env, &prefix);
+        let clock = SimulatedClock::new(at(0));
+        let left = format!("{LEAVES}daemon-stop");
+        let there = || {
+            [prefix.work(), prefix.folder().to_path_buf()]
+                .map(|folder| folder.join(&left).is_file())
+        };
+        assert_eq!(stop_daemon(&prefix, &env, &children, &clock), Ok(()));
+        assert_eq!(there(), [true, false]);
+        fs::remove_dir_all(prefix.work()).expect("the folder of the session is removed");
+        assert_eq!(stop_daemon(&prefix, &env, &children, &clock), Ok(()));
+        assert_eq!(there(), [false, true]);
+        prefix.remove().expect("the prefix is removed");
     }
 
     /// A leftover with its own binary: the sweep asks that binary to remove the entry at logon

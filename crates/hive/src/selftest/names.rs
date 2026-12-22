@@ -243,6 +243,7 @@ mod tests {
             nodes: nodes(&vars, asked),
             vars,
             identity: None,
+            elevated: false,
             short_homes: Vec::new(),
         };
         assert_eq!(

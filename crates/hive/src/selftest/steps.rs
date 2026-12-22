@@ -1,22 +1,46 @@
 //! The body of each check: the command lines of this binary that it runs, and what it holds of
 //! their answers.
 //!
-//! **Before block B22 is joined** the selftest will stand in for `hive setup` and `hive doctor`,
-//! which B22 builds, with what the main branch has:
+//! `setup`, `doctor` and `undo` run the commands of block B22 as a person runs them:
 //!
-//! | Check | Until the join | After the join |
+//! | Check | Runs | Holds |
 //! |---|---|---|
-//! | `setup` | copy this binary to `bin` of the prefix; `bin/hive setup claude --config-dir <harness>` (B12) with `HIVE_HOME` of the prefix; `bin/hive daemon start` (B14) | `hive setup --prefix <bin> --home <home> --config-dir <harness> --no-path --no-logon --json`, then `bin/hive daemon start` |
-//! | `doctor` | not run, with the reason `waits for B22` | `bin/hive doctor --config-dir <harness> --json` with `HIVE_HOME` of the prefix: no check fails but one whose id starts with `harness.` |
-//! | `undo` | `bin/hive setup claude --undo --config-dir <harness>`, `bin/hive daemon stop` | `bin/hive setup --undo ... --json`, `bin/hive daemon stop` |
+//! | `setup` | this binary, `setup --prefix <prefix> --home <home> --config-dir <harness> --no-path --no-logon --json`, which puts itself into `bin` of the prefix, starts the daemon of the home and runs `hive setup claude` | it ends with 0, and its outcome says that the binary, the daemon and the profile are done ([`SETUP_STEPS`]) |
+//! | `doctor` | `bin/hive doctor --config-dir <harness> --json`, with `bin` first on its path and `--only` for each of its checks but [`NOT_ASKED`] | the report holds each check asked and no other, and none fails |
+//! | `undo` | `bin/hive setup` with the words of setup and `--undo --remove-home` | the files of the prefix are those that it held before setup ([`watch::of_prefix`]) |
 //!
-//! The join will change the bodies of [`setup`], [`doctor`] and [`undo`] and nothing else, in a
-//! commit of B25's after B22 has landed. [`Stand`] says which a build has, and the report names it.
+//! **The path of the doctor.** The doctor fails where another `hive` comes first on the path, as
+//! on a node whose person uses Hive. The selftest leaves the person's path alone (`--no-path`), so
+//! it gives the doctor the path that setup would have made: `bin` of the prefix, then the person's
+//! own.
 //!
-//! `session`, `hooks`, `load`, `restart` and `logon` need only blocks B12, B14 and B15 as merged.
+//! **The harness of the person is never started.** One check of the doctor, [`NOT_ASKED`], starts the
+//! `claude` of the path for its version, so the selftest leaves that one out and asks every other by
+//! its name, from the doctor's own list: a check that a later build adds is asked too. The other
+//! checks of the harness are about Hive: `hooks` reads the profile that setup wrote and what the node
+//! forbids, and `roundtrip` starts Hive's own hook against the daemon of the prefix. Neither asks for
+//! `claude`, so a failure of either is a failure here.
 //!
-//! Every child that a check starts is this binary in `bin` of the prefix, with the variables of
-//! [`Children`], in the folder `work` of the prefix, bounded by the time left of the check. A child
+//! **The folder of the doctor** is the top of the disk that holds the prefix. The doctor gives a tool
+//! of the system ten seconds and goes on without it, as `schtasks` on a machine under load, and a
+//! tool that runs on in a folder of the prefix keeps Windows from removing it.
+//!
+//! **What undo runs with.** Undo removes the installed binary, so `undo` first takes back an entry
+//! at logon that the marker still names, and leaves the binary where that fails: it alone removes
+//! the entry later ([`super::prefix`]). Where setup stopped before the binary was in place, this
+//! binary undoes it, and so it does where the installed one does not start, as where a policy of the
+//! node forbids it ([`undo_by_this`]). On Windows a copy of the installed binary removes it a moment after undo has
+//! ended, and is then removed itself, so `undo` lists the files again until they are as before and
+//! the copy is gone, or its time is.
+//!
+//! **A daemon that may still run.** Where undo did not pass, the frame asks `hive daemon stop`
+//! ([`Steps::stop_daemon`]). Where that does not end with 0 the prefix is kept, and the report names
+//! it in `left`.
+//!
+//! Every other child that a check starts is this binary in `bin` of the prefix too. Each but
+//! the doctor runs in the folder `work` of the prefix, each has the variables of [`Children`] and is
+//! bounded by the time left of the
+//! check, and each of undo by at least [`super::prefix::SWEEP_BOUND`]. A child
 //! that does not start, that outlives its bound or that ends with another code than 0 fails its
 //! check, which says the first line that the child wrote.
 //!
@@ -29,16 +53,19 @@
 //! **The start at logon** of the system is touched by `logon` alone, which runs only where it is
 //! named: every child of a check passes [`may_ask`], which refuses `hive daemon install` and
 //! `hive daemon uninstall` to every other check. `setup`, `session`, `hooks`, `restart` and
-//! `undo` start and stop the daemon of the prefix's home and nothing more.
+//! `undo` start and stop the daemon of the prefix's home and nothing more, but that `undo` takes
+//! back an entry that `logon` left.
 
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use hive_api::contract::views::{One, RunPage, RunTree, Uses};
 use hive_core::clock::{Clock, Entropy};
 use hive_core::place::System;
 use hive_core::time::Timestamp;
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use super::check::Check;
@@ -46,8 +73,11 @@ use super::prefix::Prefix;
 use super::process::{self, Child, Children, Ran};
 use super::report::{CheckReport, Hooks, Load, Outcome, Percentiles, Plain, Restart, Tree};
 use super::session::{self, Played, Settings, Shell};
+use super::watch::{self, List};
 use super::{Env, timing};
 use crate::cli::client::Client;
+use crate::doctor::report::{FORMAT as DOCTOR_FORMAT, Id};
+use crate::setup::steps::{FORMAT as SETUP_FORMAT, Outcome as SetupOutcome, State};
 
 /// The pause between two reads of the tree while the daemon folds what the hooks wrote.
 pub const FOLD_PAUSE: Duration = Duration::from_millis(250);
@@ -55,27 +85,18 @@ pub const FOLD_PAUSE: Duration = Duration::from_millis(250);
 /// The most that one request to the API of the prefix's daemon waits.
 pub const ASK_WAIT: Duration = Duration::from_secs(10);
 
-/// Whether this build runs `setup`, `doctor` and `undo` through the commands of block B22.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Stand {
-    /// Through the stand-ins of the module doc.
-    StandIn,
-    /// Through `hive setup` and `hive doctor` of block B22.
-    B22,
-}
+/// What the report says of how `setup`, `doctor` and `undo` ran: through the commands of block B22.
+/// The form of the report only grows, so its key `stand` stays, and a report of a build from before
+/// the commands were there says `stand-in`.
+pub const STAND: &str = "b22";
 
-impl Stand {
-    /// Its name in the report.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Stand::StandIn => "stand-in",
-            Stand::B22 => "b22",
-        }
-    }
-}
+/// The steps of `hive setup` that `setup` holds as done, by their names in its outcome: the binary,
+/// the start of the daemon and the profile of the harness.
+pub const SETUP_STEPS: [&str; 3] = ["place_binary", "logon", "harness"];
 
-/// What this build has.
-pub const STAND: Stand = Stand::StandIn;
+/// The one check of the doctor that the selftest does not ask: it starts the `claude` of the person,
+/// which the selftest never does.
+pub const NOT_ASKED: Id = Id::Harness;
 
 /// The budget of Hive's share of a call of a hook of the form `command` at the 99th percentile, in
 /// milliseconds: its round trip less the start of an empty process (block B12).
@@ -100,9 +121,6 @@ pub const TREE_SETTLE: Duration = Duration::from_secs(5);
 
 /// The words of `hive daemon` that register or remove the start at logon, which only `logon` asks.
 pub const LOGON_WORDS: &[&str] = &["install", "uninstall"];
-
-/// The reason of `doctor` until the join with block B22, which builds `hive doctor`.
-pub const WAITS_FOR_B22: &str = "waits for B22";
 
 /// Whether `check` may ask this binary for `words`: every check but `logon` is refused the words
 /// of [`LOGON_WORDS`], so that no other check touches the start at logon of the system.
@@ -131,6 +149,8 @@ pub struct Context<'a> {
     pub deadline: Timestamp,
     /// What replaces the paths and names in what a check says of a child.
     pub plain: &'a Plain,
+    /// The files of the prefix before setup ([`watch::of_prefix`]), as undo leaves them.
+    pub before: &'a List,
 }
 
 impl Context<'_> {
@@ -165,6 +185,13 @@ pub trait Steps {
     ///
     /// Why the entry may still be registered.
     fn take_back_logon(&self, context: &Context<'_>) -> Result<(), String>;
+    /// `hive daemon stop` of the prefix's home, which the frame asks where undo did not pass
+    /// ([`super::prefix::stop_daemon`]).
+    ///
+    /// # Errors
+    ///
+    /// Why the daemon may still run.
+    fn stop_daemon(&self, context: &Context<'_>) -> Result<(), String>;
 }
 
 /// The bodies of this module.
@@ -197,6 +224,9 @@ impl Steps for Real {
     }
     fn take_back_logon(&self, context: &Context<'_>) -> Result<(), String> {
         super::prefix::take_back_logon(context.prefix, context.env, context.children, context.clock)
+    }
+    fn stop_daemon(&self, context: &Context<'_>) -> Result<(), String> {
+        super::prefix::stop_daemon(context.prefix, context.env, context.children, context.clock)
     }
 }
 
@@ -285,14 +315,31 @@ fn held(check: Check, what: &str, ran: io::Result<Ran>) -> Result<Ran, CheckRepo
     }
 }
 
-/// Runs this binary in `bin` of the prefix with `words` for `check`, bounded by the time left of
-/// the check; refuses words that [`may_ask`] refuses to it.
-fn hive(context: &Context<'_>, check: Check, words: &[&str]) -> io::Result<Ran> {
-    hive_by(context, check, words, Bound::Left)
+/// Runs this binary in `bin` of the prefix with `words` for `check`, within `bound`; refuses words
+/// that [`may_ask`] refuses to it.
+fn hive_by(context: &Context<'_>, check: Check, words: &[&str], bound: Bound) -> io::Result<Ran> {
+    let program = process::in_prefix(context.prefix, context.env.system);
+    hive_of(
+        context,
+        program,
+        context.children,
+        check,
+        words,
+        bound,
+        context.prefix.work(),
+    )
 }
 
-/// [`hive`] within `bound`.
-fn hive_by(context: &Context<'_>, check: Check, words: &[&str], bound: Bound) -> io::Result<Ran> {
+/// [`hive_by`] of the binary `program`, with the environment `children`, in the folder `folder`.
+fn hive_of(
+    context: &Context<'_>,
+    program: PathBuf,
+    children: &Children,
+    check: Check,
+    words: &[&str],
+    bound: Bound,
+    folder: PathBuf,
+) -> io::Result<Ran> {
     if !may_ask(check, words) {
         return Err(io::Error::other(format!(
             "the check {} may not touch the start at logon",
@@ -300,71 +347,275 @@ fn hive_by(context: &Context<'_>, check: Check, words: &[&str], bound: Bound) ->
         )));
     }
     let child = Child {
-        program: process::in_prefix(context.prefix, context.env.system),
+        program,
         args: process::words(words),
-        folder: context.prefix.work(),
+        folder,
         input: Vec::new(),
         bound: bound.of(context),
     };
-    process::run(&child, context.children, context.clock)
+    process::run(&child, children, context.clock)
 }
 
-/// The words of the configuration folder of the prefix, `--config-dir <harness>`.
-fn config_dir(context: &Context<'_>) -> [String; 2] {
-    [
+/// The words of `hive setup` for `prefix`, which its undo takes too: the binary, the home and the
+/// configuration folder of the prefix, and neither the person's path nor the start at logon.
+fn setup_words(prefix: &Prefix) -> Vec<String> {
+    let text = |path: &Path| path.display().to_string();
+    vec![
+        "setup".to_owned(),
+        "--prefix".to_owned(),
+        text(prefix.folder()),
+        "--home".to_owned(),
+        text(&prefix.home()),
         "--config-dir".to_owned(),
-        context.prefix.harness().display().to_string(),
+        text(&prefix.harness()),
+        "--no-path".to_owned(),
+        "--no-logon".to_owned(),
+        "--json".to_owned(),
     ]
 }
 
-/// `setup`: the binary, the hooks and the status line in place, and the daemon of the prefix up.
-///
-/// Until the join with block B22 it stands in for `hive setup`: it copies this binary to `bin` of
-/// the prefix, starts the daemon of the prefix's home, which gives the home its node, and then runs
-/// `hive setup claude` of block B12 on the configuration folder of the prefix.
+/// `setup`: the binary, the hooks and the status line in place, and the daemon of the prefix up,
+/// all through `hive setup` of this binary (the module doc).
 pub fn setup(context: &Context<'_>) -> CheckReport {
     let check = Check::Setup;
-    let bin = process::in_prefix(context.prefix, context.env.system);
-    if let Err(error) = std::fs::copy(&context.env.program, &bin) {
-        return failed(
-            check,
-            format!("this binary was not copied to the prefix: {error}"),
-        );
-    }
-    if let Err(failure) = held(
+    let words = setup_words(context.prefix);
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let ran = hive_of(
+        context,
+        context.env.program.clone(),
+        context.children,
         check,
-        "hive daemon start",
-        hive(context, check, &["daemon", "start"]),
-    ) {
-        return failure;
-    }
-    let [flag, harness] = config_dir(context);
-    match held(
-        check,
-        "hive setup claude",
-        hive(context, check, &["setup", "claude", &flag, &harness]),
-    ) {
-        Ok(_) => passed(check),
+        &words,
+        Bound::Left,
+        context.prefix.work(),
+    );
+    match held(check, "hive setup", ran) {
+        Ok(ran) => set_up(&ran.output).map_or_else(|why| failed(check, why), |()| passed(check)),
         Err(failure) => failure,
     }
 }
 
-/// `doctor`: no check fails but those of the harness's own program.
-///
-/// Until the join with block B22, which builds `hive doctor`, it is `not_run` with the reason
-/// [`WAITS_FOR_B22`].
-pub fn doctor(context: &Context<'_>) -> CheckReport {
-    let _ = context;
-    waiting()
+/// Holds that the outcome that `hive setup --json` printed says each of [`SETUP_STEPS`] done: a
+/// step that setup passed over ends with 0 too, and the checks after it stand on what it does.
+fn set_up(output: &[u8]) -> Result<(), String> {
+    let outcome: SetupOutcome = serde_json::from_slice(output)
+        .map_err(|error| format!("the outcome of hive setup did not read: {error}"))?;
+    if outcome.setup != SETUP_FORMAT || outcome.undo {
+        return Err("the outcome of hive setup is not that of a setup".to_owned());
+    }
+    for step in SETUP_STEPS {
+        let mut ran = outcome.steps.iter().filter(|ran| ran.step == step);
+        match ran.next() {
+            None => return Err(format!("hive setup ran no step {step}")),
+            Some(first) => {
+                if let Some(ran) = [first]
+                    .into_iter()
+                    .chain(ran)
+                    .find(|ran| ran.state != State::Done)
+                {
+                    return Err(format!(
+                        "hive setup did not do its step {step}: {}",
+                        ran.says
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
-/// The report of `doctor` until the join: `not_run`, with [`WAITS_FOR_B22`].
-fn waiting() -> CheckReport {
-    CheckReport::of(
-        Check::Doctor,
-        Outcome::NotRun,
-        Some(WAITS_FOR_B22.to_owned()),
+/// `doctor`: no check of `hive doctor` that is asked fails (the module doc).
+pub fn doctor(context: &Context<'_>) -> CheckReport {
+    let check = Check::Doctor;
+    let asks = match DoctorAsks::of(context.children, context.prefix) {
+        Ok(asks) => asks,
+        Err(error) => {
+            return failed(
+                check,
+                format!("the path of the doctor cannot be made: {error}"),
+            );
+        }
+    };
+    let words: Vec<&str> = asks.words.iter().map(String::as_str).collect();
+    let ran = hive_of(
+        context,
+        process::in_prefix(context.prefix, context.env.system),
+        &asks.children,
+        check,
+        &words,
+        Bound::Left,
+        asks.folder,
+    );
+    judged(ran, &asked_of_the_doctor())
+}
+
+/// The checks that the selftest asks of the doctor, in the doctor's order: every one that it has but
+/// [`NOT_ASKED`].
+fn asked_of_the_doctor() -> Vec<String> {
+    Id::ALL
+        .into_iter()
+        .filter(|id| *id != NOT_ASKED)
+        .map(|id| id.to_string())
+        .collect()
+}
+
+/// How the selftest starts the doctor (the module doc).
+struct DoctorAsks {
+    /// Its words: the configuration folder of the prefix, and `--only` for each check asked.
+    words: Vec<String>,
+    /// Its environment: that of every child, with `bin` of the prefix first on the path.
+    children: Children,
+    /// Its folder: the top of the disk that holds the prefix.
+    folder: PathBuf,
+}
+
+impl DoctorAsks {
+    /// An error where a folder of the path cannot be joined to another.
+    fn of(children: &Children, prefix: &Prefix) -> io::Result<Self> {
+        let mut words = vec![
+            "doctor".to_owned(),
+            "--config-dir".to_owned(),
+            prefix.harness().display().to_string(),
+            "--json".to_owned(),
+        ];
+        for id in asked_of_the_doctor() {
+            words.extend(["--only".to_owned(), id]);
+        }
+        Ok(Self {
+            words,
+            children: doctors(children, prefix)?,
+            folder: top(prefix),
+        })
+    }
+}
+
+/// The folder of the doctor (the module doc): the top of the disk that holds `prefix`.
+fn top(prefix: &Prefix) -> PathBuf {
+    let folder = prefix.folder();
+    folder.ancestors().last().unwrap_or(folder).to_path_buf()
+}
+
+/// The environment of the doctor (the module doc): that of every child, with `bin` of the prefix
+/// first on the path. An error where a folder of the path cannot be joined to another.
+fn doctors(children: &Children, prefix: &Prefix) -> io::Result<Children> {
+    let mut children = children.clone();
+    let name = children
+        .vars
+        .keys()
+        .find(|name| name.eq_ignore_ascii_case("PATH"))
+        .cloned()
+        .unwrap_or_else(|| "PATH".to_owned());
+    let own = children.vars.get(&name).cloned().unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(prefix.bin())
+            .chain(std::env::split_paths(&own).filter(|folder| !folder.as_os_str().is_empty())),
     )
+    .map_err(io::Error::other)?;
+    children.vars.insert(name, path);
+    Ok(children)
+}
+
+/// The report of `hive doctor --json` as the selftest reads it: the ids and the states as text, so
+/// that a check of an id or a state that this reader does not know is held like any other.
+#[derive(Deserialize)]
+struct Doctor {
+    /// The version of the format.
+    doctor: u32,
+    /// The checks.
+    checks: Vec<Found>,
+}
+
+/// One check of a [`Doctor`].
+#[derive(Deserialize)]
+struct Found {
+    /// Its id.
+    id: String,
+    /// What it found: `pass`, `skip`, `warn` or `fail`.
+    state: String,
+}
+
+/// The report of `doctor` from how `hive doctor --json` ran with `--only` for each of `asked`: passed
+/// where its report reads, holds each check asked and no other, and each is `pass`, `skip` or `warn`.
+/// The failure names every other by its id, and leaves out what they say: that names folders of the
+/// node and its proxy, and the report holds none. The doctor ends with 1 where a check failed, so that
+/// code is held against the report, and any other but 0 is a failure.
+fn judged(ran: io::Result<Ran>, asked: &[String]) -> CheckReport {
+    let check = Check::Doctor;
+    let what = "hive doctor";
+    let ran = match ran {
+        Ok(ran) if ran.code == Some(1) && !ran.timed_out => ran,
+        ran => match held(check, what, ran) {
+            Ok(ran) => ran,
+            Err(failure) => return failure,
+        },
+    };
+    let report: Doctor = match serde_json::from_slice(&ran.output) {
+        Ok(report) => report,
+        Err(error) => {
+            return failed(
+                check,
+                format!(
+                    "the report of {what} did not read: {error}: {}",
+                    first_line(&ran)
+                ),
+            );
+        }
+    };
+    if report.doctor != DOCTOR_FORMAT || report.checks.is_empty() {
+        return failed(
+            check,
+            format!(
+                "the report of {what} is of the format {} with {} checks",
+                report.doctor,
+                report.checks.len()
+            ),
+        );
+    }
+    let missing: Vec<&str> = asked
+        .iter()
+        .map(String::as_str)
+        .filter(|id| report.checks.iter().all(|found| found.id != *id))
+        .collect();
+    if !missing.is_empty() {
+        return failed(
+            check,
+            format!("the report of {what} leaves out {}", missing.join(", ")),
+        );
+    }
+    if let Some(found) = report
+        .checks
+        .iter()
+        .find(|found| !asked.contains(&found.id))
+    {
+        return failed(
+            check,
+            format!(
+                "the report of {what} holds {}, which was not asked",
+                found.id
+            ),
+        );
+    }
+    let wrong: Vec<&str> = report
+        .checks
+        .iter()
+        .filter(|found| !matches!(found.state.as_str(), "pass" | "skip" | "warn"))
+        .map(|found| found.id.as_str())
+        .collect();
+    if wrong.is_empty() != (ran.code == Some(0)) {
+        return failed(
+            check,
+            format!(
+                "{what} ended with {}, and its report holds {} checks that failed",
+                code_of(&ran),
+                wrong.len()
+            ),
+        );
+    }
+    if wrong.is_empty() {
+        passed(check)
+    } else {
+        failed(check, format!("{what} fails {}", wrong.join(", ")))
+    }
 }
 
 /// `session`: the session played, and its run, its agent, its session and its call of a tool in
@@ -1072,42 +1323,130 @@ fn ended_with(ask: Ask<'_>, words: &[&str], bound: Bound, wanted: i32) -> Result
     }
 }
 
-/// `undo`: setup taken back and the daemon stopped. It runs wherever `setup` ran.
-///
-/// Until the join with block B22 it runs `hive setup claude --undo` on the configuration folder of
-/// the prefix and then `hive daemon stop`, the second also where the first failed, and fails where
-/// either did.
+/// `undo`: setup taken back, with the daemon, the binary and the home, so that the files of the
+/// prefix are as before setup (the module doc). It runs wherever `setup` ran, also where that
+/// failed halfway.
 pub fn undo(context: &Context<'_>) -> CheckReport {
-    let [flag, harness] = config_dir(context);
-    undo_by(&flag, &harness, &mut |words, bound| {
-        hive_by(context, Check::Undo, words, bound)
-    })
+    let prefix = context.prefix;
+    let mut words = setup_words(prefix);
+    words.extend(["--undo", "--remove-home"].map(str::to_owned));
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let installed = process::in_prefix(prefix, context.env.system);
+    undo_by(
+        &words,
+        // A marker that does not read may name an entry, and is taken as one that does.
+        prefix
+            .marker()
+            .map_or(true, |marker| marker.logon.is_some()),
+        &mut || {
+            super::prefix::take_back_logon(prefix, context.env, context.children, context.clock)?;
+            prefix
+                .mark_logon(None)
+                .map_err(|error| format!("the marker kept its name: {error}"))
+        },
+        &mut |words, bound| {
+            let by = |program: PathBuf| {
+                hive_of(
+                    context,
+                    program,
+                    context.children,
+                    Check::Undo,
+                    words,
+                    bound,
+                    prefix.work(),
+                )
+            };
+            if !installed.is_file() {
+                return by(context.env.program.clone());
+            }
+            by(installed.clone()).or_else(|error| undo_by_this(context, &installed, error, &by))
+        },
+        &mut || changed_until(context),
+    )
 }
 
-/// The steps of [`undo`] on the configuration folder `flag harness`, each child asked through
-/// `ask`: `hive daemon stop` runs also where `hive setup claude --undo` failed, within a bound of
-/// its own.
-fn undo_by(flag: &str, harness: &str, ask: Ask<'_>) -> CheckReport {
+/// `hive setup --undo` through `by` with this binary, where `installed` did not start because of
+/// `error`. The undo asks the installed binary for its own children wherever its file is there, so
+/// this binary first stops the daemon, and the file, which lies in the prefix, is removed.
+///
+/// # Errors
+///
+/// `error` where the daemon did not stop, and what the removal or the start of this binary gave.
+fn undo_by_this(
+    context: &Context<'_>,
+    installed: &Path,
+    error: io::Error,
+    by: &dyn Fn(PathBuf) -> io::Result<Ran>,
+) -> io::Result<Ran> {
+    let prefix = context.prefix;
+    if super::prefix::stop_daemon(prefix, context.env, context.children, context.clock).is_err() {
+        return Err(error);
+    }
+    prefix.remove_file(installed)?;
+    by(context.env.program.clone())
+}
+
+/// The steps of [`undo`]: `take_back` removes the entry at logon where the marker names one
+/// (`entry`), then `words`, `hive setup --undo`, are asked through `ask`, and `changed` lists what
+/// differs from the files before setup. Where the entry stays, the binary that can remove it stays
+/// too, and setup is not undone. Each child has a bound of its own.
+fn undo_by(
+    words: &[&str],
+    entry: bool,
+    take_back: &mut dyn FnMut() -> Result<(), String>,
+    ask: Ask<'_>,
+    changed: &mut dyn FnMut() -> Vec<String>,
+) -> CheckReport {
     let check = Check::Undo;
-    let taken = held(
-        check,
-        "hive setup claude --undo",
-        ask(&["setup", "claude", "--undo", flag, harness], Bound::Left),
-    );
-    let stopped = held(
-        check,
-        "hive daemon stop",
-        ask(&["daemon", "stop"], Bound::Own),
-    );
-    match (taken, stopped) {
-        (Err(failure), _) | (Ok(_), Err(failure)) => failure,
-        (Ok(_), Ok(_)) => passed(check),
+    let taken = if entry { take_back() } else { Ok(()) };
+    let undone = match taken {
+        Ok(()) => held(check, "hive setup --undo", ask(words, Bound::Own)).map(|_| ()),
+        Err(why) => Err(failed(
+            check,
+            format!("the entry at logon was not taken back, so its binary is kept: {why}"),
+        )),
+    };
+    if let Err(failure) = undone {
+        return failure;
+    }
+    let changed = changed();
+    if changed.is_empty() {
+        passed(check)
+    } else {
+        failed(
+            check,
+            format!(
+                "hive setup --undo did not leave the files as before setup: {}",
+                changed.join(", ")
+            ),
+        )
+    }
+}
+
+/// What differs between the files of the prefix and those before setup, listed again
+/// [`FOLD_PAUSE`] apart until nothing does or a bound of [`Bound::Own`] is gone.
+fn changed_until(context: &Context<'_>) -> Vec<String> {
+    let until = timing::after(context.clock.now(), Bound::Own.of(context));
+    loop {
+        let now = watch::of_prefix(context.prefix);
+        let changed = watch::compare(context.before, &now).changed;
+        if changed.is_empty() || timing::between(context.clock.now(), until).is_zero() {
+            return changed;
+        }
+        process::pause(FOLD_PAUSE);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use hive_core::clock::{SeededEntropy, SimulatedClock};
+    use hive_testkit::runner::home::Home;
+
+    use super::super::process::tests::{LEAVES, env_with, leaves_a_file, prefix};
     use super::*;
+    use crate::doctor::report::{Check as DoctorCheck, Report as DoctorReport};
+    use crate::setup::command::Asked as SetupAsked;
+    use crate::setup::steps::{Options, Ran as SetupRan};
 
     fn ran(code: Option<i32>, output: &str, errors: &str) -> Ran {
         Ran {
@@ -1423,13 +1762,222 @@ mod tests {
         );
     }
 
+    /// How `hive doctor --json` ran with the code `code` over the checks `ids`, where `failing` are
+    /// those that failed and every other passed, printed by the doctor's own report.
+    fn doctor_ran(code: i32, ids: &[Id], failing: &[Id]) -> io::Result<Ran> {
+        let checks = ids
+            .iter()
+            .map(|id| {
+                if failing.contains(id) {
+                    DoctorCheck::fail(*id, format!("{id} is seeded"), "mend it")
+                } else {
+                    DoctorCheck::pass(*id, "well")
+                }
+            })
+            .collect();
+        let report = DoctorReport::of("0.1.0", System::Linux, checks);
+        Ok(ran(Some(code), &report.json(), ""))
+    }
+
+    /// Every check of the doctor but the one that starts the harness of the person.
+    fn asked_ids() -> Vec<Id> {
+        Id::ALL
+            .into_iter()
+            .filter(|id| *id != Id::Harness)
+            .collect()
+    }
+
+    /// Each check that is asked fails `doctor` alone, those of the harness too, and is named. It is
+    /// held over every check that the doctor has, so that one added later is held too.
     #[test]
-    fn doctor_waits_for_b22_until_the_join() {
-        assert_eq!(STAND, Stand::StandIn);
-        let waiting = waiting();
-        assert_eq!(waiting.check, "doctor");
-        assert_eq!(waiting.outcome, Outcome::NotRun);
-        assert_eq!(said(&waiting), "waits for B22");
+    fn the_doctor_fails_with_any_check_that_is_asked() {
+        let asked = asked_of_the_doctor();
+        let ids = asked_ids();
+        assert_eq!(
+            asked,
+            ids.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "every check but the one that starts the harness"
+        );
+        let judge = |code, failing: &[Id]| judged(doctor_ran(code, &ids, failing), &asked);
+        assert_eq!(judge(0, &[]), passed(Check::Doctor));
+        for id in &ids {
+            let alone = judge(1, &[*id]);
+            assert_eq!(alone.outcome, Outcome::Failed, "{id}");
+            assert_eq!(said(&alone), format!("hive doctor fails {id}"));
+        }
+        assert_eq!(
+            said(&judge(1, &[Id::Roundtrip, Id::Hooks, Id::Home])),
+            "hive doctor fails home, harness.claude-code.hooks, harness.claude-code.roundtrip",
+            "every one is named, in the order of the doctor"
+        );
+    }
+
+    #[test]
+    fn a_report_of_the_doctor_holds_the_checks_that_were_asked_and_no_other() {
+        let asked = asked_of_the_doctor();
+        let ids = asked_ids();
+        for id in &ids {
+            let others: Vec<Id> = ids.iter().copied().filter(|other| other != id).collect();
+            assert_eq!(
+                said(&judged(doctor_ran(0, &others, &[]), &asked)),
+                format!("the report of hive doctor leaves out {id}")
+            );
+        }
+        assert_eq!(
+            said(&judged(doctor_ran(0, &Id::ALL, &[]), &asked)),
+            "the report of hive doctor holds harness.claude-code.version, which was not asked"
+        );
+    }
+
+    #[test]
+    fn a_report_of_the_doctor_that_does_not_hold_is_a_failure() {
+        let line = |checks: &str| format!("{{\"doctor\":1,\"green\":false,\"checks\":[{checks}]}}");
+        let one = |state: &str| {
+            line(&format!(
+                "{{\"id\":\"a_new_check\",\"state\":\"{state}\",\"says\":\"it says\",\"new\":1}}"
+            ))
+        };
+        let asked = ["a_new_check".to_owned()];
+        let judge = |code: i32, output: &str| judged(Ok(ran(Some(code), output, "a word")), &asked);
+        assert_eq!(judge(0, &one("warn")).outcome, Outcome::Passed);
+        for (code, output, why) in [
+            (1, one("fail"), "hive doctor fails a_new_check"),
+            (1, one("a new state"), "hive doctor fails a_new_check"),
+            (
+                0,
+                one("fail"),
+                "hive doctor ended with 0, and its report holds 1 checks that failed",
+            ),
+            (
+                1,
+                one("pass"),
+                "hive doctor ended with 1, and its report holds 0 checks that failed",
+            ),
+            (
+                0,
+                line(""),
+                "the report of hive doctor is of the format 1 with 0 checks",
+            ),
+            (2, one("pass"), "hive doctor ended with 2: a word"),
+        ] {
+            let judged = judge(code, &output);
+            assert_eq!(judged.outcome, Outcome::Failed, "{output}");
+            assert_eq!(said(&judged), why);
+        }
+        assert!(said(&judge(1, "")).starts_with("the report of hive doctor did not read: "));
+        let mut late = ran(Some(0), &one("pass"), "");
+        late.timed_out = true;
+        assert!(said(&judged(Ok(late), &asked)).contains("did not end within its bound"));
+        assert!(said(&judged(Err(io::Error::other("no")), &asked)).contains("did not start"));
+    }
+
+    #[test]
+    fn the_doctor_is_asked_by_name_at_the_top_of_the_disk_with_the_hive_of_the_prefix_first() {
+        let home = Home::new("selftest-doctors").expect("a folder of the test");
+        let prefix = Prefix::at(home.folder().join("run-00000000003a"));
+        let own = [home.folder().join("one"), home.folder().join("two")];
+        for name in ["PATH", "Path"] {
+            let children = Children {
+                vars: [
+                    (name.to_owned(), std::env::join_paths(&own).expect("a path")),
+                    ("HIVE_HOME".to_owned(), prefix.home().into_os_string()),
+                ]
+                .into(),
+            };
+            let asks = DoctorAsks::of(&children, &prefix).expect("the path joins");
+            let given = asks.children.vars;
+            assert_eq!(given.len(), 2, "one path alone: {given:?}");
+            let folders: Vec<PathBuf> = std::env::split_paths(&given[name]).collect();
+            assert_eq!(folders, [prefix.bin(), own[0].clone(), own[1].clone()]);
+            assert_eq!(given["HIVE_HOME"], prefix.home().into_os_string());
+            assert!(asks.folder.is_dir() && asks.folder.parent().is_none());
+            assert!(prefix.folder().starts_with(&asks.folder));
+            let words: Vec<&str> = asks.words.iter().map(String::as_str).collect();
+            assert_eq!(words[0], "doctor");
+            let read = crate::doctor::command::read(&words[1..]).expect("the doctor takes them");
+            assert_eq!(read.only, asked_ids());
+        }
+        let none = doctors(&Children { vars: [].into() }, &prefix).expect("the path joins");
+        assert_eq!(none.vars["PATH"], prefix.bin().into_os_string());
+    }
+
+    /// The outcome of a setup in which each step named came out as said, as JSON.
+    fn outcome_of(undo: bool, steps: &[(&str, State)]) -> Vec<u8> {
+        serde_json::to_vec(&SetupOutcome {
+            setup: SETUP_FORMAT,
+            undo,
+            steps: steps
+                .iter()
+                .map(|(step, state)| SetupRan {
+                    step: (*step).to_owned(),
+                    state: *state,
+                    says: format!("{step} says"),
+                })
+                .collect(),
+            record: None,
+        })
+        .expect("the outcome is JSON")
+    }
+
+    #[test]
+    fn setup_holds_the_binary_the_daemon_and_the_profile_as_done() {
+        let whole = [
+            ("guard", State::Done),
+            ("place_binary", State::Done),
+            ("add_path", State::Skipped),
+            ("logon", State::Done),
+            ("harness", State::Done),
+            ("record", State::Done),
+        ];
+        assert_eq!(set_up(&outcome_of(false, &whole)), Ok(()));
+        for step in SETUP_STEPS {
+            let without: Vec<_> = whole
+                .iter()
+                .copied()
+                .filter(|(name, _)| *name != step)
+                .collect();
+            assert_eq!(
+                set_up(&outcome_of(false, &without)),
+                Err(format!("hive setup ran no step {step}"))
+            );
+            let passed_over = whole
+                .map(|(name, state)| (name, if name == step { State::Skipped } else { state }));
+            assert_eq!(
+                set_up(&outcome_of(false, &passed_over)),
+                Err(format!(
+                    "hive setup did not do its step {step}: {step} says"
+                ))
+            );
+        }
+        assert!(
+            set_up(&outcome_of(true, &whole)).is_err(),
+            "an undo is no setup"
+        );
+        assert!(set_up(b"").is_err(), "nothing printed is no outcome");
+    }
+
+    #[test]
+    fn setup_leaves_the_path_and_the_start_at_logon_of_the_person_alone() {
+        let home = Home::new("selftest-words").expect("a folder of the test");
+        let prefix = Prefix::at(home.folder().join("run-00000000003b"));
+        let words = setup_words(&prefix);
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        assert!(may_ask(Check::Setup, &words) && may_ask(Check::Undo, &words));
+        let Ok(SetupAsked::Setup(options)) = crate::setup::command::read(&words[1..]) else {
+            panic!("hive setup takes the words: {words:?}");
+        };
+        assert_eq!(
+            options,
+            Options {
+                prefix: Some(prefix.folder().to_path_buf()),
+                home: Some(prefix.home()),
+                profiles: vec![prefix.harness()],
+                no_path: true,
+                no_logon: true,
+                json: true,
+                ..Options::default()
+            }
+        );
     }
 
     /// A stand-in of `hive` that notes each line it is asked with its bound, ends each with the
@@ -1521,46 +2069,111 @@ mod tests {
         );
     }
 
-    #[test]
-    fn undo_stops_the_daemon_also_where_the_undo_of_setup_failed() {
-        for code in [0, 1] {
-            let mut noted = Vec::new();
-            let report = undo_by(
-                "--config-dir",
-                "harness",
-                &mut stand_in(
-                    &mut noted,
-                    &[("setup claude --undo --config-dir harness", code)],
-                    None,
-                ),
-            );
-            assert_eq!(
-                noted,
-                [
-                    (
-                        "setup claude --undo --config-dir harness".to_owned(),
-                        Bound::Left
-                    ),
-                    ("daemon stop".to_owned(), Bound::Own),
-                ]
-            );
-            let wanted = if code == 0 {
-                Outcome::Passed
-            } else {
-                Outcome::Failed
-            };
-            assert_eq!(report.outcome, wanted, "{report:?}");
-        }
+    /// `undo` through stand-ins: what it asked, how often it took the entry back, and its report.
+    /// `entry` is how the entry at logon is taken back where the marker names one, `code` how
+    /// `hive setup --undo` ends, and `changed` what then differs.
+    fn undo_with(
+        entry: Option<Result<(), String>>,
+        code: i32,
+        changed: &[&str],
+    ) -> (CheckReport, Vec<(String, Bound)>, u32) {
         let mut noted = Vec::new();
-        let stopped = undo_by(
-            "--config-dir",
-            "h",
-            &mut stand_in(&mut noted, &[("daemon stop", 1)], None),
+        let mut taken = 0;
+        let report = undo_by(
+            &["setup", "--undo"],
+            entry.is_some(),
+            &mut || {
+                taken += 1;
+                entry.clone().unwrap_or(Ok(()))
+            },
+            &mut stand_in(&mut noted, &[("setup --undo", code)], None),
+            &mut || changed.iter().map(|line| (*line).to_owned()).collect(),
         );
+        (report, noted, taken)
+    }
+
+    #[test]
+    fn undo_takes_setup_back_and_holds_the_files_as_before() {
+        let undone = ("setup --undo".to_owned(), Bound::Own);
+        let (report, noted, taken) = undo_with(None, 0, &[]);
+        assert_eq!((report, taken), (passed(Check::Undo), 0));
         assert_eq!(
-            said(&stopped),
-            "hive daemon stop ended with 1: a stand-in says no"
+            noted,
+            std::slice::from_ref(&undone),
+            "undo stops the daemon itself, and removes its binary"
         );
+        let (report, noted, _) = undo_with(None, 0, &["prefix:bin (added)", "prefix:home (added)"]);
+        assert_eq!(
+            said(&report),
+            "hive setup --undo did not leave the files as before setup: prefix:bin (added), prefix:home (added)"
+        );
+        assert_eq!(noted, std::slice::from_ref(&undone));
+        let (report, noted, _) = undo_with(None, 1, &[]);
+        assert_eq!(
+            said(&report),
+            "hive setup --undo ended with 1: a stand-in says no"
+        );
+        assert_eq!(noted, [undone], "the frame asks for the stop of the daemon");
+    }
+
+    #[test]
+    fn undo_keeps_the_binary_while_its_entry_at_logon_may_still_be_registered() {
+        let (report, noted, taken) = undo_with(Some(Ok(())), 0, &[]);
+        assert_eq!((report, taken), (passed(Check::Undo), 1));
+        assert_eq!(lines(&noted), ["setup --undo"]);
+        let (report, noted, taken) = undo_with(Some(Err("it says no".to_owned())), 0, &[]);
+        assert_eq!(
+            said(&report),
+            "the entry at logon was not taken back, so its binary is kept: it says no"
+        );
+        assert_eq!(taken, 1);
+        assert!(
+            noted.is_empty(),
+            "setup is not undone, since undo removes the binary that can take the entry back"
+        );
+    }
+
+    /// A clock that is a minute further at each look, so that what waits for a bound looks once.
+    struct Hasty(SimulatedClock);
+
+    impl Clock for Hasty {
+        fn now(&self) -> Timestamp {
+            self.0
+                .advance(hive_core::time::Duration::from_millis(60_000).expect("a minute"))
+        }
+    }
+
+    /// The installed binary does not start, so this one stops the daemon and undoes setup. Each leaves
+    /// a file in the folder that it runs in, as a build that measures coverage does, and undo passes.
+    #[test]
+    fn a_file_that_the_stop_of_the_daemon_leaves_in_its_folder_is_none_of_setup() {
+        let (home, prefix) = prefix("selftest-stop-leaves");
+        let mut env = env_with(&[]);
+        env.program = leaves_a_file(home.folder());
+        let children = Children::of(&env, &prefix);
+        std::fs::create_dir(prefix.bin()).expect("the folder of the binary is made");
+        let before = watch::of_prefix(&prefix);
+        let installed = process::in_prefix(&prefix, env.system);
+        std::fs::write(&installed, b"no program\n").expect("the installed file is written");
+        let clock = Hasty(SimulatedClock::new(Timestamp::MIN));
+        let report = undo(&Context {
+            env: &env,
+            prefix: &prefix,
+            children: &children,
+            clock: &clock,
+            entropy: &SeededEntropy::new(3),
+            deadline: Timestamp::MIN,
+            plain: &Plain::default(),
+            before: &before,
+        });
+        assert_eq!(report, passed(Check::Undo));
+        for words in ["daemon-stop", "setup---prefix"] {
+            assert!(
+                prefix.work().join(format!("{LEAVES}{words}")).is_file(),
+                "this binary was asked for {words} in the folder of the session"
+            );
+        }
+        prefix.remove().expect("the prefix is removed");
     }
 
     /// `restart` through stand-ins: the status after the stop must end with 3, the start runs

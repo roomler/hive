@@ -31,6 +31,7 @@ use hive_core::place::System;
 
 use super::Env;
 use super::identity;
+use super::prefix::{MARKER, Prefix};
 use super::process::{self, system_program};
 use super::report::Watched;
 
@@ -43,7 +44,7 @@ const DEPTH_MOST: usize = 32;
 /// One entry of a list: its place, its path below the place, its kind and its size.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct Entry {
-    /// `root` or `logon`.
+    /// `root` or `logon`, or `prefix` in a list of [`of_prefix`].
     pub place: &'static str,
     /// The path below the place, with `/` between its names.
     pub path: String,
@@ -79,6 +80,44 @@ pub fn list(env: &Env, root: &Path, this: Option<&Path>) -> List {
         });
     });
     entries.extend(logon(env));
+    entries.sort();
+    List(entries)
+}
+
+/// The start of the name of the copy of the binary with which undo removes the installed one on
+/// Windows, in the folder of temporary files (`crate::setup::remove::COPY`).
+pub const UNDO_COPY: &str = "hive-remove-";
+
+/// What setup writes and undo takes back in `prefix`, as entries of the place `prefix`: everything in
+/// it but its marker, the folder of the played session and the folder of temporary files, which the
+/// selftest itself and its children write. Of the last it lists the copies of [`UNDO_COPY`]: one
+/// that is there still works for undo, or waits for the program that removes it, and the folder of
+/// the session, in which both run, cannot be removed before they ended.
+pub fn of_prefix(prefix: &Prefix) -> List {
+    let mut entries = Vec::new();
+    let own = [prefix.folder().join(MARKER), prefix.work(), prefix.temp()];
+    let own: Vec<String> = own
+        .iter()
+        .map(|path| below_of(prefix.folder(), path))
+        .collect();
+    walk(
+        prefix.folder(),
+        prefix.folder(),
+        None,
+        0,
+        &mut |path, kind, size| {
+            let (first, below) = path.split_once('/').unwrap_or((&path, ""));
+            if !own.iter().any(|own| own == first) || below.starts_with(UNDO_COPY) {
+                entries.push(Entry {
+                    place: "prefix",
+                    path,
+                    kind,
+                    size,
+                    said: String::new(),
+                });
+            }
+        },
+    );
     entries.sort();
     List(entries)
 }
@@ -337,6 +376,7 @@ mod tests {
             system,
             vars,
             identity: Some(Identity::User),
+            elevated: false,
             nodes: Vec::new(),
             short_homes: Vec::new(),
         }
@@ -435,6 +475,41 @@ mod tests {
 
     /// A root that is there and does not read is one entry `unread`, and a root that is not there
     /// is none.
+    #[test]
+    fn the_files_of_setup_are_listed_without_what_the_selftest_writes() {
+        let home = Home::new("selftest-of-prefix").expect("a folder of the test");
+        let prefix = Prefix::at(home.folder().to_path_buf());
+        let write = |path: PathBuf| {
+            fs::create_dir_all(path.parent().expect("a folder")).expect("the folder is made");
+            fs::write(path, b"four").expect("the file is written");
+        };
+        for own in [prefix.work(), prefix.temp()] {
+            write(own.join("deep").join("a-file"));
+        }
+        write(prefix.folder().join(MARKER));
+        let before = of_prefix(&prefix);
+        assert_eq!(before, List::default(), "the selftest's own are left out");
+        #[cfg(windows)]
+        assert_eq!(UNDO_COPY, crate::setup::remove::COPY);
+        write(prefix.temp().join(format!("{UNDO_COPY}7.exe")));
+        write(prefix.bin().join("hive"));
+        write(prefix.home().join("work").join("a-file"));
+        write(prefix.harness().join("settings.json"));
+        assert_eq!(
+            compare(&before, &of_prefix(&prefix)).changed,
+            [
+                "prefix:bin (added)",
+                "prefix:bin/hive (added)",
+                "prefix:harness (added)",
+                "prefix:harness/settings.json (added)",
+                "prefix:home (added)",
+                "prefix:home/work (added)",
+                "prefix:home/work/a-file (added)",
+                "prefix:temp/hive-remove-7.exe (added)",
+            ]
+        );
+    }
+
     #[test]
     fn a_root_that_does_not_read_is_listed_as_unread() {
         let home = Home::new("selftest-unread").expect("a folder of the test");
