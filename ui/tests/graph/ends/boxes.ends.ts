@@ -37,6 +37,7 @@ import { type Browser, engineOf, type Tab } from "../../kit/ends/driver.ts";
 import { launch } from "../../kit/ends/playwright.ts";
 import { mock, opening, type Server } from "../../kit/ends/servers.ts";
 import { type Change, fronted } from "./front.ts";
+import { laidOut } from "./laid.ts";
 
 /** The engine of this run. */
 const ENGINE = engineOf(process.env.HIVE_ENGINE);
@@ -366,6 +367,7 @@ test("the lines of the run card, and of an agent card with a note, a strip and c
         for (const line of [".note", ".strip", ".in-all"]) await tab.wait(`${card} ${line}`);
         await tab.wait(".canvas .card .run");
         if (open !== null) await tab.wait(`.canvas .card[data-card="${open}"].open`);
+        await laidOut(tab);
         assert.deepEqual(await tab.texts(".canvas .card .run .state"), [QUIET_WORDS]);
         assert.deepEqual(await tab.texts(`${card} .note`), ["started by an agent that is not in this answer"]);
         assert.match((await tab.texts(`${card} .in-all`))[0] ?? "", /^4 agents in all/);
@@ -402,6 +404,7 @@ test("the line of what a card and its subtree add up to keeps its number, its co
             await tab.goto(opening(`graph/${RUN}${open ? `/${deep}` : ""}`, await running.code()));
             await tab.wait(`${card} .in-all`);
             if (open) await tab.wait(`${card}.open`);
+            await laidOut(tab);
             for (const one of await tab.run<string[]>(LEAVING)) if (one.startsWith(deep)) leaving.push(`${where}: ${one}`);
             const line = await tab.run<Line>(lineOf(deep));
             widths.push(line.width);
@@ -493,6 +496,7 @@ test("no figure of a card is cut or leaves its box at the widest figures and the
           await tab.goto(opening(`graph/${RUN}${open === null ? "" : `/${open}`}`, await running.code()));
           for (const id of [deep, RUN]) await tab.wait(`.canvas .card[data-card="${id}"] .findings`);
           if (open !== null) await tab.wait(`.canvas .card[data-card="${open}"].open`);
+          await laidOut(tab);
           for (const [id, said] of [[deep, WIDEST_AGENT], [RUN, WIDEST_RUN]] as const) {
             const figures = await tab.run<Figures>(figuresOf(id));
             assert.deepEqual(figures.said, said, where);
