@@ -26,4 +26,5 @@ pub mod view;
 /// or `&crate::launch::Launch,` (B50), and changes no other.
 pub static EXTENSIONS: &[&dyn extend::Extension] = &[
     // One line for each block, below this one.
+    &crate::actions::Steer,
 ];

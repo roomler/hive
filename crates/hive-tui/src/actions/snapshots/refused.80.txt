@@ -1,0 +1,30 @@
+ HIVE  laptop, 2 nodes online, projects: all                   Fri 4 Jan  10:00
++- NEEDS YOU (2) --------------------------------------------------------------+
+|   1  reviewer  shop/api/export  waiting 12m  cold in 9m                      |
+|   2  reviewer  shop/api/export  waiting 12m  cold in 9m                      |
++- RUNS (1 active) ------------------------------------------------------------+
+|   run-1      needs you (2)  3h00m  $18.40  shop/api  agents 7h00m  tasks 4/6 |
+|     agent-0  WAITING 2h00m  3h00m  $6.10   deep  a  g2  warm 38m  ctx 41%    |
+|     agent-1  WAITING 2h00m  3h00m  $6.10   deep  a  g2  warm 38m  ctx 41%    |
+|     agent-2  WAITING 2h00m  3h00m  $6.10   deep  a  g2  warm 38m  ctx 41%    |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
+|                                                                              |
++- LIMITS ------------------------------+- TODAY ------------------------------+
+| a         5h 46%  wk 70%              | $18.92 +1 unpriced   deep 63%        |
+| b         5h 96% out in 24m           | standard 27%   no tier 10%           |
++- pause of reviewer, shop/api/export, session 00000000, node 06070809 --------+
+| Refused. Hive may not steer sessions yet: the setting steer is off           |
++------------------------------------------------------------------------------+
+ j k  l h  enter  g G  ctrl+u ctrl+d  i inbox  p  ?  x  q quit  s stop  z pause

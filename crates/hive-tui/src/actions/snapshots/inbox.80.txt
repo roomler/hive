@@ -1,0 +1,30 @@
+ HIVE  laptop, 2 nodes online, projects: all                   Fri 4 Jan  10:00
++-+- INBOX (2) --------------------------------------------------------------+-+
+| | > 1  reviewer  shop/api/export  waiting 12m  cold in 9m                  | |
+| |   2  reviewer  shop/api/export  waiting 12m  cold in 9m                  | |
++-|                                                                          |-+
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| |                                                                          | |
+| +--------------------------------------------------------------------------+ |
++- LIMITS ------------------------------+- TODAY ------------------------------+
+| a         5h 46%  wk 70%              | $18.92 +1 unpriced   deep 63%        |
+| b         5h 96% out in 24m           | standard 27%   no tier 10%           |
+|           wk 78% out in 22h00m        |                                      |
+| 3f9a0c12  no limit read yet           | cache hit 97%  cold starts 4  $11.00 |
++---------------------------------------+--------------------------------------+
+ j k  l h  enter  g G  ctrl+u ctrl+d  i inbox  p  ?  x  q quit  s stop  z pause
