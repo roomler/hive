@@ -11,8 +11,8 @@
 # passed or was rightly left out. The ownership check is a workflow of its own, owners.yml.
 #
 # An action is named by its commit, with the version beside it, and a tool by its version.
-# The number of shards of a system stands in two places of this file: the matrix of `test`, which
-# hands it to `just cover`, and the number of reports that `coverage` expects.
+# The shards of a system stand in two places of this file: the matrix of `test`, which hands
+# `just cover` the part and the slice of each, and the number of reports that `coverage` expects.
 #
 # macOS is checked in the merge queue, and a pull request is checked without it. Nothing lands
 # through the merge queue that macOS has not checked: the queue runs it for every change, and
@@ -203,25 +203,25 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        system: [linux-x86_64, linux-aarch64, windows-x86_64]
-        shard: [1, 2]
-        # The runner of each system and the number of its shards: two, and three on Windows, whose
-        # third is a line of its own. Where the run has macOS, its two shards as well.
+        # The shards of each system. A shard builds and runs the tests of one part of the crates, as
+        # tools/ci/crates.mjs divides them, or a slice of that part. The part `hive` has the most to
+        # build and to run, so on Windows, the slowest system, it has two slices.
         include: >-
           ${{ fromJSON(needs.scope.outputs.macos == 'true'
-          && '[{"system":"linux-x86_64","runner":"ubuntu-24.04","shards":2},{"system":"linux-aarch64","runner":"ubuntu-24.04-arm","shards":2},{"system":"windows-x86_64","runner":"windows-2025","shards":3},{"system":"windows-x86_64","runner":"windows-2025","shard":3,"shards":3},{"system":"macos-arm64","runner":"macos-26","shard":1,"shards":2},{"system":"macos-arm64","runner":"macos-26","shard":2,"shards":2}]'
-          || '[{"system":"linux-x86_64","runner":"ubuntu-24.04","shards":2},{"system":"linux-aarch64","runner":"ubuntu-24.04-arm","shards":2},{"system":"windows-x86_64","runner":"windows-2025","shards":3},{"system":"windows-x86_64","runner":"windows-2025","shard":3,"shards":3}]') }}
+          && '[{"system":"linux-x86_64","runner":"ubuntu-24.04","shard":1,"part":"hive","slice":1,"slices":1},{"system":"linux-x86_64","runner":"ubuntu-24.04","shard":2,"part":"others","slice":1,"slices":1},{"system":"linux-aarch64","runner":"ubuntu-24.04-arm","shard":1,"part":"hive","slice":1,"slices":1},{"system":"linux-aarch64","runner":"ubuntu-24.04-arm","shard":2,"part":"others","slice":1,"slices":1},{"system":"windows-x86_64","runner":"windows-2025","shard":1,"part":"hive","slice":1,"slices":2},{"system":"windows-x86_64","runner":"windows-2025","shard":2,"part":"hive","slice":2,"slices":2},{"system":"windows-x86_64","runner":"windows-2025","shard":3,"part":"others","slice":1,"slices":1},{"system":"macos-arm64","runner":"macos-26","shard":1,"part":"hive","slice":1,"slices":1},{"system":"macos-arm64","runner":"macos-26","shard":2,"part":"others","slice":1,"slices":1}]'
+          || '[{"system":"linux-x86_64","runner":"ubuntu-24.04","shard":1,"part":"hive","slice":1,"slices":1},{"system":"linux-x86_64","runner":"ubuntu-24.04","shard":2,"part":"others","slice":1,"slices":1},{"system":"linux-aarch64","runner":"ubuntu-24.04-arm","shard":1,"part":"hive","slice":1,"slices":1},{"system":"linux-aarch64","runner":"ubuntu-24.04-arm","shard":2,"part":"others","slice":1,"slices":1},{"system":"windows-x86_64","runner":"windows-2025","shard":1,"part":"hive","slice":1,"slices":2},{"system":"windows-x86_64","runner":"windows-2025","shard":2,"part":"hive","slice":2,"slices":2},{"system":"windows-x86_64","runner":"windows-2025","shard":3,"part":"others","slice":1,"slices":1}]') }}
     runs-on: ${{ matrix.runner }}
-    # A shard restores its dependencies from the kept build, builds every crate of the workspace anew
-    # with its tests, and then runs its part of them. In eight runs of the merge queue of 2026-12-22
-    # that build took 14 to 25.5 minutes on Windows, 13.5 to 18 on macOS and 6 to 10 on Linux, and the
-    # tests of the whole workspace 17 to 22 minutes on Windows, 14 to 16 on macOS and 10 to 12 on
-    # Linux. The threads of the runner are busy all that time and no test holds the others up, so a
-    # shard more takes its part off the tests and nothing off the build. A shard of Windows, a third
-    # of the tests, so takes 21 to 34 minutes, and one of macOS, half of them, 22 to 27. In two tries
-    # of 2026-12-15 the build of macOS took 26 and 22 minutes, so both systems have 60 minutes. A shard
-    # of Linux, which took 12 to 28 minutes with more in it, has 45. Each limit leaves over a quarter
-    # to spare and still stops a run that hangs.
+    # A shard restores its dependencies from the kept build, builds the crates of the workspace that
+    # its part needs anew, with the tests of the part, and runs its slice of them. The build was most
+    # of a shard while each shard built the tests of every crate: in 26 runs of the merge queue of
+    # 2026-12-22 a shard of Windows then took 21 to 36 minutes, one of macOS 19 to 35 and one of Linux
+    # 12 to 25. The build follows the processor of the runner: on Windows the whole workspace took 14
+    # minutes on one and 23 on another. In the two runs measured with the shards divided by crates, a
+    # shard of Windows took 22 to 27 minutes where on the same tests it had taken 27 to 35, and one of
+    # Linux 6 to 22 where it had taken 12 to 23. macOS runs in the merge queue alone and had no run
+    # when this was written, so its shard may be the longest job. In two tries of 2026-12-15 the build
+    # of macOS took 26 and 22 minutes, so Windows and macOS have 60 minutes, and Linux has 45. Each
+    # limit still stops a run that hangs.
     timeout-minutes: ${{ startsWith(matrix.system, 'linux') && 45 || 60 }}
     steps:
       - name: Check out the change
@@ -276,16 +276,21 @@ jobs:
         id: crates
         env:
           RUST: ${{ needs.scope.outputs.rust }}
-        run: node tools/ci/crates.mjs "$RUST"
-      # The flags are words for cargo, so they are read into a list of words.
+          PART: ${{ matrix.part }}
+        run: node tools/ci/crates.mjs "$RUST" "$PART"
+      # The flags are words for cargo, so they are read into lists of words: the chosen crates, of
+      # which the report is made, and those of them whose tests this shard runs, or the word `none`.
+      # An empty list is refused.
       - name: The tests of this shard, with coverage measured
         env:
-          SHARD: ${{ matrix.shard }}
-          SHARDS: ${{ matrix.shards }}
+          SLICE: ${{ matrix.slice }}
+          SLICES: ${{ matrix.slices }}
           FLAGS: ${{ steps.crates.outputs.flags }}
+          TESTS: ${{ steps.crates.outputs.tests }}
         run: |
           read -r -a flags <<<"$FLAGS"
-          just cover "$SHARD" "$SHARDS" "${flags[@]}"
+          read -r -a tests <<<"$TESTS"
+          just cover "$SLICE" "$SLICES" "${flags[@]}" --tests "${tests[@]}"
       - name: Write the report with its paths from the root of the checkout
         env:
           CRATES: ${{ steps.crates.outputs.crates }}
@@ -293,6 +298,7 @@ jobs:
           mkdir -p coverage
           node tools/ci/coverage.mjs relative target/lcov.info coverage/lcov.info
           printf '%s\n' "$CRATES" > coverage/crates.txt
+          cp target/tested.json coverage/tested.json
       - name: Keep the report for the merge
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -360,9 +366,10 @@ jobs:
           RUST: ${{ needs.scope.outputs.rust }}
         run: node tools/ci/crates.mjs "$RUST"
       # The flags are words for cargo, so they are read into a list of words. Where no chosen crate
-      # has a library, there is no example to run, and the step is passed over.
+      # has a library, there is no example to run, the flags are the word `none`, and the step is
+      # passed over.
       - name: The examples in the documentation
-        if: steps.crates.outputs.doc != ''
+        if: steps.crates.outputs.doc != 'none'
         env:
           FLAGS: ${{ steps.crates.outputs.doc }}
         run: |
@@ -445,10 +452,12 @@ jobs:
           path: coverage
       # A report of each shard: two for each system of Linux, three for Windows, and two for macOS
       # where the run has it.
+      # The merge also holds that each system ran the tests of every crate that the scope chose.
       - name: Merge the reports and hold each measured crate against its floor
         env:
+          RUST: ${{ needs.scope.outputs.rust }}
           PARTS: ${{ needs.scope.outputs.macos == 'true' && 9 || 7 }}
-        run: node tools/ci/coverage.mjs merge coverage --expect "$PARTS" --out merged/lcov.info
+        run: node tools/ci/coverage.mjs merge coverage --expect "$PARTS" --scope "$RUST" --out merged/lcov.info
       - name: Keep the merged report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -521,8 +530,12 @@ jobs:
           EVENT: ${{ github.event_name }}
         run: |
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<<"$RESULTS"
+          # A job may be passed over only where the scope says that the change does not need it: the
+          # tests, the examples and the coverage where it needs no Rust, and the web UI.
           jq -e '.scope.result == "success" and .lint.result == "success" and .plan.result == "success"
-                 and all(.[]; .result == "success" or .result == "skipped")' <<<"$RESULTS" > /dev/null
+                 and all(.[]; .result == "success" or .result == "skipped")
+                 and (.scope.outputs.rust == "none" or all(.test, .doctest, .coverage; .result == "success"))
+                 and (.scope.outputs.ui == "false" or .ui.result == "success")' <<<"$RESULTS" > /dev/null
           # Nothing lands through the merge queue that macOS has not checked. Its jobs are part of
           # `plan`, `test`, `doctest` and `ui`, whose results are held above. What is held here is
           # that the run of the merge queue has them at all.
