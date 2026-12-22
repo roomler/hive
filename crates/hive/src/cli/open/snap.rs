@@ -13,7 +13,7 @@
 //!   taken for no snap.
 //! - **A snap without a folder.** snapd makes the folder at the first start of the snap. Before
 //!   that, the page is written into the home, the browser is started on it, which makes the folder,
-//!   and the command says to run `hive open` again. A desktop file of another program that is named
+//!   and the command takes the page away and says to run `hive open` again. A desktop file of another program that is named
 //!   as one of a snap ends here as well, and its browser reads the page in the home.
 //! - **The end of the page.** The folder is not Hive's, so the page goes once its code is dead. The
 //!   command does not wait for that: it starts this program again as `hive open`

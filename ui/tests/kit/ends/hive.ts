@@ -40,7 +40,7 @@ export interface Ended {
 export interface Opened {
   /** The file, in full, as the stand-in was given it. */
   file: string;
-  /** The end of the command, which may come before the page opens or wait for it. */
+  /** The end of the command, which waits some ten seconds for the page to open. */
   ended: Promise<Ended>;
 }
 
