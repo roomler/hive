@@ -1,6 +1,7 @@
 // A clock of the page that a test moves by hand: `now` reads what the test set, and a timer runs
-// when the test moves the clock past it, in the order of their times. Its wall clock moves with
-// it, and alone where the test lets the system sleep.
+// when the test moves the clock past it, in the order of their times. A frame is drawn as the clock
+// moves, by any time and by none. Its wall clock moves with it, and alone where the test lets the
+// system sleep.
 
 import type { PageClock } from "../../src/shell/clock.ts";
 
@@ -24,6 +25,10 @@ export class HandClock implements PageClock {
     return () => {
       this.#timers = this.#timers.filter((other) => other !== timer);
     };
+  }
+
+  frame(run: () => void): () => void {
+    return this.after(0, run);
   }
 
   /** Moves the clock on by `ms`, and the wall clock with it, running every timer that falls due,

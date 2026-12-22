@@ -102,8 +102,20 @@ export interface Tab {
   attribute(selector: string, name: string): Promise<string | null>;
   /** Clicks the element with the pointer. */
   click(selector: string): Promise<void>;
+  /** Moves the pointer onto the middle of the element, or `across` pixels to the right of it, and
+   * presses nothing. */
+  point(selector: string, across?: number): Promise<void>;
+  /** Moves the pointer out of the window. */
+  away(): Promise<void>;
+  /** Presses or lets go the first button of the pointer, where the pointer stands. */
+  pointer(way: "down" | "up"): Promise<void>;
   /** Presses a key on the element that holds the focus: `Tab`, `Shift+Tab`, `Enter`, `Escape`. */
   press(key: string): Promise<void>;
+  /** Holds a key down, or lets it go. A key that is held already repeats, as a key of a keyboard
+   * does. */
+  key(way: "down" | "up", key: string): Promise<void>;
+  /** Gives the element the focus, as a script does. */
+  focus(selector: string): Promise<void>;
   focused(): Promise<Focused>;
   /** The tree of roles and names under an element, as text, which a snapshot holds, without the
    * elements that `without` matches. */

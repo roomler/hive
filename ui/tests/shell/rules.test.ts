@@ -1,6 +1,8 @@
 // What no source of the page does, held by a search of the sources:
 //
 // - only `src/shell/clock.ts` reads the time or sets a timer;
+// - only the control of `src/shell/send/` makes a press of the person, without which the client sends
+//   no command, and only its guard listens to every key, which it takes from no element;
 // - only `src/api/` asks the network, and only `src/shell/door/` and `src/shell/boot.ts` touch web
 //   storage;
 // - no template writes HTML from a value (`v-html`), and no source names an address of the web;
@@ -85,7 +87,24 @@ test("the page has no shortcut of a single key: Esc acts anywhere, and the keys 
   const keyed = tags().filter((tag) => /(^|\s)(@key|v-on:key)/.test(tag.attributes));
   const shortcuts = keyed.filter((tag) => [...tag.attributes.matchAll(/(?:@|v-on:)(key\w+)((?:\.[\w-]+)*)/g)].some((m) => !allowed(m[2]!, tag.attributes)));
   assert.deepEqual(shortcuts.map((tag) => `${tag.path}: <${tag.tag}>`), []);
-  assert.deepEqual(holds(/addEventListener\(\s*["']key(down|up|press)["']|\bonkey(down|up|press)\b/, () => false), []);
+  // The guard of the control that sends a command reads when a key went down, and takes none: its
+  // listeners are passive, and it knows Tab, which leads the focus, and the two that press a button.
+  const listens = /addEventListener\(\s*["']key(down|up|press)["']|\bonkey(down|up|press)\b/;
+  assert.deepEqual(holds(listens, (path) => path === "shell/send/guard.ts"), []);
+  const guard = files.find((file) => file.path === "shell/send/guard.ts")?.text ?? "";
+  assert.ok(listens.test(guard), "the guard listens to the keys");
+  assert.doesNotMatch(guard.replace(/event\.key [!=]== "(Tab|Enter| )"/g, ""), /\bevent\.(key|code|which|keyCode)\b|preventDefault|stopPropagation/);
+});
+
+test("only the control that sends a command makes a press, and every command takes one", () => {
+  // Whoever imports the class, under any name, can make a press, and an import of the type cannot.
+  const imports = (module: string): string[] => holds(new RegExp(`^(?!import type ).*["'][^"']*\\b${module}["']`, "m"), () => false);
+  assert.deepEqual(imports("press\\.ts"), ["shell/send/guard.ts"]);
+  assert.deepEqual(imports("guard\\.ts"), ["shell/send/Send.vue"]);
+  // Nothing goes round the type check, which asks for a press at each command.
+  const commands = files.filter((file) => file.path !== "api/client.ts" && /\.command\(/.test(file.text));
+  assert.deepEqual(commands.filter((file) => /\bas (any|never|unknown)\b|@ts-(ignore|expect-error|nocheck)/.test(file.text)).map((file) => file.path), []);
+  assert.match(files.find((file) => file.path === "api/client.ts")?.text ?? "", /async command<K extends Command>\(press: Press, [^{]*\{\s*press\.use\(\);/);
 });
 
 test("the types of the API are imported as types alone, so the build needs no generated file", () => {

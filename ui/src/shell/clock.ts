@@ -25,6 +25,8 @@ export interface PageClock {
   wall(): number;
   /** Runs `run` once, `ms` from now, and gives what cancels it. */
   after(ms: number, run: () => void): () => void;
+  /** Runs `run` once, after the browser drew the page next, and gives what cancels it. */
+  frame(run: () => void): () => void;
 }
 
 /** The clock of the browser. */
@@ -34,6 +36,16 @@ export const browserClock: PageClock = {
   after(ms, run) {
     const timer = setTimeout(run, ms);
     return () => clearTimeout(timer);
+  },
+  // The browser runs what waits for a frame, lays the page out, asks the observers of sizes, which may
+  // change it once more, and draws it, all before the next timer.
+  frame(run) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const frame = requestAnimationFrame(() => (timer = setTimeout(run)));
+    return () => {
+      cancelAnimationFrame(frame);
+      clearTimeout(timer);
+    };
   },
 };
 

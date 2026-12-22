@@ -7,6 +7,7 @@ import { test } from "node:test";
 
 import { browserId, commandId } from "../../src/api/command.ts";
 import { Api, type Holder, Refused, type Send, target, Unreached } from "../../src/api/client.ts";
+import { Press } from "../../src/api/press.ts";
 
 interface Sent {
   target: string;
@@ -127,8 +128,8 @@ function idOf(sent: Sent): string | null {
 
 test("a command is a POST with the credential and an id of its own, and a 202 reads as what the daemon took", async () => {
   const { api, sent } = client(() => answer(202, TAKEN));
-  assert.deepEqual(await api.command("sessions.stop", { session: "s1" }), TAKEN);
-  await api.command("inbox.defer", { item: "i1" }, { until: "2030-01-04T11:00:00.000Z" });
+  assert.deepEqual(await api.command(new Press("a control of a test"), "sessions.stop", { session: "s1" }), TAKEN);
+  await api.command(new Press("a control of a test"), "inbox.defer", { item: "i1" }, { until: "2030-01-04T11:00:00.000Z" });
   const [stop, defer] = sent;
   assert.ok(stop !== undefined && defer !== undefined && sent.length === 2);
   assert.equal(stop.target, "/v1/sessions/s1/stop");
@@ -144,6 +145,18 @@ test("a command is a POST with the credential and an id of its own, and a 202 re
   assert.notEqual(idOf(stop), idOf(defer), "two commands share an id");
 });
 
+test("one press sends one command: a second one is thrown before anything is sent", async () => {
+  const { api, sent } = client(() => answer(202, TAKEN));
+  const press = new Press("a control of a test");
+  await api.command(press, "sessions.stop", { session: "s1" });
+  await assert.rejects(api.command(press, "sessions.stop", { session: "s2" }), /the press on "a control of a test" sent a command before/);
+  assert.deepEqual(sent.map((one) => one.target), ["/v1/sessions/s1/stop"]);
+  const late = new Press("a control of a test");
+  late.end();
+  await assert.rejects(api.command(late, "sessions.stop", { session: "s3" }), /its turn is over/);
+  assert.equal(sent.length, 1);
+});
+
 test("a conflict and a refusal of a command are Refused with their problem, and are not sent again", async () => {
   for (const [status, error] of [
     [409, "command_conflict"],
@@ -151,25 +164,27 @@ test("a conflict and a refusal of a command are Refused with their problem, and 
     [501, "not_built"],
   ] as const) {
     const { api, sent } = client(() => answer(status, { error, message: "no" }));
-    const caught = await api.command("sessions.interrupt", { session: "s1" }).catch((caught: unknown) => caught);
+    const caught = await api.command(new Press("a control of a test"), "sessions.interrupt", { session: "s1" }).catch((caught: unknown) => caught);
     assert.ok(caught instanceof Refused, error);
     assert.equal(caught.status, status);
     assert.equal(caught.problem?.error, error);
+    assert.equal(caught.again, false, "no send before it");
     assert.equal(sent.length, 1, error);
   }
 });
 
 test("a command whose answer did not come is sent once more under its id, and twice at most", async () => {
-  /** What becomes of each send: no connection, an answer cut in its middle, or a 202. */
-  const sends = async (...ends: ("broke" | "cut" | "taken")[]): Promise<{ sent: Sent[]; came: unknown }> => {
+  /** What becomes of each send: no connection, an answer cut in its middle, a 404, or a 202. */
+  const sends = async (...ends: ("broke" | "cut" | "gone" | "taken")[]): Promise<{ sent: Sent[]; came: unknown }> => {
     const sent: Sent[] = [];
     const send: Send = async (target, init) => {
       sent.push({ target, init });
       const end = ends[sent.length - 1];
       if (end === "broke") throw new TypeError("network");
+      if (end === "gone") return answer(404, { error: "not_found", message: "no such session" });
       return end === "cut" ? new Response("{", { status: 202 }) : answer(202, TAKEN);
     };
-    const came = await new Api(send, { token: () => "t1" }).command("inbox.defer", { item: "i1" }, { until: "2030-01-04T11:00:00.000Z" }).catch((caught: unknown) => caught);
+    const came = await new Api(send, { token: () => "t1" }).command(new Press("a control of a test"), "inbox.defer", { item: "i1" }, { until: "2030-01-04T11:00:00.000Z" }).catch((caught: unknown) => caught);
     return { sent, came };
   };
   for (const first of ["broke", "cut"] as const) {
@@ -180,6 +195,12 @@ test("a command whose answer did not come is sent once more under its id, and tw
     assert.match(one!.id ?? "", ID);
     assert.equal(one!.body, JSON.stringify({ until: "2030-01-04T11:00:00.000Z" }));
     assert.deepEqual(again, one, "the second send is the same command, with its path and its body");
+  }
+  for (const first of ["broke", "cut"] as const) {
+    const { sent, came } = await sends(first, "gone", "taken");
+    assert.ok(came instanceof Refused, first);
+    assert.deepEqual([came.status, came.problem?.error, came.message, came.again], [404, "not_found", "no such session", true], "the first send may have been taken");
+    assert.equal(sent.length, 2, first);
   }
   const { sent, came } = await sends("broke", "broke", "taken");
   assert.ok(came instanceof Unreached);
