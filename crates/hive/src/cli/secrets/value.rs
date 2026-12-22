@@ -27,6 +27,19 @@ pub enum NoValue {
     Failed(io::ErrorKind),
     /// The line typed at the prompt is empty.
     Blank,
+    /// More than one line came to the prompt, as a pasted value of several lines does.
+    SeveralLines,
+    /// A paste came to the prompt without one of its marks, of which a part was lost on the way.
+    CutPaste,
+    /// A key that types no text came in the line typed at the prompt, as an arrow, or a key with
+    /// Ctrl that edits nothing.
+    UnknownKey,
+    /// What came at the prompt is no text, as half of a character.
+    NoText,
+    /// The terminal ended before the line typed at the prompt did.
+    Unended,
+    /// The prompt was stopped, or is to end, before the line typed at it was taken.
+    Stopped,
     /// The prompt did not read, by the kind of the error alone.
     Unprompted(io::ErrorKind),
     /// The standard input is a terminal whose echo the prompt cannot turn off: on Windows the
@@ -47,7 +60,41 @@ impl fmt::Display for NoValue {
                 f,
                 "the line typed at the prompt is empty, which is no value"
             ),
-            Self::Unprompted(kind) => write!(f, "the prompt did not read: {kind}"),
+            Self::SeveralLines => write!(
+                f,
+                "more than one line came to the prompt, which reads one, so nothing was stored. \
+                 What came with the first line was taken away from the terminal, and what comes \
+                 later goes to the shell. A value of several lines goes in by the standard input"
+            ),
+            Self::CutPaste => write!(
+                f,
+                "a paste came to the prompt in pieces and not whole, as over a slow remote line, \
+                 so nothing was stored: paste the value again, or give it on the standard input"
+            ),
+            Self::UnknownKey => write!(
+                f,
+                "a key that types no text came in the line, as an arrow or a key with Ctrl, so \
+                 nothing was stored: type the value again and take a mistake away with Backspace, \
+                 paste it by the menu of the terminal where Ctrl-V does not paste, or give it on \
+                 the standard input where it holds such a character"
+            ),
+            Self::NoText => write!(
+                f,
+                "what came at the prompt is no text, as half of a character is none, so nothing was \
+                 stored: type or paste the value again, or give it on the standard input"
+            ),
+            Self::Unended => write!(
+                f,
+                "the terminal ended before the line typed at the prompt did, so nothing was stored"
+            ),
+            Self::Stopped => write!(
+                f,
+                "the prompt was stopped before its line was taken, so nothing was stored: run the \
+                 command again"
+            ),
+            Self::Unprompted(kind) => {
+                write!(f, "the prompt did not read, so nothing was stored: {kind}")
+            }
             Self::NoConsole => write!(
                 f,
                 "the standard input is a terminal that is no console, as the mintty of Git Bash, \

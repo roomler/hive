@@ -155,7 +155,7 @@ pub fn run(words: &[&str], world: &dyn World, streams: &mut Streams<'_>) -> Code
         Asked::List => listed(world, streams),
         Asked::Check => checked(world, streams),
         Asked::Helper(handle) => helped(world, &handle, streams),
-        asked => changed(world, asked, streams),
+        asked => changed(world, asked, words, streams),
     };
     match ended {
         Ok(code) => code,
@@ -292,8 +292,13 @@ fn use_body(text: &str) -> Secret {
     Secret::new(body)
 }
 
-/// A change of the vault, with its command.
-fn changed(world: &dyn World, asked: Asked, streams: &mut Streams<'_>) -> Result<Code, Ended> {
+/// A change of the vault, with its command, as `words` ask for it.
+fn changed(
+    world: &dyn World,
+    asked: Asked,
+    words: &[&str],
+    streams: &mut Streams<'_>,
+) -> Result<Code, Ended> {
     let daemon = found(world)?;
     serves(daemon.as_ref())?;
     // `made` says that the vault did not stand before this add made it, so that a refused add
@@ -301,7 +306,7 @@ fn changed(world: &dyn World, asked: Asked, streams: &mut Streams<'_>) -> Result
     let (vault, made, change, target, body) = match asked {
         Asked::Add(add) => {
             let handle = add.handle.clone();
-            let value = valued(world, &handle, streams)?;
+            let value = valued(world, &handle, words, streams)?;
             // What an add checks without a vault comes before one is made, so that an add that it
             // refuses leaves no vault behind.
             Vault::fits(&add, &value).map_err(|error| Ended::failed(said(&error)))?;
@@ -342,7 +347,7 @@ fn changed(world: &dyn World, asked: Asked, streams: &mut Streams<'_>) -> Result
         }
         Asked::Rotated(handle) => {
             let vault = holding(world, By::Person, &handle)?;
-            let value = valued(world, &handle, streams)?;
+            let value = valued(world, &handle, words, streams)?;
             let change = vault
                 .rotate(&handle, value)
                 .map_err(|error| Ended::failed(said(&error)))?;
@@ -648,7 +653,12 @@ fn unanswered(error: &io::Error) -> Ended {
 /// The value of `handle`: typed at the prompt where the standard input is a terminal whose echo
 /// it turns off, and read from the standard input where it is no terminal. A terminal whose echo
 /// the prompt cannot turn off gives none, and nothing is read from it.
-fn valued(world: &dyn World, handle: &Handle, streams: &mut Streams<'_>) -> Result<Secret, Ended> {
+fn valued(
+    world: &dyn World,
+    handle: &Handle,
+    words: &[&str],
+    streams: &mut Streams<'_>,
+) -> Result<Secret, Ended> {
     let value = match world.input() {
         Input::Terminal => world.typed(&format!(
             "The value of {} (it is not shown as it is typed): ",
@@ -657,7 +667,24 @@ fn valued(world: &dyn World, handle: &Handle, streams: &mut Streams<'_>) -> Resu
         Input::NoConsole => Err(NoValue::NoConsole),
         Input::Stream => value::from_input(streams.input),
     };
-    value.map_err(|error| Ended::failed(error.to_string()))
+    value.map_err(|error| {
+        Ended::failed(if error == NoValue::SeveralLines {
+            format!("{error}, as in {}", from_a_file(words))
+        } else {
+            error.to_string()
+        })
+    })
+}
+
+/// The command of `words` with its value in a file on its standard input. The words read, so each
+/// is one of the command, a handle or a name of a scope, and none is a value. PowerShell has no `<`.
+fn from_a_file(words: &[&str]) -> String {
+    let command = format!("hive secrets {} < FILE", words.join(" "));
+    if cfg!(windows) {
+        format!("`{command}`, or in PowerShell `cmd /c \"{command}\"`")
+    } else {
+        format!("`{command}`")
+    }
 }
 
 /// What a change that the daemon took says: `what` was done, and then `left` where the value that it

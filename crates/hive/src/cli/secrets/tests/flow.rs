@@ -63,11 +63,11 @@ enum Does {
 }
 
 /// The world of a test: the kit, what its daemon does, the value typed at its prompt where its
-/// input is a terminal, and the token of its grant.
+/// input is a terminal, or why the prompt gives none, and the token of its grant.
 struct Test {
     joined: Joined,
     does: Does,
-    typed: Option<Vec<u8>>,
+    typed: Option<Result<Vec<u8>, NoValue>>,
     no_console: bool,
     store: Cell<Stores>,
     grant: RefCell<Option<GrantToken>>,
@@ -222,7 +222,7 @@ impl World for Test {
     fn typed(&self, words: &str) -> Result<Secret, NoValue> {
         assert!(words.contains("it is not shown"), "{words}");
         self.asked.set(self.asked.get() + 1);
-        Ok(Secret::new(self.typed.clone().expect("a typed value")))
+        self.typed.clone().expect("a typed value").map(Secret::new)
     }
 
     fn grant(&self) -> Option<GrantToken> {
@@ -421,7 +421,7 @@ fn each_change_is_recorded_once_the_daemon_took_it_and_nothing_shows_a_value() {
     let entry = entries(&test);
     assert_eq!(entry.len(), 2, "the value and the key of the matcher");
     // The value of a rotation is typed at the prompt.
-    test.typed = Some(test.value(1));
+    test.typed = Some(Ok(test.value(1)));
     let (code, output, errors) = test.run(&["rotated", "vault:acme/flow"], b"");
     assert_eq!(code, Code::Done, "{errors}");
     outputs.push(output);
@@ -937,6 +937,51 @@ fn a_202_whose_body_does_not_read_finishes_the_change_and_says_so() {
     );
     test.joined
         .no_value_anywhere(&[("the output", &output), ("the errors", errors.as_bytes())]);
+}
+
+/// Several lines at the prompt store nothing, make no vault and tell the daemon of no change, and
+/// the error names the command that takes such a value from the standard input, whose words are
+/// those that were typed.
+#[test]
+fn several_lines_at_the_prompt_change_nothing_and_the_error_says_the_command_for_them() {
+    let mut test = Test::fresh("secrets-several-lines", Does::Hub);
+    test.typed = Some(Err(NoValue::SeveralLines));
+    let add = ["add", "vault:acme/key", "--role", "builder"];
+    let (code, output, errors) = test.run(&add, b"never read");
+    assert_eq!(code, Code::Failed, "{errors}");
+    assert!(output.is_empty());
+    let said = "A value of several lines goes in by the standard input, as in `hive secrets add \
+                vault:acme/key --role builder < FILE`";
+    assert!(errors.contains(said), "{errors}");
+    assert_eq!(
+        errors.contains(
+            "in PowerShell `cmd /c \"hive secrets add vault:acme/key --role builder < FILE\"`"
+        ),
+        cfg!(windows),
+        "{errors}"
+    );
+    assert!(
+        test.vault(By::Book).unwrap().is_none(),
+        "no vault was made for it"
+    );
+    assert_eq!(test.joined.events("secret.stored").len(), 0);
+    // A rotation leaves the value that it was to replace.
+    test.typed = None;
+    let (code, _, errors) = test.run(&add, &test.value(0));
+    assert_eq!(code, Code::Done, "{errors}");
+    let before = (test.stood(By::Book).records().unwrap(), entries(&test));
+    test.typed = Some(Err(NoValue::SeveralLines));
+    let (code, _, errors) = test.run(&["rotated", "vault:acme/key"], b"never read");
+    assert_eq!(code, Code::Failed, "{errors}");
+    assert!(
+        errors.contains("`hive secrets rotated vault:acme/key < FILE`"),
+        "{errors}"
+    );
+    assert_eq!(
+        (test.stood(By::Book).records().unwrap(), entries(&test)),
+        before
+    );
+    assert_eq!(test.joined.events("secret.rotated").len(), 0);
 }
 
 #[test]

@@ -22,6 +22,9 @@
 //! The session bus is the user's own, so the value goes over it as it is (`plain`). The messages
 //! of the bus that carry it, to the service on a `put` and back on a `get`, are freed by `zbus`
 //! without being wiped: each call leaves a copy of the value in freed memory, as age does.
+//!
+//! An error is said in Hive's own words ([`words_of`]). The text that the service or the bus puts
+//! into its answer is never shown, since nothing says what it holds.
 
 use std::collections::HashMap;
 
@@ -77,10 +80,86 @@ pub(crate) fn attributes(entry: &EntryName) -> HashMap<&'static str, String> {
     ])
 }
 
-/// A call of the bus that failed, in words that hold no byte of a value: the messages that carry
-/// one are never shown.
+/// The errors that the bus and the secret service are known by, each by its name.
+const ERRORS: [&str; 28] = [
+    "org.freedesktop.DBus.Error.AccessDenied",
+    "org.freedesktop.DBus.Error.AuthFailed",
+    "org.freedesktop.DBus.Error.Disconnected",
+    "org.freedesktop.DBus.Error.Failed",
+    "org.freedesktop.DBus.Error.InvalidArgs",
+    "org.freedesktop.DBus.Error.IOError",
+    "org.freedesktop.DBus.Error.LimitsExceeded",
+    "org.freedesktop.DBus.Error.NameHasNoOwner",
+    "org.freedesktop.DBus.Error.NoMemory",
+    "org.freedesktop.DBus.Error.NoReply",
+    "org.freedesktop.DBus.Error.NotSupported",
+    "org.freedesktop.DBus.Error.ServiceUnknown",
+    "org.freedesktop.DBus.Error.Spawn.ChildExited",
+    "org.freedesktop.DBus.Error.Spawn.ChildSignaled",
+    "org.freedesktop.DBus.Error.Spawn.ExecFailed",
+    "org.freedesktop.DBus.Error.Spawn.Failed",
+    "org.freedesktop.DBus.Error.Spawn.ForkFailed",
+    "org.freedesktop.DBus.Error.Spawn.ServiceNotFound",
+    "org.freedesktop.DBus.Error.TimedOut",
+    "org.freedesktop.DBus.Error.Timeout",
+    "org.freedesktop.DBus.Error.UnknownInterface",
+    "org.freedesktop.DBus.Error.UnknownMethod",
+    "org.freedesktop.DBus.Error.UnknownObject",
+    "org.freedesktop.DBus.Error.UnknownProperty",
+    "org.freedesktop.Secret.Error.AlreadyExists",
+    "org.freedesktop.Secret.Error.IsLocked",
+    "org.freedesktop.Secret.Error.NoSession",
+    "org.freedesktop.Secret.Error.NoSuchObject",
+];
+
+/// What `error` is, in words of Hive's own: an error of [`ERRORS`] by its name, the failure of a
+/// connection by its kind, and any other by what it is not. The text of an answer, and a name that
+/// is none of these, are the service's to choose, so neither is shown.
+fn words_of(error: &zbus::Error) -> String {
+    let named = |name: &str| match ERRORS.iter().find(|known| **known == name) {
+        Some(known) => format!("the error {known}"),
+        None => "an error that Hive does not know".to_owned(),
+    };
+    match error {
+        zbus::Error::MethodError(name, _, _) => named(name.as_str()),
+        zbus::Error::FDO(error) => named(zbus::DBusError::name(error.as_ref()).as_str()),
+        zbus::Error::Connection(error, _) | zbus::Error::InputOutput(error) => {
+            format!("a failed connection ({})", error.kind())
+        }
+        zbus::Error::Handshake(_) => "a refused connection".to_owned(),
+        zbus::Error::Address(_) => "an address that does not read".to_owned(),
+        _ => "what Hive does not read".to_owned(),
+    }
+}
+
+/// A call of the bus that failed.
 fn failed(error: &zbus::Error) -> BackendError {
-    BackendError::Failed(format!("the secret service answered: {error}"))
+    BackendError::Failed(format!(
+        "the secret service answered with {}",
+        words_of(error)
+    ))
+}
+
+/// The session bus that gave no connection, by `error`: none is there, or it refuses.
+fn unconnected(error: &zbus::Error) -> BackendError {
+    let words = words_of(error);
+    if no_bus(error) {
+        BackendError::Unavailable(format!("no session bus answers: {words}"))
+    } else {
+        BackendError::Failed(format!("the session bus gives no connection: {words}"))
+    }
+}
+
+/// The secret service that opened no session, by `error`: none is on the bus, or it refuses.
+fn unopened(error: &zbus::Error) -> BackendError {
+    if no_service(error) {
+        BackendError::Unavailable(format!(
+            "no secret service answers on the bus: {}",
+            words_of(error)
+        ))
+    } else {
+        failed(error)
+    }
 }
 
 /// Whether the error of the bus `name` says that no program owns the name of the service and the
@@ -154,20 +233,11 @@ impl SecretService {
                 )));
             }
         }
-        .map_err(|error| {
-            if no_bus(&error) {
-                BackendError::Unavailable(format!("no session bus answers: {error}"))
-            } else {
-                BackendError::Failed(format!("the session bus refused: {error}"))
-            }
-        })?;
+        .map_err(|error| unconnected(&error))?;
         let store = Self { bus, interaction };
         match store.open_session() {
             Ok(_) => Ok(store),
-            Err(error) if no_service(&error) => Err(BackendError::Unavailable(format!(
-                "no secret service answers on the bus: {error}"
-            ))),
-            Err(error) => Err(failed(&error)),
+            Err(error) => Err(unopened(&error)),
         }
     }
 
@@ -365,6 +435,7 @@ impl Backend for SecretService {
 #[cfg(test)]
 mod tests {
     use hive_core::handle::Handle;
+    use hive_testkit::canary::Canary;
 
     use super::*;
     use crate::handles::{Mark, VaultId};
@@ -390,13 +461,109 @@ mod tests {
         );
     }
 
+    /// Whatever the service or the bus writes into its answer, its error shows none of it, nor a
+    /// name that is not known.
+    #[test]
+    fn an_error_shows_nothing_that_the_service_wrote() {
+        let canary = Canary::new(29, 1);
+        let planted = String::from_utf8(canary.values()[0].clone()).unwrap();
+        let call = zbus::message::Message::method_call("/", "CreateItem")
+            .and_then(|call| call.build(&()))
+            .unwrap();
+        let answer = |name: &str| {
+            let message =
+                zbus::message::Message::error(&call.header(), "org.freedesktop.DBus.Error.Failed")
+                    .and_then(|error| error.build(&(planted.as_str(),)))
+                    .unwrap();
+            let name = zbus::names::OwnedErrorName::try_from(name).unwrap();
+            zbus::Error::MethodError(name, Some(planted.clone()), message)
+        };
+        let locked = "org.freedesktop.Secret.Error.IsLocked";
+        for (error, said) in [
+            (
+                answer(locked),
+                "the error org.freedesktop.Secret.Error.IsLocked",
+            ),
+            (
+                answer(&format!("org.example.{planted}")),
+                "an error that Hive does not know",
+            ),
+            (
+                zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied(planted.clone()))),
+                "the error org.freedesktop.DBus.Error.AccessDenied",
+            ),
+            (
+                zbus::Error::InputOutput(std::sync::Arc::new(std::io::Error::other(
+                    planted.clone(),
+                ))),
+                "a failed connection (other error)",
+            ),
+            (
+                zbus::Error::Handshake(planted.clone()),
+                "a refused connection",
+            ),
+            (
+                zbus::Error::Address(planted.clone()),
+                "an address that does not read",
+            ),
+            (
+                zbus::Error::Failure(planted.clone()),
+                "what Hive does not read",
+            ),
+        ] {
+            for (shown, before) in [
+                (failed(&error), "the secret service answered with "),
+                (unopened(&error), "the secret service answered with "),
+                (unconnected(&error), "the session bus gives no connection: "),
+            ] {
+                let shown = shown.to_string();
+                assert!(
+                    canary.search("the error", shown.as_bytes()).is_empty(),
+                    "the error shows what the service wrote"
+                );
+                assert!(shown.contains(&format!("{before}{said}")), "{shown}");
+            }
+        }
+        let none = unopened(&answer("org.freedesktop.DBus.Error.ServiceUnknown"));
+        let BackendError::Unavailable(shown) = none else {
+            panic!("a service that nobody owns is no store: {none:?}");
+        };
+        assert_eq!(
+            shown,
+            "no secret service answers on the bus: \
+             the error org.freedesktop.DBus.Error.ServiceUnknown"
+        );
+    }
+
+    /// An address of the bus that does not read is a mistake in a setting, and no node without a
+    /// store. What it holds is not shown.
+    #[test]
+    fn an_address_that_does_not_read_is_said_and_not_shown() {
+        let canary = Canary::new(29, 2);
+        for planted in canary.values() {
+            let address = String::from_utf8(planted.clone()).unwrap();
+            let answer = SecretService::open(&SystemPlace::Bus(address), Interaction::Refused);
+            let Err(BackendError::Failed(shown)) = answer else {
+                panic!("an address that does not read opened, or is no failure");
+            };
+            assert_eq!(
+                shown,
+                "the session bus gives no connection: an address that does not read"
+            );
+        }
+    }
+
     #[test]
     fn a_bus_that_does_not_answer_is_no_store() {
         let place = SystemPlace::Bus("unix:path=/nonexistent/hive-vault-test/bus".to_owned());
-        let answer = SecretService::open(&place, Interaction::Refused);
-        assert!(
-            matches!(answer, Err(BackendError::Unavailable(_))),
-            "{answer:?}"
+        let Err(BackendError::Unavailable(shown)) =
+            SecretService::open(&place, Interaction::Refused)
+        else {
+            panic!("a bus that is not there opened, or is a failure");
+        };
+        assert_eq!(
+            shown,
+            "no session bus answers: a failed connection (entity not found)"
         );
     }
 }
