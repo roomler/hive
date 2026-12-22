@@ -6,44 +6,47 @@ import os from "node:os";
 import path from "node:path";
 import { casesOf, classOf, differencesOf, judgeOf, linesOf, main, readRules, reasonOf } from "./judge.mjs";
 
-const RULES = {
-  classes: { TooDeep: "the depth of an event follows from its parent" },
-  words: { Data: { "an option is one of the item's options": "an option is chosen from the item's list" } },
-};
+const RULES = { Data: { "an option is one of the item's options": "an option is chosen from the item's list" } };
+const DEEP = "the depth of an event follows from its parent";
 
 test("the schema and the reader agree, or a rule across fields explains why they do not", () => {
-  assert.equal(judgeOf("read", undefined, true, RULES).judged, "agree");
-  assert.equal(judgeOf("unread", "Data: a wrong type", false, RULES).judged, "agree");
-  assert.equal(judgeOf("not_an_event", undefined, false, RULES).judged, "agree");
-  assert.deepEqual(judgeOf("read", undefined, false, RULES), { judged: "fault", why: "read by the reader and refused by the schema" });
-  assert.deepEqual(judgeOf("not_an_event", undefined, true, RULES), { judged: "fault", why: "taken by the schema and not an event" });
-  assert.deepEqual(judgeOf("unread", "TooDeep: too deep", true, RULES), { judged: "explained", why: "TooDeep: the depth of an event follows from its parent" });
-  assert.match(judgeOf("unread", "Data: a rule", true, RULES).why, /as Data, which no rule across fields explains/);
-  assert.equal(judgeOf("unread", "no class here", true, RULES).judged, "fault");
-  assert.throws(() => judgeOf("maybe", undefined, true, RULES), /no verdict of the reader/);
+  assert.equal(judgeOf("read", undefined, undefined, true, RULES).judged, "agree");
+  assert.equal(judgeOf("unread", "Data: a wrong type", undefined, false, RULES).judged, "agree");
+  assert.equal(judgeOf("not_an_event", undefined, undefined, false, RULES).judged, "agree");
+  assert.deepEqual(judgeOf("read", undefined, undefined, false, RULES), { judged: "fault", why: "read by the reader and refused by the schema" });
+  assert.deepEqual(judgeOf("not_an_event", undefined, undefined, true, RULES), { judged: "fault", why: "taken by the schema and not an event" });
+  assert.deepEqual(judgeOf("unread", "TooDeep: too deep", DEEP, true, RULES), { judged: "explained", why: "TooDeep: the depth of an event follows from its parent" });
+  // The reason explains what the schema takes and the reader leaves unread, and nothing else.
+  assert.equal(judgeOf("unread", "TooDeep: too deep", DEEP, false, RULES).judged, "agree", "refused by both");
+  assert.equal(judgeOf("read", undefined, DEEP, false, RULES).judged, "fault");
+  assert.equal(judgeOf("not_an_event", undefined, DEEP, true, RULES).judged, "fault");
+  assert.equal(judgeOf("unread", "no class here", DEEP, true, RULES).judged, "fault");
+  // An error of form carries no reason, so one that the schema takes is a fault.
+  for (const [cls, why] of [["Status", undefined], ["TooDeep", undefined], ["TooDeep", ""]]) assert.equal(judgeOf("unread", `${cls}: words`, why, true, readRules()).judged, "fault", cls);
+  assert.match(judgeOf("unread", "Data: a rule", undefined, true, RULES).why, /as Data, which no rule across fields explains/);
+  assert.equal(judgeOf("unread", "no class here", undefined, true, RULES).judged, "fault");
+  assert.throws(() => judgeOf("maybe", undefined, undefined, true, RULES), /no verdict of the reader/);
   assert.equal(classOf("Spine: a gap"), "Spine");
   assert.equal(classOf(undefined), null);
   // A class that also holds errors of form is explained only by the words of an error of a rule across fields.
-  assert.deepEqual(judgeOf("unread", "Data: the data of needs_you.raised: an option is one of the item's options at line 1 column 9", true, RULES), {
+  assert.deepEqual(judgeOf("unread", "Data: the data of needs_you.raised: an option is one of the item's options at line 1 column 9", undefined, true, RULES), {
     judged: "explained",
     why: "Data: an option is chosen from the item's list",
   });
-  assert.equal(judgeOf("unread", "Data: the data of needs_you.raised: invalid type: string, expected u32", true, RULES).judged, "fault");
-  assert.equal(judgeOf("unread", "Data: the data of needs_you.raised: invalid type: string, expected u32", false, RULES).judged, "agree", "an error of form that the schema refuses as well");
-  assert.equal(judgeOf("unread", "Needs: an option is one of the item's options", true, RULES).judged, "fault", "the words hold only under their class");
+  assert.equal(judgeOf("unread", "Data: the data of needs_you.raised: invalid type: string, expected u32", undefined, true, RULES).judged, "fault");
+  assert.equal(judgeOf("unread", "Data: the data of needs_you.raised: invalid type: string, expected u32", undefined, false, RULES).judged, "agree", "an error of form that the schema refuses as well");
+  assert.equal(judgeOf("unread", "Needs: an option is one of the item's options", undefined, true, RULES).judged, "fault", "the words hold only under their class");
   // The words hold only where the reader's word on the data of a kind begins with them.
   assert.equal(reasonOf("Data: the data of needs_you.raised: a reason: more"), "a reason: more");
   assert.equal(reasonOf("Data: a wrong type"), null);
   assert.equal(reasonOf(undefined), null);
-  assert.equal(judgeOf("unread", "Data: the data of needs_you.raised: invalid type: an option is one of the item's options", true, RULES).judged, "fault", "words inside an error of form");
-  assert.equal(judgeOf("unread", "Data: an option is one of the item's options", true, RULES).judged, "fault", "words with no kind before them");
+  assert.equal(judgeOf("unread", "Data: the data of needs_you.raised: invalid type: an option is one of the item's options", undefined, true, RULES).judged, "fault", "words inside an error of form");
+  assert.equal(judgeOf("unread", "Data: an option is one of the item's options", undefined, true, RULES).judged, "fault", "words with no kind before them");
   // A depth or an actor that breaks what the kind itself declares, which the schema states, is no rule across fields.
-  for (const cls of ["KindDepth", "KindActor"]) assert.equal(judgeOf("unread", `${cls}: the envelope lacks an id that the kind needs`, true, readRules()).judged, "fault", cls);
-  // The list of the lane names each class with its reason, and each of the words of a class, in words.
-  const rules = readRules();
-  for (const [cls, why] of Object.entries(rules.classes)) assert.ok(/^[A-Z][A-Za-z0-9]*$/.test(cls) && why.length > 10, cls);
-  for (const [cls, words] of Object.entries(rules.words)) {
-    assert.ok(!Object.hasOwn(rules.classes, cls), `${cls} is explained whole or by its words, not both`);
+  for (const cls of ["KindDepth", "KindActor"]) assert.equal(judgeOf("unread", `${cls}: the envelope lacks an id that the kind needs`, undefined, true, readRules()).judged, "fault", cls);
+  // The list of the lane names each of the words of a class with its reason, in words.
+  for (const [cls, words] of Object.entries(readRules())) {
+    assert.match(cls, /^[A-Z][A-Za-z0-9]*$/);
     for (const [w, why] of Object.entries(words)) assert.ok(w.length > 10 && why.length > 10, w);
   }
 });
@@ -52,7 +55,7 @@ test("the differences of the cases count each answer", () => {
   const cases = [...casesOf(
     [
       { source: "golden", kind: "run.started", text: '{"ok":1}', verdict: "read" },
-      { source: "golden", kind: "run.started", path: "/a", change: "retyped", text: '{"ok":2}', verdict: "unread", error: "TooDeep: x" },
+      { source: "golden", kind: "run.started", path: "/a", change: "retyped", text: '{"ok":2}', verdict: "unread", error: "TooDeep: x", across: DEEP },
       { source: "generated", kind: "run.ended", path: "/b", change: "left_out", text: '{"no":1}', verdict: "read" },
       { source: "generated", kind: "run.ended", path: "", change: "added", text: "{", verdict: "not_an_event" },
     ]

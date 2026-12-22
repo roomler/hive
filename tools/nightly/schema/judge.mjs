@@ -5,11 +5,12 @@
 // crates/hive-core/schema/event.schema.json, by Ajv (draft 2020-12, strict, with its formats),
 // and that answer held to the reader's verdict:
 //   read by the reader, refused by the schema          a fault, always
-//   taken by the schema, left unread by the reader     explained where rules.json lists the class
-//                                                      of the reader's error, or the words with
-//                                                      which its word on the data of a kind begins
-//                                                      under a class that also holds errors of
-//                                                      form, a fault otherwise
+//   taken by the schema, left unread by the reader     explained where the case carries the reason
+//                                                      of a rule across fields, which the core gives
+//                                                      with the error, or where rules.json lists the
+//                                                      words with which the reader's word on the data
+//                                                      of a kind begins, under a class that also
+//                                                      holds errors of form, a fault otherwise
 //   taken by the schema, not an event at all           a fault
 //   refused by both, or taken by both                  they agree
 // It prints its judgement, and writes it to the file that --out names, for the lane (lane.mjs).
@@ -34,36 +35,37 @@ export const classOf = (error) => /^([A-Za-z0-9]+):/.exec(error ?? "")?.[1] ?? n
 export const reasonOf = (error) => /^[A-Za-z0-9]+: the data of [a-z0-9_]+\.[a-z0-9_]+: (.*)$/s.exec(error ?? "")?.[1] ?? null;
 
 /**
- * The rules across fields of the lane: each class of an error of the reader that a rule across
- * fields explains whole, by its reason, and for a class that also holds errors of form, such as
- * `Data`, the words of each of its errors that a rule across fields explains, by its reason.
- * @typedef {{ classes: Record<string, string>, words?: Record<string, Record<string, string>> }} Rules
+ * The rules across fields that the core cannot sort by the error alone: for a class that also holds
+ * errors of form, `Data`, the words of each of its errors that a rule across fields explains, by
+ * its reason. The core sorts every other error whole, and the case carries its reason.
+ * @typedef {Record<string, Record<string, string>>} Rules
  */
 
 /**
  * The judgement of one case.
  * @param {"read"|"unread"|"not_an_event"} verdict what the reader says
  * @param {string|undefined} error the error of an unread case, as `Class: words`
+ * @param {string|undefined} across the reason of the error where the core sorts it as a rule across fields
  * @param {boolean} takes whether the schema takes the text
- * @param {Rules} rules the classes, and the words of a class, that a rule across fields explains
+ * @param {Rules} rules the words of a class that a rule across fields explains
  * @returns {{ judged: "agree"|"explained"|"fault", why: string }}
  */
-export function judgeOf(verdict, error, takes, rules) {
+export function judgeOf(verdict, error, across, takes, rules) {
   if (verdict === "read") return takes ? { judged: "agree", why: "taken by both" } : { judged: "fault", why: "read by the reader and refused by the schema" };
   if (!takes) return { judged: "agree", why: "refused by both" };
   if (verdict === "not_an_event") return { judged: "fault", why: "taken by the schema and not an event" };
   if (verdict !== "unread") throw new Error(`no verdict of the reader: ${JSON.stringify(verdict)}`);
   const cls = classOf(error);
-  if (cls !== null && Object.hasOwn(rules.classes, cls)) return { judged: "explained", why: `${cls}: ${rules.classes[cls]}` };
-  const reason = cls !== null && Object.hasOwn(rules.words ?? {}, cls) ? reasonOf(error) : null;
-  const words = reason === null ? undefined : Object.entries(rules.words[cls]).find(([w]) => reason.startsWith(w));
+  if (cls !== null && across) return { judged: "explained", why: `${cls}: ${across}` };
+  const reason = cls !== null && Object.hasOwn(rules, cls) ? reasonOf(error) : null;
+  const words = reason === null ? undefined : Object.entries(rules[cls]).find(([w]) => reason.startsWith(w));
   if (words) return { judged: "explained", why: `${cls}: ${words[1]}` };
   return { judged: "fault", why: `taken by the schema and unread by the reader, as ${cls ?? "an error of no class"}, which no rule across fields explains` };
 }
 
 /**
  * The differences of the cases: a count of each answer, and the faults, at most `most` of them.
- * @param {Iterable<{ text: string, verdict: string, error?: string, kind?: string, path?: string, change?: string, source: string }>} cases
+ * @param {Iterable<{ text: string, verdict: string, error?: string, across?: string, kind?: string, path?: string, change?: string, source: string }>} cases
  * @param {(value: unknown) => boolean} validate the schema
  * @param {Rules} rules
  */
@@ -81,7 +83,7 @@ export function differencesOf(cases, validate, rules, most = 50) {
       value = undefined;
     }
     const takes = value !== undefined && validate(value) === true;
-    const { judged, why } = judgeOf(c.verdict, c.error, takes, rules);
+    const { judged, why } = judgeOf(c.verdict, c.error, c.across, takes, rules);
     counts[judged]++;
     if (judged === "explained") byClass[classOf(c.error)] = (byClass[classOf(c.error)] ?? 0) + 1;
     if (judged === "fault" && faults.length < most) faults.push({ source: c.source, kind: c.kind ?? null, path: c.path ?? null, change: c.change ?? null, why });
@@ -130,7 +132,7 @@ export function* linesOf(file, piece = 1 << 20) {
   }
 }
 
-/** The rules across fields, from rules.json beside this file. */
+/** The words of a rule across fields, from rules.json beside this file. */
 export const readRules = () => JSON.parse(fs.readFileSync(path.join(HERE, "rules.json"), "utf8"));
 
 /** The validator of the exported schema, from the Ajv of this folder. */

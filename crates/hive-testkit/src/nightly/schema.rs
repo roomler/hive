@@ -13,7 +13,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use hive_core::event::{Data, Depth, EventError, ReadEvent, Unread, Who};
+use hive_core::event::{Data, Depth, ErrorSort, EventError, ReadEvent, Unread, Who};
 use hive_core::strategy::{event_of, generators, runner_of};
 use proptest::strategy::{Strategy, ValueTree};
 use serde::Serialize;
@@ -43,6 +43,10 @@ pub enum Verdict {
     Unread {
         /// The class of the error, the name of its variant, then what it says.
         error: String,
+        /// Why no schema states the rule that the error is of, where the core sorts it as a rule
+        /// across fields ([`EventError::sort`]); none for an error of form.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        across: Option<&'static str>,
     },
     /// No event at all: not an object, or no id of an event.
     NotAnEvent,
@@ -104,14 +108,20 @@ fn variant(error: &EventError) -> String {
         .collect()
 }
 
-/// The class of the error that keeps a text unread: the name of its variant, but [`KIND_DEPTH`]
-/// and [`KIND_ACTOR`] for a depth or an actor that breaks what the kind itself declares. The
-/// reader gives both the same error as a depth or an actor that the data of a kind asks for, so
-/// the classes `TooShallow`, `TooDeep`, `NoActor` and `Actor` keep only the rules across the
-/// envelope and the data.
-fn class_of(unread: &Unread) -> String {
+/// The class of the error that keeps a text unread, and the reason of a rule across fields. The
+/// class is the name of its variant, but [`KIND_DEPTH`] and [`KIND_ACTOR`] for a depth or an actor
+/// that breaks what the kind itself declares, with no reason. The reader gives both the same error
+/// as a depth or an actor that the data of a kind asks for, so the classes `TooShallow`,
+/// `TooDeep`, `NoActor` and `Actor` keep only the rules across the envelope and the data.
+fn class_of(unread: &Unread) -> (String, Option<&'static str>) {
     let error = unread.error();
-    let class = variant(error);
+    let class = (
+        variant(error),
+        match error.sort() {
+            ErrorSort::Form => None,
+            ErrorSort::Across(reason) => Some(reason),
+        },
+    );
     if !matches!(
         error,
         EventError::TooShallow | EventError::TooDeep | EventError::NoActor | EventError::Actor
@@ -143,9 +153,9 @@ fn class_of(unread: &Unread) -> String {
         .and_then(|event| event.get("actor").cloned())
         .is_some_and(|actor| !actor.is_null());
     if depth < least || depth > most {
-        KIND_DEPTH.to_owned()
+        (KIND_DEPTH.to_owned(), None)
     } else if matches!((who, actor), (Who::Needed, false) | (Who::Absent, true)) {
-        KIND_ACTOR.to_owned()
+        (KIND_ACTOR.to_owned(), None)
     } else {
         class
     }
@@ -158,9 +168,13 @@ pub fn verdict(text: &str) -> Verdict {
     };
     match ReadEvent::from_text(raw) {
         Ok(ReadEvent::Read(_)) => Verdict::Read,
-        Ok(ReadEvent::Unread(unread)) => Verdict::Unread {
-            error: format!("{}: {}", class_of(&unread), unread.error()),
-        },
+        Ok(ReadEvent::Unread(unread)) => {
+            let (class, across) = class_of(&unread);
+            Verdict::Unread {
+                error: format!("{class}: {}", unread.error()),
+                across,
+            }
+        }
         Err(_) => Verdict::NotAnEvent,
     }
 }
@@ -525,11 +539,62 @@ mod tests {
         assert_ne!(value["verdict"], "read");
     }
 
-    /// The class of a text that the reader keeps unread, or none.
+    /// The class of a text that the reader keeps unread, or none. A depth or an actor that the
+    /// kind declares comes with no reason, which would explain it to the judge.
     fn class(text: &str) -> Option<String> {
         match verdict(text) {
-            Verdict::Unread { error } => error.split_once(':').map(|(c, _)| c.to_owned()),
+            Verdict::Unread { error, across } => error.split_once(':').map(|(c, _)| {
+                assert!(
+                    across.is_none() || (c != KIND_DEPTH && c != KIND_ACTOR),
+                    "{error} is stated by the schema"
+                );
+                c.to_owned()
+            }),
             _ => None,
+        }
+    }
+
+    #[test]
+    fn a_case_says_why_only_where_the_core_sorts_its_error_as_a_rule_across_fields() {
+        let event: Value = golden()
+            .iter()
+            .map(|t| serde_json::from_str::<Value>(t).expect("JSON"))
+            .find(|e| !e["session"].is_null())
+            .expect("a golden event in a session");
+        let changed = |place: &str, value: Value| {
+            let mut changed = event.clone();
+            changed[place] = value;
+            let case = case(
+                "golden",
+                changed.to_string(),
+                Some(format!("/{place}")),
+                Some("retyped"),
+            );
+            serde_json::to_value(&case).expect("a case is written")
+        };
+        // A session without its agent: the ids of the tree, a rule across fields.
+        let gap = changed("agent", Value::Null);
+        let ErrorSort::Across(reason) = EventError::TreeGap.sort() else {
+            panic!("a gap of the tree is a rule across fields");
+        };
+        assert_eq!(gap["across"], reason, "{gap}");
+        assert!(
+            gap["error"]
+                .as_str()
+                .is_some_and(|e| e.starts_with("TreeGap: ")),
+            "{gap}"
+        );
+        // Errors of form, which the schema states: the case says no reason.
+        for (place, value, class) in [
+            ("kind", "no.kind_of_this_build".into(), "UnknownKind: "),
+            ("data", Value::Bool(true), "Data: "),
+        ] {
+            let form = changed(place, value);
+            assert!(
+                form["error"].as_str().is_some_and(|e| e.starts_with(class)),
+                "{form}"
+            );
+            assert_eq!(form.get("across"), None, "{form}");
         }
     }
 
@@ -625,57 +690,6 @@ mod tests {
         }
     }
 
-    /// Whether an error of the reader is one of form, which the exported schema states, or else a
-    /// rule across fields, which it cannot state. A new error is sorted here before the kit builds.
-    fn of_form(error: &EventError) -> bool {
-        match error {
-            EventError::KindName
-            | EventError::VersionZero
-            | EventError::NoUpcast(_)
-            | EventError::Data { .. }
-            | EventError::Envelope(_)
-            | EventError::UnknownKind
-            | EventError::NotVersion
-            | EventError::LaterVersion
-            | EventError::NoParts
-            | EventError::Attempt
-            | EventError::Status
-            | EventError::Scope => true,
-            EventError::TreeGap
-            | EventError::TooShallow
-            | EventError::TooDeep
-            | EventError::NoActor
-            | EventError::Actor
-            | EventError::Id
-            | EventError::Spine(_)
-            | EventError::Duplicate
-            | EventError::SessionId
-            | EventError::Worker
-            | EventError::Mirror
-            | EventError::Launch
-            | EventError::SameModel
-            | EventError::Door
-            | EventError::Match
-            | EventError::Needs(_)
-            | EventError::Task(_)
-            | EventError::Passed
-            | EventError::Plan(_)
-            | EventError::Question
-            | EventError::Finding(_)
-            | EventError::Step
-            | EventError::Iteration
-            | EventError::Rung
-            | EventError::Firing
-            | EventError::Profile
-            | EventError::Message
-            | EventError::Artifact
-            | EventError::Workspace
-            | EventError::Import
-            | EventError::Defined
-            | EventError::Timer => false,
-        }
-    }
-
     /// The text of every source file of `hive-core`, where the reader writes its messages.
     fn sources_of_the_reader() -> String {
         fn walk(folder: &std::path::Path, text: &mut String) {
@@ -694,100 +708,34 @@ mod tests {
     }
 
     #[test]
-    fn the_rules_across_fields_of_the_lane_explain_no_error_of_form() {
-        let errors = [
-            EventError::KindName,
-            EventError::VersionZero,
-            EventError::NoUpcast("a.kind"),
-            EventError::Data {
-                kind: "a.kind",
-                reason: String::new(),
-            },
-            EventError::Envelope(String::new()),
-            EventError::UnknownKind,
-            EventError::NotVersion,
-            EventError::LaterVersion,
-            EventError::TreeGap,
-            EventError::TooShallow,
-            EventError::TooDeep,
-            EventError::NoActor,
-            EventError::Actor,
-            EventError::Id,
-            EventError::Duplicate,
-            EventError::SessionId,
-            EventError::Worker,
-            EventError::Mirror,
-            EventError::Launch,
-            EventError::NoParts,
-            EventError::Attempt,
-            EventError::Status,
-            EventError::SameModel,
-            EventError::Door,
-            EventError::Match,
-            EventError::Passed,
-            EventError::Question,
-            EventError::Step,
-            EventError::Iteration,
-            EventError::Rung,
-            EventError::Firing,
-            EventError::Profile,
-            EventError::Message,
-            EventError::Artifact,
-            EventError::Workspace,
-            EventError::Import,
-            EventError::Defined,
-            EventError::Timer,
-            EventError::Scope,
-        ];
-        let mut form: Vec<String> = errors.iter().filter(|e| of_form(e)).map(variant).collect();
-        form.extend([KIND_DEPTH.to_owned(), KIND_ACTOR.to_owned()]);
-        assert_eq!(
-            form,
-            [
-                "KindName",
-                "VersionZero",
-                "NoUpcast",
-                "Data",
-                "Envelope",
-                "UnknownKind",
-                "NotVersion",
-                "LaterVersion",
-                "NoParts",
-                "Attempt",
-                "Status",
-                "Scope",
-                KIND_DEPTH,
-                KIND_ACTOR,
-            ]
-        );
-        let mut rules: Vec<String> = errors.iter().filter(|e| !of_form(e)).map(variant).collect();
-        // The errors that hold an error of their own, each a rule across fields.
-        rules.extend(["Spine", "Needs", "Task", "Plan", "Finding"].map(str::to_owned));
+    fn the_words_of_the_lane_are_messages_of_the_reader_on_the_data_of_a_kind() {
         let file = golden_folder().join("../../../tools/nightly/schema/rules.json");
         let lane: Value =
             serde_json::from_str(&fs::read_to_string(&file).expect("rules.json reads"))
                 .expect("rules.json is JSON");
-        let classes = lane["classes"].as_object().expect("the classes");
-        for class in classes.keys() {
-            assert!(
-                !form.contains(class),
-                "{class} is a class of form, which the schema states: rules.json explains it whole"
-            );
-            assert!(rules.contains(class), "{class} is no class of the reader");
-        }
+        // The one error of form that carries what the reader said of a rule across fields. The core
+        // sorts every other one whole.
+        let data = EventError::Data {
+            kind: "a.kind",
+            reason: String::new(),
+        };
+        assert_eq!(data.sort(), ErrorSort::Form);
+        let classes: Vec<&String> = lane.as_object().expect("the classes").keys().collect();
+        assert_eq!(
+            classes,
+            [&variant(&data)],
+            "rules.json explains by words alone, and only an error of the data of a kind"
+        );
         let sources = sources_of_the_reader();
-        let words = lane["words"].as_object().expect("the words");
-        for (class, words) in words {
+        let words = lane[variant(&data)]
+            .as_object()
+            .expect("the words of a class");
+        assert!(!words.is_empty(), "the lane has words");
+        for word in words.keys() {
             assert!(
-                form.contains(class),
-                "{class} is explained by its words only where it also holds errors of form"
+                sources.contains(&format!("\"{word}\"")),
+                "the words {word:?} are no message that the reader writes"
             );
-            for word in words.as_object().expect("the words of a class").keys() {
-                assert!(
-                    sources.contains(&format!("\"{word}\"")),
-                    "the words {word:?} of {class} are no message that the reader writes"
-                );
-            }
         }
     }
 
