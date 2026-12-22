@@ -1,0 +1,587 @@
+//! What the job of a hook reads for the rules (block B28, `crate::rules`), beside the input: the
+//! version of the harness that the hook states, and the cache of the session that asks. And what it
+//! keeps of their answers: the answer to each input of late, and when a rule was last said not to
+//! be reached.
+//!
+//! # The version that a hook states
+//!
+//! The body of a hook of some harnesses names no version of its harness, and an adapter gives an
+//! ask, and a reply that says more than go on, only under a version that it was tested against
+//! (`hive_adapter::Input::stated`). So the shim of a session that Hive launched states the version
+//! that the launch knows, by the header [`HARNESS_VERSION`] (`cli/hook`), and the frame of the spool keeps it
+//! (`spool.rs`, [`Note::stated`]). A header that is empty, given twice or no text of a version
+//! states nothing, and never refuses the hook: such a hook is observed, and no rule steers it.
+//!
+//! What a hook states is the word of whoever posts it, and any session of the node can post one.
+//! So the version counts only where the daemon knows it as well ([`known`]): this home launched the
+//! session that the input names, and with that version ([`Launches`]). A session that was not
+//! launched gains nothing by naming a version, and one that names another version than its launch
+//! is asked nothing. The adapter is told only a version that counts.
+//!
+//! # The cache that the guard reads
+//!
+//! The cache guard (`hive_rules::guard`) stands on a prompt that nobody typed, and reads whether
+//! the cache of the session is warm and how large its context is. Both are of the projection of
+//! cost that the hub follows, which holds what every answered hook and every part of the
+//! telemetry wrote: the job reads it on the thread of the keeper, under the lock of the
+//! projections, and only for such a prompt. A read of the API that holds that lock then holds up
+//! the job, and with it the hooks queued behind it. No other job of a hook takes the lock. A
+//! session of which the projection knows no cache gives none, and the guard then holds nothing.
+//!
+//! # The time of an answer
+//!
+//! The shim gives up after its wait, and the harness then goes on as though no rule stood
+//! ([`shim_waits`]). So one bound holds all that the daemon does for an answer, from the moment at
+//! which the request came ([`Since`], [`Due`]): the queue of the hub and of the writer, the ask, the
+//! commit, and the wait for the sync. The ask gets what the queue left of the bound, and
+//! [`ASK_MOST`](hive_rules::list::asker::ASK_MOST) of it at the most.
+//!
+//! - Where the bound has passed before the ask, no rule is asked. The answer is the one of a list
+//!   that cannot be reached ([`unasked`]): the refusal of the first rule at the point that fails
+//!   closed, recorded as unreached, or the answer that goes on.
+//! - Where only the last third of the shim's wait is left, which the commit and the way back to
+//!   the shim need, no rule is asked either, and nothing is answered but `503 busy`. The log holds
+//!   no decision, and the shim, or the frame that it left in the spool, stands. The same holds
+//!   where the shim's wait passed while the list was asked. So the log never says of an answer that
+//!   it was applied where the daemon knew it to be too late.
+//!
+//! An answer that the daemon sent in time and that nobody read is not known here: the shim may
+//! have given up while the answer was on its way, or its harness may have ended it. Only the frame
+//! that such a shim leaves in the spool says so.
+//!
+//! # The answer to an input taken before
+//!
+//! An input that the hub took before gets the answer that the list gave it then, which the log may
+//! hold a decision of, whatever list is in force now ([`Answers`]). The record is in memory and
+//! holds the last [`MOST`] inputs that were asked. An input that comes again after a restart of the
+//! daemon, or after more of them, is asked of the list in force then, and its answer writes
+//! nothing: a decision is an event, which holds neither the reason nor the text that the harness
+//! was given.
+//!
+//! # A list that was not reached
+//!
+//! Where a rule panicked or took too long, the ask is answered as each rule declared
+//! (`hive_rules::list::asker`), and a rule that fails closed leaves its decision in the log. A rule
+//! that fails open leaves none, so the daemon says it on its standard error, a line for each rule
+//! and minute at the most ([`Unasked`]).
+
+use core::time::Duration;
+use std::collections::{BTreeMap, VecDeque};
+
+use hive_adapter::HarnessVersion;
+use hive_claude::adapter::HARNESS;
+use hive_core::name::RuleName;
+use hive_core::time::Timestamp;
+use hive_rules::contract::{Answer, Answered, Ask, Go, Point, Subject, Typed};
+use hive_rules::guard::CacheNow;
+use hive_rules::list::asker::{Asked, Asker, Unreached};
+use hive_rules::points;
+use hive_store::log::follow::Followers;
+use hive_store::projections::cost::Cost;
+use serde::Deserialize;
+
+use super::spool::Note;
+use super::stamp::Stamp;
+use crate::cli::hook::{ANSWER_WAIT, HARNESS_VERSION, WAITED_ANSWER_WAIT};
+use crate::rules::hook::{Decided, decisions};
+
+/// The most inputs whose answers the hub knows again: far more than the harnesses of a node have
+/// under way at once. The oldest goes first.
+pub const MOST: usize = 1024;
+
+/// The least milliseconds between two lines that say that one rule was not reached.
+pub const SAID_EVERY_MS: u64 = 60_000;
+
+/// When a request came, on the clock of the hub, and the most that an answer of the rules to it may
+/// take from then on (the module doc, The time of an answer).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Since {
+    /// When the request came.
+    pub at: Timestamp,
+    /// The most for the queue, the ask, the commit and the wait for the sync together.
+    pub most: Duration,
+}
+
+/// How long the shim of a hook of `harness` waits for the daemon where the hook asks the rules at
+/// `point` (`cli/hook`): a second at the end of a turn or of a session, for which Claude Code waits
+/// in any case, and milliseconds at every other point.
+pub fn shim_waits(harness: &str, point: Point) -> Duration {
+    match point {
+        Point::AgentSaysDone | Point::SessionAboutToClose if harness == HARNESS => {
+            WAITED_ANSWER_WAIT
+        }
+        _ => ANSWER_WAIT,
+    }
+}
+
+/// When the answer of the rules to one ask is due (the module doc, The time of an answer).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Due {
+    since: Since,
+    shim: Duration,
+}
+
+impl Due {
+    /// When the answer at `point` to a hook of `harness` is due whose request came at `since`.
+    pub fn of(since: Since, harness: &str, point: Point) -> Self {
+        Self {
+            since,
+            shim: shim_waits(harness, point),
+        }
+    }
+
+    /// How long ago the request came at `now`, and nothing where the clock went back.
+    fn gone(&self, now: Timestamp) -> Duration {
+        now.since(self.since.at).map_or(Duration::ZERO, |gone| {
+            Duration::from_millis(gone.as_millis())
+        })
+    }
+
+    /// Where in its wait the shim must have an answer on its way: at two thirds of it. The last
+    /// third is for the commit and the way back.
+    fn line(&self) -> Duration {
+        self.shim - self.shim / 3
+    }
+
+    /// What is left at `now` for the ask, and after it for the wait for the sync: of the bound of
+    /// the request, or up to the line of a shim that waits a second.
+    pub fn left(&self, now: Timestamp) -> Duration {
+        let most = if self.shim > ANSWER_WAIT {
+            self.line()
+        } else {
+            self.since.most
+        };
+        most.saturating_sub(self.gone(now))
+    }
+
+    /// Whether at `now` too little is left for the commit and the way back, so that no rule is
+    /// asked and nothing is decided.
+    pub fn is_late(&self, now: Timestamp) -> bool {
+        self.gone(now) >= self.line()
+    }
+
+    /// Whether at `now` the shim has given up.
+    pub fn is_over(&self, now: Timestamp) -> bool {
+        self.gone(now) >= self.shim
+    }
+}
+
+/// What is decided of `ask` where no time was left to ask the list of `asker`, at `now`: what each
+/// rule at its point declared for a list that cannot be reached (the module doc, The time of an
+/// answer).
+pub fn unasked(asker: &Asker, ask: Ask, now: Timestamp) -> Decided {
+    let can_refuse = ask.can.and(ask.point.most()).refuse;
+    let asked = Asked::Unreached {
+        why: Unreached::TooLong,
+        answer: asker
+            .unreachables()
+            .answer(ask.point, Answered::Node, can_refuse),
+    };
+    Decided {
+        decisions: decisions(ask.point, &asked),
+        asked,
+        ask,
+        started: now,
+        ended: now,
+        by: None,
+    }
+}
+
+/// What the list in force answered to an input.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Ruled {
+    /// The answer, or the one of a list where no rule matches.
+    pub answer: Answer,
+    /// Whether the log holds a decision of a rule on the input.
+    pub decides: bool,
+}
+
+impl Ruled {
+    /// Whether the answer holds back what passes: a rule refused it, or holds it for the person.
+    pub fn holds_back(&self) -> bool {
+        !matches!(self.answer.go, Go::On)
+    }
+
+    /// Whether the answer waits for the sync of its decision (the module doc of `hub.rs`, The
+    /// rules): a rule decided, and what passes goes on.
+    pub fn waits_for_the_sync(&self) -> bool {
+        self.decides && !self.holds_back()
+    }
+}
+
+/// The answers of the list to the inputs that the hub took of late, by their stamps (the module
+/// doc).
+#[derive(Default, Debug)]
+pub struct Answers(VecDeque<(Stamp, Ruled)>);
+
+impl Answers {
+    /// The answer to the input of `stamp`, or `None` where the record holds none.
+    pub fn of(&self, stamp: &Stamp) -> Option<Ruled> {
+        self.0
+            .iter()
+            .rev()
+            .find(|(of, _)| of == stamp)
+            .map(|(_, ruled)| ruled.clone())
+    }
+
+    /// The input of `stamp` was answered with `ruled`.
+    pub fn keep(&mut self, stamp: Stamp, ruled: Ruled) {
+        if self.0.len() >= MOST {
+            self.0.pop_front();
+        }
+        self.0.push_back((stamp, ruled));
+    }
+
+    /// The input of `stamp` was not kept, so it was answered with nothing.
+    pub fn not_kept(&mut self, stamp: &Stamp) {
+        self.0.retain(|(of, _)| of != stamp);
+    }
+}
+
+/// An ask that the list did not answer.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct NotReached {
+    /// The rule that was asked last, which held the ask up, or `None` where none was asked.
+    rule: Option<RuleName>,
+    why: Unreached,
+    point: Point,
+    /// The rule that fails closed and refused what passes, if any.
+    closed: Option<RuleName>,
+}
+
+impl NotReached {
+    /// What `decided` says of the ask, whose last rule was `rule`, or `None` where the list
+    /// answered.
+    pub fn of(decided: &Decided, rule: Option<RuleName>) -> Option<Self> {
+        let Asked::Unreached { why, answer } = &decided.asked else {
+            return None;
+        };
+        Some(Self {
+            rule,
+            why: *why,
+            point: decided.ask.point,
+            closed: match &answer.go {
+                Go::Refused { by, .. } => Some(by.clone()),
+                _ => None,
+            },
+        })
+    }
+
+    /// An ask at `point` that came too late for the list, and to which nothing was answered.
+    pub fn too_late(point: Point) -> Self {
+        Self {
+            rule: None,
+            why: Unreached::TooLong,
+            point,
+            closed: None,
+        }
+    }
+
+    /// The line that says it.
+    fn line(&self) -> String {
+        let point = points::name(self.point);
+        let who = self.rule.as_ref().map_or_else(
+            || "the list of rules".to_owned(),
+            |rule| format!("the rule {rule}"),
+        );
+        let what = match self.why {
+            Unreached::Panicked => "panicked",
+            Unreached::TooLong => "gave no answer in time",
+            Unreached::Busy => "has not come back from an ask before this one",
+            Unreached::Gone => "has no thread that asks it",
+        };
+        let then = self.closed.as_ref().map_or_else(
+            || "what passed went on, asked of no rule".to_owned(),
+            |rule| format!("the rule {rule}, which fails closed, refused what passed"),
+        );
+        format!("hive daemon: {who} {what} at {point}, so {then}")
+    }
+}
+
+/// When each rule was last said not to be reached (the module doc).
+#[derive(Default, Debug)]
+pub struct Unasked(BTreeMap<Option<String>, Timestamp>);
+
+impl Unasked {
+    /// The line that says `not` at `now`, or `None` where one said it of the same rule less than
+    /// [`SAID_EVERY_MS`] before.
+    pub fn line(&mut self, not: &NotReached, now: Timestamp) -> Option<String> {
+        let rule = not.rule.as_ref().map(ToString::to_string);
+        let soon = |last: &Timestamp| {
+            now.since(*last)
+                .is_some_and(|since| since.as_millis() < SAID_EVERY_MS)
+        };
+        if self.0.get(&rule).is_some_and(soon) {
+            return None;
+        }
+        self.0.insert(rule, now);
+        Some(not.line())
+    }
+}
+
+/// The version that the headers of a hook state, or `None` where they state none that reads (the
+/// module doc).
+pub fn stated(headers: &[(&str, &str)]) -> Option<HarnessVersion> {
+    let mut given = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case(HARNESS_VERSION))
+        .map(|(_, value)| *value);
+    match (given.next(), given.next()) {
+        (Some(text), None) => HarnessVersion::from_reported(text).ok(),
+        _ => None,
+    }
+}
+
+/// The version that the frame of a hook of the spool keeps, or `None` where it keeps none that
+/// reads.
+pub fn stated_in(note: &Note) -> Option<HarnessVersion> {
+    HarnessVersion::from_reported(note.stated.as_deref()?).ok()
+}
+
+/// What the daemon knows of the sessions that this home launched.
+pub trait Launches: Send + Sync {
+    /// The version of the harness with which this home launched the session that the harness
+    /// `harness` names `session` now, or `None` where it launched no such session. It is asked on
+    /// the thread of the keeper, so it answers from memory. The word of a session is no source of
+    /// it.
+    fn version(&self, harness: &str, session: &str) -> Option<HarnessVersion>;
+}
+
+/// The session that the input of a hook names.
+#[derive(Deserialize)]
+struct Named {
+    session_id: String,
+}
+
+/// The version `stated` beside `body`, an input of a hook of `harness`, where it counts: `launches`
+/// knows that this home launched the session of the input with that version (the module doc).
+/// `None` otherwise, and where the hub knows no launches.
+pub fn known(
+    stated: Option<HarnessVersion>,
+    harness: &str,
+    body: &[u8],
+    launches: Option<&dyn Launches>,
+) -> Option<HarnessVersion> {
+    let (stated, launches) = (stated?, launches?);
+    let named: Named = serde_json::from_slice(body).ok()?;
+    launches
+        .version(harness, &named.session_id)
+        .filter(|launched| *launched == stated)
+}
+
+/// Whether the cache guard may read the cache of the session of `ask` (the module doc).
+pub fn reads_the_cache(ask: &Ask) -> bool {
+    matches!(
+        ask.subject,
+        Subject::Prompt {
+            typed: Typed::Nobody,
+            ..
+        }
+    )
+}
+
+/// The cache of the session of `ask` at its time as `followers` hold it, or `None` where they know
+/// nothing of it (the module doc).
+pub fn cache_now(followers: &Followers, ask: &Ask) -> Option<CacheNow> {
+    let session = ask.session?;
+    let cost = followers.get::<Cost>()?;
+    let cache = cost.cache(session, ask.at)?;
+    let context = cost.context(session, &|_| None)?;
+    Some(CacheNow {
+        warm: cache.warm,
+        context: context.tokens.get(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stamp(n: u8) -> Stamp {
+        Stamp {
+            at: at(0),
+            seed: [n; 16],
+        }
+    }
+
+    fn at(ms: i64) -> Timestamp {
+        Timestamp::from_unix_millis(1_893_456_000_000 + ms).expect("a time")
+    }
+
+    fn name(text: &str) -> RuleName {
+        text.parse().expect("a name of a rule")
+    }
+
+    fn ms(ms: u64) -> Duration {
+        Duration::from_millis(ms)
+    }
+
+    /// The shim waits at each point for which its hook asks the rules as long as is said here.
+    #[test]
+    fn the_wait_of_the_shim_is_the_one_of_its_point() {
+        use hive_claude::hooks::point::HookPoint;
+
+        let shim = crate::cli::hook::Around::here(HARNESS, &[]);
+        let clock = hive_core::clock::SimulatedClock::new(at(0));
+        let mut asked = 0;
+        for named in HookPoint::READ {
+            let Some(point) = named.rule_point() else {
+                continue;
+            };
+            asked += 1;
+            let shim = crate::cli::hook::Around {
+                made: None,
+                ..shim.clone()
+            };
+            let input = format!(r#"{{"hook_event_name":"{}"}}"#, named.name());
+            for harness in [HARNESS, "another"] {
+                assert_eq!(
+                    shim_waits(harness, point),
+                    shim.wait_for(harness, input.as_bytes(), &clock),
+                    "{harness} at {}",
+                    named.name()
+                );
+            }
+        }
+        assert!(asked > 2, "points that ask: {asked}");
+    }
+
+    #[test]
+    fn an_answer_is_due_by_the_moment_at_which_its_request_came() {
+        let since = Since {
+            at: at(0),
+            most: ms(10),
+        };
+        let call = Due::of(since, HARNESS, Point::ToolAboutToRun);
+        let end = Due::of(since, HARNESS, Point::AgentSaysDone);
+        for (due, now, left, late, over) in [
+            (call, -5, 10, false, false),
+            (call, 0, 10, false, false),
+            (call, 4, 6, false, false),
+            (call, 10, 0, false, false),
+            (call, 19, 0, false, false),
+            (call, 20, 0, true, false),
+            (call, 29, 0, true, false),
+            (call, 30, 0, true, true),
+            (end, 30, 636, false, false),
+            (end, 667, 0, true, false),
+            (end, 1_000, 0, true, true),
+        ] {
+            let now = at(now);
+            assert_eq!(due.left(now).as_millis(), left, "{due:?} at {now:?}");
+            assert_eq!(due.is_late(now), late, "{due:?} at {now:?}");
+            assert_eq!(due.is_over(now), over, "{due:?} at {now:?}");
+        }
+    }
+
+    #[test]
+    fn the_record_of_the_answers_gives_each_until_it_is_full_and_forgets_one_not_kept() {
+        let of = |decides| Ruled {
+            answer: Answer::go_on(),
+            decides,
+        };
+        let mut answers = Answers::default();
+        answers.keep(stamp(1), of(true));
+        answers.keep(stamp(2), of(false));
+        assert_eq!(answers.of(&stamp(1)), Some(of(true)));
+        assert_eq!(answers.of(&stamp(2)), Some(of(false)));
+        assert_eq!(answers.of(&stamp(3)), None);
+        answers.not_kept(&stamp(1));
+        assert_eq!(answers.of(&stamp(1)), None, "it was not kept");
+        for _ in 0..MOST {
+            answers.keep(stamp(4), of(true));
+        }
+        assert_eq!(answers.0.len(), MOST);
+        assert_eq!(answers.of(&stamp(2)), None, "the oldest went");
+    }
+
+    #[test]
+    fn an_answer_waits_for_the_sync_only_where_a_rule_let_what_passes_go_on() {
+        let of = |go, decides| Ruled {
+            answer: Answer {
+                go,
+                ..Answer::go_on()
+            },
+            decides,
+        };
+        let refused = Go::Refused {
+            by: name("a"),
+            reason: "no".to_owned(),
+        };
+        let held = Go::Held {
+            by: name("a"),
+            reason: "wait".to_owned(),
+            item: None,
+        };
+        for (ruled, waits, holds_back) in [
+            (of(Go::On, true), true, false),
+            (of(Go::On, false), false, false),
+            (of(refused, true), false, true),
+            (of(held, true), false, true),
+        ] {
+            assert_eq!(ruled.waits_for_the_sync(), waits, "{ruled:?}");
+            assert_eq!(ruled.holds_back(), holds_back, "{ruled:?}");
+        }
+    }
+
+    #[test]
+    fn a_rule_that_is_not_reached_is_said_once_a_minute_and_each_rule_apart() {
+        let not = |rule: Option<&str>, why| NotReached {
+            rule: rule.map(name),
+            why,
+            point: Point::ToolAboutToRun,
+            closed: None,
+        };
+        let slow = not(Some("slow"), Unreached::TooLong);
+        let mut unasked = Unasked::default();
+        let line = unasked.line(&slow, at(0)).expect("the first is said");
+        assert!(
+            line.contains("the rule slow gave no answer in time"),
+            "{line}"
+        );
+        assert!(line.contains(points::name(Point::ToolAboutToRun)), "{line}");
+        assert!(!line.contains('\n'), "one line: {line}");
+        let busy = not(Some("slow"), Unreached::Busy);
+        assert_eq!(unasked.line(&busy, at(59_999)), None);
+        let other = not(Some("other"), Unreached::Panicked);
+        assert!(unasked.line(&other, at(59_999)).is_some(), "another rule");
+        assert!(
+            unasked
+                .line(&not(None, Unreached::Gone), at(59_999))
+                .is_some()
+        );
+        assert!(unasked.line(&busy, at(60_000)).is_some(), "a minute later");
+    }
+
+    #[test]
+    fn a_header_states_the_version_that_it_gives_once_and_nothing_else() {
+        let of =
+            |headers: &[(&str, &str)]| stated(headers).map(|version| version.as_str().to_owned());
+        assert_eq!(
+            of(&[("Host", "h"), ("hive-harness-version", "2.1.4")]),
+            Some("2.1.4".to_owned())
+        );
+        assert_eq!(of(&[("Host", "h")]), None, "none is given");
+        assert_eq!(of(&[(HARNESS_VERSION, "")]), None, "an empty one");
+        assert_eq!(of(&[(HARNESS_VERSION, "2.1 4")]), None, "no version");
+        assert_eq!(
+            of(&[(HARNESS_VERSION, "2.1.4"), (HARNESS_VERSION, "2.1.4")]),
+            None,
+            "given twice"
+        );
+    }
+
+    #[test]
+    fn a_frame_states_the_version_that_it_keeps() {
+        let note = |stated: Option<&str>| Note {
+            stated: stated.map(str::to_owned),
+            ..Note::default()
+        };
+        assert_eq!(
+            stated_in(&note(Some("2.1.4"))).map(|version| version.as_str().to_owned()),
+            Some("2.1.4".to_owned())
+        );
+        assert_eq!(stated_in(&note(None)), None);
+        assert_eq!(stated_in(&note(Some("no version"))), None);
+    }
+}

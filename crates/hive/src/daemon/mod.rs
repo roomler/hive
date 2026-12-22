@@ -68,6 +68,9 @@
 //! - [`inbox`]: what the jobs of the writer write for the needs-you items of the inbox, off until
 //!   phase 2, and the words of an item, which reach the store only where a sanitizer passed them.
 //!
+//! - [`ruled`]: what the job of a hook reads for the rules beside its input: the version of the
+//!   harness that it states, and the cache of the session that asks.
+//!
 //! `hive daemon` runs in the foreground: it serves until it is interrupted, or with
 //! `--until-stdin-ends` until its standard input ends, which is how a program that started it
 //! stops it on every system. `hive daemon start` starts it in the background and `stop` stops it
@@ -106,6 +109,7 @@ pub mod paths;
 pub mod quiet;
 pub mod readings;
 pub mod router;
+pub mod ruled;
 pub mod served;
 #[cfg(windows)]
 pub mod session;

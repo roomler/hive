@@ -23,8 +23,8 @@
 //! ([`Hub::hand_over`], `keep.rs`), through jobs of that thread. The input of a hook, and each
 //! part of a body of telemetry (`telemetry.rs`, In parts), go to that thread as one job, and the
 //! hub gives the wait for its answer ([`Served::Waits`]), which the socket waits for outside the
-//! lock of the hub: so the hooks in flight share one commit. The answer of a hook decides nothing,
-//! as the skeleton runs no rule, so its job asks only that what it wrote be written (`keep.rs`):
+//! lock of the hub: so the hooks in flight share one commit. The answer of a hook that no rule
+//! decided waits for no sync, so its job asks only that what it wrote be written (`keep.rs`):
 //! its group commits without a sync of the journal, a crash of the daemon loses nothing of it, and
 //! the syncer of the store syncs the journal behind the answer, so that a loss of power may take
 //! the hooks answered since the last sync, a tail and never one in the middle
@@ -71,6 +71,38 @@
 //! found gone ([`Hub::lose_gone`], `watch.rs`). The job of a hook watches the process that the
 //! hook names, and the job of the tick ends the session, both on the thread of the keeper in their
 //! order, so the tick ends no session that a hook before its job moved to a process that runs.
+//!
+//! # The rules
+//!
+//! The adapter is told the version that a hook states only where this home launched the session
+//! with that version (`ruled.rs`), and gives an ask only under a version that it was tested
+//! against. Where the adapter gives an ask of an input, the job asks the list of rules in force
+//! (`crate::rules::daemon`, `crate::rules::hook`) after it observed the input and before it hands
+//! anything to the ingest, and waits [`ASK_MOST`] for it at most: a rule that panics or takes too
+//! long costs that wait, and gives the answer of a list that cannot be reached. The ask, the queue
+//! before it, the commit and the wait after it have one bound, which counts from the moment at
+//! which the request came, and an ask for which nothing is left of it is not made (`ruled.rs`, The
+//! time of an answer). Each decision is an
+//! event `rule.decided` after the events of the input, in the same batch, with an id drawn from the
+//! stamp of the hook apart from the draws of its events (`crate::rules::ids`), so an input writes
+//! the same ids for what its harness did whether a rule matched it or not. The answer goes back
+//! once the batch is kept, in the form of the harness (`Adapter::reply`). One that holds back what
+//! passes, a refusal or a hold, waits for nothing more: the syncer of the store syncs the decision
+//! behind it, and a loss of power may take the record of a call that never ran, while an answer
+//! that came too late for the shim would let the call run. One by which a rule lets go on what
+//! passes, as with context that it added, waits for the sync of its decision, for a bound that ends
+//! well inside the time of the shim (`Bounds::ruled` of `listen.rs`), and outside the lock of the
+//! hub. An ask that no rule matched waits for none.
+//!
+//! An input that the hub took before is answered as it was then (`ruled.rs`), and its decisions,
+//! which the first take wrote, are not written again. So is the input of a second hook of one
+//! firing whose first was asked, where both say the same of the call (`twins.rs`). Where they
+//! differ, and where the first was not asked, since it stated no version, the rules are asked of
+//! the second, and its batch holds their decisions alone. An ask
+//! that the list did not answer is said on the standard error, a line for each rule and minute at
+//! the most (`ruled.rs`). An input of the spool is never asked: its shim answered the harness by
+//! the table of the rules (`crate::rules::fallback`), and the harness has gone on. A hub given no
+//! rules answers every ask as a list where no rule matches.
 //!
 //! # A fold that fails
 //!
@@ -177,6 +209,7 @@ use hive_orch::timers::drive::{Answer as JobAnswer, Outside, Pending, Stopped};
 use hive_orch::timers::plan::LOOK_EVERY;
 use hive_router::shadow::ledger::Ledger as ShadowLedger;
 use hive_rules::contract::{Answer as RuleAnswer, Ask};
+use hive_rules::list::asker::ASK_MOST;
 use hive_store::contract::{
     Appended, NoSanitizer, Position, Projection, ReadError, Reader, Reads, Sanitizer, Scope, Stale,
     Store, StoreError, Stored, catch_up,
@@ -215,9 +248,11 @@ use super::parts::Serve;
 use super::paths::{Own, installation_only};
 use super::quiet::{Due, Look, Quiet, Spent};
 use super::router::{NoPolicies, Policies, Routed, Routing, Writing, decisions};
+use super::ruled::{self, Answers, Launches, NotReached, Ruled, Since, Unasked};
 use super::served::{
     Command, Decided, Flight, Found, Handing, Ledger, On, PartJob, Reply, Sent, Serving, Viewing,
 };
+use super::spool::Note;
 use super::stamp::{SEED_BYTES, STAMP, Sources, Stamp, StampClock, StampEntropy};
 use super::starting::Starting;
 use super::taken::Taken;
@@ -230,6 +265,8 @@ use super::watch::{HARNESS_PROCESS, Held, Lost, Watched, harness_process};
 use super::{parts, ui};
 use crate::cli::hook::Dropped;
 use crate::rules::daemon::Rules;
+use crate::rules::hook as way_back;
+use crate::rules::ids::RuleEntropy;
 use crate::scheduler::{self, Scheduler, Seams};
 
 /// What the daemon says where a fold of the log into the projections failed after one that passed,
@@ -375,6 +412,11 @@ pub struct Hub<S: Store> {
     /// of a second hook of one firing is known (`twins.rs`). The jobs of the hooks read and record
     /// them beside the stamps.
     twins: Arc<Mutex<Twins>>,
+    /// The answers of the rules to the inputs that the hub took of late (`ruled.rs`), which the
+    /// jobs of the hooks read and record beside the stamps.
+    ruled: Arc<Mutex<Answers>>,
+    /// When each rule was last said not to be reached (`ruled.rs`).
+    unasked: Unasked,
     /// The inputs of the hooks that ended a turn, kept while their sessions stand (`ends.rs`), which
     /// the jobs of the hooks read and keep on the thread of the keeper.
     ends: Arc<Mutex<Ends>>,
@@ -401,9 +443,14 @@ pub struct Hub<S: Store> {
     /// The sanitizer that passes the words of the items of the inbox (`inbox.rs`, Words): the one
     /// that the hub was given, or the sanitizer of phase 1, which passes nothing.
     sanitizer: Arc<dyn Sanitizer>,
-    /// The rules that the daemon keeps ([`Given::rules`]), which take their file again after a scan
-    /// (`listen.rs`).
+    /// The rules that the daemon keeps ([`Given::rules`]), which the job of a hook asks (the module
+    /// doc, The rules), and which take their file again after a scan (`listen.rs`).
     rules: Option<Arc<Rules>>,
+    /// The sessions that this home launched ([`Given::launches`]).
+    launches: Option<Arc<dyn Launches>>,
+    /// The most that the job of a hook waits for the answer of the list in force: [`ASK_MOST`],
+    /// but in a test, whose asker answers in its own time on a loaded machine.
+    asks_within: core::time::Duration,
     /// The fold of the projections into the answer rows, where the store keeps them
     /// ([`Hub::folding`], `fold.rs`), or `None`: the projections then hold the whole log.
     fold: Option<Fold<S>>,
@@ -482,6 +529,10 @@ pub struct Given {
     /// The rules that the daemon keeps (block B28, `crate::rules::daemon`), whose list in force the
     /// start made, or `None` for a hub without a list.
     pub rules: Option<Arc<Rules>>,
+    /// What the daemon knows of the sessions that this home launched, by which the version that a
+    /// hook states counts (`ruled.rs`), or `None` where it knows none: no version then counts, and
+    /// no rule answers a session.
+    pub launches: Option<Arc<dyn Launches>>,
 }
 
 /// Where the hub writes (the module doc).
@@ -952,11 +1003,28 @@ struct Told {
     said_once: Vec<String>,
 }
 
+/// Where a hook that the hub serves comes from.
+#[derive(Clone, Copy)]
+enum Origin<'a> {
+    /// Its sender posted it, in a request that came then, and may wait for an answer of the rules.
+    Posted(Since),
+    /// The drain handed it from the spool, with what its frame says of it.
+    Spooled(&'a Note),
+}
+
 /// What an adapter made of the input of a hook beside its events: the readings that it skipped, and
-/// what waits for the answer of the rules, with the token of the tested version.
+/// what waits for the answer of the rules, with that answer and the token of the tested version.
 struct Read {
     skipped: Vec<Skipped>,
     ask: Option<Ask>,
+    /// The answer of the list in force to `ask`, or the one of a list where no rule matches.
+    ruled: Ruled,
+    /// What is said of an ask that the list did not answer.
+    not_reached: Option<NotReached>,
+    /// When the answer to `ask` is due.
+    due: Option<ruled::Due>,
+    /// Whether the time of the answer had passed, so that no rule answered and nothing goes out.
+    late: bool,
     tested: Option<Tested>,
 }
 
@@ -974,6 +1042,28 @@ pub type Gave = Arc<Mutex<Option<Observed>>>;
 /// What became of the job of a request: what it gave, once what it wrote is kept, or why it was
 /// not, with the harness of a hook that the key of the hooks admitted.
 pub struct Kept(Result<Took, NotWritten>, Option<String>);
+
+impl Kept {
+    /// What the rules answered to the hook whose job this is, where the job kept it.
+    pub fn ruled(&self) -> Option<&Ruled> {
+        match &self.0 {
+            Ok(Took::Hook {
+                observed: Ok(read), ..
+            }) => Some(&read.ruled),
+            _ => None,
+        }
+    }
+
+    /// When the answer of the rules to the hook whose job this is is due, where it asked them.
+    pub fn due(&self) -> Option<ruled::Due> {
+        match &self.0 {
+            Ok(Took::Hook {
+                observed: Ok(read), ..
+            }) => read.due,
+            _ => None,
+        }
+    }
+}
 
 impl Waiting {
     /// Waits for the answer of the job, on the runtime of the socket.
@@ -1517,6 +1607,8 @@ where
             records_skipped: BTreeSet::new(),
             taken,
             twins: Arc::default(),
+            ruled: Arc::default(),
+            unasked: Unasked::default(),
             ends: Arc::new(Mutex::new(Ends::in_memory())),
             hook_keys: given.hook_keys.unwrap_or_else(|| Arc::new(Keys::none())),
             opened: Used::default(),
@@ -1527,6 +1619,8 @@ where
             rows: None,
             sanitizer: given.sanitizer.unwrap_or_else(|| Arc::new(NoSanitizer)),
             rules: given.rules,
+            launches: given.launches,
+            asks_within: ASK_MOST,
             fold: None,
             starting: given.starting,
         };
@@ -1882,6 +1976,19 @@ where
     #[cfg(test)]
     pub(crate) fn serving(&mut self, assets: &'static [ui::Asset]) {
         self.assets = assets;
+    }
+
+    /// Asks `rules` at each hook, and waits `within` for their answer at most.
+    #[cfg(test)]
+    pub(crate) fn ruled_by(&mut self, rules: Arc<Rules>, within: core::time::Duration) {
+        self.rules = Some(rules);
+        self.asks_within = within;
+    }
+
+    /// Knows the launches of `launches`.
+    #[cfg(test)]
+    pub(crate) fn launched_by(&mut self, launches: Arc<dyn Launches>) {
+        self.launches = Some(launches);
     }
 
     /// Takes telemetry of a harness through `receiver`, in place of the receiver of
@@ -2315,6 +2422,28 @@ where
 
     /// Answers one request: every request passes the door first, whatever its path.
     pub fn serve(&mut self, request: &Request<'_>) -> Served {
+        let since = Since {
+            at: self.clock.now(),
+            most: self.asks_within,
+        };
+        self.serve_since(request, since)
+    }
+
+    /// Serves `request`, which came at `since`, as [`Hub::serve`] serves one that comes now: the time
+    /// of an answer of the rules counts from then (`ruled.rs`, The time of an answer).
+    pub fn serve_since(&mut self, request: &Request<'_>, since: Since) -> Served {
+        self.serve_from(request, Origin::Posted(since))
+    }
+
+    /// Serves the hook of the spool in `request`, which its frame says `note` of, as
+    /// [`Hub::serve`] serves the hook that the shim posts: but no rule is asked, since the shim
+    /// answered the harness and the harness has gone on (the module doc, The rules).
+    pub fn serve_spooled(&mut self, request: &Request<'_>, note: &Note) -> Served {
+        self.serve_from(request, Origin::Spooled(note))
+    }
+
+    /// Serves `request`, a hook of the spool where `spooled` is what its frame says.
+    fn serve_from(&mut self, request: &Request<'_>, origin: Origin<'_>) -> Served {
         let asked = Asked {
             method: request.method,
             path: request.path,
@@ -2330,7 +2459,7 @@ where
             // after it (`hook_key.rs`, What it admits).
             Err(ErrorCode::TokenRefused) => {
                 return match self.by_the_hook_key(request.method, request.path, request.headers) {
-                    Some(harness) => self.hook_by_key(harness, request),
+                    Some(harness) => self.hook_by_key(harness, request, origin),
                     None => Served::Whole(server::refuse(ErrorCode::TokenRefused)),
                 };
             }
@@ -2341,12 +2470,22 @@ where
                 return Served::Whole(server::refuse(code));
             }
             return match own {
-                Own::Hook { harness } => {
-                    self.hook(passed.method(), harness, &Source::Hook, request, None)
-                }
-                Own::StatusLine { harness } => {
-                    self.hook(passed.method(), harness, &Source::StatusLine, request, None)
-                }
+                Own::Hook { harness } => self.hook(
+                    passed.method(),
+                    harness,
+                    &Source::Hook,
+                    request,
+                    None,
+                    origin,
+                ),
+                Own::StatusLine { harness } => self.hook(
+                    passed.method(),
+                    harness,
+                    &Source::StatusLine,
+                    request,
+                    None,
+                    origin,
+                ),
                 Own::Telemetry { harness, signal } => {
                     self.telemetry(passed.method(), harness, signal, request)
                 }
@@ -2846,7 +2985,7 @@ where
     /// it names no stamp and no process of its harness, its stamp is drawn as it comes, and an
     /// input that does not read, one over the bound and one that the ingest refuses are answered
     /// `200` with an empty body and counted.
-    fn hook_by_key(&mut self, harness: &str, request: &Request<'_>) -> Served {
+    fn hook_by_key(&mut self, harness: &str, request: &Request<'_>, origin: Origin<'_>) -> Served {
         let named = request.headers.iter().any(|(name, _)| {
             name.eq_ignore_ascii_case(STAMP) || name.eq_ignore_ascii_case(HARNESS_PROCESS)
         });
@@ -2871,7 +3010,7 @@ where
             })
         });
         let drawn = Some(stamp);
-        match self.hook("POST", harness, &Source::Hook, request, drawn) {
+        match self.hook("POST", harness, &Source::Hook, request, drawn, origin) {
             Served::Waits(Waiting(answered, _)) => {
                 Served::Waits(Waiting(answered, Some(harness.to_owned())))
             }
@@ -2976,6 +3115,7 @@ where
         source: &Source,
         request: &Request<'_>,
         drawn: Option<Option<Stamp>>,
+        origin: Origin<'_>,
     ) -> Served {
         let adapter = self
             .adapters
@@ -3040,6 +3180,7 @@ where
         };
         let taken = Arc::clone(&self.taken);
         let twins = Arc::clone(&self.twins);
+        let answers = Arc::clone(&self.ruled);
         let ends = Arc::clone(&self.ends);
         let (hub_clock, hub_entropy) = (Arc::clone(&self.clock), Arc::clone(&self.entropy));
         let back = self.back();
@@ -3047,7 +3188,7 @@ where
         let recorded: Arc<Mutex<Option<Stamp>>> = Arc::default();
         let settle = {
             let (taken, recorded) = (Arc::clone(&taken), Arc::clone(&recorded));
-            let twins = Arc::clone(&twins);
+            let (twins, answers) = (Arc::clone(&twins), Arc::clone(&answers));
             let clock = Arc::clone(&self.clock);
             move |kept: bool| {
                 if let Some(stamp) = lock(&recorded).take() {
@@ -3057,6 +3198,7 @@ where
                     } else {
                         taken.not_kept(&stamp);
                         lock(&twins).not_kept(&stamp);
+                        lock(&answers).not_kept(&stamp);
                     }
                 }
             }
@@ -3064,7 +3206,18 @@ where
         let settle = fold::Back::settle(back.as_ref(), settle);
         let inbox = self.inbox();
         let watch = Arc::clone(&self.watch);
+        let (stated, since) = match origin {
+            Origin::Spooled(note) => (ruled::stated_in(note), None),
+            Origin::Posted(since) => (ruled::stated(request.headers), Some(since)),
+        };
+        // A hook of the spool was answered by its shim, so no rule is asked of it (the module
+        // doc, The rules).
+        let rules = self.rules.clone().zip(since);
+        let followers = Arc::clone(&self.followers);
+        let asks_within = self.asks_within;
+        let launches = self.launches.clone();
         let job = move |writer: &mut S, view: Viewing<S>| {
+            let stated = ruled::known(stated, &harness, &body, launches.as_deref());
             let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
             viewed.catch_up(writer, view)?;
             // An input that the hub took is observed for its answer alone, and so is one whose twin it
@@ -3075,8 +3228,8 @@ where
                 .and_then(|stamp| Some((stamp, Name::of(&harness, &body)?)));
             let twin = named_by
                 .as_ref()
-                .is_some_and(|(stamp, name)| lock(&twins).found(name, door, stamp));
-            let again = held || twin;
+                .and_then(|(stamp, name)| lock(&twins).found(name, door, stamp));
+            let again = held || twin.is_some();
             let kept_ends = lock(&ends);
             // A stamped input is not told the ends after it whose inputs the hub keeps (the module
             // doc, The ends taken again).
@@ -3096,7 +3249,8 @@ where
                 let mut observed = {
                     let (clock, entropy) = taking.sources();
                     let cx = Cx::new(node, clock, entropy, &known).with_person(Some(person));
-                    adapter.observe(Input::new(&source, &body), &cx)
+                    let input = Input::new(&source, &body).with_stated(stated.as_ref());
+                    adapter.observe(input, &cx)
                 };
                 let mut late = None;
                 if let (Ok(seen), Some(hiding)) = (&observed, &hiding) {
@@ -3113,7 +3267,8 @@ where
                         };
                         let (clock, entropy) = taking.sources();
                         let cx = Cx::new(node, clock, entropy, &known).with_person(Some(person));
-                        observed = adapter.observe(Input::new(&source, &body), &cx);
+                        let input = Input::new(&source, &body).with_stated(stated.as_ref());
+                        observed = adapter.observe(input, &cx);
                     }
                 }
                 // A group that folded and that the input names comes back into the writer's tree
@@ -3138,13 +3293,75 @@ where
                 }
             };
             let Observed {
-                events,
+                mut events,
                 ask,
                 tested,
                 skipped,
                 seen,
                 ..
             } = observed;
+            // The list in force answers before the batch is kept, and an input that it answered
+            // before is answered as it was then (the module doc, The rules).
+            let known = twin
+                .filter(|twin| twin.same)
+                .map(|twin| twin.stamp)
+                .or(stamp.filter(|_| held))
+                .and_then(|first| lock(&answers).of(&first));
+            let due = since
+                .zip(ask.as_ref())
+                .map(|(since, ask)| ruled::Due::of(since, &harness, ask.point));
+            let mut not_reached = None;
+            let mut too_late = false;
+            let decided = rules.filter(|_| known.is_none()).zip(ask.clone()).and_then(
+                |((rules, since), ask)| {
+                    let point = ask.point;
+                    let due = ruled::Due::of(since, &harness, point);
+                    let now = hub_clock.now();
+                    let decided = if due.is_late(now) {
+                        None
+                    } else if due.left(now).is_zero() {
+                        let decided = ruled::unasked(rules.asker(), ask, now);
+                        not_reached = NotReached::of(&decided, None);
+                        Some(decided)
+                    } else {
+                        let cache = ruled::reads_the_cache(&ask)
+                            .then(|| ruled::cache_now(&lock(&followers), &ask))
+                            .flatten();
+                        let within = due.left(hub_clock.now()).min(asks_within);
+                        let decided = rules.decide(ask, cache, within, hub_clock.as_ref());
+                        not_reached = NotReached::of(&decided, rules.asker().last_asked());
+                        // The shim gave up while the list was asked.
+                        (!due.is_over(hub_clock.now())).then_some(decided)
+                    };
+                    if decided.is_none() {
+                        too_late = true;
+                        not_reached = Some(NotReached::too_late(point));
+                    }
+                    decided
+                },
+            );
+            // The decisions stand after the events of the input, in its batch. An input whose stamp
+            // the hub took and whose answer it knows no more is asked again, and decides nothing:
+            // its first take wrote what was decided then.
+            let decisions = match decided.as_ref().filter(|_| !held) {
+                Some(decided) => {
+                    let ids = match stamp {
+                        Some(stamp) => &RuleEntropy::of(stamp.seed) as &dyn Entropy,
+                        None => hub_entropy.as_ref(),
+                    };
+                    way_back::events(decided, &events, taking.sources().0, ids)
+                        .map_err(StoreError::new)?
+                }
+                None => Vec::new(),
+            };
+            let asked = known.is_some() || decided.is_some();
+            let ruled = known.unwrap_or_else(|| Ruled {
+                answer: decided
+                    .as_ref()
+                    .map_or_else(RuleAnswer::go_on, |decided| decided.asked.answer().clone()),
+                decides: !decisions.is_empty(),
+            });
+            let answered = stamp.filter(|_| asked).map(|stamp| (stamp, ruled.clone()));
             // The process of the harness that the hook named, with the sessions that its events
             // name, which the job watches once it took the input (`watch.rs`).
             let process = process.map(|id| {
@@ -3161,10 +3378,33 @@ where
             };
             if again {
                 watched(process);
-                if let Some(stamp) = stamp.filter(|_| twin) {
+                if let Some(stamp) = stamp.filter(|_| twin.is_some()) {
+                    // What the rules decided of it is all that its batch holds: the first of the
+                    // two wrote what the harness did.
+                    let decided = if decisions.is_empty() {
+                        Vec::new()
+                    } else {
+                        let handed = Handed {
+                            events: decisions,
+                            seen: Vec::new(),
+                        };
+                        let named = &adapter.declaration().harness;
+                        let around = taking.around(declarations.as_ref());
+                        ingest
+                            .take_given_of(Some(named), handed, &viewed.tree, writer, &around)
+                            .map_err(not_taken)?
+                    };
                     // Its shim may have kept it in the spool as well, and its twin is known no more.
                     *lock(&recorded) = Some(stamp);
-                    lock(&taken).take(stamp, viewed.at);
+                    let at = decided
+                        .iter()
+                        .filter_map(changed_at)
+                        .max_by_key(Position::change)
+                        .or(viewed.at);
+                    lock(&taken).take(stamp, at);
+                    if let Some((stamp, ruled)) = answered {
+                        lock(&answers).keep(stamp, ruled);
+                    }
                 }
                 return Ok(Took::Hook {
                     adapter,
@@ -3172,10 +3412,15 @@ where
                     observed: Ok(Box::new(Read {
                         skipped: Vec::new(),
                         ask,
+                        ruled,
+                        not_reached,
+                        due,
+                        late: too_late,
                         tested,
                     })),
                 });
             }
+            events.extend(decisions);
             let seen: Vec<SeenSession> = seen.into_iter().map(seen_of).collect();
             // A session that starts below a checkout has the registry add the checkout before
             // its run is filed (`Checkouts`).
@@ -3259,6 +3504,9 @@ where
             if let Some((stamp, name)) = named_by {
                 lock(&twins).take(name, door, stamp);
             }
+            if let Some((stamp, ruled)) = answered {
+                lock(&answers).keep(stamp, ruled);
+            }
             watched(process);
             Ok(Took::Hook {
                 adapter,
@@ -3266,12 +3514,18 @@ where
                 observed: Ok(Box::new(Read {
                     skipped,
                     ask,
+                    ruled,
+                    not_reached,
+                    due,
+                    late: too_late,
                     tested,
                 })),
             })
         };
-        // The answer of a hook decides nothing, as the skeleton runs no rule: it is answered once
-        // what its job wrote is written, and waits for no sync of the disk (the module doc).
+        // The answer of a hook that no rule decided is given once what its job wrote is written,
+        // and waits for no sync of the disk. Whether a rule decides is known in the job alone, so
+        // the wait for the sync of a decision comes after it ([`Kept::ruled`], the module doc,
+        // The rules).
         match self.hand_off_settled(job, settle, Durability::Written) {
             Ok(waiting) => Served::Waits(waiting),
             Err(not) => Served::Whole(not_written(&not)),
@@ -4123,11 +4377,25 @@ where
                     }
                     self.diagnostics.say(skip_line(&harness, skipped));
                 }
-                // The skeleton runs no rule. A hook that waits is answered as the rules answer
-                // where no rule matches, and a hook that waits for nothing is answered with
-                // nothing.
+                if let Some(line) = read
+                    .not_reached
+                    .as_ref()
+                    .and_then(|not| self.unasked.line(not, self.clock.now()))
+                {
+                    self.diagnostics.say(line);
+                }
+                // The time of the answer passed, so none goes out (`ruled.rs`, The time of an
+                // answer). The input is taken all the same.
+                if read.late {
+                    return refused(
+                        ErrorCode::Busy,
+                        "The rules were not asked in the time of this hook.",
+                    );
+                }
+                // A hook that waits is answered with what the list in force answered, in the form
+                // of its harness, and a hook that waits for nothing is answered with nothing.
                 let reply = read.ask.map_or_else(Vec::new, |ask| {
-                    adapter.reply(ask.point, &RuleAnswer::go_on(), read.tested.as_ref())
+                    adapter.reply(ask.point, &read.ruled.answer, read.tested.as_ref())
                 });
                 Answer {
                     status: 200,
@@ -5344,6 +5612,9 @@ pub(crate) mod testing {
 }
 
 mod fold;
+
+#[cfg(test)]
+pub(crate) mod asked;
 
 #[cfg(test)]
 pub(crate) mod closer;

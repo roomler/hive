@@ -1,0 +1,1189 @@
+//! The job of a hook and the rules (the module doc of the hub, The rules): the kit's fake harness
+//! posts its hooks to a hub with a list in force, and the answer that it reads, the events of the
+//! log and what the adapter was told are held.
+
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use hive_adapter::{
+    Adapter, Control, Cx, Declaration, HarnessVersion, Input, ObserveError, Observed, Tested,
+};
+use hive_claude::adapter::ClaudeCode;
+use hive_core::clock::SimulatedClock;
+use hive_core::event::rule::{Asked, Done};
+use hive_core::event::{Data, Event, EventId, ReadEvent};
+use hive_core::id::{ExternalId, RANDOM_BYTES};
+use hive_core::name::RuleName;
+use hive_core::time::Timestamp;
+use hive_rules::contract::{
+    Action, Answer as RuleAnswer, Answered, Ask, Point, Rule, Runner, SanitizerRules, Unreachable,
+    Verdict,
+};
+use hive_rules::guard::{self, GuardSettings, answers};
+use hive_rules::list::Ordered;
+use hive_rules::list::asker::ASK_MOST;
+use hive_rules::list::defined::{Act, Definition, When};
+use hive_testkit::fake::adapter::{NativeAdapter, kit_harness};
+use hive_testkit::fake::dialect::Moment;
+use hive_testkit::fake::native::{HARNESS, LINE, Line, Reply};
+use hive_testkit::fake::script::{Step, ToolEnd, Usage};
+use hive_testkit::runner::home::Home;
+use serde_json::value::RawValue;
+
+use super::testing::{Cutting, Hubbed, NOT_COMMITTED, PORT, hub_with};
+use super::{Answer, Request, Served};
+use crate::cli::hook::{ANSWER_WAIT, HARNESS_VERSION};
+use crate::daemon::ruled::{Launches, Since};
+use crate::daemon::spool::Note;
+use crate::daemon::stamp::{STAMP, Stamp};
+use crate::rules::daemon::Rules;
+use crate::rules::ids::RuleEntropy;
+use crate::rules::making::{Definitions, NoProfiles};
+use crate::rules::order::Settings;
+
+/// The bound of an ask in the tests: long enough for a cold thread of the asker on a loaded
+/// machine. No rule of the tests hangs.
+pub(crate) const WITHIN: Duration = Duration::from_secs(30);
+
+/// The reason of the rule `no-bash`.
+pub(crate) const WHY: &str = "no command runs in the test";
+
+/// The context that the rule `tells-readers` adds.
+pub(crate) const ADDED: &str = "the page says more";
+
+/// The time of the start of a session of the tests, in milliseconds since the epoch.
+const T0: i64 = 1_893_484_800_000;
+
+/// The input of a hook of the fake harness: `step`, `ms` after the start of the session, in the
+/// turn `turn`.
+pub(crate) fn hook(ms: i64, turn: Option<u64>, moment: Moment, step: Step) -> Vec<u8> {
+    Line {
+        fake: LINE,
+        harness: HARNESS.to_owned(),
+        version: Some("1.0".to_owned()),
+        session: "asked".to_owned(),
+        parent: None,
+        model: "claude-opus-4-1".to_owned(),
+        workspace: "/work/app".to_owned(),
+        at_ms: T0 + ms,
+        count: u64::try_from(ms).expect("a count"),
+        turn,
+        moment,
+        step,
+    }
+    .text()
+    .into_bytes()
+}
+
+/// The hook before the call of the tool `tool`, which asks whether it may run.
+pub(crate) fn before_call(ms: i64, tool: &str) -> Vec<u8> {
+    hook(
+        ms,
+        Some(1),
+        Moment::Before,
+        Step::Tool {
+            id: format!("call-{ms}"),
+            name: tool.to_owned(),
+            input: "git push --force".to_owned(),
+            takes_ms: 10,
+            ends: ToolEnd::Result {
+                text: "done".to_owned(),
+            },
+        },
+    )
+}
+
+/// The rules of a home of their own that refuse the call of the tool `Bash`, under the name
+/// `no-bash`.
+pub(crate) fn no_bash(home: &Home) -> Arc<Rules> {
+    let deny = Act::Deny {
+        reason: WHY.to_owned(),
+    };
+    one_rule(home, "no-bash", Point::ToolAboutToRun, Some("Bash"), deny)
+}
+
+/// The rules of a home of their own that hold the one rule `name` at `at`, of the tool `tool` or of
+/// all that passes, which does `act` and fails open.
+pub(crate) fn one_rule(
+    home: &Home,
+    name: &str,
+    at: Point,
+    tool: Option<&str>,
+    act: Act,
+) -> Arc<Rules> {
+    ruled(
+        home,
+        Definitions {
+            rules: vec![definition(name, at, tool, act)],
+            ..Definitions::default()
+        },
+    )
+}
+
+/// The rules of [`no_bash`], and one that adds [`ADDED`] to the call of the tool `Read`.
+pub(crate) fn no_bash_and_context_to_read(home: &Home) -> Arc<Rules> {
+    let at = Point::ToolAboutToRun;
+    let deny = Act::Deny {
+        reason: WHY.to_owned(),
+    };
+    let add = Act::AddContext {
+        text: ADDED.to_owned(),
+    };
+    ruled(
+        home,
+        Definitions {
+            rules: vec![
+                definition("no-bash", at, Some("Bash"), deny),
+                definition("tells-readers", at, Some("Read"), add),
+            ],
+            ..Definitions::default()
+        },
+    )
+}
+
+/// The rule `name` at `at`, of the tool `tool` or of all that passes, which does `act` and fails
+/// open.
+fn definition(name: &str, at: Point, tool: Option<&str>, act: Act) -> Definition {
+    Definition {
+        name: name.parse().expect("a name of a rule"),
+        at: vec![at],
+        when: When {
+            tool: tool.into_iter().map(str::to_owned).collect(),
+            ..When::default()
+        },
+        act,
+        unreachable: Unreachable::Open,
+        reports: false,
+    }
+}
+
+/// The rules of `definitions`, in force and published in `home`.
+fn ruled(home: &Home, definitions: Definitions) -> Arc<Rules> {
+    let (rules, said) = Rules::start(home.folder(), Ok(definitions), Arc::new(NoProfiles), false)
+        .expect("the asker of the test starts");
+    assert_eq!(said, Vec::<String>::new());
+    Arc::new(rules)
+}
+
+/// A home that launched one session of Claude Code: its id, and the version of its harness.
+pub(crate) struct Launched {
+    session: &'static str,
+    version: &'static str,
+}
+
+impl Launched {
+    /// The launches of a home that launched `session` with `version`, and nothing else.
+    pub(crate) fn with(session: &'static str, version: &'static str) -> Arc<dyn Launches> {
+        Arc::new(Self { session, version })
+    }
+}
+
+impl Launches for Launched {
+    fn version(&self, harness: &str, session: &str) -> Option<HarnessVersion> {
+        (harness == "claude-code" && session == self.session)
+            .then(|| HarnessVersion::from_reported(self.version).expect("a version"))
+    }
+}
+
+/// A rule that adds [`ADDED`] to the end of a turn, and moves a clock as it is asked.
+pub(crate) struct Moves {
+    name: RuleName,
+    clock: Option<(Arc<SimulatedClock>, hive_core::time::Duration)>,
+}
+
+impl Moves {
+    /// The list of this rule alone, which moves the clock of `clock` by its time where it has one.
+    pub(crate) fn list(clock: Option<(Arc<SimulatedClock>, hive_core::time::Duration)>) -> Ordered {
+        let moves = Self {
+            name: "moves".parse().expect("a name of a rule"),
+            clock,
+        };
+        Ordered::of(
+            SanitizerRules::of_this_build(),
+            Vec::new(),
+            vec![Arc::new(moves)],
+        )
+        .expect("the list is made")
+    }
+}
+
+impl Rule for Moves {
+    fn name(&self) -> &RuleName {
+        &self.name
+    }
+    fn points(&self) -> &[Point] {
+        &[Point::AgentSaysDone]
+    }
+    fn runs(&self) -> Runner {
+        Runner::Code
+    }
+    fn reports_only(&self) -> bool {
+        false
+    }
+    fn unreachable(&self) -> Unreachable {
+        Unreachable::Open
+    }
+    fn answered(&self) -> Answered {
+        Answered::Node
+    }
+    fn evaluate(&self, _: &Ask) -> Option<Verdict> {
+        if let Some((clock, by)) = &self.clock {
+            clock.advance(*by);
+        }
+        Some(Verdict::Act(Action::AddContext {
+            text: ADDED.to_owned(),
+        }))
+    }
+}
+
+/// A hub that reads the fake harness through `adapter`, and asks `rules`.
+fn hub(adapter: Arc<dyn Adapter>, rules: Option<Arc<Rules>>) -> Hubbed {
+    let mut hubbed = hub_with(7, move |mut parts, _| {
+        parts.adapters = vec![adapter];
+        super::Hub::new(parts)
+    });
+    if let Some(rules) = rules {
+        hubbed.hub.ruled_by(rules, WITHIN);
+    }
+    hubbed
+}
+
+/// A hub that reads the fake harness, and asks `rules`.
+fn native(rules: Option<Arc<Rules>>) -> Hubbed {
+    hub(Arc::new(NativeAdapter::observing(kit_harness())), rules)
+}
+
+/// The stamp of the `n`-th hook of a test.
+fn stamp(n: u8) -> Stamp {
+    Stamp {
+        at: Timestamp::from_unix_millis(T0 + i64::from(n) * 1_000).expect("a time"),
+        seed: [n; 16],
+    }
+}
+
+impl Hubbed {
+    /// Posts the hook `body` with the stamp of `n`, and gives what the harness reads of the answer.
+    fn posted(&mut self, n: u8, body: &[u8]) -> Reply {
+        let token = self.token.clone();
+        let stamp = stamp(n).text();
+        let path = format!("/hooks/{HARNESS}");
+        let answer = self.ask("POST", &path, &token, &[(STAMP, &stamp)], body);
+        assert_eq!(answer.status, 200, "{answer:?}");
+        // A hook that asks nothing is answered with nothing, which goes on.
+        if answer.body.is_empty() {
+            return Reply::GoOn;
+        }
+        serde_json::from_slice(&answer.body).unwrap_or_else(|why| panic!("{why}: {answer:?}"))
+    }
+
+    /// Hands the hook `body` of the spool with the stamp of `n` and the note `note` to the hub, as
+    /// the drain hands it, and gives whether what its job kept holds a decision.
+    fn spooled(&mut self, n: u8, note: &Note, body: &[u8]) -> bool {
+        self.spooled_of(HARNESS, n, note, body)
+    }
+
+    /// Hands a hook of the harness `harness` over as [`Hubbed::spooled`] does.
+    fn spooled_of(&mut self, harness: &str, n: u8, note: &Note, body: &[u8]) -> bool {
+        let host = format!("127.0.0.1:{PORT}");
+        let (token, stamp) = (self.token.clone(), stamp(n).text());
+        let served = self.hub.serve_spooled(
+            &Request {
+                method: "POST",
+                path: &format!("/hooks/{harness}"),
+                query: "",
+                headers: &[("Host", &host), ("Authorization", &token), (STAMP, &stamp)],
+                body,
+            },
+            note,
+        );
+        let Served::Waits(waiting) = served else {
+            panic!("a hook of the spool is a job of the hub");
+        };
+        let kept = waiting.kept_now();
+        let decides = kept.ruled().expect("the hook is kept").decides;
+        assert_eq!(self.hub.answer_kept(kept).status, 200);
+        decides
+    }
+
+    /// The events of the log, in its order.
+    fn events(&self) -> Vec<Event> {
+        self.texts()
+            .iter()
+            .map(|text| {
+                let raw = RawValue::from_string(text.clone()).expect("a text of the log is JSON");
+                match ReadEvent::from_text(raw) {
+                    Ok(ReadEvent::Read(event)) => *event,
+                    other => panic!("an event of the log reads: {other:?}"),
+                }
+            })
+            .collect()
+    }
+}
+
+/// The decisions among `events`, each with its event.
+fn decisions(events: &[Event]) -> Vec<(&Event, &hive_core::event::rule::Decided)> {
+    events
+        .iter()
+        .filter_map(|event| match &event.data {
+            Data::RuleDecided(decided) => Some((event, decided)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A call that a rule refuses is answered as refused in the form of the harness, with the reason
+/// of the rule. The decision follows the call in the log, in its session and its turn, names the
+/// call, and has the first id that the stamp of the hook gives a decision.
+#[test]
+fn a_call_that_a_rule_refuses_is_answered_as_refused_and_its_decision_follows_it() {
+    let home = Home::new("asked-refused").expect("a home of the test");
+    let mut hub = native(Some(no_bash(&home)));
+    assert_eq!(
+        hub.posted(1, &before_call(1_000, "Bash")),
+        Reply::Refused {
+            why: WHY.to_owned()
+        }
+    );
+    let events = hub.events();
+    let [(event, decided)] = decisions(&events)[..] else {
+        panic!("one decision: {events:?}");
+    };
+    let called = events
+        .iter()
+        .position(|event| matches!(event.data, Data::ToolCalled(_)))
+        .expect("the call is in the log");
+    let at = events
+        .iter()
+        .position(|other| other.id == event.id)
+        .expect("the decision is in the log");
+    assert!(called < at, "the decision after its call: {events:?}");
+    let call = &events[called];
+    assert_eq!(
+        (event.run, event.agent, event.session, event.turn),
+        (call.run, call.agent, call.session, call.turn),
+        "where the call is"
+    );
+    assert!(event.session.is_some() && event.turn.is_some(), "{event:?}");
+    assert_eq!(decided.rule.as_str(), "no-bash");
+    assert_eq!((decided.asked, decided.done), (Asked::Deny, Done::Applied));
+    let named = decided.call.as_ref().expect("the call is named");
+    assert_eq!(
+        (named.harness_id.clone(), named.tool.clone()),
+        (
+            Some(ExternalId::from_reported("call-1000").expect("an id")),
+            ExternalId::from_reported("Bash").expect("a tool")
+        )
+    );
+    let mut bytes = [0; RANDOM_BYTES];
+    bytes.copy_from_slice(
+        &hive_core::clock::Entropy::draw(&RuleEntropy::of(stamp(1).seed)).expect("a seed draws"),
+    );
+    assert_eq!(event.id, EventId::new(stamp(1).at, bytes));
+}
+
+/// Asking changes nothing of what the log holds of the harness: the events of a call that a rule
+/// refused, of one that no rule matched and of one in a hub without a list are the same, their ids
+/// among them. A call that no rule matches goes on and writes no decision.
+#[test]
+fn the_events_of_a_call_are_the_same_whether_a_rule_matched_it_or_not() {
+    let home = Home::new("asked-same").expect("a home of the test");
+    let quiet = Home::new("asked-quiet").expect("a home of the test");
+    let mut without = native(None);
+    let mut refused = native(Some(no_bash(&home)));
+    let mut unmatched = native(Some(ruled(&quiet, Definitions::default())));
+    let call = before_call(1_000, "Bash");
+    assert_eq!(without.posted(1, &call), Reply::GoOn);
+    assert!(matches!(refused.posted(1, &call), Reply::Refused { .. }));
+    assert_eq!(unmatched.posted(1, &call), Reply::GoOn);
+    let texts = without.texts();
+    assert!(!texts.is_empty(), "the call is in the log");
+    assert_eq!(unmatched.texts(), texts, "a list where no rule matches");
+    let of_the_harness: Vec<String> = refused
+        .texts()
+        .into_iter()
+        .filter(|text| !text.contains("rule.decided"))
+        .collect();
+    assert_eq!(of_the_harness, texts, "beside the decision");
+    assert_eq!(refused.texts().len(), texts.len() + 1);
+    // A call of another tool in the list that refuses goes on.
+    assert_eq!(refused.posted(2, &before_call(2_000, "Read")), Reply::GoOn);
+    assert_eq!(decisions(&refused.events()).len(), 1);
+}
+
+/// An input that the hub took before is answered as at its first take, also where another list is
+/// in force by then, and its decision stands in the log once. Where the hub does not know the
+/// answer any more, as after a restart, the list of now answers, and the log holds nothing new.
+#[test]
+fn an_input_taken_again_is_answered_as_it_was_and_its_decision_is_kept_once() {
+    let home = Home::new("asked-again").expect("a home of the test");
+    let quiet = Home::new("asked-again-quiet").expect("a home of the test");
+    let (refusing, silent) = (no_bash(&home), ruled(&quiet, Definitions::default()));
+    let mut hub = native(Some(Arc::clone(&refusing)));
+    let refused = Reply::Refused {
+        why: WHY.to_owned(),
+    };
+    let call = before_call(1_000, "Bash");
+    assert_eq!(hub.posted(1, &call), refused);
+    let texts = hub.texts();
+    assert_eq!(hub.posted(1, &call), refused);
+    hub.hub.ruled_by(Arc::clone(&silent), WITHIN);
+    assert_eq!(hub.posted(1, &call), refused, "the list of then");
+    assert_eq!(hub.texts(), texts, "no later take writes anything");
+    let other = before_call(2_000, "Bash");
+    assert_eq!(hub.posted(2, &other), Reply::GoOn);
+    let texts = hub.texts();
+    hub.hub.ruled_by(refusing, WITHIN);
+    assert_eq!(hub.posted(2, &other), Reply::GoOn, "the list of then");
+    hub.hub.ruled = Arc::default();
+    assert_eq!(hub.posted(2, &other), refused, "after a restart");
+    assert_eq!(hub.texts(), texts, "no later take writes anything");
+}
+
+/// The input of a hook of Claude Code before the call `call` of the tool `Bash`, which runs
+/// `command`.
+fn of_claude_code(call: &str, command: &str) -> Vec<u8> {
+    serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": "asked",
+        "prompt_id": "p1",
+        "tool_name": "Bash",
+        "tool_use_id": call,
+        "tool_input": { "command": command },
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// Of the two hooks of one firing (`twins.rs`), the one of setup states no version and is asked
+/// nothing, and the one of the launch is asked. Whichever comes first, the hook of the launch is
+/// refused, the log holds the call once and the decision once, naming the call, and an input that
+/// comes again is answered as before. Two hooks that both state a version get one answer.
+#[test]
+fn two_hooks_of_one_firing_write_one_decision_and_the_one_that_asks_is_answered() {
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    for states in [[false, true], [true, false], [true, true]] {
+        let home = Home::new("asked-twins").expect("a home of the test");
+        let adapter = Arc::new(ClaudeCode::observing());
+        let mut hub = hub(adapter, Some(no_bash(&home)));
+        hub.hub.launched_by(Launched::with("asked", tested));
+        let token = hub.token.clone();
+        let input = of_claude_code("toolu_1", "just test");
+        let mut refused = |n: u8, states: bool| {
+            let stamp = stamp(n).text();
+            let mut headers = vec![(STAMP, stamp.as_str())];
+            if states {
+                headers.push((HARNESS_VERSION, tested));
+            }
+            let path = "/hooks/claude-code";
+            let answer = hub.ask("POST", path, &token, &headers, &input);
+            assert_eq!(answer.status, 200, "{answer:?}");
+            String::from_utf8_lossy(&answer.body).contains(WHY)
+        };
+        for (n, states) in [(1, states[0]), (2, states[1])] {
+            assert_eq!(refused(n, states), states, "the hook {n} of {states:?}");
+            assert_eq!(refused(n, states), states, "the hook {n} again");
+        }
+        let events = hub.events();
+        let calls = events
+            .iter()
+            .filter(|event| matches!(event.data, Data::ToolCalled(_)))
+            .count();
+        assert_eq!(calls, 1, "{states:?}: {events:?}");
+        let [(event, decided)] = decisions(&events)[..] else {
+            panic!("one decision, {states:?}: {events:?}");
+        };
+        assert_eq!((decided.asked, decided.done), (Asked::Deny, Done::Applied));
+        assert!(decided.call.is_some(), "the call is named: {decided:?}");
+        assert!(event.session.is_some(), "the session is named: {event:?}");
+    }
+}
+
+/// What a rule of a test does where a call is about to run.
+enum Does {
+    /// It never matches.
+    Nothing,
+    Panics,
+    Refuses,
+    /// It moves the clock by the time, and refuses.
+    Moves(Arc<SimulatedClock>, Duration),
+    /// It waits until the test ends, half of [`WITHIN`] at the most, and refuses.
+    Waits(Mutex<std::sync::mpsc::Receiver<()>>),
+}
+
+/// A rule at the point where a call is about to run.
+struct Toy {
+    name: RuleName,
+    unreachable: Unreachable,
+    does: Does,
+}
+
+impl Rule for Toy {
+    fn name(&self) -> &RuleName {
+        &self.name
+    }
+    fn points(&self) -> &[Point] {
+        &[Point::ToolAboutToRun]
+    }
+    fn runs(&self) -> Runner {
+        Runner::Code
+    }
+    fn reports_only(&self) -> bool {
+        false
+    }
+    fn unreachable(&self) -> Unreachable {
+        self.unreachable
+    }
+    fn answered(&self) -> Answered {
+        Answered::Home
+    }
+    fn evaluate(&self, _: &Ask) -> Option<Verdict> {
+        match &self.does {
+            Does::Nothing => return None,
+            Does::Panics => panic!("the rule {} panics on purpose", self.name),
+            Does::Refuses => {}
+            Does::Moves(clock, by) => {
+                let by = u64::try_from(by.as_millis()).expect("a time");
+                clock.advance(hive_core::time::Duration::from_millis(by).expect("a duration"));
+            }
+            Does::Waits(until) => {
+                let until = until.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = until.recv_timeout(WITHIN / 2);
+            }
+        }
+        Some(Verdict::Act(Action::Deny {
+            reason: WHY.to_owned(),
+        }))
+    }
+}
+
+/// Where the list does not answer, a rule that fails closed refuses the call and leaves its
+/// decision in the log as unreached. Where none does, the call goes on and the log holds no
+/// decision. The hub says either once a minute.
+#[test]
+fn a_call_that_the_list_does_not_answer_is_decided_as_its_rules_declare() {
+    for closes in [true, false] {
+        let home = Home::new("asked-unreached").expect("a home of the test");
+        let first = if closes {
+            Unreachable::Closed
+        } else {
+            Unreachable::Open
+        };
+        let mut hub = native(Some(first_and(&home, first, Does::Panics)));
+        let (diagnostics, said) = crate::daemon::diagnostics::Diagnostics::new();
+        hub.hub.diagnostics = diagnostics;
+        for n in [1, 2] {
+            let reply = hub.posted(n, &before_call(i64::from(n) * 1_000, "Bash"));
+            assert_eq!(
+                matches!(&reply, Reply::Refused { why } if why.contains("first")),
+                closes,
+                "{reply:?}"
+            );
+        }
+        let events = hub.events();
+        let decided: Vec<_> = decisions(&events)
+            .iter()
+            .map(|(_, decided)| {
+                (
+                    decided.rule.as_str().to_owned(),
+                    decided.asked,
+                    decided.done,
+                )
+            })
+            .collect();
+        let expected = ("first".to_owned(), Asked::Deny, Done::Unreached);
+        assert_eq!(decided, vec![expected; if closes { 2 } else { 0 }]);
+        let said = said.taken();
+        let lines: Vec<&str> = said.lines().collect();
+        let [line] = lines.as_slice() else {
+            panic!("one line in a minute: {lines:?}");
+        };
+        assert!(line.contains("the rule second panicked"), "{line}");
+        assert_eq!(line.contains("the rule first, which fails closed"), closes);
+    }
+}
+
+/// A list whose first rule fails closed or open, and whose second does `does` at a call.
+fn first_and(home: &Home, first: Unreachable, does: Does) -> Arc<Rules> {
+    let rules = ruled(home, Definitions::default());
+    let toy = |name: &str, unreachable, does| -> Arc<dyn Rule> {
+        Arc::new(Toy {
+            name: name.parse().expect("a name of a rule"),
+            unreachable,
+            does,
+        })
+    };
+    let list = Ordered::of(
+        SanitizerRules::of_this_build(),
+        Vec::new(),
+        vec![
+            toy("first", first, Does::Nothing),
+            toy("second", Unreachable::Open, does),
+        ],
+    )
+    .expect("the list is made");
+    rules.asker().replace(list);
+    rules
+}
+
+/// The bound of the queue, the ask, the commit and the wait together, as the socket gives it.
+const MOST: Duration = crate::daemon::listen::Bounds::DAEMON.ruled;
+
+impl Hubbed {
+    /// Serves the hook `body` with the stamp of `n`, whose request came `ago` before now by the
+    /// clock of the hub, within `most` in all.
+    fn posted_ago(&mut self, n: u8, ago: Duration, most: Duration, body: &[u8]) -> Answer {
+        let host = format!("127.0.0.1:{PORT}");
+        let (token, stamp) = (self.token.clone(), stamp(n).text());
+        let now = self.hub.clock.now().unix_millis();
+        let ago = i64::try_from(ago.as_millis()).expect("a time");
+        let since = Since {
+            at: Timestamp::from_unix_millis(now - ago).expect("a time"),
+            most,
+        };
+        let served = self.hub.serve_since(
+            &Request {
+                method: "POST",
+                path: &format!("/hooks/{HARNESS}"),
+                query: "",
+                headers: &[("Host", &host), ("Authorization", &token), (STAMP, &stamp)],
+                body,
+            },
+            since,
+        );
+        let Served::Waits(waiting) = served else {
+            panic!("a hook is a job of the hub");
+        };
+        self.hub.answer_kept(waiting.kept_now())
+    }
+
+    /// The decisions of the log: the rule of each, and what was done.
+    fn decided(&self) -> Vec<(String, Done)> {
+        decisions(&self.events())
+            .iter()
+            .map(|(_, decided)| (decided.rule.as_str().to_owned(), decided.done))
+            .collect()
+    }
+}
+
+/// Where the queue took the time of an answer, no rule is asked: the answer is the refusal of the
+/// rule at the point that fails closed, recorded as unreached, or the one that goes on, which is
+/// not recorded. The hub says so and names no rule that held it up.
+#[test]
+fn an_ask_whose_time_the_queue_took_is_decided_as_its_rules_declare() {
+    let last = ANSWER_WAIT * 2 / 3 - Duration::from_millis(1);
+    for (first, closes) in [(Unreachable::Closed, true), (Unreachable::Open, false)] {
+        for ago in [MOST, last] {
+            let home = Home::new("asked-queued").expect("a home of the test");
+            let mut hub = native(Some(first_and(&home, first, Does::Panics)));
+            let (diagnostics, said) = crate::daemon::diagnostics::Diagnostics::new();
+            hub.hub.diagnostics = diagnostics;
+            let answer = hub.posted_ago(1, ago, MOST, &before_call(1_000, "Bash"));
+            assert_eq!(answer.status, 200, "{ago:?}: {answer:?}");
+            let body = String::from_utf8_lossy(&answer.body).into_owned();
+            assert_eq!(
+                body.contains("could not ask the rule first"),
+                closes,
+                "{body}"
+            );
+            let expected = ("first".to_owned(), Done::Unreached);
+            assert_eq!(
+                hub.decided(),
+                vec![expected; usize::from(closes)],
+                "{ago:?}"
+            );
+            let said = said.taken();
+            assert!(
+                said.contains("the list of rules gave no answer in time"),
+                "{said}"
+            );
+            assert!(!said.contains("panicked"), "no rule is asked: {said}");
+        }
+    }
+}
+
+/// Where too little is left for the commit and the way back, and where the shim gave up while the
+/// list was asked, nothing is answered but `503`, and the log holds the call and no decision.
+#[test]
+fn an_ask_that_comes_too_late_for_the_shim_is_answered_with_nothing_and_decides_nothing() {
+    let line = ANSWER_WAIT * 2 / 3;
+    for in_the_ask in [false, true] {
+        let home = Home::new("asked-late").expect("a home of the test");
+        let mut hub = native(None);
+        let clock = Arc::new(SimulatedClock::new(hub.hub.clock.now()));
+        hub.hub.clock = Arc::clone(&clock) as Arc<dyn hive_core::clock::Clock>;
+        let does = if in_the_ask {
+            Does::Moves(clock, ANSWER_WAIT)
+        } else {
+            Does::Refuses
+        };
+        hub.hub
+            .ruled_by(first_and(&home, Unreachable::Closed, does), WITHIN);
+        let ago = if in_the_ask { Duration::ZERO } else { line };
+        let answer = hub.posted_ago(1, ago, WITHIN, &before_call(1_000, "Bash"));
+        assert_eq!(answer.status, 503, "{answer:?}");
+        let events = hub.events();
+        let called = |event: &&Event| matches!(event.data, Data::ToolCalled(_));
+        assert_eq!(events.iter().filter(called).count(), 1, "{events:?}");
+        assert_eq!(decisions(&events), [], "nothing is decided");
+    }
+}
+
+/// The ask gets what the queue left of the time of the answer, and no more: a rule that answers
+/// long after it is not waited for.
+#[test]
+fn an_ask_waits_for_no_longer_than_what_is_left() {
+    let home = Home::new("asked-cut").expect("a home of the test");
+    let (held, holds) = std::sync::mpsc::channel::<()>();
+    let slow = Does::Waits(Mutex::new(holds));
+    let mut hub = native(Some(first_and(&home, Unreachable::Closed, slow)));
+    let answer = hub.posted_ago(
+        1,
+        Duration::ZERO,
+        Duration::from_millis(5),
+        &before_call(1_000, "Bash"),
+    );
+    assert_eq!(answer.status, 200, "{answer:?}");
+    assert_eq!(hub.decided(), [("first".to_owned(), Done::Unreached)]);
+    drop(held);
+}
+
+/// The daemon waits for the answer of the list within the bound of an ask at a point of
+/// milliseconds: a hub that no test gave another bound has that one.
+#[test]
+fn a_hub_waits_for_the_list_within_the_bound_of_an_ask() {
+    assert_eq!(native(None).hub.asks_within, ASK_MOST);
+}
+
+/// Two inputs under one id of a call are one to the log, and one to the rules only where both say
+/// the same of the call: where the second names another tool or another input, it is asked by
+/// itself, and what the rules decide of it is written.
+#[test]
+fn a_second_input_of_one_call_that_says_something_else_is_asked_by_itself() {
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    let second = of_claude_code("toolu_1", "just test");
+    let of_read = String::from_utf8(second.clone())
+        .expect("an input of text")
+        .replace(r#""tool_name":"Bash""#, r#""tool_name":"Read""#);
+    let of_another = of_claude_code("toolu_1", "just lint");
+    for (case, first, expected) in [
+        ("the same", second.clone(), 1),
+        ("another tool", of_read.into_bytes(), 1),
+        ("another input", of_another, 2),
+    ] {
+        let home = Home::new("asked-differs").expect("a home of the test");
+        let mut hub = hub(Arc::new(ClaudeCode::observing()), Some(no_bash(&home)));
+        hub.hub.launched_by(Launched::with("asked", tested));
+        let token = hub.token.clone();
+        let mut refused = |n: u8, input: &[u8]| {
+            let stamp = stamp(n).text();
+            let headers = [(STAMP, stamp.as_str()), (HARNESS_VERSION, tested)];
+            let answer = hub.ask("POST", "/hooks/claude-code", &token, &headers, input);
+            assert_eq!(answer.status, 200, "{case}: {answer:?}");
+            String::from_utf8_lossy(&answer.body).contains(WHY)
+        };
+        assert_eq!(
+            refused(1, &first),
+            case != "another tool",
+            "{case}: the first"
+        );
+        assert!(refused(2, &second), "{case}: the second");
+        assert_eq!(hub.decided().len(), expected, "{case}");
+        let events = hub.events();
+        let called = |event: &&Event| matches!(event.data, Data::ToolCalled(_));
+        assert_eq!(
+            events.iter().filter(called).count(),
+            1,
+            "{case}: {events:?}"
+        );
+    }
+}
+
+/// The second hook of one firing, which alone was asked, is answered as before where it comes
+/// again under another list. The record of its take holds the position of its decision, so that a
+/// store put back to before the decision knows the take no more.
+#[test]
+fn the_answer_to_a_second_hook_is_kept_with_the_position_of_its_decision() {
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    let home = Home::new("asked-second").expect("a home of the test");
+    let quiet = Home::new("asked-second-quiet").expect("a home of the test");
+    let mut hub = hub(Arc::new(ClaudeCode::observing()), Some(no_bash(&home)));
+    hub.hub.launched_by(Launched::with("asked", tested));
+    let token = hub.token.clone();
+    let input = of_claude_code("toolu_1", "just test");
+    let refused = |hub: &mut Hubbed, n: u8, more: &[(&str, &str)]| {
+        let stamp = stamp(n).text();
+        let mut headers = vec![(STAMP, stamp.as_str())];
+        headers.extend_from_slice(more);
+        let answer = hub.ask("POST", "/hooks/claude-code", &token, &headers, &input);
+        assert_eq!(answer.status, 200, "{answer:?}");
+        String::from_utf8_lossy(&answer.body).contains(WHY)
+    };
+    let states = [(HARNESS_VERSION, tested)];
+    assert!(!refused(&mut hub, 1, &[]), "the first states no version");
+    assert!(refused(&mut hub, 2, &states), "the second is asked");
+    let at_of = |hub: &Hubbed, n: u8| {
+        super::lock(&hub.hub.taken)
+            .at_of(&stamp(n))
+            .expect("the take has a position")
+            .change()
+    };
+    assert!(at_of(&hub, 1) < at_of(&hub, 2), "the decision comes after");
+    let silent = ruled(&quiet, Definitions::default());
+    hub.hub.ruled_by(silent, WITHIN);
+    assert!(refused(&mut hub, 2, &states), "the list of then");
+    assert_eq!(hub.decided().len(), 1);
+}
+
+/// The answer to an input whose group did not commit is forgotten with its decision: no harness
+/// heard it. Where the input comes again too late to be asked, and then in time, the list of then
+/// answers it.
+#[test]
+fn the_answer_to_an_input_that_was_not_kept_is_forgotten() {
+    let home = Home::new("asked-cut-off").expect("a home of the test");
+    let quiet = Home::new("asked-cut-off-quiet").expect("a home of the test");
+    let mut hub = native(Some(no_bash(&home)));
+    hub.hub
+        .hand_over(|store| {
+            let keeper = Cutting {
+                store: Arc::new(Mutex::new(store)),
+                cut: Arc::new(core::sync::atomic::AtomicU8::new(NOT_COMMITTED)),
+            };
+            Ok((keeper, ()))
+        })
+        .expect("the keeper of the test takes the store");
+    let call = before_call(1_000, "Bash");
+    let now = Duration::ZERO;
+    assert_ne!(hub.posted_ago(1, now, WITHIN, &call).status, 200, "the cut");
+    assert_eq!(hub.posted_ago(1, ANSWER_WAIT, WITHIN, &call).status, 503);
+    let silent = ruled(&quiet, Definitions::default());
+    hub.hub.ruled_by(silent, WITHIN);
+    assert_eq!(hub.posted(1, &call), Reply::GoOn, "the list of then");
+    assert_eq!(hub.decided(), []);
+}
+
+/// The header that states the version counts at the door of the key of the hooks as at that of the
+/// token: a sender that this home did not launch with that version gains nothing by either.
+#[test]
+fn a_version_counts_the_same_at_the_door_of_the_key() {
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    for launched in [true, false] {
+        let home = Home::new("asked-key").expect("a home of the test");
+        let mut hub = hub_with(7, |parts, token| {
+            super::Hub::with(
+                parts,
+                super::Given {
+                    token: Some(token),
+                    ..super::Given::default()
+                },
+            )
+        });
+        hub.hub.ruled_by(no_bash(&home), WITHIN);
+        if launched {
+            hub.hub.launched_by(Launched::with("asked", tested));
+        }
+        let token = hub.token.clone();
+        let given = hub.ask("POST", "/daemon/hook-key", &token, &[], b"{}");
+        let given: serde_json::Value = serde_json::from_slice(&given.body).expect("the key");
+        let key = format!("Bearer {}", given["key"].as_str().expect("a key"));
+        let input = of_claude_code("toolu_1", "just test");
+        let headers = [(HARNESS_VERSION, tested)];
+        let answer = hub.ask("POST", "/hooks/claude-code", &key, &headers, &input);
+        assert_eq!(answer.status, 200, "{answer:?}");
+        let refused = String::from_utf8_lossy(&answer.body).contains(WHY);
+        assert_eq!(refused, launched, "{answer:?}");
+        assert_eq!(hub.decided().len(), usize::from(launched));
+    }
+}
+
+/// A hook of the spool is taken and no rule is asked of it: its shim answered the harness, which
+/// has gone on.
+#[test]
+fn a_hook_of_the_spool_asks_no_rule() {
+    let home = Home::new("asked-spool").expect("a home of the test");
+    let mut hub = native(Some(no_bash(&home)));
+    let decides = hub.spooled(1, &Note::default(), &before_call(1_000, "Bash"));
+    assert!(!decides, "nothing was decided");
+    let events = hub.events();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event.data, Data::ToolCalled(_))),
+        "the call is in the log: {events:?}"
+    );
+    assert_eq!(decisions(&events), []);
+}
+
+/// The hub reads the cache of the session from the projections for the cache guard: a prompt that
+/// nobody typed into a session whose context is large is held once the cache of its last request
+/// is cold, and goes on while it is warm, into a session of a small context, and where Hive knows
+/// no request of the session.
+#[test]
+fn a_scheduled_prompt_into_a_large_cold_session_is_held() {
+    let prompt = |ms: i64| {
+        hook(
+            ms,
+            None,
+            Moment::Before,
+            Step::Prompt {
+                text: "the check of the hour".to_owned(),
+                nobody: true,
+            },
+        )
+    };
+    let guarded = |label: &str, written: Option<u64>| {
+        let home = Home::new(label).expect("a home of the test");
+        let rules = ruled(
+            &home,
+            Definitions {
+                settings: Settings {
+                    cache_guard: Some(GuardSettings { large: 100_000 }),
+                },
+                ..Definitions::default()
+            },
+        );
+        let mut hub = native(Some(rules));
+        let start = hook(0, None, Moment::After, Step::Start { resumed_from: None });
+        hub.posted(1, &start);
+        let begins = Step::Prompt {
+            text: "the first prompt".to_owned(),
+            nobody: false,
+        };
+        hub.posted(2, &hook(1_000, Some(1), Moment::After, begins));
+        if let Some(written) = written {
+            let request = Step::Request(Usage {
+                input: 100,
+                cache_read: 0,
+                cache_write: written,
+                output: 10,
+                takes_ms: 500,
+                model: None,
+            });
+            hub.posted(3, &hook(2_000, Some(1), Moment::After, request));
+        }
+        hub.posted(4, &hook(4_000, Some(1), Moment::After, Step::Stop));
+        (home, hub)
+    };
+    let (_home, mut hub) = guarded("asked-guard", Some(150_000));
+    assert_eq!(hub.posted(60, &prompt(60_000)), Reply::GoOn, "warm");
+    assert_eq!(
+        hub.posted(200, &prompt(600_000)),
+        Reply::Held {
+            why: guard::REASON.to_owned()
+        },
+        "cold and large"
+    );
+    let events = hub.events();
+    let [(event, decided)] = decisions(&events)[..] else {
+        panic!("one decision: {events:?}");
+    };
+    assert_eq!(decided.rule.as_str(), guard::NAME);
+    assert_eq!((decided.asked, decided.done), (Asked::Hold, Done::Applied));
+    assert_eq!(decided.call, None, "a prompt is no call");
+    assert!(event.session.is_some(), "the session is named: {event:?}");
+    let (_home, mut hub) = guarded("asked-small", Some(50_000));
+    assert_eq!(hub.posted(200, &prompt(600_000)), Reply::GoOn, "small");
+    let (_home, mut hub) = guarded("asked-unknown", None);
+    assert_eq!(hub.posted(200, &prompt(600_000)), Reply::GoOn, "unknown");
+}
+
+/// An adapter that notes the version stated beside each input that it observes, and asks for the
+/// ends of the turn of the input, as the one of a harness may.
+struct Noting {
+    adapter: Arc<dyn Adapter>,
+    stated: Arc<Mutex<Vec<Option<String>>>>,
+}
+
+impl Adapter for Noting {
+    fn declaration(&self) -> &Declaration {
+        self.adapter.declaration()
+    }
+
+    fn observe(&self, input: Input<'_>, cx: &Cx<'_>) -> Result<Observed, ObserveError> {
+        self.stated
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(input.stated.map(HarnessVersion::as_str).map(str::to_owned));
+        let observed = self.adapter.observe(input, cx)?;
+        for event in &observed.events {
+            if let (Some(session), Some(turn)) = (event.session, event.turn) {
+                cx.known.turn_ends(session, turn);
+            }
+        }
+        Ok(observed)
+    }
+
+    fn reply(&self, point: Point, answer: &RuleAnswer, tested: Option<&Tested>) -> Vec<u8> {
+        self.adapter.reply(point, answer, tested)
+    }
+
+    fn control(&self) -> Option<&dyn Control> {
+        self.adapter.control()
+    }
+}
+
+/// The version that a hook states counts only where this home launched the session of the hook with
+/// that version. The adapter is told it then, and the rule answers the call: from the header of a
+/// hook that is posted, and from the frame of one of the spool, which no rule answers. A session
+/// that was not launched, one that names another version than its launch, and one that states none
+/// are observed all the same, and the adapter is told no version, so no rule answers them.
+#[test]
+fn a_version_counts_only_where_this_home_launched_the_session_with_it() {
+    let [(tested, _), (other, _), ..] = hive_claude::versions::TESTED else {
+        panic!("two tested versions");
+    };
+    let cases = [
+        (
+            "launched with it",
+            Some(("asked", *tested)),
+            Some(*tested),
+            true,
+        ),
+        (
+            "launched with another",
+            Some(("asked", *other)),
+            Some(*tested),
+            false,
+        ),
+        (
+            "another session launched",
+            Some(("else", *tested)),
+            Some(*tested),
+            false,
+        ),
+        ("no launch known", None, Some(*tested), false),
+        (
+            "launched, and states none",
+            Some(("asked", *tested)),
+            None,
+            false,
+        ),
+    ];
+    for (case, launched, states, counts) in cases {
+        let home = Home::new("asked-launched").expect("a home of the test");
+        let stated = Arc::<Mutex<Vec<Option<String>>>>::default();
+        let noting = Noting {
+            adapter: Arc::new(ClaudeCode::observing()),
+            stated: Arc::clone(&stated),
+        };
+        let mut hub = hub(Arc::new(noting), Some(no_bash(&home)));
+        if let Some((session, version)) = launched {
+            hub.hub.launched_by(Launched::with(session, version));
+        }
+        let expected = counts.then(|| (*tested).to_owned());
+        let told = || {
+            let told = core::mem::take(&mut *stated.lock().unwrap_or_else(PoisonError::into_inner));
+            assert!(!told.is_empty(), "{case}: the adapter observed the hook");
+            assert!(
+                told.iter().all(|told| *told == expected),
+                "{case}: {told:?}"
+            );
+        };
+        let token = hub.token.clone();
+        let mut headers = Vec::new();
+        headers.extend(states.map(|states| (HARNESS_VERSION, states)));
+        let input = of_claude_code("toolu_1", "just test");
+        let answer = hub.ask("POST", "/hooks/claude-code", &token, &headers, &input);
+        assert_eq!(answer.status, 200, "{case}: {answer:?}");
+        let refused = String::from_utf8_lossy(&answer.body).contains(WHY);
+        assert_eq!(refused, counts, "{case}: {answer:?}");
+        told();
+        let note = Note {
+            stated: states.map(str::to_owned),
+            ..Note::default()
+        };
+        let spooled = of_claude_code("toolu_2", "just test");
+        assert!(!hub.spooled_of("claude-code", 2, &note, &spooled), "{case}");
+        told();
+        let events = hub.events();
+        let calls = events
+            .iter()
+            .filter(|event| matches!(event.data, Data::ToolCalled(_)))
+            .count();
+        assert_eq!(calls, 2, "{case}: both calls are recorded");
+        assert_eq!(decisions(&events).len(), usize::from(counts), "{case}");
+    }
+}
+
+/// A late hook of a turn that ended, which opens nothing before that end, is observed twice (the
+/// module doc of the hub, The ends taken again), and each observation has the version.
+#[test]
+fn the_version_that_a_hook_states_reaches_each_observation_of_it() {
+    let stated = Arc::<Mutex<Vec<Option<String>>>>::default();
+    let mut hub = hub(
+        Arc::new(Noting {
+            adapter: Arc::new(ClaudeCode::observing()),
+            stated: Arc::clone(&stated),
+        }),
+        None,
+    );
+    hub.hub.launched_by(Launched::with("asked", "2.1.4"));
+    let token = hub.token.clone();
+    let mut observed = |n: u8, input: &str| {
+        let stamp = stamp(n).text();
+        let headers = [(HARNESS_VERSION, "2.1.4"), (STAMP, stamp.as_str())];
+        let path = "/hooks/claude-code";
+        let answer = hub.ask("POST", path, &token, &headers, input.as_bytes());
+        assert_eq!(answer.status, 200, "{answer:?}");
+        core::mem::take(&mut *stated.lock().unwrap_or_else(PoisonError::into_inner))
+    };
+    observed(
+        1,
+        r#"{"hook_event_name":"SessionStart","session_id":"asked","source":"startup"}"#,
+    );
+    observed(
+        2,
+        r#"{"hook_event_name":"UserPromptSubmit","session_id":"asked","prompt_id":"p1","prompt":"Go on."}"#,
+    );
+    observed(
+        9,
+        r#"{"hook_event_name":"Stop","session_id":"asked","prompt_id":"p1","stop_hook_active":false}"#,
+    );
+    let twice = observed(
+        8,
+        r#"{"hook_event_name":"PostToolUse","session_id":"asked","prompt_id":"p1","tool_name":"Bash","tool_use_id":"toolu_1","tool_input":{"command":"just test"},"tool_response":{"stdout":"done"}}"#,
+    );
+    assert_eq!(twice, vec![Some("2.1.4".to_owned()); 2]);
+}
+
+/// A call by which an agent of Claude Code would answer an item of the inbox is refused with the
+/// reason of the rule built into Hive, by the command and by the route, where the daemon takes
+/// the person's answers. A read of the inbox goes on, and so does the same call where the daemon
+/// takes none. This home launched the session: another is asked nothing.
+#[test]
+fn a_call_of_claude_code_that_would_answer_an_item_of_the_inbox_is_refused() {
+    let (tested, _) = hive_claude::versions::TESTED[0];
+    let call = |n: i64, command: &str| of_claude_code(&format!("toolu_{n}"), command);
+    for takes_answers in [true, false] {
+        let home = Home::new(&format!("asked-answers-{takes_answers}")).expect("a home");
+        let (rules, _) = Rules::start(
+            home.folder(),
+            Ok(Definitions::default()),
+            Arc::new(NoProfiles),
+            takes_answers,
+        )
+        .expect("the asker of the test starts");
+        let mut hub = hub(Arc::new(ClaudeCode::observing()), Some(Arc::new(rules)));
+        hub.hub.launched_by(Launched::with("asked", tested));
+        let token = hub.token.clone();
+        let mut refused = |ms: i64, command: &str| {
+            let headers = [(HARNESS_VERSION, tested)];
+            let path = "/hooks/claude-code";
+            let answer = hub.ask("POST", path, &token, &headers, &call(ms, command));
+            assert_eq!(answer.status, 200, "{answer:?}");
+            String::from_utf8_lossy(&answer.body).contains(answers::REASON)
+        };
+        assert_eq!(
+            refused(1, "cd /tmp && hive.exe answer 1 yes"),
+            takes_answers
+        );
+        let route = "curl -X POST http://127.0.0.1:7777/v1/inbox/1/answer";
+        assert_eq!(refused(2, route), takes_answers);
+        assert!(!refused(3, "hive inbox"), "a read of the inbox goes on");
+        let decided: Vec<String> = decisions(&hub.events())
+            .iter()
+            .map(|(_, decided)| decided.rule.as_str().to_owned())
+            .collect();
+        let expected = if takes_answers { 2 } else { 0 };
+        assert_eq!(decided, vec![answers::NAME.to_owned(); expected]);
+    }
+}

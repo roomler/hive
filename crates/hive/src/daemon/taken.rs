@@ -461,6 +461,12 @@ impl Taken {
     }
 
     /// The ticks counted since the record was opened or made, which a test reads.
+    /// The position of the take of `stamp`, for a test.
+    #[cfg(test)]
+    pub(crate) fn at_of(&self, stamp: &Stamp) -> Option<Position> {
+        self.held.get(stamp)?.at
+    }
+
     #[cfg(test)]
     pub(crate) fn ticks(&self) -> i64 {
         self.ticks
