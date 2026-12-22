@@ -16,6 +16,7 @@ use std::thread;
 use std::time::Duration;
 
 use hive_testkit::canary::Canary;
+use hive_testkit::pty;
 use portable_pty::{CommandBuilder, MasterPty, PtySize};
 
 use super::typed;
@@ -148,9 +149,10 @@ fn a_helper_that_says_what_its_input_is() {
 }
 
 /// The helper `test` of this binary, with `variable` set to `value`, as a command to start in a
-/// pseudo-terminal.
+/// pseudo-terminal, with the environment of this process and nothing that the registry of Windows
+/// lays over it.
 fn helper(test: &str, variable: &str, value: &str) -> CommandBuilder {
-    let mut helper = CommandBuilder::new(std::env::current_exe().expect("the test binary"));
+    let mut helper = pty::command(std::env::current_exe().expect("the test binary"));
     helper.args([
         &format!("cli::secrets::prompt::tests::{test}"),
         "--exact",
