@@ -40,6 +40,8 @@ const TOP: &str = "019b0000-0000-7000-8000-000000000011";
 const BELOW: &str = "019b0000-0000-7000-8000-000000000012";
 /// One that stands between the two where a test puts it there.
 const MIDDLE: &str = "019b0000-0000-7000-8000-000000000013";
+/// One that no file declares.
+const NOWHERE: &str = "019b0000-0000-7000-8000-000000000014";
 
 /// How a name that is not UTF-8 is shown.
 const UNNAMED: &str = "acm\u{fffd}";
@@ -499,12 +501,12 @@ fn a_folder_of_the_kept_projects_that_cannot_be_listed_refuses_the_launch_and_is
         let told: Vec<_> = unread.problems.into_iter().map(|one| one.file).collect();
         assert_eq!(told, [folder(named)]);
         kept.scan(&unlisted, at(seconds));
-        // What it had read of the folder holds or is lost, as the registry has it. Either way no
-        // launch goes to an account that the project rules out.
-        match launch(&kept.current()) {
-            Ok(account) => assert_eq!(account, "own", "had read"),
-            Err(told) => assert_eq!(told, [folder(named)], "had read"),
-        }
+        // What it had read of the folder holds. Of a project that no file declares nobody knows
+        // whether the folder has its file by now.
+        assert_eq!(launch(&kept.current()), Ok("own"), "had read");
+        let other = limited(&kept.current(), id(NOWHERE), None).expect_err("not known");
+        let told: Vec<_> = other.problems.into_iter().map(|one| one.file).collect();
+        assert_eq!(told, [folder(named)]);
         kept.scan(&files, at(seconds + 60));
         assert_eq!(launch(&kept.current()), Ok("own"), "listed again");
     }
@@ -560,6 +562,55 @@ fn a_repository_below_a_kept_project_that_is_not_found_names_the_folder_too() {
     let unlisted = Unlisted(&files, "home/projects".split('/').collect());
     let named = refused(&registry(&unlisted, &["below"]).current());
     assert_eq!(named, [file("below"), folder("home/projects")]);
+}
+
+#[test]
+fn a_checkout_that_can_no_longer_be_listed_holds_the_work_of_a_lax_worktree() {
+    let files = Memory::new();
+    let strict = "name = \"below\"\n[limits]\naccounts = [\"tag:own\"]\n";
+    write(&files, "main", BELOW, strict);
+    write(&files, "tree", BELOW, "name = \"below\"\n");
+    let mut registry = registry(&files, &["main", "tree"]);
+    assert_eq!(launch(&registry.current()), Ok("own"));
+    let unlisted = Unlisted(&files, root("main").join(".hive"));
+    registry.scan(&unlisted, at(60));
+    let snapshot = registry.current();
+    assert_eq!(launch(&snapshot), Ok("own"));
+    let tree = Origin::Root(Root::Repository(root("tree")));
+    let known = limited(&snapshot, id(BELOW), Some(&tree)).expect("the files hold");
+    assert_eq!(known.len(), 1);
+    assert_eq!(of_list(&known, None).len(), 1, "the strict one refuses");
+}
+
+#[test]
+fn a_project_file_under_a_wrong_name_refuses_the_launch_and_is_named() {
+    let listed = "name = \"below\"\n[limits]\naccounts = [\"tag:own\"]\n";
+    let text = format!("id = \"{BELOW}\"\n{listed}");
+    let hive = root("main").join(".hive");
+    let own = Origin::Root(Root::Repository(root("main")));
+    for (name, told) in [
+        ("Project.toml", "Project.toml"),
+        ("project.toml/notes.txt", "project.toml"),
+    ] {
+        let told = hive.join(told).display().to_string();
+        let files = Memory::new();
+        files.write(&hive.join(name), text.as_bytes());
+        let snapshot = registry(&files, &["main"]).current();
+        assert_eq!(refused(&snapshot), std::slice::from_ref(&told));
+        // So it is where another checkout has the file under its name and no list.
+        write(&files, "tree", BELOW, "name = \"below\"\n");
+        let snapshot = registry(&files, &["main", "tree"]).current();
+        let unread = limited(&snapshot, id(BELOW), Some(&own)).expect_err("not known");
+        let files_of: Vec<_> = unread.problems.into_iter().map(|one| one.file).collect();
+        assert_eq!(files_of, [told]);
+    }
+    // Beside the file itself it is a file that no kind reads.
+    let files = Memory::new();
+    write(&files, "main", BELOW, listed);
+    files.write(&hive.join("Project.toml"), text.as_bytes());
+    let snapshot = registry(&files, &["main"]).current();
+    assert!(limited(&snapshot, id(BELOW), Some(&own)).is_ok());
+    assert_eq!(launch(&snapshot), Ok("own"));
 }
 
 #[test]
