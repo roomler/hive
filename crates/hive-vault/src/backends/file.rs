@@ -70,11 +70,24 @@
 //!
 //! The first line of the file is not encrypted, so the text decides and not that line: a file
 //! whose text names an entry is held against it whatever its first line says, and one whose first
-//! line says `bound` and whose text names no entry is refused. A file made before the binding,
-//! with the id of its key alone or with no line at all, says nothing of its entry and is read as
-//! before, until its handle is rotated or added again. A build before the binding refuses a file
-//! that is bound, by its first line, so it never gives the line of the entry as a part of the
-//! value.
+//! line says `bound` and whose text names no entry is refused.
+//!
+//! The name of the file of a value says it too, by its ending `.bound.age` ([`EntryName::file`]).
+//! A file made before the binding, with the id of its key alone or with no line at all, says
+//! nothing of its entry. It keeps its name without `bound` ([`EntryName::file_before`]), under
+//! which it is read as before, and no file has to move: every value that is stored goes under a
+//! mark of its own, so a handle has a bound file from its next rotation. Under the name of a bound
+//! file such a file is refused, as its text names no entry, and beside a bound file it is not
+//! read. A file whose text names its entry and whose name does not say so is read under that name
+//! and held to its entry like any other. So the value of a bound entry never comes from a file made before the binding, unless the
+//! bound file is taken away and the other put under the name without `bound`: a program that
+//! changes the files of the user in that way can change `handles.json` as well, which names the
+//! entry and the scope of each handle, and this binding does not stand against it.
+//!
+//! The key of the matcher has a file of one name, bound or not: the vault holds it to the id that
+//! `known.json` records. A build before the binding finds no bound file of a value, and says that
+//! the value is missing. It refuses the bound file of a key by its first line. So it never gives the
+//! line of the entry as a part of a value.
 //!
 //! # A store made before the ids
 //!
@@ -457,10 +470,10 @@ impl FileStore {
                     answer => {
                         // A put that failed may have written; no other writer names the entry.
                         let error = answer.err().unwrap_or_else(|| {
-                            BackendError::Failed(
-                                "the store of the system did not keep the key of the encrypted files"
-                                    .to_owned(),
-                            )
+                            BackendError::Failed(format!(
+                                "the store of the system did not keep the key of the encrypted files in the entry {}",
+                                entry.text()
+                            ))
                         });
                         Err(unmade_key(store.as_ref(), &entry, error))
                     }
@@ -515,36 +528,70 @@ impl FileStore {
         }
     }
 
-    /// The identities that read a file whose first line names `named`, or that names none, and
-    /// the words of a file that they do not decrypt. A file that names another id than the one
-    /// recorded is refused, and never tried under the key of the vault.
+    /// The file of `entry`, and whether its name says that its text names the entry: the bound file
+    /// where there is one, else the file made before the binding.
+    fn file(&self, entry: &EntryName) -> Result<(Vec<u8>, bool), BackendError> {
+        let files = self.folder.files();
+        let before = entry.file_before(&files);
+        let first = (entry.file(&files), before.is_some());
+        for (path, bound) in [Some(first), before.map(|path| (path, false))]
+            .into_iter()
+            .flatten()
+        {
+            match self.files.read(&path) {
+                Ok(bytes) => return Ok((bytes, bound)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(failed("the file of the value was not read", &error)),
+            }
+        }
+        Err(BackendError::Missing)
+    }
+
+    /// Removes the file of `entry` that was made before the binding, where there is one.
+    fn remove_before(&self, entry: &EntryName) -> Result<(), BackendError> {
+        match entry.file_before(&self.folder.files()) {
+            Some(path) => self.files.remove(&path).map_err(|error| {
+                failed(
+                    "the file of the value that was made before the binding was not removed",
+                    &error,
+                )
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// The identities that read the file of `entry`, whose first line names `named`, or names
+    /// none, and the words of a file that they do not decrypt. A file that names another id than
+    /// the one recorded is refused, and never tried under the key of the vault.
     fn readers(
         &self,
+        entry: &EntryName,
         named: Option<KeyId>,
-    ) -> Result<(Vec<x25519::Identity>, &'static str), BackendError> {
+    ) -> Result<(Vec<x25519::Identity>, String), BackendError> {
+        let file = file_of(entry);
         let Some(id) = named else {
             return Ok((
                 self.before_ids()?,
-                "the file of the value does not decrypt with the key of the vault",
+                format!("{file} does not decrypt with the key of the vault"),
             ));
         };
         match self.recorded()? {
             Some(recorded) if recorded == id => {}
             Some(recorded) => {
                 return Err(BackendError::Failed(format!(
-                    "the file of the value names the key {id}, and the vault records the key {recorded}: it was not encrypted under the key of this vault, and it is not read"
+                    "{file} names the key {id}, and the vault records the key {recorded}: it was not encrypted under the key of this vault, and it is not read"
                 )));
             }
             None => {
                 return Err(BackendError::Failed(format!(
-                    "the file of the value names the key {id}, and the vault records no key: put key.json back from its backup"
+                    "{file} names the key {id}, and the vault records no key: put key.json back from its backup"
                 )));
             }
         }
         let (_, identity) = self.recorded_key(id)?;
         Ok((
             vec![identity],
-            "the file of the value does not decrypt with the key that it names",
+            format!("{file} does not decrypt with the key that it names"),
         ))
     }
 }
@@ -579,8 +626,15 @@ struct Named<'f> {
     encrypted: &'f [u8],
 }
 
-/// The first line of `file`, read. A first line that names no id that reads is refused.
-fn named_key(file: &[u8]) -> Result<Named<'_>, BackendError> {
+/// The file of `entry` in the words of a refusal, which name the place of a file that a person has
+/// to look at.
+fn file_of(entry: &EntryName) -> String {
+    format!("the file of the entry {}", entry.text())
+}
+
+/// The first line of `file`, the one of `entry`, read. A first line that names no id that reads is
+/// refused.
+fn named_key<'f>(entry: &EntryName, file: &'f [u8]) -> Result<Named<'f>, BackendError> {
     let Some(rest) = file.strip_prefix(KEY_LINE.as_bytes()) else {
         return Ok(Named {
             key: None,
@@ -601,9 +655,10 @@ fn named_key(file: &[u8]) -> Result<Named<'_>, BackendError> {
         })
     })
     .ok_or_else(|| {
-        BackendError::Failed(
-            "the first line of the file of the value names no key that reads".to_owned(),
-        )
+        BackendError::Failed(format!(
+            "the first line of {} names no key that reads",
+            file_of(entry)
+        ))
     })
 }
 
@@ -631,9 +686,9 @@ fn sealed(
 
 /// Takes the line that names `entry` off `text`, the decrypted text of the file that was read for
 /// it, so that the value is left. A text that names another entry is refused, and so is one that
-/// names none where the first line of the file says that it does (`bound`); a text of a file made
-/// before the binding is the value as it is. The words name the entry asked for alone: what the
-/// text holds in place of its name could be a part of a value.
+/// names none where the first line of the file or its name says that it does (`bound`); a text of
+/// a file made before the binding is the value as it is. The words name the entry asked for alone:
+/// what the text holds in place of its name could be a part of a value.
 fn made_for(entry: &EntryName, bound: bool, text: &mut Vec<u8>) -> Result<(), BackendError> {
     let line = entry_line(entry);
     if text.starts_with(line.as_bytes()) {
@@ -643,7 +698,7 @@ fn made_for(entry: &EntryName, bound: bool, text: &mut Vec<u8>) -> Result<(), Ba
     }
     if bound || text.starts_with(ENTRY_LINE.as_bytes()) {
         return Err(BackendError::Failed(format!(
-            "the file in the place of the entry {} was not made for it, as a file moved or copied there from another entry is not, and it is not read",
+            "the file in the place of the entry {} was not made for it, as a file moved or copied there from another entry is not, and it is not read: put the file of the entry back from its backup, or rotate the handle",
             entry.text()
         )));
     }
@@ -735,25 +790,20 @@ impl Backend for FileStore {
         }
         self.files
             .write(&path, &file)
-            .map_err(|error| failed("the file of the value was not written", &error))
+            .map_err(|error| failed("the file of the value was not written", &error))?;
+        self.remove_before(entry)
     }
 
     fn get(&self, entry: &EntryName) -> Result<Secret, BackendError> {
         never_its_own_key(entry)?;
-        let file = match self.files.read(&entry.file(&self.folder.files())) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(BackendError::Missing);
-            }
-            Err(error) => return Err(failed("the file of the value was not read", &error)),
-        };
+        let (file, named_bound) = self.file(entry)?;
         let Named {
             key,
             bound,
             encrypted,
-        } = named_key(&file)?;
-        let (identities, wrong) = self.readers(key)?;
-        let refused = |_| BackendError::Failed(wrong.to_owned());
+        } = named_key(entry, &file)?;
+        let (identities, wrong) = self.readers(entry, key)?;
+        let refused = |_| BackendError::Failed(wrong.clone());
         let decryptor = age::Decryptor::new_buffered(encrypted).map_err(refused)?;
         let mut reader = decryptor
             .decrypt(
@@ -767,8 +817,8 @@ impl Backend for FileStore {
         let mut value = Zeroizing::new(Vec::with_capacity(encrypted.len()));
         reader
             .read_to_end(&mut value)
-            .map_err(|_| BackendError::Failed(wrong.to_owned()))?;
-        made_for(entry, bound, &mut value)?;
+            .map_err(|_| BackendError::Failed(wrong.clone()))?;
+        made_for(entry, bound || named_bound, &mut value)?;
         Ok(Secret::new(core::mem::take(&mut *value)))
     }
 
@@ -777,5 +827,6 @@ impl Backend for FileStore {
         self.files
             .remove(&entry.file(&self.folder.files()))
             .map_err(|error| failed("the file of the value was not removed", &error))
+            .and(self.remove_before(entry))
     }
 }

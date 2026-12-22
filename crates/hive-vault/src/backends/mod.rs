@@ -16,9 +16,13 @@
 //! it, whose text is a line that names the entry that the file is made for, and the value. So the
 //! person reads a file with `tail -n +2 <file> | age -d -i <identity file> | tail -n +2`, the tool
 //! of the backend, and keeps a copy of the identity file as the backup of every value of the
-//! encrypted file, since a lost key loses them. The first line of a file made before its text named
-//! an entry does not end in `bound`, and `tail -n +2 <file> | age -d -i <identity file>` reads it;
-//! a file made before the ids has no such line, and `age -d -i <identity file> <file>` reads it.
+//! encrypted file, since a lost key loses them. The name of such a file ends in `.bound.age`. A
+//! file made before its text named an entry has a name without `bound` and a first line that does
+//! not end in it, and `tail -n +2 <file> | age -d -i <identity file>` reads it; a file made before
+//! the ids has no such line, and `age -d -i <identity file> <file>` reads it. The comment in a
+//! `key.txt` that a build before the binding made gives one of these shorter commands, which on a
+//! bound file prints the line of the entry before the value.
+//!
 //! The text of the entry of the store that keeps the identity is read with the tool of the
 //! store and saved as that file: on macOS
 //! `security find-generic-password -s hive/<vault id> -a file-key.<key id> -w`, on Linux

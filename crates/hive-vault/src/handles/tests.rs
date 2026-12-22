@@ -187,16 +187,24 @@ proptest! {
         (m, n) in (mark(), mark()),
     ) {
         let files = Path::new("home").join("vault").join("files");
-        let file = EntryName::new(&vault, &a, &m).file(&files);
-        let rest = file.strip_prefix(&files).unwrap();
-        prop_assert!(rest.components().all(|part| matches!(part, Component::Normal(_))));
-        prop_assert_eq!(rest.components().count(), a.as_str().split('/').count());
+        let entry = EntryName::new(&vault, &a, &m);
+        let other = EntryName::new(&vault, &b, &n);
         let last = a.as_str().trim_start_matches("vault:").rsplit('/').next().unwrap();
-        let name = format!("{last}.{}.age", m.as_str());
-        prop_assert_eq!(file.file_name().and_then(|name| name.to_str()), Some(name.as_str()));
-        if (&a, &m) != (&b, &n) {
-            prop_assert_ne!(file, EntryName::new(&vault, &b, &n).file(&files));
+        for (file, ending) in [
+            (entry.file(&files), "bound.age"),
+            (entry.file_before(&files).unwrap(), "age"),
+        ] {
+            let rest = file.strip_prefix(&files).unwrap();
+            prop_assert!(rest.components().all(|part| matches!(part, Component::Normal(_))));
+            prop_assert_eq!(rest.components().count(), a.as_str().split('/').count());
+            let name = format!("{last}.{}.{ending}", m.as_str());
+            prop_assert_eq!(file.file_name().and_then(|name| name.to_str()), Some(name.as_str()));
+            if (&a, &m) != (&b, &n) {
+                prop_assert_ne!(&file, &other.file(&files));
+                prop_assert_ne!(&file, &other.file_before(&files).unwrap());
+            }
         }
+        prop_assert_ne!(entry.file(&files), entry.file_before(&files).unwrap());
     }
 
     #[test]
