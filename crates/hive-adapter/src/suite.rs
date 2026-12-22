@@ -23,6 +23,11 @@
 //! long to keep. Where the adapter controls, its fixture gives an
 //! adapter whose control reaches a stand-in harness ([`StandIn`]): the suite installs a version of
 //! its own choosing, and sees every call that reached the harness and every process that runs.
+//! Where the stand-in's sessions ask from outside ([`StandIn::asks`]), the suite has a session ask
+//! before it sends an answer, and holds an answer to what no session asked to `Gone`, with
+//! nothing sent; and a launch names the folders that the stand-in made ([`StandIn::folders`]),
+//! and an id and a setting in the form that the harness takes ([`StandIn::harness_id`],
+//! [`StandIn::dial`]).
 //! The fake harness of the test kit (B06) records the conformance suite, and a toy adapter in this
 //! module runs it here. The cases are drawn from the generators of `hive-core` and
 //! run from its one configuration, `hive_core::strategy::config()`. A failing test says the rule
@@ -41,7 +46,7 @@ use hive_core::event::session::CarryHow;
 use hive_core::event::{Event, Keying, KindName, Source, session};
 use hive_core::id::{ExternalId, NodeId, SessionId};
 use hive_core::name::RuleName;
-use hive_core::placement::Placement;
+use hive_core::placement::{DialSetting, Placement, PlacementFields};
 use hive_core::spine::EndCause;
 use hive_core::strategy::{self as generate, config};
 use hive_core::time::Timestamp;
@@ -159,6 +164,63 @@ pub trait StandIn: Send + Sync {
     /// Every process of the harness that runs now, each as the harness shows it: the session it
     /// runs, the version it started with, and what it was sent.
     fn running(&self) -> Vec<String>;
+
+    /// Whether the sessions of the harness ask from outside ([`StandIn::ask`]), so that an answer
+    /// finds what it answers only where a session asked it. A stand-in whose sessions ask nothing
+    /// takes an answer under any id, and the suite holds no answer to what was never asked.
+    fn asks(&self) -> bool {
+        false
+    }
+
+    /// Has the session that the harness runs under `session`, the harness's id of it, ask
+    /// `asking` from outside, as the harness asks a permission or a question. The suite sends the
+    /// answer next, so this returns once the adapter was given what the session wrote to ask. It
+    /// is not a call of the adapter, and is not recorded. A stand-in whose sessions ask nothing
+    /// does nothing.
+    fn ask(&self, _session: &ExternalId, _asking: &Asking) {}
+
+    /// The workspace and the profile of a launch on the stand-in's node, each a folder that the
+    /// stand-in made: by default the relative names `workspace` and `profile`, the folders of no
+    /// machine, for an adapter that reads neither.
+    fn folders(&self) -> (PathBuf, PathBuf) {
+        (PathBuf::from("workspace"), PathBuf::from("profile"))
+    }
+
+    /// The harness's id of an earlier session, in the form in which the harness gives its ids, made
+    /// of `drawn`: the same for the same one, and another for another. By default `drawn`, any id
+    /// that an adapter may store, for a harness whose ids have no form of their own.
+    fn harness_id(&self, drawn: &ExternalId) -> ExternalId {
+        drawn.clone()
+    }
+
+    /// A setting of the model or of the effort that the harness takes, made of `drawn`: the same for
+    /// the same one, and another for another. By default `drawn`, any setting that a placement may
+    /// hold, for a harness that takes each.
+    fn dial(&self, drawn: &DialSetting) -> DialSetting {
+        drawn.clone()
+    }
+}
+
+/// What a session of a stand-in harness asks from outside, under the harness's id of the call that
+/// asks it, which an answer names ([`Steer::AnswerPermission`], [`Steer::AnswerQuestion`]).
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub enum Asking {
+    /// A permission for the call.
+    Permission(ExternalId),
+    /// A question of the call.
+    Question(ExternalId),
+}
+
+impl Asking {
+    /// What a session asks for `steer` to answer, where `steer` is an answer.
+    pub fn of(steer: &Steer) -> Option<Self> {
+        match steer {
+            Steer::AnswerPermission { request, .. } => Some(Self::Permission(request.clone())),
+            Steer::AnswerQuestion { question, .. } => Some(Self::Question(question.clone())),
+            _ => None,
+        }
+    }
 }
 
 /// Whether the adapter of a fixture controls its harness. The suite holds the adapter to it, so
@@ -1359,6 +1421,7 @@ pub fn a_call_with_a_token_the_declaration_does_not_give_sends_nothing<A: Adapte
             let Some((adapter, harness)) = controlled(&controls) else {
                 return Ok(());
             };
+            let calls = &calls.at(harness.as_ref());
             let control = control_of(&adapter)?;
             let declaration = adapter.declaration();
             let (_, launched) = launched_at(control, harness.as_ref(), installed, calls)?;
@@ -1406,6 +1469,7 @@ pub fn a_call_with_a_token_of_another_version_than_the_harness_sends_nothing<A: 
             let Some((adapter, harness)) = controlled(&controls) else {
                 return Ok(());
             };
+            let calls = &calls.at(harness.as_ref());
             let control = control_of(&adapter)?;
             let declaration = adapter.declaration();
             if other.as_ref() != Some(token_of) {
@@ -1468,7 +1532,9 @@ pub fn a_call_with_a_token_of_another_version_than_the_harness_sends_nothing<A: 
 
 /// A steer or a carry-over that needs a capability that the declaration does not name is refused
 /// with `Cannot` and sends nothing, and a steer that the harness can do, with the token of the
-/// session, reaches the harness.
+/// session, reaches the harness. Where the sessions of the stand-in ask, an answer to what the
+/// session did not ask, and a second answer to what it asked, are refused with `Gone` and send
+/// nothing.
 pub fn a_steer_the_harness_cannot_do_sends_nothing<A: Adapter>(
     make: impl Fn() -> A,
     _recording: impl Fn(&Take) -> Recording,
@@ -1484,6 +1550,7 @@ pub fn a_steer_the_harness_cannot_do_sends_nothing<A: Adapter>(
             let Some((adapter, harness)) = controlled(&controls) else {
                 return Ok(());
             };
+            let calls = &calls.at(harness.as_ref());
             let control = control_of(&adapter)?;
             let declaration = adapter.declaration();
             let (token, launched) = launched_at(control, harness.as_ref(), installed, calls)?;
@@ -1501,7 +1568,27 @@ pub fn a_steer_the_harness_cannot_do_sends_nothing<A: Adapter>(
                             ))
                         })?;
                     }
-                    (Call::Steer(_), _) => {
+                    (Call::Steer(at), _) => {
+                        let asking = calls
+                            .steers
+                            .get(at)
+                            .and_then(Asking::of)
+                            .filter(|_| harness.asks());
+                        let gone = |of: &str| {
+                            refused(harness.as_ref(), send, |error| {
+                                matches!(error, ControlError::Gone)
+                            })
+                            .map_err(|what| {
+                                TestCaseError::fail(format!(
+                                    "{}, an answer to what {of}, {what}. Next: refuse an answer whose request the session did not ask, or that was answered, with ControlError::Gone, before anything is sent",
+                                    calls.describe(call)
+                                ))
+                            })
+                        };
+                        if let Some(asking) = &asking {
+                            gone("the session did not ask")?;
+                            harness.ask(&launched.harness_id, asking);
+                        }
                         let before = harness.reached();
                         let sent = send();
                         let after = harness.reached();
@@ -1512,6 +1599,9 @@ pub fn a_steer_the_harness_cannot_do_sends_nothing<A: Adapter>(
                                 sent.err(),
                                 after.get(before.len()..).unwrap_or_default()
                             ));
+                        }
+                        if asking.is_some() {
+                            gone("was answered")?;
                         }
                     }
                     _ => {}
@@ -1538,6 +1628,7 @@ pub fn a_stop_leaves_no_process_of_the_session<A: Adapter>(
             let Some((adapter, harness)) = controlled(&controls) else {
                 return Ok(());
             };
+            let calls = &calls.at(harness.as_ref());
             let control = control_of(&adapter)?;
             let (token, launched) = launched_at(control, harness.as_ref(), installed, calls)?;
             if harness.running().is_empty() {
@@ -1580,6 +1671,7 @@ pub fn a_carry_over_runs_its_session_under_the_id_hive_gave<A: Adapter>(
             let Some((adapter, harness)) = controlled(&controls) else {
                 return Ok(());
             };
+            let calls = &calls.at(harness.as_ref());
             let control = control_of(&adapter)?;
             let declaration = adapter.declaration();
             harness.install(Some(installed.clone()));
@@ -1686,6 +1778,7 @@ pub fn taking_a_session_up_again_changes_nothing_of_it<A: Adapter>(
             let Some((adapter, harness)) = controlled(&controls) else {
                 return Ok(());
             };
+            let calls = &calls.at(harness.as_ref());
             let control = control_of(&adapter)?;
             let (token, launched) = launched_at(control, harness.as_ref(), installed, calls)?;
             let running = harness.running();
@@ -2014,6 +2107,26 @@ struct Calls {
     brief: String,
     carries: Vec<(SessionId, Carry)>,
     steers: Vec<Steer>,
+    /// The workspace and the profile of each launch ([`StandIn::folders`]).
+    folders: (PathBuf, PathBuf),
+}
+
+/// This placement, with its model and its effort as the stand-in harness takes them
+/// ([`StandIn::dial`]).
+fn dialled(placement: &Placement, harness: &dyn StandIn) -> Placement {
+    let mut fields = placement.clone().into_fields();
+    match &mut fields {
+        PlacementFields::Chosen { model, effort, .. } => {
+            *model = harness.dial(model);
+            *effort = effort.as_ref().map(|effort| harness.dial(effort));
+        }
+        PlacementFields::Observed { model, effort, .. } => {
+            *model = model.as_ref().map(|model| harness.dial(model));
+            *effort = effort.as_ref().map(|effort| harness.dial(effort));
+        }
+    }
+    Placement::new(fields)
+        .unwrap_or_else(|error| panic!("a placement with other dials is no placement: {error}"))
 }
 
 /// A carry-over, without its launch.
@@ -2045,13 +2158,29 @@ impl Calls {
             .collect()
     }
 
-    /// The launch of a session, in a workspace and a profile that are no place of any machine.
+    /// These calls, with the folders that the stand-in harness made for a launch, and with the ids
+    /// of earlier sessions and the dials in the form that the harness takes.
+    fn at(&self, harness: &dyn StandIn) -> Self {
+        let mut calls = Self {
+            folders: harness.folders(),
+            placement: dialled(&self.placement, harness),
+            ..self.clone()
+        };
+        for (_, carry) in &mut calls.carries {
+            if let Carry::Resume { from, .. } = carry {
+                *from = harness.harness_id(from);
+            }
+        }
+        calls
+    }
+
+    /// The launch of a session, in the workspace and the profile of [`Calls::folders`].
     fn launch(&self, session: SessionId) -> Launch {
         Launch::new(
             session,
             self.placement.clone(),
-            PathBuf::from("workspace"),
-            PathBuf::from("profile"),
+            self.folders.0.clone(),
+            self.folders.1.clone(),
             self.brief.clone(),
         )
     }
@@ -2468,7 +2597,13 @@ fn calls() -> impl Strategy<Value = Calls> {
             brief,
             carries,
             steers,
+            folders: unmade_folders(),
         })
+}
+
+/// The folders of a launch before a stand-in names its own: the relative names of no machine.
+fn unmade_folders() -> (PathBuf, PathBuf) {
+    (PathBuf::from("workspace"), PathBuf::from("profile"))
 }
 
 /// What the test of carry-overs sends: a launch of any placement and brief, with no carry-over or
@@ -2491,6 +2626,7 @@ fn carried_over() -> impl Strategy<Value = (Calls, [SessionId; 3])> {
                 brief,
                 carries: Vec::new(),
                 steers: Vec::new(),
+                folders: unmade_folders(),
             };
             (calls, [fork, handoff, pack])
         })

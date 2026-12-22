@@ -122,6 +122,14 @@ pub(crate) fn make() -> Toy {
         ),
         (Capability::FollowUp, BTreeSet::from([AdapterLevel::Exec])),
         (Capability::Interrupt, BTreeSet::from([AdapterLevel::Exec])),
+        (
+            Capability::AnswerPermission,
+            BTreeSet::from([AdapterLevel::Exec]),
+        ),
+        (
+            Capability::AnswerQuestion,
+            BTreeSet::from([AdapterLevel::Exec]),
+        ),
         (Capability::Resume, BTreeSet::from([AdapterLevel::Exec])),
     ]);
     declaration.points = BTreeMap::from([
