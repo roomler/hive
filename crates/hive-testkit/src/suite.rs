@@ -782,6 +782,28 @@ impl Rig {
         );
     }
 
+    /// Holds that nothing but its launch, and its stop where it was stopped, reached the harness for
+    /// the session of this id: one start, and after it the brief, once, where the harness takes it
+    /// as the first prompt of the session.
+    fn nothing_but_a_launch(&self, id: &str) {
+        let reached = self.all_reached(id);
+        let after: Vec<&Reached> = reached
+            .iter()
+            .skip(1)
+            .filter(|one| self.dialect.takes(one.what.as_bytes()) != Some(Came::Stop))
+            .collect();
+        match self.brief {
+            Brief::Flag => assert!(
+                after.is_empty(),
+                "The launch reached the harness for the session {id} as {reached:?}, where it was to be one start, which gives the brief, and nothing else. Next: start one process of the harness in Control::launch, and send it nothing more"
+            ),
+            Brief::FirstPrompt => assert!(
+                matches!(after.as_slice(), [sent] if self.is_brief(sent)),
+                "The launch reached the harness for the session {id} as {reached:?}, where the brief {BRIEF:?} was to come after the one start as the first prompt of the session, once, and nothing else. Next: start one process of the harness in Control::launch, and send it the brief of the launch as the first prompt"
+            ),
+        }
+    }
+
     /// Holds that nothing but a stop reached the harness for the session of this id after its
     /// first `count` calls: what was refused sent nothing.
     fn nothing_but_a_stop_after(&self, dialect: &dyn Dialect, id: &str, count: usize, what: &str) {
@@ -822,10 +844,11 @@ pub fn a_launch_starts_the_program_with_the_flags_of_its_harness(fixture: Fixtur
             given.reported()
         );
     }
-    let reached = rig.reached(&id);
-    let [start] = reached.as_slice() else {
+    // What follows the start may be there already, or come later: it is judged below, in one place.
+    let reached = rig.all_reached(&id);
+    let Some(start) = reached.first() else {
         panic!(
-            "The launch reached the harness for the session {id} as {reached:?}, where it was to be one start. Next: start one process of the harness in Control::launch"
+            "The launch did not reach the harness for the session {id}, where it was to be one start. Next: start one process of the harness in Control::launch"
         );
     };
     let started = dialect.started(&flags_of(&start.what)).unwrap_or_else(|why| {
@@ -862,19 +885,17 @@ pub fn a_launch_starts_the_program_with_the_flags_of_its_harness(fixture: Fixtur
         "The process of the session started with another version than the token's. Next: start a session only where the installed harness reports the version of the token"
     );
     if rig.brief == Brief::FirstPrompt {
-        let sent = until(WAIT, LOOKED_AGAIN, || {
-            let reached = rig.all_reached(&id);
-            (reached.len() > 1).then_some(reached)
-        })
-        .unwrap_or_default();
-        assert!(
-            sent.len() == 2 && rig.is_brief(&sent[1]),
-            "The launch reached the harness for the session {id} as {sent:?}, where the brief {BRIEF:?} was to come after the start as the first prompt of the session, and nothing else. Next: send the brief of the launch as the first prompt in Control::launch"
-        );
+        // A brief that does not come is told by what follows.
+        let _ = until(WAIT, LOOKED_AGAIN, || {
+            (rig.all_reached(&id).len() > 1).then_some(())
+        });
+        rig.nothing_but_a_launch(&id);
         rig.goes_on_at(&id, 2, "The session did not take its brief");
     }
     rig.runs(&id, "After its launch");
     rig.stop(control, &launched.reach, &token, &id);
+    // Once more, for what came late: the harness reads the stop after every line sent before it.
+    rig.nothing_but_a_launch(&id);
 }
 
 /// A follow-up is in the journal of the harness as the line that its dialect takes as that
@@ -1924,64 +1945,110 @@ mod tests {
 
     /// The installed harness, whose starts give no brief: each sends the brief that its flags hold
     /// as the first prompt of the session, as the launch of a harness does whose session takes it
-    /// there. What it sends of the brief is the second field's: the brief, once, where it is right.
-    struct Prompting(Arc<dyn Install>, fn(String) -> Vec<String>);
+    /// there.
+    struct Prompting {
+        install: Arc<dyn Install>,
+        /// The prompts that it sends for the brief: the brief, once, where it is right.
+        sent: fn(String) -> Vec<String>,
+        comes: Comes,
+        /// The sessions with a prompt that waits for their stop, each with its line.
+        late: Mutex<Vec<(String, String)>>,
+    }
+
+    /// When the prompts of a launch are in the journal of the harness.
+    #[derive(Clone, Copy, Debug)]
+    enum Comes {
+        /// As the harness reads them, while the launch returns.
+        AsItReads,
+        /// Before the launch returns.
+        BeforeTheLaunchReturns,
+        /// The first as the harness reads it, and each other one as the session is stopped.
+        WithTheStop,
+    }
 
     /// A stand-in that sends the brief once.
     fn prompting(install: Arc<dyn Install>) -> Prompting {
-        Prompting(install, |brief| vec![brief])
+        Prompting {
+            install,
+            sent: |brief| vec![brief],
+            comes: Comes::AsItReads,
+            late: Mutex::default(),
+        }
     }
 
     impl StandIn for Prompting {
         fn install(&self, version: Option<HarnessVersion>) {
-            self.0.install(version);
+            self.install.install(version);
         }
 
         fn reached(&self) -> Vec<String> {
-            self.0.reached()
+            self.install.reached()
         }
 
         fn running(&self) -> Vec<String> {
-            self.0.running()
+            self.install.running()
         }
     }
 
     impl Install for Prompting {
         fn script(&self, script: Script) {
-            self.0.script(script);
+            self.install.script(script);
         }
 
         fn folder(&self) -> Option<&std::path::Path> {
-            self.0.folder()
+            self.install.folder()
         }
 
         fn version(&self) -> std::io::Result<Option<String>> {
-            self.0.version()
+            self.install.version()
         }
 
         fn start(&self, flags: &[String]) -> std::io::Result<Reached> {
             let mut started = Native.started(flags).map_err(std::io::Error::other)?;
             let brief = started.prompt.take();
-            let reached = self.0.start(&crate::fake::native::flags(&started))?;
-            for prompt in brief.map(self.1).into_iter().flatten() {
-                self.0.send(
-                    &reached.session,
-                    &crate::fake::native::input_of(&Came::FollowUp(prompt)),
-                )?;
+            let reached = self.install.start(&crate::fake::native::flags(&started))?;
+            let session = &reached.session;
+            let mut lines: Vec<String> = brief
+                .map(self.sent)
+                .into_iter()
+                .flatten()
+                .map(|prompt| crate::fake::native::input_of(&Came::FollowUp(prompt)))
+                .collect();
+            if matches!(self.comes, Comes::WithTheStop) {
+                let late = lines.drain(1..).map(|line| (session.clone(), line));
+                self.late
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend(late);
+            }
+            let before = self.install.reached().len();
+            for line in &lines {
+                self.install.send(session, line)?;
+            }
+            if matches!(self.comes, Comes::BeforeTheLaunchReturns) {
+                until(WAIT, LOOKED_AGAIN, || {
+                    (self.install.reached().len() >= before + lines.len()).then_some(())
+                })
+                .ok_or_else(|| std::io::Error::other("the harness did not read its prompts"))?;
             }
             Ok(reached)
         }
 
         fn send(&self, session: &str, line: &str) -> std::io::Result<()> {
-            self.0.send(session, line)
+            self.install.send(session, line)
         }
 
         fn end(&self, session: &str) -> std::io::Result<()> {
-            self.0.end(session)
+            let late =
+                std::mem::take(&mut *self.late.lock().unwrap_or_else(PoisonError::into_inner));
+            for (to, line) in late {
+                self.install.send(&to, &line)?;
+            }
+            self.install.end(session)
         }
 
         fn runs(&self, session: &str) -> bool {
-            self.0.runs(session)
+            self.install.runs(session)
         }
     }
 
@@ -2015,20 +2082,27 @@ mod tests {
             super::a_launch_starts_the_program_with_the_flags_of_its_harness,
             fixture().speaking(NATIVE, Brief::FirstPrompt),
         );
-        let as_a_prompt = failure(
-            super::a_launch_starts_the_program_with_the_flags_of_its_harness,
-            Fixture::new(
-                Box::new(Native),
-                Box::new(|install: Arc<dyn Install>| -> Arc<dyn Adapter> {
-                    Arc::new(NativeAdapter::controlling(
-                        kit_harness(),
-                        Arc::new(prompting(install)),
-                    ))
-                }),
-                true,
-            ),
-        );
-        for failed in [as_a_flag, as_a_prompt] {
+        // A prompt that is there before the test looks at the start hides nothing of the start.
+        let [as_a_prompt, as_a_prompt_at_once] = [Comes::AsItReads, Comes::BeforeTheLaunchReturns]
+            .map(|comes| {
+                failure(
+                    super::a_launch_starts_the_program_with_the_flags_of_its_harness,
+                    Fixture::new(
+                        Box::new(Native),
+                        Box::new(move |install: Arc<dyn Install>| -> Arc<dyn Adapter> {
+                            Arc::new(NativeAdapter::controlling(
+                                kit_harness(),
+                                Arc::new(Prompting {
+                                    comes,
+                                    ..prompting(install)
+                                }),
+                            ))
+                        }),
+                        true,
+                    ),
+                )
+            });
+        for failed in [as_a_flag, as_a_prompt, as_a_prompt_at_once] {
             assert!(
                 failed
                     .as_deref()
@@ -2039,14 +2113,18 @@ mod tests {
     }
 
     /// An adapter whose launch sends its session another text than the brief, or the brief twice,
-    /// fails the test of a launch.
+    /// fails the test of a launch with the words of the first prompt, whenever each prompt comes.
     #[test]
     fn a_brief_sent_in_other_words_or_twice_fails_the_test_of_a_launch() {
-        let sends: [fn(String) -> Vec<String>; 2] = [
-            |_| vec!["Count the pears.".to_owned()],
-            |brief| vec![brief.clone(), brief],
-        ];
-        for sent in sends {
+        let other: fn(String) -> Vec<String> = |_| vec!["Count the pears.".to_owned()];
+        let twice: fn(String) -> Vec<String> = |brief| vec![brief.clone(), brief];
+        for (what, sent, comes) in [
+            ("other words", other, Comes::AsItReads),
+            ("other words", other, Comes::BeforeTheLaunchReturns),
+            ("the brief twice", twice, Comes::AsItReads),
+            ("the brief twice", twice, Comes::BeforeTheLaunchReturns),
+            ("the brief twice", twice, Comes::WithTheStop),
+        ] {
             let failed = failure(
                 super::a_launch_starts_the_program_with_the_flags_of_its_harness,
                 Fixture::new(
@@ -2054,7 +2132,11 @@ mod tests {
                     Box::new(move |install: Arc<dyn Install>| -> Arc<dyn Adapter> {
                         Arc::new(NativeAdapter::controlling(
                             kit_harness(),
-                            Arc::new(Prompting(install, sent)),
+                            Arc::new(Prompting {
+                                sent,
+                                comes,
+                                ..prompting(install)
+                            }),
                         ))
                     }),
                     true,
@@ -2065,7 +2147,7 @@ mod tests {
                 failed
                     .as_deref()
                     .is_some_and(|message| message.contains("as the first prompt of the session")),
-                "The test of a launch gave {failed:?} for a first prompt that is not the brief, once"
+                "The test of a launch gave {failed:?} for {what}, which came {comes:?}"
             );
         }
     }
