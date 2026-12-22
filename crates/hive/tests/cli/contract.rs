@@ -16,7 +16,8 @@ use hive::cli::status::MEMBERS;
 use hive_api::contract::cost::CostTable;
 use hive_api::contract::live::EventPage;
 use hive_api::contract::views::{
-    AccountPage, Installation, NodePage, One, ProjectPage, RunPage, RunTree, SessionPage,
+    AccountPage, Installation, NodePage, One, PlacementPage, ProjectPage, RunPage, RunTree,
+    SessionPage,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -42,6 +43,7 @@ fn held_to(route: &str, value: &Value) -> Result<(), String> {
         "runs.list" => through::<RunPage>(value),
         "runs.tree" => through::<One<RunTree>>(value),
         "sessions.list" => through::<SessionPage>(value),
+        "placements.list" => through::<PlacementPage>(value),
         "accounts.list" => through::<AccountPage>(value),
         "cost.get" => through::<CostTable>(value),
         "events.list" => through::<EventPage>(value),
@@ -64,6 +66,7 @@ fn route_of(command: &str) -> Option<&'static str> {
         "accounts" => "accounts.list",
         "cache" | "sessions" | "inbox" => "sessions.list",
         "events" | "jobs" => "events.list",
+        "why" => "placements.list",
         _ => return None,
     })
 }
