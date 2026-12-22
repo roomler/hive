@@ -12,8 +12,8 @@
 //! | 1 | a step failed, the home's database is newer than this build ([`super::guard`]), or the process is elevated ([`super::session`]) |
 //! | 2 | the words are wrong |
 //!
-//! Without `--json` each step is said on the standard output as it ends, with what the children
-//! print. With `--json` the standard output holds the [`Outcome`] alone, and what the children
+//! Without `--json` each step is said on the standard output as it ends, and what the children
+//! print as they print it. With `--json` the standard output holds the [`Outcome`] alone, and what the children
 //! print is in the line of their step where they fail.
 
 use std::ffi::OsString;
