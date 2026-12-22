@@ -21,7 +21,10 @@
 //! 5. The command goes to the daemon (CC-3). Where the daemon took it, `202`, the change is
 //!    finished ([`Vault::finish`]): the entry that the book no longer names is removed, and every
 //!    print stays, as a session that started before the change may hold the old value (decision
-//!    T148). A `202` whose body does not read as the event is the daemon's word that it took the
+//!    T148). Where the store does not remove that entry, the command names it and ends with 1,
+//!    but where the person says that the node has no store: nothing removes it there, so the
+//!    command says that and ends with 0, and the way out of a store that is gone ends well at
+//!    each step. A `202` whose body does not read as the event is the daemon's word that it took the
 //!    command all the same: the change is finished, and the command says that the answer did not
 //!    read and ends with 1. Where the daemon did not take it, a refusal (`422`), a conflict
 //!    (`409`), any other answer, or no answer, the change is taken back ([`Vault::undo`]), so
@@ -43,7 +46,7 @@ use hive_api::contract::error::Problem;
 use hive_api::contract::secrets::{RotatedBody, ScopeBody, StoreBody};
 use hive_core::event::secret::Guard;
 use hive_core::handle::{Backend as BackendKind, Handle};
-use hive_vault::backends::Secret;
+use hive_vault::backends::{BackendError, Secret};
 use hive_vault::deliver::{GRANT_VARIABLE, GrantToken};
 use hive_vault::handles::{EntryName, Record};
 use hive_vault::vault::{Change, Vault, VaultError};
@@ -367,13 +370,12 @@ fn changed(world: &dyn World, asked: Asked, streams: &mut Streams<'_>) -> Result
             return Err(Ended::failed("this is no change of the vault"));
         }
     };
-    let done = done_words(&change);
     // Whether the daemon answered: where it did not, it may have recorded the command after all.
     let (refusal, answered) = match daemon.command(&target, &body) {
-        Ok(Commanded::Accepted(_)) => return finished(&vault, change, &done, None, streams),
+        Ok(Commanded::Accepted(_)) => return finished(&vault, change, None, streams),
         // A `202` is the daemon's word that it recorded the change, whatever its body holds.
         Ok(Commanded::Other(Answered { status: 202, .. })) => {
-            return finished(&vault, change, &done, Some(UNREAD), streams);
+            return finished(&vault, change, Some(UNREAD), streams);
         }
         // A `404` to a removal is the daemon's word that its log holds the handle as never stored,
         // as after a restore of an older copy of the database: the removal stands, since an undo
@@ -381,7 +383,7 @@ fn changed(world: &dyn World, asked: Asked, streams: &mut Streams<'_>) -> Result
         Ok(Commanded::Other(Answered { status: 404, .. }))
             if matches!(change, Change::Removed(_)) =>
         {
-            return finished(&vault, change, &done, Some(NOT_STORED), streams);
+            return finished(&vault, change, Some(NOT_STORED), streams);
         }
         Ok(answered) => (
             format!(
@@ -454,17 +456,36 @@ const NOT_STORED: &str = "the daemon answered 404: its log holds no record of th
 const UNREAD: &str = "the daemon took the command, 202, but its answer did not read as the event \
                       that records it; the vault keeps the change, as the log does";
 
-/// Finishes a change whose command the daemon took, and says it is done. `unread` says that the
-/// answer of the daemon did not read, which ends the command with 1 after the change is done.
+/// Finishes a change whose command the daemon took, and says it is done, and that the value which it
+/// switched away from left its store only where it did. `unread` says that the answer of the daemon
+/// did not read, which ends the command with 1 after the change is done.
+///
+/// An entry that stays since the person says that the node has no store is no failure: nothing that
+/// the person can run here removes it. The words then say nothing of the matcher, whose key may have
+/// gone with that store.
 fn finished(
     vault: &Vault,
     change: Change,
-    done: &str,
     unread: Option<&str>,
     streams: &mut Streams<'_>,
 ) -> Result<Code, Ended> {
-    let finish = vault.finish(change);
-    let written = write_out(streams, done);
+    let done = done_words(&change);
+    let (became, finish) = match vault.finish(change) {
+        Ok(()) => (done.left.to_owned(), Ok(())),
+        Err(VaultError::Stays {
+            entry,
+            removal: BackendError::NoStore(_),
+        }) => {
+            let given_up = format!(
+                " Nothing removed the value from the store of the system, as vault.toml of the \
+                 home says that this node has none: where that store still stands, remove the \
+                 entry {entry} with its own tool."
+            );
+            (given_up, Ok(()))
+        }
+        Err(error) => (done.stays.to_owned(), Err(error)),
+    };
+    let written = write_out(streams, &format!("{}{became}\n", done.what));
     match (finish, unread) {
         (Ok(()), None) => written,
         (Ok(()), Some(unread)) => Err(Ended::failed(unread)),
@@ -609,9 +630,18 @@ fn valued(world: &dyn World, handle: &Handle, streams: &mut Streams<'_>) -> Resu
     value.map_err(|error| Ended::failed(error.to_string()))
 }
 
+/// What a change that the daemon took says: `what` was done, and then `left` where the value that it
+/// switched away from left its store, and `stays` where the store did not remove it. A change that
+/// switched away from none says nothing more.
+struct Done {
+    what: String,
+    left: &'static str,
+    stays: &'static str,
+}
+
 /// What a change that the daemon took says.
-fn done_words(change: &Change) -> String {
-    match change {
+fn done_words(change: &Change) -> Done {
+    let (what, left, stays) = match change {
         Change::Added(record) => {
             let store = match record.backend {
                 BackendKind::System => "the store of the system",
@@ -624,26 +654,33 @@ fn done_words(change: &Change) -> String {
                      brokered alone"
                 }
             };
-            format!(
-                "Stored {} in {store}, delivered by {}; {guard}.\n",
+            let what = format!(
+                "Stored {} in {store}, delivered by {}; {guard}.",
                 record.handle.as_str(),
                 delivered_by(record.delivery)
-            )
+            );
+            (what, "", "")
         }
-        Change::Rotated { after, .. } => format!(
-            "Stored the new value of {}. The value before left its store, and the matcher \
-             still finds it beside the new one until hive secrets check.\n",
-            after.handle.as_str()
+        Change::Rotated { after, .. } => (
+            format!("Stored the new value of {}.", after.handle.as_str()),
+            " The value before left its store, and the matcher still finds it beside the new one \
+             until hive secrets check.",
+            " The matcher still finds the value before beside the new one until hive secrets check.",
         ),
-        Change::Scoped { after, .. } => {
-            format!("{} has its new scope.\n", after.handle.as_str())
-        }
-        Change::Removed(record) => format!(
-            "Removed {}. Its value left its store, and the matcher still finds it until a check \
-             takes the prints anew under a new key.\n",
-            record.handle.as_str()
+        Change::Scoped { after, .. } => (
+            format!("{} has its new scope.", after.handle.as_str()),
+            "",
+            "",
         ),
-    }
+        Change::Removed(record) => (
+            format!("Removed {}.", record.handle.as_str()),
+            " Its value left its store, and the matcher still finds it until a check takes the \
+             prints anew under a new key.",
+            " The matcher still finds its value until a check takes the prints anew under a new \
+             key.",
+        ),
+    };
+    Done { what, left, stays }
 }
 
 /// The handle as one segment of a path: every byte but a letter, a digit, `-`, `.`, `_` and `~`

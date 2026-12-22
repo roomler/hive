@@ -55,8 +55,9 @@ use crate::handles::{EntryName, Mark, Record};
 use crate::matcher::{Known, Print};
 
 /// A change of the book that the daemon has yet to record, with the records before and after it.
-/// It holds no value.
-#[derive(Clone, PartialEq, Eq, Debug)]
+/// It holds no value. It has no copy, so that one change is finished or taken back, and never
+/// both: an undo after a finish would name an entry that left its store.
+#[derive(PartialEq, Eq, Debug)]
 #[must_use = "a change is finished with Vault::done, or taken back with Vault::undo"]
 pub enum Change {
     /// A new handle ([`Vault::add`]).
@@ -86,7 +87,7 @@ pub enum Change {
 /// ([`crate::matcher::MatchKey::id`]). They hold no byte of the value. Its `Debug` gives only how
 /// many prints it holds, so that no error or log that shows a [`Change`] shows a tag, an anchor,
 /// a length or the id of the key.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct Printed {
     key: [u8; 16],
     prints: Vec<Print>,
@@ -143,17 +144,22 @@ impl Vault {
     /// of the new value until [`Vault::done`]. A rotation whose key of the matcher does not read,
     /// or is not the key of the prints, is refused as an add is. Each failure once the store was
     /// asked to write removes the new entry again, a write that the store says failed included,
-    /// and where the store does not remove it the rotation says [`VaultError::Left`]. The entry of
+    /// and where the store does not remove it the rotation says [`VaultError::Left`]. Where the
+    /// value is in a store of the system that does not answer, the rotation says
+    /// [`VaultError::Away`], which names the handle among those that are out of reach. The entry of
     /// the value before stays until [`Vault::done`].
     pub fn rotate(&self, handle: &Handle, value: Secret) -> Result<Change, VaultError> {
         let book = self.book()?;
         let before = self.of_node(book.get(handle), handle)?;
         let guard = held_to(&value, before.delivery)?;
-        let store = self.backends.of(before.backend)?;
+        let store = self
+            .backends
+            .of(before.backend)
+            .map_err(|error| self.unanswered(&book, error))?;
         let mark = Mark::made(self.keys.as_ref())?;
         let entry = EntryName::new(&self.id, handle, &mark);
         if let Err(error) = store.put(&entry, &value) {
-            return Err(taken_back(store, &entry, error.into()));
+            return Err(taken_back(store, &entry, self.unanswered(&book, error)));
         }
         let taken = match guard {
             Guard::Guarded => self.printed(&book, handle, &value).map(Some),
