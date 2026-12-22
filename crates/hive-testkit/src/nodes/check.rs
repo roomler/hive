@@ -14,11 +14,12 @@
 //!
 //! **The run** ([`run`]) plans each node that it admits ([`plan`]): the probe, the clean of the
 //! stages of earlier runs, the fetch, the sum and the unpack of the archive of its target, the
-//! selftest of the checks of its kinds among the cells asked, and the clean of its stage. A node
-//! that no cell asked is of runs nothing. It runs at most [`SIDE_BY_SIDE`] nodes side by side and
-//! one command at a time on each: a node of WSL runs after its node of Windows, which the carrier
-//! reaches by the same name. A node stops at its first step that fails, and where a fetch was
-//! sent the clean of its stage runs all the same ([`run_node`]).
+//! selftest of the checks of its kinds among the cells asked, and the clean of its stage. The
+//! selftest of a node passes only where each check asked of it passed. A node that no cell asked is
+//! of runs nothing. It runs at most [`SIDE_BY_SIDE`] nodes side by side and one command at a time on
+//! each: a node of WSL runs after its node of Windows, which the carrier reaches by the same name. A
+//! node stops at its first step that fails, and where a fetch was sent the clean of its stage runs
+//! all the same ([`run_node`]).
 //!
 //! **The results** are written to `<home>/nodes-check/<n>/`, where `<n>` is the number after the
 //! highest in that folder and names the run, and so the stage on each node: no clock is read. The
@@ -341,33 +342,27 @@ pub fn run_node(
                 Err(why) => Err(why),
             },
             Step::Sum { file } if ran.code == 0 => release.hold(file, &ran.output),
-            Step::Selftest { .. } => {
+            Step::Selftest { checks, .. } => {
                 let read = ReportRead::read(&ran.output);
-                // The step passes only on a report that reads, that says passed, in which no
-                // check says failed, and on code 0: a report missing or in part is never a pass.
+                // The step passes only on code 0 and a report that reads, that says passed, and
+                // in which nothing stands against it: a report missing or in part is never a pass.
                 let judged = match &read {
-                    Ok(report)
+                    Ok(report) => {
+                        let against = against(report, checks);
                         if report.outcome == ReportOutcome::Passed
                             && ran.code == 0
-                            && report
-                                .checks
-                                .iter()
-                                .all(|check| check.outcome != ReportOutcome::Failed) =>
-                    {
-                        Ok(())
+                            && against.is_empty()
+                        {
+                            Ok(())
+                        } else {
+                            Err(format!(
+                                "the selftest {} with code {}, its checks not passed: {}",
+                                report.outcome.name(),
+                                ran.code,
+                                against.join(", ")
+                            ))
+                        }
                     }
-                    Ok(report) => Err(format!(
-                        "the selftest {} with code {}, its checks not passed: {}",
-                        report.outcome.name(),
-                        ran.code,
-                        report
-                            .checks
-                            .iter()
-                            .filter(|check| check.outcome != ReportOutcome::Passed)
-                            .map(|check| format!("{} {}", check.check, check.outcome.name()))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )),
                     Err(why) => Err(format!("code {}: {why}", ran.code)),
                 };
                 result.report = read.ok();
@@ -394,6 +389,29 @@ pub fn run_node(
         }
     }
     result
+}
+
+/// What stands against a pass in `report` of a selftest that was asked `asked`, each check with
+/// how it came out: every check asked that did not pass, one that the report leaves out as
+/// `missing`, and every other check that is neither passed nor skipped. The selftest passes as a
+/// whole where a check that it was asked did not run, as where the time left could not hold it, and
+/// a node on which a check did not run has not passed that check.
+fn against(report: &ReportRead, asked: &[String]) -> Vec<String> {
+    let missing = asked
+        .iter()
+        .filter(|check| report.outcome_of(check).is_none())
+        .map(|check| format!("{check} missing"));
+    report
+        .checks
+        .iter()
+        .filter(|check| match check.outcome {
+            ReportOutcome::Passed => false,
+            ReportOutcome::Skipped => asked.contains(&check.check),
+            ReportOutcome::Failed | ReportOutcome::NotRun | ReportOutcome::Refused => true,
+        })
+        .map(|check| format!("{} {}", check.check, check.outcome.name()))
+        .chain(missing)
+        .collect()
 }
 
 /// The outcome of a step that failed.
