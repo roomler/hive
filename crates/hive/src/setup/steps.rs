@@ -29,7 +29,7 @@ use super::guard::{self, Guarded};
 use super::harness::{self, Profile};
 use super::joins::pause;
 use super::layout::Layout;
-use super::path::{self, Added};
+use super::path::{self, Added, Note};
 use super::record::{self, FileDone, HarnessDone, LogonDone, PathDone, Record};
 
 /// One step of setup or undo.
@@ -633,8 +633,15 @@ fn remove_profile(record: &mut Record, profile: &Path) {
 /// What runs a step. The program's own is [`Real`]; a test has its own.
 pub trait Doer {
     /// Does one step, and says what it did for the record. [`Step::Record`] and [`Step::Skip`] are
-    /// the runner's own, and never reach a doer.
-    fn step(&mut self, step: &Step, output: &mut dyn Write) -> io::Result<Done>;
+    /// the runner's own, and never reach a doer. The step of the path calls `note` before each
+    /// thing that it writes, and the runner writes the record then, so that the record names what
+    /// was written also where the step fails or the process ends inside it.
+    fn step(
+        &mut self,
+        step: &Step,
+        output: &mut dyn Write,
+        note: &mut Note<'_>,
+    ) -> io::Result<Done>;
 }
 
 /// What a step did, for the record and the outcome.
@@ -648,6 +655,9 @@ pub enum Done {
     Placed(Placed),
     /// The path's step.
     Path(Added),
+    /// The path is taken back: the start files in which another line stands between the marks of
+    /// Hive's block, which stays there.
+    OffPath(Vec<PathBuf>),
     /// Windows: the binary is removed by a copy of this program once it ends (`super::remove`):
     /// the path of the copy.
     HandedOver(PathBuf),
@@ -710,7 +720,12 @@ pub fn run(plan: &Plan, layout: &Layout, doer: &mut dyn Doer, output: &mut dyn W
         let done = before.and_then(|()| match step {
             Step::Record if plan.undo => record::remove(home).map(|()| Done::Nothing),
             Step::Record => Ok(Done::Nothing),
-            _ => doer.step(step, output),
+            _ => doer.step(step, output, &mut |path| {
+                record.as_mut().map_or(Ok(()), |record| {
+                    record.path = merged(&record.path, path);
+                    record::write(home, record)
+                })
+            }),
         });
         let done = match done {
             Ok(done) => done,
@@ -922,6 +937,14 @@ fn told(step: &Step, done: &Done, layout: &Layout, undo: bool) -> (State, String
             };
             done_with(format!("{says} (hive {})", words.join(" ")))
         }
+        (Step::RemovePath { folder, .. }, Done::OffPath(kept)) if !kept.is_empty() => {
+            let kept: Vec<String> = kept.iter().map(|file| file.display().to_string()).collect();
+            done_with(format!(
+                "{} is taken off the user's path, and what else stands between the marks of Hive's block is not Hive's and stays, in {}",
+                folder.display(),
+                kept.join(", ")
+            ))
+        }
         (Step::RemovePath { folder, .. }, _) => {
             done_with(format!("{} is taken off the user's path", folder.display()))
         }
@@ -961,7 +984,12 @@ pub struct Real {
 }
 
 impl Doer for Real {
-    fn step(&mut self, step: &Step, output: &mut dyn Write) -> io::Result<Done> {
+    fn step(
+        &mut self,
+        step: &Step,
+        output: &mut dyn Write,
+        note: &mut Note<'_>,
+    ) -> io::Result<Done> {
         match step {
             Step::Guard => match guard::judge(&self.home) {
                 Guarded::Pass
@@ -997,14 +1025,18 @@ impl Doer for Real {
                 let user = self.user.as_deref().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, "the user's folder is not known")
                 })?;
-                path::add(folder, &|name| std::env::var_os(name), user).map(Done::Path)
+                path::add(folder, &|name| std::env::var_os(name), user, note).map(Done::Path)
             }
             // Only undo stops the daemon through a child: setup stops it with its own step.
             Step::Child { program, words } if stops(words) => {
                 self.stop(program, words, output, STOP_MOST, true)
             }
             Step::Child { program, words } => self.child(program, words, output),
-            Step::RemovePath { folder, done } => path::undo(folder, done).map(|()| Done::Nothing),
+            Step::RemovePath { folder, done } => {
+                // Without the user's folder, Hive's line is told by its form alone.
+                let user = self.user.as_deref().unwrap_or(Path::new(""));
+                path::undo(folder, done, user).map(Done::OffPath)
+            }
             Step::RemoveBinary { target, made } => {
                 #[cfg(windows)]
                 if binary::same_file(&self.this, target) {
@@ -1316,10 +1348,24 @@ mod tests {
     }
 
     impl Doer for Seen {
-        fn step(&mut self, step: &Step, _: &mut dyn Write) -> io::Result<Done> {
+        fn step(
+            &mut self,
+            step: &Step,
+            _: &mut dyn Write,
+            note: &mut Note<'_>,
+        ) -> io::Result<Done> {
             self.steps.push(step.clone());
             self.records
                 .push(record::read(&self.home).expect("the record reads"));
+            let path = PathDone::Files {
+                files: vec![FileDone {
+                    file: self.home.join(".profile"),
+                    made: true,
+                }],
+            };
+            if matches!(step, Step::AddPath { .. }) {
+                note(&path)?;
+            }
             if self.fail == Some(step.name()) {
                 return Err(io::Error::other("the test fails it"));
             }
@@ -1328,12 +1374,7 @@ mod tests {
                     made: vec![target.parent().expect("a folder").to_path_buf()],
                 }),
                 Step::AddPath { .. } => Done::Path(Added {
-                    done: PathDone::Files {
-                        files: vec![FileDone {
-                            file: self.home.join(".profile"),
-                            made: true,
-                        }],
-                    },
+                    done: path,
                     wrote: true,
                 }),
                 _ => Done::Nothing,
@@ -1398,6 +1439,23 @@ mod tests {
     }
 
     #[test]
+    fn undo_names_each_start_file_in_which_a_line_of_the_person_stands_between_the_marks() {
+        let home = Home::new("setup-steps-kept").expect("a folder of the test");
+        let layout = found(&home).layout;
+        let step = Step::RemovePath {
+            folder: layout.bin.clone(),
+            done: PathDone::NotAsked,
+        };
+        let kept = vec![home.folder().join(".bashrc"), home.folder().join(".zshenv")];
+        let names = format!("in {}, {}", kept[0].display(), kept[1].display());
+        let (is, says) = told(&step, &Done::OffPath(kept), &layout, true);
+        assert_eq!(is, State::Done);
+        assert!(says.contains(&names), "{says}");
+        let (_, says) = told(&step, &Done::OffPath(Vec::new()), &layout, true);
+        assert!(!says.contains("the marks"), "{says}");
+    }
+
+    #[test]
     fn a_failing_step_stops_the_run_and_the_record_names_the_steps_that_ran() {
         let home = Home::new("setup-steps-fail").expect("a folder of the test");
         let found = found(&home);
@@ -1441,6 +1499,44 @@ mod tests {
         assert_eq!(record.harness, HarnessDone::NotAsked);
         assert!(record.made_home, "setup made the home");
         assert_eq!(outcome.record, Some(record));
+    }
+
+    #[test]
+    fn a_step_of_the_path_that_fails_leaves_a_record_of_what_it_wrote() {
+        let home = Home::new("setup-steps-path-fail").expect("a folder of the test");
+        let mut found = found(&home);
+        let outcome = carry_out(
+            &Options::default(),
+            &found,
+            &mut seen(&found, Some("add_path")),
+            &mut io::sink(),
+        )
+        .expect("a process that is not elevated runs");
+        let last = outcome.steps.last().expect("a step");
+        assert_eq!(
+            (last.step.as_str(), last.state),
+            ("add_path", State::Failed)
+        );
+        let record = record::read(&found.layout.home)
+            .expect("the record reads")
+            .expect("the record is written");
+        let PathDone::Files { files } = &record.path else {
+            panic!("the record names the start file: {record:?}");
+        };
+        assert_eq!(files.len(), 1);
+        assert_eq!(outcome.record.as_ref(), Some(&record));
+        found.record = Some(record.clone());
+        let undo = Options {
+            undo: true,
+            ..Options::default()
+        };
+        assert!(
+            plan(&undo, &found)
+                .steps
+                .iter()
+                .any(|step| matches!(step, Step::RemovePath { done, .. } if *done == record.path)),
+            "undo takes the start file back"
+        );
     }
 
     #[test]
@@ -1731,7 +1827,12 @@ mod tests {
     }
 
     impl Doer for AtLogon {
-        fn step(&mut self, step: &Step, output: &mut dyn Write) -> io::Result<Done> {
+        fn step(
+            &mut self,
+            step: &Step,
+            output: &mut dyn Write,
+            note: &mut Note<'_>,
+        ) -> io::Result<Done> {
             let entry = self.folder.join("hive-daemon.service");
             match step {
                 Step::Child { words, .. } if words[..] == ["daemon", "install"] => {
@@ -1744,7 +1845,7 @@ mod tests {
                     Ok(Done::Nothing)
                 }
                 Step::Child { .. } => Ok(Done::Nothing),
-                _ => self.real.step(step, output),
+                _ => self.real.step(step, output, note),
             }
         }
     }

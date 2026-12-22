@@ -34,8 +34,8 @@
 //!
 //! The path of the programs that the check runs is the user's, less the folders of the build,
 //! which cargo puts on the path of a test on Windows, and less the folder into which setup puts
-//! the binary, which the hosted runners of Linux and macOS hold on their path: so setup writes the
-//! start files and undo takes them out, as for a person whose path lacks the folder.
+//! the binary, which the hosted runners of Linux and macOS hold on their path: so the check runs
+//! as for a person whose path lacks the folder.
 //!
 //! What each step found is written into `release-check.json` beside the archive, which the job
 //! keeps (`{"release_check":1, runner, target, version, checks:[{id,state,says}]}`).
@@ -265,8 +265,7 @@ impl Check {
         // setup installs. On Windows cargo puts the folders of the build on the path of a test, and
         // the build's own `hive` there would be the first on the path, which the doctor fails,
         // where a person's path holds none. The folder of the binary is on the path of the hosted
-        // runners of Linux and macOS, where setup would then find its work on the path done, and
-        // neither the start files nor their undo would be checked.
+        // runners of Linux and macOS, and a person's path lacks it before setup.
         let mut path = vec![harness];
         let (kept, dropped) = path_of_the_check(&user);
         path.extend(kept);
