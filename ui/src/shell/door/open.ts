@@ -7,7 +7,9 @@
 // keeps the credential that it gets ([`./credential.ts`]). Without a code it asks with the
 // credential that it keeps. Where neither works, the door is closed, and the page says how to open
 // it again: `hive open`, which a page cannot do itself, since only the token of `api.json` makes
-// a code.
+// a code. A code that the process of a session hands in is refused as well, since a page answers for
+// the person (`docs/concepts/needs-you.md`, Whose an answer is). `hive open` would then lead to the
+// same browser and the same refusal, so the page says what the daemon said of it.
 
 import { type Api, Refused } from "../../api/client.ts";
 import type { Installation } from "../../api/generated.ts";
@@ -20,7 +22,15 @@ export type Closed =
   /** The code was used already, or is older than its minute, and the page keeps no credential. */
   | "code_refused"
   /** The credential ended: the daemon restarted, or newer pages took its place. */
-  | "ended";
+  | "ended"
+  /** The daemon laid the page to a session, and the page keeps no credential. */
+  | OfASession;
+
+/** The refusal of a page that the daemon lays to a session. */
+export interface OfASession {
+  /** The sentence of the daemon, which names the session and its process, and says what helps. */
+  said: string;
+}
 
 /** What the door decided. */
 export type Door = { open: true; installation: Installation } | { open: false; why: Closed };
@@ -52,7 +62,7 @@ export async function enter(entry: Entry): Promise<Door> {
       entry.credential.keep(await entry.api.open(code));
     } catch (error) {
       if (!(error instanceof Refused)) throw error;
-      refused = "code_refused";
+      refused = error.problem?.error === "origin_refused" ? { said: error.problem.message } : "code_refused";
     }
   }
   const token = entry.credential.token();

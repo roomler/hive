@@ -1,11 +1,18 @@
 // The door of the page, against a client whose answers the test writes.
 
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { after, before, test } from "node:test";
 
 import { Api, type Send } from "../../src/api/client.ts";
 import { CHOSEN_KEY, Credential, KEY, type Store } from "../../src/shell/door/credential.ts";
-import { codeOf, enter } from "../../src/shell/door/open.ts";
+import { type Closed, codeOf, enter } from "../../src/shell/door/open.ts";
+import { Renderer } from "../kit/render.ts";
+
+let renderer: Renderer;
+before(async () => {
+  renderer = await Renderer.start();
+});
+after(() => renderer.close());
 
 class MapStore implements Store {
   readonly map = new Map<string, string>();
@@ -80,6 +87,37 @@ test("a code that is refused leaves the credential that the page keeps, and clos
   const ended = await opened("old", "#code=c1", reply);
   assert.deepEqual(ended.door, { open: false, why: "code_refused" }, "the refused code is the reason that the page names");
   assert.equal(ended.stored, null);
+});
+
+/** What the daemon says of a page that a session opened. */
+const SAID = "The request for a page comes from a process of a session: <the process 41>. Run hive open in a terminal that no session started.";
+
+test("a page that the daemon lays to a session says what the daemon said, and no code that was used", async () => {
+  const reply = (target: string, token: string | null) =>
+    target === "/v1/open" ? answer(403, { error: "origin_refused", message: SAID }) : token === "kept" ? answer(200, INSTALLATION) : answer(401, { error: "token_refused", message: "refused" });
+  const none = await opened(null, "#code=c1", reply);
+  assert.deepEqual(none.door, { open: false, why: { said: SAID } });
+  assert.deepEqual(none.order, ["clear", "/v1/open"]);
+  const ended = await opened("old", "#code=c1", reply);
+  assert.deepEqual(ended.door, { open: false, why: { said: SAID } }, "the refusal is the reason that the page names");
+  const kept = await opened("kept", "#code=c1", reply);
+  assert.equal(kept.door.open, true, "a page that keeps a credential stays open");
+  // Any other refusal, and one whose body does not read, is of the code.
+  for (const [status, body] of [[403, { error: "host_refused", message: SAID }], [403, "no problem"], [401, { error: "code_refused", message: SAID }]] as const) {
+    const { door } = await opened(null, "#code=c1", () => answer(status, body));
+    assert.deepEqual(door, { open: false, why: "code_refused" }, JSON.stringify(body));
+  }
+});
+
+test("a closed page names the command that opens it again, but where the daemon lays it to a session", async () => {
+  const shown = async (why: Closed) => await renderer.render("src/shell/door/Closed.vue", { why });
+  const ofASession = await shown({ said: SAID });
+  assert.ok(ofASession.includes(SAID.replaceAll("<", "&lt;").replaceAll(">", "&gt;")), `the sentence of the daemon as text: ${ofASession}`);
+  assert.ok(!ofASession.includes("Open it again") && !ofASession.includes("older than a minute"), ofASession);
+  for (const [why, says] of [["no_credential", "has not been opened with a code"], ["code_refused", "older than a minute"], ["ended", "has ended"]] as const) {
+    const page = await shown(why);
+    assert.ok(page.includes(says) && page.includes("Open it again from a terminal of this machine with <code>hive open</code>."), page);
+  }
 });
 
 test("a new code takes the place of a credential that the page kept", async () => {
