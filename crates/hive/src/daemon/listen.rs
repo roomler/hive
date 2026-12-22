@@ -95,7 +95,9 @@
 //! waits, as a shim whose time ran out, or as the job is handed over, ends the request and not the
 //! task, so the views catch up with every kept job and the live streams wake to it whether or not
 //! anyone reads the answer. The drain of the spool waits for the job of each hook outside the lock
-//! alike. Every answer to a request with one well-formed nonce carries the proof of it under the
+//! alike. The answer by which a rule lets a hook go on waits for the sync of its decision as well,
+//! for what the queue, the ask and the commit left of `Bounds::ruled`, and one that holds the hook
+//! back does not (`hub.rs`, The rules). Every answer to a request with one well-formed nonce carries the proof of it under the
 //! proof key of `api.json` (`hive_api::contract::proof`), whatever the hub answered: the handler
 //! adds it in one place, through which every answer passes, a file of the web UI and the first
 //! answer of a stream as much as a refusal.
@@ -182,10 +184,13 @@
 //! stays for a pass, as one whose job failed, the hook is answered `503 busy` all the same, so that
 //! its shim spools it and a pass takes it again after that one, in the order of their stamps; so
 //! too where a hook of its session that another handed stays for a pass, or is not settled within
-//! the budget of the hook. A hook refused for what it holds is moved aside, and holds no hook back.
-//! The files of the hooks handed ahead are removed after the answer, on a thread that may block
-//! (`Ahead`). The harness waits for the answer at these points, and each of its hooks has a budget
-//! of its own, so the answer waits for no write of the spool.
+//! the budget of the hook. The answer of a rule that holds the end of a turn back goes to the
+//! harness all the same, since the harness would end the turn that the rule refused to end: the
+//! hook ahead comes with its pass, and the end is taken again after it (`ends.rs`). A hook refused
+//! for what it holds is moved aside, and holds no hook back. The files of the hooks handed ahead
+//! are removed after the answer, on a thread that may block (`Ahead`). The harness waits for the
+//! answer at these points, and each of its hooks has a budget of its own, so the answer waits for
+//! no write of the spool.
 //!
 //! A hook is answered once its job is written, before the store syncs it (`hub.rs`), so a hook of
 //! the spool that a job took, of a pass or handed ahead, leaves its file or its segment only once
@@ -467,6 +472,7 @@ use super::logs::{Rotating, Rotation, Stamped};
 use super::parts::{self, Part, With};
 use super::paths::Own;
 use super::readings;
+use super::ruled::Since;
 use super::served::{Flight, Through, Write};
 use super::sources::{Deadline, pause, proof_bytes, token_bytes};
 use super::spool::{self, Cut, Drained, SPOOL, Spooled, UNREAD};
@@ -507,12 +513,18 @@ pub struct Bounds {
     /// that a hook spooled while the daemon serves is taken within it (the module doc, The
     /// start).
     pub spool: Duration,
+    /// The most that an answer of the rules takes from the moment that the request of its hook
+    /// comes: the queue, the ask, the commit and the wait for the sync together (`ruled.rs`, The
+    /// time of an answer).
+    pub ruled: Duration,
 }
 
 impl Bounds {
     /// The bounds of the daemon: a head comes at once from a client of the loopback, and a body of
     /// [`HOOK_MOST`] bytes within a fraction of a second. A hook that its shim spooled while the
-    /// daemon was busy waits ten seconds at most before the drain looks for it.
+    /// daemon was busy waits ten seconds at most before the drain looks for it. An answer of the
+    /// rules ends well before the shim gives up (`cli/hook/mod.rs`, `ANSWER_WAIT`), also where the
+    /// timer of Windows runs a tick late.
     pub const DAEMON: Self = Self {
         head: Duration::from_secs(10),
         body: Duration::from_secs(30),
@@ -521,6 +533,7 @@ impl Bounds {
         idle: Duration::from_secs(120),
         write: Duration::from_millis(hive_api::contract::live::CUT_OFF_MS),
         spool: Duration::from_secs(10),
+        ruled: Duration::from_millis(10),
     };
 }
 
@@ -1218,7 +1231,7 @@ pub fn serve_within(
     // The record of the hooks taken, which the stop closes before it lets go of the lock, the end
     // of the live streams and the jobs in flight, which the stop sends without the lock of the hub,
     // and the door of the stop, which judges and answers a stop asked through it without that lock.
-    let (takes, ending, flight, door_of_the_stop, rules) = {
+    let (takes, ending, flight, door_of_the_stop, rules, clock) = {
         let hub = hub.lock().unwrap_or_else(PoisonError::into_inner);
         (
             hub.takes(),
@@ -1226,6 +1239,7 @@ pub fn serve_within(
             hub.flight(),
             hub.door_of_the_stop(),
             hub.rules(),
+            hub.clock(),
         )
     };
     let mut parts = match started_parts(&home, &diagnostics, port, &hub, bounds.grace) {
@@ -1312,7 +1326,7 @@ pub fn serve_within(
                     asked,
                     door: Some(door_of_the_stop),
                 },
-                bounds,
+                (bounds, clock),
                 before,
             ));
             // A connection still under way after the grace is dropped, not waited for. The drain
@@ -1733,13 +1747,16 @@ impl Drain {
         if !spool::there(hook) {
             return Ok(Hand::Flying(watch::channel(Some(true)).1));
         }
-        let served = hub.serve(&Request {
-            method: "POST",
-            path: &path,
-            query: "",
-            headers: &[("Host", &host), ("Authorization", &bearer), (STAMP, &stamp)],
-            body,
-        });
+        let served = hub.serve_spooled(
+            &Request {
+                method: "POST",
+                path: &path,
+                query: "",
+                headers: &[("Host", &host), ("Authorization", &bearer), (STAMP, &stamp)],
+                body,
+            },
+            &hook.note,
+        );
         let_go(hub);
         match served {
             Served::Waits(waiting) => {
@@ -2836,19 +2853,31 @@ async fn transport(
     proof: ProofKey,
     stopped: impl Future<Output = ()> + Send + 'static,
     stop: Stop,
-    bounds: Bounds,
+    (bounds, clock): (Bounds, Arc<dyn Clock>),
     before: Before,
 ) -> (io::Result<()>, Option<Deadline>) {
+    let ruled = Ruling {
+        clock,
+        most: bounds.ruled,
+    };
     let proof = Arc::new(proof);
     let stop = Arc::new(stop);
     let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
         let hub = Arc::clone(&hub);
         let proof = Arc::clone(&proof);
         let stop = Arc::clone(&stop);
-        let before = before.clone();
-        async move { answer(&hub, &proof, &stop, &before, request).await }
+        let (before, ruled) = (before.clone(), ruled.clone());
+        async move { answer(&hub, &proof, &stop, &before, ruled, request).await }
     });
     carried(listener, app, stopped, bounds, Arc::default(), None).await
+}
+
+/// The time of an answer of the rules to a hook that comes to the socket (`ruled.rs`, The time of an
+/// answer): the clock of the hub, which the handler reads without its lock, and the bound.
+#[derive(Clone)]
+struct Ruling {
+    clock: Arc<dyn Clock>,
+    most: Duration,
 }
 
 /// The one that listens next on the listener of a serving (`listen/front.rs`).
@@ -3075,17 +3104,47 @@ where
     tokio::spawn(settling.settled());
 }
 
+/// Waits until the store is synced through every job that was answered before this call, or until
+/// `within` has passed, as the answer by which a rule lets a hook go on does (the module doc of
+/// `hub.rs`, The rules). A sync that failed ends the wait.
+async fn synced<S>(hub: &Arc<Mutex<Hub<S>>>, within: Deadline)
+where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync,
+{
+    let synced = async {
+        let (done, synced) = tokio::sync::oneshot::channel();
+        // Where the call panicked, it dropped the sender, which ends the wait.
+        on_the_hub(hub, move |hub| {
+            hub.once_synced(Box::new(move || {
+                let _ = done.send(());
+            }));
+        })
+        .await;
+        let _ = synced.await;
+    };
+    // The wait for the lock of the hub counts too.
+    tokio::select! {
+        biased;
+        () = synced => {}
+        () = within => {}
+    }
+}
+
 /// The answer to a hook whose job the hub queued, once its job and those of the hooks handed
 /// ahead of it ended (the module doc, The serving): the answer of the hub, or `503 busy` where a
 /// hook handed ahead of it stays for a later pass, or a hook of its session that another hands is
 /// not settled within `within`, the deadline of its budget, so that its shim spools it and a pass
-/// takes it after that one, in the order of their stamps. The files of the spool are settled after
-/// the answer, which never waits for them.
+/// takes it after that one, in the order of their stamps. An answer that a rule decided is given in
+/// either case, since the log says that it was applied. The files of the spool are settled after the
+/// answer, which never waits for them. An answer by which a rule lets the hook go on waits for the
+/// sync of its decision while anything is left of the time of the answer by `ruled`.
 async fn answered_after<S>(
     hub: Arc<Mutex<Hub<S>>>,
     waiting: Waiting,
     ahead: Option<Ahead>,
     within: Option<Deadline>,
+    ruled: Ruling,
 ) -> Option<Answer>
 where
     S: Store + Send + 'static,
@@ -3096,14 +3155,30 @@ where
         None => None,
     };
     let kept = waiting.kept().await;
+    let (waits, decided) = kept.ruled().map_or((false, false), |answer| {
+        (
+            answer.waits_for_the_sync(),
+            answer.decides || answer.holds_back(),
+        )
+    });
+    // The wait for the lock of the hub counts too.
+    let left = kept
+        .due()
+        .filter(|_| waits)
+        .map(|due| due.left(ruled.clock.now()).min(ruled.most))
+        .filter(|left| !left.is_zero())
+        .map(Deadline::after);
     let answer = on_the_hub(&hub, move |hub| hub.answer_kept(kept)).await;
+    if let Some(left) = left {
+        synced(&hub, left).await;
+    }
     let Some(mut settling) = settling else {
         return answer;
     };
     let left = settling.left() || !settling.others(within).await;
     tokio::spawn(settling.settled());
     match answer {
-        Some(answer) if left && (200..300).contains(&answer.status) => {
+        Some(answer) if left && !decided && (200..300).contains(&answer.status) => {
             Some(server::refuse(ErrorCode::Busy))
         }
         answer => answer,
@@ -3158,12 +3233,14 @@ where
 /// that waits for its job and answers it, spawned as the job is handed over. Where the request is
 /// a hook that ends a turn or a session, `ending` hands the hooks of the spool of its session from
 /// before it to the hub first, and its job waits for room within its budget (the module doc, The
-/// serving). `None` where a call on the hub panicked.
+/// serving). The time of an answer of the rules counts from `since`. `None` where a call on the hub
+/// panicked.
 async fn served<S>(
     hub: Arc<Mutex<Hub<S>>>,
     owned: Arc<Owned>,
     body: Vec<u8>,
     ending: Option<(HandAhead, End)>,
+    (ruled, since): (Ruling, Since),
 ) -> Option<Handed>
 where
     S: Store + Send + 'static,
@@ -3198,18 +3275,19 @@ where
             Arc::clone(&hub),
         );
         let (handing, budget) = (ahead.take(), within.take());
+        let ruled = ruled.clone();
         let served = on_the_hub(&hub, move |hub| {
             let headers = owned.headers();
-            let served = hub.serve(&Request {
+            let request = Request {
                 method: &owned.method,
                 path: &owned.path,
                 query: &owned.query,
                 headers: &headers,
                 body: &body,
-            });
-            match served {
+            };
+            match hub.serve_since(&request, since) {
                 Served::Waits(waiting) => Ok(Handed::Answering(
-                    spawning.spawn(answered_after(after, waiting, handing, budget)),
+                    spawning.spawn(answered_after(after, waiting, handing, budget, ruled)),
                 )),
                 // A body of telemetry is taken in its parts by a task of its own, as the job of a
                 // hook is waited for.
@@ -3339,6 +3417,7 @@ async fn answer<S>(
     proof: &ProofKey,
     stop: &Stop,
     before: &Before,
+    ruled: Ruling,
     request: axum::extract::Request,
 ) -> Response
 where
@@ -3352,7 +3431,7 @@ where
         .filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?)))
         .collect();
     let proven = proven_by(proof, &headers);
-    let mut answered = unproven(hub, stop, before, request).await;
+    let mut answered = unproven(hub, stop, before, ruled, request).await;
     answered.headers_mut().extend(proven);
     answered
 }
@@ -3391,12 +3470,19 @@ async fn unproven<S>(
     hub: &Arc<Mutex<Hub<S>>>,
     stop: &Stop,
     before: &Before,
+    ruled: Ruling,
     request: axum::extract::Request,
 ) -> Response
 where
     S: OwnReader + Send + 'static,
     S::Reader: Reader + Send + Sync + 'static,
 {
+    // The time of an answer of the rules counts from here: the door, the body and the wait for the
+    // lock of the hub are in it, as they are in the wait of the shim.
+    let since = Since {
+        at: ruled.clock.now(),
+        most: ruled.most,
+    };
     let pace = request
         .extensions()
         .get::<ConnectInfo<Pace>>()
@@ -3507,7 +3593,13 @@ where
         .zip(ends(own.as_ref(), &owned.headers(), &body))
         .map(|(before, end)| (Arc::clone(before), end));
     let hands = ending.is_some();
-    let serving = served(Arc::clone(hub), Arc::clone(&owned), body, ending);
+    let serving = served(
+        Arc::clone(hub),
+        Arc::clone(&owned),
+        body,
+        ending,
+        (ruled, since),
+    );
     // The handing ahead of such a hook and its serving run as a task of their own, which the
     // request awaits: a client that goes ends the request and not the task, so what was handed
     // ahead of it is answered, settled and taken out of flight once, whenever the client went.
@@ -4751,6 +4843,7 @@ mod tests {
             sanitizer: None,
             starting: None,
             rules: None,
+            launches: None,
         };
         (Arc::new(Mutex::new(Hub::with(parts, given))), token)
     }
@@ -4857,7 +4950,14 @@ mod tests {
             .body(Body::empty())
             .expect("a request");
         let proof = ProofKey::from_bytes([3; 32]);
-        runtime.block_on(answer(hub, &proof, &Stop::default(), &None, request))
+        runtime.block_on(answer(
+            hub,
+            &proof,
+            &Stop::default(),
+            &None,
+            ruling(),
+            request,
+        ))
     }
 
     /// The places of the streams of `hub` that are free now.
@@ -5179,7 +5279,7 @@ mod tests {
                 .expect("a request");
             let proof = ProofKey::from_bytes([3; 32]);
             let (status, body) = runtime.block_on(async {
-                let served = answer(&hub, &proof, &Stop::default(), &None, request).await;
+                let served = answer(&hub, &proof, &Stop::default(), &None, ruling(), request).await;
                 let status = served.status().as_u16();
                 let body = axum::body::to_bytes(served.into_body(), usize::MAX)
                     .await
@@ -6218,7 +6318,7 @@ mod tests {
         request.extensions_mut().insert(ConnectInfo(pace.clone()));
         let asking = runtime.spawn({
             let (hub, proof) = (Arc::clone(&hub), started.proof.clone());
-            async move { answer(&hub, &proof, &Stop::default(), &None, request).await }
+            async move { answer(&hub, &proof, &Stop::default(), &None, ruling(), request).await }
         });
         assert!(
             comes(|| phase(pace.now()) == Phase::Body),
@@ -6409,6 +6509,440 @@ mod tests {
             String::from_utf8_lossy(&body)
         );
         stop_serving(stop, &served);
+    }
+
+    /// The time of an answer of the rules in a test: a clock that stands, and a bound that no test
+    /// reaches.
+    fn ruling() -> Ruling {
+        let at = Timestamp::from_unix_millis(1_893_456_000_000).expect("a time");
+        Ruling {
+            clock: Arc::new(SimulatedClock::new(at)),
+            most: NEVER,
+        }
+    }
+
+    /// Posts the input of a hook, and gives the channel on which its status and its answer come.
+    type Post = Box<dyn Fn(Vec<u8>) -> mpsc::Receiver<(u16, String)>>;
+
+    /// The serving of a daemon of a test, as [`serving`] gives it.
+    type Serves = (oneshot::Sender<()>, mpsc::Receiver<io::Result<()>>);
+
+    /// A daemon of a test that serves within `bounds` the hooks of the fake harness, whose store
+    /// holds its syncs until the test lets them go, and whose rules refuse a call of `Bash` and add
+    /// context to one of `Read`: what holds the syncs, a post of a hook, and the serving.
+    fn deciding(home: &TestHome, bounds: Bounds) -> (Holding<Log>, Post, Serves) {
+        use super::super::hub::asked::{WITHIN, no_bash_and_context_to_read};
+
+        let mut held = None;
+        let started = started_reading_kept(
+            home,
+            Arc::new(hive_testkit::fake::adapter::NativeAdapter::observing(
+                hive_testkit::fake::adapter::kit_harness(),
+            )),
+            |store| {
+                let (log, running) = Log::start(store, QUEUE_OF_JOBS)?;
+                let holding = Holding::over(log);
+                held = Some(holding.clone());
+                Ok((holding, running))
+            },
+        );
+        started
+            .hub
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ruled_by(no_bash_and_context_to_read(home), WITHIN);
+        let (port, token) = (started.port, started.token.clone());
+        let post: Post = Box::new(move |input: Vec<u8>| {
+            let input = String::from_utf8(input).expect("an input of text");
+            let request = format!(
+                "POST /hooks/hive-fake HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{input}",
+                token.as_str(),
+                input.len()
+            );
+            let (answered, answer) = mpsc::channel();
+            thread::spawn(move || {
+                let (status, body) = raw(port, &request);
+                let body = String::from_utf8(body).expect("an answer of text");
+                let _ = answered.send((status, body));
+            });
+            answer
+        });
+        let holding = held.expect("the keeper of the test starts");
+        (holding, post, serving_within(started, bounds))
+    }
+
+    /// An answer that holds a call back goes to the harness while the sync of its decision is held
+    /// open, and asks for no wait (`hub.rs`, The rules): the harness runs a call whose refusal came
+    /// too late. So does the answer to a call that no rule matched.
+    #[test]
+    fn an_answer_that_holds_a_call_back_waits_for_no_sync() {
+        use super::super::hub::asked::{WHY, before_call};
+
+        let home = TestHome::new("decided-refused").expect("a home of the test");
+        let bounds = Bounds {
+            ruled: NEVER,
+            ..Bounds::DAEMON
+        };
+        let (holding, post, (stop, served)) = deciding(&home, bounds);
+        let before = holding.waiting();
+        for (ms, tool) in [(1_000, "Bash"), (2_000, "Glob")] {
+            let (status, body) = post(before_call(ms, tool))
+                .recv_timeout(WAIT)
+                .expect("the hook is answered while the sync is held");
+            assert_eq!(status, 200, "{body}");
+            assert_eq!(body.contains(WHY), tool == "Bash", "{tool}: {body}");
+        }
+        assert_eq!(holding.waiting(), before, "nothing waits for a sync");
+        stop_serving(stop, &served);
+    }
+
+    /// An answer by which a rule lets a call go on waits for the sync of its decision, and ends its
+    /// wait where the sync fails, and where its bound passes while the sync is held open.
+    #[test]
+    fn an_answer_that_lets_a_call_go_on_waits_for_the_sync_within_its_bound() {
+        use super::super::hub::asked::{ADDED, before_call};
+
+        let home = TestHome::new("decided-synced").expect("a home of the test");
+        let bounds = Bounds {
+            ruled: NEVER,
+            ..Bounds::DAEMON
+        };
+        let (holding, post, (stop, served)) = deciding(&home, bounds);
+        for (ms, synced) in [(1_000, true), (2_000, false)] {
+            let before = holding.waiting();
+            let answer = post(before_call(ms, "Read"));
+            assert!(
+                comes(|| holding.waiting() > before),
+                "the decision waits for a sync of the store"
+            );
+            assert!(
+                matches!(answer.try_recv(), Err(mpsc::TryRecvError::Empty)),
+                "the answer waits for the sync"
+            );
+            if synced {
+                holding.sync();
+            } else {
+                holding.fail();
+            }
+            let (status, body) = answer.recv_timeout(WAIT).expect("the hook is answered");
+            assert_eq!(status, 200, "{body}");
+            assert!(body.contains(ADDED), "the context of the rule: {body}");
+        }
+        stop_serving(stop, &served);
+
+        let home = TestHome::new("decided-bound").expect("a home of the test");
+        let bounds = Bounds {
+            ruled: Duration::from_secs(2),
+            ..Bounds::DAEMON
+        };
+        let (holding, post, (stop, served)) = deciding(&home, bounds);
+        let (status, body) = post(before_call(1_000, "Read"))
+            .recv_timeout(WAIT)
+            .expect("the hook is answered while the sync is held");
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains(ADDED), "the context of the rule: {body}");
+        assert!(holding.waiting() > 0, "the sync is held open");
+        stop_serving(stop, &served);
+    }
+
+    /// An input that comes again waits for the sync of its decision as at its first take, whose sync
+    /// may be under way.
+    #[test]
+    fn an_input_taken_again_waits_for_the_sync_as_the_first_did() {
+        use super::super::hub::asked::{ADDED, WITHIN, before_call, no_bash_and_context_to_read};
+        use hive_testkit::fake::adapter::{NativeAdapter, kit_harness};
+
+        let home = TestHome::new("decided-again").expect("a home of the test");
+        let (started, holding) =
+            started_holding(&home, Arc::new(NativeAdapter::observing(kit_harness())));
+        lock(&started.hub).ruled_by(no_bash_and_context_to_read(&home), WITHIN);
+        let runtime = runtime_of_the_test();
+        for take in ["the first take", "the second take"] {
+            let before = holding.waiting();
+            let mut request = hook_of(
+                &started,
+                &stamp_at(1),
+                String::from_utf8(before_call(1_000, "Read")).expect("an input of text"),
+            );
+            *request.uri_mut() = "/hooks/hive-fake".parse().expect("a path");
+            let answer = ruled_answer(&runtime, &started, &None, ruling(), request);
+            assert!(comes(|| holding.waiting() > before), "{take} waits");
+            assert!(
+                matches!(answer.try_recv(), Err(mpsc::TryRecvError::Empty)),
+                "{take} is answered after the sync"
+            );
+            holding.sync();
+            let (status, body) = answer.recv_timeout(WAIT).expect("the hook is answered");
+            assert_eq!(status, StatusCode::OK, "{take}: {body}");
+            assert!(body.contains(ADDED), "{take}: {body}");
+        }
+        drop(runtime);
+        closed(started.running).expect("the store of the test closes");
+    }
+
+    /// The time of an answer counts from the moment at which its request came, and holds the handing
+    /// ahead, the ask and the wait for the sync together: where the ask took it all, the answer
+    /// waits for no sync, and where the handing took it, no rule answers and the hook is answered
+    /// `503`.
+    #[test]
+    fn the_time_of_an_answer_counts_from_the_moment_that_its_request_came() {
+        use super::super::hub::asked::{ADDED, Launched, Moves, WITHIN, no_bash};
+        use crate::cli::hook::{HARNESS_VERSION, WAITED_ANSWER_WAIT};
+
+        let past_the_line = hive_core::time::Duration::from_millis(
+            u64::try_from(WAITED_ANSWER_WAIT.as_millis()).expect("a wait") * 7 / 10,
+        )
+        .expect("a duration");
+        let (tested, _) = hive_claude::versions::TESTED[0];
+        for in_the_ask in [true, false] {
+            let home = TestHome::new("decided-since").expect("a home of the test");
+            let (started, holding) = started_holding(&home, Arc::new(ClaudeCode::observing()));
+            let base = Timestamp::from_unix_millis(1_893_456_000_000).expect("a time");
+            let clock = Arc::new(SimulatedClock::new(base));
+            // The hub's own clock stands: the job finds the time of the socket's clock in it.
+            if !in_the_ask {
+                clock.set(
+                    Timestamp::from_unix_millis(
+                        base.unix_millis()
+                            - i64::try_from(past_the_line.as_millis()).expect("a time"),
+                    )
+                    .expect("a time"),
+                );
+            }
+            let rules = no_bash(&home);
+            rules.asker().replace(Moves::list(
+                in_the_ask.then(|| (Arc::clone(&clock), past_the_line)),
+            ));
+            {
+                let mut hub = lock(&started.hub);
+                hub.ruled_by(rules, WITHIN);
+                hub.launched_by(Launched::with("s", tested));
+            }
+            let before: Before = (!in_the_ask).then(|| {
+                let clock = Arc::clone(&clock);
+                Arc::new(move |_: &End, _: &mut Deadline| {
+                    clock.advance(past_the_line);
+                    None
+                }) as HandAhead
+            });
+            let mut end = hook_of(&started, &stamp_at(2), turn_end("s"));
+            end.headers_mut().insert(
+                HARNESS_VERSION,
+                HeaderValue::from_str(tested).expect("a version"),
+            );
+            let runtime = runtime_of_the_test();
+            let ruled = Ruling { clock, most: NEVER };
+            let (status, body) = ruled_answer(&runtime, &started, &before, ruled, end)
+                .recv_timeout(WAIT)
+                .expect("the end is answered while the sync is held");
+            if in_the_ask {
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert!(body.contains(ADDED), "the context of the rule: {body}");
+            } else {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+                assert_eq!(holding.waiting(), 0, "nothing was decided");
+            }
+            drop(runtime);
+            closed(started.running).expect("the store of the test closes");
+        }
+    }
+
+    /// The value behind a lock of a test.
+    fn lock<T>(held: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The runtime of a test that answers through the handler.
+    fn runtime_of_the_test() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime of the test")
+    }
+
+    /// A daemon of a test that reads through `adapter`, whose store holds its syncs, and what holds
+    /// them.
+    fn started_holding(home: &TestHome, adapter: Arc<dyn Adapter>) -> (Started, Holding<Log>) {
+        let mut held = None;
+        let started = started_reading_kept(home, adapter, |store| {
+            let (log, running) = Log::start(store, QUEUE_OF_JOBS)?;
+            let holding = Holding::over(log);
+            held = Some(holding.clone());
+            Ok((holding, running))
+        });
+        (started, held.expect("the keeper of the test starts"))
+    }
+
+    /// Answers `request` through the handler by the time of `ruled`, as a task of its own: the
+    /// channel on which its status and its text come.
+    fn ruled_answer(
+        runtime: &tokio::runtime::Runtime,
+        started: &Started,
+        before: &Before,
+        ruled: Ruling,
+        request: axum::extract::Request,
+    ) -> mpsc::Receiver<(StatusCode, String)> {
+        let (hub, proof) = (Arc::clone(&started.hub), started.proof.clone());
+        let before = before.clone();
+        let (answered, answers) = mpsc::channel();
+        runtime.spawn(async move {
+            let response = answer(&hub, &proof, &Stop::default(), &before, ruled, request).await;
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("the answer is read");
+            let _ = answered.send((status, String::from_utf8_lossy(&body).into_owned()));
+        });
+        answers
+    }
+
+    /// The daemon answers a hook that a rule decided before its shim gives up. The ask ends within
+    /// the bound that it shares with the queue before it and the wait after it, and what the
+    /// daemon answers without an ask goes out before the line at two thirds of the shim's wait.
+    /// Each leaves room for what follows it: the ask for a tick of the timer of Windows, which may
+    /// run that much late, and the line for the commit and the way back, which took
+    /// [`WAY_BACK`] at the most for 99 of 100 hooks beside eight others.
+    #[test]
+    fn the_bounds_of_an_answer_of_the_rules_end_before_the_shim_gives_up() {
+        use crate::cli::hook::ANSWER_WAIT;
+        use hive_rules::list::asker::ASK_MOST;
+
+        const TICK_OF_WINDOWS: Duration = Duration::from_millis(16);
+        for bound in [ASK_MOST, Bounds::DAEMON.ruled] {
+            assert!(bound + TICK_OF_WINDOWS < ANSWER_WAIT, "{bound:?}");
+        }
+        assert!(ASK_MOST <= Bounds::DAEMON.ruled, "one budget holds the ask");
+
+        const WAY_BACK: Duration = Duration::from_millis(7);
+        let at = |ms: Duration| {
+            Timestamp::from_unix_millis(i64::try_from(ms.as_millis()).expect("a time"))
+                .expect("a time")
+        };
+        let since = Since {
+            at: at(Duration::ZERO),
+            most: Bounds::DAEMON.ruled,
+        };
+        let due = super::super::ruled::Due::of(since, HARNESS, Point::ToolAboutToRun);
+        assert!(
+            due.left(at(Bounds::DAEMON.ruled)).is_zero(),
+            "no ask begins"
+        );
+        assert!(
+            due.is_late(at(ANSWER_WAIT - WAY_BACK)),
+            "nothing is decided where the way back does not fit"
+        );
+    }
+
+    /// What a rule decided of the end of a turn, a refusal or a context that it adds, is answered to
+    /// the harness also where a hook ahead of the end stays for a pass, which answers any other end
+    /// `503`: the log says that it was applied.
+    #[test]
+    fn an_end_that_a_rule_decides_is_answered_so_while_a_hook_ahead_of_it_stays() {
+        use hive_rules::list::defined::Act;
+
+        let why = super::super::hub::asked::WHY.to_owned();
+        for (label, act) in [
+            (
+                "ahead-refused",
+                Act::Deny {
+                    reason: why.clone(),
+                },
+            ),
+            ("ahead-context", Act::AddContext { text: why }),
+        ] {
+            an_end_decided_with_a_hook_ahead(label, act);
+        }
+    }
+
+    /// Holds that the end of a turn on which the only rule of the home `label` does `act` is
+    /// answered with it while a hook ahead of the end stays.
+    fn an_end_decided_with_a_hook_ahead(label: &str, act: hive_rules::list::defined::Act) {
+        use super::super::hub::asked::{Launched, WHY, WITHIN, one_rule};
+        use crate::cli::hook::HARNESS_VERSION;
+
+        let home = TestHome::new(label).expect("a home of the test");
+        let started = started_reading(&home, Arc::new(Failing(ClaudeCode::observing())));
+        let rules = one_rule(&home, "not-done", Point::AgentSaysDone, None, act);
+        let (tested, _) = hive_claude::versions::TESTED[0];
+        {
+            let mut hub = started.hub.lock().unwrap_or_else(PoisonError::into_inner);
+            hub.ruled_by(rules, WITHIN);
+            hub.launched_by(Launched::with("s", tested));
+        }
+        let input = of_worker_named("SubagentStart", "s", "w-fails");
+        spooled_at(&home, &stamp_at(1), &input);
+        let drain = drain_of(&home, &started);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime of the test");
+        let mut end = hook_of(&started, &stamp_at(2), turn_end("s"));
+        end.headers_mut().insert(
+            HARNESS_VERSION,
+            HeaderValue::from_str(tested).expect("a version"),
+        );
+        let (hub, proof) = (Arc::clone(&started.hub), started.proof.clone());
+        let before = before_of(&drain);
+        let (status, body) = runtime.block_on(async move {
+            let response = answer(&hub, &proof, &Stop::default(), &before, ruling(), end).await;
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("the answer is read");
+            (status, String::from_utf8_lossy(&body).into_owned())
+        });
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains(WHY), "what the rule decided: {body}");
+        assert!(
+            comes(|| in_flight(&drain) == 0),
+            "the hook ahead is settled"
+        );
+        assert_eq!(
+            spool::waiting(home.folder()).map(|hooks| hooks.len()).ok(),
+            Some(1),
+            "the hook whose job was lost stays for a pass"
+        );
+        drop(runtime);
+        closed(started.running).expect("the store of the test closes");
+    }
+
+    /// The drain asks no rule of a hook of the spool, whose shim answered the harness (`hub.rs`,
+    /// The rules): the log holds the call and no decision.
+    #[test]
+    fn the_drain_asks_no_rule_of_a_hook_of_the_spool() {
+        use super::super::hub::asked::{Launched, WITHIN, no_bash};
+
+        let home = TestHome::new("spool-asks-none").expect("a home of the test");
+        let started = started_reading(&home, Arc::new(ClaudeCode::observing()));
+        let (tested, _) = hive_claude::versions::TESTED[0];
+        {
+            let mut hub = started.hub.lock().unwrap_or_else(PoisonError::into_inner);
+            hub.ruled_by(no_bash(&home), WITHIN);
+            hub.launched_by(Launched::with("s", tested));
+        }
+        let note = spool::Note {
+            stated: Some(tested.to_owned()),
+            ..spool::Note::default()
+        };
+        let input = r#"{"hook_event_name":"PreToolUse","session_id":"s","prompt_id":"p1","tool_name":"Bash","tool_use_id":"toolu_1","tool_input":{"command":"just test"}}"#;
+        spool::keep_noted(
+            home.folder(),
+            "claude-code",
+            &stamp_at(1),
+            &note,
+            input.as_bytes(),
+            &spool::BOUND,
+        )
+        .expect("the hook is kept");
+        let drain = drain_of(&home, &started);
+        assert!(drain.pass().is_ok(), "the drain passes");
+        let kinds = logged(&started);
+        assert!(kinds.iter().any(|kind| kind == "tool.called"), "{kinds:?}");
+        assert!(
+            !kinds.iter().any(|kind| kind == "rule.decided"),
+            "{kinds:?}"
+        );
+        closed(started.running).expect("the store of the test closes");
     }
 
     /// The file of a hook of the spool whose job took it goes only once the store is synced through
@@ -7077,6 +7611,7 @@ mod tests {
                 &proof,
                 &Stop::default(),
                 &before,
+                ruling(),
                 request(n, input),
             ));
             assert_eq!(answered.status(), StatusCode::OK);
@@ -7090,7 +7625,7 @@ mod tests {
                 request(6, session_end("ending")),
             );
             async move {
-                let response = answer(&hub, &proof, &Stop::default(), &before, end).await;
+                let response = answer(&hub, &proof, &Stop::default(), &before, ruling(), end).await;
                 let _ = answered.send(response.status());
             }
         });
@@ -7476,7 +8011,7 @@ mod tests {
             before.clone(),
         );
         runtime.spawn(async move {
-            let response = answer(&hub, &proof, &Stop::default(), &before, request).await;
+            let response = answer(&hub, &proof, &Stop::default(), &before, ruling(), request).await;
             let _ = answered.send(response.status());
         });
         answers
@@ -7896,7 +8431,7 @@ mod tests {
         let (hub, proof) = (Arc::clone(&started.hub), started.proof.clone());
         let request = hook_of(&started, &stamp_at(4), turn_end("s"));
         let client = runtime.spawn(async move {
-            answer(&hub, &proof, &Stop::default(), &before, request)
+            answer(&hub, &proof, &Stop::default(), &before, ruling(), request)
                 .await
                 .status()
         });
@@ -9679,6 +10214,7 @@ mod tests {
                 idle: NEVER,
                 write: NEVER,
                 spool: NEVER,
+                ruled: NEVER,
             },
         );
         let mut stream = connected(port);
@@ -9803,6 +10339,7 @@ mod tests {
                 idle: NEVER,
                 write: NEVER,
                 spool: NEVER,
+                ruled: NEVER,
             },
         );
         let host = format!("Host: 127.0.0.1:{port}\r\n");
@@ -10515,7 +11052,8 @@ mod tests {
                     let hub = Arc::clone(&hub);
                     async move {
                         let proof = ProofKey::from_bytes([3; 32]);
-                        let served = answer(&hub, &proof, &Stop::default(), &None, request).await;
+                        let served =
+                            answer(&hub, &proof, &Stop::default(), &None, ruling(), request).await;
                         let status = served.status().as_u16();
                         let body = axum::body::to_bytes(served.into_body(), usize::MAX)
                             .await
@@ -10603,7 +11141,7 @@ mod tests {
             let ends = ConnectInfo(taken.pace.clone());
             request.extensions_mut().insert(ends);
             let proof = ProofKey::from_bytes([3; 32]);
-            let served = answer(&hub, &proof, &Stop::default(), &None, request).await;
+            let served = answer(&hub, &proof, &Stop::default(), &None, ruling(), request).await;
             assert_eq!(served.status().as_u16(), 201, "steering is off");
             drop(client);
             drop(taken);

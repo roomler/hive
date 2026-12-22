@@ -53,13 +53,16 @@ fn the_second_of_two_hooks_of_one_firing_finds_the_first() {
         for named in [call("t1"), start("t1")] {
             let mut twins = Twins::default();
             assert!(
-                !twins.found(&named, first, &stamp(1, 0)),
+                !twins.found(&named, first, &stamp(1, 0)).is_some(),
                 "nothing is taken yet"
             );
             twins.take(named.clone(), first, stamp(1, 0));
-            assert!(twins.found(&named, second, &stamp(2, 40)), "{named:?}");
             assert!(
-                !twins.found(&named, second, &stamp(3, 60)),
+                twins.found(&named, second, &stamp(2, 40)).is_some(),
+                "{named:?}"
+            );
+            assert!(
+                !twins.found(&named, second, &stamp(3, 60)).is_some(),
                 "one input is the twin of one other: {named:?}"
             );
         }
@@ -73,17 +76,17 @@ fn an_agent_that_starts_again_is_taken_again() {
     let mut twins = Twins::default();
     let agent = start("a");
     twins.take(agent.clone(), Door::Key, stamp(1, 0));
-    assert!(twins.found(&agent, Door::Token, &stamp(2, 10)));
+    assert!(twins.found(&agent, Door::Token, &stamp(2, 10)).is_some());
     assert!(
-        !twins.found(&agent, Door::Key, &stamp(3, 1_000)),
+        !twins.found(&agent, Door::Key, &stamp(3, 1_000)).is_some(),
         "the second start"
     );
     twins.take(agent.clone(), Door::Key, stamp(3, 1_000));
-    assert!(twins.found(&agent, Door::Token, &stamp(4, 1_010)));
+    assert!(twins.found(&agent, Door::Token, &stamp(4, 1_010)).is_some());
 
     twins.take(agent.clone(), Door::Token, stamp(5, 2_000));
     assert!(
-        !twins.found(&agent, Door::Token, &stamp(6, 2_500)),
+        !twins.found(&agent, Door::Token, &stamp(6, 2_500)).is_some(),
         "one door, two starts"
     );
 }
@@ -94,7 +97,11 @@ fn an_agent_that_starts_again_is_taken_again() {
 fn two_inputs_of_one_call_are_twins_through_one_door() {
     let mut twins = Twins::default();
     twins.take(call("t1"), Door::Token, stamp(1, 0));
-    assert!(twins.found(&call("t1"), Door::Token, &stamp(2, 10)));
+    assert!(
+        twins
+            .found(&call("t1"), Door::Token, &stamp(2, 10))
+            .is_some()
+    );
 }
 
 /// An input of another call, session or point is no twin, nor is one that lies too far away in
@@ -121,9 +128,13 @@ fn an_input_of_something_else_is_no_twin() {
         ("earlier", call("t1"), stamp(2, 9_999 - WITHIN_MS)),
         ("the same input", call("t1"), taken),
     ] {
-        assert!(!twins.found(&other, Door::Token, &at), "{case}");
+        assert!(!twins.found(&other, Door::Token, &at).is_some(), "{case}");
     }
-    assert!(twins.found(&call("t1"), Door::Token, &stamp(2, 10_000 - WITHIN_MS)));
+    assert!(
+        twins
+            .found(&call("t1"), Door::Token, &stamp(2, 10_000 - WITHIN_MS))
+            .is_some()
+    );
 }
 
 /// An input whose group was not kept is the twin of none, and the record is bounded.
@@ -132,17 +143,27 @@ fn an_input_that_was_not_kept_is_forgotten_and_the_oldest_goes_first() {
     let mut twins = Twins::default();
     twins.take(call("t1"), Door::Key, stamp(1, 0));
     twins.not_kept(&stamp(1, 0));
-    assert!(!twins.found(&call("t1"), Door::Token, &stamp(2, 10)));
+    assert!(
+        !twins
+            .found(&call("t1"), Door::Token, &stamp(2, 10))
+            .is_some()
+    );
 
     for n in 0..=MOST {
         twins.take(call(&format!("n{n}")), Door::Key, stamp(1, 0));
     }
     assert_eq!(twins.0.len(), MOST);
     assert!(
-        !twins.found(&call("n0"), Door::Token, &stamp(2, 10)),
+        !twins
+            .found(&call("n0"), Door::Token, &stamp(2, 10))
+            .is_some(),
         "the oldest went"
     );
-    assert!(twins.found(&call("n1"), Door::Token, &stamp(2, 10)));
+    assert!(
+        twins
+            .found(&call("n1"), Door::Token, &stamp(2, 10))
+            .is_some()
+    );
 }
 
 /// An input that has no id of its own, or does not read, names nothing.
