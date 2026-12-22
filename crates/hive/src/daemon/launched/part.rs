@@ -41,6 +41,13 @@
 //! holds no reach of a keeper and no record of a tree; where it holds one, the next start takes the
 //! session up or ends what is left of it.
 //!
+//! A launch is kept in the folder [`LAUNCHING`] of the home from before its record is written until
+//! its session began, so that the record `session.launched` never stands in the log with nothing
+//! after it. Of a launch that was recorded and did not begin, since it failed or since the daemon was
+//! killed first, the part records the end `lost` of the session, once, and says it in the daemon's
+//! log; it is not launched again. A start of the part takes a launch for begun where its session's
+//! folder holds a reach or a stream.
+//!
 //! The commands of the sessions ([`super::commands`]) are checked under the lock of the hub and
 //! recorded on the writer of the store. What a command asks of a session is done on a thread of
 //! the part's own, once the event that records it is kept: the thread waits for the writer to keep
@@ -57,16 +64,17 @@
 //! gives no answer for up to a minute more, in which no command of another session is done. What a
 //! running part does not do of a command whose record is
 //! kept, it says in the daemon's log, and so does a start of a prompt or a stop that an earlier
-//! daemon kept. Of two commands that a kill cut nothing is said, since nothing is kept of them: an
-//! interrupt, and a launch that was recorded and had not begun, whose record `session.launched` then
-//! stands in the log with no session. Two commands do not wait:
+//! daemon kept. Of an interrupt that a kill cut nothing is said, since nothing is kept of it. Two
+//! commands do not wait:
 //!
 //! - A stop of the person goes ahead of what was not done yet. Those prompts are said as not sent.
 //!   A stop names its session by Hive's id, and the folder of that session refuses any other
 //!   launch, so a stop tried again reaches the session that it was given for and no other. Where the
 //!   person prompts the session after a stop that has not ended it, the prompt wins: the kept stop
 //!   is taken away before the prompt is sent, and that is said, so that no start of the part ends a
-//!   session that the person used since.
+//!   session that the person used since. A prompt of any other actor, as of a rule or an agent, takes
+//!   no stop away: it is said as not sent. Once a stop ended the session, a prompt is refused, also
+//!   while the session is still held for its stream.
 //! - An interrupt is tried once. Where a command before it waits, it goes ahead of it, since a late
 //!   one would cut a later turn.
 //!
@@ -149,8 +157,9 @@ use hive_claude::launch::control::{
 };
 use hive_claude::launch::spawn::{Held, Spawn, Untold, WrittenBefore};
 use hive_core::clock::{Clock, Entropy};
-use hive_core::event::EventId;
 use hive_core::event::permission::PermissionVerdict;
+use hive_core::event::session::Ended;
+use hive_core::event::{Data, Event, EventFields, EventId, Source};
 use hive_core::id::{AgentId, ExternalId, NodeId, RunId, SessionId, TurnId};
 use hive_core::placement::AccountRef;
 use hive_core::spine::EndCause;
@@ -179,6 +188,12 @@ pub const SESSIONS: &str = "sessions";
 /// order of the session's commands and its event.
 pub const PENDING: &str = "pending";
 
+/// The folder of the home that holds what is kept of each launch from before its record is written
+/// until the launch began or was said as not begun ([`Launching`]): one file each, named by the
+/// launch's event. The session's own folder cannot hold it, since a launch into a folder that is
+/// there already is refused.
+pub const LAUNCHING: &str = "launching";
+
 /// How the name of a file ends that a write of a command left before the file had its place
 /// (`home::write_own_file`).
 const CUT: &str = ".json.new";
@@ -197,6 +212,8 @@ pub enum Pending {
         text: String,
         /// The id of the prompt.
         prompt: ExternalId,
+        /// Whether a person asked for it: no other prompt takes a stop away.
+        person: bool,
     },
     /// A stop.
     Stop {
@@ -212,6 +229,29 @@ impl Pending {
             Self::Prompt { event, .. } | Self::Stop { event } => *event,
         }
     }
+}
+
+/// A launch, kept in [`LAUNCHING`] from before its record is written until it began, so that the
+/// next start of the part says of a launch that was recorded and never began that it did not. It
+/// holds nothing of what the session was to do.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Launching {
+    /// The event that records it.
+    pub event: EventId,
+    /// The id of the event that says that it did not begin, made with the launch, so that a daemon
+    /// killed as it says so says it once.
+    pub end: EventId,
+    /// The node of the session.
+    pub node: NodeId,
+    /// Hive's id of the session.
+    pub session: SessionId,
+    /// The run of the session.
+    pub run: RunId,
+    /// The agent of the session.
+    pub agent: AgentId,
+    /// The id that the harness was to be given, which names the session's folder.
+    pub harness_id: Option<ExternalId>,
 }
 
 /// The first pause, in milliseconds by the daemon's clock, before the part asks again to take up a
@@ -348,6 +388,8 @@ pub(super) struct Running {
     _awake: Sender<()>,
     /// The daemon's log, in which the commands say what they do not tell the client.
     pub(super) diagnostics: Diagnostics,
+    /// The folder in which each launch is kept until it began ([`LAUNCHING`]).
+    pub(super) launching: PathBuf,
 }
 
 /// A session that the part holds.
@@ -359,6 +401,8 @@ pub(super) struct Holding {
     folder: PathBuf,
     /// The token of the version that the session started with, where the declaration gives one.
     tested: Option<Tested>,
+    /// Whether a stop ended it, and it is held only until its stream was taken to its end.
+    pub(super) stopped: bool,
 }
 
 /// What a command asks of a session, done once its record is kept.
@@ -375,14 +419,17 @@ pub(super) struct Act {
 pub(super) enum What {
     /// A launch of a new session, which the part then holds.
     Launch(Box<Launch>, Kept),
-    /// A prompt under its id.
-    Prompt(SessionId, String, ExternalId),
+    /// A prompt under its id, and whether a person asked for it.
+    Prompt(SessionId, String, ExternalId, bool),
     /// An interrupt.
     Interrupt(SessionId),
     /// The person's answer to a permission that the session asked for.
     Answer(SessionId, Answer),
     /// A stop, after which the part holds the session no more.
     Stop(SessionId),
+    /// No command: a launch that was recorded and did not begin, which the part records as the end
+    /// of the session.
+    NotBegun(SessionId),
 }
 
 /// The person's answers to the permissions that the sessions of the part ask for: a handle for
@@ -874,25 +921,31 @@ impl Part for Launched {
                 continue;
             }
             let tested = tested_of(&given.declaration, &kept.reach);
+            let stopped = ended_by_a_stop(&folder);
             held.insert(
                 kept.session,
                 Holding {
                     kept,
                     folder,
                     tested,
+                    stopped,
                 },
             );
         }
         let kept: Vec<SessionId> = held.keys().copied().collect();
         let (acts, taken) = mpsc::channel();
         // What the commands kept and the part did not do before the daemon went, done first.
-        let before: BTreeMap<SessionId, Queue> = held
+        let mut before: BTreeMap<SessionId, Queue> = held
             .iter()
             .map(|(session, holding)| {
                 let acts = pending_in(&holding.folder, *session, with.diagnostics);
                 (*session, Queue::of(acts))
             })
             .collect();
+        let launching = with.home.join(LAUNCHING);
+        for (session, act) in not_begun_in(&launching, &sessions, with.diagnostics) {
+            before.entry(session).or_default().acts.push_front(act);
+        }
         let_go_with(&sessions, with.diagnostics);
         let worker = Worker {
             shared: Arc::clone(&self.shared),
@@ -930,6 +983,7 @@ impl Part for Launched {
             worker: Some(worker),
             _awake: awake,
             diagnostics: with.diagnostics.clone(),
+            launching,
         });
         drop(running);
         if let Err(error) = std::thread::Builder::new()
@@ -974,6 +1028,89 @@ pub(super) fn keep_pending(folder: &Path, pending: &Pending) -> io::Result<PathB
     );
     let bytes = serde_json::to_vec(pending).map_err(io::Error::other)?;
     crate::daemon::home::write_own_file(folder, &name, &bytes)
+}
+
+/// Keeps `launching` in `folder` ([`LAUNCHING`]), before its record is written, and gives the path of
+/// its file.
+pub(super) fn keep_launching(folder: &Path, launching: &Launching) -> io::Result<PathBuf> {
+    let name = format!(
+        "{}.json",
+        uuid::Uuid::from_bytes(*launching.event.as_bytes())
+    );
+    let bytes = serde_json::to_vec(launching).map_err(io::Error::other)?;
+    crate::daemon::home::write_own_file(folder, &name, &bytes)
+}
+
+/// The launch kept in the file `path`.
+///
+/// # Errors
+///
+/// Why it does not read.
+fn launching_at(path: &Path) -> Result<Launching, String> {
+    let bytes = fs::read(path).map_err(|error| error.to_string())?;
+    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+}
+
+/// The launches kept in `folder` ([`LAUNCHING`]) that did not begin, each with its session and the
+/// act that says so. One whose session has a reach or a stream in its folder under `sessions` began,
+/// and is kept no longer, and so is what a daemon killed as it wrote one left. A file that does not
+/// read is said and left.
+fn not_begun_in(
+    folder: &Path,
+    sessions: &Path,
+    diagnostics: &Diagnostics,
+) -> Vec<(SessionId, Act)> {
+    let mut acts = Vec::new();
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.ends_with(CUT))
+        {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        let launching = match launching_at(&path) {
+            Ok(launching) => launching,
+            Err(error) => {
+                diagnostics.say(format!(
+                    "launched: a launch kept in {} does not read ({error}); whether it began is not said",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        let began = launching.harness_id.as_ref().is_some_and(|harness_id| {
+            let session = hive_claude::launch::folder(sessions, harness_id);
+            !absent(&session.join(REACH)) || !absent(&session.join(STREAM))
+        });
+        if began {
+            let _ = fs::remove_file(&path);
+            continue;
+        }
+        acts.push((
+            launching.session,
+            Act {
+                record: Recorded {
+                    event: launching.event,
+                },
+                what: What::NotBegun(launching.session),
+                pending: Some(path),
+            },
+        ));
+    }
+    acts
+}
+
+/// Whether a stop ended the session in `folder` before the part started: a stop of it is kept, and
+/// its keeper, which wrote the stream, is gone.
+fn ended_by_a_stop(folder: &Path) -> bool {
+    absent(&folder.join(REACH))
+        && !absent(&folder.join(STREAM))
+        && places_in(&folder.join(PENDING))
+            .iter()
+            .any(|(_, path)| matches!(pending_at(path), Ok(Pending::Stop { .. })))
 }
 
 /// The files of the commands kept in `folder` ([`PENDING`]), each with its place, in the order of
@@ -1022,7 +1159,12 @@ fn pending_in(folder: &Path, session: SessionId, diagnostics: &Diagnostics) -> V
         };
         let event = pending.event();
         let what = match pending {
-            Pending::Prompt { text, prompt, .. } => What::Prompt(session, text, prompt),
+            Pending::Prompt {
+                text,
+                prompt,
+                person,
+                ..
+            } => What::Prompt(session, text, prompt, person),
             Pending::Stop { .. } => What::Stop(session),
         };
         acts.push(Act {
@@ -1532,8 +1674,8 @@ impl Queue {
         }
     }
 
-    /// The place of the last stop of the queue and that of the first prompt that was recorded after
-    /// it, where the session is not stopped yet.
+    /// The place of the last stop of the queue and that of the first prompt of a person that was
+    /// recorded after it, where the session is not stopped yet.
     fn prompted_since(&self) -> Option<(usize, usize)> {
         let stop = self
             .acts
@@ -1543,7 +1685,7 @@ impl Queue {
             .acts
             .iter()
             .skip(stop)
-            .position(|act| matches!(act.what, What::Prompt(..)))?;
+            .position(|act| matches!(act.what, What::Prompt(.., true)))?;
         (!self.ended).then_some((stop, stop + since))
     }
 
@@ -1722,24 +1864,37 @@ impl Worker {
             });
         }
         if let What::Launch(launch, kept) = act.what {
-            self.launch(*launch, kept);
+            let act = Act {
+                what: What::NotBegun(session),
+                ..act
+            };
+            if self.launch(*launch, kept) {
+                self.unkept(&act);
+            } else {
+                queue.acts.push_front(act);
+            }
             return queue.next(counted.now());
         }
         let began = counted.now();
         let tried = match &act.what {
-            What::Prompt(_, text, prompt) => match self.stops_given_up(session, &act) {
-                Ok(()) => self.steer(
-                    session,
-                    Steer::Prompt {
-                        text: text.clone(),
-                        prompt: prompt.clone(),
-                    },
-                    "prompt",
-                ),
-                Err(error) => Tried::Unanswered(format!(
-                    "launched: the prompt of the session {session} is not sent yet: a stop kept before it is not removed: {error}"
-                )),
-            },
+            What::Prompt(_, text, prompt, person) => {
+                match self.stops_given_up(session, &act, *person) {
+                    Ok(false) => Tried::GivenUp(format!(
+                        "launched: the prompt {prompt} of the session {session} is not sent: a stop is kept before it, which only a prompt of the person takes away"
+                    )),
+                    Ok(true) => self.steer(
+                        session,
+                        Steer::Prompt {
+                            text: text.clone(),
+                            prompt: prompt.clone(),
+                        },
+                        "prompt",
+                    ),
+                    Err(error) => Tried::Unanswered(format!(
+                        "launched: the prompt of the session {session} is not sent yet: a stop kept before it is not removed: {error}"
+                    )),
+                }
+            }
             What::Interrupt(_) => self.interrupt(session),
             What::Answer(_, answer) => self.answer(session, answer, act.record.event, queue),
             What::Stop(_) => {
@@ -1751,6 +1906,7 @@ impl Worker {
                 }
                 tried
             }
+            What::NotBegun(_) => self.not_begun(session, &act),
             What::Launch(..) => Tried::Done,
         };
         let now = counted.now();
@@ -1787,11 +1943,13 @@ impl Worker {
                     return queue.again.after(counted.now(), AGAIN_LONGEST);
                 }
                 let tried = tried / 1000;
-                if stop.is_some() {
+                if stop.is_some() || matches!(act.what, What::NotBegun(_)) {
                     self.diagnostics.say(format!(
                         "{words}; it was tried for {tried} s, and is left to the next start of the daemon"
                     ));
-                    queue.acts.clear();
+                    if stop.is_some() {
+                        queue.acts.clear();
+                    }
                 } else {
                     if !sent_before(&act) {
                         self.diagnostics.say(format!(
@@ -1836,7 +1994,7 @@ impl Worker {
             return self.unkept(act);
         }
         let what = match &act.what {
-            What::Prompt(_, _, prompt) => format!("the prompt {prompt}"),
+            What::Prompt(_, _, prompt, _) => format!("the prompt {prompt}"),
             What::Interrupt(_) => "the interrupt".into(),
             What::Answer(_, answer) => {
                 self.diagnostics.say(answer.words(why));
@@ -1845,6 +2003,8 @@ impl Worker {
             }
             What::Stop(_) => "the stop".into(),
             What::Launch(..) => "the launch".into(),
+            // Its session has an end, the stop's.
+            What::NotBegun(_) => return self.unkept(act),
         };
         self.diagnostics.say(format!(
             "launched: {what} of the session {session} is not sent: {why}"
@@ -1854,14 +2014,15 @@ impl Worker {
 
     /// Takes away each stop of the session `session` that is kept from before the prompt `act`, as
     /// one left at its bound is, so that no start of the part ends a session that the person used
-    /// since, and says so.
-    fn stops_given_up(&self, session: SessionId, act: &Act) -> io::Result<()> {
+    /// since, and says so. Where no `person` asked for the prompt it takes none away, and gives false
+    /// where there is one.
+    fn stops_given_up(&self, session: SessionId, act: &Act, person: bool) -> io::Result<bool> {
         let Some((pending, folder)) = act
             .pending
             .as_ref()
             .and_then(|pending| Some((pending, pending.parent()?)))
         else {
-            return Ok(());
+            return Ok(true);
         };
         let before = places_in(folder)
             .into_iter()
@@ -1871,6 +2032,9 @@ impl Worker {
             if !matches!(pending_at(&path), Ok(Pending::Stop { .. })) {
                 continue;
             }
+            if !person {
+                return Ok(false);
+            }
             match fs::remove_file(&path) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
                 _ => self.diagnostics.say(format!(
@@ -1878,7 +2042,64 @@ impl Worker {
                 )),
             }
         }
-        Ok(())
+        Ok(true)
+    }
+
+    /// Records that the launch of the session `session`, kept as `act` says, did not begin: by the end
+    /// `lost` of the session, since the log has no kind for it, with the words in the daemon's log.
+    fn not_begun(&self, session: SessionId, act: &Act) -> Tried {
+        let not_yet = |why: String| {
+            Tried::Unanswered(format!(
+                "launched: that the launch of the session {session} did not begin is not recorded yet: {why}"
+            ))
+        };
+        let Some(path) = &act.pending else {
+            return Tried::Done;
+        };
+        let launching = match launching_at(path) {
+            Ok(launching) => launching,
+            Err(why) => return not_yet(why),
+        };
+        match self.kept(launching.end) {
+            // An earlier daemon recorded it, and was killed before it removed the file.
+            Some(true) => return Tried::Done,
+            Some(false) => {}
+            None => return not_yet("whether the log holds it is not known".into()),
+        }
+        let event = Event::new(EventFields {
+            id: launching.end,
+            at: self.clock.now(),
+            node: launching.node,
+            source: Source::Hive,
+            run: Some(launching.run),
+            agent: Some(launching.agent),
+            session: Some(launching.session),
+            turn: None,
+            actor: None,
+            data: Data::SessionEnded(Ended {
+                cause: EndCause::Lost {},
+                harness_id: None,
+            }),
+        });
+        let text = event
+            .map_err(|error| error.to_string())
+            .and_then(|event| serde_json::to_string(&event).map_err(|error| error.to_string()));
+        let text = match text {
+            Ok(text) => text,
+            Err(why) => return not_yet(why),
+        };
+        let written = self.writer.write(Box::new(move |writing| {
+            writing.writer().append(vec![text]).map(|_| ())
+        }));
+        match written {
+            Ok(()) => {
+                self.diagnostics.say(format!(
+                    "launched: the session {session} was recorded as launched and never began; its end is recorded"
+                ));
+                Tried::Done
+            }
+            Err(error) => not_yet(error.to_string()),
+        }
     }
 
     /// Says `words` of the first command of `queue`, where they are not what was last said of it.
@@ -1916,13 +2137,15 @@ impl Worker {
     /// starts: the harness's id that the launch gives, the folder of that id and the version that
     /// the control tests, which the program must report for the launch to start. It is kept in the
     /// session's folder first, so that a daemon killed at any step after leaves the session to its
-    /// next start, and a folder that is there already refuses the launch (the module doc).
-    fn launch(&self, launch: Launch, mut kept: Kept) {
+    /// next start, and a folder that is there already refuses the launch (the module doc). False
+    /// where the launch did not begin and left nothing that may run.
+    fn launch(&self, launch: Launch, mut kept: Kept) -> bool {
         let session = kept.session;
         let failed = |why: String| {
             self.diagnostics.say(format!(
                 "launched: the launch of the session {session} failed: {why}"
             ));
+            false
         };
         let tested = match self.control.installed() {
             Ok(tested) => tested,
@@ -1961,6 +2184,7 @@ impl Worker {
             kept,
             folder,
             tested: Some(tested.clone()),
+            stopped: false,
         };
         self.hold(session, Some(holding.clone()));
         let sink = SessionSink::new(
@@ -1979,12 +2203,13 @@ impl Worker {
                     ));
                 }
                 self.hold(session, Some(holding));
+                true
             }
-            Ok(_) => {}
+            Ok(_) => true,
             Err(error) => {
                 self.hold(session, None);
-                self.unkeep(session, &holding.folder);
                 failed(error.to_string());
+                !self.unkeep(session, &holding.folder)
             }
         }
     }
@@ -2007,15 +2232,18 @@ impl Worker {
 
     /// Removes what a launch of the session `session` that failed kept in `folder`, where the
     /// folder holds no reach of a keeper and no record of a tree: where it holds one, a keeper or
-    /// a tree of the launch may be left, which the next start takes up or ends.
-    fn unkeep(&self, session: SessionId, folder: &Path) {
+    /// a tree of the launch may be left, which the next start takes up or ends. False where it is
+    /// kept.
+    fn unkeep(&self, session: SessionId, folder: &Path) -> bool {
         if absent(&folder.join(REACH)) && absent(&folder.join(TREE)) {
             let _ = fs::remove_file(folder.join(KEPT));
+            true
         } else {
             self.diagnostics.say(format!(
                 "launched: the session {session} whose launch failed is kept for the next start of the daemon, since a keeper or a tree of it may be left in {}",
                 folder.display()
             ));
+            false
         }
     }
 
@@ -2260,6 +2488,16 @@ impl Worker {
                 ));
             }
             *ended = true;
+            if let Some(running) = self
+                .shared
+                .running
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_mut()
+                && let Some(holding) = running.held.get_mut(&session)
+            {
+                holding.stopped = true;
+            }
         }
         // The stream is given to its end before the session is let go. A session that never had one
         // was stopped before its first line.
@@ -2328,7 +2566,7 @@ impl Worker {
 /// Whether `act` is a prompt that its session took already, as one that an earlier daemon sent before
 /// it was killed: the harness gives each prompt back on its stream under its id.
 fn sent_before(act: &Act) -> bool {
-    let What::Prompt(_, _, prompt) = &act.what else {
+    let What::Prompt(_, _, prompt, _) = &act.what else {
         return false;
     };
     act.pending
@@ -2359,6 +2597,7 @@ fn join(queues: &mut BTreeMap<SessionId, Queue>, act: Act, now: u64) {
         What::Prompt(session, ..)
         | What::Interrupt(session)
         | What::Answer(session, ..)
+        | What::NotBegun(session)
         | What::Stop(session) => *session,
     };
     let queue = queues.entry(session).or_default();

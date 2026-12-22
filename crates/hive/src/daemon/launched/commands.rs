@@ -28,7 +28,7 @@
 //! `steer` on only where the part runs: the daemon's lines of contract change #320 (B14).
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
 
 use hive_adapter::{Declaration, IdScope, Launch};
@@ -50,7 +50,8 @@ use hive_store::contract::{Appended, StoreError};
 
 use hive_claude::launch::control::{Definitions, Logins};
 
-use super::part::{Act, Kept, Pending, Shared, What, keep_pending};
+use super::keeper::{REACH, Reach};
+use super::part::{Act, Kept, Launching, Pending, Shared, What, keep_launching, keep_pending};
 use crate::daemon::parts::Serve;
 use crate::daemon::served::{Command, Decided, Reply, Serving, Writing};
 
@@ -198,9 +199,10 @@ pub struct Recording {
     /// The text of a prompt, kept as a body in the job.
     text: Option<String>,
     what: What,
-    /// The folder in which a prompt or a stop of the session is kept until it is done; `None` for
-    /// a launch, which has none yet.
-    pending: Option<PathBuf>,
+    /// The folder in which the command is kept until it is done.
+    folder: PathBuf,
+    /// What is kept of a launch until it began.
+    launching: Option<Launching>,
 }
 
 impl Commands {
@@ -261,6 +263,15 @@ impl Commands {
                 &running.diagnostics,
             )?;
             let id = EventId::new(asked.at, random()?);
+            let launching = Launching {
+                event: id,
+                end: EventId::new(asked.at, random()?),
+                node: asked.node,
+                session: kept.session,
+                run: kept.run,
+                agent: kept.agent,
+                harness_id: launch.harness_id.clone(),
+            };
             let data = Data::SessionLaunched(LaunchedKind {
                 rotation: None,
                 carry: None,
@@ -271,7 +282,8 @@ impl Commands {
                 fields: fields(id, kept.run, kept.agent, kept.session, data),
                 text: None,
                 what: What::Launch(Box::new(launch), kept),
-                pending: None,
+                folder: running.launching.clone(),
+                launching: Some(launching),
             });
         }
         let Some(session) = asked.session else {
@@ -302,7 +314,12 @@ impl Commands {
                 (
                     Some(body.text.clone()),
                     None,
-                    What::Prompt(session, body.text, prompt),
+                    What::Prompt(
+                        session,
+                        body.text,
+                        prompt,
+                        matches!(asked.actor, Some(Actor::Person { .. })),
+                    ),
                 )
             }
             "sessions.interrupt" => (
@@ -331,6 +348,12 @@ impl Commands {
         let Some(holding) = running.held.get(&session) else {
             return Err(not_held());
         };
+        // It is held for the lines of its stream alone, and would take no prompt.
+        if holding.stopped && matches!(what, What::Prompt(..)) {
+            return Err(refused(&format!(
+                "The session {session} was stopped and has ended, so it takes no prompt."
+            )));
+        }
         let kept = &holding.kept;
         let id = EventId::new(asked.at, random()?);
         // A prompt's data is made in the job, once its text is kept as a body.
@@ -340,7 +363,8 @@ impl Commands {
             fields: fields(id, kept.run, kept.agent, kept.session, data),
             text,
             what,
-            pending: Some(holding.pending()),
+            folder: holding.pending(),
+            launching: None,
         })
     }
 }
@@ -357,12 +381,13 @@ impl Recording {
     pub fn harness_id(&self) -> Option<&ExternalId> {
         match &self.what {
             What::Launch(launch, _) => launch.harness_id.as_ref(),
-            What::Prompt(..) | What::Interrupt(_) | What::Answer(..) | What::Stop(_) => None,
+            _ => None,
         }
     }
 
     /// Writes the event that records the command and hands what it asks to the part, which does
-    /// it once the event is kept: the job of the command (`served.rs`).
+    /// it once the event is kept: the job of the command (`served.rs`). A command that the disk
+    /// does not take is refused, and neither recorded nor done.
     ///
     /// # Errors
     ///
@@ -373,9 +398,10 @@ impl Recording {
             mut fields,
             text,
             what,
-            pending: folder,
+            folder,
+            launching,
         } = self;
-        if let (Some(text), What::Prompt(_, _, prompt)) = (text, &what) {
+        if let (Some(text), What::Prompt(_, _, prompt, _)) = (text, &what) {
             let bodies = shared
                 .given
                 .seams
@@ -395,26 +421,39 @@ impl Recording {
         let id = event.id;
         let text = serde_json::to_string(&event)
             .map_err(|error| StoreError::new(format!("the record does not write: {error}")))?;
-        // A prompt and a stop are kept for the next start of the part before their record is
-        // written, so that a daemon killed, or a part stopped, before the act loses neither.
-        let pending = match &what {
-            What::Prompt(_, text, prompt) => Some(Pending::Prompt {
-                event: id,
-                text: text.clone(),
-                prompt: prompt.clone(),
-            }),
-            What::Stop(_) => Some(Pending::Stop { event: id }),
-            What::Launch(..) | What::Interrupt(_) | What::Answer(..) => None,
+        // A launch, a prompt and a stop are kept for the next start of the part before their record
+        // is written, so that a daemon killed, or a part stopped, before the act loses none.
+        let kept = match &what {
+            What::Launch(..) => launching.map(|launching| keep_launching(&folder, &launching)),
+            What::Prompt(_, text, prompt, person) => Some(keep_pending(
+                &folder,
+                &Pending::Prompt {
+                    event: id,
+                    text: text.clone(),
+                    prompt: prompt.clone(),
+                    person: *person,
+                },
+            )),
+            What::Stop(_) => Some(keep_pending(&folder, &Pending::Stop { event: id })),
+            What::Interrupt(_) | What::Answer(..) | What::NotBegun(_) => None,
         };
-        let pending = folder
-            .zip(pending)
-            .map(|(folder, pending)| keep_pending(&folder, &pending))
-            .transpose()
-            .map_err(|error| {
-                StoreError::new(format!(
-                    "the command is not kept for the next start of the part: {error}"
-                ))
-            })?;
+        let pending = match kept.transpose() {
+            Ok(pending) => pending,
+            Err(error) => {
+                if let Some(running) = shared
+                    .running
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_ref()
+                {
+                    running.diagnostics.say(format!(
+                        "launched: a command is refused, since it is not kept in {}: {error}",
+                        folder.display()
+                    ));
+                }
+                return Ok(Decided::Refused(not_taken_by_the_disk(&what, &folder)));
+            }
+        };
         let appended = writing.writer().append(vec![text]);
         let at = match appended.as_deref() {
             Ok(
@@ -536,6 +575,26 @@ fn launch_of(
         reach: String::new(),
     };
     Ok((launch, kept))
+}
+
+/// The answer to a command that the disk of Hive's home did not take. A stop says how the session is
+/// ended by hand, since a session that the person means to end goes on.
+fn not_taken_by_the_disk(what: &What, folder: &Path) -> Answer {
+    const DISK: &str = "The disk that holds Hive's home did not take the command, so it is neither recorded nor done. Free space on that disk and ask again";
+    if !matches!(what, What::Stop(_)) {
+        return refused(&format!("{DISK}."));
+    }
+    let keeper = folder
+        .parent()
+        .and_then(|session| std::fs::read(session.join(REACH)).ok())
+        .and_then(|bytes| serde_json::from_slice::<Reach>(&bytes).ok());
+    refused(&match keeper {
+        Some(reach) => format!(
+            "{DISK}, or end the session by hand: end the process {} on this node, which keeps it.",
+            reach.keeper
+        ),
+        None => format!("{DISK}. No process keeps the session now."),
+    })
 }
 
 /// The answer to a command whose id came before with another path or body.
