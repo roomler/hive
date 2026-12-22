@@ -12,6 +12,7 @@ export class Press {
   /** What the control was about as the person pressed it, in its words. */
   readonly about: string;
   #over = false;
+  #givenUp = false;
 
   constructor(about: string) {
     this.about = about;
@@ -26,5 +27,17 @@ export class Press {
   /** The turn of the press is over: it sends nothing any more. */
   end(): void {
     this.#over = true;
+  }
+
+  /** The page waits for the command of this press no more, and has said what became of it: that it is not
+   * known. The client then sends it no second time. The first send is not broken off, since an answer that
+   * comes late is still said. */
+  giveUp(): void {
+    this.#givenUp = true;
+  }
+
+  /** Whether the page gave the command up. */
+  get givenUp(): boolean {
+    return this.#givenUp;
   }
 }
