@@ -72,14 +72,16 @@ use hive_adapter::{
 use hive_core::account::Limit;
 use hive_core::clock::{SeededEntropy, SimulatedClock};
 use hive_core::event::permission::PermissionVerdict;
-use hive_core::event::{Data, Kind, session};
-use hive_core::id::{AgentId, ExternalId, NodeId, RANDOM_BYTES, RunId, SessionId, WorkspaceId};
+use hive_core::event::{Data, Kind, KindName, Source, session};
+use hive_core::id::{
+    AccountFingerprint, AgentId, ExternalId, NodeId, RANDOM_BYTES, RunId, SessionId, WorkspaceId,
+};
 use hive_core::name::RuleName;
-use hive_core::placement::{DialSetting, Placement, PlacementFields};
+use hive_core::placement::{AccountRef, DialSetting, Placement, PlacementFields};
 use hive_core::spine::EndCause;
 use hive_core::time::Timestamp;
 use hive_rules::contract::{Answer, Go, Point};
-use serde_json::value::to_raw_value;
+use serde_json::value::RawValue;
 
 use crate::fake::adapter::suite_script;
 use crate::fake::args::{self, NotBuilt};
@@ -355,8 +357,12 @@ const FOLLOW_UP: &str = "Go on.";
 /// The reason of the refusal that the suite answers a hook with.
 const REFUSAL: &str = "not in this workspace";
 
-/// The input that the suite rewrites a tool call to.
-const REWRITE: &str = "git status";
+/// The fingerprint of the account of each session in a test of observing, invented.
+const ACCOUNT: &str = "3f9a0c12b7e4d561";
+
+/// The input that the suite rewrites a tool call to: an object, as the input of a call is in every
+/// harness.
+const REWRITE: &str = r#"{"command":"git status"}"#;
 
 /// The reason of the hold that the suite answers a hook with.
 const HOLD: &str = "waits for the person";
@@ -471,8 +477,22 @@ impl Sink for Kept {
 }
 
 /// What Hive knows in a test of observing: no session that it launched, none that it ended, and
-/// the start of none.
-struct Nothing;
+/// the start of none; and the account of each session, where it is given one. An adapter whose
+/// harness names no account beside its limits takes the account from there ([`Known::account`]).
+struct Nothing {
+    account: Option<AccountRef>,
+}
+
+impl Nothing {
+    /// The world that knows an account for each session: one that nobody listed, invented.
+    fn with_account() -> Self {
+        let fingerprint = AccountFingerprint::try_from(ACCOUNT.to_owned())
+            .unwrap_or_else(|error| panic!("{ACCOUNT} is a fingerprint: {error}"));
+        Self {
+            account: Some(AccountRef::Fingerprint { fingerprint }),
+        }
+    }
+}
 
 impl Known for Nothing {
     fn session(&self, _: &ExternalId) -> Option<Tree> {
@@ -485,6 +505,10 @@ impl Known for Nothing {
 
     fn started(&self, _: SessionId) -> bool {
         false
+    }
+
+    fn account(&self, _: SessionId) -> Option<AccountRef> {
+        self.account.clone()
     }
 }
 
@@ -758,9 +782,14 @@ impl Rig {
         (self.folder.runs(id), line)
     }
 
-    /// Holds that a process of the session of this id runs.
+    /// Holds that a process of the session of this id runs. A process that was just started writes its
+    /// line a moment later, so the line is waited for while the process runs.
     fn runs(&self, id: &str, what: &str) {
-        let (runs, line) = self.process_of(id);
+        let (runs, line) = until(WAIT, LOOKED_AGAIN, || {
+            let (runs, line) = self.process_of(id);
+            (!runs || line.is_some()).then_some((runs, line))
+        })
+        .unwrap_or((true, None));
         assert!(
             runs && line.is_some(),
             "{what}, the process of the session {id} does not run (it runs: {runs}; its line under running/: {line:?}). Next: leave the process of a session running until it is stopped"
@@ -1090,8 +1119,8 @@ pub fn an_answer_reaches_the_harness_as_the_answer_it_expects(fixture: Fixture) 
     };
     let rewrite = Answer {
         rewritten: Some(
-            to_raw_value(REWRITE)
-                .unwrap_or_else(|error| panic!("a text is a value of JSON: {error}")),
+            RawValue::from_string(REWRITE.to_owned())
+                .unwrap_or_else(|error| panic!("the rewrite of the suite is JSON: {error}")),
         ),
         ..Answer::go_on()
     };
@@ -1573,14 +1602,17 @@ fn spoken(dialect: Box<dyn Dialect>, script: Script, answer: &[u8]) -> Vec<(u64,
     panic!("the script of the suite did not end within {turns} turns of its engine")
 }
 
+/// What one thing said gave, with the count of its step and its surface.
+type Gave = (u64, Surface, Observed);
+
 /// Each thing said, observed by the adapter in a world where Hive launched nothing: each as one
 /// input of its source, and each line of the transcript as the next part of one import, which
 /// goes on from where the part before left it. It gives what each gave, with the count of its
 /// step and its surface.
-fn observed_each(adapter: &dyn Adapter, said: &[(u64, Emitted)]) -> Vec<(u64, Surface, Observed)> {
+fn observed_each(adapter: &dyn Adapter, said: &[(u64, Emitted)], known: &dyn Known) -> Vec<Gave> {
     let clock = SimulatedClock::new(start());
     let entropy = SeededEntropy::new(7);
-    let cx = Cx::new(node(), &clock, &entropy, &Nothing);
+    let cx = Cx::new(node(), &clock, &entropy, known);
     let mut resume: Option<Resume> = None;
     let mut observed = Vec::new();
     for (count, one) in said {
@@ -1606,10 +1638,13 @@ fn observed_each(adapter: &dyn Adapter, said: &[(u64, Emitted)]) -> Vec<(u64, Su
 /// The script of the suite as the adapter of the fixture observes it: the script reports the first
 /// version that the declaration was tested against, and plays through the dialect of the fixture
 /// with the reply of the adapter to an answer that goes on, under the token of that version. It
-/// gives the declaration, the script, and what each thing said gave, with the count of its step
-/// and its surface. The adapter is made for a harness kept in memory, which these tests never
+/// gives the declaration, the script, and for each world what each thing said gave, with the count
+/// of its step and its surface. The adapter is made for a harness kept in memory, which these tests never
 /// control.
-fn observed_suite(fixture: Fixture) -> (Declaration, Script, Vec<(u64, Surface, Observed)>) {
+fn observed_suite<const N: usize>(
+    fixture: Fixture,
+    worlds: [Nothing; N],
+) -> (Declaration, Script, [Vec<Gave>; N]) {
     let Fixture {
         dialect,
         adapter: make,
@@ -1624,7 +1659,7 @@ fn observed_suite(fixture: Fixture) -> (Declaration, Script, Vec<(u64, Surface, 
     let tested = declaration.tested(&version).ok();
     let answer = adapter.reply(Point::ToolAboutToRun, &Answer::go_on(), tested.as_ref());
     let said = spoken(dialect, script.clone(), &answer);
-    let observed = observed_each(&*adapter, &said);
+    let observed = worlds.map(|known| observed_each(&*adapter, &said, &known));
     (declaration, script, observed)
 }
 
@@ -1637,7 +1672,7 @@ type Places<K> = BTreeMap<K, BTreeSet<String>>;
 /// under one agent, and each agent in one run, and a worker in the run of the agent that started
 /// it.
 pub fn the_sources_agree_on_the_tree(fixture: Fixture) {
-    let (_, _, observed) = observed_suite(fixture);
+    let (_, _, [observed]) = observed_suite(fixture, [Nothing::with_account()]);
     let mut sessions: BTreeMap<SessionId, Places<(RunId, AgentId)>> = BTreeMap::new();
     let mut agents: BTreeMap<AgentId, Places<RunId>> = BTreeMap::new();
     for (_, surface, observed) in &observed {
@@ -1700,6 +1735,9 @@ pub fn the_sources_agree_on_the_tree(fixture: Fixture) {
     }
 }
 
+/// Whether an event holds a limit, for the events of one kind.
+type HoldsLimit = fn(&Data) -> bool;
+
 /// Every step of the script of the suite gives an event, or is named as skipped, from the surfaces
 /// that state it.
 ///
@@ -1707,22 +1745,46 @@ pub fn the_sources_agree_on_the_tree(fixture: Fixture) {
 /// contract of an adapter says (`an_unkeyed_kind_comes_only_from_its_declared_source`), so a step
 /// is held to give, from all the surfaces that state it, at least one event or one reading named
 /// as skipped: no step that the harness states is lost without a word. Each source reads each
-/// thing said on it without an error, and where the declaration says that the harness reports
-/// its limits, the limit of the script, which the dialect states, gives an event of a limit of
-/// the account.
+/// thing said on it without an error.
+///
+/// Where the declaration says that the harness reports its limits, it names the source that writes
+/// them: a limit of the account, or a status that holds the readings of them. The limit of the
+/// script, which the dialect states on that source, gives an event of that kind there. What
+/// another source states of a limit is that writer's, and is named as skipped. Hive knows the
+/// account of the session, as of one that it launched, so that a harness which names none beside
+/// its limits has one. Where Hive knows none, the limit is read without an error, and is an event
+/// of the harness's own account or named as skipped.
 ///
 /// Where the declaration says that the harness has a structured event stream, and the dialect
 /// says the script on the stream, the stream gives at least one event of it: a skip counts as a
 /// word on its step, so a stream that names all that it reads as skipped would pass otherwise.
 pub fn every_step_of_the_script_gives_an_event_or_a_skip(fixture: Fixture) {
-    let (declaration, script, observed) = observed_suite(fixture);
+    let worlds = [Nothing::with_account(), Nothing { account: None }];
+    let (declaration, script, [observed, unplaced]) = observed_suite(fixture, worlds);
     let step_of = |count: u64| {
         usize::try_from(count)
             .ok()
             .and_then(|at| script.steps.get(at))
             .map(|timed| &timed.step)
     };
+    let homes: Vec<(&Source, HoldsLimit)> = [
+        (
+            KindName::of::<Limit>(),
+            (|data| data.name() == <Limit as Kind>::NAME) as HoldsLimit,
+        ),
+        (
+            KindName::of::<session::StatusRead>(),
+            |data| matches!(data, Data::SessionStatusRead(status) if !status.limits.is_empty()),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(kind, holds)| Some((declaration.writers.unkeyed.get(&kind)?, holds)))
+    .collect();
     let mut stated: BTreeMap<u64, (BTreeSet<Surface>, usize)> = BTreeMap::new();
+    let mut without: BTreeMap<u64, usize> = BTreeMap::new();
+    for (count, _, observed) in &unplaced {
+        *without.entry(*count).or_default() += observed.events.len() + observed.skipped.len();
+    }
     let mut limits = (0, 0);
     let mut streamed = (0, 0);
     for (count, surface, observed) in &observed {
@@ -1733,12 +1795,17 @@ pub fn every_step_of_the_script_gives_an_event_or_a_skip(fixture: Fixture) {
             streamed.0 += 1;
             streamed.1 += observed.events.len();
         }
-        if matches!(step_of(*count), Some(Step::Limit { .. })) {
+        let written: Vec<HoldsLimit> = homes
+            .iter()
+            .filter(|(writer, _)| **writer == surface.source())
+            .map(|(_, holds)| *holds)
+            .collect();
+        if matches!(step_of(*count), Some(Step::Limit { .. })) && !written.is_empty() {
             limits.0 += 1;
             limits.1 += observed
                 .events
                 .iter()
-                .filter(|event| event.data.name() == <Limit as Kind>::NAME)
+                .filter(|event| written.iter().any(|holds| holds(&event.data)))
                 .count();
         }
     }
@@ -1748,7 +1815,7 @@ pub fn every_step_of_the_script_gives_an_event_or_a_skip(fixture: Fixture) {
     );
     let lost: Vec<String> = stated
         .iter()
-        .filter(|(_, (_, given))| *given == 0)
+        .filter(|(count, (_, given))| *given == 0 || without.get(count) == Some(&0))
         .map(|(count, (surfaces, _))| {
             format!("the step {count}, {:?}, on {surfaces:?}", step_of(*count))
         })
@@ -1758,10 +1825,14 @@ pub fn every_step_of_the_script_gives_an_event_or_a_skip(fixture: Fixture) {
         "Of {}, the surfaces that state it gave no event and named nothing as skipped, so it is lost without a word. Next: write the event of each step from the source that the declaration names for it, or name the reading in Observed::skipped",
         lost.join("; and of ")
     );
+    assert!(
+        !declaration.can(Capability::ReportsLimits) || !homes.is_empty(),
+        "The declaration says that the harness reports its limits, and names no source that writes a limit of the account or a status that holds one. Next: name the one source of it in Writers::unkeyed"
+    );
     if declaration.can(Capability::ReportsLimits) && limits.0 > 0 {
         assert!(
             limits.1 > 0,
-            "The declaration says that the harness reports its limits, and the limit of the script of the suite, which its dialect states on {} surfaces, gave no event of a limit of the account. Next: write the limit of the account from the source that the declaration names for it",
+            "The declaration says that the harness reports its limits, and the limit of the script of the suite, which its dialect states on {} surfaces of the source that the declaration names as its writer, gave no event of a limit. Next: write the limit from the source that the declaration names for it",
             limits.0
         );
     }
@@ -1777,7 +1848,6 @@ pub fn every_step_of_the_script_gives_an_event_or_a_skip(fixture: Fixture) {
 #[cfg(test)]
 mod tests {
     use hive_adapter::{ObserveError, Skipped};
-    use hive_core::event::Source;
 
     use super::*;
     use crate::fake::adapter::{NativeAdapter, declaration, kit_harness};
@@ -2320,6 +2390,122 @@ mod tests {
                 .as_deref()
                 .is_some_and(|message| message.contains("structured event stream")),
             "every_step_of_the_script_gives_an_event_or_a_skip gave {failed:?} for a declared stream that names each event that it reads as skipped, where it was to fail with a message that names the stream"
+        );
+    }
+
+    /// A declaration that says that the harness reports its limits, and names no source that writes
+    /// them, fails the test of the limits: nobody would read them. So does one that names a source
+    /// which states the limit of the script and gives no event of it.
+    #[test]
+    fn a_limit_that_nobody_writes_fails_the_line_of_the_limits() {
+        let unwritten: fn(&mut Declaration) = |declared| {
+            declared.writers.unkeyed.remove(&KindName::of::<Limit>());
+        };
+        let silent: fn(&mut Declaration) = |declared| {
+            let writers = &mut declared.writers.unkeyed;
+            writers.remove(&KindName::of::<Limit>());
+            writers.insert(KindName::of::<session::StatusRead>(), Source::StatusLine);
+        };
+        for (declared, named) in [
+            (unwritten, "Writers::unkeyed"),
+            (silent, "gave no event of a limit"),
+        ] {
+            let failed = failure(
+                super::every_step_of_the_script_gives_an_event_or_a_skip,
+                otherwise(declared, false),
+            );
+            assert!(
+                failed
+                    .as_deref()
+                    .is_some_and(|message| message.contains(named)),
+                "every_step_of_the_script_gives_an_event_or_a_skip gave {failed:?}, where it was to fail with a message that says {named:?}"
+            );
+        }
+    }
+
+    /// The adapter of the kit as one whose harness names no account beside its limits: it takes the
+    /// account from Hive, and names a limit as skipped where Hive knows none, or passes it over
+    /// without a word where `silent` says so.
+    struct Unnamed {
+        native: NativeAdapter,
+        silent: bool,
+    }
+
+    impl Adapter for Unnamed {
+        fn declaration(&self) -> &Declaration {
+            self.native.declaration()
+        }
+
+        fn observe(&self, input: Input<'_>, cx: &Cx<'_>) -> Result<Observed, ObserveError> {
+            let mut observed = self.native.observe(input, cx)?;
+            let id = ExternalId::from_reported(BY_HAND).expect("the id of the session");
+            let session = SessionId::derived(&kit_harness(), Some(node()), &id);
+            if cx.known.account(session).is_none() {
+                let all = observed.events.len();
+                observed
+                    .events
+                    .retain(|event| event.data.name() != <Limit as Kind>::NAME);
+                if observed.events.len() < all && !self.silent {
+                    observed.skipped.push(Skipped::Unreadable {
+                        what: "a limit of an account that Hive does not know",
+                    });
+                }
+            }
+            Ok(observed)
+        }
+
+        fn reply(&self, point: Point, answer: &Answer, tested: Option<&Tested>) -> Vec<u8> {
+            self.native.reply(point, answer, tested)
+        }
+
+        fn control(&self) -> Option<&dyn Control> {
+            self.native.control()
+        }
+    }
+
+    /// An adapter whose harness names no account beside its limits passes: it gives the limit of
+    /// the account that Hive knows, and names it as skipped where Hive knows none. One that says
+    /// nothing there fails.
+    #[test]
+    fn a_limit_takes_the_account_that_hive_knows_and_is_skipped_where_it_knows_none() {
+        let unnamed = |silent: bool| Fixture {
+            adapter: Box::new(move |install: Arc<dyn Install>| -> Arc<dyn Adapter> {
+                Arc::new(Unnamed {
+                    native: NativeAdapter::controlling(kit_harness(), install),
+                    silent,
+                })
+            }),
+            ..fixture()
+        };
+        let test = super::every_step_of_the_script_gives_an_event_or_a_skip;
+        assert_eq!(failure(test, unnamed(false)), None);
+        let failed = failure(test, unnamed(true));
+        assert!(
+            failed
+                .as_deref()
+                .is_some_and(|message| message.contains("lost without a word")),
+            "{failed:?}"
+        );
+    }
+
+    /// The event of a limit is asked of the source that the declaration names as its writer, and
+    /// of no other that states the limit.
+    #[test]
+    fn a_limit_is_asked_of_its_declared_writer_alone() {
+        let failed = failure(
+            super::every_step_of_the_script_gives_an_event_or_a_skip,
+            otherwise(
+                |declared| {
+                    let writers = &mut declared.writers.unkeyed;
+                    writers.remove(&KindName::of::<Limit>());
+                    writers.insert(KindName::of::<session::StatusRead>(), Source::Hook);
+                },
+                false,
+            ),
+        );
+        assert_eq!(
+            failed, None,
+            "a limit was asked of a source that is not its writer"
         );
     }
 
