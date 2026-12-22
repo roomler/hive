@@ -132,6 +132,10 @@ enum Stores {
     LosesTheKey,
     /// It removes no entry.
     RemovesNothing,
+    /// None answers, as for a person who came by `ssh` and has no session bus.
+    Away,
+    /// The node has none, as `vault.toml` says.
+    NamedNone,
 }
 
 /// The store of the system of a test, over its entries in memory, as [`Stores`] says.
@@ -228,11 +232,17 @@ impl Test {
 
     /// The store of the system of the test, as a vault opened `by` has it.
     fn system(&self, by: By) -> Result<Box<dyn Backend>, BackendError> {
-        match by {
-            By::Book => Err(BackendError::Unavailable("reads no value".to_owned())),
-            By::Person | By::Helper => Ok(Box::new(TestStore(
+        match (by, self.store.get()) {
+            (By::Book, _) => Err(BackendError::Unavailable("reads no value".to_owned())),
+            (_, Stores::Away) => Err(BackendError::Unavailable(
+                "no session bus answers".to_owned(),
+            )),
+            (_, Stores::NamedNone) => Err(BackendError::NoStore(
+                "vault.toml of the home names no store of the system".to_owned(),
+            )),
+            (By::Person | By::Helper, stores) => Ok(Box::new(TestStore(
                 Store(std::sync::Arc::clone(&self.joined.memory)),
-                self.store.get(),
+                stores,
             ))),
         }
     }
@@ -1025,6 +1035,99 @@ fn the_check_says_that_the_matcher_is_closed_and_ends_with_1() {
     );
     assert!(!said.contains("finds every guarded value"), "{said}");
     test.joined.no_value_anywhere(&[("the output", &output)]);
+}
+
+/// A command whose store does not answer names the handles whose values that store keeps and both
+/// ways on: the store reached again, and the store given up, with each step in its order. The steps
+/// lead out, and no value is in any of the words.
+#[test]
+fn a_command_without_its_store_names_what_the_store_keeps_and_both_ways_on() {
+    let test = Test::new("secrets-away", Does::Hub);
+    let mut said = Vec::new();
+    let mut ran = |words: &[&str], n: usize| {
+        let (code, output, errors) = test.run(words, &test.value(n));
+        said.extend_from_slice(&output);
+        said.extend_from_slice(errors.as_bytes());
+        (code, String::from_utf8(output).unwrap(), errors)
+    };
+    let filed = [
+        "add",
+        "vault:acme/filed",
+        "--backend",
+        "file",
+        "--everywhere",
+    ];
+    assert_eq!(
+        ran(&["add", "vault:acme/kept", "--everywhere"], 0).0,
+        Code::Done
+    );
+    assert_eq!(ran(&filed, 1).0, Code::Done);
+    let new_in_the_file = ["add", "vault:acme/new", "--backend", "file", "--everywhere"];
+    let commands: [&[&str]; 4] = [
+        &["check"],
+        &["add", "vault:acme/new", "--everywhere"],
+        &new_in_the_file,
+        &["rotated", "vault:acme/filed"],
+    ];
+
+    for (stores, why, back, steps) in [
+        (
+            Stores::Away,
+            "no store answers: no session bus answers",
+            "run this where the store answers",
+            "write system = \"none\" to vault.toml of the home, then remove each of these handles \
+             with hive secrets remove, then run hive secrets check, then add them again",
+        ),
+        (
+            Stores::NamedNone,
+            "no store answers: vault.toml of the home names no store of the system",
+            "take that line out of vault.toml and run this where the store answers",
+            "is gone for good, remove each of these handles with hive secrets remove, then run hive \
+             secrets check, then add them again",
+        ),
+    ] {
+        test.store.set(stores);
+        for words in commands {
+            let (code, _, errors) = ran(words, 2);
+            assert_eq!(code, Code::Failed, "{words:?}: {errors}");
+            assert!(
+                errors.contains(why) && errors.contains(back) && errors.contains(steps),
+                "{words:?} names no way on: {errors}"
+            );
+            assert!(
+                errors.contains("the store of the system keeps vault:acme/kept:")
+                    && !errors.contains("acme/filed"),
+                "{words:?} names another handle than the one that the store keeps: {errors}"
+            );
+        }
+    }
+    test.store.set(Stores::All);
+    let (code, output, errors) = ran(&["check"], 2);
+    assert_eq!(code, Code::Done, "the vault is as it was: {output}{errors}");
+
+    // The way out of a store that is gone, as the words give it.
+    test.store.set(Stores::NamedNone);
+    ran(&["remove", "vault:acme/kept"], 2);
+    test.store.set(Stores::Away);
+    let (code, _, errors) = ran(&["check"], 2);
+    assert_eq!(code, Code::Failed, "{errors}");
+    assert!(
+        errors.contains("so the store of the system may hold it")
+            && errors.contains(
+                "write system = \"none\" to vault.toml of the home, then run hive secrets check"
+            ),
+        "{errors}"
+    );
+    test.store.set(Stores::NamedNone);
+    for (words, n) in [
+        (&["check"][..], 2),
+        (&["add", "vault:acme/kept", "--everywhere"][..], 0),
+        (&["check"][..], 2),
+    ] {
+        let (code, output, errors) = ran(words, n);
+        assert_eq!(code, Code::Done, "{words:?}: {output}{errors}");
+    }
+    test.joined.no_value_anywhere(&[("what is said", &said)]);
 }
 
 #[test]

@@ -568,6 +568,27 @@ fn a_vault_whose_key_material_another_may_read_reads_no_value() {
     joined.no_value_anywhere(&[("the words", &said)]);
 }
 
+/// The word of the person that the node has no store is an answer of its own: only after it does a
+/// check take a key that the store kept for lost. A vault that reads no value says no such thing.
+#[test]
+fn a_home_that_names_no_store_says_that_the_node_has_none() {
+    let folder = Folder::new("names-no-store");
+    std::fs::create_dir_all(&folder.0).unwrap();
+    std::fs::write(folder.0.join(super::SETTINGS), "system = \"none\"\n").unwrap();
+    let answer = |by| super::store_of(&folder.0, by).unwrap().err();
+    for by in [super::By::Person, super::By::Helper] {
+        assert_eq!(
+            answer(by),
+            Some(BackendError::NoStore(super::NAMES_NONE.to_owned())),
+            "{by:?}"
+        );
+    }
+    assert_eq!(
+        answer(super::By::Book),
+        Some(BackendError::Unavailable(super::READS_NONE.to_owned()))
+    );
+}
+
 #[test]
 fn a_home_without_ids_opens_no_vault() {
     let folder = Folder::new("no-ids");

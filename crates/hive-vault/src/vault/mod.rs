@@ -124,6 +124,16 @@ pub struct Added {
 pub enum VaultError {
     /// A store did not answer as asked.
     Backend(BackendError),
+    /// The key of the matcher is not in the encrypted file, and no store of the system answers,
+    /// which may hold it. The key is out of reach and not lost, so none is made and nothing is
+    /// written ([`Vault::check`]).
+    Away {
+        /// Why no store answers.
+        why: BackendError,
+        /// The handles of this node whose guarded values the book names in that store. Where there
+        /// is none, the vault still keeps prints that were taken under the key.
+        kept: Vec<Handle>,
+    },
     /// The book did not read.
     Book(BookError),
     /// Another command changes the vault now.
@@ -416,7 +426,8 @@ impl Vault {
     /// [`Guard::TooShort`]; asked for another delivery, it is refused with
     /// [`VaultError::TooShort`]. A value for the environment or the helper is UTF-8 with no NUL. A
     /// guarded value is stored with its prints alone: where the key of the matcher does not read,
-    /// or the prints of the vault were taken under another key, the add is refused. The value is
+    /// or the prints of the vault were taken under another key, the add is refused; where the key
+    /// is out of reach, as [`Vault::check`] says it, before the value is written. The value is
     /// wiped when this returns.
     ///
     /// No lock is held while the store is written, as a store may ask the person first, and a lock
@@ -438,6 +449,14 @@ impl Vault {
         let (guard, delivery) = Self::fits(&add, &value)?;
         let kind = add.backend.unwrap_or_else(|| self.backends.default_kind());
         let store = self.backends.of(kind)?;
+        if guard == Guard::Guarded {
+            // Said before the value is written: the first value of the encrypted file makes the
+            // key of the file, which an add that is taken back does not remove.
+            let known = self.known()?;
+            if self.out_of_reach(&book, Some(&known)).is_some() {
+                self.match_key(&book, Some(&known), false)?;
+            }
+        }
         let mark = Mark::made(self.keys.as_ref())?;
         let entry = EntryName::new(&self.id, &add.handle, &mark);
         if let Err(error) = store.put(&entry, &value) {
@@ -559,7 +578,7 @@ impl Vault {
         if known.prints().is_empty() {
             return Ok(Matcher::empty());
         }
-        let key = self.match_key(known.key(), false)?.key;
+        let key = self.match_key(&book, Some(&known), false)?.key;
         if known.key() != Some(key.id()) {
             return Err(VaultError::Matcher(ANOTHER_KEY));
         }
@@ -576,17 +595,27 @@ impl Vault {
     /// were taken under another key or do not read, it takes every print anew: a handle
     /// whose value does not read is then unseen and keeps no print, and the matcher stays closed
     /// until a later check reads it. Under a key that stays, a handle whose value does not read
-    /// keeps the prints that it had. The values are read and the key is made outside the lock,
-    /// which is then taken to write the prints and the records; where another command changed the
-    /// prints in the meantime, or switched a record that the check read to another entry, as a
-    /// rotation does, nothing is written, and the check says [`VaultError::Busy`]; a key that it
-    /// made is then removed again, as no other writer names it (decision T171).
+    /// keeps the prints that it had.
+    ///
+    /// Where no store of the system answers, a key that is not in the encrypted file may be in that
+    /// store: it is out of reach and not missing while the book names a guarded value of this node
+    /// in the store, or while the vault keeps a print, also one of a removed handle. The check then
+    /// says [`VaultError::Away`], makes no key and writes nothing. Where the person says that the
+    /// node has no store ([`BackendError::NoStore`]), the key is lost once no such value is left,
+    /// and the check makes another.
+    ///
+    /// The values are read and the key is made outside the lock, which is then taken to write the
+    /// prints and the records; where another command changed the prints in the meantime, or
+    /// switched a record that the check read to another entry, as a rotation does, nothing is
+    /// written, and the check says [`VaultError::Busy`]; a key that it made is then removed again,
+    /// as no other writer names it (decision T171).
     pub fn check(&self) -> Result<Vec<Checked>, VaultError> {
         let book = self.book()?;
         let before = self.known_if_read()?;
-        let recorded = before.as_ref().and_then(Known::key);
-        let Keyed { key, made } = match self.match_key(recorded, false) {
-            Err(VaultError::Matcher(MISSING_KEY | ANOTHER_KEY)) => self.match_key(None, true)?,
+        let Keyed { key, made } = match self.match_key(&book, before.as_ref(), false) {
+            Err(VaultError::Matcher(MISSING_KEY | ANOTHER_KEY)) => {
+                self.match_key(&book, None, true)?
+            }
             key => key?,
         };
         let id = key.id();
@@ -1002,7 +1031,7 @@ impl Vault {
                 .records()
                 .iter()
                 .any(|record| record.node == self.node && record.seen);
-        let Keyed { key, made } = self.match_key(known.key(), fresh)?;
+        let Keyed { key, made } = self.match_key(book, Some(&known), fresh)?;
         let prints = value
             .expose(|bytes| Known::prints_of(&key, handle, bytes))
             .map_err(|_| VaultError::TooShort)?;
@@ -1066,19 +1095,29 @@ impl Vault {
             .map_err(|removal| (entry.text(), removal))
     }
 
-    /// The key of the matcher from its store ([`Backends::matcher_key`]): the one that
-    /// `known.json` records as `recorded`, and made in a fresh entry where `make` says so and
-    /// none is found. A key that is missing is [`VaultError::Matcher`] with [`MISSING_KEY`], and
-    /// a key that is not the one recorded, in the entry of its id or in the entry without an id,
-    /// is [`VaultError::Matcher`] with [`ANOTHER_KEY`].
-    fn match_key(&self, recorded: Option<[u8; 16]>, make: bool) -> Result<Keyed, VaultError> {
+    /// The key of the matcher from its store ([`Backends::matcher_key`]): the one that `known`,
+    /// the prints as `known.json` holds them, records, and made in a fresh entry where `make`
+    /// says so and none is found. A key that is missing is [`VaultError::Matcher`] with
+    /// [`MISSING_KEY`], and a key that is not the one recorded, in the entry of its id or in the
+    /// entry without an id, is [`VaultError::Matcher`] with [`ANOTHER_KEY`]. Where the key may be in
+    /// a store that does not answer ([`Vault::out_of_reach`]), neither is said and none is made:
+    /// the answer is [`VaultError::Away`].
+    fn match_key(
+        &self,
+        book: &Book,
+        known: Option<&Known>,
+        make: bool,
+    ) -> Result<Keyed, VaultError> {
+        let recorded = known.and_then(Known::key);
+        let away = self.out_of_reach(book, known);
+        let not_there = |words| away.clone().unwrap_or(VaultError::Matcher(words));
         let MatcherKey { key, entry, made } = match self.backends.matcher_key(
             &self.id,
             recorded.map(KeyId::of_bytes),
             self.keys.as_ref(),
-            make,
+            make && away.is_none(),
         ) {
-            Err(BackendError::Missing) => return Err(VaultError::Matcher(MISSING_KEY)),
+            Err(BackendError::Missing) => return Err(not_there(MISSING_KEY)),
             key => key?,
         };
         let mut bytes = key
@@ -1088,11 +1127,43 @@ impl Vault {
         // The array is copied into the key, so this copy is the caller's to wipe.
         bytes.zeroize();
         if !made && recorded.is_some_and(|recorded| recorded != key.id()) {
-            return Err(VaultError::Matcher(ANOTHER_KEY));
+            return Err(not_there(ANOTHER_KEY));
         }
         Ok(Keyed {
             key,
             made: made.then_some(entry),
+        })
+    }
+
+    /// The answer of a command that does not find the key of the matcher in the encrypted file,
+    /// where a store of the system that does not answer may hold it: while `book` names a guarded
+    /// value of this node in that store, and while `known` holds a print, as the key it was taken
+    /// under was made before. None where a store answers or refuses, whose own answer then stands,
+    /// and none for prints alone where the person says that the node has no store.
+    ///
+    /// A check that made a key in the encrypted file in place of one that the store holds would
+    /// drop the prints of every value that it cannot read here, and those of a removed handle,
+    /// which stay for a session that may still hold the value ([`Vault::finish`]).
+    fn out_of_reach(&self, book: &Book, known: Option<&Known>) -> Option<VaultError> {
+        let why = match &self.backends.system {
+            Err(why) if why.leaves_the_file() => why,
+            _ => return None,
+        };
+        let kept: Vec<Handle> = book
+            .records()
+            .iter()
+            .filter(|record| {
+                record.node == self.node
+                    && record.backend == BackendKind::System
+                    && record.guard == Guard::Guarded
+            })
+            .map(|record| record.handle.clone())
+            .collect();
+        let prints = known.is_some_and(|known| !known.prints().is_empty());
+        let may_be_there = matches!(why, BackendError::Unavailable(_)) && prints;
+        (may_be_there || !kept.is_empty()).then(|| VaultError::Away {
+            why: why.clone(),
+            kept,
         })
     }
 
