@@ -1780,6 +1780,17 @@ impl Worker {
         }
     }
 
+    /// The session `session` as the part holds it, and `None` where it holds it no more, since the
+    /// session ended. A part that shut holds nothing, which says nothing of the session: the command
+    /// is not done, and what is kept of it is left to the next start.
+    fn held(&self, session: SessionId) -> Result<Option<Holding>, Tried> {
+        let holding = holding(&self.shared, session);
+        if holding.is_none() && !self.open.load(Ordering::SeqCst) {
+            return Err(Tried::Goes(AGAIN_FIRST));
+        }
+        Ok(holding)
+    }
+
     /// Steers the session `session`. A keeper that is there and did not answer is asked again. The
     /// keeper that says that it wrote the id of the prompt before got it at an earlier try.
     fn steer(&self, session: SessionId, steer: Steer, what: &str) -> Tried {
@@ -1788,8 +1799,10 @@ impl Worker {
                 "launched: the {what} of the session {session} is not sent: {why}"
             ))
         };
-        let Some(holding) = holding(&self.shared, session) else {
-            return not_sent("the session ended");
+        let holding = match self.held(session) {
+            Ok(Some(holding)) => holding,
+            Ok(None) => return not_sent("the session ended"),
+            Err(shut) => return shut,
         };
         let Some(tested) = &holding.tested else {
             return not_sent("its version is not tested");
@@ -1834,8 +1847,10 @@ impl Worker {
     /// the harness's version. A session that the part no longer holds was given to its end and
     /// forgotten, and nothing of it is left to stop.
     fn stop(&self, session: SessionId, ended: &mut bool) -> Tried {
-        let Some(holding) = holding(&self.shared, session) else {
-            return Tried::Done;
+        let holding = match self.held(session) {
+            Ok(Some(holding)) => holding,
+            Ok(None) => return Tried::Done,
+            Err(shut) => return shut,
         };
         let Ok(held) = serde_json::from_str::<Held>(&holding.kept.reach) else {
             return Tried::GivenUp(format!(
