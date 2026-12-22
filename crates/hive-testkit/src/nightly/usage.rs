@@ -47,8 +47,10 @@ impl std::error::Error for Unmeasured {}
 pub struct Grew {
     /// What grew: `resident` or `handles`.
     pub what: &'static str,
-    /// Its value on the second day, after the caches of the daemon filled.
-    pub second: u64,
+    /// The day from which it is judged, counted from 1.
+    pub day: usize,
+    /// Its value on that day.
+    pub first: u64,
     /// Its value on the last day.
     pub last: u64,
 }
@@ -57,34 +59,38 @@ impl fmt::Display for Grew {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "the {} grew from {} on the second day to {} on the last",
-            self.what, self.second, self.last
+            "the {} grew from {} on day {} to {} on the last",
+            self.what, self.first, self.day, self.last
         )
     }
 }
 
 /// The rule of a leak: a process whose work is the same each day holds as much on its last day as
-/// on its second, within a fifth, and its handles within `slack` beside the fifth. The first day is
-/// left out, since the caches of the daemon fill on it. `days` holds one usage for the end of each
-/// day. A week of fewer than three days has no day after the second to judge, and is level.
-pub fn level(days: &[Usage], slack: u64) -> Result<(), Grew> {
-    let (Some(second), Some(last)) = (days.get(1), days.get(2..).and_then(<[Usage]>::last)) else {
+/// on the day `from`, within a fifth, and its handles within `slack` beside the fifth. `days` holds
+/// one usage for the end of each day, and `from` counts from 0: it is the first day at whose end
+/// the memory of the process is filled, which is the second at the soonest, since the caches of the
+/// daemon fill on the first. A week with no day after it has none to judge, and is level.
+pub fn level(days: &[Usage], from: usize, slack: u64) -> Result<(), Grew> {
+    let (Some(first), Some(last)) = (
+        days.get(from),
+        days.get(from + 1..).and_then(<[Usage]>::last),
+    ) else {
         return Ok(());
     };
-    let within = |second: u64, slack: u64| second.saturating_add(second / 5).saturating_add(slack);
-    if last.resident > within(second.resident, 0) {
-        return Err(Grew {
-            what: "resident",
-            second: second.resident,
-            last: last.resident,
-        });
+    let within = |first: u64, slack: u64| first.saturating_add(first / 5).saturating_add(slack);
+    let grew = |what, first, last| {
+        Err(Grew {
+            what,
+            day: from + 1,
+            first,
+            last,
+        })
+    };
+    if last.resident > within(first.resident, 0) {
+        return grew("resident", first.resident, last.resident);
     }
-    if last.handles > within(second.handles, slack) {
-        return Err(Grew {
-            what: "handles",
-            second: second.handles,
-            last: last.handles,
-        });
+    if last.handles > within(first.handles, slack) {
+        return grew("handles", first.handles, last.handles);
     }
     Ok(())
 }
@@ -305,10 +311,11 @@ mod tests {
     fn a_memory_that_grows_each_day_is_a_leak() {
         let week: Vec<Usage> = (0..7).map(|n| day(100 + 10 * n, 40)).collect();
         assert_eq!(
-            level(&week, 48),
+            level(&week, 1, 48),
             Err(Grew {
                 what: "resident",
-                second: 110 << 20,
+                day: 2,
+                first: 110 << 20,
                 last: 160 << 20
             })
         );
@@ -318,14 +325,38 @@ mod tests {
     fn a_memory_that_fills_on_the_first_day_and_stays_is_level() {
         let mut week = vec![day(20, 30)];
         week.extend((0..6).map(|n| day(100 + n % 2 * 15, 40 + n)));
-        assert_eq!(level(&week, 48), Ok(()));
+        assert_eq!(level(&week, 1, 48), Ok(()));
         // A fifth above the second day is level, and a byte more is not.
         let edge = [day(20, 30), day(100, 40), day(100, 40)];
         let mut fifth = edge;
         fifth[2].resident += (100 << 20) / 5;
-        assert_eq!(level(&fifth, 0), Ok(()));
+        assert_eq!(level(&fifth, 1, 0), Ok(()));
         fifth[2].resident += 1;
-        assert!(level(&fifth, 0).is_err());
+        assert!(level(&fifth, 1, 0).is_err());
+    }
+
+    #[test]
+    fn a_memory_that_fills_until_a_later_day_is_judged_from_that_day() {
+        // A daemon that folds nothing before its first tick, on a machine that posts three days of
+        // the week by then: level from the fourth day, and grown from the second.
+        let week: Vec<Usage> = [70, 130, 190, 210, 215, 215, 215]
+            .map(|m| day(m, 40))
+            .to_vec();
+        assert_eq!(level(&week, 3, 48), Ok(()));
+        assert_eq!(
+            level(&week, 1, 48),
+            Err(Grew {
+                what: "resident",
+                day: 2,
+                first: 130 << 20,
+                last: 215 << 20
+            })
+        );
+        // A leak after that day is a leak, and the last day alone has no day to judge.
+        let mut leaks = week.clone();
+        leaks[6] = day(253, 40);
+        assert!(level(&leaks, 3, 48).is_err());
+        assert_eq!(level(&leaks, 6, 48), Ok(()));
     }
 
     #[test]
@@ -333,17 +364,18 @@ mod tests {
         // A thousand sessions a day, of which one in ten keeps a handle.
         let week: Vec<Usage> = (0..7).map(|n| day(100, 40 + 100 * n)).collect();
         assert_eq!(
-            level(&week, 48),
+            level(&week, 1, 48),
             Err(Grew {
                 what: "handles",
-                second: 140,
+                day: 2,
+                first: 140,
                 last: 640
             })
         );
         // The slack and a fifth beside the second day are level, and one handle more is not.
         let mut edge = [day(100, 40), day(100, 140), day(100, 140 + 28 + 48)];
-        assert_eq!(level(&edge, 48), Ok(()));
+        assert_eq!(level(&edge, 1, 48), Ok(()));
         edge[2].handles += 1;
-        assert!(level(&edge, 48).is_err());
+        assert!(level(&edge, 1, 48).is_err());
     }
 }
