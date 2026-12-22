@@ -3,7 +3,7 @@ use std::path::Path;
 use hive_core::name::TemplateName;
 use hive_core::time::Duration;
 use hive_registry::file::{Files, Memory};
-use hive_registry::kinds::rules::{GUARD_NAME, POINTS, Wait as KindWait};
+use hive_registry::kinds::rules::{ANSWERS_NAME, GUARD_NAME, POINTS, Wait as KindWait};
 use hive_rules::contract::{Point, Runner, Wait};
 use hive_rules::list::Origin;
 use hive_rules::points::NAMES;
@@ -49,6 +49,12 @@ fn the_registry_knows_the_points_as_the_rules_do() {
         GUARD_NAME,
         hive_rules::guard::NAME,
         "the copy of the guard's name"
+    );
+    // The name of the rule of the answers, which no rule of the file takes.
+    assert_eq!(
+        ANSWERS_NAME,
+        hive_rules::guard::answers::NAME,
+        "the copy of the name of the rule of the answers"
     );
     // What a template may run where is the same on both sides.
     for (point, _) in NAMES {

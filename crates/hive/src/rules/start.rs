@@ -17,7 +17,9 @@
 //!   it makes the agent work on, at every end until the file is mended, rather than ask anyone.
 //! - It fails closed where it cannot be asked, so the table that the daemon publishes closes its
 //!   points for the shim as well ([`super::fallback`]).
-//! - The rules built into Hive stay off: their settings are in the refused file.
+//! - The rules built into Hive whose settings are in the refused file stay off. Those that are on
+//!   whatever the file says ([`order::whatever_the_file_says`]) stand before the rule [`HELD`], so
+//!   what they refuse is refused, and not asked of the person.
 //! - The daemon says so: [`Started::said`] is the problem that it reports, and `hive rules` prints
 //!   the rule in the list in force.
 //!
@@ -110,7 +112,7 @@ pub fn start<E: fmt::Display>(
         Ok(definitions) => points_of(definitions, handles),
         Err(_) => every(),
     };
-    let asker = Asker::start(held(sanitizer.clone(), &points)?)?;
+    let asker = Asker::start(held(sanitizer.clone(), &points, handles)?)?;
     let why = match read {
         Ok(definitions) => match put_in_force(&asker, home, sanitizer, &definitions, handles) {
             Ok(in_force) => return Ok((asker, Started::Made(in_force))),
@@ -131,26 +133,27 @@ pub fn start<E: fmt::Display>(
     ))
 }
 
-/// The list that holds what a refused file would decide at `points`: the sanitizer's rules and,
-/// where there is a point, the rule [`HELD`].
+/// The list that holds what a refused file would decide at `points`: the sanitizer's rules, the
+/// rules built into Hive that are on whatever the file says and, where there is a point, the rule
+/// [`HELD`].
 ///
 /// # Errors
 ///
 /// Where the list refuses the rule, which this build never does.
-pub fn held(sanitizer: SanitizerRules, points: &[Point]) -> io::Result<Ordered> {
-    let built_in: Vec<Arc<dyn Rule>> = if points.is_empty() {
-        Vec::new()
-    } else {
-        vec![Arc::new(Held::at(points))]
-    };
+pub fn held(sanitizer: SanitizerRules, points: &[Point], handles: &Handles) -> io::Result<Ordered> {
+    let mut built_in = order::whatever_the_file_says(handles);
+    if !points.is_empty() {
+        built_in.push(Arc::new(Held::at(points)));
+    }
     Ordered::of(sanitizer, built_in, Vec::new())
         .map_err(|error| io::Error::other(error.to_string()))
 }
 
 /// The points at which the rules of `definitions` would decide, the rules built into Hive that its
-/// settings switch on among them, but the ends, in the order of the points.
+/// settings switch on among them, but the ends, in the order of the points. A rule that is on
+/// whatever the file says decides for itself, so its points are none of these.
 fn points_of(definitions: &Definitions, handles: &Handles) -> Vec<Point> {
-    let built_in = order::built_in(&definitions.settings, handles);
+    let built_in = order::by_the_file(&definitions.settings, handles);
     let stood: Vec<Point> = built_in
         .iter()
         .flat_map(|rule| rule.points().iter().copied())

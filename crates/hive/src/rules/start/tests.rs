@@ -2,12 +2,12 @@ use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
 use hive_core::id::NodeId;
 use hive_core::time::Timestamp;
 use hive_rules::contract::{Can, Go, RuleList as _, Subject, Through};
-use hive_rules::guard::GuardSettings;
+use hive_rules::guard::{GuardSettings, answers};
 use hive_rules::list::Origin;
 use hive_rules::list::asker::Asked;
 
 use super::*;
-use crate::rules::making::tests::{Home, deny, handles, name};
+use crate::rules::making::tests::{ANSWERS, Home, deny, handles, name, runs, taking_answers};
 use crate::rules::order::Settings;
 
 /// The bound of an ask in the tests: long enough for a cold thread of the asker on a loaded
@@ -319,8 +319,8 @@ fn the_first_file_that_makes_a_list_after_a_refused_start_ends_the_hold() {
 #[test]
 fn the_list_that_holds_is_made_for_its_points_alone() {
     let points = [Point::PromptSubmitted, Point::Idle];
-    let list =
-        held(SanitizerRules::of_this_build(), &points).unwrap_or_else(|error| panic!("{error}"));
+    let list = held(SanitizerRules::of_this_build(), &points, &handles())
+        .unwrap_or_else(|error| panic!("{error}"));
     for &point in Point::ALL {
         let go = list.answer(&ask_at(point)).go;
         assert_eq!(
@@ -329,8 +329,55 @@ fn the_list_that_holds_is_made_for_its_points_alone() {
             "{point:?}: {go:?}"
         );
     }
-    let none = held(SanitizerRules::of_this_build(), &[]).unwrap_or_else(|error| panic!("{error}"));
+    let none = held(SanitizerRules::of_this_build(), &[], &handles())
+        .unwrap_or_else(|error| panic!("{error}"));
     assert_eq!(none.rules().count(), 0);
+}
+
+/// The rule that keeps the person's answers needs no line of the file, so a refused file takes it
+/// from no daemon that takes them, and the call of any other tool is held only where a rule of the
+/// file stands at that point.
+#[test]
+fn a_start_whose_file_is_refused_still_keeps_the_answers_the_persons() {
+    let mut elsewhere = deny("second-look", &[Point::PromptSubmitted], Unreachable::Open);
+    elsewhere.act = hive_rules::list::defined::Act::Template {
+        template: "second-look"
+            .parse()
+            .unwrap_or_else(|error| panic!("a template's name: {error:?}")),
+        runs: Runner::Agent,
+        limit: hive_core::time::Duration::from_millis(30_000)
+            .unwrap_or_else(|error| panic!("{error:?}")),
+    };
+    let elsewhere = Definitions {
+        settings: Settings::default(),
+        rules: vec![elsewhere],
+    };
+    let unread = || Err("the file of rules does not load".to_owned());
+    for (label, read, calls_held) in [
+        ("start-answers-elsewhere", Ok(elsewhere), false),
+        ("start-answers-refused", Ok(refused_file()), true),
+        ("start-answers-unread", unread(), true),
+    ] {
+        let home = Home::new(label);
+        let (asker, started) = start(
+            home.path(),
+            SanitizerRules::of_this_build(),
+            read,
+            &taking_answers(),
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+        assert!(matches!(started, Started::Held { .. }), "{label}");
+        let go = |command: &str| match asker.ask(runs(command), WITHIN) {
+            Asked::Answered(answer) => answer.go,
+            unreached @ Asked::Unreached { .. } => panic!("{label}: {unreached:?}"),
+        };
+        let answered = go(ANSWERS);
+        assert!(
+            matches!(&answered, Go::Refused { by, .. } if *by == name(answers::NAME)),
+            "{label}: {answered:?}"
+        );
+        assert_eq!(held_by_the_rule(&go("ls")), calls_held, "{label}");
+    }
 }
 
 /// A table that an earlier run of the daemon left in the home is never what the shim reads after

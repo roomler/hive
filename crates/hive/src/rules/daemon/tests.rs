@@ -8,7 +8,7 @@ use hive_rules::list::asker::Asked;
 use hive_rules::list::defined::Act;
 
 use super::*;
-use crate::rules::making::tests::{Home, deny, name};
+use crate::rules::making::tests::{ANSWERS, Home, deny, name, runs};
 use crate::rules::making::{Holding, NoProfiles};
 use crate::rules::order::Settings;
 use crate::rules::start::{HELD, HELD_REASON};
@@ -71,7 +71,8 @@ fn refused(rule: &str) -> Definitions {
 
 /// The rules of the daemon of `home`, started from `read`, with what it said.
 fn started(home: &Home, read: Result<Definitions, Unread>) -> (Rules, Vec<String>) {
-    Rules::start(home.path(), read, Arc::new(NoProfiles)).unwrap_or_else(|error| panic!("{error}"))
+    Rules::start(home.path(), read, Arc::new(NoProfiles), false)
+        .unwrap_or_else(|error| panic!("{error}"))
 }
 
 /// The table that the daemon of `home` published, which a test reads as the shim does.
@@ -95,6 +96,46 @@ fn a_daemon_with_no_file_of_rules_lets_every_point_go_on_and_publishes_its_table
     );
     for point in Point::ALL.iter().copied() {
         assert_eq!(go_at(&rules, point), Go::On, "at {point:?}");
+    }
+}
+
+/// A daemon that takes the person's answers refuses the call that would give one from its start,
+/// with no file of rules, and after each scan that puts another list in force. A daemon that takes
+/// none has no such rule.
+#[test]
+fn the_answers_stay_the_persons_wherever_the_daemon_takes_them() {
+    for takes in [true, false] {
+        let home = Home::new(&format!("daemon-answers-{takes}"));
+        let (rules, said) = Rules::start(
+            home.path(),
+            Ok(Definitions::default()),
+            Arc::new(NoProfiles),
+            takes,
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(said, Vec::<String>::new());
+        let refused = |rules: &Rules| {
+            let asked = rules.asker().ask(runs(ANSWERS), WITHIN);
+            let Asked::Answered(answer) = asked else {
+                panic!("the list answers: {asked:?}");
+            };
+            refused_by(&answer.go, guard::answers::NAME)
+        };
+        assert_eq!(refused(&rules), takes, "at the start");
+        let elsewhere = Definitions {
+            rules: vec![deny(
+                "no-prompt",
+                &[Point::PromptSubmitted],
+                Unreachable::Open,
+            )],
+            ..Definitions::default()
+        };
+        assert_eq!(rules.take(Ok(elsewhere)), Vec::<String>::new());
+        assert!(refused_by(
+            &go_at(&rules, Point::PromptSubmitted),
+            "no-prompt"
+        ));
+        assert_eq!(refused(&rules), takes, "after a scan");
     }
 }
 
@@ -223,6 +264,7 @@ fn a_list_refused_for_a_profile_is_in_force_at_the_next_scan_after_the_profile_i
             home.path(),
             Ok(read),
             Arc::clone(&profiles) as Arc<dyn Profiles>,
+            false,
         )
         .unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(said.len(), usize::from(at_the_start), "{said:?}");

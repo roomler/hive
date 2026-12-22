@@ -123,6 +123,7 @@ fn a_file_that_makes_no_list_is_said_with_its_line_the_list_in_force_and_the_cod
         &Handles {
             caches: Arc::new(NoCaches),
             profiles: Arc::new(making::NoProfiles),
+            takes_answers: false,
         },
     )
     .unwrap_or_else(|refused| panic!("{refused}"));
@@ -223,6 +224,66 @@ No daemon has published a list: where none answers, every point lets everything 
     );
 }
 
+/// The rule that keeps the person's answers is switched on by the daemon and by no line of the
+/// file: the command prints it where the daemon's own list holds it, and that list is then the one
+/// of the files.
+#[test]
+fn the_rule_of_the_answers_is_printed_where_the_daemon_holds_it() {
+    let home = Home::new("answers");
+    let files = with_file(&home.0, FILE);
+    let definitions = file::read(&home.0, &files).unwrap_or_else(|unread| panic!("{unread}"));
+    let row = "   1. answers-are-the-persons  from built_in  at tool.before_call  runs code  fails open  answered on the home\n";
+    for takes_answers in [true, false] {
+        let list = making::make(
+            SanitizerRules::of_this_build(),
+            &definitions,
+            &Handles {
+                caches: Arc::new(NoCaches),
+                profiles: Arc::new(making::NoProfiles),
+                takes_answers,
+            },
+        )
+        .unwrap_or_else(|refused| panic!("{refused}"));
+        table::publish(&home.0, &Table::of(&list, &definitions))
+            .unwrap_or_else(|error| panic!("{error}"));
+        let (code, output, errors) = said(&home.0, &files);
+        assert_eq!((code, errors.as_str()), (Code::Done, ""));
+        assert_eq!(output.contains(row), takes_answers, "{output}");
+        assert!(
+            output.ends_with("\nThe daemon holds this list.\n"),
+            "{output}"
+        );
+    }
+}
+
+/// A row with that name that a file gave does not say that the daemon takes answers. A build from
+/// before the name was taken publishes one, where its file has such a rule.
+#[test]
+fn a_rule_of_the_file_with_that_name_does_not_switch_it_on() {
+    let home = Home::new("answers-file");
+    let files = with_file(&home.0, FILE);
+    let mut definitions = file::read(&home.0, &files).unwrap_or_else(|unread| panic!("{unread}"));
+    definitions.rules[0].name = answers::NAME.parse().expect("a name of a rule");
+    let handles = Handles {
+        caches: Arc::new(NoCaches),
+        profiles: Arc::new(making::NoProfiles),
+        takes_answers: false,
+    };
+    let list = making::make(SanitizerRules::of_this_build(), &definitions, &handles)
+        .unwrap_or_else(|refused| panic!("{refused}"));
+    table::publish(&home.0, &Table::of(&list, &definitions))
+        .unwrap_or_else(|error| panic!("{error}"));
+    let held = table::read(&home.0).expect("the table that was published");
+    assert!(
+        held.rules
+            .iter()
+            .any(|row| row.from == Origin::File && row.name.as_str() == answers::NAME)
+    );
+    let (code, output, _) = said(&home.0, &files);
+    assert_eq!(code, Code::Done);
+    assert!(!output.contains(answers::NAME), "{output}");
+}
+
 #[test]
 fn the_list_that_the_daemon_holds_is_said() {
     let home = Home::new("held");
@@ -238,6 +299,7 @@ fn the_list_that_the_daemon_holds_is_said() {
     let handles = Handles {
         caches: Arc::new(NoCaches),
         profiles: Arc::new(making::NoProfiles),
+        takes_answers: false,
     };
     let list = making::make(SanitizerRules::of_this_build(), &definitions, &handles)
         .unwrap_or_else(|refused| panic!("{refused}"));

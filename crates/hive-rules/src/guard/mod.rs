@@ -1,6 +1,6 @@
 //! The cache guard: a prompt that nobody typed does not wake a large cold session. It is held.
 //!
-//! The guard is the first enforcing rule built into Hive. It stands on the point where a prompt is
+//! The guard is an enforcing rule built into Hive. It stands on the point where a prompt is
 //! submitted, and holds a prompt that nobody typed (a schedule, a message, a finished worker) where
 //! the session's cache is cold at the time of the ask and its context is at least as large as the
 //! installation's setting. Rotating the session and replaying the prompt are block B35's.
@@ -10,6 +10,10 @@
 //! cache is ([`CacheClocks`]). Where Hive knows nothing of the session's cache, it holds nothing.
 //!
 //! It is on only where the installation's file of rules has the table `[cache_guard]`.
+//!
+//! Beside it, [`answers`] keeps the answers to the items of the inbox with the person.
+
+pub mod answers;
 
 use std::sync::Arc;
 

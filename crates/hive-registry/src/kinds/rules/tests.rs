@@ -304,6 +304,21 @@ fn a_rule_does_not_take_the_name_of_the_guard_where_the_guard_stands() {
     assert_eq!(said(&loaded(rule)), []);
 }
 
+/// The daemon switches on the rule of the answers, and no line of the file does, so the file says
+/// at once that the name is taken, and not first where that rule stands.
+#[test]
+fn a_rule_does_not_take_the_name_of_the_rule_that_keeps_the_answers() {
+    let rule = "[[rule]]\nname = \"answers-are-the-persons\"\nat = [\"tool.before_call\"]\ndo = \"allow\"\n";
+    for text in [
+        rule.to_owned(),
+        format!("{rule}\n[cache_guard]\nlarge = 150000\n"),
+    ] {
+        let snapshot = loaded(&text);
+        assert_eq!(said(&snapshot), [(2, 1, Code::DuplicateName)]);
+        assert!(snapshot.all::<RulesKind>().is_empty());
+    }
+}
+
 #[test]
 fn a_key_that_the_file_does_not_know_or_a_value_of_the_wrong_type_loads_no_rule() {
     for (text, why) in [
