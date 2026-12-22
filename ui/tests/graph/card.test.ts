@@ -1,7 +1,7 @@
 // The words of the run card and of an agent card, from the tree of ep-7 as the mock answered it
 // and from trees made in the test: each figure is the API's, written as the Cockpit writes it in
 // its row of the same agent, with the time of an agent split into its parts and the figures of a
-// subtree beside them.
+// card and its subtree beside them.
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -79,12 +79,60 @@ test("the run card says the shape of its run and its ticket, and an agent card i
   assert.equal(cards.find((one) => one.name === "render-1")!.tasks, "", "an agent with no tasks says none");
 });
 
-test("a card with children says what its subtree adds up to, and a leaf says nothing below", () => {
+test("a card with children says what it and its subtree add up to, as the run card says of the run, and a leaf says nothing", () => {
   const tree = ep7();
   const cards = cardsOf(tree, tree.run.run.started_at);
   const coordinator = cards[0]!;
-  assert.deepEqual(coordinator.below, { agents: "15 agents below", cost: runCardOf(tree.run, "UTC").cost, state: "running" });
-  assert.equal(cards[1]!.below, null);
+  const run = runCardOf(tree.run, "UTC");
+  assert.deepEqual(coordinator.inAll, { agents: "16", counted: "agents in all", cost: run.cost, atLeast: null, state: "running", whole: `16 agents in all, ${run.cost}, running` });
+  assert.equal(`${coordinator.inAll!.agents} ${coordinator.inAll!.counted}`, `${run.agents} in all`);
+  assert.equal(cards[1]!.inAll, null);
+});
+
+test("a sum with requests of unknown cost is at least its figure on the line of what a card adds up to, and there alone", () => {
+  /** The lead of two, whose worker has `unpriced` requests of unknown cost. */
+  const lead = (unpriced: number) => {
+    const answer = answerOf({ agents: [null, 0].map((parent) => ({ parent, generations: 1, ended: false })), ended: false });
+    answer.agents[0]!.cost = { money: 50_000_000, unpriced: 0 };
+    answer.agents[1]!.cost = { money: 4_490_000, unpriced };
+    return cardsOf(answer, "2026-03-02T12:00:00Z");
+  };
+  const [three, worker] = lead(3);
+  assert.deepEqual(three!.inAll, {
+    agents: "2",
+    counted: "agents in all",
+    cost: "$54.49+",
+    atLeast: "at least $54.49, 3 requests unpriced",
+    state: "running",
+    whole: "2 agents in all, at least $54.49, 3 requests unpriced, running",
+  });
+  assert.equal(three!.cost, "$50.00", "the lead's own cost is priced whole");
+  assert.equal(worker!.cost, "$4.49 +3 unpriced", "a card's own cost goes on as the shell writes it");
+  assert.equal(lead(1)[0]!.inAll!.atLeast, "at least $54.49, 1 request unpriced");
+  assert.deepEqual([lead(0)[0]!.inAll!.cost, lead(0)[0]!.inAll!.atLeast], ["$54.49", null]);
+});
+
+test("an agent with cards of another kind alone under it says no line of what it adds up to", () => {
+  const answer = answerOf({ agents: [{ parent: null, generations: 1, ended: false }, { parent: 0, generations: 1, ended: false }], ended: false });
+  const at = "2026-03-02T12:00:00Z";
+  const gate = (parent: string) => ({ id: "gate:1", parent, at, ended: false });
+  const inAll = (parent: string, index: number) => agentCardOf(answer, answer.agents[index]!, treeOf(answer, [gate(parent)]).cards.get(agentId(index))!, NAMES, at).inAll;
+  assert.equal(inAll(agentId(1), 1), null, "one agent and a gate");
+  assert.equal(inAll(agentId(0), 0)!.whole.split(",")[0], "2 agents in all", "a gate beside a worker is not counted");
+});
+
+test("a card with children says how many of its agents wait for the person, itself among them, and never that all do", () => {
+  /** The state of a lead and its line, of a lead and two workers of which those of `waits` wait. */
+  const said = (waits: readonly number[], ended = false): string[] => {
+    const agents = [null, 0, 0].map((parent, index) => ({ parent, generations: 1, ended, waits: waits.includes(index) }));
+    const lead = cardsOf(answerOf({ agents, ended }), "2026-03-02T12:00:00Z")[0]!;
+    return [lead.state.split(" ")[0]!, `${lead.inAll!.agents} ${lead.inAll!.counted}`, lead.inAll!.state];
+  };
+  assert.deepEqual(said([0]), ["WAITING", "3 agents in all", "1 needs you"], "the lead alone waits");
+  assert.deepEqual(said([1]), ["running", "3 agents in all", "1 needs you"], "a worker alone waits");
+  assert.deepEqual(said([0, 2]), ["WAITING", "3 agents in all", "2 need you"]);
+  assert.deepEqual(said([]), ["running", "3 agents in all", "running"]);
+  assert.deepEqual(said([], true), ["done", "3 agents in all", "all ended"]);
 });
 
 test("an agent deeper than the indent goes says its level, and an orphan says so", () => {

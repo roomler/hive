@@ -64,7 +64,7 @@ What an agent's card shows:
 | uses | skills loaded, tools by class with their counts, MCP servers, connectors, scripts, and the [templates](template.md) that acted on it |
 | totals | duration, split into model, tools and waiting. Requests, tokens by class, cost |
 
-Edges are "started by", "sent a message to" and, in a workflow, "depends on". A rotation shows as the generation on the card, and the card opens into the timeline of its sessions. Cost and status roll up from each card to its parent and to the run.
+Edges are "started by", "sent a message to" and, in a workflow, "depends on". A rotation shows as the generation on the card, and the card opens into the timeline of its sessions. Cost and status roll up from each card to its parent and to the run. A card that started others says what it and every agent under it add up to: "9 agents in all $8.22 running" counts the card itself with the eight under it, in the number, in the cost and in the status, which is that of the most urgent of the nine. Where some of them wait for the person it says how many, "1 needs you" or "2 need you", and the card's own status says whether it is one of them. Where requests of unknown price are among them, the cost on that line is the least that it can be, "$54.49+", and its title says how many there are. A folded card says the same line, and the agents it hides are all of them but itself.
 
 The same graph has three renderings: an interactive graph in the browser, a tree in the terminal, and Mermaid text that a run can publish to its ticket.
 

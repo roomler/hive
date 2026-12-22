@@ -12,9 +12,9 @@ export const CARD_WIDTH = 264;
  * the page (B17's D29). */
 export const CARD_WIDTH_LEAST = 224;
 /** The height of an agent card, which a folded card and a card of another kind have too. It holds
- * every line that an agent card can have, the note, the strip and the line of what stands below
- * among them, inside the thicker border of the open card, which took 231.75 pixels in Chromium
- * (`tests/graph/ends/boxes.ends.ts`). */
+ * every line that an agent card can have, the note, the strip and the line of what its subtree
+ * adds up to among them, inside the thicker border of the open card, which took 231.75 pixels in
+ * Chromium (`tests/graph/ends/boxes.ends.ts`). */
 export const AGENT_HEIGHT = 234;
 /** The height of the run card, which takes the width of the drawing. It holds its six lines, the
  * state on a line of its own among them, inside the thicker border of the open card, which took

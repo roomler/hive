@@ -16,8 +16,9 @@
 // - **What folds at first:** where the run is live or holds more than forty agents, the subtree of
 //   every agent with children, not directly under the run, all of whose agents ended, and under no
 //   such agent. A card under a folded card is not drawn.
-// - **A subtree** says how many agents it holds below its card, their cost with the card's own, and
-//   the state of the most urgent of them: one that waits for the person, then one that runs.
+// - **A card with children** says how many agents it and its subtree are, itself among them, their
+//   cost, and the state of the most urgent of them: how many wait for the person, where any does,
+//   then `running` where one runs.
 // - **The strip** of an agent of more than one session says its last generation, how many
 //   sessions it had and how many of them began by a rotation: `g10 of 10, 9 rotations`.
 // - **Find** reads every agent card of the tree, those in a folded subtree too, in the order of the
@@ -76,9 +77,8 @@ export interface Expected {
   shown: Shown[];
 }
 
-/** The state of a subtree, most urgent first. */
+/** The state of a card and its subtree, most urgent first. */
 type Urgency = 2 | 1 | 0;
-const SUBTREE_WORDS = ["all ended", "running", "needs you"] as const;
 
 function plus(a: CostSum, b: CostSum): CostSum {
   return { money: a.money + b.money, unpriced: a.unpriced + b.unpriced };
@@ -86,6 +86,13 @@ function plus(a: CostSum, b: CostSum): CostSum {
 
 function count(n: number, one: string): string {
   return `${n} ${one}${n === 1 ? "" : "s"}`;
+}
+
+/** The cost of a card and its subtree as a reader hears it: a sum that holds requests of unknown
+ * cost is the least that it can be. */
+function atLeast(sum: CostSum): string {
+  const priced = money({ money: sum.money, unpriced: 0 });
+  return sum.unpriced === 0 ? priced : `at least ${priced}, ${count(sum.unpriced, "request")} unpriced`;
 }
 
 /** The cards that the graph draws of `run` on the server now. `folded` is the folds that the page
@@ -114,20 +121,22 @@ export async function graph(server: Pick<Server, "ask">, run: string, folded: Re
   walk(null, 1);
   const number = new Map(agents.map((agent, at) => [agent.agent.id as string, at + 1]));
 
-  // What each subtree adds up to, from its leaves up.
-  const below = new Map<string, { agents: number; cost: CostSum; urgency: Urgency }>();
+  // What each card and its subtree add up to, from the leaves up.
+  const inAll = new Map<string, { agents: number; cost: CostSum; urgency: Urgency; waits: number }>();
   for (const { agent } of [...order].reverse()) {
     const session = sessionOf(agent);
-    let sum = {
-      agents: 0,
-      cost: agent.cost,
-      urgency: (agent.agent.end != null ? 0 : session !== null && waitsForPerson(session) ? 2 : 1) as Urgency,
-    };
+    const urgency: Urgency = agent.agent.end != null ? 0 : session !== null && waitsForPerson(session) ? 2 : 1;
+    let sum = { agents: 1, cost: agent.cost, urgency, waits: urgency === 2 ? 1 : 0 };
     for (const child of children.get(agent.agent.id) ?? []) {
-      const theirs = below.get(child.agent.id)!;
-      sum = { agents: sum.agents + 1 + theirs.agents, cost: plus(sum.cost, theirs.cost), urgency: Math.max(sum.urgency, theirs.urgency) as Urgency };
+      const theirs = inAll.get(child.agent.id)!;
+      sum = {
+        agents: sum.agents + theirs.agents,
+        cost: plus(sum.cost, theirs.cost),
+        urgency: Math.max(sum.urgency, theirs.urgency) as Urgency,
+        waits: sum.waits + theirs.waits,
+      };
     }
-    below.set(agent.agent.id, sum);
+    inAll.set(agent.agent.id, sum);
   }
 
   const live = view.run.end == null;
@@ -135,7 +144,7 @@ export async function graph(server: Pick<Server, "ask">, run: string, folded: Re
   if (live || agents.length > UNFOLDED_MOST) {
     for (const { agent, depth } of order) {
       const id = agent.agent.id;
-      if (depth === 1 || (children.get(id) ?? []).length === 0 || below.get(id)!.urgency !== 0) continue;
+      if (depth === 1 || (children.get(id) ?? []).length === 0 || inAll.get(id)!.urgency !== 0) continue;
       // A folded card under a folded card is left out, since the one above hides it.
       let up = parentOf(agent);
       while (up !== null && !first.has(up)) up = parentOf(agents.find((one) => one.agent.id === up)!);
@@ -206,7 +215,7 @@ export async function graph(server: Pick<Server, "ask">, run: string, folded: Re
     const said = agentState(agent.agent.end?.outcome ?? null, session, now);
     const role = agent.agent.role ?? null;
     const hasChildren = (children.get(id) ?? []).length > 0;
-    const sum = below.get(id)!;
+    const sum = inAll.get(id)!;
     const name = `#${number.get(id)} ${agent.agent.name}`;
     const place = [
       own ? (placement?.harness ?? "") : "in-session",
@@ -245,7 +254,7 @@ export async function graph(server: Pick<Server, "ask">, run: string, folded: Re
         `waiting ${span(agent.time.waiting)}`,
         `${agent.requests} req`,
         money(agent.cost),
-        ...(hasChildren ? [`${count(sum.agents, "agent")} below`, money(sum.cost), SUBTREE_WORDS[sum.urgency]] : []),
+        ...(hasChildren ? [`${count(sum.agents, "agent")} in all`, atLeast(sum.cost), sum.urgency === 2 ? `${sum.waits} ${sum.waits === 1 ? "needs" : "need"} you` : sum.urgency === 1 ? "running" : "all ended"] : []),
       ],
       find: [
         name,

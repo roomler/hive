@@ -14,7 +14,7 @@ withDefaults(
 
 <template>
   <div class="named">
-    <button type="button" class="title" tabindex="-1" :aria-pressed="open" :title="title" @click="onOpen">{{ title }}</button>
+    <button type="button" class="opener" tabindex="-1" :aria-pressed="open" :title="title" @click="onOpen">{{ title }}</button>
     <component :is="body" v-if="body !== null && card !== null" :card="card" />
     <template v-else>
       <p v-for="(line, place) in lines" :key="place" :title="line">{{ line }}</p>
@@ -26,7 +26,7 @@ withDefaults(
 .named {
   padding: 0.5rem;
 }
-.title {
+.opener {
   max-inline-size: calc(100% - var(--fold-room, 0px));
   overflow: hidden;
   text-overflow: ellipsis;

@@ -25,7 +25,9 @@
 <text x="8" y="98">4h03m model 1h52m</text>
 <text x="8" y="114">tools 1h37m waiting 33m</text>
 <text x="8" y="130">120 req $12.70</text>
-<text x="8" y="146">39 agents below $54.49 running</text>
+<text x="8" y="146">40 agents in all $54.49 running</text>
+<rect x="204" y="4" width="56" height="16" rx="4" fill="#fff" stroke="#444"/>
+<text x="232" y="16" text-anchor="middle">Fold</text>
 </g>
 <g transform="translate(64,434)">
 <rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
@@ -48,7 +50,9 @@
 <text x="8" y="98">1h10m model 18m</text>
 <text x="8" y="114">tools 11m waiting 40m</text>
 <text x="8" y="130">25 req $2.32</text>
-<text x="8" y="146">5 agents below $5.02 all ended (folded)</text>
+<text x="8" y="146">6 agents in all $5.02 all ended</text>
+<rect x="204" y="4" width="56" height="16" rx="4" fill="#fff" stroke="#444"/>
+<text x="232" y="16" text-anchor="middle">Unfold</text>
 </g>
 <g transform="translate(64,684)">
 <rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
@@ -60,7 +64,9 @@
 <text x="8" y="98">3h33m model 1h42m</text>
 <text x="8" y="114">tools 1h17m waiting 33m</text>
 <text x="8" y="130">40 req $3.90</text>
-<text x="8" y="146">8 agents below $8.22 running</text>
+<text x="8" y="146">9 agents in all $8.22 running</text>
+<rect x="204" y="4" width="56" height="16" rx="4" fill="#fff" stroke="#444"/>
+<text x="232" y="16" text-anchor="middle">Fold</text>
 </g>
 <g transform="translate(88,934)">
 <rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
@@ -160,7 +166,9 @@
 <text x="8" y="98">3h28m model 1h48m</text>
 <text x="8" y="114">tools 1h21m waiting 18m</text>
 <text x="8" y="130">40 req $3.90</text>
-<text x="8" y="146">6 agents below $12.09 running</text>
+<text x="8" y="146">7 agents in all $12.09 running</text>
+<rect x="204" y="4" width="56" height="16" rx="4" fill="#fff" stroke="#444"/>
+<text x="232" y="16" text-anchor="middle">Fold</text>
 </g>
 <g transform="translate(88,1684)">
 <rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
@@ -168,21 +176,21 @@
 <text x="8" y="34">hive-fake sonnet-5.5</text>
 <text x="8" y="50">laptop</text>
 <text x="8" y="66">g10 ctx 6%</text>
-<text x="8" y="82">g10 of 10, 9 rotations</text>
+<rect x="8.0" y="75" width="7.5" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="15.5" y="75" width="7.5" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="23.0" y="75" width="13.9" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="36.9" y="75" width="7.5" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="44.4" y="75" width="7.5" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="51.9" y="75" width="7.5" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="59.4" y="75" width="13.9" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="73.3" y="75" width="7.5" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="80.8" y="75" width="7.5" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="88.3" y="75" width="23.3" height="6" fill="#468" stroke="#fff"/>
+<text x="256" y="82" text-anchor="end">g10 of 10, 9 rotations</text>
 <text x="8" y="98">running own session</text>
 <text x="8" y="114">3h13m model 1h21m</text>
 <text x="8" y="130">tools 1h04m waiting 47m</text>
 <text x="8" y="146">100 req $5.49</text>
-<rect x="8.0" y="220" width="17.9" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="25.9" y="220" width="17.9" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="43.9" y="220" width="33.3" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="77.2" y="220" width="17.9" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="95.1" y="220" width="17.9" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="113.0" y="220" width="17.9" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="131.0" y="220" width="33.3" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="164.3" y="220" width="17.9" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="182.2" y="220" width="17.9" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="200.1" y="220" width="55.9" height="6" fill="#468" stroke="#fff"/>
 </g>
 <g transform="translate(368,1684)">
 <rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
@@ -249,7 +257,9 @@
 <text x="8" y="98">3h23m model 1h42m</text>
 <text x="8" y="114">tools 1h17m waiting 23m</text>
 <text x="8" y="130">40 req $3.90</text>
-<text x="8" y="146">7 agents below $7.68 running</text>
+<text x="8" y="146">8 agents in all $7.68 running</text>
+<rect x="204" y="4" width="56" height="16" rx="4" fill="#fff" stroke="#444"/>
+<text x="232" y="16" text-anchor="middle">Fold</text>
 </g>
 <g transform="translate(88,2434)">
 <rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
@@ -338,7 +348,9 @@
 <text x="8" y="98">3h18m model 1h45m</text>
 <text x="8" y="114">tools 1h19m waiting 13m</text>
 <text x="8" y="130">40 req $3.90</text>
-<text x="8" y="146">6 agents below $7.14 running</text>
+<text x="8" y="146">7 agents in all $7.14 running</text>
+<rect x="204" y="4" width="56" height="16" rx="4" fill="#fff" stroke="#444"/>
+<text x="232" y="16" text-anchor="middle">Fold</text>
 </g>
 <g transform="translate(88,3184)">
 <rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>

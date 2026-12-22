@@ -37,10 +37,10 @@ function cardOf(name: string): AgentCardWords {
 test("an agent card says its lines, and its name is the button that opens it", async () => {
   const words = cardOf("finish");
   const html = await renderer.render(AGENT, { words, findings: "", open: true, onOpen: () => {} });
-  assert.match(html, new RegExp(`<button type="button" class="name" tabindex="-1" aria-pressed="true" title="${words.number} finish"[^>]*>${words.number} finish</button>`));
+  assert.match(html, new RegExp(`<button type="button" class="short opener" tabindex="-1" aria-pressed="true" title="${words.number} finish"[^>]*>${words.number} finish</button>`));
   const said = text(html);
   for (const word of [words.hosting, words.generation, words.state, words.duration, "model 1h14m", "tools 1h26m", "waiting <1m", words.requests, words.cost]) assert.ok(said.includes(word), word);
-  assert.doesNotMatch(html, /below/, "a leaf has no line below");
+  assert.doesNotMatch(html, /in all/, "a leaf adds up nothing");
 });
 
 test("a card says where its agent runs on two lines, and its hosting after its state", async () => {
@@ -54,12 +54,33 @@ test("a card says where its agent runs on two lines, and its hosting after its s
   assert.deepEqual((await lines({ hosting: "in-session", harness: "in-session", account: "", generation: "", context: null })).slice(0, 3), ["in-session claude-sonnet-5-5", "build-server-12", `${words.state} tasks ${words.tasks}`]);
 });
 
-test("a card with children says what is below it, and a word that may be cut keeps its whole in its title", async () => {
+test("a card with children says what it adds up to with them, and a word that may be cut keeps its whole in its title", async () => {
   const words = { ...cardOf("coordinator"), role: "a role of a length that no card holds whole" };
   const html = await renderer.render(AGENT, { words, findings: "", open: false, onOpen: () => {} });
-  assert.match(html, /<p class="below"[^>]*><span[^>]*>15 agents below<\/span>/);
+  assert.equal(linesOf(html).at(-1), `16 agents in all ${words.inAll!.cost} running`);
+  assert.ok(html.includes(`<p class="in-all" title="16 agents in all, ${words.inAll!.cost}, running"`), "the whole line is in its title");
+  assert.doesNotMatch(html, /class="unseen"/);
   assert.match(html, /<span class="word" title="a role of a length that no card holds whole"/);
   assert.match(html, /aria-pressed="false"/);
+});
+
+test("a sum with requests of unknown cost is said in full to a reader and in its title, and short on the card", async () => {
+  const words = cardOf("coordinator");
+  const atLeast = "at least $54.49, 3 requests unpriced";
+  const inAll = { ...words.inAll!, cost: "$54.49+", atLeast, whole: `16 agents in all, ${atLeast}, running` };
+  const html = await renderer.render(AGENT, { words: { ...words, inAll }, findings: "", open: false, onOpen: () => {} });
+  assert.match(html, /<span title="at least \$54\.49, 3 requests unpriced" aria-hidden="true"[^>]*>\$54\.49\+<\/span>/);
+  assert.match(html, /<span class="unseen"[^>]*>at least \$54\.49, 3 requests unpriced<\/span>/);
+  assert.ok(html.includes(`title="${inAll.whole}"`));
+});
+
+test("a line that may be too wide is drawn in parts, its figures apart from its words, with the whole in its title, and any other line as one text", async () => {
+  const words: AgentCardWords = { ...cardOf("finish"), requests: "626 req", cost: "$1234.56 +120 unpriced" };
+  const html = await renderer.render(AGENT, { words, findings: "", open: false, onOpen: () => {} });
+  assert.ok(linesOf(html).includes("626 req $1234.56 +120 unpriced"));
+  assert.match(html, /<span class="figure" title="\$1234\.56 \+120 unpriced"[^>]*>(<!--\[-->)?<span class="part"[^>]*>\$1234\.56 \+120<\/span><span class="gives part"[^>]*> unpriced<\/span>/);
+  assert.match(html, /<span[^>]*>model 1h14m<\/span>/);
+  assert.equal(html.match(/class="figure"/g)?.length, 2, "the two of that line alone");
 });
 
 test("a state that needs the person is said by its words and its weight, and a card sets no size of its box", async () => {
@@ -78,7 +99,7 @@ test("the run card says its run time beside its agent time, and what started it"
   assert.ok(said.startsWith(`ep-7 ${words.state}`), said);
   assert.ok(said.includes("12h25m 24h09m of agent time"), said);
   assert.ok(said.includes(`${words.requests} 16 agents`), said);
-  assert.match(html, /<button type="button" class="name" tabindex="-1" aria-pressed="false" title="ep-7"/);
+  assert.match(html, /<button type="button" class="opener" tabindex="-1" aria-pressed="false" title="ep-7"/);
   assert.doesNotMatch(html, /style=/);
 });
 

@@ -2,7 +2,9 @@
 // `snapshots/<log>.svg`, from the recorded answers of its last checkpoint (`./record.ts`), the
 // tree and the layout of the graph at 1440 px and a zoom of 1 with the folds of a first drawing,
 // the lines of each card as its component renders them, so that a picture breaks its lines where the
-// page does, and the strip of the generations of an agent of more than one session.
+// page does, the strip of the generations of an agent of more than one session, beside its words as
+// the page has it, and the button to fold of a card with children, in the corner where it stands on
+// the page, with the word that it says there. The picture says no word that the page does not.
 // A change of the layout or of the words of a card changes the picture, which the review sees as a
 // picture and as text. `--test-update-snapshots` writes them again. No picture is compared by
 // pixel: the SVG is text, written with `\n` on every system, and its boxes depend on no font. Its
@@ -21,7 +23,7 @@ import { all } from "../../src/shell/live/marks.ts";
 import { layout } from "../../src/tabs/graph/layout/layout.ts";
 import { loadRun } from "../../src/tabs/graph/load.ts";
 import { agentCardOf, runCardOf } from "../../src/tabs/graph/model/card.ts";
-import { stripOf, WHOLE } from "../../src/tabs/graph/model/strip.ts";
+import { type Strip, stripOf, WHOLE } from "../../src/tabs/graph/model/strip.ts";
 import { foldedAtFirst, shown, treeOf } from "../../src/tabs/graph/model/tree.ts";
 import { Renderer } from "../kit/render.ts";
 import { checkpoints, fixture, replay, SAMPLES } from "./record.ts";
@@ -37,6 +39,14 @@ const WIDTH = 1440;
  * line: a line of figures took 6.1 pixels for each at the size of the picture. */
 const PADDING = 8;
 const CHARACTER = 6.2;
+
+/** The room between the strip and its words, and the height of the strip, as `Strip.vue` has them. */
+const STRIP_GAP = 8;
+const STRIP_HEIGHT = 6;
+
+/** The button to fold, in the corner of its card, as `Canvas.vue` has it: its width, its height, and
+ * its distance from the top and the end of the card. */
+const FOLD = { width: 56, height: 16, inset: 4 };
 
 /** Whether the run asked for the pictures to be written again. */
 const UPDATE = process.execArgv.includes("--test-update-snapshots");
@@ -76,28 +86,44 @@ async function picture(log: string): Promise<string> {
   for (const box of drawing.boxes) {
     const view = agents.get(box.id);
     let words: string[];
-    let bar: string[] = [];
+    let strip: Strip | null = null;
+    let fold: string[] = [];
     if (view === undefined) {
       words = await lined("RunCard", { words: runCardOf(item.run, "UTC") });
     } else {
       const card = agentCardOf(item, view, tree.cards.get(box.id)!, names, loaded.at);
-      const strip = stripOf(item.sessions, view.agent.id, loaded.at);
+      strip = stripOf(item.sessions, view.agent.id, loaded.at);
+      words = await lined("AgentCard", { words: card, strip });
+      if (tree.cards.get(box.id)!.children.length > 0) {
+        const x = box.width - FOLD.inset - FOLD.width;
+        fold = [
+          `<rect x="${x}" y="${FOLD.inset}" width="${FOLD.width}" height="${FOLD.height}" rx="4" fill="#fff" stroke="#444"/>`,
+          `<text x="${x + FOLD.width / 2}" y="${FOLD.inset + 12}" text-anchor="middle">${folded.has(box.id) ? "Unfold" : "Fold"}</text>`,
+        ];
+      }
+    }
+    const said = words.map((word, at) => {
+      const room = box.width - 2 * PADDING - (at === 0 && fold.length > 0 ? FOLD.width : 0);
+      assert.ok(word.length * CHARACTER <= room, `the line '${word}' leaves its card in the picture of ${log}`);
+      const y = 18 + at * 16;
+      if (strip === null || word !== strip.said) return `<text x="${PADDING}" y="${y}">${escaped(word)}</text>`;
+      // The words stand at the end of the line, and the strip takes the room before them.
+      const across = room - STRIP_GAP - word.length * CHARACTER;
       let x = PADDING;
-      bar = (strip?.segments ?? []).map((segment) => {
-        const width = ((box.width - 2 * PADDING) * segment.share) / WHOLE;
-        const rect = `<rect x="${x.toFixed(1)}" y="${box.height - 14}" width="${width.toFixed(1)}" height="6" fill="${segment.live ? "#468" : "#aaa"}" stroke="#fff"/>`;
+      const bar = strip.segments.map((segment) => {
+        const width = (across * segment.share) / WHOLE;
+        const rect = `<rect x="${x.toFixed(1)}" y="${y - 7}" width="${width.toFixed(1)}" height="${STRIP_HEIGHT}" fill="${segment.live ? "#468" : "#aaa"}" stroke="#fff"/>`;
         x += width;
         return rect;
       });
-      words = await lined("AgentCard", { words: card, strip });
-      if (folded.has(box.id)) words[words.length - 1] += " (folded)";
-    }
-    for (const word of words) assert.ok(word.length * CHARACTER <= box.width - 2 * PADDING, `the line '${word}' leaves its card in the picture of ${log}`);
+      return [...bar, `<text x="${box.width - PADDING}" y="${y}" text-anchor="end">${escaped(word)}</text>`].join("\n");
+    });
+    if (strip !== null) assert.ok(words.includes(strip.said), `a card of ${log} says its strip`);
     lines.push(
       `<g transform="translate(${box.x},${box.y})">`,
       `<rect width="${box.width}" height="${box.height}" rx="4" fill="#f6f6f6" stroke="#444"/>`,
-      ...words.map((word, at) => `<text x="${PADDING}" y="${18 + at * 16}">${escaped(word)}</text>`),
-      ...bar,
+      ...said,
+      ...fold,
       `</g>`,
     );
   }

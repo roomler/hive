@@ -34,7 +34,7 @@ ep-7 after 10789
           - paragraph: 12h25m model 5h12m
           - paragraph: tools 5h12m waiting 2h00m
           - paragraph: 664 req $70.42
-          - paragraph: 15 agents below $228.99 running
+          - paragraph: 16 agents in all $228.99 running
         - button "Fold"
       - treeitem "#2 render-1, done" [level=3]:
         - article:
@@ -244,7 +244,7 @@ forty after 2481
           - paragraph: 4h03m model 1h52m
           - paragraph: tools 1h37m waiting 33m
           - paragraph: 120 req $12.70
-          - paragraph: 39 agents below $54.49 running
+          - paragraph: 40 agents in all $54.49 running
         - button "Fold"
       - treeitem "#2 survey, done" [level=3]:
         - article:
@@ -268,7 +268,7 @@ forty after 2481
           - paragraph: 1h10m model 18m
           - paragraph: tools 11m waiting 40m
           - paragraph: 25 req $2.32
-          - paragraph: 5 agents below $5.02 all ended
+          - paragraph: 6 agents in all $5.02 all ended
         - button "Unfold"
       - treeitem "#9 lead-tiles, running" [expanded] [level=3]:
         - article:
@@ -281,7 +281,7 @@ forty after 2481
           - paragraph: 3h33m model 1h42m
           - paragraph: tools 1h17m waiting 33m
           - paragraph: 40 req $3.90
-          - paragraph: 8 agents below $8.22 running
+          - paragraph: 9 agents in all $8.22 running
         - button "Fold"
       - treeitem "#10 tile-1, done" [level=4]:
         - article:
@@ -382,7 +382,7 @@ forty after 2481
           - paragraph: 3h28m model 1h48m
           - paragraph: tools 1h21m waiting 18m
           - paragraph: 40 req $3.90
-          - paragraph: 6 agents below $12.09 running
+          - paragraph: 7 agents in all $12.09 running
         - button "Fold"
       - treeitem "#19 glyphs, running" [level=4]:
         - article:
@@ -462,7 +462,7 @@ forty after 2481
           - paragraph: 3h23m model 1h42m
           - paragraph: tools 1h17m waiting 23m
           - paragraph: 40 req $3.90
-          - paragraph: 7 agents below $7.68 running
+          - paragraph: 8 agents in all $7.68 running
         - button "Fold"
       - treeitem "#26 road-1, running" [level=4]:
         - article:
@@ -552,7 +552,7 @@ forty after 2481
           - paragraph: 3h18m model 1h45m
           - paragraph: tools 1h19m waiting 13m
           - paragraph: 40 req $3.90
-          - paragraph: 6 agents below $7.14 running
+          - paragraph: 7 agents in all $7.14 running
         - button "Fold"
       - treeitem "#34 label-1, running" [level=4]:
         - article:

@@ -41,19 +41,19 @@ test("a card of another kind stands among its siblings by its time", () => {
   assert.deepEqual(tree.cards.get(agentId(0))!.children, [agentId(1), "gate:1", agentId(2), "wait:1"]);
   assert.equal(tree.cards.get("gate:1")!.number, null);
   assert.equal(tree.cards.get("gate:1")!.kind, "other");
-  assert.equal(tree.cards.get(agentId(0))!.subtree.agents, 2, "a card of another kind is no agent");
+  assert.equal(tree.cards.get(agentId(0))!.subtree.agents, 3, "a card of another kind is no agent");
 });
 
-test("a subtree counts its agents and adds its cost and its unpriced requests", () => {
+test("a subtree counts its agents with its card, and adds its cost and its unpriced requests", () => {
   const tree = treeOf(answerOf(fortyCards()), []);
   const lead = tree.cards.get(agentId(3))!;
   // The finished lead (cost 4, unpriced 0) with six workers of indexes 5 to 10 below it.
-  assert.equal(lead.subtree.agents, 6);
+  assert.equal(lead.subtree.agents, 7);
   const workers = [5, 6, 7, 8, 9, 10];
   assert.equal(lead.subtree.cost.money, 4 + workers.reduce((sum, index) => sum + index + 1, 0));
   assert.equal(lead.subtree.cost.unpriced, 0 + workers.reduce((sum, index) => sum + (index % 3), 0));
   const root = tree.cards.get(agentId(0))!;
-  assert.equal(root.subtree.agents, 39);
+  assert.equal(root.subtree.agents, 40, "the one card under the run counts every agent of the run");
 });
 
 test("a subtree takes the state of its most urgent agent", () => {
@@ -70,6 +70,7 @@ test("a subtree takes the state of its most urgent agent", () => {
   };
   const tree = treeOf(answerOf(shape), []);
   assert.equal(tree.cards.get(agentId(0))!.subtree.state, "needs");
+  assert.deepEqual([0, 1, 2, 3].map((index) => tree.cards.get(agentId(index))!.subtree.waits), [1, 1, 0, 0]);
   assert.equal(tree.cards.get(agentId(3))!.subtree.state, "running");
   assert.equal(tree.cards.get(agentId(5))!.subtree.state, "ended");
 });

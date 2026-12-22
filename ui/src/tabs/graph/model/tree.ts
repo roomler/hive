@@ -9,15 +9,17 @@
 //   of an agent is its place in the API's order, from 1, as the Cockpit numbers it (B17).
 // - **An agent whose parent is not in the answer** stands under the run, and its card says so.
 // - **The page makes no figure of its own.** From one answer it groups, counts the items of, and
-//   adds the figures of, and nothing else: a subtree shows how many agents it holds, the sum of
-//   their cost with the requests of unknown cost beside it, and the state of the most urgent of
-//   them. Time does not add up along the tree (`docs/concepts/run.md`, Durations), so no duration
-//   of a subtree is made. It reads no event.
+//   adds the figures of, and nothing else: a card with agents under it shows how many agents it and
+//   its subtree are, itself among them, the sum of their cost, marked where requests of unknown
+//   cost are among them, the state of the most urgent of them, and how many of them wait for the
+//   person. A card of another kind is no agent, so an agent with such cards alone under it shows no
+//   such line. Time does not add up along the tree (`docs/concepts/run.md`, Durations), so no
+//   duration of a subtree is made. It reads no event.
 // - **What folds.** When a run is first drawn, the subtree of an agent folds where every agent in
 //   it has ended, it has at least one child, and the run is live or holds more than
-//   `UNFOLDED_MOST` cards. The run card never folds, and neither does a card directly under it. A subtree that ends while the run is drawn
-//   stays as it is, so that no live update folds what the person reads; the person folds and
-//   opens any subtree by the button of its card.
+//   `UNFOLDED_MOST` cards. The run card never folds, and neither does a card directly under it. A
+//   subtree that ends while the run is drawn stays as it is, so that no live update folds what the
+//   person reads; the person folds and opens any subtree by the button of its card.
 
 import type { AgentView, CostSum, RunTree, RunView, SessionView } from "../../../api/generated.ts";
 import { waitsForPerson } from "../../../shell/words.ts";
@@ -30,13 +32,16 @@ export const UNFOLDED_MOST = 40;
  * in it runs, or every agent in it has ended. */
 export type SubtreeState = "needs" | "running" | "ended";
 
-/** What a subtree adds up to, from one answer. */
+/** What a card and its subtree add up to, from one answer: every figure counts the card itself. */
 export interface Subtree {
-  /** The agents under the card, itself left out. */
+  /** The card, where it is of an agent, and every agent under it. */
   agents: number;
   /** The cost of the card and of every agent under it. */
   cost: CostSum;
+  /** The state of the most urgent of them. */
   state: SubtreeState;
+  /** How many of them wait for the person. */
+  waits: number;
 }
 
 /** What the tree needs of a card of another kind (`OtherCard` of `../kinds.ts`). */
@@ -128,15 +133,15 @@ export function treeOf(tree: RunTree, others: readonly Placed[]): CardTree {
     const view = views.get(id);
     const children = view === undefined ? [] : childrenOf(id);
     const nodes = children.map((child) => build(child, id, depth + 1));
+    const state = view === undefined ? (otherOf.get(id)?.ended === false ? "running" : "ended") : stateOf(view, tree.sessions);
     const own: Subtree =
-      view === undefined
-        ? { agents: 0, cost: { money: 0, unpriced: 0 }, state: otherOf.get(id)?.ended === false ? "running" : "ended" }
-        : { agents: 0, cost: view.cost, state: stateOf(view, tree.sessions) };
+      view === undefined ? { agents: 0, cost: { money: 0, unpriced: 0 }, state, waits: 0 } : { agents: 1, cost: view.cost, state, waits: state === "needs" ? 1 : 0 };
     const subtree = nodes.reduce<Subtree>(
       (sum, node) => ({
-        agents: sum.agents + node.subtree.agents + (node.kind === "agent" ? 1 : 0),
+        agents: sum.agents + node.subtree.agents,
         cost: { money: sum.cost.money + node.subtree.cost.money, unpriced: sum.cost.unpriced + node.subtree.cost.unpriced },
         state: URGENCY[node.subtree.state] > URGENCY[sum.state] ? node.subtree.state : sum.state,
+        waits: sum.waits + node.subtree.waits,
       }),
       own,
     );
