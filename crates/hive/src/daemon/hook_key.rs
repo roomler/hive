@@ -66,7 +66,8 @@
 //! # A hook that the key admitted
 //!
 //! The hub answers it as a hook (`hub.rs`), with three differences. The daemon draws its stamp as
-//! the request comes, from its clock and its randomness, and a request that names a stamp or the
+//! the request came whole, from its clock and its randomness, before it waits for the hub
+//! (`listen.rs`, The serving), and a request that names a stamp or the
 //! process of its harness in a header is refused `400 bad_parameter`: a holder of the key does not
 //! choose the ids of its input, and the process of a harness comes from its start, which stays a
 //! command. An input that does not read as an object of JSON, one over the bound of a hook, and one
@@ -183,7 +184,11 @@ pub enum NotGiven {
 pub struct Keys {
     /// The home that holds the file, or `None` for a hub that keeps no file, as one of a test.
     home: Option<PathBuf>,
+    /// The key that stands, held for a moment to read or to replace it, never through a write of the
+    /// file, so that a judgement of a hook waits for no disk.
     held: Mutex<Option<Held>>,
+    /// Held through an ask, with its write of the file, so that one ask follows the other.
+    asking: Mutex<()>,
     /// The requests that brought the previous key after its grace.
     refused_previous: AtomicU64,
 }
@@ -210,6 +215,7 @@ impl Keys {
         let keys = Self {
             home: Some(home.to_path_buf()),
             held: Mutex::new(held),
+            asking: Mutex::default(),
             refused_previous: AtomicU64::new(0),
         };
         (keys, line)
@@ -240,8 +246,9 @@ impl Keys {
         port: u16,
         draw: impl FnOnce() -> Option<[u8; 32]>,
     ) -> Result<Option<Token>, NotGiven> {
-        let mut held = self.held();
-        let next = match (ask, held.as_ref()) {
+        let _asking = self.asking.lock().unwrap_or_else(PoisonError::into_inner);
+        let standing = self.held().clone();
+        let next = match (ask, standing.as_ref()) {
             (Ask::Give, Some(standing)) if standing.port == port => {
                 return Ok(Some(standing.key.clone()));
             }
@@ -254,7 +261,7 @@ impl Keys {
                 if let Some(home) = &self.home {
                     forget(home).map_err(NotGiven::File)?;
                 }
-                *held = None;
+                *self.held() = None;
                 return Ok(None);
             }
             (Ask::Give, None) | (Ask::Turn, None) => Held {
@@ -276,7 +283,7 @@ impl Keys {
             write_own_file(home, FILE, &text).map_err(NotGiven::File)?;
         }
         let key = next.key.clone();
-        *held = Some(next);
+        *self.held() = Some(next);
         Ok(Some(key))
     }
 
@@ -476,6 +483,31 @@ mod tests {
 
     fn bearing(token: &str) -> Vec<(&'static str, String)> {
         vec![("Authorization", format!("Bearer {token}"))]
+    }
+
+    /// A judgement of a hook waits for no ask under way, which may write the file of the key for as
+    /// long as the disk takes: while an ask turns the key, the key that stood is judged at once.
+    #[test]
+    fn a_judgement_waits_for_no_ask_under_way() {
+        let keys = Arc::new(Keys::none());
+        let key = (keys.give(Ask::Give, at(0), 7878, || Some([1; 32])))
+            .expect("the key is given")
+            .expect("a key stands");
+        let turned = keys.give(Ask::Turn, at(1), 7878, || {
+            let (judging, key) = (Arc::clone(&keys), key.as_str().to_owned());
+            let (tell, told) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tell.send(judged(&judging, &key, at(1), true));
+            });
+            let judged = told.recv_timeout(core::time::Duration::from_secs(30));
+            assert_eq!(
+                judged,
+                Ok(Judged::Key),
+                "judged while the ask is under way: {LOOK}"
+            );
+            Some([2; 32])
+        });
+        assert!(turned.is_ok_and(|turned| turned.is_some_and(|turned| turned != key)));
     }
 
     fn judged(keys: &Keys, token: &str, at: Timestamp, stands: bool) -> Judged {

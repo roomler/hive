@@ -102,6 +102,23 @@
 //! adds it in one place, through which every answer passes, a file of the web UI and the first
 //! answer of a stream as much as a refusal.
 //!
+//! A call may hold the lock of the hub for seconds, as one that reads the store while the disk takes
+//! a sync. A hook of the form `http` has no spool, and its harness gives it up after a second, so it
+//! does not wait for that lock at the door. The socket judges a `POST` to the path of a hook with a
+//! key of the hooks by a door of its own ([`DoorOfHooks`]), and a task of its own reads its body and
+//! serves it, whether or not its client still waits: once its last byte came it is taken, though the
+//! client closed right after it ([`Paced`] tells its end a turn later). As it came whole it takes its
+//! place behind the hooks of the key that came before it ([`Places`]), with the time of that moment.
+//! The hub stamps it with that time, however late it is free, so its events stand at it, and the time
+//! of an answer of the rules counts from it (`ruled.rs`): a hook that waited longer than its harness
+//! waits is taken and asked no rule. The hub takes such hooks in the order in which they came.
+//! At most [`HOOKS_WAIT_MOST`] of them wait at once, with inputs of at most [`HOOKS_WAIT_BYTES`] in
+//! all, and one beyond them is `503 busy`. The stop waits for those that wait, within its grace.
+//!
+//! Every other request waits for the hub at the door, and is dropped there where its client goes: a
+//! hook with the token of `api.json` comes from a shim, which spools it then, and nobody would learn
+//! that a command was done.
+//!
 //! A hook of Claude Code at a point that ends a turn or a session, `Stop`, `StopFailure`,
 //! `Interrupt` or `SessionEnd`, comes after the hooks of the spool of its session from before it
 //! (`spool.rs`, Before a hook that ends a turn or a session). So does a `SessionStart` that takes
@@ -346,7 +363,8 @@
 //! ([`Bounds`]): a head within [`Bounds::head`] of the start of the connection, or of the first
 //! byte that came after the last answer, and a body within [`Bounds::body`] of the moment its head
 //! passed the door, and a kept connection idles within [`Bounds::idle`] of a whole answer, up to
-//! the first byte of its next request. No deadline of a read runs while an answer is under way.
+//! the first byte of its next request. No deadline of a read runs while a head that came whole waits
+//! at the door, nor while an answer is under way: those waits are the daemon's.
 //! Each write that waits for its client to take bytes is ended once it waited [`Bounds::write`],
 //! which is the cut-off of the live stream (`CUT_OFF_MS`) and bounds the write of every answer
 //! alike. A connection whose deadline passed is closed unanswered, which a client takes as a
@@ -449,7 +467,7 @@ use hive_store::sqlite::local::Roots;
 use hive_store::sqlite::{OpenError, Opened, SqliteStore};
 use serde_json::value::RawValue;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{Notify, oneshot, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
 use super::defined::{Defined, Watching};
 use super::diagnostics::Diagnostics;
@@ -460,8 +478,8 @@ use super::home::{
 };
 use super::hook_key::{self, Keys};
 use super::hub::{
-    Given, HOOK_MOST, Hub, Kept as JobKept, Looking, NotWritten, Parts, Rebuild, Request, Served,
-    StopDoor, Telemetering, Waiting,
+    DoorOfHooks, Given, HOOK_MOST, Hub, Kept as JobKept, Looking, NotWritten, Parts, Rebuild,
+    Request, Served, StopDoor, Telemetering, Waiting,
 };
 use super::ids;
 use super::keep::QUEUE_OF_JOBS;
@@ -592,6 +610,8 @@ pub struct Started {
     /// The registry of the definition files, which the serving scans on the clock of the daemon,
     /// or `None` for a start given its world (`start_given`), which no scan changes.
     pub watching: Option<Watching>,
+    /// The places of the hooks of the key that wait for the hub while it serves.
+    places: Places,
 }
 
 /// How many times a start reads its `api.json` back where the system did not let it read the
@@ -970,6 +990,7 @@ fn start_from(
         diagnostics: said,
         token,
         watching,
+        places: Places::default(),
     })
 }
 
@@ -1227,17 +1248,19 @@ pub fn serve_within(
         diagnostics,
         token,
         watching,
+        places,
     } = started;
     // The record of the hooks taken, which the stop closes before it lets go of the lock, the end
     // of the live streams and the jobs in flight, which the stop sends without the lock of the hub,
     // and the door of the stop, which judges and answers a stop asked through it without that lock.
-    let (takes, ending, flight, door_of_the_stop, rules, clock) = {
+    let (takes, ending, flight, door_of_the_stop, door_of_the_hooks, rules, clock) = {
         let hub = hub.lock().unwrap_or_else(PoisonError::into_inner);
         (
             hub.takes(),
             hub.ending(),
             hub.flight(),
             hub.door_of_the_stop(),
+            hub.door_of_the_hooks(),
             hub.rules(),
             hub.clock(),
         )
@@ -1317,6 +1340,7 @@ pub fn serve_within(
                     diagnostics.clone(),
                 ));
             }
+            let waiting = places.clone();
             let (served, grace) = runtime.block_on(transport(
                 listener,
                 hub,
@@ -1325,10 +1349,20 @@ pub fn serve_within(
                 Stop {
                     asked,
                     door: Some(door_of_the_stop),
+                    hooks: Some(door_of_the_hooks),
+                    places,
                 },
                 (bounds, clock),
                 before,
             ));
+            // A hook of the key that came whole has no spool: those that wait for the hub are waited
+            // for, within what is left of the grace, though their clients went. A serving that no
+            // connection held ended as the stop began, and gives no grace: it begins here then.
+            let grace = runtime.block_on(async move {
+                let mut grace = grace.unwrap_or_else(|| Deadline::after(bounds.grace));
+                waiting.empty(&mut grace).await;
+                Some(grace)
+            });
             // A connection still under way after the grace is dropped, not waited for. The drain
             // ends after the hook that it hands over, and leaves the rest in the spool, within
             // what is left of the grace; a drain that waits for the lock of the hub then is not
@@ -2833,14 +2867,110 @@ pub fn stop(started: Started) -> io::Result<()> {
 
 /// The stop as the handler knows it (the module doc, The stop): what the handler tells once it
 /// answered a stop asked through the API, and the door of the stop, which judges and answers a stop
-/// with the token of `api.json` without the lock of the hub. A handler without that door asks the
-/// hub for every stop, as the handlers of some tests do.
+/// with the token of `api.json` without the lock of the hub, and what it asks of a hook without that
+/// lock. A handler without the door of the stop asks the hub for every stop, as the handlers of some
+/// tests do.
 #[derive(Default)]
 struct Stop {
     /// Told once a stop asked through the API was answered.
     asked: Arc<Notify>,
     /// The door of the stop ([`Hub::door_of_the_stop`]).
     door: Option<StopDoor>,
+    /// The door of the hooks of the key ([`Hub::door_of_the_hooks`]). A handler without it asks the
+    /// hub for every hook, as the handlers of some tests do.
+    hooks: Option<DoorOfHooks>,
+    /// The places of the hooks of the key that wait for the hub.
+    places: Places,
+}
+
+/// The most hooks of the key that wait for the hub at once, those whose client went among them: as
+/// many as the daemon serves connections ([`CONNECTIONS_MOST`]).
+pub const HOOKS_WAIT_MOST: usize = CONNECTIONS_MOST;
+
+/// The most bytes that the inputs of the hooks that wait for the hub hold together: 64 MiB.
+pub const HOOKS_WAIT_BYTES: usize = 64 << 20;
+
+/// The places of the hooks of the key that came whole and wait for the hub, in the order in which
+/// they came (the module doc, The serving).
+#[derive(Clone)]
+struct Places {
+    /// The places that are free, of [`HOOKS_WAIT_MOST`].
+    free: Arc<Semaphore>,
+    /// The bytes that are free, of [`HOOKS_WAIT_BYTES`].
+    bytes: Arc<Semaphore>,
+    /// Told once the hook that came last gave its place back. It is held as a hook takes its place,
+    /// so that the times are read in the order of the places.
+    last: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+    /// Held for reading by the task of each hook of the key, from its spawn until its job is with
+    /// the writer, and taken for writing by the stop, which so waits for them.
+    tasks: Arc<tokio::sync::RwLock<()>>,
+}
+
+impl Default for Places {
+    fn default() -> Self {
+        Self::of(HOOKS_WAIT_MOST, HOOKS_WAIT_BYTES)
+    }
+}
+
+impl Places {
+    /// The places of `most` hooks with inputs of `bytes` in all.
+    fn of(most: usize, bytes: usize) -> Self {
+        Self {
+            free: Arc::new(Semaphore::new(most)),
+            bytes: Arc::new(Semaphore::new(bytes)),
+            last: Arc::default(),
+            tasks: Arc::default(),
+        }
+    }
+
+    /// A place for a hook that came whole now, by `now`, with an input of `bytes`, behind every hook
+    /// that has one, or `None` where the places or their bytes are taken.
+    fn take(&self, bytes: usize, now: impl FnOnce() -> Timestamp) -> Option<Place> {
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        let free = Arc::clone(&self.free).try_acquire_owned().ok()?;
+        let bytes = Arc::clone(&self.bytes)
+            .try_acquire_many_owned(u32::try_from(bytes).ok()?)
+            .ok()?;
+        let (ends, ended) = oneshot::channel();
+        Some(Place {
+            came: now(),
+            before: last.replace(ended),
+            _held: (free, bytes, ends),
+        })
+    }
+
+    /// Waits until the task of every hook of the key ended, within `grace`.
+    async fn empty(&self, grace: &mut Deadline) {
+        tokio::select! {
+            biased;
+            _ = self.tasks.write() => (),
+            () = grace => (),
+        }
+    }
+}
+
+/// The place of a hook that waits for the hub, which it holds until its job is with the writer.
+struct Place {
+    /// When the hook came whole.
+    came: Timestamp,
+    /// Told once the hook before it gave its place back, where one came before it.
+    before: Option<oneshot::Receiver<()>>,
+    /// The place and its bytes, and what tells the hook behind it, which the drop gives back.
+    _held: (
+        OwnedSemaphorePermit,
+        OwnedSemaphorePermit,
+        oneshot::Sender<()>,
+    ),
+}
+
+impl Place {
+    /// Waits until every hook that came before this one gave its place back.
+    async fn comes(&mut self) {
+        if let Some(before) = self.before.take() {
+            // The one before it sends nothing: its end is that it let go.
+            let _ = before.await;
+        }
+    }
 }
 
 /// The serving: every request to the one handler, until `stopped` ends and what is under way is
@@ -3494,6 +3624,8 @@ where
         .get::<ConnectInfo<Pace>>()
         .map_or_else(Pace::default, |ConnectInfo(pace)| pace.clone());
     let accepted = connection(&request);
+    // The head came whole, so its deadline ends here, before the door waits for the hub.
+    pace.begin(Phase::Door);
     let (head, body) = request.into_parts();
     let owned = Arc::new(Owned {
         method: head.method.as_str().to_owned(),
@@ -3529,6 +3661,20 @@ where
                 body: &[],
             })
         });
+    // A hook with a key of the hooks passes a door of its own and is served by a task of its own (the
+    // module doc, The serving). Nothing was awaited before it, so the task stands before the end of
+    // the client can end this request.
+    let by_key = stop.hooks.as_ref().filter(|door| {
+        door.admits(&Asked {
+            method: &owned.method,
+            path: &owned.path,
+            headers: &owned.headers(),
+        })
+    });
+    if let Some(door) = by_key {
+        let parts = (head.headers, body);
+        return hook_of_the_key(hub, (door, &stop.places), pace, (owned, ruled), parts).await;
+    }
     let asked = Arc::clone(&owned);
     let door = on_the_hub(hub, move |hub| {
         let headers = asked.headers();
@@ -3694,6 +3840,81 @@ where
     answered
 }
 
+/// The answer to a hook that passed the door of the hooks of the key (the module doc, The serving).
+/// Its body is read, its place taken and its job handed over by a task of its own, which this awaits:
+/// a client that goes ends this and not the task. A body that does not come whole ends it with
+/// nothing taken.
+async fn hook_of_the_key<S>(
+    hub: &Arc<Mutex<Hub<S>>>,
+    (door, places): (&DoorOfHooks, &Places),
+    pace: Pace,
+    (owned, ruled): (Arc<Owned>, Ruling),
+    (headers, body): (HeaderMap, Body),
+) -> Response
+where
+    S: OwnReader + Send + 'static,
+    S::Reader: Reader + Send + Sync + 'static,
+{
+    pace.begin(Phase::Body);
+    let most = ruled.most;
+    let (hub, door, places, pacing) = (Arc::clone(hub), door.clone(), places.clone(), pace.clone());
+    let under_way = Arc::clone(&places.tasks).try_read_owned();
+    let task = tokio::runtime::Handle::current().spawn(async move {
+        let _under_way = under_way;
+        let body = whole_body(&headers, body, HOOK_MOST).await;
+        let answering = pacing.begin(Phase::Answer);
+        let Some(body) = body else {
+            return (answering, None);
+        };
+        let Some(mut place) = places.take(body.len(), || door.now()) else {
+            let busy = Served::Whole(server::refuse(ErrorCode::Busy));
+            return (answering, Some(Handed::Served(Box::new(busy))));
+        };
+        place.comes().await;
+        let since = Since {
+            at: place.came,
+            most,
+        };
+        (
+            answering,
+            served(hub, owned, body, None, (ruled, since)).await,
+        )
+    });
+    let Ok((answering, handed)) = task.await else {
+        return response(server::refuse(ErrorCode::Internal), true);
+    };
+    let answer = match handed {
+        Some(Handed::Answering(task)) => task.await.ok().flatten(),
+        Some(Handed::Served(served)) => match *served {
+            Served::Whole(answer) => Some(answer),
+            _ => None,
+        },
+        None => None,
+    };
+    // The hub judges the key again, and a refusal closes the connection, as one at the door does.
+    let answered = match answer {
+        Some(answer) => {
+            let closes = answer.status == 401;
+            response(answer, closes)
+        }
+        None => response(server::refuse(ErrorCode::Internal), true),
+    };
+    pace.idle_after(answering);
+    answered
+}
+
+/// The body of a hook as [`read_body`] reads it, or `None` where its length was named and it did not
+/// come whole: its client went, or its deadline passed.
+async fn whole_body(headers: &HeaderMap, body: Body, most: usize) -> Option<Vec<u8>> {
+    let read = read_body(headers, body, most).await;
+    let named = headers
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
+    // A body of a length within the bound that reads as one past it broke off.
+    let broke = named.is_some_and(|length| length <= most as u64) && read.len() > most;
+    (!broke).then_some(read)
+}
+
 /// The answer that sends a file of the web UI from the binary, without a copy of its bytes.
 /// [`answer`] adds the proof.
 fn from_binary(asset: &'static ui::Asset) -> Response {
@@ -3824,7 +4045,7 @@ impl Connections {
 /// since when in the order of going idle, and whether it was closed to make room.
 #[derive(Default, Debug)]
 struct Slot {
-    /// The count of the phases begun on it, times four, and the phase ([`Pace`]).
+    /// The count of the phases begun on it, times eight, and the phase ([`Pace`]).
     pace: AtomicU64,
     /// The order in which it went idle, or 0 while it is not idle.
     idle: AtomicU64,
@@ -3903,6 +4124,9 @@ impl Slot {
 enum Phase {
     /// The head of a request, within [`Bounds::head`].
     Head,
+    /// The door, which judges a head that came whole and may wait for the lock of the hub, under no
+    /// deadline: the client has sent what it was to send, and the wait is the daemon's.
+    Door,
     /// The body of a request whose head passed the door, within [`Bounds::body`].
     Body,
     /// The answer, under no deadline but that of each write ([`Bounds::write`]), up to the first
@@ -3914,7 +4138,7 @@ enum Phase {
 }
 
 /// The phase of one connection, which the handler of its requests begins and its reader follows:
-/// the count of the phases begun on it, times four, and the phase. A deadline runs anew from each
+/// the count of the phases begun on it, times eight, and the phase. A deadline runs anew from each
 /// beginning, of the phase that was among them. It is kept in the slot of the connection.
 #[derive(Clone, Default, Debug)]
 struct Pace(Arc<Slot>);
@@ -3926,8 +4150,9 @@ fn next_pace(was: u64, phase: Phase) -> u64 {
         Phase::Body => 1,
         Phase::Answer => 2,
         Phase::Idle => 3,
+        Phase::Door => 4,
     };
-    ((was >> 2).wrapping_add(1) << 2) | code
+    ((was >> 3).wrapping_add(1) << 3) | code
 }
 
 impl Pace {
@@ -4035,11 +4260,12 @@ pub fn connection(request: &axum::extract::Request) -> Option<Accepted> {
 
 /// The phase of a value of [`Pace::now`].
 fn phase(now: u64) -> Phase {
-    match now & 3 {
+    match now & 7 {
         0 => Phase::Head,
         1 => Phase::Body,
         2 => Phase::Answer,
-        _ => Phase::Idle,
+        3 => Phase::Idle,
+        _ => Phase::Door,
     }
 }
 
@@ -4070,6 +4296,8 @@ struct Paced {
     passed: bool,
     /// The close in stages, once it began: the bytes that it dropped, and its deadline.
     closing: Option<(usize, Deadline)>,
+    /// The end of what the client sends, or the error of its read, which is told at the next read.
+    ended: Option<io::Result<()>>,
 }
 
 impl Paced {
@@ -4092,6 +4320,7 @@ impl Paced {
             writing: None,
             passed: false,
             closing: None,
+            ended: None,
         }
     }
 
@@ -4106,7 +4335,7 @@ impl Paced {
             self.deadline = match phase(now) {
                 Phase::Head => Some(Deadline::after(self.bounds.head)),
                 Phase::Body => Some(Deadline::after(self.bounds.body)),
-                Phase::Answer => None,
+                Phase::Door | Phase::Answer => None,
                 Phase::Idle => Some(Deadline::after(self.bounds.idle)),
             };
             let since = if idle { self.connections.next() } else { 0 };
@@ -4215,16 +4444,30 @@ impl AsyncRead for Paced {
         if paced.overdue(cx) {
             return Poll::Ready(Err(overdue()));
         }
+        if let Some(ended) = paced.ended.take() {
+            return Poll::Ready(ended);
+        }
         let before = buf.filled().len();
         let read = Pin::new(&mut paced.stream).poll_read(cx, buf);
-        if buf.filled().len() > before
-            && matches!(phase(paced.pace.now()), Phase::Answer | Phase::Idle)
-        {
-            // The first byte after an answer begins the head of the next request.
-            paced.pace.begin(Phase::Head);
-            paced.overdue(cx);
+        // The transport reads on after the last byte of a request before it calls the handler, and
+        // drops the request where it finds the end of the client. So that end is told a turn later,
+        // when the handler was polled once and the task of a hook of the key stands.
+        if let Poll::Ready(ended) = read {
+            if ended.is_err() || (buf.filled().len() == before && buf.remaining() > 0) {
+                paced.ended = Some(ended);
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if buf.filled().len() > before
+                && matches!(phase(paced.pace.now()), Phase::Answer | Phase::Idle)
+            {
+                // The first byte after an answer begins the head of the next request.
+                paced.pace.begin(Phase::Head);
+                paced.overdue(cx);
+            }
+            return Poll::Ready(ended);
         }
-        read
+        Poll::Pending
     }
 }
 
@@ -4459,6 +4702,17 @@ mod tests {
     /// A daemon started as [`started_saying`] starts one, with randomness of the seed `seed`.
     fn started_by(home: &TestHome, diagnostics: Diagnostics, seed: u64) -> Started {
         let at = Timestamp::from_unix_millis(1_893_456_000_000).expect("a time");
+        started_at(home, diagnostics, seed, Arc::new(SimulatedClock::new(at)))
+    }
+
+    /// A daemon started as [`started_by`] starts one, on the clock `clock`.
+    fn started_at(
+        home: &TestHome,
+        diagnostics: Diagnostics,
+        seed: u64,
+        clock: Arc<SimulatedClock>,
+    ) -> Started {
+        let at = clock.now();
         kept::keep_a_port_of_the_system(home.folder(), at).expect("a port is kept");
         start(
             &Config {
@@ -4467,7 +4721,7 @@ mod tests {
                 detached: false,
                 dev: None,
             },
-            Arc::new(SimulatedClock::new(at)),
+            clock,
             Arc::new(SeededEntropy::new(seed)),
             diagnostics,
         )
@@ -6146,6 +6400,7 @@ mod tests {
             diagnostics: Diagnostics::new().0,
             token,
             watching: None,
+            places: Places::default(),
         }
     }
 
@@ -10279,6 +10534,589 @@ mod tests {
             "a head that never ends is held past its deadline of {SHORT:?}, or answered: the daemon closes its connection unanswered at the deadline of the head (the module doc, The serving): {rest:?}"
         );
         stop_serving(stop, &served);
+    }
+
+    /// Writes a whole request of `method` on `path` with `body`, `bearer` and the header lines
+    /// `more`, on a connection of its own.
+    fn asking_with(
+        port: u16,
+        bearer: &Token,
+        (method, path, body): (&str, &str, &str),
+        more: &str,
+    ) -> TcpStream {
+        let mut stream = connected(port);
+        stream
+            .write_all(
+                format!(
+                    "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{more}Connection: close\r\n\r\n{body}",
+                    bearer.as_str(),
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap_or_else(|why| panic!("the request is not written: {why}"));
+        stream
+    }
+
+    /// The key of the hooks of the daemon `started`, which it gives here.
+    fn key_of_the_hooks(started: &Started) -> Token {
+        let (status, body) = asked(started, "POST", "/daemon/hook-key", b"{}");
+        assert_eq!(status, 200, "the key of the hooks is given");
+        let given: serde_json::Value = serde_json::from_slice(&body).expect("the answer reads");
+        serde_json::from_value(given["key"].clone()).expect("a key")
+    }
+
+    /// The places of `stop` that are taken, of `most`.
+    fn waiting(places: &Places, most: usize) -> usize {
+        most - places.free.available_permits()
+    }
+
+    /// The deadlines of a head and of a body bound the client. A request that came whole and waits
+    /// for the lock of the hub, which a call holds, is answered once the hub is free, however long
+    /// that took: a read and a hook with the token, which wait at the door, and a hook with the key,
+    /// which passed it.
+    #[test]
+    fn a_request_that_came_whole_waits_for_the_hub_past_the_deadline_of_a_head() {
+        let home = TestHome::new("door-held").expect("a home of the test");
+        let started = started(&home);
+        let hub = Arc::clone(&started.hub);
+        let (port, token, key) = (
+            started.port,
+            started.token.clone(),
+            key_of_the_hooks(&started),
+        );
+        let (stop, served) = serving_within(
+            started,
+            Bounds {
+                head: SHORT,
+                body: SHORT,
+                ..Bounds::DAEMON
+            },
+        );
+        taken(&home);
+        let hook = session_start("held");
+        for (bearer, asked) in [
+            (&token, ("GET", "/v1/installation", "")),
+            (&token, ("POST", "/hooks/claude-code", hook.as_str())),
+            (&key, ("POST", "/hooks/claude-code", hook.as_str())),
+        ] {
+            let held = hub.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut stream = asking_with(port, bearer, asked, "");
+            // The deadline of the head passes twice over while the hub is held.
+            stream.set_read_timeout(Some(SHORT * 3)).expect("a timeout");
+            let early = stream.read(&mut [0_u8; 1]);
+            assert!(
+                early.is_err(),
+                "the connection of {} {}, which came whole, is closed or answered while a call holds the lock of the hub, past the deadline of a head of {SHORT:?}: that deadline bounds the client and not the daemon (the module doc, The serving): {early:?}",
+                asked.0,
+                asked.1
+            );
+            drop(held);
+            stream.set_read_timeout(Some(WAIT)).expect("a timeout");
+            let rest = rest_of(&stream);
+            assert!(
+                matches!(&rest, Ok(rest) if rest.starts_with(b"HTTP/1.1 200")),
+                "{} {}, which waited for the lock of the hub, is not answered once the hub is free: {rest:?}",
+                asked.0,
+                asked.1
+            );
+        }
+        stop_serving(stop, &served);
+    }
+
+    /// A request to the handler, with no socket: `POST` of `body` to `path` with `token`.
+    fn posted(port: u16, token: &Token, path: &str, body: String) -> axum::extract::Request {
+        axum::http::Request::post(path)
+            .header("Host", format!("127.0.0.1:{port}"))
+            .header("Authorization", format!("Bearer {}", token.as_str()))
+            .header("Content-Type", "application/json")
+            .body(axum::body::Body::from(body))
+            .expect("a request")
+    }
+
+    /// What `call` gives within `most`, or `None` where it still runs then.
+    async fn ended_within<T>(most: Duration, call: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            gave = call => Some(gave),
+            () = Deadline::after(most) => None,
+        }
+    }
+
+    /// What the handler knows of the hooks of `hub`, with `places` places.
+    fn with_places(hub: &Arc<Mutex<Hub<SqliteStore>>>, places: usize) -> Stop {
+        let hooks = hub
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .door_of_the_hooks();
+        Stop {
+            hooks: Some(hooks),
+            places: Places::of(places, HOOKS_WAIT_BYTES),
+            ..Stop::default()
+        }
+    }
+
+    /// A request whose client went while a call held the lock of the hub. A hook with the key is taken
+    /// once the hub is free: it is of the form `http`, which has no spool. A hook with the token of
+    /// `api.json` is not, since its shim spooled it, nor is a command, since nobody would learn that
+    /// it was done. The end of a client drops its request, as the test does.
+    #[test]
+    fn of_the_requests_whose_client_went_only_a_hook_with_the_key_is_taken() {
+        let home = TestHome::new("door-gone").expect("a home of the test");
+        let started = started(&home);
+        let (hub, port, token) = (
+            Arc::clone(&started.hub),
+            started.port,
+            started.token.clone(),
+        );
+        let key = key_of_the_hooks(&started);
+        let known = with_places(&hub, 1);
+        let places = known.places.clone();
+        let proof = ProofKey::from_bytes([1; 32]);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a runtime of the test");
+        let reached = || hub.lock().unwrap_or_else(PoisonError::into_inner).reached();
+        let turn = r#"{"turn":true}"#.to_owned();
+        for (bearer, path, body, of_the_key) in [
+            (&token, "/daemon/hook-key", turn, false),
+            (&token, "/hooks/claude-code", session_start("token"), false),
+            (&key, "/hooks/claude-code", session_start("key"), true),
+        ] {
+            let before = reached();
+            let held = hub.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut request = Box::pin(answer(
+                &hub,
+                &proof,
+                &known,
+                &None,
+                ruling(),
+                posted(port, bearer, path, body),
+            ));
+            // The request is polled until it waits for the hub: at the door after the first poll, and
+            // a hook of the key once it has the place.
+            let waits = runtime.block_on(async {
+                for _ in 0..WAIT.as_millis() / TICK.as_millis() {
+                    if ended_within(TICK, &mut request).await.is_some() {
+                        return false;
+                    }
+                    if !of_the_key || waiting(&places, 1) == 1 {
+                        return true;
+                    }
+                }
+                false
+            });
+            assert!(
+                waits,
+                "{path} waits for the lock of the hub, which the test holds"
+            );
+            drop(request);
+            assert_eq!(
+                waiting(&places, 1),
+                usize::from(of_the_key),
+                "a hook of the key holds its place while it waits for the hub, though its client went"
+            );
+            drop(held);
+            if of_the_key {
+                assert!(
+                    comes(|| reached() != before),
+                    "a hook of the key that came whole is not taken within {WAIT:?} where its client went while a call held the lock of the hub (the module doc, The serving)"
+                );
+                assert!(
+                    comes(|| waiting(&places, 1) == 0),
+                    "the hook gives its place back once its job is with the writer"
+                );
+                continue;
+            }
+            // A request after it is answered once the hub is free, and the one before it left nothing.
+            let next = runtime.block_on(answer(
+                &hub,
+                &proof,
+                &known,
+                &None,
+                ruling(),
+                posted(port, &key, "/hooks/claude-code", "{}".to_owned()),
+            ));
+            assert_eq!(next.status(), 200, "a hook of the key, which holds nothing");
+            assert_eq!(
+                reached(),
+                before,
+                "{path} is not done: its client went at the door"
+            );
+            let keys = hub
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .admits_by_key(
+                    "POST",
+                    "/hooks/claude-code",
+                    &[("Authorization", &format!("Bearer {}", key.as_str()))],
+                )
+                .is_some();
+            assert!(
+                keys,
+                "the key that stood stands: the ask to turn it is not done"
+            );
+        }
+        drop(runtime);
+        stop(started).expect("the daemon of the test stops");
+    }
+
+    /// The hooks of the key that wait for the hub have places, and one that finds none free is busy at
+    /// once, while a call holds the lock of the hub. The door judges its key first.
+    #[test]
+    fn a_hook_of_the_key_that_finds_no_place_is_busy_and_one_with_a_wrong_key_is_refused() {
+        let home = TestHome::new("door-full").expect("a home of the test");
+        let started = started(&home);
+        let (hub, port) = (Arc::clone(&started.hub), started.port);
+        let key = key_of_the_hooks(&started);
+        let known = with_places(&hub, 0);
+        let proof = ProofKey::from_bytes([1; 32]);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime of the test");
+        let status = |token: &Token| {
+            let request = posted(port, token, "/hooks/claude-code", session_start("full"));
+            let answered = answer(&hub, &proof, &known, &None, ruling(), request);
+            runtime
+                .block_on(ended_within(WAIT, answered))
+                .map(|answered| answered.status().as_u16())
+        };
+        let held = hub.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(
+            status(&key),
+            Some(503),
+            "a hook that finds no place is busy at once, and does not wait for the hub"
+        );
+        drop(held);
+        assert_eq!(
+            status(&Token::from_bytes([7; 32])),
+            Some(401),
+            "a hook with a wrong key is refused, and not busy"
+        );
+        stop(started).expect("the daemon of the test stops");
+    }
+
+    /// The inputs of the hooks that wait are bounded in all, and each place and its bytes are free
+    /// again once the hook let go.
+    #[test]
+    fn the_places_bound_the_bytes_of_the_hooks_that_wait() {
+        let places = Places::of(3, 10);
+        let now = || Timestamp::from_unix_millis(1_893_456_000_000).expect("a time");
+        let first = places.take(6, now).expect("6 bytes of 10");
+        assert!(places.take(5, now).is_none(), "4 bytes are free, and not 5");
+        assert_eq!(waiting(&places, 3), 1, "a hook that is busy holds no place");
+        let second = places.take(4, now).expect("4 bytes of 4");
+        drop(first);
+        let third = places.take(6, now).expect("the 6 bytes of the first");
+        drop((second, third));
+        assert_eq!(waiting(&places, 3), 0);
+        assert_eq!(places.bytes.available_permits(), 10);
+    }
+
+    /// A daemon of a test that serves on the simulated clock that it is given with, at the time
+    /// `FIRED`, whose key of the hooks is given.
+    struct OverHttp {
+        home: TestHome,
+        clock: Arc<SimulatedClock>,
+        hub: Arc<Mutex<Hub<SqliteStore>>>,
+        port: u16,
+        token: Token,
+        key: Token,
+        places: Places,
+        stop: oneshot::Sender<()>,
+        served: mpsc::Receiver<io::Result<()>>,
+    }
+
+    /// The time at which the clock of [`OverHttp`] stands first.
+    const FIRED: i64 = 1_893_456_000_000;
+
+    impl OverHttp {
+        fn started(word: &str) -> Self {
+            let home = TestHome::new(word).expect("a home of the test");
+            let at = Timestamp::from_unix_millis(FIRED).expect("a time");
+            let clock = Arc::new(SimulatedClock::new(at));
+            let started = started_at(&home, Diagnostics::new().0, 7, Arc::clone(&clock));
+            let places = started.places.clone();
+            let (hub, port, token) = (
+                Arc::clone(&started.hub),
+                started.port,
+                started.token.clone(),
+            );
+            let key = key_of_the_hooks(&started);
+            let (stop, served) = serving(started);
+            taken(&home);
+            Self {
+                home,
+                clock,
+                hub,
+                port,
+                token,
+                key,
+                places,
+                stop,
+                served,
+            }
+        }
+
+        /// Posts `body` with `bearer` and the header lines `more`, and reads nothing.
+        fn hook(&self, bearer: &Token, body: &str, more: &str) -> TcpStream {
+            asking_with(
+                self.port,
+                bearer,
+                ("POST", "/hooks/claude-code", body),
+                more,
+            )
+        }
+
+        /// The events of the log, each with its kind, its time in milliseconds after [`FIRED`] and
+        /// its data.
+        fn log(&self) -> Vec<(String, i64, serde_json::Value)> {
+            let page = Client::find(self.home.folder())
+                .and_then(|client| client.ask("GET", "/v1/events?limit=1000", b"", WAIT))
+                .expect("the log is read");
+            let page: serde_json::Value = serde_json::from_slice(&page.body).expect("a page");
+            (page["items"].as_array().expect("items").iter())
+                .map(|item| {
+                    let event = &item["event"];
+                    let at: Timestamp =
+                        serde_json::from_value(event["at"].clone()).expect("a time");
+                    let kind = event["kind"].as_str().expect("a kind").to_owned();
+                    (kind, at.unix_millis() - FIRED, event["data"].clone())
+                })
+                .collect()
+        }
+    }
+
+    /// The hooks of the form `http` that come while a call holds the hub for 14 s, over the socket of
+    /// the daemon with the key, each of whose clients gives up after a second: every one is taken once
+    /// the hub is free, in the order in which they came and at the time at which each came, and not at
+    /// the time at which the hub was free.
+    #[test]
+    fn hooks_with_the_key_that_wait_for_the_hub_are_taken_in_their_order_at_their_time() {
+        const HOOKS: i64 = 10;
+        let over = OverHttp::started("http-waits");
+        let first = over.hook(&over.token, &session_start("s"), "");
+        rest_of(&first).expect("the start of the session is answered");
+        let places = over.places.clone();
+        let held = over.hub.lock().unwrap_or_else(PoisonError::into_inner);
+        for n in 0..HOOKS {
+            let body = format!(
+                r#"{{"hook_event_name":"SubagentStart","session_id":"s","agent_id":"w{n}","agent_type":"t{n}"}}"#
+            );
+            let hook = over.hook(&over.key, &body, "");
+            let waits = usize::try_from(n).unwrap_or_default() + 1;
+            assert!(
+                comes(|| waiting(&places, HOOKS_WAIT_MOST) == waits),
+                "the hook {n} waits for the hub"
+            );
+            drop(hook);
+            over.clock
+                .advance(hive_core::time::Duration::from_millis(1_400).expect("a time"));
+        }
+        drop(held);
+        assert!(
+            comes(|| waiting(&places, HOOKS_WAIT_MOST) == 0),
+            "every hook is taken"
+        );
+        let workers = || -> Vec<(String, i64)> {
+            (over.log().into_iter())
+                .filter(|(kind, _, data)| kind == "agent.started" && data["name"] != "claude-code")
+                .filter_map(|(_, at, data)| Some((data["name"].as_str()?.to_owned(), at)))
+                .filter(|(name, _)| name.starts_with('t'))
+                .collect()
+        };
+        assert!(
+            comes(|| workers().len() == 10),
+            "ten workers start: {:?}",
+            over.log()
+        );
+        let expected: Vec<(String, i64)> =
+            (0..HOOKS).map(|n| (format!("t{n}"), n * 1_400)).collect();
+        assert_eq!(
+            workers(),
+            expected,
+            "in their order, each at the time at which it came"
+        );
+        stop_serving(over.stop, &over.served);
+    }
+
+    /// The two hooks of one firing (`twins.rs`), one of the form `http` that waits while a call holds
+    /// the hub for 14 s, and one of a shim, whose input comes from the spool afterwards under its own
+    /// stamp: the input is taken once, since the first is stamped as it came.
+    #[test]
+    fn the_twin_of_a_hook_with_the_key_that_waited_for_the_hub_is_taken_once() {
+        let over = OverHttp::started("http-twin");
+        let first = over.hook(&over.token, &session_start("s"), "");
+        rest_of(&first).expect("the start of the session is answered");
+        let body = r#"{"session_id":"s","prompt_id":"p1","cwd":"/work/shop","hook_event_name":"PostToolUse","tool_name":"TaskCreate","tool_use_id":"t1","tool_input":{},"tool_response":{"task":{"id":"t1"}},"duration_ms":5}"#;
+        let held = over.hub.lock().unwrap_or_else(PoisonError::into_inner);
+        let by_key = over.hook(&over.key, body, "");
+        let places = over.places.clone();
+        assert!(
+            comes(|| waiting(&places, HOOKS_WAIT_MOST) == 1),
+            "the hook waits for the hub"
+        );
+        drop(by_key);
+        over.clock
+            .advance(hive_core::time::Duration::from_millis(14_000).expect("a time"));
+        drop(held);
+        let created = || {
+            (over.log().iter())
+                .filter(|(kind, ..)| kind == "task.created")
+                .count()
+        };
+        assert!(
+            comes(|| created() == 1),
+            "the hook with the key is taken: {:?}",
+            over.log()
+        );
+        let stamp = format!("{STAMP}: {FIRED}.{}\r\n", "11".repeat(16));
+        let shim = over.hook(&over.token, body, &stamp);
+        let answer = rest_of(&shim).expect("the hook of the shim is answered");
+        assert!(
+            answer.starts_with(b"HTTP/1.1 200"),
+            "{}",
+            String::from_utf8_lossy(&answer)
+        );
+        assert_eq!(
+            created(),
+            1,
+            "the input of the two hooks is taken once: {:?}",
+            over.log()
+        );
+        stop_serving(over.stop, &over.served);
+    }
+
+    /// The time of an answer of the rules counts from the time at which a hook with the key came whole,
+    /// which is the time of its stamp. One that waited longer than its harness waits is taken, and no
+    /// rule is asked: the log would say of a call that ran that a rule refused it. One that did not
+    /// wait is answered by the rule.
+    #[test]
+    fn a_hook_with_the_key_that_outwaited_its_harness_is_taken_and_asked_no_rule() {
+        use super::super::hub::asked::{Launched, WHY, WITHIN, one_rule};
+        use crate::cli::hook::HARNESS_VERSION;
+        use hive_rules::list::defined::Act;
+
+        let over = OverHttp::started("http-ruled");
+        let act = Act::Deny {
+            reason: WHY.to_owned(),
+        };
+        let rules = one_rule(
+            &over.home,
+            "no-bash",
+            Point::ToolAboutToRun,
+            Some("Bash"),
+            act,
+        );
+        let (tested, _) = hive_claude::versions::TESTED[0];
+        {
+            let mut hub = over.hub.lock().unwrap_or_else(PoisonError::into_inner);
+            hub.ruled_by(rules, WITHIN);
+            hub.launched_by(Launched::with("s", tested));
+        }
+        let first = over.hook(&over.token, &session_start("s"), "");
+        rest_of(&first).expect("the start of the session is answered");
+        let version = format!("{HARNESS_VERSION}: {tested}\r\n");
+        let call = |id: &str| {
+            format!(
+                r#"{{"session_id":"s","prompt_id":"p1","cwd":"/work/shop","permission_mode":"default","hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"{id}","tool_input":{{"command":"ls"}}}}"#
+            )
+        };
+        let count = |what: &str| {
+            (over.log().iter())
+                .filter(|(kind, ..)| kind == what)
+                .count()
+        };
+        let held = over.hub.lock().unwrap_or_else(PoisonError::into_inner);
+        let waited = over.hook(&over.key, &call("t1"), &version);
+        assert!(
+            comes(|| waiting(&over.places, HOOKS_WAIT_MOST) == 1),
+            "it waits for the hub"
+        );
+        over.clock
+            .advance(hive_core::time::Duration::from_millis(14_000).expect("a time"));
+        drop(held);
+        let answer = rest_of(&waited).expect("the hook is answered");
+        let answer = String::from_utf8_lossy(&answer).into_owned();
+        assert!(!answer.contains(WHY), "nobody waits for a rule: {answer}");
+        assert_eq!(
+            count("tool.called"),
+            1,
+            "the call is taken: {:?}",
+            over.log()
+        );
+        assert_eq!(
+            count("rule.decided"),
+            0,
+            "no rule is asked: {:?}",
+            over.log()
+        );
+
+        let asked = over.hook(&over.key, &call("t2"), &version);
+        let answer = rest_of(&asked).expect("the hook is answered");
+        let answer = String::from_utf8_lossy(&answer).into_owned();
+        assert!(
+            answer.contains(WHY),
+            "the rule answers a hook that did not wait: {answer}"
+        );
+        assert_eq!(count("rule.decided"), 1, "{:?}", over.log());
+        stop_serving(over.stop, &over.served);
+    }
+
+    /// A hook with the key whose client closes its connection right after its last byte is taken, with
+    /// the hub free: once it came whole, no end of its client takes it back.
+    #[test]
+    fn a_hook_with_the_key_whose_client_goes_at_once_is_taken() {
+        const HOOKS: usize = 20;
+        let over = OverHttp::started("http-quick");
+        for n in 0..HOOKS {
+            drop(over.hook(&over.key, &session_start(&format!("quick-{n}")), ""));
+        }
+        let started = || {
+            (over.log().iter())
+                .filter(|(kind, ..)| kind == "session.started")
+                .count()
+        };
+        assert!(
+            comes(|| started() == HOOKS),
+            "{} of {HOOKS} hooks are taken",
+            started()
+        );
+        stop_serving(over.stop, &over.served);
+    }
+
+    /// The stop waits for the hooks with the key that wait for the hub, within its grace, though their
+    /// clients went: the next start finds them in the log.
+    #[test]
+    fn the_stop_takes_the_hooks_with_the_key_that_wait_for_the_hub() {
+        const HOOKS: usize = 3;
+        let over = OverHttp::started("http-stop");
+        let places = over.places.clone();
+        let held = over.hub.lock().unwrap_or_else(PoisonError::into_inner);
+        for n in 0..HOOKS {
+            let hook = over.hook(&over.key, &session_start(&format!("stop-{n}")), "");
+            assert!(
+                comes(|| waiting(&places, HOOKS_WAIT_MOST) == n + 1),
+                "the hook {n} waits"
+            );
+            drop(hook);
+        }
+        over.stop.send(()).expect("the serving waits for its stop");
+        assert!(
+            over.served.recv_timeout(SHORT).is_err(),
+            "the stop waits for the hooks while the hub is held"
+        );
+        drop(held);
+        (over.served.recv_timeout(WAIT).expect("the stop ends")).expect("the daemon stops cleanly");
+        drop(over.hub);
+        let again = started(&over.home);
+        let (_, page) = asked(&again, "GET", "/v1/events?limit=1000", b"");
+        let page = String::from_utf8_lossy(&page).into_owned();
+        assert_eq!(page.matches("\"session.started\"").count(), HOOKS, "{page}");
+        stop(again).expect("the daemon stops");
     }
 
     #[test]
