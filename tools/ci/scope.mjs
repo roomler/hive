@@ -6,7 +6,7 @@
 //   ui      true where the web UI is built
 //   deps    true where the set of dependencies may have changed, so the advisories are read
 //   heavy   true where any heavy job runs at all
-//   macos   true where the run has a job on macOS
+//   macos   true where the run has its jobs on macOS
 //
 // The light checks are not asked about here, because they run on every change: the plan, the docs,
 // the tests of the scripts, the spelling.
@@ -21,17 +21,17 @@
 // workspace is checked, unless the change is light. A push to the main branch checks all, and so
 // would a run on any other event. Where the change cannot be read, all is checked as well.
 //
-// macOS is asked about because a run waits for its runner, often for minutes, and a job there
-// takes a runner that the next run waits for. A pull request is checked without it. The merge queue
-// checks every change on it, so nothing lands through the queue that macOS has not checked.
+// macOS is asked about because its runners are the fewest: the organisation has 50 jobs there at
+// once, and a run has up to five. A pull request is checked without it. The merge queue checks
+// every change on it, so nothing lands through the queue that macOS has not checked.
 //
 // A build is kept for later runs by a run on the main branch alone, so a push to the main branch
 // is where a build is kept, and it asks what the run of the merge queue found for its commit.
-// Where that run checked the commit on macOS and restored the kept build whole, the push has
+// Where that run checked the commit on macOS and restored each kept build whole, the push has
 // nothing to check and nothing to keep there, and runs without macOS. It also runs without macOS
 // where the change was light and that run built nothing there. Such a push has nothing new to
 // keep, and it does not know whether the build of that state is kept: the next change that builds
-// finds that out. In every other case the push has macOS, and keeps the build anew where its job
+// finds that out. In every other case the push has macOS, and keeps each build anew where its job
 // there passes. That includes a commit that reached the main branch past the merge queue, which
 // its push then checks on macOS. A run on any other event has macOS.
 import fs from "node:fs";
@@ -224,25 +224,29 @@ export function scopeOf(paths, reads = []) {
 const ALL = { rust: "all", ui: true, deps: true };
 
 // The names by which the run of a push finds what the run of the merge queue did on macOS: the
-// file of the workflow, its two jobs on macOS, and the step that runs where the kept build was
-// restored whole. The workflow holds the same names, and a test holds the two to each other.
+// file of the workflow, its jobs on macOS, and the step that runs where a kept build was restored
+// whole. The jobs that restore one are the shards of the tests and the job of the examples. The
+// workflow holds the same names, and a test holds the two to each other.
 export const CI_WORKFLOW = "ci.yml";
-export const MACOS_TEST = "test (macos-arm64, shard 1)";
+export const MACOS_BUILDS = ["test (macos-arm64, shard 1)", "test (macos-arm64, shard 2)", "examples (macos-arm64)"];
+export const MACOS_UI = "web UI (macos)";
 export const MACOS_PLAN = "plan and docs (macos)";
 export const RESTORED_WHOLE = "The build was restored whole";
 
 // What the jobs of one run of the merge queue say of macOS:
-//   whole    the tests passed there, and the kept build was restored whole
-//   partly   the tests passed there, and the run does not say that the kept build was restored
-//            whole: it was missing, it was the one of another state, or the run is older than
-//            the step that says so
-//   light    no test ran, and the plan and the docs were checked there
-//   null     macOS did not check the commit in that run
+//   whole    every job passed there, and each that restores a kept build restored it whole
+//   partly   every job passed there, and one that restores a kept build does not say that it
+//            restored it whole: it was missing, or it was the one of another state
+//   light    the plan and the docs were checked there, and the run has no other job on macOS
+//   null     macOS did not check the commit in that run, or not all of it
 export function foundOnMacos(jobs) {
   const passed = (name) => jobs.find((job) => job.name === name && job.conclusion === "success");
-  const tests = passed(MACOS_TEST);
-  if (tests) return (tests.steps || []).some((step) => step.name === RESTORED_WHOLE && step.conclusion === "success") ? "whole" : "partly";
-  return passed(MACOS_PLAN) ? "light" : null;
+  if (!passed(MACOS_PLAN)) return null;
+  const heavy = [...MACOS_BUILDS, MACOS_UI];
+  if (!jobs.some((job) => heavy.includes(job.name))) return "light";
+  if (!heavy.every(passed)) return null;
+  const whole = (name) => (passed(name).steps || []).some((step) => step.name === RESTORED_WHOLE && step.conclusion === "success");
+  return MACOS_BUILDS.every(whole) ? "whole" : "partly";
 }
 
 // What the merge queue found on macOS for a commit, asked of the forge. `ask` takes a route of the
@@ -269,15 +273,15 @@ export function askQueue(repo, sha, ask, say = () => {}) {
   }
 }
 
-// Whether a run has a job on macOS, and the sentence that says why in the log of the run. `queued`
+// Whether a run has its jobs on macOS, and the sentence that says why in the log of the run. `queued`
 // is what the merge queue found for the commit of a push, as `askQueue` gives it.
 export function macosOf(event, queued = null) {
   if (event === "pull_request") return { macos: false, said: "A pull request is checked without macOS, which the merge queue checks." };
   if (event === "merge_group") return { macos: true, said: "The merge queue checks every change on macOS." };
   if (event !== "push") return { macos: true, said: `A run on ${event} has macOS as well.` };
-  if (queued === "whole") return { macos: false, said: "The merge queue checked this commit on macOS and restored the kept build whole, so macOS is left out." };
+  if (queued === "whole") return { macos: false, said: "The merge queue checked this commit on macOS and restored each kept build whole, so macOS is left out." };
   if (queued === "light") return { macos: false, said: "The merge queue checked this commit on macOS and built nothing there, so macOS is left out." };
-  if (queued === "partly") return { macos: true, said: "The merge queue checked this commit on macOS and does not say that it restored the kept build whole, so macOS runs, to keep the build anew." };
+  if (queued === "partly") return { macos: true, said: "The merge queue checked this commit on macOS and does not say that it restored each kept build whole, so macOS runs, to keep them anew." };
   return { macos: true, said: "No run of the merge queue is known to have checked this commit on macOS, so macOS runs." };
 }
 
