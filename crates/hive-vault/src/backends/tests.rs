@@ -898,6 +898,83 @@ fn a_key_that_the_store_does_not_remove_is_said_with_its_entry() {
     );
 }
 
+/// A store of the system that keeps its entries, removes none, and refuses each write after it was
+/// asked for one where `refuses` is set.
+struct Unremoved {
+    kept: MemoryStore,
+    refuses: bool,
+}
+
+impl Backend for Unremoved {
+    fn kind(&self) -> BackendKind {
+        BackendKind::System
+    }
+
+    fn most(&self) -> usize {
+        MOST
+    }
+
+    fn put(&self, entry: &EntryName, value: &Secret) -> Result<(), BackendError> {
+        self.kept.put(entry, value)?;
+        if self.refuses {
+            return Err(BackendError::Failed(
+                "the store of the test refuses the write".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn get(&self, entry: &EntryName) -> Result<Secret, BackendError> {
+        self.kept.get(entry)
+    }
+
+    fn remove(&self, _: &EntryName) -> Result<(), BackendError> {
+        Err(BackendError::Failed(
+            "the store of the test removes nothing".to_owned(),
+        ))
+    }
+}
+
+/// So it is where another command holds the lock as the writer records its key, and for a key of
+/// the matcher whose write the store refused after it was made.
+#[test]
+fn a_key_left_by_a_held_lock_or_a_refused_write_is_said_with_its_entry() {
+    let scratch = Scratch::new("key-left");
+    let store = file_store(&scratch, Arc::new(PlainFiles)).keeping_its_key_in(
+        Ok(Arc::new(Unremoved {
+            kept: MemoryStore::new(MOST),
+            refuses: false,
+        })),
+        &vault(),
+    );
+    PlainFiles.folder(scratch.folder().root()).unwrap();
+    let held = scratch.folder().lock().unwrap();
+    let answer = store.put(&entry("vault:client/late"), &invented(8));
+    drop(held);
+    let prefix = format!("hive/{}/file-key.", vault().as_str());
+    assert!(
+        matches!(&answer, Err(BackendError::Failed(why)) if why.contains(&prefix) && why.contains("not removed")),
+        "a key made while another command held the lock: {answer:?}"
+    );
+
+    let backends = Backends {
+        system: Ok(Box::new(Unremoved {
+            kept: MemoryStore::new(MOST),
+            refuses: true,
+        })),
+        file: Box::new(file_store(&scratch, Arc::new(PlainFiles))),
+    };
+    let answer = backends
+        .matcher_key(&vault(), None, &SeededKeys::new(4), true)
+        .map(|_| ());
+    let prefix = format!("hive/{}/matcher.", vault().as_str());
+    assert!(
+        matches!(&answer, Err(BackendError::Failed(why))
+            if why.contains("refuses the write") && why.contains(&prefix) && why.contains("not removed")),
+        "a key of the matcher whose write was refused: {answer:?}"
+    );
+}
+
 #[test]
 fn writers_without_the_lock_never_lose_a_value_or_the_key() {
     let scratch = Scratch::new("file-threads");

@@ -127,7 +127,9 @@ impl Keychain {
             }
         }
         .map_err(|error| match error.code() {
-            NO_SUCH_KEYCHAIN | NOT_AVAILABLE | NO_DEFAULT_KEYCHAIN => {
+            NO_SUCH_KEYCHAIN | NOT_AVAILABLE | NO_DEFAULT_KEYCHAIN
+                if *place == SystemPlace::Own =>
+            {
                 BackendError::Unavailable(format!("no keychain answers: {error}"))
             }
             code => BackendError::Failed(format!(

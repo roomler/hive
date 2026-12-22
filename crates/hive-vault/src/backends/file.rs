@@ -46,8 +46,9 @@
 //! killed does, leaves the entry `file-key.<key id>`, which no record names and under which no
 //! file is encrypted. The next writer makes and records a key of its own and keeps its value, and
 //! nothing removes that entry, as no writer can tell a writer that ended from one that records
-//! its key next. A person removes an entry `file-key.<key id>` whose id `key.json` does not
-//! record with the tool of the store. A key file that such a writer leaves is recorded by the next
+//! its key next. Once no command of the vault runs, a person removes an entry `file-key.<key id>`
+//! whose id `key.json` does not record with the tool of the store: a writer that still runs may be
+//! about to record it. A key file that such a writer leaves is recorded by the next
 //! writer, and is the key of the vault.
 //!
 //! A file whose first line names another id than the one recorded, as a file of another vault or
@@ -80,15 +81,16 @@
 //! mark of its own, so a handle has a bound file from its next rotation. Under the name of a bound
 //! file such a file is refused, as its text names no entry, and beside a bound file it is not
 //! read. A file whose text names its entry and whose name does not say so is read under that name
-//! and held to its entry like any other. So the value of a bound entry never comes from a file made before the binding, unless the
-//! bound file is taken away and the other put under the name without `bound`: a program that
-//! changes the files of the user in that way can change `handles.json` as well, which names the
-//! entry and the scope of each handle, and this binding does not stand against it.
+//! and held to its entry like any other. So the value of a bound entry never comes from a file
+//! made before the binding, unless the bound file is taken away and the other put under the name
+//! without `bound`: a program that changes the files of the user in that way can change
+//! `handles.json` as well, which names the entry and the scope of each handle, and this binding
+//! does not stand against it.
 //!
 //! The key of the matcher has a file of one name, bound or not: the vault holds it to the id that
 //! `known.json` records. A build before the binding finds no bound file of a value, and says that
-//! the value is missing. It refuses the bound file of a key by its first line. So it never gives the
-//! line of the entry as a part of a value.
+//! the value is missing. It refuses the bound file of a key by its first line. So it never gives
+//! the line of the entry as a part of a value.
 //!
 //! # A store made before the ids
 //!

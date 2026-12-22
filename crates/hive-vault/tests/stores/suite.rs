@@ -40,8 +40,17 @@ fn a_place_of_another_system_is_a_refusal_and_never_the_file() {
     };
     for place in others {
         let system = system::open(&place, Interaction::Refused);
+        let named = match &place {
+            SystemPlace::Own => String::new(),
+            SystemPlace::Keychain(path) => path.display().to_string(),
+            SystemPlace::Bus(address) => address.clone(),
+        };
         assert!(
-            matches!(system, Err(BackendError::Failed(ref why)) if why.contains("this node runs")),
+            matches!(
+                system,
+                Err(BackendError::Failed(ref why))
+                    if why.contains("this node runs") && why.contains(&named)
+            ),
             "{place:?}: {:?}",
             system.as_ref().err()
         );

@@ -1,6 +1,6 @@
 //! The credential store of Windows: one generic credential for each entry, kept on this computer
 //! for the user alone (`CRED_PERSIST_LOCAL_MACHINE`, which does not roam), its target the whole
-//! [`EntryName`](crate::handles::EntryName) and its user name `hive`.
+//! [`EntryName`] and its user name `hive`.
 //!
 //! The store keeps at most `CRED_MAX_CREDENTIAL_BLOB_SIZE`, 2,560 bytes, in one credential, and a
 //! larger value is refused with that limit before any call. The bytes are kept as they are, not

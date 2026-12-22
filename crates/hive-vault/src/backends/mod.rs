@@ -285,8 +285,8 @@ impl Backends {
     /// recorded (decision T171). A writer that ends between making its key and recording it, as a
     /// process that is killed does, leaves its entry, under which no fingerprint is taken, and
     /// nothing removes it, as no writer can tell a writer that ended from one that records its key
-    /// next: a person removes an entry `matcher.<key id>` whose id `known.json` does not record
-    /// with the tool of the store.
+    /// next: once no command of the vault runs, a person removes an entry `matcher.<key id>` whose
+    /// id `known.json` does not record with the tool of the store.
     ///
     /// The matcher reads it with `key.expose(|bytes| <[u8; MATCHER_KEY]>::try_from(bytes))`.
     pub fn matcher_key(
