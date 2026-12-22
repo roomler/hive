@@ -20,7 +20,7 @@
 //! | Exit | Says |
 //! |---|---|
 //! | 0 | every node asked passed, at least one ran, and every cell asked of the selftest is green |
-//! | 1 | a node failed or was refused, none ran, a cell asked is not green, or the landscape, the carrier or the release did not read |
+//! | 1 | a node failed, was refused or did not reach the release, none ran, a cell asked is not green, or the landscape, the carrier or the release did not read |
 //! | 2 | the words do not read |
 //! | 3 | the publishing step refused the table |
 //!
@@ -31,9 +31,9 @@
 use std::path::PathBuf;
 
 use super::carrier::roomler::Roomler;
-use super::carrier::{Carrier, pause_between_tries};
+use super::carrier::{Carrier, Failure, pause_between_tries};
 use super::cells::{self, Cell};
-use super::check::{self, Asked, SIDE_BY_SIDE, TABLE, failure_words};
+use super::check::{self, Asked, SIDE_BY_SIDE, TABLE, failure_told};
 use super::landscape::Landscape;
 use super::publish::Names;
 use super::release::Release;
@@ -187,24 +187,34 @@ fn go(words: Words) -> Result<i32, String> {
     let home = home()?;
     let file = words.landscape.unwrap_or_else(|| Landscape::file_of(&home));
     let landscape = Landscape::read(&file).map_err(|why| format!("the landscape: {why}"))?;
+    let repository = std::env::current_dir().map_err(|why| why.to_string())?;
+    // The names of the landscape and of this computer: the carrier gave no list yet.
+    let told = |failure: &Failure| {
+        failure_told(
+            failure,
+            Names::of(&landscape, &[], &repository).ok().as_ref(),
+        )
+    };
     let carrier = Roomler::of(&landscape.carrier)
-        .map_err(|failure| format!("the carrier: {}", failure_words(&failure)))?;
+        .map_err(|failure| format!("the carrier: {}", told(&failure)))?;
+    let devices = carrier
+        .devices()
+        .map_err(|failure| format!("the carrier did not list its nodes: {}", told(&failure)))?;
     let release =
         Release::fetch(&words.release).map_err(|why| release_failure(&words.release, &why))?;
     let (folder, run) = check::next_folder(&home).map_err(|why| why.to_string())?;
     let asked = Asked {
-        landscape,
+        landscape: landscape.clone(),
         release,
         cells: words.cells,
         nodes: words.nodes,
         side_by_side: words.side_by_side,
         run,
     };
-    let results = check::run(&carrier, &asked, &pause_between_tries)?;
+    let results = check::run_on(&carrier, &devices, &asked, &pause_between_tries)?;
     let devices = carrier
         .devices()
-        .map_err(|failure| format!("the carrier's list: {}", failure_words(&failure)))?;
-    let repository = std::env::current_dir().map_err(|why| why.to_string())?;
+        .map_err(|failure| format!("the carrier's list: {}", told(&failure)))?;
     let names =
         Names::of(&asked.landscape, &devices, &repository).map_err(|why| why.to_string())?;
     let findings =

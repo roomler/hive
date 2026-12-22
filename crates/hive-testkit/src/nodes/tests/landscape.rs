@@ -473,3 +473,37 @@ fn a_name_that_the_carrier_would_misread_is_refused() {
         "an org with - inside it reads"
     );
 }
+
+/// The proxy of a node is `http://<host>:<port>`, with no user, and no node of Windows names one.
+#[test]
+fn the_proxy_of_a_node_is_a_host_and_a_port() {
+    let of = |system: &str, proxy: &str| {
+        format!(
+            "[carrier]\nkind = \"roomler\"\nprogram = \"roomler\"\n\n[[node]]\nname = \"box-e\"\nkind = \"execution\"\ntags = [\"hive-test\", \"system:{system}\", \"arch:x86_64\", \"session:none\", \"network:proxy\", \"managed:no\", \"use:daily\"]\nproxy = '{proxy}'\n"
+        )
+    };
+    let good = "http://gate.vantor.example:3128";
+    let landscape = Landscape::parse(&of("linux", good)).expect("it reads");
+    let proxy = landscape.nodes[0].proxy.as_ref().expect("the proxy");
+    assert_eq!(
+        (proxy.url.as_str(), proxy.host.as_str()),
+        (good, "gate.vantor.example")
+    );
+    for wrong in [
+        "",
+        "gate.vantor.example:3128",
+        "https://gate.vantor.example:3128",
+        "http://gate.vantor.example",
+        "http://gate.vantor.example:0",
+        "http://:3128",
+        "http://orrel:secret@gate.vantor.example:3128",
+        "http://gate.vantor.example:3128/x",
+        "http://gate vantor:3128",
+        "http://$(id):3128",
+    ] {
+        let why = refused(&of("linux", wrong));
+        assert!(why.contains("http://<host>:<port>"), "{wrong}: {why}");
+        assert!(!why.contains("secret"), "{why}");
+    }
+    assert!(refused(&of("windows", good)).contains("the proxy of the system"));
+}

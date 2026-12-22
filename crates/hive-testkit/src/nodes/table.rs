@@ -9,9 +9,9 @@
 //! does not say passed, or why the runner refused the node. Its second part is a row for each cell
 //! asked, with each system: `green` where a node of the cell's kind and of that system passed, and
 //! with it every check of the cell, `failed` where such a node ran and none passed, `refused` where
-//! no such node ran and the runner refused one, `untested` where the check had no such node, and the
-//! block that checks a cell that the selftest does not. A node that failed makes no cell green,
-//! whatever the checks of its report say.
+//! no such node ran and the runner refused one, `untested` where the check had no such node, or none
+//! that reached the release, and the block that checks a cell that the selftest does not. A node that
+//! failed makes no cell green, whatever the checks of its report say.
 //!
 //! [`not_green`] says which of the cells asked are not green, and [`last_line`] says it in the last
 //! line of the program.
@@ -31,6 +31,7 @@ pub fn table(results: &[NodeResult], cells: &[&Cell]) -> String {
             Outcome::Passed => ("passed", String::new()),
             Outcome::Failed { step, .. } => ("failed", failed_where(result, step, cells)),
             Outcome::Refused(why) => ("refused", why.clone()),
+            Outcome::Unreached(why) => ("untested", why.clone()),
             Outcome::NotAsked => ("not asked", String::new()),
         };
         let hook = result
@@ -140,7 +141,8 @@ pub fn not_green(results: &[NodeResult], cells: &[&Cell]) -> Vec<String> {
 }
 
 /// The last line of the program: the cells asked that are not green, or that each is, how many
-/// nodes failed or were refused, and the cells asked that a later block checks. It names no node.
+/// nodes failed or were refused, how many did not reach the release, and the cells asked that a later
+/// block checks. It names no node.
 pub fn last_line(results: &[NodeResult], cells: &[&Cell]) -> String {
     let not_green = not_green(results, cells);
     let mut line = if not_green.is_empty() {
@@ -154,6 +156,15 @@ pub fn last_line(results: &[NodeResult], cells: &[&Cell]) -> String {
         .count();
     if fell > 0 {
         line.push_str(&format!(". Nodes that failed or were refused: {fell}"));
+    }
+    let unreached = results
+        .iter()
+        .filter(|result| matches!(result.outcome, Outcome::Unreached(_)))
+        .count();
+    if unreached > 0 {
+        line.push_str(&format!(
+            ". Nodes that did not reach the release: {unreached}"
+        ));
     }
     let later: Vec<String> = cells
         .iter()
@@ -200,7 +211,12 @@ fn state(results: &[NodeResult], kind: Kind, checks: &[&str], system: NodeSystem
     let ran: Vec<&NodeResult> = of_cell
         .iter()
         .copied()
-        .filter(|result| !matches!(result.outcome, Outcome::NotAsked | Outcome::Refused(_)))
+        .filter(|result| {
+            !matches!(
+                result.outcome,
+                Outcome::NotAsked | Outcome::Refused(_) | Outcome::Unreached(_)
+            )
+        })
         .collect();
     let refused = of_cell
         .iter()

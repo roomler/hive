@@ -318,11 +318,16 @@ impl Carrier for Roomler {
                 return Err(failure_of(&errors).unwrap_or_else(|| {
                     Failure::Unread(format!(
                         "the list of the nodes failed with the code {code}: {}",
-                        first_line(&errors)
+                        said(&errors, &answer)
                     ))
                 }));
             }
-            let (items, pages) = Self::read_devices(&answer)?;
+            let (items, pages) = Self::read_devices(&answer).map_err(|failure| match failure {
+                Failure::Unread(why) => {
+                    Failure::Unread(format!("{why}. It said: {}", said(&errors, &answer)))
+                }
+                other => other,
+            })?;
             devices.extend(items);
             if page >= pages.min(PAGES_MOST) {
                 return Ok(devices);
@@ -350,6 +355,15 @@ pub fn answer_wait(limit: Duration) -> Duration {
 /// The first line of a text, for a failure.
 fn first_line(text: &str) -> &str {
     text.trim().lines().next().unwrap_or("")
+}
+
+/// What a program that did not answer as asked said: the first line of its errors, or of its output
+/// where it wrote no errors.
+fn said<'a>(errors: &'a str, answer: &'a str) -> &'a str {
+    match first_line(errors) {
+        "" => first_line(answer),
+        line => line,
+    }
 }
 
 /// One answer of `roomler exec --json`.

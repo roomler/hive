@@ -5,7 +5,7 @@
 //! |---|---|---|
 //! | probe | says the system, the architecture, who the carrier runs as, the id of the landscape's user, the tools of the other steps, the language mode of PowerShell and the room on the disk, one `key=value` on a line ([`super::probe`]) | 30 s |
 //! | clean | removes every folder `stage-*` under the root of the selftest that an earlier run left | 60 s |
-//! | fetch | makes `stage-<run>` under the root and downloads the release's archive for the node into it over the node's own path: `Invoke-WebRequest -UseBasicParsing` on Windows, which takes the proxy of the system, and `curl -fsSL`, or `wget -q` where curl is missing, elsewhere | 240 s |
+//! | fetch | makes `stage-<run>` under the root and downloads the release's archive for the node into it over the node's own path: `Invoke-WebRequest -UseBasicParsing` on Windows, which takes the proxy of the system, and `curl -fsSL`, or `wget -q` where curl is missing, elsewhere, through the proxy that the landscape names for the node, where it names one | 240 s |
 //! | sum | prints `sha256=<sum>` of the archive: `Get-FileHash -Algorithm SHA256` on Windows, or `certutil -hashfile <file> SHA256` where the language mode is not full or the cmdlet is not there, `shasum -a 256` on macOS, `sha256sum` on Linux and WSL | 60 s |
 //! | unpack | unpacks the archive into the stage: on Windows with `$env:SystemRoot\System32\tar.exe` by its full path, which reads the zip of Windows where another `tar` comes first on the path of programs, and with `tar -xzf` elsewhere | 60 s |
 //! | selftest | `<stage>/hive selftest --json --within <s> --checks <c>`, where `<s>` is the limit less 20 s, and on Windows its code after it, or 127 where it did not start, as `sh` gives, with the code of an earlier program, such as one of a profile, cleared before it, so that the code of the step is the selftest's and never 0 where it did not run; a list of no checks, or with an empty name, is refused for every shell | the carrier's own less [`super::carrier::MARGIN`] |
@@ -15,6 +15,12 @@
 //! path ([`super::release::Release::hold`]): an archive that something on the node's path rewrote
 //! fails there, by its name. A step that fails on the node ends with a code other than 0: a line
 //! for PowerShell stops at its first error, and a line for `sh` joins its commands with `&&`.
+//!
+//! **A node that does not reach the release** ends the fetch with a code of [`UNREACHED`]: a name
+//! that does not resolve, a connection or a proxy that is refused, a time that passed, or a
+//! certificate that the node does not trust. The home read the sums of the same release just before,
+//! so the way of the node is what is missing, and nothing of Hive ran there. A server that answers
+//! that it lacks the archive ends the fetch with another code, and so does a disk that is full.
 //!
 //! **Who it runs as.** The probe says who the carrier runs commands as:
 //!
@@ -70,6 +76,12 @@ pub const SHORT_LIMIT: Duration = Duration::from_secs(60);
 /// report.
 pub const SELFTEST_SLACK: Duration = Duration::from_secs(20);
 
+/// The codes of the fetch of a node that did not reach the release: those of `curl` for a name that
+/// does not resolve (5 and 6), a connection (7), a time (28), TLS (35 and 60), a connection that
+/// broke off, also as a proxy refuses it (56), and a proxy (97), and those of `wget` for the
+/// network (4) and TLS (5). The line for PowerShell, whose cmdlet has no codes, ends with 6.
+pub const UNREACHED: &[i32] = &[4, 5, 6, 7, 28, 35, 56, 60, 97];
+
 /// The folder under the root of the selftest that holds what one run of the runner fetched,
 /// `stage-<run>`, and which the selftest's own sweep leaves.
 pub const STAGE: &str = "stage-";
@@ -91,6 +103,8 @@ pub enum Step {
         url: String,
         /// The name of the file in the stage.
         file: String,
+        /// The URL of the proxy that the landscape names for the node, for a line of `sh` alone.
+        proxy: Option<String>,
     },
     /// The sum of the file of the stage.
     Sum {
@@ -330,20 +344,28 @@ pub fn line(
                 stage = quote(shell, &stage)?,
             ),
         },
-        Step::Fetch { url, file } => match shell {
+        Step::Fetch { url, file, proxy } => match shell {
             Shell::PowerShell => format!(
-                "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; {root}; $s = Join-Path $r {stage}; New-Item -ItemType Directory -Force -Path $s | Out-Null; Invoke-WebRequest -UseBasicParsing -Uri {url} -OutFile (Join-Path $s {file})",
+                "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; {root}; $s = Join-Path $r {stage}; New-Item -ItemType Directory -Force -Path $s | Out-Null; try {{ Invoke-WebRequest -UseBasicParsing -Uri {url} -OutFile (Join-Path $s {file}) }} catch {{ if ($_.FullyQualifiedErrorId -like 'WebCmdletWebResponseException*' -and -not $_.Exception.Response) {{ exit 6 }}; throw }}",
                 root = root(system),
                 stage = quote(shell, &stage)?,
                 url = quote(shell, url)?,
                 file = quote(shell, file)?,
             ),
             Shell::Sh => format!(
-                "{root}; s=$r/{stage}; mkdir -p -- $s && if command -v curl >/dev/null 2>&1; then curl -fsSL -o $s/{file} -- {url}; else wget -q -O $s/{file} -- {url}; fi",
+                "{root}; {proxy}s=$r/{stage}; mkdir -p -- $s && if command -v curl >/dev/null 2>&1; then curl -fsSL -o $s/{file} -- {url}; else wget -q -O $s/{file} -- {url}; fi",
                 root = root(system),
                 stage = quote(shell, &stage)?,
                 url = quote(shell, url)?,
                 file = quote(shell, file)?,
+                // The small names are those that both programs read for both kinds of URL.
+                proxy = match proxy {
+                    Some(proxy) => {
+                        let proxy = quote(shell, proxy)?;
+                        format!("export http_proxy={proxy} https_proxy={proxy}; ")
+                    }
+                    None => String::new(),
+                },
             ),
         },
         Step::Sum { file } => match system {

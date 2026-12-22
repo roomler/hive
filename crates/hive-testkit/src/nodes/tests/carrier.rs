@@ -537,3 +537,39 @@ fn the_words_of_the_fake_are_the_words_of_the_recorded_answers() {
         );
     }
 }
+
+/// A program with no command `devices` is answered with its own first line: here the program of
+/// these tests, which knows no `--page`. So is one that ends with 0 and lists its nodes in a form
+/// that the runner does not read.
+#[test]
+fn a_program_with_no_list_of_nodes_is_answered_with_its_own_words() {
+    let carrier = Roomler {
+        program: std::env::current_exe().expect("the program of the tests"),
+        org: None,
+        limit: Duration::from_secs(300),
+        vars: Vec::new(),
+    };
+    match carrier.devices() {
+        Err(Failure::Unread(why)) => assert!(why.contains("Unrecognized option"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+
+    let (_home, _world, carrier) = make_world(
+        "carrier-list-garbled",
+        &one_node(),
+        &[Planned {
+            node: String::new(),
+            count: 1,
+            fault: Fault::Garbled,
+        }],
+    );
+    match carrier.devices() {
+        Err(Failure::Unread(why)) => assert!(
+            why.lines()
+                .next()
+                .is_some_and(|line| line.contains(fake::GARBLED)),
+            "{why}"
+        ),
+        other => panic!("{other:?}"),
+    }
+}
