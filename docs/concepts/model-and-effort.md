@@ -25,11 +25,11 @@ The mapping is the `[tiers.<harness>]` tables of the [router](router.md)'s file.
 ```toml
 # ~/.hive/router.toml   (what the shipped file holds for Claude Code)
 [tiers.claude-code]
-deep = { model = "claude-opus-5-5", effort = "high" }
-standard = { model = "claude-sonnet-5-5", effort = "medium" }
+deep = { model = "claude-opus-5-6", effort = "high" }
+standard = { model = "claude-sonnet-5-6", effort = "medium" }
 fast = { model = "claude-haiku-5-5", effort = "low" }
 bulk = { model = "claude-haiku-5-5", effort = "low" }
-max = { model = "claude-opus-5-5", effort = "max" }
+max = { model = "claude-opus-5-6", effort = "max" }
 ```
 
 ## What the dials do
