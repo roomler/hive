@@ -994,6 +994,135 @@ impl fmt::Display for EventError {
 
 impl std::error::Error for EventError {}
 
+/// What an error of an event breaks ([`EventError::sort`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ErrorSort {
+    /// The form of an event, which the exported schema of an event states as well.
+    Form,
+    /// A rule across fields, which the schema of one event cannot state, with the reason in words.
+    Across(&'static str),
+}
+
+impl EventError {
+    /// Whether the error is one of form or a rule across fields. The match names every variant and
+    /// has no wildcard, so a new error is sorted here, where it is made.
+    ///
+    /// [`EventError::TooShallow`], [`EventError::TooDeep`], [`EventError::NoActor`] and
+    /// [`EventError::Actor`] are sorted as the rules across the envelope and the data. The reader
+    /// also gives them for an event that breaks what its kind declares whatever its data
+    /// ([`Kind::DEPTH`], [`Kind::WHO`]), which the schema does state: a caller that has to tell the
+    /// two apart holds the event against its kind as well.
+    pub fn sort(&self) -> ErrorSort {
+        use ErrorSort::{Across, Form};
+        match self {
+            Self::KindName
+            | Self::VersionZero
+            | Self::NoUpcast(_)
+            | Self::Data { .. }
+            | Self::Envelope(_)
+            | Self::UnknownKind
+            | Self::NotVersion
+            | Self::LaterVersion
+            | Self::NoParts
+            | Self::Attempt
+            | Self::Status
+            | Self::Scope => Form,
+            Self::TreeGap => Across(
+                "the ids of the tree name a run, an agent and a session in order without a gap, a rule across fields of the envelope",
+            ),
+            Self::TooShallow => Across(
+                "the data asks for an id of the tree that its kind does not ask of every event, such as a needs-you item for a crashed session, which sits in that session, a rule across the envelope and the data",
+            ),
+            Self::TooDeep => Across(
+                "the actor asks for an envelope above the deepest that its kind allows, such as a finding by a rule, whose envelope names no agent, a rule across the envelope and the actor",
+            ),
+            Self::NoActor => Across(
+                "the data asks for an actor where its kind names one only in some cases, such as an agent that was stopped or a decision, a rule across the envelope and the data",
+            ),
+            Self::Actor => Across(
+                "the kind of the actor is asked by the data or by the check of its kind, such as the parent of an agent that it starts, a rule across the envelope and the data",
+            ),
+            Self::Id => Across(
+                "the id of an event is derived exactly where its kind and its data give it a key or an event that it is about, a rule across the envelope and the data",
+            ),
+            Self::Spine(_) => {
+                Across("the spine of a session holds across its fields, as the event page says")
+            }
+            Self::Duplicate => Across(
+                "a list names each thing once, such as an earlier session, which the exported schema of a list does not state",
+            ),
+            Self::SessionId => Across("the session of the data is the session of the envelope"),
+            Self::Worker => {
+                Across("a worker is named where its kind asks for one, a rule across fields")
+            }
+            Self::Mirror => Across("a mirrored event names what it mirrors, a rule across fields"),
+            Self::Launch => Across(
+                "a launch of a session names some of a cause, a carry and the session it continues only with all three, and never continues itself, a rule across fields",
+            ),
+            Self::SameModel => Across(
+                "a fallback goes to a model other than the one that was asked for, a rule across two fields",
+            ),
+            Self::Door => Across(
+                "the action of the sanitizer is one that its door allows, a rule across two fields",
+            ),
+            Self::Match => Across(
+                "a rewrite of the sanitizer fits what matched, a known value or a pattern, a rule across two fields",
+            ),
+            Self::Needs(_) => Across(
+                "a needs-you item and its answer hold rules across their fields, such as an answer that chooses an option or says something",
+            ),
+            Self::Task(_) => Across(
+                "a task or a check holds rules across its fields and lists each item once, such as the actor that ticks it by its kind",
+            ),
+            Self::Passed => Across(
+                "a script that failed by its event did not pass by its end, the exit code 0, a rule across the outcome and the exit",
+            ),
+            Self::Plan(_) => Across(
+                "a plan and a decision on it hold rules across their fields, such as a matched swarm or workflow that names its version",
+            ),
+            Self::Question => Across(
+                "a question of an interview recommends an option that it offers, a rule across its fields",
+            ),
+            Self::Finding(_) => Across(
+                "a proposal and a decision on it hold rules across their fields, such as the events it rests on, ascending and each once",
+            ),
+            Self::Step => Across(
+                "the end of a step fits its kind: an exit and an output only for a script, an answer only for a gate, outputs in order and each once",
+            ),
+            Self::Iteration => Across(
+                "the exit of a script fits the condition of an iteration, and a condition that held stops no loop by a rule, a rule across fields",
+            ),
+            Self::Rung => Across(
+                "a use of a template names an agent only on the agent rung, and gives outputs only where it was answered or acted as a workflow step, in order and each once",
+            ),
+            Self::Firing => Across(
+                "the unmet conditions of a firing fit its outcome, in their order and each once, a rule across fields",
+            ),
+            Self::Profile => Across(
+                "a change of a profile goes from one account to another, a rule across the account before and the account after",
+            ),
+            Self::Message => Across(
+                "an agent sends a message to an agent other than itself, a rule across the envelope and the data",
+            ),
+            Self::Artifact => Across(
+                "an artifact says where it is or what it holds, and names its tasks in order and each once, a rule across fields",
+            ),
+            Self::Workspace => Across(
+                "only Hive records a workspace, with its checkout and its repository together or neither, and a source of a mount only on Linux beside a resolved folder, a rule across the source and the data",
+            ),
+            Self::Import => Across(
+                "only Hive records how far an import read, with no more whole lines than bytes and a head exactly where a whole line was read, a rule across the source and the data",
+            ),
+            Self::Defined => Across(
+                "only Hive records the definitions of a run, and names them in the order of their kind, their origin, the name of a role and their version, each once, a rule across the source and the data and an order across the items of a list",
+            ),
+            Self::Timer => Across(
+                "only Hive sets, fires and cancels a timer, and a firing begins between the time its timer was due and the time of its event, a rule across the source, the times and the data",
+            ),
+        }
+    }
+}
+
 impl From<SpineError> for EventError {
     fn from(error: SpineError) -> Self {
         Self::Spine(error)
