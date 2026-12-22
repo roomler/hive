@@ -68,10 +68,11 @@ const fn runner(
     }
 }
 
-const RUNNERS: [RunnerOf; 18] = [
+const RUNNERS: [RunnerOf; 19] = [
     runner("builtin", "", &[], 0),
     runner("call", "", &[], 0),
     runner("command", "", &[], 0),
+    runner("coproc", "", &[], 0),
     runner("doas", "uC", &[], 0),
     runner("env", "uC", &["--unset", "--chdir"], 0),
     runner("exec", "a", &[], 0),
@@ -229,7 +230,11 @@ impl Variables {
             let name = plain(name);
             match dialect {
                 Dialect::PowerShell => self.0.contains(&name.to_ascii_lowercase()),
-                Dialect::Posix | Dialect::Cmd => self.0.contains(name),
+                Dialect::Posix | Dialect::Cmd => {
+                    // `${HIVE:-hive}` says what stands there where the variable holds nothing.
+                    let (name, instead) = name.split_once(":-").unwrap_or((name, ""));
+                    self.0.contains(name) || program(instead) == HIVE
+                }
             }
         });
         if held { HIVE.to_owned() } else { program(word) }
@@ -444,7 +449,17 @@ fn cargo_runs_answer(words: &[&str]) -> bool {
             return false;
         }
     }
-    runs_answer(rest)
+    // The words after `--` are the program's own. Without it the first word that is no option of
+    // `cargo` begins them.
+    let own = rest.iter().position(|word| *word == "--");
+    runs_answer(own.map_or(rest, |at| &rest[at + 1..]))
+}
+
+/// Whether the command of these words, as far as they are read, is the one of PowerShell that
+/// starts a program with its words.
+pub(super) fn starts(words: &[String]) -> bool {
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    named(&words).is_some_and(|(word, _)| starts_a_process(&program(word), Dialect::PowerShell))
 }
 
 /// Whether `program` is the command of PowerShell that starts a program with its words.

@@ -102,20 +102,17 @@ impl Ordered {
     pub fn unreachables(&self) -> &Unreachables {
         &self.unreachables
     }
-}
 
-impl RuleList for Ordered {
-    fn new(sanitizer: SanitizerRules, rules: Vec<Arc<dyn Rule>>) -> Result<Self, ListError> {
-        Self::of(sanitizer, rules, Vec::new())
-    }
-
-    fn answer(&self, ask: &Ask) -> Answer {
+    /// The answer to `ask`, as [`RuleList::answer`] gives it, which tells `asks` the name of each
+    /// rule before it asks it.
+    pub fn answer_telling(&self, ask: &Ask, mut asks: impl FnMut(&RuleName)) -> Answer {
         let mut ask = ask.clone();
         let mut answer = Answer::go_on();
         let point = ask.point;
         let places = self.on.get(&point).map_or(&[][..], Vec::as_slice);
         for &at in places {
             let rule = &self.rules[at];
+            asks(rule.name());
             let Some(verdict) = rule.evaluate(&ask) else {
                 continue;
             };
@@ -140,6 +137,16 @@ impl RuleList for Ordered {
             }
         }
         answer
+    }
+}
+
+impl RuleList for Ordered {
+    fn new(sanitizer: SanitizerRules, rules: Vec<Arc<dyn Rule>>) -> Result<Self, ListError> {
+        Self::of(sanitizer, rules, Vec::new())
+    }
+
+    fn answer(&self, ask: &Ask) -> Answer {
+        self.answer_telling(ask, |_| {})
     }
 
     fn unreachable(&self, point: Point, lost: Answered) -> Unreachable {

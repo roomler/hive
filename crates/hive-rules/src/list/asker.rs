@@ -10,7 +10,8 @@
 //!
 //! An ask that passed its bound leaves the thread busy until the rule returns. The asks after it
 //! wait for nothing: they are answered as unreached at once, until the thread is free again, so a
-//! rule that hangs costs one bound and never stops the daemon's writer.
+//! rule that hangs costs one bound and never stops the daemon's writer. The asker knows the rule
+//! that its thread asked last ([`Asker::last_asked`]), which is the one that held such an ask up.
 //!
 //! A new list replaces the one in force between two asks ([`Asker::replace`]). A list that was
 //! refused is never given, so the last good list stays in force.
@@ -30,7 +31,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::Duration;
 
-use crate::contract::{Answer, Answered, Ask, RuleList};
+use hive_core::name::RuleName;
+
+use crate::contract::{Answer, Answered, Ask};
 
 use super::{Ordered, Unreachables};
 
@@ -81,6 +84,8 @@ pub struct Asker {
     /// The list in force. The thread of the asker takes it at the start of each ask, so that a
     /// list put in force while an ask runs answers the asks after it.
     list: Arc<Mutex<Arc<Ordered>>>,
+    /// The rule that the thread asked last, or `None` where the last ask reached none.
+    last: Arc<Mutex<Option<RuleName>>>,
     /// The way to the thread, and the answer of an ask that passed its bound and has not come
     /// back. One ask runs at a time.
     way: Mutex<Way>,
@@ -109,18 +114,24 @@ impl Asker {
         let list = Arc::new(Mutex::new(Arc::new(list)));
         let (jobs, asked) = mpsc::channel::<Job>();
         let held = Arc::clone(&list);
+        let last = Arc::<Mutex<Option<RuleName>>>::default();
+        let telling = Arc::clone(&last);
         std::thread::Builder::new()
             .name(THREAD.to_owned())
             .spawn(move || {
                 for job in asked {
                     let list = Arc::clone(&lock(&held));
-                    let ran = catch_unwind(AssertUnwindSafe(|| list.answer(&job.ask))).ok();
+                    *lock(&telling) = None;
+                    let asks = |rule: &RuleName| *lock(&telling) = Some(rule.clone());
+                    let ran =
+                        catch_unwind(AssertUnwindSafe(|| list.answer_telling(&job.ask, asks))).ok();
                     // The asker stopped waiting for this answer, and may be gone.
                     let _ = job.answer.send(ran);
                 }
             })?;
         Ok(Self {
             list,
+            last,
             way: Mutex::new(Way { jobs, late: None }),
         })
     }
@@ -151,6 +162,12 @@ impl Asker {
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => self.unreached(&ask, Unreached::Gone),
         }
+    }
+
+    /// The rule that the thread asked last. After an ask that was not reached it is the rule that
+    /// held it up, and `None` where the thread had asked none.
+    pub fn last_asked(&self) -> Option<RuleName> {
+        lock(&self.last).clone()
     }
 
     /// Puts `list` in force for every ask after this call.

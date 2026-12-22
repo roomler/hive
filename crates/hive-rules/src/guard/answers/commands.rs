@@ -8,21 +8,16 @@
 //! elements of an array, a text in quotes and the body of a here-document are no command, but what
 //! a substitution runs within the last three is one, and so is a body that a shell reads.
 //!
-//! What one text holds within another is read [`NESTED_MOST`] texts deep, and a text of more than
-//! [`READ_MOST`] bytes is not read, so the time is linear in the size of the text and has a bound.
-//! A command that an alias, a script or an encoding names is not found, nor one that a program
-//! runs which is no shell.
+//! What one text holds within another is read [`NESTED_MOST`] texts deep, so the time is linear in
+//! the size of the text. A command that an alias, a script or an encoding names is not found, nor
+//! one that a program runs which is no shell.
 
 use super::names_the_route;
-use super::words::{Input, Variables, answers, assigns, routed};
+use super::words::{Input, Variables, answers, assigns, routed, starts};
 
 /// How deep a text within a text is read: a substitution, a command given to a shell, the body of
 /// a here-document.
 pub(super) const NESTED_MOST: u8 = 8;
-
-/// The most bytes of a text that is read. A longer one is passed over, so that no call holds up
-/// the asks of another session.
-pub(super) const READ_MOST: usize = 64 * 1024;
 
 /// The shells that take a command with `-c`, as the standard of POSIX says it.
 const POSIX_SHELLS: [&str; 6] = ["sh", "bash", "zsh", "dash", "ksh", "fish"];
@@ -70,13 +65,12 @@ impl Dialect {
 /// Whether `text`, read as `dialect` reads it, runs `hive answer` or names the route of an item's
 /// answer in a command.
 pub(super) fn in_text(text: &str, dialect: Dialect) -> bool {
-    text.len() <= READ_MOST && Reader::new(text, dialect, 0).commands(false)
+    Reader::new(text, dialect, 0).commands(false)
 }
 
 /// Whether the command whose words are `words` does.
 pub(super) fn in_words(words: &[&str], dialect: Dialect) -> bool {
-    words.iter().map(|word| word.len()).sum::<usize>() <= READ_MOST
-        && answers(words, dialect, 0, &Variables::default())
+    answers(words, dialect, 0, &Variables::default())
 }
 
 /// What the next word of a command is.
@@ -249,6 +243,9 @@ impl<'a> Reader<'a> {
                 {
                     self.array()
                 }
+                '(' if self.dialect == Dialect::PowerShell && starts(&line.words) => {
+                    self.list(&mut line)
+                }
                 '(' => {
                     open += 1;
                     let first = within && self.at == start + 1;
@@ -341,6 +338,46 @@ impl<'a> Reader<'a> {
         elements.end_word();
         let words: Vec<&str> = elements.words.iter().map(String::as_str).collect();
         routed(&words)
+    }
+
+    /// Reads a list in parentheses among the words of `Start-Process`, after the first of them, as
+    /// one word with a comma between its elements. PowerShell runs what stands in parentheses as
+    /// well, so it is read as a command too, and the result says whether that answers an item.
+    fn list(&mut self, line: &mut Line) -> bool {
+        if line.word.as_deref() == Some("@") {
+            line.word = None;
+        }
+        let from = self.at;
+        let mut to = self.text.len();
+        let mut open = 1_usize;
+        let mut elements = Line::default();
+        while open > 0
+            && let Some(c) = self.take()
+        {
+            match c {
+                '(' => {
+                    open += 1;
+                    elements.end_word();
+                }
+                ')' => {
+                    open -= 1;
+                    to = self.at - 1;
+                    elements.end_word();
+                }
+                ' ' | '\t' | '\r' | '\n' | ',' => elements.end_word(),
+                c => {
+                    if self.part(c, &mut elements) {
+                        return true;
+                    }
+                }
+            }
+        }
+        elements.end_word();
+        let text = &self.text[from..to.max(from)];
+        line.word
+            .get_or_insert_default()
+            .push_str(&elements.words.join(","));
+        nested(text, self.dialect, self.depth)
     }
 
     /// Ends the command `line` and begins the next, and says whether the one that ended answers an

@@ -145,11 +145,13 @@ fn a_rule_that_panics_gives_the_answer_of_an_unreached_list() {
         },
         "a point that cannot refuse goes on"
     );
+    assert_eq!(asker.last_asked(), Some(named("panics")));
     assert_eq!(
         asker.ask(ask(Point::Idle, true), AMPLE),
         Asked::Answered(Answer::go_on()),
         "the thread lives on after a panic, and answers the next ask"
     );
+    assert_eq!(asker.last_asked(), None, "no rule stands at the point");
 }
 
 #[test]
@@ -186,6 +188,11 @@ fn a_rule_that_takes_too_long_gives_the_answer_of_an_unreached_list() {
     go.send(())
         .unwrap_or_else(|error| panic!("the rule waits: {error}"));
     asker.settle();
+    assert_eq!(
+        asker.last_asked(),
+        Some(named("waits")),
+        "the rule that held it"
+    );
     assert_eq!(
         asker.ask(ask(Point::Idle, true), AMPLE),
         Asked::Answered(Answer::go_on()),

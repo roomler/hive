@@ -20,7 +20,8 @@
 //! It fails open: where the daemon is not reached, nobody is there who would take an answer. It
 //! is on wherever the daemon takes answers, with no line in the installation's file of rules
 //! (`crates/hive/src/rules/order.rs`). It is code whose time is linear in the size of the input,
-//! so it may stand on a point of milliseconds.
+//! so it may stand on a point of milliseconds, and an input of more than [`READ_MOST`] bytes is not
+//! read, so that no call holds up the asks of another session.
 
 mod commands;
 mod words;
@@ -36,7 +37,7 @@ use commands::Dialect;
 pub const NAME: &str = "answers-are-the-persons";
 
 /// The reason of its refusal, which the agent reads.
-pub const REASON: &str = "Hive takes the answer to an item of the inbox from the person alone, and this call runs `hive answer` or names the route of an answer in a command that is no search, no commit and no text written into a file. The item waits for the person in the inbox: go on with work that does not need the answer, or end your turn";
+pub const REASON: &str = "Hive takes the answer to an item of the inbox from the person alone, and this call runs `hive answer`, or names the route of an answer in a command other than git, gh, grep, rg, jq, sed and cat. The item waits for the person in the inbox: go on with work that does not need the answer, or end your turn";
 
 /// The field of a call's input that describes the call to the person and is run by nobody.
 const DESCRIPTION: &str = "description";
@@ -50,6 +51,11 @@ const AFTER_THE_ITEM: [&str; 2] = ["/answer", "/defer"];
 /// The most bytes of what stands for the item in a route: an id, a number, or how a shell writes
 /// where it takes one from. The bound keeps the search linear.
 const ITEM_MOST: usize = 256;
+
+/// The most bytes of a call's input, as the harness gives it, that the rule reads: of all its texts
+/// together. It lets a longer one pass. The worst text of this size, shells within shells, is read
+/// in a few milliseconds of the ten that an ask has ([`ASK_MOST`](crate::list::asker::ASK_MOST)).
+const READ_MOST: usize = 16 * 1024;
 
 /// The rule.
 pub struct AnswersAreThePersons {
@@ -111,6 +117,9 @@ impl Rule for AnswersAreThePersons {
             ToolClass::Network | ToolClass::Browser | ToolClass::Connector(_) => None,
             ToolClass::Read | ToolClass::Write | ToolClass::Delegate => return None,
         };
+        if input.get().len() > READ_MOST {
+            return None;
+        }
         // An input nested deeper than the reader of JSON goes is none that a harness gives a tool.
         let input: Value = serde_json::from_str(input.get()).ok()?;
         answers(&input, runs).then(|| {
