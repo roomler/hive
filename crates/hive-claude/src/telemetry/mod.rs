@@ -29,9 +29,10 @@
 //! writes a request of the main thread, `repl_main_thread` and whatever a release puts after it, of
 //! the headless mode, `sdk`, and of a worker, `agent:` and its role, whose lines it holds;
 //! telemetry writes a side request, of which no transcript holds a line: the title of a session, a
-//! suggestion of a prompt, a search of the web and a compaction. Both derive its id from the
-//! harness's id of the request alone. One case is written by both sources: a request of a word of
-//! `query_source` that the table does not name, which telemetry writes as a side request, and of
+//! suggestion of a prompt, a search of the web, a compaction, a check of the quota, and the namer
+//! and the classifier of a session in the background ([`record::SIDE`]). Both derive its id from
+//! the harness's id of the request alone. One case is written by both sources: a request of a word
+//! of `query_source` that the table does not name, which telemetry writes as a side request, and of
 //! which a transcript holds a line as well: a request of the main thread, of the headless mode or
 //! of a worker under a word that a release brings. The store then holds two texts of the event
 //! under its one id, and its rule of the held event keeps telemetry's, whose uses are not reported
@@ -48,8 +49,8 @@
 //! search of the web and a request of a word that the table does not name
 //! ([`record::uses_reported`]), is written with a billing that says that its uses are not reported,
 //! and its cost is unknown, never a known cost without the fee (decision D18 of block B13, contract
-//! change #363); the title, a suggestion and a compaction use no tool of a server, and their uses
-//! are reported as none. A side request is written at the depth of the session, as the transcript
+//! change #363); every other side request uses no tool of a server, and its uses are reported as
+//! none. A side request is written at the depth of the session, as the transcript
 //! writes a request. A word of `query_source` that the table does not name is a side request too,
 //! written and counted as [`UNKNOWN_SOURCE`], and [`observe_naming`] gives each such word of a
 //! body, so that the daemon names it once in its diagnostics; a request that names no

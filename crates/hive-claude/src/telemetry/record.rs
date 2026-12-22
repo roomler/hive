@@ -15,13 +15,12 @@
 //! An `api_request` names the part of the harness that made the request in `query_source`, and
 //! [`writer`] says by it which source writes the request (decisions D14 and D19 of block B13): a
 //! request of the main thread, of the headless mode or of a worker is written by the transcript,
-//! which holds its line, and a side request (the title of a session, a suggestion of a prompt, a
-//! search of the web, a compaction), of which no transcript holds a line, by telemetry, from its
-//! model, its tokens and its `speed`. The words of the main thread and of a worker are known by
-//! how they start, so that a release that adds to them, as for a style of the output, keeps them
-//! the transcript's; any other word that the table does not name is telemetry's, and is counted.
-//! Block B13 keeps the table here, and decision D19 asks the nightly shapes of block B24 to carry
-//! the words, so that a word new in a release is a finding of the night.
+//! which holds its line, and a side request ([`SIDE`]), of which no transcript holds a line, by
+//! telemetry, from its model, its tokens and its `speed`. The words of the main thread and of a
+//! worker are known by how they start, so that a release that adds to them, as for a style of the
+//! output, keeps them the transcript's; any other word that the table does not name is telemetry's,
+//! and is counted. Block B13 keeps the table here, and decision D19 asks the nightly shapes of
+//! block B24 to carry the words, so that a word new in a release is a finding of the night.
 //!
 //! No other key is read. The attributes that name the person, the account, the organisation, the
 //! plan, the terminal or the machine, `user.*`, `organization.id`, `anthropic.plan`,
@@ -141,21 +140,27 @@ pub const OF_THE_TRANSCRIPT: [&str; 1] = ["sdk"];
 /// request the worker's transcript holds.
 pub const OF_THE_TRANSCRIPT_BY_START: [&str; 2] = ["repl_main_thread", "agent:"];
 
-/// The words of `query_source` of the side requests, of which no transcript holds a line, as
-/// release 2.1.347 writes them: the title of a session, a suggestion of a prompt, a search of the
-/// web and a compaction. A release that adds one adds it here with its fixture.
-pub const SIDE: [&str; 4] = [
+/// The words of `query_source` of the side requests, of which no transcript holds a line. Release
+/// 2.1.347 writes the title of a session, a suggestion of a prompt, a search of the web and a
+/// compaction. Release 2.1.354 adds the check of the quota, which an interactive session and one in
+/// the background make at their start, and the namer and the classifier of a session in the
+/// background. A release that adds one adds it here with its fixture.
+pub const SIDE: [&str; 7] = [
     "generate_session_title",
     "prompt_suggestion",
     "web_search_tool",
     "compact",
+    // As of release 2.1.354.
+    "quota_check",
+    "agent_namer",
+    "agent_classifier",
 ];
 
 /// The words of the side requests whose uses telemetry cannot name (decision D18 of block B13): a
 /// search of the web, whose fee stands on no record that telemetry reads. Telemetry writes such a
 /// request with uses that are not reported, so that its cost is unknown, and so it writes a request
-/// of every word that the table does not name ([`uses_reported`]). The title of a session, a
-/// suggestion of a prompt and a compaction use no tool of a server.
+/// of every word that the table does not name ([`uses_reported`]). The others use no tool of a
+/// server.
 pub const USES_UNREPORTED: [&str; 1] = ["web_search_tool"];
 
 /// Whether telemetry names every use of a side request of `query_source` `source`: not for a word
