@@ -33,6 +33,14 @@
 //! (`install/`): `install` waits, as `start` does, until the daemon answers, and `uninstall`
 //! stops the daemon of the home once its entry is gone.
 //!
+//! A daemon answers once it has read its events, which takes minutes on a home of many, and it says
+//! in a file of the home that it starts and how far it is (`starting.rs`). `start`, `stop`,
+//! `restart` and `install` wait for as long as that word stands and the process that wrote it runs,
+//! and say once how far it is where the wait is longer than a moment: only a daemon that says
+//! nothing for [`WAIT_MOST`] has failed. Where the word of one stands still for [`STILL_MOST`],
+//! they say so once, with the log and how a person ends that process, and wait on. `start` starts no second daemon beside one that starts, and
+//! `status` says of one that it starts, with the code of a daemon that does not run yet.
+//!
 //! `stop` asks over the API's own door, with the token of `api.json`, at the daemon's own path
 //! `POST /daemon/stop` (`paths.rs`), so that it works alike on the three systems. A daemon that
 //! does not answer is not killed: the command says so and ends with 1.
@@ -46,7 +54,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::background::{program, spawn_detached};
+use super::background::{Spawned, program, spawn_detached};
 use super::hook_key;
 use super::install::{self, Done, Entry, Warning};
 use super::kept::read_kept;
@@ -55,6 +63,7 @@ use super::lock::HomeLock;
 use super::logs::{LOG_FILE, LOGS};
 use super::paths::STOP;
 use super::sources::{SystemClock, SystemEntropy, pause};
+use super::starting::{self, Word};
 use crate::cli::client::{Client, NotTheDaemon};
 
 /// What `hive daemon` prints where it does not know its words.
@@ -64,13 +73,23 @@ pub const USAGE: &str = "usage: hive daemon [--until-stdin-ends] [--detached] [-
 /// says it on Linux.
 pub const NOT_RUNNING: u8 = 3;
 
-/// How long `start` waits for the daemon to answer, and `stop` for the lock of the home to be
-/// free. A real-time wait of a command line, on `Deadline` of `sources.rs`.
+/// How long `start` waits for a daemon that says nothing to answer, and `stop` for the lock of the
+/// home to be free. A daemon that says that it starts (`starting.rs`) is waited for as long as it
+/// says so. A real-time wait of a command line, on `Deadline` of `sources.rs`.
 pub const WAIT_MOST: Duration = Duration::from_secs(15);
 
 /// The pause between two looks of a command at the daemon that it waits for: [`WAIT_MOST`] is a
 /// count of these (`sources::pause`), so no command reads a clock.
 const LOOK_PAUSE: Duration = Duration::from_millis(100);
+
+/// How many looks at a daemon that says that it starts a command takes before it says that it waits,
+/// and how far the daemon is: three seconds.
+const LOOKS_BEFORE_WORD: u128 = 30;
+
+/// How long the word of a daemon that starts stands still, with the same step and the same count,
+/// before a command that waits for it says so. A migration or one group of many events may hold a
+/// step for minutes, so the command waits on.
+const STILL_MOST: Duration = Duration::from_secs(10 * 60);
 
 /// How long one request of a command waits for each step of its answer, a timeout of its socket.
 const ASK_WAIT: Duration = Duration::from_secs(5);
@@ -189,19 +208,26 @@ pub fn run(
             if hook_key::in_home(home) {
                 let _ = writeln!(errors, "hive daemon stop: {}", hook_key::DOWN_LINE);
             }
-            stop(home, output, errors)
+            stop(home, &mut || pause(LOOK_PAUSE), output, errors)
         }
-        Command::Restart => match stop(home, output, errors) {
+        Command::Restart => match stop(home, &mut || pause(LOOK_PAUSE), output, errors) {
             stopped if stopped == ExitCode::SUCCESS => start(home, output, errors),
             failed => failed,
         },
         Command::Status => status(home, output, errors),
-        Command::Install => installed(home, output, errors),
+        Command::Install => installed(
+            home,
+            &mut install::install,
+            &mut || pause(LOOK_PAUSE),
+            output,
+            errors,
+        ),
         Command::Uninstall => uninstalled(home, output, errors),
     }
 }
 
-/// Whether the daemon of a home answers `GET /v1/installation` with the proof of its nonce.
+/// Whether the daemon of a home answers `GET /v1/installation` with the proof of its nonce, or says
+/// that it starts: a home whose daemon does neither has none that a registration would start twice.
 #[cfg_attr(
     not(any(windows, target_os = "macos")),
     allow(
@@ -210,7 +236,7 @@ pub fn run(
     )
 )]
 pub(crate) fn answers(home: &Path) -> bool {
-    answering(home).is_some()
+    answering(home).is_some() || starting::word(home).is_some()
 }
 
 /// The entry of the home for the program that runs now, or the error said.
@@ -228,13 +254,23 @@ fn entry_of(home: &Path, words: &str, errors: &mut dyn Write) -> Option<Entry> {
     }
 }
 
+/// What registers an entry on the system, as [`install::install`] does.
+type Register<'a> = dyn FnMut(&Entry) -> io::Result<(Done, Vec<Warning>)> + 'a;
+
 /// `hive daemon install`: registers the entry of the home, which starts the daemon now where none
-/// runs, and waits within [`WAIT_MOST`] until the daemon answers.
-fn installed(home: &Path, output: &mut dyn Write, errors: &mut dyn Write) -> ExitCode {
+/// runs, and waits until the daemon answers ([`awaited`]). `register` makes the entry on the system,
+/// and `pauses` waits between two looks.
+fn installed(
+    home: &Path,
+    register: &mut Register<'_>,
+    pauses: &mut dyn FnMut(),
+    output: &mut dyn Write,
+    errors: &mut dyn Write,
+) -> ExitCode {
     let Some(entry) = entry_of(home, "install", errors) else {
         return ExitCode::FAILURE;
     };
-    let (done, warnings) = match install::install(&entry) {
+    let (done, warnings) = match register(&entry) {
         Ok(done) => done,
         Err(error) => {
             let _ = writeln!(
@@ -259,24 +295,30 @@ fn installed(home: &Path, output: &mut dyn Write, errors: &mut dyn Write) -> Exi
         Done::AlreadyInstalled => "was installed already",
         _ => "is installed",
     };
-    for _ in 0..looks() {
-        if let Some((_, installation)) = answering(&entry.home) {
-            let _ = writeln!(
-                output,
-                "hive daemon: the entry {} {said}, and starts the daemon of {} at each logon. It runs {}",
-                entry.name(),
-                entry.home.display(),
-                named(&entry.home, &installation)
-            );
-            return ExitCode::SUCCESS;
-        }
-        pause(LOOK_PAUSE);
+    let mut seen = Watch::default();
+    let waited = awaited(
+        &mut seen,
+        &mut || starting::word(&entry.home),
+        &mut || answering(&entry.home),
+        &mut || Ok(None),
+        &mut |said, word| say_that_it_starts(output, &entry.home, said, word),
+        pauses,
+    );
+    if let Waited::Answered((_, installation)) = waited {
+        let _ = writeln!(
+            output,
+            "hive daemon: the entry {} {said}, and starts the daemon of {} at each logon. It runs {}",
+            entry.name(),
+            entry.home.display(),
+            named(&entry.home, &installation)
+        );
+        return ExitCode::SUCCESS;
     }
     let _ = writeln!(
         errors,
-        "hive daemon install: the entry {} {said}, but its daemon did not answer within {} s. The end of its log:\n{}",
+        "hive daemon install: the entry {} {said}, but {}. The end of its log:\n{}",
         entry.name(),
-        WAIT_MOST.as_secs(),
+        unanswered("its daemon", &seen, starting::runs),
         log_end(&entry.home)
     );
     ExitCode::FAILURE
@@ -313,7 +355,7 @@ fn uninstalled(home: &Path, output: &mut dyn Write, errors: &mut dyn Write) -> E
         _ => format!("the entry {} is removed", entry.name()),
     };
     let _ = writeln!(output, "hive daemon: {said}");
-    stop(&entry.home, output, errors)
+    stop(&entry.home, &mut || pause(LOOK_PAUSE), output, errors)
 }
 
 /// The daemon of a home that answers `GET /v1/installation` with the proof of its nonce, and the
@@ -344,8 +386,173 @@ fn named(home: &Path, installation: &Value) -> String {
     }
 }
 
+/// How the wait of a command for a daemon to answer ended.
+#[derive(Debug)]
+enum Waited<T> {
+    /// It answered.
+    Answered(T),
+    /// The process that the command started ended first, with this code.
+    Ended(Option<i32>),
+    /// The system did not say whether that process runs.
+    Unknown(io::Error),
+    /// It did not answer, and said nothing for [`WAIT_MOST`].
+    Silent,
+}
+
+/// What a command says of a daemon that starts while it waits for it, each once in a wait.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Said {
+    /// It starts, and how far it is.
+    Starts,
+    /// Its word stands still for [`STILL_MOST`].
+    Still,
+}
+
+/// What a command that waits has seen of the word of the daemon.
+#[derive(Default)]
+struct Watch {
+    /// The looks that found no word since the last that found one.
+    silent: u128,
+    /// The looks that found a word.
+    starts: u128,
+    /// The looks at which the last word stood as it was.
+    still: u128,
+    /// Whether the command said that the word stands still.
+    said_still: bool,
+    /// The last word found.
+    last: Option<Word>,
+}
+
+impl Watch {
+    /// Whether the command waits on: the daemon said something within [`WAIT_MOST`].
+    fn waits(&self) -> bool {
+        self.silent < looks_within(WAIT_MOST)
+    }
+
+    /// Takes what one look found, and gives what the command says of it now.
+    fn takes(&mut self, word: Option<&Word>) -> Option<Said> {
+        let Some(word) = word else {
+            self.silent += 1;
+            return None;
+        };
+        self.silent = 0;
+        self.starts += 1;
+        if self.last.as_ref() == Some(word) {
+            self.still += 1;
+        } else {
+            self.still = 0;
+            self.last = Some(*word);
+        }
+        if self.starts == LOOKS_BEFORE_WORD {
+            return Some(Said::Starts);
+        }
+        if self.still >= looks_within(STILL_MOST) && !self.said_still {
+            self.said_still = true;
+            return Some(Said::Still);
+        }
+        None
+    }
+}
+
+/// Waits for the daemon of a home until it answers, for as long as it says that it starts
+/// (`starting.rs`), and for [`WAIT_MOST`] where it says nothing. `answered` asks the daemon, `word`
+/// reads its word, and `ended` says whether the process that the command started has ended. `say`
+/// gets what `seen` gives of the word ([`Watch::takes`]), and `pauses` waits between two looks.
+///
+/// A process that ended with 0 before the daemon answered found the home held by another daemon
+/// (`listen.rs`, The start), so the command waits for that one.
+fn awaited<T>(
+    seen: &mut Watch,
+    word: &mut dyn FnMut() -> Option<Word>,
+    answered: &mut dyn FnMut() -> Option<T>,
+    ended: &mut dyn FnMut() -> io::Result<Option<Option<i32>>>,
+    say: &mut dyn FnMut(Said, &Word),
+    pauses: &mut dyn FnMut(),
+) -> Waited<T> {
+    let mut held = false;
+    while seen.waits() {
+        // The daemon takes its word back before it can answer, so the word is read first: one that
+        // is gone is followed by an answer, or by silence.
+        let stands = word();
+        if let Some(answer) = answered() {
+            return Waited::Answered(answer);
+        }
+        let said = seen.takes(stands.as_ref());
+        if let (Some(said), Some(word)) = (said, &stands) {
+            say(said, word);
+        }
+        if !held {
+            match ended() {
+                Ok(Some(Some(0))) => held = true,
+                Ok(Some(code)) => return Waited::Ended(code),
+                Ok(None) => {}
+                Err(error) => return Waited::Unknown(error),
+            }
+        }
+        pauses();
+    }
+    if held {
+        Waited::Ended(Some(0))
+    } else {
+        Waited::Silent
+    }
+}
+
+/// Says that a command waits for a daemon that starts and how far the daemon is, or that the word of
+/// the daemon stands still, where its log is and how a person ends it.
+fn say_that_it_starts(output: &mut dyn Write, home: &Path, said: Said, word: &Word) {
+    let (id, step) = (word.process.id, word.step);
+    let _ = match said {
+        Said::Starts => writeln!(
+            output,
+            "hive daemon: the daemon of {} starts, the process {id}: {step}. This command waits for it",
+            home.display()
+        ),
+        Said::Still => writeln!(
+            output,
+            "hive daemon: the daemon of {}, the process {id}, says nothing new for {} minutes: {step}. This command waits on. The log of the daemon is {}, and `{}` ends the process",
+            home.display(),
+            STILL_MOST.as_secs() / 60,
+            home.join(LOGS).join(LOG_FILE).display(),
+            ends(id)
+        ),
+    };
+    let _ = output.flush();
+}
+
+/// The command with which a person ends a process on this system.
+fn ends(process: u32) -> String {
+    if cfg!(windows) {
+        format!("taskkill /F /PID {process}")
+    } else {
+        format!("kill {process}")
+    }
+}
+
+/// Why a wait ended with no answer of the daemon that `which` names. A daemon that said that it
+/// starts is not said to have been silent: `runs` says whether its process still runs.
+fn unanswered(which: &str, seen: &Watch, runs: impl FnOnce(&Word) -> bool) -> String {
+    let within = WAIT_MOST.as_secs();
+    match &seen.last {
+        None => format!("{which} did not answer within {within} s, and did not say that it starts"),
+        Some(word) => {
+            let (id, step) = (word.process.id, word.step);
+            if runs(word) {
+                format!(
+                    "the daemon of the home, the process {id}, said that it starts, and did not answer within {within} s of its last word: {step}"
+                )
+            } else {
+                format!(
+                    "the daemon of the home, the process {id}, said that it starts, and ended before it served. Its last word: {step}"
+                )
+            }
+        }
+    }
+}
+
 /// `hive daemon start`: done where the daemon of the home answers already, and else once the one
-/// that it starts detached answers, within [`WAIT_MOST`].
+/// that it starts detached answers ([`awaited`]). Where a daemon of the home says that it starts,
+/// it starts none, and waits for that one.
 fn start(home: &Path, output: &mut dyn Write, errors: &mut dyn Write) -> ExitCode {
     if let Some((_, installation)) = answering(home) {
         let _ = writeln!(
@@ -356,26 +563,37 @@ fn start(home: &Path, output: &mut dyn Write, errors: &mut dyn Write) -> ExitCod
         );
         return ExitCode::SUCCESS;
     }
-    let spawned = program().and_then(|program| spawn_detached(&program, home));
-    let mut spawned = match spawned {
-        Ok(spawned) => spawned,
-        Err(error) => {
-            let _ = writeln!(
-                errors,
-                "hive daemon start: the daemon did not start: {error}"
-            );
-            return ExitCode::FAILURE;
+    let mut spawned = None;
+    if starting::word(home).is_none() {
+        match program().and_then(|program| spawn_detached(&program, home)) {
+            Ok(started) => spawned = Some(started),
+            Err(error) => {
+                let _ = writeln!(
+                    errors,
+                    "hive daemon start: the daemon did not start: {error}"
+                );
+                return ExitCode::FAILURE;
+            }
         }
-    };
-    for _ in 0..looks() {
-        if let Some((_, installation)) = answering(home) {
+    }
+    let mut seen = Watch::default();
+    let waited = awaited(
+        &mut seen,
+        &mut || starting::word(home),
+        &mut || answering(home),
+        &mut || spawned.as_mut().map_or(Ok(None), Spawned::ended),
+        &mut |said, word| say_that_it_starts(output, home, said, word),
+        &mut || pause(LOOK_PAUSE),
+    );
+    match waited {
+        Waited::Answered((_, installation)) => {
             let _ = writeln!(
                 output,
                 "hive daemon: started in {}, {}",
                 home.display(),
                 named(home, &installation)
             );
-            if !spawned.broke_away {
+            if spawned.is_some_and(|spawned| !spawned.broke_away) {
                 let _ = writeln!(
                     output,
                     "hive daemon: the job of this command line lets no process leave it, so the daemon ends when the job does"
@@ -383,44 +601,54 @@ fn start(home: &Path, output: &mut dyn Write, errors: &mut dyn Write) -> ExitCod
             }
             return ExitCode::SUCCESS;
         }
-        match spawned.ended() {
-            Ok(Some(code)) => {
-                let code = code.map_or_else(
-                    || "no exit code".to_owned(),
-                    |code| format!("the exit code {code}"),
-                );
-                let _ = writeln!(
-                    errors,
-                    "hive daemon start: the daemon ended with {code} before it answered. The end of its log:\n{}",
-                    log_end(home)
-                );
-                return ExitCode::FAILURE;
-            }
-            Ok(None) => {}
-            Err(error) => {
-                let _ = writeln!(
-                    errors,
-                    "hive daemon start: the system did not say whether the daemon runs: {error}"
-                );
-                return ExitCode::FAILURE;
-            }
+        Waited::Ended(code) => {
+            let code = code.map_or_else(
+                || "no exit code".to_owned(),
+                |code| format!("the exit code {code}"),
+            );
+            let _ = writeln!(
+                errors,
+                "hive daemon start: the daemon ended with {code} before it answered. The end of its log:\n{}",
+                log_end(home)
+            );
         }
-        pause(LOOK_PAUSE);
+        Waited::Unknown(error) => {
+            let _ = writeln!(
+                errors,
+                "hive daemon start: the system did not say whether the daemon runs: {error}"
+            );
+        }
+        Waited::Silent => {
+            let (which, left) = spawned.map_or_else(
+                || ("the daemon".to_owned(), String::new()),
+                |spawned| {
+                    (
+                        format!("the daemon, the process {},", spawned.process),
+                        format!(" The process {} is left running.", spawned.process),
+                    )
+                },
+            );
+            let _ = writeln!(
+                errors,
+                "hive daemon start: {}.{left} The end of its log:\n{}",
+                unanswered(&which, &seen, starting::runs),
+                log_end(home)
+            );
+        }
     }
-    let _ = writeln!(
-        errors,
-        "hive daemon start: the daemon, the process {}, did not answer within {} s. It is left running. The end of its log:\n{}",
-        spawned.process,
-        WAIT_MOST.as_secs(),
-        log_end(home)
-    );
     ExitCode::FAILURE
 }
 
 /// `hive daemon stop`: asks the daemon of the home to stop through its own door, and waits within
-/// [`WAIT_MOST`] until the lock of the home is free. Done where no daemon runs. A daemon that does
-/// not answer is not killed: the command says so, and ends with 1.
-fn stop(home: &Path, output: &mut dyn Write, errors: &mut dyn Write) -> ExitCode {
+/// [`WAIT_MOST`] until the lock of the home is free. Done where no daemon runs. A daemon that says
+/// that it starts takes no stop yet: the command waits for it, and asks it then. A daemon that does
+/// not answer is not killed: the command says so, and ends with 1. `pauses` waits between two looks.
+fn stop(
+    home: &Path,
+    pauses: &mut dyn FnMut(),
+    output: &mut dyn Write,
+    errors: &mut dyn Write,
+) -> ExitCode {
     if !home.is_dir() {
         let _ = writeln!(output, "hive daemon: no daemon runs in {}", home.display());
         return ExitCode::SUCCESS;
@@ -429,7 +657,21 @@ fn stop(home: &Path, output: &mut dyn Write, errors: &mut dyn Write) -> ExitCode
     // A daemon that took the stop lets go of the lock of its home last. One that did not, and
     // holds the lock all the same, may be in its start or its stop: the wait gives it the time,
     // and a daemon in its start that writes its api.json meanwhile is asked then.
-    for _ in 0..looks() {
+    let mut seen = Watch::default();
+    while seen.waits() {
+        let stands = starting::word(home);
+        let said = seen.takes(stands.as_ref());
+        if let Some(word) = &stands {
+            if let Some(said) = said {
+                say_that_it_starts(output, home, said, word);
+            }
+            why = Some(NotAsked {
+                text: "it starts, and takes no stop yet".to_owned(),
+                missing: true,
+            });
+            pauses();
+            continue;
+        }
         match HomeLock::probe(home) {
             Ok(false) => {
                 let said = if why.is_none() {
@@ -452,7 +694,7 @@ fn stop(home: &Path, output: &mut dyn Write, errors: &mut dyn Write) -> ExitCode
         if why.as_ref().is_some_and(|why| why.missing) {
             why = asked_to_stop(home);
         }
-        pause(LOOK_PAUSE);
+        pauses();
     }
     let why = why.map(|why| why.text);
     let process = read_kept(home)
@@ -506,7 +748,7 @@ fn asked_to_stop(home: &Path) -> Option<NotAsked> {
 }
 
 /// `hive daemon status`: names the daemon of the home that answers, and ends with
-/// [`NOT_RUNNING`] where none does.
+/// [`NOT_RUNNING`] where none does. It says of one that starts that it starts, and how far it is.
 fn status(home: &Path, output: &mut dyn Write, errors: &mut dyn Write) -> ExitCode {
     if let Some((_, installation)) = answering(home) {
         let _ = writeln!(
@@ -517,13 +759,22 @@ fn status(home: &Path, output: &mut dyn Write, errors: &mut dyn Write) -> ExitCo
         );
         return ExitCode::SUCCESS;
     }
-    let _ = writeln!(errors, "hive daemon: no daemon runs in {}", home.display());
+    let _ = match starting::word(home) {
+        Some(word) => writeln!(
+            errors,
+            "hive daemon: the daemon of {} starts, the process {}: {}. It does not answer yet",
+            home.display(),
+            word.process.id,
+            word.step
+        ),
+        None => writeln!(errors, "hive daemon: no daemon runs in {}", home.display()),
+    };
     ExitCode::from(NOT_RUNNING)
 }
 
-/// How many looks a command takes within [`WAIT_MOST`].
-fn looks() -> u128 {
-    WAIT_MOST.as_millis() / LOOK_PAUSE.as_millis()
+/// How many looks a command takes within a time.
+fn looks_within(time: Duration) -> u128 {
+    time.as_millis() / LOOK_PAUSE.as_millis()
 }
 
 /// The last lines of the log of the home, or a line that says why there are none.
@@ -544,7 +795,255 @@ mod tests {
     use hive_testkit::runner::home::Home;
 
     use super::super::hook_key::{Ask, Keys};
+    use super::super::sources::{Process, process};
+    use super::super::starting::{STARTING_FILE, Step, write_word};
     use super::*;
+
+    /// How many looks a command takes at a daemon that says nothing.
+    fn looks() -> u128 {
+        looks_within(WAIT_MOST)
+    }
+
+    /// The word of a daemon that has read some of its events.
+    const STARTS: Word = Word {
+        process: Process { id: 41, made: 7 },
+        step: Step::Reads {
+            read: 120,
+            of: 1800,
+        },
+    };
+
+    /// What a wait for a daemon did: how it ended, how many pauses it took, and the words that it
+    /// said. The daemon says that it starts for its first `starts` looks and answers after
+    /// `answers` of them, and the process that the command started ends at the look `ends` with its
+    /// code.
+    fn waited(
+        starts: u128,
+        answers: Option<u128>,
+        ends: Option<(u128, i32)>,
+    ) -> (Waited<()>, u128, Vec<(Said, Word)>) {
+        let look = std::cell::Cell::new(0_u128);
+        let mut said = Vec::new();
+        let ended = awaited(
+            &mut Watch::default(),
+            &mut || (look.get() < starts).then_some(STARTS),
+            &mut || answers.filter(|at| look.get() >= *at).map(drop),
+            &mut || {
+                Ok(ends
+                    .filter(|(at, _)| look.get() >= *at)
+                    .map(|(_, code)| Some(code)))
+            },
+            &mut |what, word| said.push((what, *word)),
+            &mut || look.set(look.get() + 1),
+        );
+        (ended, look.get(), said)
+    }
+
+    /// A daemon that reads many events says that it starts for minutes before it answers: the wait
+    /// goes on for as long as it does, and says once how far it is. The start of a home of 1.8
+    /// million events took more than two minutes and was called a failure after fifteen seconds.
+    #[test]
+    fn a_daemon_that_says_that_it_starts_is_waited_for_until_it_answers() {
+        let slow = 20 * looks();
+        let (ended, pauses, said) = waited(slow, Some(slow + 3), None);
+        assert!(matches!(ended, Waited::Answered(())), "{ended:?}");
+        assert_eq!(pauses, slow + 3);
+        assert_eq!(said, [(Said::Starts, STARTS)], "how far it is, said once");
+        // A start of a moment says nothing.
+        let (ended, _, said) = waited(5, Some(5), None);
+        assert!(matches!(ended, Waited::Answered(())), "{ended:?}");
+        assert_eq!(said, []);
+    }
+
+    /// The bound holds for a daemon that says nothing, counted from its last word.
+    #[test]
+    fn a_daemon_that_says_nothing_is_waited_for_within_the_bound() {
+        let (ended, pauses, said) = waited(0, None, None);
+        assert!(matches!(ended, Waited::Silent), "{ended:?}");
+        assert_eq!(pauses, looks());
+        assert_eq!(said, []);
+        let (ended, pauses, _) = waited(400, None, None);
+        assert!(matches!(ended, Waited::Silent), "{ended:?}");
+        assert_eq!(pauses, 400 + looks());
+    }
+
+    /// A process that failed ends the wait at once, also beside its last word. One that ended with
+    /// 0 found the home held by another daemon, and the wait goes on for that one.
+    #[test]
+    fn a_process_that_ended_ends_the_wait_but_where_another_daemon_holds_the_home() {
+        let (ended, pauses, _) = waited(400, None, Some((7, 1)));
+        assert!(matches!(ended, Waited::Ended(Some(1))), "{ended:?}");
+        assert_eq!(pauses, 7);
+        let (ended, _, _) = waited(400, Some(402), Some((7, 0)));
+        assert!(matches!(ended, Waited::Answered(())), "{ended:?}");
+        let (ended, pauses, _) = waited(0, None, Some((7, 0)));
+        assert!(matches!(ended, Waited::Ended(Some(0))), "{ended:?}");
+        assert_eq!(pauses, looks());
+    }
+
+    /// A word that stands still for ten minutes is said once, and the wait goes on. A word that moves
+    /// is none that stands still, however long the start takes.
+    #[test]
+    fn a_word_that_stands_still_for_ten_minutes_is_said_once_and_waited_for() {
+        let still = looks_within(STILL_MOST);
+        assert_eq!(still, 6_000);
+        let (ended, pauses, said) = waited(3 * still, Some(3 * still), None);
+        assert!(matches!(ended, Waited::Answered(())), "{ended:?}");
+        assert_eq!(pauses, 3 * still);
+        assert_eq!(said, [(Said::Starts, STARTS), (Said::Still, STARTS)]);
+        let (_, _, said) = waited(still, Some(still), None);
+        assert_eq!(said, [(Said::Starts, STARTS)], "a moment less than that");
+        let mut seen = Watch::default();
+        let mut said = Vec::new();
+        for look in 0..3 * still {
+            let moves = Word {
+                step: Step::Reads {
+                    read: u64::try_from(look / 1_000).expect("a count"),
+                    of: 1800,
+                },
+                ..STARTS
+            };
+            said.extend(seen.takes(Some(&moves)));
+        }
+        assert_eq!(said, [Said::Starts], "a word that moves");
+        let mut output = Vec::new();
+        say_that_it_starts(&mut output, Path::new("home"), Said::Still, &STARTS);
+        let output = String::from_utf8(output).expect("text");
+        for part in [
+            "the process 41, says nothing new for 10 minutes: it has read 120 of its 1800 events",
+            "waits on",
+            "daemon.log",
+            if cfg!(windows) {
+                "`taskkill /F /PID 41`"
+            } else {
+                "`kill 41`"
+            },
+        ] {
+            assert!(output.contains(part), "{part}: {output}");
+        }
+    }
+
+    /// The words of a wait that ended with no answer say what was seen: a daemon that said that it
+    /// starts and was killed did not keep silent.
+    #[test]
+    fn a_daemon_that_ended_in_its_start_is_not_said_to_have_kept_silent() {
+        let mut seen = Watch::default();
+        let said = unanswered("the daemon", &seen, |_| panic!("no process is known"));
+        assert_eq!(
+            said,
+            "the daemon did not answer within 15 s, and did not say that it starts"
+        );
+        seen.takes(Some(&STARTS));
+        seen.takes(None);
+        let ended = unanswered("the daemon", &seen, |_| false);
+        assert_eq!(
+            ended,
+            "the daemon of the home, the process 41, said that it starts, and ended before it served. Its last word: it has read 120 of its 1800 events"
+        );
+        let runs = unanswered("the daemon", &seen, |_| true);
+        assert!(
+            runs.contains("did not answer within 15 s of its last word") && !runs.contains("ended"),
+            "{runs}"
+        );
+    }
+
+    /// A home in which this process stands for a daemon that starts: it holds the lock and writes the
+    /// word. The gives of `after` run in the pauses of a command: at the pause `until` the daemon
+    /// takes its word back, and its lock where `frees` says so.
+    fn starts_until(home: &Path, until: u128, frees: bool) -> impl FnMut() {
+        let mut lock = Some(HomeLock::take(home).expect("the lock of the home"));
+        let starts = Word {
+            process: process(std::process::id()).expect("the system names this process"),
+            step: Step::Opens,
+        };
+        write_word(home, &starts).expect("the word is written");
+        let home = home.to_owned();
+        let mut pauses = 0;
+        move || {
+            pauses += 1;
+            if pauses == until {
+                std::fs::remove_file(home.join(STARTING_FILE)).expect("the word goes");
+                if frees {
+                    drop(lock.take());
+                }
+            }
+        }
+    }
+
+    /// A stop of a daemon that starts waits for as long as the daemon says so, far beyond the bound
+    /// for one that says nothing, and says how far it is. It ends once the lock of the home is free.
+    #[test]
+    fn a_stop_waits_beyond_its_bound_for_a_daemon_that_says_that_it_starts() {
+        let home = Home::new("stop-waits").expect("a home of the test");
+        let slow = 3 * looks();
+        let mut daemon = starts_until(home.folder(), slow, true);
+        let mut pauses = 0;
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        let code = stop(
+            home.folder(),
+            &mut || {
+                pauses += 1;
+                daemon();
+            },
+            &mut output,
+            &mut errors,
+        );
+        let said = String::from_utf8_lossy(&output).into_owned();
+        assert_eq!(
+            code,
+            ExitCode::SUCCESS,
+            "{}",
+            String::from_utf8_lossy(&errors)
+        );
+        assert_eq!(pauses, slow, "it ends at the first look after the word");
+        assert_eq!(
+            said.matches(" starts, the process ").count(),
+            1,
+            "how far it is, said once: {said}"
+        );
+        assert!(said.contains("no daemon runs in"), "{said}");
+    }
+
+    /// An install beside a daemon of the home that starts, as one that another command started,
+    /// waits for that one as long as it says so. The entry that it registers is one of the test, and
+    /// none of the system.
+    #[test]
+    fn an_install_waits_beyond_its_bound_for_a_daemon_that_says_that_it_starts() {
+        let home = Home::new("install-waits").expect("a home of the test");
+        let slow = 3 * looks();
+        let mut daemon = starts_until(home.folder(), slow, false);
+        let mut pauses = 0;
+        let mut registered = 0;
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        let code = installed(
+            home.folder(),
+            &mut |_| {
+                registered += 1;
+                Ok((Done::Installed, Vec::new()))
+            },
+            &mut || {
+                pauses += 1;
+                daemon();
+            },
+            &mut output,
+            &mut errors,
+        );
+        let output = String::from_utf8_lossy(&output).into_owned();
+        let errors = String::from_utf8_lossy(&errors).into_owned();
+        assert_eq!(registered, 1);
+        assert_eq!(
+            output.matches(" starts, the process ").count(),
+            1,
+            "how far it is, said once: {output}"
+        );
+        // This process takes its word back and never answers, so the bound holds from then on.
+        assert_eq!(pauses, slow + looks(), "{errors}");
+        assert_eq!(code, ExitCode::FAILURE, "{errors}");
+        assert!(
+            errors.contains("said that it starts, and did not answer within 15 s"),
+            "{errors}"
+        );
+    }
 
     /// A stop says that the hooks of the form http are lost while the daemon is down, and an
     /// uninstall refuses before it removes anything, where the home holds a key of the hooks.

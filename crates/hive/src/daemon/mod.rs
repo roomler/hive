@@ -20,6 +20,7 @@
 //! - [`hook_key`]: the key that admits the path of a hook alone, for the hooks of the type `http`,
 //!   kept across starts.
 //! - [`keep`]: the one writer of the store, which takes jobs from a queue of a bound.
+//! - [`starting`]: what a daemon says of itself while it starts, for the commands that wait for it.
 //! - [`stamp`]: the stamp of a hook, from which the ids of what it makes are drawn, and which
 //!   names its input.
 //! - [`taken`]: the inputs of hooks that the daemon took, by their stamps, so that each is taken
@@ -108,6 +109,7 @@ pub mod session;
 pub mod sources;
 pub mod spool;
 pub mod stamp;
+pub mod starting;
 pub mod taken;
 pub mod telemetry;
 pub mod ui;
