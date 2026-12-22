@@ -160,19 +160,20 @@
 //!
 //! # The connections of a run
 //!
-//! A run asks 10,106 requests and streams of the mock. It asks its requests over a connection that
-//! it keeps while the server keeps it (the module doc of `client.rs`, The connection that a check
-//! keeps), and opens a connection of its own for each stream, for each request whose case frames
-//! its body itself, for its first request, and for the request after each answer that ended its
-//! connection. Its first request, `GET /v1/installation`, says `Connection: close`, as each stream
-//! and each request whose case frames its body itself says it, so that a run holds a server to the
-//! close that a request asks for on a plain request as well: a server that keeps such a connection
-//! open stops the check there. It ends the connection that it keeps, and every stream, with a
-//! reset, which leaves no place waiting on either side, and waits for the server's close after an
-//! answer that ends a connection, so that the place that a closed connection keeps for minutes
-//! (`TIME_WAIT`) lies on the server's port. Either way a place in `TIME_WAIT` holds a port of the
-//! machine of both sides of the loopback, and a run that opened one connection for each request
-//! left thousands of them: several runs on one machine at once took every free port that it had.
+//! A run asks 10,636 requests and streams of the mock, which names no conversations, and 10,649 of
+//! a server that names them. It asks its requests over a connection that it keeps while the server
+//! keeps it (the module doc of `client.rs`, The connection that a check keeps), and opens a
+//! connection of its own for each stream, for each request whose case frames its body itself, for
+//! its first request, and for the request after each answer that ended its connection. Its first
+//! request, `GET /v1/installation`, says `Connection: close`, as each stream and each request whose
+//! case frames its body itself says it, so that a run holds a server to the close that a request
+//! asks for on a plain request as well: a server that keeps such a connection open stops the check
+//! there. It ends the connection that it keeps, and every stream, with a reset, which leaves no
+//! place waiting on either side, and waits for the server's close after an answer that ends a
+//! connection, so that the place that a closed connection keeps for minutes (`TIME_WAIT`) lies on
+//! the server's port. Either way a place in `TIME_WAIT` holds a port of the machine of both sides
+//! of the loopback, and a run that opened one connection for each request left thousands of them:
+//! several runs on one machine at once took every free port that it had.
 //!
 //! Against a server of the seed log that keeps the contract, a run opens at most
 //! [`RUN_CONNECTIONS_MOST`], and one more for each time that it asks for a stream again (below):
@@ -180,23 +181,25 @@
 //! takes. The test of the mock holds what a run sends to it ([`Asked::sent`]) to this bound, as it
 //! holds what a run opens to the next. Against a server that keeps a connection wherever a request
 //! lets it, as the mock does, it opens at most [`KEPT_RUN_CONNECTIONS_MOST`], and one more for each
-//! stream that it asks again. Against the mock it opens 2,111.
+//! stream that it asks again. Against the mock it opens 2,112, and 2,114 against a server that names
+//! the conversations.
 //!
-//! Each bound stands a route above its count. The first, 10,232, stands 126 above 10,106: a list that
-//! pages and narrows asks about as many as the route of the router, which asks 126 by a count of
-//! the requests of a run on its path and on the paths near it, 21 of them pages of the walks of its
-//! narrowed lists. The second, 2,237, stands the same 126 above 2,111: a route opens at most one
-//! connection for each request that it asks, where each of its answers ends its connection, though
-//! the route of the router opens 1 against the mock. The route of the findings asks 111 and opens
-//! 1, and the route of the tasks asks 149 and opens 1, by what each adds to the counts of a run, on
-//! a seed log that holds no finding and no task, so that their walks are of one page. So the check
-//! can gain one such route before the test of the mock meets a bound, and the change that gives the
-//! check a route raises each bound by what that route asks and opens, so that it keeps its margin.
-//! A change that makes the seed log longer raises them in the same way, by what the follower and
-//! the walks of the check ask and open more on the longer log. The inbox, with the five events of
-//! its items in the seed log and the cases of its commands, raised the two counts by 917 and 205.
-//! The two routes of the conversations raised the two bounds by 163 and 2, what a run asks and opens
-//! of a server that names them. Of one that does not, as the mock without them, it asks 150.
+//! Each bound stands a route above the count of a server that names the conversations. The first,
+//! 10,775, stands 126 above 10,649: a list that pages and narrows asks about as many as the route
+//! of the router, which asks 126 by a count of the requests of a run on its path and on the paths
+//! near it, 21 of them pages of the walks of its narrowed lists. The second, 2,240, stands the same
+//! 126 above 2,114: a route opens at most one connection for each request that it asks, where each
+//! of its answers ends its connection, though the route of the router opens 1 against the mock. The
+//! route of the findings asks 111 and opens 1, and the route of the tasks asks 149 and opens 1, by
+//! what each adds to the counts of a run, on a seed log that holds no finding and no task, so that
+//! their walks are of one page. So the check can gain one such route before the test of the mock
+//! meets a bound, and the change that gives the check a route raises each bound by what that route
+//! asks and opens, so that it keeps its margin. A change that makes the seed log longer raises them
+//! in the same way, by what the follower and the walks of the check ask and open more on the longer
+//! log. The inbox, with the five events of its items in the seed log and the cases of its commands,
+//! raised the two counts by 917 and 205. The two routes of the conversations raised the two bounds
+//! by 163 and 2, what a run asks and opens of a server that names them. Of one that does not, as
+//! the mock without them, it asks 150.
 //!
 //! # The place of an ended stream
 //!
@@ -255,7 +258,7 @@ use hive_api::contract::cost::CostTable;
 use hive_api::contract::door::{self, CodeView, Credential, Token};
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::findings::{FindingPage, FindingView};
-use hive_api::contract::inbox::{InboxItemView, InboxPage, RulePage};
+use hive_api::contract::inbox::{InboxItemView, InboxPage, ItemWords, RulePage};
 use hive_api::contract::live::{
     self as live, CONTENT_TYPE, CaughtUp, EventItem, EventPage, Frame, LAST_EVENT_ID, Reset,
     ResetReason, STREAMS_MOST,
@@ -288,14 +291,14 @@ const UNKNOWN_CURSOR: &str = "check-unknown.0";
 /// connections of a run"): one for each request and stream, which a server that keeps no
 /// connection takes. It stands a route above what a run asks of the mock, and each route that the
 /// check gains raises it by what that route asks.
-pub const RUN_CONNECTIONS_MOST: u64 = 10_683;
+pub const RUN_CONNECTIONS_MOST: u64 = 10_775;
 
 /// The most connections that one run of the check opens against a server of the seed log that
 /// keeps the contract and keeps a connection wherever a request lets it, as the mock does,
 /// besides those that ask for a stream again (the module doc, "The connections of a run"). It
 /// stands a route above what a run opens against the mock, and each route that the check gains
 /// raises it by what that route opens.
-pub const KEPT_RUN_CONNECTIONS_MOST: u64 = 2_239;
+pub const KEPT_RUN_CONNECTIONS_MOST: u64 = 2_240;
 
 /// How long one run of [`run`] or [`run_asking`] asks: ten minutes, where a run against the mock
 /// takes seconds. When it runs out, the check asks nothing more and stops with what it found and a
@@ -2845,6 +2848,7 @@ pub fn held_to_route(example: &Example) -> Result<(), String> {
         | "secrets.use" | "inbox.answer" | "inbox.defer" => through::<Accepted>(&body),
         "inbox.list" => through::<InboxPage>(&body),
         "inbox.get" => through::<One<InboxItemView>>(&body),
+        "inbox.words" => through::<One<ItemWords>>(&body),
         "inbox.rules" => through::<RulePage>(&body),
         "transcripts.get" => through::<TranscriptPage>(&body),
         "transcripts.live" => {
@@ -2994,6 +2998,17 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
         })
         .map(|view| view.item.to_string())
         .unwrap_or_default();
+    // The item whose question the list cuts, which the words of the item give whole.
+    let long = seed_log()
+        .ok()
+        .and_then(|log| {
+            seed_items(&log).into_iter().find(|view| {
+                let question = view.said.as_ref().and_then(|said| said.question.as_ref());
+                question.is_some_and(|words| words.cut)
+            })
+        })
+        .map(|view| view.item.to_string())
+        .unwrap_or_default();
     let post = |target: &str, body: Option<Value>| ExampleRequest {
         method: "POST".to_owned(),
         target: target.to_owned(),
@@ -3076,10 +3091,12 @@ fn requests() -> Vec<(&'static str, ExampleRequest)> {
         ("tasks.list", get(format!("/v1/tasks?run={}", run("ep-7")))),
         // The inbox, which the mock serves as a server built as far as the inbox: the items that
         // wait, the rules (the mock holds none), the item of the permission that editor-1 waits
-        // for, and an answer to it and a putting aside of it, each taken.
+        // for, the whole words of the item whose question is long, and an answer to the first and a
+        // putting aside of it, each taken.
         ("inbox.list", get("/v1/inbox".to_owned())),
         ("inbox.rules", get("/v1/inbox/rules".to_owned())),
         ("inbox.get", get(format!("/v1/inbox/{waiting}"))),
+        ("inbox.words", get(format!("/v1/inbox/{long}/words"))),
         (
             "inbox.answer",
             post(

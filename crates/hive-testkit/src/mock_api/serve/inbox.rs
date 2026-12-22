@@ -18,7 +18,8 @@
 //!
 //! A log names the texts of an item as bodies that no store of the kit holds, so the mock gives words
 //! of its own, made from the kind of the item and the place of each option ([`said`]), and none for
-//! an answer whose log names no words.
+//! an answer whose log names no words. The question of an account that is used up is longer than the
+//! list gives, so a client meets a text that is cut there and whole in `inbox.words` ([`whole`]).
 //!
 //! The mock writes no event. It takes a command that no rule refuses and answers it `202` with
 //! the id of the command as the id of its event and the cursor of what it released, and what it
@@ -27,11 +28,12 @@
 //! `409 command_conflict`.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::inbox::{
-    AnswerInForce, AnswerRequest, DeferRequest, InboxItemView, ItemState, OptionSaid, Said,
-    WayView, Words,
+    AnswerInForce, AnswerRequest, DeferRequest, InboxItemView, ItemState, ItemWords, OptionSaid,
+    Said, WayView, Words,
 };
 use hive_core::actor::Actor;
 use hive_core::decider::Decider;
@@ -103,7 +105,7 @@ pub fn items(
                     unpriced: false,
                     way,
                     rule_takes: None,
-                    said: Some(said(&raised.kind, raised.options.len())),
+                    said: Some(said(&raised.kind, raised.options.len(), Words::of)),
                 });
                 continue;
             }
@@ -141,10 +143,7 @@ pub fn items(
                     choice: answered.choice,
                 });
                 if let Some(said) = &mut view.said {
-                    said.answer = answered
-                        .text
-                        .as_ref()
-                        .map(|_| Words::of("The mock's words of the answer."));
+                    said.answer = answered.text.as_ref().map(|_| Words::of(ANSWERED));
                 }
             }
             Data::NeedsYouExpired(_) if !closed => view.state = ItemState::Expired,
@@ -162,15 +161,42 @@ pub fn items(
     items
 }
 
-/// The words that the mock gives an item of `kind` with `options` options, which no answer has yet.
-fn said(kind: &NeedsYouKind, options: usize) -> Said {
+/// The words of an answer that was given in words.
+const ANSWERED: &str = "The mock's words of the answer.";
+
+/// The words of `view` as `inbox.words` gives them: the texts of [`InboxItemView::said`], each
+/// whole.
+pub(super) fn whole(view: &InboxItemView) -> ItemWords {
+    let mut said = said(&view.kind, view.options.len(), Words::whole);
+    let answered = view.said.as_ref().and_then(|said| said.answer.as_ref());
+    said.answer = answered.map(|_| Words::whole(ANSWERED));
+    ItemWords {
+        item: view.item,
+        said: Some(said),
+    }
+}
+
+/// The question of an account that is used up: a first line, and then one for each step of the work
+/// that would move, more than the list gives of a text.
+fn used_up() -> String {
+    let mut text = "An account is used up. Shall the work move?".to_owned();
+    for step in 1..=60 {
+        let _ = write!(text, "\nStep {step} of 60 goes on under the other account.");
+    }
+    text
+}
+
+/// The words that the mock gives an item of `kind` with `options` options, which no answer has yet,
+/// each as `words` gives a text.
+fn said(kind: &NeedsYouKind, options: usize, words: fn(&str) -> Words) -> Said {
+    let used_up = used_up();
     let question = match kind {
         NeedsYouKind::Permission { .. } => "May the tool run?",
         NeedsYouKind::Question {} => "Which way shall the agent go?",
         NeedsYouKind::Plan {} => "Shall the plan start?",
         NeedsYouKind::Gate { .. } => "Shall the workflow go on?",
         NeedsYouKind::Done {} => "The agent finished its turn. What is next?",
-        NeedsYouKind::Limit { .. } => "An account is used up. Shall the work move?",
+        NeedsYouKind::Limit { .. } => &used_up,
         NeedsYouKind::Budget { .. } => "A budget is reached. Shall the work go on?",
         NeedsYouKind::Failure { .. } => "The work failed. What is next?",
         NeedsYouKind::Review { .. } => "Does the work hold?",
@@ -179,11 +205,11 @@ fn said(kind: &NeedsYouKind, options: usize) -> Said {
         NeedsYouKind::Handle { .. } => "May the secret be used?",
     };
     Said {
-        question: Some(Words::of(question)),
+        question: Some(words(question)),
         options: (1..=options)
             .map(|place| OptionSaid {
-                text: Some(Words::of(&format!("Option {place}"))),
-                then: Some(Words::of(&format!("The agent takes option {place}."))),
+                text: Some(words(&format!("Option {place}"))),
+                then: Some(words(&format!("The agent takes option {place}."))),
             })
             .collect(),
         answer: None,
@@ -262,18 +288,19 @@ pub(super) fn refused(
 
 #[cfg(test)]
 mod tests {
-    use hive_api::contract::inbox::{AnswerRequest, WORDS_MOST};
+    use hive_api::contract::inbox::{AnswerRequest, WORDS_MOST, Words};
     use hive_core::actor::Actor;
     use hive_core::id::{AgentId, PersonId, RANDOM_BYTES};
+    use hive_core::needs::NeedsYouKind;
     use hive_core::time::Timestamp;
     use serde_json::{Value, json};
 
-    use super::{Command, ItemState, items, refused, waits};
+    use super::{ANSWERED, Command, ItemState, items, refused, waits, whole};
     use crate::mock_api::golden::GoldenLog;
     use crate::mock_api::{check, seed};
 
     /// The mock gives each item words of its own: the question, and one text and one effect for each
-    /// option, each within the bound of the contract.
+    /// option, each within the bound of the contract. One question is longer, and cut there.
     #[test]
     fn every_item_has_words_for_its_question_and_for_each_option() {
         let log = GoldenLog::read(&seed::folder()).expect("the seed log reads");
@@ -296,10 +323,13 @@ mod tests {
             for words in texts {
                 let words = words.as_ref().expect("the mock holds every text");
                 assert!(
-                    !words.text.is_empty() && words.text.len() <= WORDS_MOST && !words.cut,
+                    !words.text.is_empty() && words.text.len() <= WORDS_MOST,
                     "the item {} has empty words, or words past the bound: {words:?}",
                     item.number
                 );
+                let long = matches!(item.kind, NeedsYouKind::Limit { .. })
+                    && Some(words) == said.question.as_ref();
+                assert_eq!(words.cut, long, "the item {}: {words:?}", item.number);
             }
         }
     }
@@ -368,6 +398,58 @@ mod tests {
     fn persons_item(text: &str) -> String {
         let event: Value = serde_json::from_str(text).expect("an event");
         event["data"]["item"].as_str().expect("an item").to_owned()
+    }
+
+    /// The words of an item whole are those that the item gives, in the same places, and the one
+    /// that the item cuts goes on to its end.
+    #[test]
+    fn the_whole_words_of_an_item_begin_as_the_item_gives_them_and_end_uncut() {
+        let log = GoldenLog::read(&seed::folder()).expect("the seed log reads");
+        let mut longer = 0;
+        for item in check::seed_items(&log) {
+            let (part, whole) = (item.said.clone().expect("words"), whole(&item));
+            let whole = whole.said.expect("the mock holds every text");
+            let texts = |said: &hive_api::contract::inbox::Said| {
+                let options = said.options.iter();
+                options
+                    .flat_map(|option| [option.text.clone(), option.then.clone()])
+                    .chain([said.question.clone(), said.answer.clone()])
+                    .collect::<Vec<_>>()
+            };
+            let (part, whole) = (texts(&part), texts(&whole));
+            assert_eq!(part.len(), whole.len(), "the item {}", item.number);
+            for (part, whole) in part.iter().zip(&whole) {
+                let (Some(part), Some(whole)) = (part, whole) else {
+                    assert_eq!(part, whole, "the item {}", item.number);
+                    continue;
+                };
+                assert!(
+                    whole.text.starts_with(&part.text) && !whole.cut,
+                    "the item {}: whole, a text begins as the item gives it and ends uncut",
+                    item.number
+                );
+                assert_eq!(
+                    part.cut,
+                    whole.text.len() > part.text.len(),
+                    "the item {}: a text is cut where it goes on",
+                    item.number
+                );
+                longer += usize::from(part.cut);
+            }
+        }
+        assert_eq!(
+            longer, 1,
+            "one text of the seed is longer than the item gives"
+        );
+        // No item of the seed is answered in words.
+        let mut answered = check::seed_items(&log).remove(0);
+        let said = answered.said.as_mut().expect("words");
+        said.answer = Some(Words::of(ANSWERED));
+        assert_eq!(
+            whole(&answered).said.and_then(|said| said.answer),
+            Some(Words::whole(ANSWERED)),
+            "the words of the answer in force"
+        );
     }
 
     /// Only the person answers an item: an agent's answer to an item that waits, which the

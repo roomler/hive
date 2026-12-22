@@ -45,7 +45,7 @@ use super::cost::CostTable;
 use super::door::{CodeView, Credential, OpenRequest};
 use super::error::{ErrorCode, Problem};
 use super::findings::FindingPage;
-use super::inbox::{AnswerRequest, DeferRequest, InboxItemView, InboxPage, RulePage};
+use super::inbox::{AnswerRequest, DeferRequest, InboxItemView, InboxPage, ItemWords, RulePage};
 use super::launch::{LaunchBody, PromptBody};
 use super::live::{EventItem, EventPage, FRAMES, FrameKind};
 use super::query::{
@@ -762,6 +762,19 @@ pub const ROUTES: &[Route] = &[
         summary: "One needs-you item, waiting or closed, with the answer in force.",
     },
     Route {
+        id: "inbox.words",
+        method: Method::Get,
+        path: "/v1/inbox/{item}/words",
+        resource: Resource::Inbox,
+        takes: Takes::Credential,
+        path_params: &[ITEM],
+        query: Query::of::<NoQuery>(),
+        request: None,
+        answer: Answer::Json(schema::<One<ItemWords>>),
+        errors: ONE,
+        summary: "The words of one needs-you item whole, each text up to 65536 bytes: its question, its options and the answer in force, which inbox.get gives the start of. It gives no other text of the store.",
+    },
+    Route {
         id: "inbox.answer",
         method: Method::Post,
         path: "/v1/inbox/{item}/answer",
@@ -1032,6 +1045,7 @@ mod tests {
         ("inbox.list", "GET", "/v1/inbox"),
         ("inbox.rules", "GET", "/v1/inbox/rules"),
         ("inbox.get", "GET", "/v1/inbox/{item}"),
+        ("inbox.words", "GET", "/v1/inbox/{item}/words"),
         ("inbox.answer", "POST", "/v1/inbox/{item}/answer"),
         ("inbox.defer", "POST", "/v1/inbox/{item}/defer"),
         ("transcripts.get", "GET", "/v1/transcripts/{session}"),
