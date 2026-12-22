@@ -23,8 +23,8 @@
 use std::collections::BTreeSet;
 
 use hive_adapter::{
-    Adapter, Control, Cx, Declaration, Input, ObserveError, Observed, OpenCall, Skipped, Tested,
-    Tree,
+    Adapter, Asked, Control, Cx, Declaration, Input, ObserveError, Observed, OpenCall, Skipped,
+    Tested, Tree,
 };
 use hive_claude::adapter::ClaudeCode;
 use hive_core::clock::draw;
@@ -70,6 +70,7 @@ struct Hook {
     prompt_id: Option<String>,
     tool_name: Option<String>,
     tool_use_id: Option<String>,
+    tool_input: Option<Box<serde_json::value::RawValue>>,
     reason: Option<String>,
 }
 
@@ -198,10 +199,14 @@ impl Place<'_> {
         }
     }
 
-    fn asked(&self, observed: &mut Observed, tool: ExternalId) {
+    /// The request, and what its call would do where the input says it.
+    fn asked(&self, observed: &mut Observed, tool: ExternalId, input: Option<&str>) {
         let Some(id) = self.made() else {
             return;
         };
+        observed
+            .asked
+            .extend(input.map(|input| Asked::new(id, input.to_owned())));
         let requested = permission::Requested {
             harness_id: None,
             tool,
@@ -306,7 +311,10 @@ impl Adapter for Closer {
                     place.called(&mut observed, call, tool);
                 }
             }
-            ("PermissionRequest", Some(tool)) => place.asked(&mut observed, tool),
+            ("PermissionRequest", Some(tool)) => {
+                let input = hook.tool_input.as_ref().map(|input| input.get());
+                place.asked(&mut observed, tool, input);
+            }
             ("PostToolUse", Some(tool)) => {
                 if let Some(call) = id(hook.tool_use_id.as_deref()) {
                     let ran = OpenCall::new(Some(call), tool, place.tree.agent, place.turn);

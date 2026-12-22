@@ -66,6 +66,21 @@
 //! reader resolves it to [`BlobError::Unknown`], as any reference that the store does not hold, so
 //! no read of an item breaks.
 //!
+//! # A call that is not shown
+//!
+//! The question of a permission shows the call and not only its tool: the body that a report of the
+//! request gave (`permission.reported`). The adapter hands the words of the call over beside the
+//! request ([`Asked`]), and the job that takes the request passes them through the sanitizer,
+//! stores them and writes the report ([`reports`]), before the inbox raises the item. Where no
+//! report gave the call, where the store does not hold it, where the question with the call is longer
+//! than the API gives of one text ([`WHOLE_MOST`]), and where the sanitizer did not pass the
+//! question as it is, the item offers no option that lets the call run, only the one that refuses it.
+//! So no surface offers a yes to a call that it cannot show to its end, and the daemon takes none;
+//! the person allows the call in the session itself. Words that the sanitizer rewrote are not the
+//! call: an agent that knows what a mask covers could write a command under it. So no report is
+//! written of them. A question is never cut before it is stored with
+//! such an option beside it: a surface would show it as whole.
+//!
 //! [`Door::steer`]: hive_api::contract::door::Door::steer
 //! [`Given::sanitizer`]: super::hub::Given::sanitizer
 
@@ -73,11 +88,16 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use hive_adapter::Asked;
+use hive_api::contract::inbox::WHOLE_MOST;
 use hive_core::actor::Actor;
 use hive_core::body::BodyRef;
 use hive_core::clock::{Clock, Entropy, NoEntropy, draw};
 use hive_core::event::needs::{Answered, Expired, Withdrawn};
-use hive_core::event::{Data, Event, EventError, EventFields, EventId, Source};
+use hive_core::event::permission::{ReportOn, Reported};
+use hive_core::event::{
+    Data, Event, EventError, EventFields, EventId, KindName, ReportKey, Source,
+};
 use hive_core::id::{NodeId, ProjectId, RunId};
 use hive_core::needs::{
     NeedsError, NeedsYouId, NeedsYouKind, NeedsYouOption, RaisedItem, RaisedItemFields,
@@ -88,7 +108,7 @@ use hive_orch::inbox::due::{Due, Projects, Take, cause, due, takes};
 use hive_orch::inbox::item::State;
 use hive_orch::inbox::record::Inbox;
 use hive_orch::inbox::rules::{Form, StandingRule};
-use hive_orch::inbox::source::{Id, Question, Raise, permissions};
+use hive_orch::inbox::source::{Id, PERMISSION_OPTIONS, Question, Raise, permissions};
 use hive_store::contract::{BlobError, Blobs, Passed, Sanitizer};
 use hive_store::projections::tree::Tree;
 
@@ -142,6 +162,11 @@ impl Words {
     /// The words, as the sanitizer judged them: held where it passed them, dropped where not.
     pub fn of(sanitizer: &dyn Sanitizer, words: &str) -> Self {
         Passed::through(sanitizer, words.as_bytes().to_vec()).map_or(Self::Withheld, Self::Passed)
+    }
+
+    /// Whether the sanitizer passed `words` as they are, and masked nothing in them.
+    fn shows(&self, words: &str) -> bool {
+        matches!(self, Self::Passed(passed) if passed.body() == words.as_bytes())
     }
 
     /// The reference of the words: the store's, once it holds the words that passed, or a
@@ -352,14 +377,114 @@ pub struct Around<'a> {
     pub sanitizer: &'a dyn Sanitizer,
 }
 
-/// The words of a question.
-pub fn asked(question: &Question) -> String {
-    match question {
-        Question::Permission { tool, .. } => {
-            format!("A session asks for the permission to use the tool {tool}.")
+/// The most bytes that the question shows of the start of a call that is too long to be shown whole.
+const START_MOST: usize = 16_384;
+
+/// What a session asks to do with a tool, where the question is one for a permission, a report of the
+/// request gave it as a body, and `blobs` holds that body.
+fn call_of(question: &Question, blobs: &dyn Blobs) -> Option<String> {
+    let Question::Permission {
+        asked: Some(body), ..
+    } = question
+    else {
+        return None;
+    };
+    let call = String::from_utf8(blobs.get(body).ok()?).ok()?;
+    (!call.trim().is_empty()).then_some(call)
+}
+
+/// The words of a question before the sanitizer saw them, so the type has no `Debug`: a line of the
+/// daemon's log would hold them as they came.
+pub struct Asks {
+    /// The words.
+    pub text: String,
+    /// Whether they show all that a yes would grant.
+    pub shown: bool,
+}
+
+/// The words of a question. That of a permission shows `call`, what the session asks to do, on the
+/// lines after the first and as it was asked, since the person grants the call and not its tool.
+/// Where Hive does not hold the call, and where it is too long to be shown to its end, the question
+/// says so in full words.
+pub fn asked(question: &Question, call: Option<&str>) -> Asks {
+    let tool = match question {
+        Question::Permission { tool, .. } => tool,
+        Question::Done => {
+            return Asks {
+                text: "A session is done and waits for you.".to_owned(),
+                shown: true,
+            };
         }
-        Question::Done => "A session is done and waits for you.".to_owned(),
+    };
+    let asks = format!("A session asks for the permission to use the tool {tool}");
+    let elsewhere =
+        "so it can be refused here and not allowed: read it, and allow it, in the session itself";
+    let Some(call) = call else {
+        return Asks {
+            text: format!(
+                "{asks}. Hive does not hold what it would do with the tool, {elsewhere}."
+            ),
+            shown: false,
+        };
+    };
+    let whole = format!("{asks}, for this call:\n{call}");
+    if whole.len() <= WHOLE_MOST {
+        return Asks {
+            text: whole,
+            shown: true,
+        };
     }
+    // The body passed the sanitizer whole before it was stored, so a cut of it splits nothing that
+    // the sanitizer would have found.
+    let start = &call[..call.floor_char_boundary(START_MOST)];
+    Asks {
+        text: format!(
+            "{asks}, for a call of {} bytes. That is more than Hive shows of one text, {elsewhere}. It begins:\n{start}",
+            call.len()
+        ),
+        shown: false,
+    }
+}
+
+/// The reports of what the requests for a permission among `events` would do, from the words that the
+/// adapter handed over beside them: `permission.reported` on each request, from its source and at
+/// its time, with the words as a body in `blobs`. Words that the sanitizer did not pass as they are
+/// are dropped, with no body and no report, and so are words of no request of `events`.
+pub fn reports(
+    events: &[Event],
+    asked: Vec<Asked>,
+    blobs: &mut dyn Blobs,
+    sanitizer: &dyn Sanitizer,
+) -> Result<Vec<Event>, Unwritten> {
+    let mut reports = Vec::new();
+    for Asked { request, words, .. } in asked {
+        let Some(of) = events.iter().find(|event| {
+            event.id == request && matches!(event.data, Data::PermissionRequested(_))
+        }) else {
+            continue;
+        };
+        let asked = Words::of(sanitizer, &words);
+        if !asked.shows(&words) {
+            continue;
+        }
+        let Words::Passed(passed) = asked else {
+            continue;
+        };
+        let mut fields = of.clone().into_fields();
+        fields.id = EventId::reported(&ReportKey {
+            about: request,
+            kind: KindName::of::<Reported>(),
+            source: of.source.clone(),
+        });
+        fields.data = Data::PermissionReported(Reported {
+            about: request,
+            on: ReportOn::Requested {
+                asked: Some(blobs.put(passed).map_err(Unwritten::Body)?),
+            },
+        });
+        reports.push(Event::new(fields).map_err(Unwritten::Event)?);
+    }
+    Ok(reports)
 }
 
 /// The events `needs_you.raised` of what the inbox raises now: an item for each request for a
@@ -388,9 +513,16 @@ fn raised(raise: Raise, blobs: &mut dyn Blobs, around: &Around<'_>) -> Result<Ev
         Id::Derived(id) => id,
         Id::Made => made(around)?.id(NeedsYouId::new),
     };
-    let question = Words::of(around.sanitizer, &asked(&raise.question)).body(blobs, entropy)?;
+    let call = call_of(&raise.question, blobs);
+    let asks = asked(&raise.question, call.as_deref());
+    let question = Words::of(around.sanitizer, &asks.text);
+    // Nobody grants a call that the item does not show (the module doc, A call that is not shown).
+    let grants = !matches!(raise.question, Question::Permission { .. })
+        || (asks.shown && question.shows(&asks.text));
+    let question = question.body(blobs, entropy)?;
     let mut options = Vec::with_capacity(raise.options.len());
-    for (text, then) in &raise.options {
+    let [(allow, _), _] = PERMISSION_OPTIONS;
+    for (text, then) in (raise.options.iter()).filter(|(text, _)| grants || text != allow) {
         options.push(NeedsYouOption {
             text: Words::of(around.sanitizer, text).body(blobs, entropy)?,
             then: Words::of(around.sanitizer, then).body(blobs, entropy)?,
