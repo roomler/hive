@@ -55,6 +55,27 @@
 //! id in its place, as before: the entry `hive/<vault id>/file-key` of the store of the system and
 //! the key file, so that no file made under either is lost.
 //!
+//! # Each file for one entry
+//!
+//! The text that age encrypts is the line `hive-entry <account>`, with the account of the entry
+//! that the file is made for ([`EntryName::account`]: the handle and its mark, or the name of a
+//! key and its id), and the value after it, and the first line of the file ends in `bound` to say
+//! so. A read holds the line against the entry that it asks for, and refuses a file that names
+//! another before it gives a byte. So a file that is moved or copied onto the name of another
+//! entry, as the value of one handle under the name of another whose scope is wider, or the value
+//! before a rotation under the name of the new one, is never read as the value of that name. Only
+//! a holder of the public key makes a file that names an entry, and the public key is kept with
+//! the key, readable by the owner alone, and in no file of a value. The vault itself is told by
+//! the key, which is its own, so the line does not name it.
+//!
+//! The first line of the file is not encrypted, so the text decides and not that line: a file
+//! whose text names an entry is held against it whatever its first line says, and one whose first
+//! line says `bound` and whose text names no entry is refused. A file made before the binding,
+//! with the id of its key alone or with no line at all, says nothing of its entry and is read as
+//! before, until its handle is rotated or added again. A build before the binding refuses a file
+//! that is bound, by its first line, so it never gives the line of the entry as a part of the
+//! value.
+//!
 //! # A store made before the ids
 //!
 //! A vault whose key was made before the ids, in the key file or in the entry without an id of the
@@ -74,7 +95,7 @@
 //! gives it out again.
 
 use std::fs;
-use std::io::{self, Read as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::Path;
 use std::str::FromStr as _;
 use std::sync::Arc;
@@ -94,6 +115,13 @@ const SECRET_KEY: &str = "AGE-SECRET-KEY-1";
 
 /// The start of the first line of the file of a value, before the id of its key.
 pub(crate) const KEY_LINE: &str = "hive-key ";
+
+/// The end of the first line of a file whose text names its entry, after the id of the key.
+pub(crate) const BOUND: &str = " bound";
+
+/// The start of the first line of the text that age encrypts, before the account of the entry that
+/// the file is made for.
+pub(crate) const ENTRY_LINE: &str = "hive-entry ";
 
 /// The fixed text before the public key of an identity, whose hash is the id of the key.
 const NAMING: &[u8] = b"hive-vault: the id of a key of the encrypted files\n";
@@ -440,7 +468,7 @@ impl FileStore {
             }
             Keeper::KeyFile => {
                 let text = Zeroizing::new(format!(
-                    "# The key of the encrypted files of a vault of Hive. Read a value with: tail -n +2 <file> | age -d -i key.txt\n# public key: {}\n{}\n",
+                    "# The key of the encrypted files of a vault of Hive. Read a value with: tail -n +2 <file> | age -d -i key.txt | tail -n +2\n# public key: {}\n{}\n",
                     identity.to_public(),
                     secret.expose_secret()
                 ));
@@ -540,23 +568,86 @@ fn kept_in(
     }
 }
 
-/// The id of the key that a file names on its first line, and the file of age after it; none for
-/// a file made before the ids, which begins with the file of age itself. A first line that names
-/// no id that reads is refused.
-fn named_key(file: &[u8]) -> Result<(Option<KeyId>, &[u8]), BackendError> {
+/// What the first line of a file says, and the file of age after it.
+struct Named<'f> {
+    /// The id of its key; none for a file made before the ids, which begins with the file of age
+    /// itself.
+    key: Option<KeyId>,
+    /// Whether the line says that the text names its entry.
+    bound: bool,
+    /// The file of age.
+    encrypted: &'f [u8],
+}
+
+/// The first line of `file`, read. A first line that names no id that reads is refused.
+fn named_key(file: &[u8]) -> Result<Named<'_>, BackendError> {
     let Some(rest) = file.strip_prefix(KEY_LINE.as_bytes()) else {
-        return Ok((None, file));
+        return Ok(Named {
+            key: None,
+            bound: false,
+            encrypted: file,
+        });
     };
-    let end = rest.iter().position(|byte| *byte == b'\n');
-    let id = end
-        .and_then(|end| core::str::from_utf8(&rest[..end]).ok())
-        .and_then(KeyId::from_text);
-    match (id, end) {
-        (Some(id), Some(end)) => Ok((Some(id), &rest[end + 1..])),
-        _ => Err(BackendError::Failed(
+    let line = rest
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .and_then(|end| Some((core::str::from_utf8(&rest[..end]).ok()?, &rest[end + 1..])));
+    line.and_then(|(line, encrypted)| {
+        let id = line.strip_suffix(BOUND);
+        Some(Named {
+            key: Some(KeyId::from_text(id.unwrap_or(line))?),
+            bound: id.is_some(),
+            encrypted,
+        })
+    })
+    .ok_or_else(|| {
+        BackendError::Failed(
             "the first line of the file of the value names no key that reads".to_owned(),
-        )),
+        )
+    })
+}
+
+/// The first line of the text of a file that is made for `entry`.
+fn entry_line(entry: &EntryName) -> String {
+    format!("{ENTRY_LINE}{}\n", entry.account())
+}
+
+/// The file of age for `entry`, encrypted to `recipient`: the line that names the entry, and
+/// `value` after it. The two are written into the encryption one after the other, so no copy of the
+/// value is made beside its line.
+fn sealed(
+    recipient: &x25519::Recipient,
+    entry: &EntryName,
+    value: &Secret,
+) -> Result<Vec<u8>, age::EncryptError> {
+    let mut encrypted = Vec::new();
+    let mut writer = age::Encryptor::with_recipients(core::iter::once(recipient as _))?
+        .wrap_output(&mut encrypted)?;
+    writer.write_all(entry_line(entry).as_bytes())?;
+    value.expose(|bytes| writer.write_all(bytes))?;
+    writer.finish()?;
+    Ok(encrypted)
+}
+
+/// Takes the line that names `entry` off `text`, the decrypted text of the file that was read for
+/// it, so that the value is left. A text that names another entry is refused, and so is one that
+/// names none where the first line of the file says that it does (`bound`); a text of a file made
+/// before the binding is the value as it is. The words name the entry asked for alone: what the
+/// text holds in place of its name could be a part of a value.
+fn made_for(entry: &EntryName, bound: bool, text: &mut Vec<u8>) -> Result<(), BackendError> {
+    let line = entry_line(entry);
+    if text.starts_with(line.as_bytes()) {
+        // The bytes move within the one buffer, which is wiped whole when the value drops.
+        text.drain(..line.len());
+        return Ok(());
     }
+    if bound || text.starts_with(ENTRY_LINE.as_bytes()) {
+        return Err(BackendError::Failed(format!(
+            "the file in the place of the entry {} was not made for it, as a file moved or copied there from another entry is not, and it is not read",
+            entry.text()
+        )));
+    }
+    Ok(())
 }
 
 /// Whether `folder`, or a folder in it, holds a file. A folder that is missing holds none.
@@ -631,13 +722,10 @@ impl Backend for FileStore {
             return Err(BackendError::TooLarge { most: self.most() });
         }
         let (id, identity) = self.identity()?;
-        let recipient = identity.to_public();
-        let encrypted = value
-            .expose(|bytes| age::encrypt(&recipient, bytes))
-            .map_err(|error| {
-                BackendError::Failed(format!("the value was not encrypted: {error}"))
-            })?;
-        let mut file = format!("{KEY_LINE}{id}\n").into_bytes();
+        let encrypted = sealed(&identity.to_public(), entry, value).map_err(|error| {
+            BackendError::Failed(format!("the value was not encrypted: {error}"))
+        })?;
+        let mut file = format!("{KEY_LINE}{id}{BOUND}\n").into_bytes();
         file.extend_from_slice(&encrypted);
         let path = entry.file(&self.folder.files());
         if let Some(parent) = path.parent() {
@@ -659,8 +747,12 @@ impl Backend for FileStore {
             }
             Err(error) => return Err(failed("the file of the value was not read", &error)),
         };
-        let (named, encrypted) = named_key(&file)?;
-        let (identities, wrong) = self.readers(named)?;
+        let Named {
+            key,
+            bound,
+            encrypted,
+        } = named_key(&file)?;
+        let (identities, wrong) = self.readers(key)?;
         let refused = |_| BackendError::Failed(wrong.to_owned());
         let decryptor = age::Decryptor::new_buffered(encrypted).map_err(refused)?;
         let mut reader = decryptor
@@ -676,6 +768,7 @@ impl Backend for FileStore {
         reader
             .read_to_end(&mut value)
             .map_err(|_| BackendError::Failed(wrong.to_owned()))?;
+        made_for(entry, bound, &mut value)?;
         Ok(Secret::new(core::mem::take(&mut *value)))
     }
 

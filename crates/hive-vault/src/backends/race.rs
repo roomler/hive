@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use hive_core::handle::Handle;
 
-use super::file::{FileStore, KEY_LINE, key_id};
+use super::file::{BOUND, FileStore, KEY_LINE, key_id};
 use super::memory::MemoryStore;
 use super::{Backend, BackendError, BackendKind, MOST, Secret};
 use crate::folder::scratch::Scratch;
@@ -619,7 +619,7 @@ fn settled(
     for name in kept {
         let file = std::fs::read(entry(name).file(&folder.files())).unwrap();
         assert!(
-            file.starts_with(format!("{KEY_LINE}{id}\n").as_bytes()),
+            file.starts_with(format!("{KEY_LINE}{id}{BOUND}\n").as_bytes()),
             "the file of {name} names the key recorded"
         );
         for reader in &readers[..if folder.file_key().exists() { 2 } else { 1 }] {

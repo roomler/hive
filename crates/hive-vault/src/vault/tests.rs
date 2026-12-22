@@ -415,6 +415,60 @@ fn a_value_goes_only_to_a_use_its_scope_allows() {
     assert_eq!(kit.kept.reads(), 0);
 }
 
+/// The encrypted file of a handle whose scope is narrow, moved onto the name of one that every
+/// session may use, gives no session its value: the delivery of the wide handle is refused, no
+/// event of a use is given, and a check says the refusal of that handle alone. Back in its place,
+/// the file of the wide handle is delivered again.
+#[test]
+fn a_file_moved_onto_the_name_of_a_handle_of_a_wider_scope_is_not_delivered() {
+    let kit = kit("moved-file");
+    let add = |path: &str, scope: Scope, n: usize| {
+        let handle = handle(path);
+        let add = Add {
+            backend: Some(BackendKind::File),
+            scope,
+            ..adding(&handle)
+        };
+        let value = Secret::new(kit.canary.values()[n].clone());
+        let record = kit.vault.add(add, value).unwrap().record;
+        let entry = EntryName::new(kit.vault.id(), &handle, &record.mark);
+        (handle, entry.file(&kit.scratch.folder().files()))
+    };
+    let (narrow, narrow_file) = add("acme/narrow", only_role("reviewer"), 0);
+    let (wide, wide_file) = add("acme/wide", everything(), 1);
+    let of_wide = std::fs::read(&wide_file).unwrap();
+    std::fs::copy(&narrow_file, &wide_file).unwrap();
+
+    let coder = session("coder");
+    let Err(refused) = kit.vault.environment(&coder, &[ask(&wide, "WIDE")]) else {
+        panic!("a file moved onto the name of another handle is delivered");
+    };
+    assert!(
+        matches!(
+            &refused,
+            VaultError::Backend(BackendError::Failed(why)) if why.contains("was not made for it")
+        ),
+        "the refusal says why: {refused:?}"
+    );
+    assert_eq!(kit.search("the refusal", &format!("{refused:?}")), 0);
+    for checked in kit.vault.check().unwrap() {
+        assert_eq!(
+            checked.read.is_ok(),
+            checked.handle == narrow,
+            "{checked:?}"
+        );
+    }
+
+    std::fs::write(&wide_file, &of_wide).unwrap();
+    let (_, environment) = written(
+        kit.vault
+            .environment(&coder, &[ask(&wide, "WIDE")])
+            .unwrap(),
+    );
+    let environment = environment.unwrap();
+    assert_eq!(environment.variables().count(), 1);
+}
+
 #[test]
 fn a_value_with_a_nul_or_not_utf8_is_not_delivered_by_the_environment() {
     let kit = kit("nul");
