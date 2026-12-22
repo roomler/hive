@@ -1,4 +1,4 @@
-<!-- The open card of an agent: its name and its tokens by class in its head, then the timeline of
+<!-- The open card of an agent: its name and its tokens by class at its top, then the timeline of
 its sessions (`./Timeline.vue`), and what it used and what it was given (`./Lists.vue`), from what
 the open card loaded (`../load.ts`) and the tree of the same load. Close, or Esc inside it, closes
 the card. Times of day are in the zone of the installation, which the shell gives; a render of the
@@ -43,7 +43,7 @@ const tokens = computed(() => tokensOf(props.view));
 
 <template>
   <div class="inside-card" :data-id="view.agent.id" @keydown.esc="emit('close')">
-    <div class="head">
+    <div class="opening">
       <h3>{{ view.agent.name }}</h3>
       <button type="button" @click="emit('close')">Close</button>
     </div>
@@ -60,7 +60,7 @@ const tokens = computed(() => tokensOf(props.view));
 
 <style>
 .inside-card { background: var(--raised); border: 1px solid var(--line); border-radius: 4px; padding: 0.5em 1em; min-width: 0; }
-.inside-card .head { display: flex; align-items: baseline; justify-content: space-between; gap: 1em; }
+.inside-card .opening { display: flex; align-items: baseline; justify-content: space-between; gap: 1em; }
 .inside-card h3 { font-size: 1.05em; margin: 0.25em 0; min-width: 0; overflow-wrap: anywhere; }
 .inside-card h4 { font-size: 1em; margin: 0.75em 0 0.25em; }
 .inside-card h5 { font-size: 0.95em; margin: 0.5em 0 0.25em; }

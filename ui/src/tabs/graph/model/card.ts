@@ -11,7 +11,7 @@
 // | session | `g10`; `warm 38m` or `cold`, or nothing where no request wrote a cache; `ctx 41%`, or nothing where the window is not known |
 // | work | the state: `done`, `running`, `WAITING 12m`, `no session`; the tasks `4/6`; `own session` |
 // | totals | the time, `2h31m`, and its parts `model 1h12m`, `tools 22m`, `waiting 57m`; `141 req`; the cost |
-// | below | where it has children: `7 agents below`, their cost with its own, the most urgent state |
+// | in all | where it has agents under it, what it and they add up to: `8 agents in all`, itself among them, their cost, `$54.49`, or `$54.49+` where requests of unknown cost are among them, and the most urgent state: `1 needs you`, `running` or `all ended` |
 //
 // The run card says the run's name, its project, its trigger, its shape and its ticket, its state,
 // its run time beside its agent time (`3h12m`, `7h40m of agent time`), its requests, its agents,
@@ -22,14 +22,21 @@
 // clock of its own. A countdown of a cache counts from that `at`.
 //
 // Cost and state roll up from each card to its parent (`docs/concepts/run.md`): every card with
-// children has a line of what its subtree adds up to, folded or not, made from the same answer
-// (`./tree.ts`). Time does not roll up, so that line holds no duration.
+// agents under it has a line of what it and its subtree add up to, folded or not, made from the
+// same answer (`./tree.ts`). The line counts the card itself, as its cost and its state do, so
+// where a single card stands under the run, that card says the agents and the cost of the run, and a
+// folded card hides one agent fewer than it says. The line is narrow, so on it alone a sum with
+// requests of unknown cost is `$54.49+`, and its words for a reader and its title say `at least
+// $54.49, 3 requests unpriced`; the card's own cost is the shell's, `$0.51 +1 unpriced`. Where one
+// waits for the person the line says how many do, since the state of a group would read as if all of
+// it waited, and the line of the state above says whether the card itself is one. Time does not roll
+// up, so the line holds no duration.
 
 import type { AccountView, AgentView, NodeView, RunTree, RunView } from "../../../api/generated.ts";
 import { accountName, agentState, cacheWords, money, percent, type RunTone, runState, span, type StateInk } from "../../../shell/words.ts";
 import { INDENTED_DEPTH_MOST } from "../layout/sizes.ts";
 import type { Strip } from "./strip.ts";
-import type { CardNode, SubtreeState } from "./tree.ts";
+import type { CardNode, Subtree } from "./tree.ts";
 
 /** The names that a card shows in the place of ids. */
 export interface Names {
@@ -62,14 +69,23 @@ export interface RunCardWords {
   cost: string;
 }
 
-/** What the subtree under a card adds up to. */
-export interface BelowWords {
-  /** `7 agents below`. */
+/** What a card and its subtree add up to. */
+export interface InAllWords {
+  /** `8`, how many agents they are, the card itself among them. */
   agents: string;
-  /** The cost of the card and its subtree. */
+  /** `agents in all`, the words after the number, which alone of the line are cut for room. */
+  counted: string;
+  /** The cost of the card and its subtree: `$54.49`, or `$54.49+` where it holds requests of
+   * unknown cost. */
   cost: string;
-  /** The state of the most urgent of them. */
+  /** Where it holds requests of unknown cost, what `cost` stands for: `at least $54.49, 3 requests
+   * unpriced`. */
+  atLeast: string | null;
+  /** The state of the most urgent of them: `1 needs you`, `running` or `all ended`. */
   state: string;
+  /** The whole line, for its title: `40 agents in all, at least $54.49, 3 requests unpriced, 1 needs
+   * you`. */
+  whole: string;
 }
 
 /** An agent card. */
@@ -104,17 +120,32 @@ export interface AgentCardWords {
   orphan: string | null;
   /** Its level where it stands deeper than the indent goes: `level 9`. */
   level: string | null;
-  /** Where it has children, what its subtree adds up to. */
-  below: BelowWords | null;
+  /** Where it has agents under it, what it and its subtree add up to. */
+  inAll: InAllWords | null;
 }
-
-/** The words of the state of a subtree, the most urgent of its agents. */
-export const SUBTREE_WORDS: Record<SubtreeState, string> = { needs: "needs you", running: "running", ended: "all ended" };
 
 /** The words of a count of a thing, `1 agent` or `7 agents`: the one home of the plural of the graph's
  * words. */
 export function count(n: number, one: string): string {
   return `${n} ${one}${n === 1 ? "" : "s"}`;
+}
+
+/** The words of the state of a card and its subtree, the most urgent of its agents, with how many of
+ * them wait for the person: `1 needs you`, `2 need you`. */
+function inAllState(subtree: Subtree): string {
+  if (subtree.state === "needs") return subtree.waits === 1 ? "1 needs you" : `${subtree.waits} need you`;
+  return subtree.state === "running" ? "running" : "all ended";
+}
+
+/** The words of what a card and its subtree add up to, two agents or more. */
+function inAllOf(subtree: Subtree): InAllWords {
+  const { unpriced } = subtree.cost;
+  const priced = money({ money: subtree.cost.money, unpriced: 0 });
+  const atLeast = unpriced === 0 ? null : `at least ${priced}, ${count(unpriced, "request")} unpriced`;
+  const agents = `${subtree.agents}`;
+  const counted = "agents in all";
+  const state = inAllState(subtree);
+  return { agents, counted, cost: atLeast === null ? priced : `${priced}+`, atLeast, state, whole: `${agents} ${counted}, ${atLeast ?? priced}, ${state}` };
 }
 
 /** The run card of a tree, its times in `zone`, the zone of the installation: a run opened around
@@ -177,10 +208,8 @@ export function agentCardOf(tree: RunTree, view: AgentView, node: CardNode, name
     cost: money(view.cost),
     orphan: node.orphan ? "started by an agent that is not in this answer" : null,
     level: node.depth > INDENTED_DEPTH_MOST ? `level ${node.depth}` : null,
-    below:
-      node.children.length === 0
-        ? null
-        : { agents: `${count(node.subtree.agents, "agent")} below`, cost: money(node.subtree.cost), state: SUBTREE_WORDS[node.subtree.state] },
+    // A card with cards of another kind alone under it adds up nothing but itself.
+    inAll: node.subtree.agents > 1 ? inAllOf(node.subtree) : null,
   };
 }
 

@@ -213,7 +213,7 @@ test("every card of the sample runs at every checkpoint says what the API gives,
         assert.deepEqual(strips.off, [], `the strips of ${sample.log} after ${after}`);
         live += strips.live;
         if (PICTURES !== null && expected.most !== null) {
-          await tab.click(`.canvas [data-card="${expected.most}"] .top .name`);
+          await tab.click(`.canvas [data-card="${expected.most}"] .top .opener`);
           await tab.waitAddress(address(sample.run, expected.most));
           await pictures(tab, `${sample.log}-${after}`);
           await tab.goto(address(sample.run));
@@ -370,7 +370,7 @@ test("the card under the eye stays where it stood across a zoom, a fold above it
 /** What goes sideways on the page at the zoom drawn: every element that leaves its place, and
  * the canvas where it scrolls sideways or lets an element do so. */
 async function sideways(tab: Tab): Promise<string[]> {
-  const left = await tab.overflow(".canvas", ".canvas .card .top .name");
+  const left = await tab.overflow(".canvas", ".canvas .card .top .opener");
   const read = await tab.run<{ x: string; canvas: number; page: number; outside: string[] }>(`(() => {
     const canvas = document.querySelector(".canvas");
     const box = canvas.getBoundingClientRect();
@@ -479,7 +479,7 @@ test("the address names the run and the open card, and stands through a reload a
     await tab.waitAddress(address(EP7.run));
     const expected = await shows(tab, running, EP7.run);
     const card = expected.most!;
-    await tab.click(`.canvas [data-card="${card}"] .top .name`);
+    await tab.click(`.canvas [data-card="${card}"] .top .opener`);
     await tab.waitAddress(address(EP7.run, card));
     await shows(tab, running, EP7.run, null, card);
     await tab.reload();
@@ -573,7 +573,7 @@ test("no text of the graph is under its contrast in either scheme", async () => 
       await release(running, checkpoints(sample.log).at(-1)!);
       await open(running, tab, sample.run);
       const expected = await shows(tab, running, sample.run);
-      await tab.click(`.canvas [data-card="${expected.most}"] .top .name`);
+      await tab.click(`.canvas [data-card="${expected.most}"] .top .opener`);
       await tab.waitAddress(address(sample.run, expected.most));
       for (const scheme of ["light", "dark"] as const) {
         await tab.scheme(scheme);

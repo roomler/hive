@@ -144,7 +144,7 @@ test("a card of another kind keeps a cut title and line whole in their titles, a
 test("the title of a card of another kind leaves the room of the button to fold", () => {
   const source = readFileSync(join(UI, "src", "tabs", "graph", "parts", "NameCard.vue"), "utf8");
   const style = source.slice(source.indexOf("<style"));
-  const title = /\.title\s*\{([^}]*)\}/.exec(style)?.[1] ?? "";
+  const title = /\.opener\s*\{([^}]*)\}/.exec(style)?.[1] ?? "";
   assert.match(title, /max-inline-size:\s*calc\(100% - var\(--fold-room, 0px\)\);/);
   assert.match(title, /overflow:\s*hidden;/);
   assert.match(title, /text-overflow:\s*ellipsis;/);

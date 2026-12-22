@@ -21,7 +21,9 @@
 <text x="8" y="98">12h25m model 5h12m</text>
 <text x="8" y="114">tools 5h12m waiting 2h00m</text>
 <text x="8" y="130">664 req $70.42</text>
-<text x="8" y="146">15 agents below $228.99 running</text>
+<text x="8" y="146">16 agents in all $228.99 running</text>
+<rect x="204" y="4" width="56" height="16" rx="4" fill="#fff" stroke="#444"/>
+<text x="232" y="16" text-anchor="middle">Fold</text>
 </g>
 <g transform="translate(64,434)">
 <rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
@@ -128,21 +130,21 @@
 <text x="8" y="34">hive-fake sonnet-5.5</text>
 <text x="8" y="50">laptop</text>
 <text x="8" y="66">g10 ctx 7%</text>
-<text x="8" y="82">g10 of 10, 9 rotations</text>
+<rect x="8.0" y="75" width="10.3" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="18.3" y="75" width="10.3" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="28.6" y="75" width="10.3" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="38.9" y="75" width="10.3" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="49.2" y="75" width="10.3" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="59.5" y="75" width="10.3" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="69.8" y="75" width="10.3" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="80.1" y="75" width="10.3" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="90.4" y="75" width="10.3" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="100.7" y="75" width="10.9" height="6" fill="#aaa" stroke="#fff"/>
+<text x="256" y="82" text-anchor="end">g10 of 10, 9 rotations</text>
 <text x="8" y="98">done tasks 1/1 own session</text>
 <text x="8" y="114">2h41m model 1h14m</text>
 <text x="8" y="130">tools 1h26m waiting &lt;1m</text>
 <text x="8" y="146">626 req $28.13</text>
-<rect x="8.0" y="220" width="24.6" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="32.6" y="220" width="24.6" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="57.3" y="220" width="24.6" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="81.9" y="220" width="24.6" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="106.6" y="220" width="24.6" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="131.2" y="220" width="24.6" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="155.9" y="220" width="24.6" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="180.5" y="220" width="24.6" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="205.2" y="220" width="24.6" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="229.8" y="220" width="26.2" height="6" fill="#aaa" stroke="#fff"/>
 </g>
 <g transform="translate(624,934)">
 <rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
@@ -161,13 +163,13 @@
 <text x="8" y="34">hive-fake sonnet-5.5</text>
 <text x="8" y="50">laptop</text>
 <text x="8" y="66">g2 ctx 6%</text>
-<text x="8" y="82">g2 of 2, 1 rotation</text>
+<rect x="8.0" y="75" width="61.1" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="69.1" y="75" width="61.1" height="6" fill="#aaa" stroke="#fff"/>
+<text x="256" y="82" text-anchor="end">g2 of 2, 1 rotation</text>
 <text x="8" y="98">done tasks 1/1 own session</text>
 <text x="8" y="114">26m model 11m</text>
 <text x="8" y="130">tools 14m waiting &lt;1m</text>
 <text x="8" y="146">122 req $4.78</text>
-<rect x="8.0" y="220" width="124.0" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="132.0" y="220" width="124.0" height="6" fill="#aaa" stroke="#fff"/>
 </g>
 <g transform="translate(64,1184)">
 <rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
@@ -175,14 +177,14 @@
 <text x="8" y="34">hive-fake sonnet-5.5</text>
 <text x="8" y="50">laptop</text>
 <text x="8" y="66">g3 ctx 8%</text>
-<text x="8" y="82">g3 of 3, 2 rotations</text>
+<rect x="8.0" y="75" width="39.5" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="47.5" y="75" width="39.5" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="87.1" y="75" width="36.9" height="6" fill="#aaa" stroke="#fff"/>
+<text x="256" y="82" text-anchor="end">g3 of 3, 2 rotations</text>
 <text x="8" y="98">done tasks 1/1 own session</text>
 <text x="8" y="114">44m model 19m</text>
 <text x="8" y="130">tools 24m waiting &lt;1m</text>
 <text x="8" y="146">170 req $7.89</text>
-<rect x="8.0" y="220" width="84.5" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="92.5" y="220" width="84.5" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="177.1" y="220" width="78.9" height="6" fill="#aaa" stroke="#fff"/>
 </g>
 <g transform="translate(344,1184)">
 <rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
@@ -190,17 +192,17 @@
 <text x="8" y="34">hive-fake opus-5.5</text>
 <text x="8" y="50">laptop</text>
 <text x="8" y="66">g6 ctx 8%</text>
-<text x="8" y="82">g6 of 6, 5 rotations</text>
+<rect x="8.0" y="75" width="19.6" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="27.6" y="75" width="19.6" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="47.2" y="75" width="19.6" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="66.8" y="75" width="19.6" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="86.4" y="75" width="18.8" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="105.2" y="75" width="18.8" height="6" fill="#aaa" stroke="#fff"/>
+<text x="256" y="82" text-anchor="end">g6 of 6, 5 rotations</text>
 <text x="8" y="98">done tasks 1/1 own session</text>
 <text x="8" y="114">2h22m model 1h05m</text>
 <text x="8" y="130">tools 1h16m waiting &lt;1m</text>
 <text x="8" y="146">393 req $32.53</text>
-<rect x="8.0" y="220" width="41.9" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="49.9" y="220" width="41.9" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="91.8" y="220" width="41.9" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="133.7" y="220" width="41.9" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="175.7" y="220" width="40.2" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="215.8" y="220" width="40.2" height="6" fill="#aaa" stroke="#fff"/>
 </g>
 <g transform="translate(624,1184)">
 <rect width="264" height="234" rx="4" fill="#f6f6f6" stroke="#444"/>
@@ -208,13 +210,13 @@
 <text x="8" y="34">hive-fake opus-5.5</text>
 <text x="8" y="50">laptop</text>
 <text x="8" y="66">g3 ctx 7%</text>
-<text x="8" y="82">g3 of 3, 2 rotations</text>
+<rect x="8.0" y="75" width="40.2" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="48.2" y="75" width="37.9" height="6" fill="#aaa" stroke="#fff"/>
+<rect x="86.1" y="75" width="37.9" height="6" fill="#aaa" stroke="#fff"/>
+<text x="256" y="82" text-anchor="end">g3 of 3, 2 rotations</text>
 <text x="8" y="98">done tasks 1/1 own session</text>
 <text x="8" y="114">52m model 24m</text>
 <text x="8" y="130">tools 27m waiting &lt;1m</text>
 <text x="8" y="146">220 req $14.74</text>
-<rect x="8.0" y="220" width="85.8" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="93.8" y="220" width="81.1" height="6" fill="#aaa" stroke="#fff"/>
-<rect x="174.9" y="220" width="81.1" height="6" fill="#aaa" stroke="#fff"/>
 </g>
 </svg>
