@@ -7,7 +7,7 @@
 //! A start reads the whole log into the projections before a client can find the daemon
 //! (`listen.rs`, The start), and on a home of many events that takes minutes. A command that waits
 //! for the daemon cannot tell such a start from a daemon that hangs, or from one that never came
-//! that far: the daemon has no `api.json` yet, so no client asks it anything, and to ask for the
+//! that far: the daemon opens its store before it answers anyone, and to ask for the
 //! lock of the home would take it from a daemon that starts in that instant (`lock.rs`). So the
 //! daemon writes that it starts, and a command waits for as long as that word stands
 //! (`command.rs`).
@@ -16,8 +16,10 @@
 //!
 //! The daemon writes the word once it holds the lock of its home, again at each step, and while it
 //! reads its events each time that another hundredth of them is read, so a start writes it about a
-//! hundred times at most. It removes the word before it writes `api.json`, and where its start
-//! fails: a home holds one of the two at most.
+//! hundred times at most. It removes the word once it is ready to serve, and where its start fails.
+//! A start that takes longer than a moment writes its `api.json` while the word still stands, since
+//! it answers its clients that it starts (`listen/front.rs`). So a command that waits for the daemon
+//! reads the word first.
 //!
 //! A daemon that was killed in its start leaves its word behind. So the word names the process, by
 //! its id and by the time at which the system made it (`sources.rs`, A process), and a reader takes
@@ -162,6 +164,9 @@ type Says = Box<dyn FnMut(Option<Step>) + Send>;
 pub struct Starting {
     /// Takes each step, and `None` where the start is over. It is gone after that.
     says: Mutex<Option<Says>>,
+    /// The step said last, for the answers that the daemon gives while it starts
+    /// (`listen/front.rs`), or `None` once the start is over.
+    step: Mutex<Option<Step>>,
 }
 
 impl Starting {
@@ -183,8 +188,14 @@ impl Starting {
     /// Says a step, unless the start is over.
     pub fn says(&self, step: Step) {
         if let Some(says) = &mut *self.says.lock().unwrap_or_else(PoisonError::into_inner) {
+            *self.step.lock().unwrap_or_else(PoisonError::into_inner) = Some(step);
             says(Some(step));
         }
+    }
+
+    /// The step said last, while the start goes on. It waits for no write of the word.
+    pub fn step(&self) -> Option<Step> {
+        *self.step.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Takes the word back. Nothing is said after it.
@@ -195,6 +206,7 @@ impl Starting {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         if let Some(mut says) = says {
+            *self.step.lock().unwrap_or_else(PoisonError::into_inner) = None;
             says(None);
         }
     }
@@ -220,6 +232,7 @@ impl Begun {
     fn saying(says: Says) -> Self {
         let starting = Arc::new(Starting {
             says: Mutex::new(Some(says)),
+            step: Mutex::new(None),
         });
         starting.says(Step::Opens);
         Self(starting)
@@ -364,7 +377,8 @@ mod tests {
     }
 
     /// The word of this process stands from the begin of its start until the start is over, or
-    /// until the start fails and drops it, and nothing is said after that.
+    /// until the start fails and drops it, and nothing is said after that. The step said last is
+    /// there as long.
     #[test]
     fn a_start_says_that_it_starts_until_it_is_over_or_fails() {
         let home = Home::new("starting-begin").expect("a home of the test");
@@ -374,12 +388,14 @@ mod tests {
         assert_eq!(said.step, Step::Opens);
         let starting = begun.starting();
         starting.says(Step::Readies);
+        assert_eq!(starting.step(), Some(Step::Readies));
         assert_eq!(
             word(home.folder()).map(|word| word.step),
             Some(Step::Readies)
         );
         drop(begun);
         starting.says(Step::Readies);
+        assert_eq!(starting.step(), None);
         assert_eq!(word(home.folder()), None);
         assert!(!home.folder().join(STARTING_FILE).exists());
     }

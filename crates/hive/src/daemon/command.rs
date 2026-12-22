@@ -52,6 +52,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use hive_api::contract::error::ErrorCode;
 use serde_json::Value;
 
 use super::background::{Spawned, program, spawn_detached};
@@ -667,7 +668,7 @@ fn stop(
             }
             why = Some(NotAsked {
                 text: "it starts, and takes no stop yet".to_owned(),
-                missing: true,
+                again: true,
             });
             pauses();
             continue;
@@ -691,7 +692,7 @@ fn stop(
                 return ExitCode::FAILURE;
             }
         }
-        if why.as_ref().is_some_and(|why| why.missing) {
+        if why.as_ref().is_some_and(|why| why.again) {
             why = asked_to_stop(home);
         }
         pauses();
@@ -716,32 +717,30 @@ fn stop(
     ExitCode::FAILURE
 }
 
-/// Why a stop was not taken: what the command says of it, and whether the home held no `api.json`,
-/// as it holds none while its daemon starts.
+/// Why a stop was not taken: what the command says of it, and whether it asks again, as it does where
+/// the home held no `api.json` or the daemon was busy: one that starts is the one or the other.
 struct NotAsked {
     text: String,
-    missing: bool,
+    again: bool,
 }
 
 /// Asks the daemon of the home to stop: `None` where it took the stop.
 fn asked_to_stop(home: &Path) -> Option<NotAsked> {
-    let not = |text: String| {
-        Some(NotAsked {
-            text,
-            missing: false,
-        })
-    };
+    let not = |text: String| Some(NotAsked { text, again: false });
     match Client::find(home).map(|client| client.ask("POST", STOP, b"", ASK_WAIT)) {
         Ok(Ok(answered)) if answered.status == 202 => None,
-        Ok(Ok(answered)) => not(format!(
-            "the daemon answered the stop with the status {}",
-            answered.status
-        )),
+        Ok(Ok(answered)) => Some(NotAsked {
+            text: format!(
+                "the daemon answered the stop with the status {}",
+                answered.status
+            ),
+            again: answered.status == ErrorCode::Busy.status(),
+        }),
         Ok(Err(error)) if NotTheDaemon::of(&error).is_some() => not(error.to_string()),
         Ok(Err(error)) => not(format!("the daemon did not answer: {error}")),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Some(NotAsked {
             text: "the home holds no api.json".to_owned(),
-            missing: true,
+            again: true,
         }),
         Err(error) => not(format!("its api.json does not read: {error}")),
     }
@@ -791,9 +790,18 @@ fn log_end(home: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead as _, BufReader};
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    use hive_api::contract::MAJOR;
+    use hive_api::contract::door::{ApiFile, Token};
+    use hive_api::contract::proof::{NONCE, Nonce, PROOF, ProofKey};
     use hive_core::time::Timestamp;
     use hive_testkit::runner::home::Home;
 
+    use super::super::home::write_api_file;
     use super::super::hook_key::{Ask, Keys};
     use super::super::sources::{Process, process};
     use super::super::starting::{STARTING_FILE, Step, write_word};
@@ -1002,6 +1010,66 @@ mod tests {
             "how far it is, said once: {said}"
         );
         assert!(said.contains("no daemon runs in"), "{said}");
+    }
+
+    /// A stop that a daemon answered with `503` asks again though no word says any more that the daemon
+    /// starts: the start ended between the two, and the daemon went on for good.
+    #[test]
+    fn a_stop_that_a_starting_daemon_refused_asks_again() {
+        let home = Home::new("stop-again").expect("a home of the test");
+        let mut lock = Some(HomeLock::take(home.folder()).expect("the lock of the home"));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a port");
+        let file = ApiFile {
+            api: MAJOR,
+            port: listener.local_addr().expect("its address").port(),
+            token: Token::from_bytes([7; 32]),
+            proof: ProofKey::from_bytes([9; 32]),
+        };
+        write_api_file(home.folder(), &file).expect("api.json is written");
+        let took = Arc::new(AtomicBool::new(false));
+        let takes = Arc::clone(&took);
+        thread::spawn(move || {
+            for status in ["503 Service Unavailable", "202 Accepted"] {
+                let (mut stream, _) = listener.accept().expect("the stop is asked");
+                let mut nonce = None;
+                for line in BufReader::new(&stream).lines() {
+                    let line = line.expect("the head reads");
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case(NONCE)
+                    {
+                        nonce = Nonce::read(value.trim());
+                    }
+                }
+                takes.store(status.starts_with("202"), Ordering::SeqCst);
+                let proof = file.proof.prove(&nonce.expect("a nonce"));
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\n{PROOF}: {proof}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .expect("the answer goes");
+            }
+        });
+        let (mut output, mut errors) = (Vec::new(), Vec::new());
+        let code = stop(
+            home.folder(),
+            &mut || {
+                if took.load(Ordering::SeqCst) {
+                    drop(lock.take());
+                }
+            },
+            &mut output,
+            &mut errors,
+        );
+        assert_eq!(
+            code,
+            ExitCode::SUCCESS,
+            "{}",
+            String::from_utf8_lossy(&errors)
+        );
+        assert!(String::from_utf8_lossy(&output).contains("stopped in"));
     }
 
     /// An install beside a daemon of the home that starts, as one that another command started,

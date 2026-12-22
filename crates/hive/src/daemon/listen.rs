@@ -9,10 +9,10 @@
 //!    and the port of the first as its `daemon.json` says them, before it opens a store or binds a
 //!    port.
 //!    Under the lock it says that it starts, and how far it is at each step, in a file of the home
-//!    for the commands that wait for it (`starting.rs`), until step 5. It removes the `api.json`
-//!    that a killed daemon left, which names no daemon that answers.
-//!    It removes the files of the last readings of the status line that sessions
-//!    whose end never came left behind (`readings.rs`), and says how many stayed where any did.
+//!    for the commands that wait for it (`starting.rs`), until it is ready to serve. It removes the
+//!    `api.json` that a killed daemon left, which names no daemon that answers. It removes the files
+//!    of the last readings of the status line that sessions whose end never came left behind
+//!    (`readings.rs`), and says how many stayed where any did.
 //! 2. It reads the node, the person and the project for unfiled work of the home, which the first
 //!    start drew and kept (`ids.rs`), and opens the store of the home (`hive_store::sqlite`). It
 //!    says once what the opening did: the migrations that ran, the check after a writer that did
@@ -24,7 +24,9 @@
 //!    that fails, as where a read of the store fails, is asked for again, `FOLDS` folds at most
 //!    a tenth of a second apart, and where none passes the start ends with the error of the last,
 //!    so that no client finds a daemon that answers its views as over an empty log (the module doc
-//!    of `hub.rs`, A fold that fails). The store goes to its writer thread (`keep.rs`). The hub
+//!    of `hub.rs`, A fold that fails). Where that takes longer than three seconds, the port of step 3
+//!    answers from then on that the daemon starts, and `api.json` is there for the clients that ask
+//!    it (`listen/front.rs`). The store goes to its writer thread (`keep.rs`). The hub
 //!    takes the record of the hooks that the daemons of the home took (`taken.rs`), and that of
 //!    the inputs of the ends of turns of the sessions that stand (`ends.rs`), and the start says
 //!    where one does not read. It takes up the watch of the harnesses that the home kept, once the
@@ -33,8 +35,8 @@
 //!    their key (`hook_key.rs`), else on the port of the start before, or on a drawn port, or on
 //!    one that the system picks (`kept.rs`), and says which and why.
 //! 4. It draws its token and its proof key, as every start does.
-//! 5. It writes `api.json`, and only then: a client that finds the file finds a daemon that
-//!    listens. It reads the file back as its clients read it (below).
+//! 5. It writes `api.json`, and never before it listens: a client that finds the file finds a daemon
+//!    that listens. It reads the file back as its clients read it (below).
 //! 6. It writes `daemon.json`, which keeps the port for the next start and names the process.
 //! 7. It serves, and starts the parts of the daemon (`parts.rs`) in the order of their list.
 //! 8. It drains the spool of the home (`spool.rs`) on a thread of its own: each hook is handed to
@@ -416,7 +418,7 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::extract::connect_info::Connected;
 use axum::http::header::{CONNECTION, CONTENT_LENGTH};
-use axum::http::{HeaderName, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
 use axum::serve::{IncomingStream, Listener};
 use hive_api::contract::MAJOR;
@@ -472,6 +474,10 @@ use super::taken::Taken;
 use super::telemetry::{GIVES_WAY_MOST, TELEMETRY_MOST};
 use super::ui;
 use crate::scheduler::{self, NotJoined, Seams};
+
+mod front;
+
+use front::{Facing, Front, OPENS_AFTER};
 
 /// How long the daemon waits on a client, and how often it looks at its spool, by numbers of its
 /// own (the module doc, The serving and The stop). The contract binds no server to them.
@@ -800,6 +806,31 @@ fn start_from(
         zone: "UTC".to_owned(),
     };
     let origins = config.dev.iter().cloned().collect();
+    let door = Door::new(port, token.clone(), Actor::Person { person }, origins);
+    let file = ApiFile {
+        api: MAJOR,
+        port,
+        token: token.clone(),
+        proof: proof.clone(),
+    };
+    // A start that takes long answers from here on that it starts. A start that fails drops the
+    // front, which then removes the `api.json` that it wrote.
+    let front = Front::open(
+        listener,
+        Facing {
+            home: config.home.clone(),
+            file: file.clone(),
+            door: door.clone(),
+            keys: Arc::clone(&hook_keys),
+            clock: Arc::clone(&clock),
+            dev: config.dev.clone(),
+            starting: begun.starting(),
+            diagnostics: diagnostics.clone(),
+            bounds: front::BOUNDS,
+            sends: front::SENDS,
+        },
+        OPENS_AFTER,
+    )?;
     let given = Given {
         token: Some(token.clone()),
         dev: config.dev.clone(),
@@ -819,7 +850,7 @@ fn start_from(
             store,
             ingest: Ingest::new(home_ids),
             adapters: vec![Arc::new(ClaudeCode::observing())],
-            door: Door::new(port, token.clone(), Actor::Person { person }, origins),
+            door,
             installation,
             clock,
             entropy,
@@ -864,17 +895,15 @@ fn start_from(
     if let Some(waiting) = hub.decide_shadow() {
         hub.shadow_decided(waiting.kept_now());
     }
-    // The word of the start goes, and the api.json comes: a home holds one of the two at most.
+    // The hub answers from here on: what comes before the daemon serves waits in the queue of the
+    // listener. The word of the start goes then, and the api.json is written, again where the front
+    // wrote it.
+    let listener = front.over()?;
     drop(begun);
-    write_api_file(
-        &config.home,
-        &ApiFile {
-            api: MAJOR,
-            port,
-            token: token.clone(),
-            proof: proof.clone(),
-        },
-    )?;
+    if let Err(error) = write_api_file(&config.home, &file) {
+        let _ = remove_api_file(&config.home);
+        return Err(error);
+    }
     // A file that the clients refuse names no daemon to them (the module doc, The start). A read
     // that the system did not let happen is tried again. The listener closes as the start ends.
     let mut reads = 1;
@@ -2751,17 +2780,6 @@ async fn transport(
     bounds: Bounds,
     before: Before,
 ) -> (io::Result<()>, Option<Deadline>) {
-    let listener = match listener
-        .set_nonblocking(true)
-        .and_then(|()| tokio::net::TcpListener::from_std(listener))
-    {
-        Ok(listener) => Listening {
-            listener,
-            bounds,
-            connections: Arc::default(),
-        },
-        Err(error) => return (Err(error), None),
-    };
     let proof = Arc::new(proof);
     let stop = Arc::new(stop);
     let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
@@ -2771,6 +2789,40 @@ async fn transport(
         let before = before.clone();
         async move { answer(&hub, &proof, &stop, &before, request).await }
     });
+    carried(listener, app, stopped, bounds, Arc::default(), None).await
+}
+
+/// The one that listens next on the listener of a serving (`listen/front.rs`).
+struct Next {
+    /// Where the listener goes once the serving takes no more connections.
+    back: oneshot::Sender<tokio::net::TcpListener>,
+    /// Ends the taking of connections ahead of the stop. Those that come wait for the next one.
+    rests: oneshot::Receiver<()>,
+}
+
+/// Serves `app` on `listener` until `stopped`, each connection paced and counted ([`Listening`]):
+/// how it ended, and what is left of the grace of its stop, where one began. The listener goes to
+/// `next` once it takes no more connections, where one is given, and closes otherwise.
+async fn carried(
+    listener: TcpListener,
+    app: axum::Router,
+    stopped: impl Future<Output = ()> + Send + 'static,
+    bounds: Bounds,
+    connections: Arc<Connections>,
+    next: Option<Next>,
+) -> (io::Result<()>, Option<Deadline>) {
+    let listener = match listener
+        .set_nonblocking(true)
+        .and_then(|()| tokio::net::TcpListener::from_std(listener))
+    {
+        Ok(listener) => Listening {
+            listener: Some(listener),
+            next,
+            bounds,
+            connections,
+        },
+        Err(error) => return (Err(error), None),
+    };
     let (began, beginning) = oneshot::channel::<()>();
     let stopped = async move {
         stopped.await;
@@ -3172,17 +3224,36 @@ where
         .iter()
         .filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?)))
         .collect();
-    let proven = proof_header(proof, &headers);
+    let proven = proven_by(proof, &headers);
     let mut answered = unproven(hub, stop, before, request).await;
-    if let Some((name, value)) = proven
-        && let (Ok(name), Ok(value)) = (
-            HeaderName::from_bytes(name.as_bytes()),
-            HeaderValue::from_str(&value),
-        )
-    {
-        answered.headers_mut().insert(name, value);
-    }
+    answered.headers_mut().extend(proven);
     answered
+}
+
+/// The header that proves the answer to a request with `headers` under `proof`, where the request
+/// had one well-formed nonce.
+fn proven_by(proof: &ProofKey, headers: &[(&str, &str)]) -> Option<(HeaderName, HeaderValue)> {
+    let (name, value) = proof_header(proof, headers)?;
+    Some((
+        HeaderName::from_bytes(name.as_bytes()).ok()?,
+        HeaderValue::from_str(&value).ok()?,
+    ))
+}
+
+/// The body of a request with `headers`, or `most` bytes and one where it is longer or does not come
+/// whole: a body whose length says so is not read.
+async fn read_body(headers: &HeaderMap, body: Body, most: usize) -> Vec<u8> {
+    let declared = headers
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|text| text.parse::<u64>().ok());
+    let over = || vec![0; most + 1];
+    if declared.is_some_and(|length| length > most as u64) {
+        return over();
+    }
+    axum::body::to_bytes(body, most)
+        .await
+        .map_or_else(|_| over(), |read| read.to_vec())
 }
 
 /// The answer to one request without its proof, which [`answer`] adds: the refusal of the door, or
@@ -3281,19 +3352,7 @@ where
         }
     };
     pace.begin(Phase::Body);
-    let declared = head
-        .headers
-        .get(CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|text| text.parse::<u64>().ok());
-    let over = || vec![0; most + 1];
-    let body = if declared.is_some_and(|length| length > most as u64) {
-        over()
-    } else {
-        axum::body::to_bytes(body, most)
-            .await
-            .map_or_else(|_| over(), |read| read.to_vec())
-    };
+    let body = read_body(&head.headers, body, most).await;
     let answering = pace.begin(Phase::Answer);
     // A read of the API comes after every hook that the spool holds, which the drain hands to the
     // hub ahead of it within the budget of a read (the module doc, The serving). The handing runs
@@ -3420,7 +3479,10 @@ fn from_binary(asset: &'static ui::Asset) -> Response {
 /// The listener of the daemon: every connection that it takes sends without delay, is paced
 /// ([`Paced`]), and is counted against [`CONNECTIONS_MOST`].
 struct Listening {
-    listener: tokio::net::TcpListener,
+    /// The listener, there until the drop takes it.
+    listener: Option<tokio::net::TcpListener>,
+    /// The one that listens on it next, to which the drop sends the listener.
+    next: Option<Next>,
     bounds: Bounds,
     connections: Arc<Connections>,
 }
@@ -3431,8 +3493,18 @@ impl Listener for Listening {
 
     async fn accept(&mut self) -> (Paced, SocketAddr) {
         loop {
-            let (stream, address) =
-                <tokio::net::TcpListener as Listener>::accept(&mut self.listener).await;
+            let Some(listener) = &mut self.listener else {
+                return core::future::pending().await;
+            };
+            let accepted = <tokio::net::TcpListener as Listener>::accept(listener);
+            let (stream, address) = match &mut self.next {
+                None => accepted.await,
+                Some(next) => tokio::select! {
+                    biased;
+                    _ = &mut next.rests => return core::future::pending().await,
+                    accepted = accepted => accepted,
+                },
+            };
             // It sends without delay, or with it where the system refuses that (the module doc,
             // The serving).
             let _ = stream.set_nodelay(true);
@@ -3454,7 +3526,18 @@ impl Listener for Listening {
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.listener.local_addr()
+        self.listener
+            .as_ref()
+            .ok_or_else(|| io::Error::other("the listener is gone"))?
+            .local_addr()
+    }
+}
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        if let (Some(next), Some(listener)) = (self.next.take(), self.listener.take()) {
+            let _ = next.back.send(listener);
+        }
     }
 }
 
@@ -3487,6 +3570,16 @@ impl Connections {
         let slot = Arc::new(Slot::default());
         held.push(Arc::downgrade(&slot));
         Some(slot)
+    }
+
+    /// Whether a connection stands on which no request came yet: no phase was begun on it.
+    fn awaits_a_first(&self) -> bool {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter_map(Weak::upgrade)
+            .any(|slot| !slot.is_closed() && slot.pace.load(Ordering::SeqCst) == 0)
     }
 
     /// The order of a connection that goes idle now: later than every order given before.
@@ -10067,9 +10160,12 @@ mod tests {
             .expect("a runtime of the test");
         runtime.block_on(async {
             let mut listening = Listening {
-                listener: tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-                    .await
-                    .expect("a port that the system gives"),
+                listener: Some(
+                    tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                        .await
+                        .expect("a port that the system gives"),
+                ),
+                next: None,
                 bounds: Bounds::DAEMON,
                 connections: Arc::default(),
             };
@@ -10103,9 +10199,12 @@ mod tests {
             .expect("a runtime of the test");
         runtime.block_on(async {
             let mut listening = Listening {
-                listener: tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-                    .await
-                    .expect("a port that the system gives"),
+                listener: Some(
+                    tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                        .await
+                        .expect("a port that the system gives"),
+                ),
+                next: None,
                 bounds: Bounds::DAEMON,
                 connections: Arc::default(),
             };
@@ -10183,9 +10282,12 @@ mod tests {
             .expect("a runtime of the test");
         runtime.block_on(async {
             let mut listening = Listening {
-                listener: tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-                    .await
-                    .expect("a port that the system gives"),
+                listener: Some(
+                    tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                        .await
+                        .expect("a port that the system gives"),
+                ),
+                next: None,
                 bounds: Bounds::DAEMON,
                 connections: Arc::default(),
             };
