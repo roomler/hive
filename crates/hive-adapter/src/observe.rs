@@ -14,6 +14,7 @@ use hive_core::spine::{EndCause, TurnEnd};
 use hive_rules::contract::{Answer, Ask, Point};
 
 use super::control::Control;
+use super::conversation::{Line, Whose};
 use super::declare::{Declaration, HarnessVersion, IdScope, Tested};
 
 /// An adapter: Hive's translator for one harness. Everything Hive knows of the harness is in it.
@@ -108,6 +109,27 @@ pub trait Adapter: Send + Sync {
         stated: Option<&HarnessVersion>,
     ) -> Option<(Point, Option<Tested>)> {
         let _ = (bytes, stated);
+        None
+    }
+
+    /// One line of a transcript of the harness, without its end, as what was said in it, for the
+    /// person who reads the conversation ([`crate::conversation`]).
+    ///
+    /// `None` for every line of every transcript where the adapter reads no conversations, which is
+    /// what the default does, and never for one line alone. Otherwise the rules are:
+    ///
+    /// - It reads the line alone. It keeps no state between two lines, so that a page can start at
+    ///   any of them, and it reads no clock, no file and no version.
+    /// - It refuses no line and fails at none, whatever its bytes are: what is no JSON is
+    ///   [`Line::NoJson`], and a form that it does not know is [`Line::Unknown`] and never passed
+    ///   over, so that the person is told that something was left out.
+    /// - Of a line that it knows in part it gives every part that it knows, with a
+    ///   [`What::Unknown`](crate::conversation::What::Unknown) in the place of each that it does not.
+    /// - A record of the harness's own is [`Line::Passed`] only where the adapter knows it as one.
+    /// - It gives every text whole, and cleans and cuts none.
+    /// - It says that the person said something only where the line says so ([`crate::By`]).
+    fn read_line(&self, line: &[u8], whose: Whose) -> Option<Line> {
+        let _ = (line, whose);
         None
     }
 }
