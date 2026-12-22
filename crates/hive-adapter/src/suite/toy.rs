@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
 use hive_core::clock::draw;
+use hive_core::event::permission::Requested;
 use hive_core::event::session::Ended;
 use hive_core::event::turn::Started;
 use hive_core::event::{Data, Event, EventId, EventKey, KindName, Source};
@@ -30,7 +31,9 @@ use crate::control::Control;
 use crate::declare::{
     AdapterLevel, Capability, Declaration, HarnessVersion, IdScope, Tested, VersionRange,
 };
-use crate::observe::{Adapter, Cx, Input, ObserveError, Observed, Resume, Skipped, Tree, Warning};
+use crate::observe::{
+    Adapter, Asked, Cx, Input, ObserveError, Observed, Resume, Skipped, Tree, Warning,
+};
 
 /// The toy adapter: its declaration, and an event of each kind it writes, taken from the
 /// generators once.
@@ -38,6 +41,7 @@ pub(crate) struct Toy {
     declaration: Declaration,
     turn: &'static Event,
     ended: &'static Event,
+    request: &'static Event,
     control: ToyControl,
     harness: Arc<ToyHarness>,
 }
@@ -68,12 +72,13 @@ fn template(kind: &KindName, fits: impl Fn(&Event) -> bool) -> Event {
 }
 
 /// The events the toy writes, taken once.
-fn templates() -> &'static (Event, Event) {
-    static TEMPLATES: OnceLock<(Event, Event)> = OnceLock::new();
+fn templates() -> &'static (Event, Event, Event) {
+    static TEMPLATES: OnceLock<(Event, Event, Event)> = OnceLock::new();
     TEMPLATES.get_or_init(|| {
         (
             template(&KindName::of::<Started>(), |_| true),
             template(&KindName::of::<Ended>(), |event| event.actor.is_none()),
+            template(&KindName::of::<Requested>(), |_| true),
         )
     })
 }
@@ -98,7 +103,7 @@ fn unhex(digits: &str) -> Option<String> {
 }
 
 pub(crate) fn make() -> Toy {
-    let (turn, ended) = templates();
+    let (turn, ended, request) = templates();
     let harness = "toy-harness"
         .parse()
         .unwrap_or_else(|error| panic!("{error:?}"));
@@ -149,6 +154,7 @@ pub(crate) fn make() -> Toy {
         declaration,
         turn,
         ended,
+        request,
         harness,
     }
 }
@@ -172,7 +178,13 @@ pub(crate) fn recording(take: &Take) -> Recording {
         line(json!({ "what": "prompt", "text": "Deliver the ticket." })),
         line(json!({ "what": "turn", "id": "prompt-1", "at": 1_000_000 })),
         line(json!({ "what": "turn" })),
-        line(json!({ "what": "permission", "tool": "Bash", "input": { "command": "ls" } })),
+        line(json!({
+            "what": "permission",
+            "id": "call-1",
+            "of": "prompt-1",
+            "tool": "Bash",
+            "input": { "command": "ls" },
+        })),
         line(json!({ "what": "end" })),
     ];
     let places = [FOLDER, HOST, USER].map(String::from);
@@ -413,18 +425,54 @@ impl Toy {
                 observed.ask = Some(self.ask(point, can, subject, at, tree, cx));
             }
             Some("permission") => {
-                let point = Point::PermissionRequested;
-                let Some(can) = self.asks(point, tested, source) else {
-                    return;
-                };
                 let tool = line["tool"]
                     .as_str()
                     .and_then(|tool| ExternalId::from_reported(tool).ok());
                 let input = serde_json::value::to_raw_value(&line["input"]).ok();
-                let (Some(tool), Some(input)) = (tool, input) else {
+                let id_of = |field: &str| {
+                    let id = line[field].as_str()?;
+                    ExternalId::from_reported(id).ok()
+                };
+                let (Some(tool), Some(input), Some(call), Some(prompt)) =
+                    (tool, input, id_of("id"), id_of("of"))
+                else {
                     observed.skipped.push(Skipped::Unreadable {
-                        what: "a permission without its tool",
+                        what: "a permission without its tool, its call or its prompt",
                     });
+                    return;
+                };
+                let key = EventKey {
+                    session: tree.session,
+                    kind: KindName::of::<Requested>(),
+                    harness_id: call.clone(),
+                };
+                let request = EventId::derived(&key);
+                let change = |data: &mut Data| {
+                    if let Data::PermissionRequested(asks) = data {
+                        *asks = Requested {
+                            harness_id: Some(call),
+                            tool: tool.clone(),
+                            class: None,
+                        };
+                    }
+                };
+                Self::event(
+                    self.request,
+                    request,
+                    at,
+                    source,
+                    tree,
+                    Some(TurnId::derived(tree.session, &prompt)),
+                    cx,
+                    change,
+                    observed,
+                );
+                if (observed.events.iter()).any(|event| event.id == request) {
+                    let words = input.get().to_owned();
+                    observed.asked.push(Asked::new(request, words));
+                }
+                let point = Point::PermissionRequested;
+                let Some(can) = self.asks(point, tested, source) else {
                     return;
                 };
                 let subject = Subject::ToolCall {
