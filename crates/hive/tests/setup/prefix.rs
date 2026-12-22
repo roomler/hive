@@ -112,6 +112,8 @@ impl Drop for Folders {
             ])
             .env("HIVE_HOME", &self.home)
             .env("CLAUDE_CONFIG_DIR", &self.profile)
+            .env("HOME", self.test.folder())
+            .env("USERPROFILE", self.test.folder())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -406,6 +408,22 @@ fn undo_with_remove_home_goes_on_where_the_record_went_first() {
     let (state, says) = of_the_home(&outcome(&folders.setup(this_build(), &undo), 0));
     assert_eq!(state, State::Done, "{says}");
     assert!(!home.exists());
+}
+
+/// Undo in two steps, the home in the second: the record went with the first, and the folder of the
+/// prefix goes with the second all the same.
+#[test]
+fn undo_in_two_steps_leaves_no_folder_of_the_prefix() {
+    let folders = Folders::new("setup-prefix-two-steps");
+    let before = listed(folders.test.folder());
+    let words = ["--no-logon", "--no-harness"];
+    outcome(&folders.setup(this_build(), &words), 0);
+    let undo = [&words[..], &["--undo"]].concat();
+    outcome(&folders.setup(this_build(), &undo), 0);
+    assert!(folders.prefix_home().is_dir(), "the home is kept");
+    let undo = [&undo[..], &["--remove-home"]].concat();
+    outcome(&folders.setup(this_build(), &undo), 0);
+    assert_eq!(listed(folders.test.folder()), before);
 }
 
 #[test]
@@ -761,7 +779,7 @@ fn a_setup_that_fails_after_it_stopped_the_daemon_starts_it_again() {
     );
     assert!(
         errors.contains("hive setup: stopped: the step place_binary failed: ")
-            && errors.contains("hive setup again goes on from there"),
+            && errors.contains(" again goes on from there"),
         "the step and what to run next: {errors}"
     );
     let runs = daemon("status");
@@ -1036,8 +1054,8 @@ fn an_installed_program_that_does_not_start_stops_neither_setup_nor_undo() {
     );
     words.push("--remove-home");
     outcome(&folders.setup(this_build(), &words), 0);
-    // The home, which the first undo kept, kept the prefix that setup made around it.
-    fs::remove_dir(&folders.prefix).expect("nothing is left under the prefix");
+    // The home, which the first undo kept, kept the prefix around it, and the second takes both.
+    assert!(!folders.prefix.exists(), "nothing is left of the prefix");
     fs::remove_dir_all(&aside).expect("no daemon runs from the files that were moved aside");
     assert_eq!(
         listed(folders.test.folder()),

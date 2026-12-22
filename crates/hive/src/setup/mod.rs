@@ -4,7 +4,7 @@
 //! ```text
 //! hive setup [--prefix <folder>] [--home <folder>] [--config-dir <folder>]...
 //!            [--no-path] [--no-logon] [--no-harness] [--json] [--dry-run]
-//! hive setup --undo [the same words] [--remove-home]
+//! hive setup --undo [the same words] [--gone <folder>]... [--remove-home]
 //! hive setup claude ...        the hooks and the status line of Claude Code alone (block B12)
 //! ```
 //!
@@ -60,6 +60,11 @@
 //! where it is. With it, nothing that setup or the daemon wrote is left, and what Hive did not make
 //! stays ([`made`]). On Windows, undo run from
 //! the installed binary removes that binary after it has ended (`remove`).
+//!
+//! **A folder that is not there.** Where that of a profile that Hive set up is not there, nobody knows
+//! what its hooks run, so undo keeps the binary and ends with 1. `--config-dir` cleans one that was
+//! renamed at its new place, and `--gone` says of a folder that no profile stands there any more. The
+//! binary goes only where each was cleaned or is said to be gone; what is said holds for that run.
 //!
 //! The calls into blocks that are built beside this one go through [`joins`], one line each.
 //!

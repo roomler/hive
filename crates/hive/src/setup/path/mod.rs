@@ -193,26 +193,28 @@ pub fn undo(folder: &Path, done: &PathDone, user: &Path) -> io::Result<Vec<PathB
     }
 }
 
-/// What a home without a record finds of setup's part on the path: the start files that hold the
-/// block, or the value whose entry names the folder, with that value without the entry as the
-/// value before.
+/// What undo of a home without a record finds of setup's part on the path: the start files that hold
+/// the block, or the entry of the value as [`own_entry`] judges it.
 pub fn found(
     folder: &Path,
     env: &dyn Fn(&str) -> Option<OsString>,
     user: &Path,
+    ours: bool,
 ) -> io::Result<PathDone> {
     #[cfg(windows)]
     {
         let _ = (env, user);
-        found_registry(folder, super::registry::ENVIRONMENT)
+        own_entry(folder, ours)
     }
     #[cfg(not(windows))]
     {
+        let _ = ours;
         Ok(found_files(folder, env, user))
     }
 }
 
-/// [`found`] on Windows, in the value `Path` of the key `key` of the user's registry.
+/// The entry that names the folder in the value `Path` of the key `key` of the user's registry, in
+/// any form, with the value without it as the value before.
 #[cfg(windows)]
 fn found_registry(folder: &Path, key: &str) -> io::Result<PathDone> {
     use super::registry;
@@ -227,6 +229,39 @@ fn found_registry(folder: &Path, key: &str) -> io::Result<PathDone> {
     Ok(PathDone::Registry {
         before: (!before.is_empty()).then_some(before),
         after: value.text,
+    })
+}
+
+/// The entry of the folder on the user's Path of Windows, for a home without a record. It is setup's
+/// ([`PathDone::Registry`]) only where `ours` says that Hive's own program stands in the folder
+/// already and that the folder is the one of the default layout, and where it has setup's own form,
+/// the text of the folder. Any other is [`PathDone::WasThere`]: the person may have put it there, as
+/// before a first setup, or in a form of their own with a variable. Elsewhere the block in a start
+/// file says whose it is, and [`add`] names it.
+pub fn own_entry(folder: &Path, ours: bool) -> io::Result<PathDone> {
+    #[cfg(windows)]
+    {
+        own_entry_of(folder, super::registry::ENVIRONMENT, ours)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (folder, ours);
+        Ok(PathDone::NotAsked)
+    }
+}
+
+/// [`own_entry`], in the value `Path` of the key `key` of the user's registry.
+#[cfg(windows)]
+fn own_entry_of(folder: &Path, key: &str, ours: bool) -> io::Result<PathDone> {
+    let found = found_registry(folder, key)?;
+    let text = text_of(folder)?;
+    Ok(match found {
+        PathDone::Registry { ref after, .. }
+            if !(ours && after.split(';').any(|entry| entry == text)) =>
+        {
+            PathDone::WasThere
+        }
+        found => found,
     })
 }
 
@@ -1246,7 +1281,7 @@ mod tests {
                         assert_eq!(fs::read(&file).expect("it reads"), b"one\n", "{named}");
                     }
                 }
-                assert!(error.contains("run hive setup --undo again"), "{error}");
+                assert!(error.contains("run undo again"), "{error}");
                 assert!(!error.contains("run setup again"), "{error}");
                 for (named, bytes) in [*name, other].iter().zip(bytes) {
                     let file = user.join(named);
@@ -1401,6 +1436,40 @@ mod tests {
         assert_eq!(done, named, "what is named is what is written");
         undo_in(key.key(), &named);
         assert_eq!(user_path(key.key()).expect("it reads"), None);
+    }
+
+    /// Windows: without a record the entry of setup's own form is setup's where Hive's program stands
+    /// in the folder of the default layout, and else it is the person's, as one in another form is.
+    #[cfg(windows)]
+    #[test]
+    fn an_entry_of_setups_own_form_is_setups_without_a_record() {
+        use crate::setup::registry::{Text, Throwaway, set_user_path, user_path};
+        let key = Throwaway::new("path-own");
+        let entry = |ours| own_entry_of(Path::new(FOLDER), key.key(), ours).expect("it reads");
+        let own = || entry(true);
+        assert_eq!(own(), PathDone::NotAsked);
+        let before = Text {
+            text: r"C:\one".to_owned(),
+            expand: true,
+        };
+        set_user_path(key.key(), Some(&before)).expect("it is written");
+        assert_eq!(own(), PathDone::NotAsked);
+        add_registry(Path::new(FOLDER), key.key(), &mut unnoted).expect("it is added");
+        let found = own();
+        assert!(matches!(found, PathDone::Registry { .. }), "{found:?}");
+        assert_eq!(
+            entry(false),
+            PathDone::WasThere,
+            "at a first setup the person put it there"
+        );
+        undo_in(key.key(), &found);
+        assert_eq!(user_path(key.key()).expect("it reads"), Some(before));
+        let theirs = Text {
+            text: format!(r"C:\one;{FOLDER}\"),
+            expand: true,
+        };
+        set_user_path(key.key(), Some(&theirs)).expect("it is written");
+        assert_eq!(own(), PathDone::WasThere, "another form of the entry");
     }
 
     /// Windows: the value of the registry is read, and never the `Path` of the terminal.

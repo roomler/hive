@@ -24,15 +24,27 @@
 //! ([`REST_DONE`]), and the run goes on. The step is [`State::Left`], and the command says at the
 //! end what is left, and how it is taken away or whose it is where it is one of another user.
 //!
-//! **Undo**, in the other order: `hive setup claude --undo` for each profile; `hive daemon
-//! uninstall`, or `hive daemon stop` where the daemon was started once; the path; the binary; the
-//! record; the home, with `--remove-home` alone, of which only what Hive makes in one goes
-//! ([`made`]), and the record with it, last of all. Where the home holds a record, the record decides
+//! **Undo**, in the other order: a refusal where a profile's status line cannot be put back
+//! ([`Step::Stands`]), before anything is taken back; `hive setup claude --undo` for each profile;
+//! `hive daemon uninstall`, or `hive daemon stop` where the daemon was started once; the last look;
+//! the path; what block B12 still keeps of profiles that are not its own any more; the record; the
+//! home, with `--remove-home` alone, of which only what Hive makes in one goes ([`made`]), and the
+//! record with it; the last look again, and the binary, last of all: where a step before it fails,
+//! the program is there to run undo again. Where the home holds a record, the record decides
 //! what is taken back, and a word that differs from it is said and passed over. Where it holds
 //! none, each part takes back what it finds of setup's.
 //!
 //! What stops the daemon and what undo runs is asked of the installed program first, and of this one
 //! where the system does not start that ([`Real::child_or_this`]).
+//!
+//! The last look ([`Look`]) reads every profile that anything knows of again, right before the
+//! binary goes, since what undo did says less than the files do. The binary goes only where each was
+//! read and none runs it. A profile that does not read, and one that still runs it for this home, stop
+//! undo there. One that runs it for another home that stands keeps the binary and the path, and undo
+//! ends well: the record stays then, with the profile in a part of its own
+//! ([`Record::looked_at`]), so that a second undo keeps the binary as well. With `--no-harness` undo
+//! changes the profiles of the record alone, and still looks at each. Where `--remove-home`
+//! takes the home, that record is all that stays of it, until an undo that nothing holds up.
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -40,12 +52,13 @@ use std::path::{Path, PathBuf};
 
 use super::binary::{self, Placed};
 use super::guard::{self, Guarded};
-use super::harness::{self, Profile};
+use super::harness::{self, Again, Call, Look, Profile, Seen};
 use super::joins::{HomeLock, pause};
 use super::layout::Layout;
 use super::made::{self, Taken, Unproven};
 use super::path::{self, Added, Note};
 use super::record::{self, FileDone, HarnessDone, LogonDone, PathDone, Record};
+use crate::cli::out::text::printable;
 use crate::daemon::command::REST_DONE;
 
 /// One step of setup or undo.
@@ -97,6 +110,16 @@ pub enum Step {
         target: PathBuf,
         /// The folders that setup made.
         made: Vec<PathBuf>,
+        /// The last look before it, which may keep the binary.
+        look: Box<Look>,
+    },
+    /// Remove what block B12 keeps in the home of profiles that are not its own any more
+    /// ([`harness::stale`]).
+    Forget {
+        /// The folders of its records.
+        folders: Vec<PathBuf>,
+        /// The status lines of the person that those records keep ([`harness::line_before`]).
+        lines: Vec<String>,
     },
     /// Remove what Hive made in the home, with its database and logs (`--remove-home`), the home
     /// where it is empty then, and the folders that setup made for the binary where they are empty,
@@ -109,6 +132,12 @@ pub enum Step {
     },
     /// Write the record, or remove it at the end of undo.
     Record,
+    /// Refuse, before a profile is changed, to take Hive's entries out of it: what stands in the
+    /// way, and what the person does first ([`harness::standing`]). The runner stops at it.
+    Stands {
+        /// What it says.
+        says: String,
+    },
     /// A part that has nothing to do, or a word that the record passes over: said, and not done.
     Skip {
         /// The name of the part, as [`Ran::step`] names it.
@@ -138,6 +167,7 @@ impl Step {
             Self::RemoveBinary { .. } => "remove_binary",
             Self::RemoveHome { .. } => "remove_home",
             Self::Record => "record",
+            Self::Stands { .. } | Self::Forget { .. } => "harness",
             Self::Skip { step, .. } => step,
         }
     }
@@ -150,15 +180,13 @@ impl Step {
                 layout.home.display()
             ),
             Self::StopDaemon { program } => {
-                format!(
-                    "stop the daemon of the home with {} daemon stop",
-                    program.display()
-                )
+                let stop = Call::of(layout, program).line("daemon stop", &[]);
+                format!("stop the daemon of the home with {stop}")
             }
             Self::StartAgain { program } => format!(
-                "start the daemon that ran before again: run {} daemon start with HIVE_HOME={}",
-                program.display(),
-                layout.home.display()
+                "start the daemon that ran before again: run {} with HIVE_HOME={}",
+                harness::typed(program, "daemon start"),
+                harness::quoted(&layout.home.to_string_lossy())
             ),
             Self::PlaceBinary { source, target } => format!(
                 "write the bytes of {} as {}",
@@ -167,15 +195,10 @@ impl Step {
             ),
             Self::AddPath { folder } => format!("put {} on the user's path", folder.display()),
             Self::Child { program, words } => {
-                let words: Vec<String> = words
-                    .iter()
-                    .map(|word| word.to_string_lossy().into_owned())
-                    .collect();
                 format!(
-                    "run {} {} with HIVE_HOME={}",
-                    program.display(),
-                    words.join(" "),
-                    layout.home.display()
+                    "run {} with HIVE_HOME={}",
+                    harness::typed(program, &in_a_line(words)),
+                    harness::quoted(&layout.home.to_string_lossy())
                 )
             }
             Self::RemovePath { folder, .. } => {
@@ -188,11 +211,15 @@ impl Step {
             Self::RemoveHome { program, .. } => {
                 made::look(&layout.home, program).said(&layout.home, false)
             }
+            Self::Forget { folders, .. } => format!(
+                "remove what the home still keeps of profiles that are not its own any more, in {}",
+                listed(folders)
+            ),
             Self::Record if undo => {
                 format!("remove the record {}", record::file(&layout.home).display())
             }
             Self::Record => format!("write the record {}", record::file(&layout.home).display()),
-            Self::Skip { says, .. } => says.clone(),
+            Self::Stands { says } | Self::Skip { says, .. } => says.clone(),
         }
     }
 }
@@ -214,6 +241,9 @@ pub struct Options {
     pub no_logon: bool,
     /// `--no-harness`.
     pub no_harness: bool,
+    /// `--gone <folder>`, each time it is given, with `--undo` alone: a profile that the person says is
+    /// deleted for good.
+    pub gone: Vec<PathBuf>,
     /// `--remove-home`, with `--undo` alone.
     pub remove_home: bool,
     /// `--dry-run`.
@@ -316,7 +346,35 @@ pub struct Found {
     pub record: Option<Record>,
     /// Each profile that the words or the environment name, with what it holds of Hive.
     pub profiles: Vec<(PathBuf, Profile)>,
-    /// What the path holds of setup's, found without a record: for undo of a home without one.
+    /// Each profile of the record, with what it holds of Hive.
+    pub recorded: Vec<(PathBuf, Profile)>,
+    /// The profiles of both whose status line this home cannot put back, with what it says
+    /// ([`harness::standing`]).
+    pub standing: Vec<(PathBuf, String)>,
+    /// For undo, the records of profiles in the home whose folder nothing names
+    /// ([`harness::unnamed`]).
+    pub unnamed: Vec<PathBuf>,
+    /// The profiles of the records whose folder is not there, but for those of `gone`
+    /// ([`harness::away`]).
+    pub away: Vec<PathBuf>,
+    /// For undo, the folders of `--gone` that are not there and that a record knows. No other field
+    /// holds a profile of them, but for the record itself.
+    pub gone: Vec<PathBuf>,
+    /// For undo, what is wrong with a folder of `--gone` or of `--config-dir`, for which it stops.
+    pub wrong: Vec<String>,
+    /// For undo of a record that names no entry of the start at logon: the program that the entry of
+    /// this home runs, where the system has one all the same ([`entry_of`]).
+    pub entry: Option<PathBuf>,
+    /// For undo, the records of profiles in the home that are not its own any more
+    /// ([`harness::stale`]).
+    pub stale: Vec<PathBuf>,
+    /// For undo, every profile that anything knows of beside the record, for the last look, also
+    /// where `--no-harness` leaves them.
+    pub looked: Vec<PathBuf>,
+    /// The default home, where the user's folder is known.
+    pub default_home: Option<PathBuf>,
+    /// What the path holds of setup's, found without a record: for undo of a home without one, and
+    /// for a setup that writes the first one, whose part it is from then on.
     pub path: PathDone,
 }
 
@@ -365,7 +423,7 @@ impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Elevated => f.write_str(
-                "this process runs as root, as SYSTEM or elevated as an administrator, so the binary, the path, the start at logon and the profiles would be another user's or of rights the user cannot change. Run hive setup as yourself: it needs no rights of an administrator",
+                "this process runs as root, as SYSTEM or elevated as an administrator, so the binary, the path, the start at logon and the profiles would be another user's or of rights the user cannot change. Run it as yourself: it needs no rights of an administrator",
             ),
             Self::NoHome { home, strangers } => write!(
                 f,
@@ -380,6 +438,21 @@ impl std::fmt::Display for Refused {
             ),
         }
     }
+}
+
+/// The words of a child in a line that a person types.
+fn in_a_line(words: &[OsString]) -> String {
+    let words: Vec<String> = words
+        .iter()
+        .map(|word| harness::quoted(&word.to_string_lossy()))
+        .collect();
+    words.join(" ")
+}
+
+/// Prints one line of setup or undo. The name of a folder may hold what moves the text of a terminal
+/// or ends a line: it is shown as its escape ([`printable`]).
+pub(super) fn tell(output: &mut dyn Write, begins: &str, says: &str) {
+    let _ = writeln!(output, "{begins}: {}", printable(says));
 }
 
 /// The words of the children.
@@ -435,6 +508,9 @@ fn plan_setup(options: &Options, found: &Found) -> Plan {
     record.prefix.clone_from(&layout.prefix);
     record.program.clone_from(&program);
     record.harness_asked = Some(!options.no_harness);
+    if found.record.is_none() && !options.no_path {
+        record.path = found.path.clone();
+    }
     record.made_home |= !found.home_exists;
     for folder in &found.missing {
         if !record.made.contains(folder) {
@@ -475,7 +551,12 @@ fn plan_setup(options: &Options, found: &Found) -> Plan {
     if !options.no_logon && !found.logon {
         steps.push(Step::Skip {
             step: "logon",
-            says: "this session reaches no start at logon of the system (no manager of the user on Linux, no graphical session on macOS): the daemon is started once, and hive setup again from a session that reaches it installs the start at logon".to_owned(),
+            says: format!(
+                "this session reaches no start at logon of the system (no manager of the user on Linux, no graphical session on macOS): the daemon is started once, and {} from a session that reaches it installs the start at logon",
+                Call::of(layout, &program)
+                    .after(&Again::of(options))
+                    .again("setup", &[], "")
+            ),
         });
     }
     let logon = if options.no_logon || !found.logon {
@@ -493,12 +574,13 @@ fn plan_setup(options: &Options, found: &Found) -> Plan {
             says: "--no-harness: no profile of Claude Code is set up".to_owned(),
         });
     } else {
+        let mut stands = Vec::new();
         for (profile, state) in &found.profiles {
             match state {
                 Profile::NoFolder => steps.push(Step::Skip {
                     step: "harness",
                     says: format!(
-                        "{} is no folder of a profile of Claude Code, which setup leaves to Claude Code to make: run hive setup again once Claude Code has run",
+                        "{} is no folder of a profile of Claude Code, which setup leaves to Claude Code to make: no hook of Hive is set yet",
                         profile.display()
                     ),
                 }),
@@ -512,7 +594,11 @@ fn plan_setup(options: &Options, found: &Found) -> Plan {
                     });
                     add_profile(&mut record, profile);
                 }
-                Profile::Other(_) => {
+                Profile::Other(_) | Profile::Part(_) => {
+                    if let Some(why) = found.standing(profile) {
+                        stands.push(why);
+                        continue;
+                    }
                     steps.push(Step::Child {
                         program: program.clone(),
                         words: harness::words(profile, true),
@@ -528,6 +614,17 @@ fn plan_setup(options: &Options, found: &Found) -> Plan {
                 }),
             }
         }
+        if !stands.is_empty() {
+            steps.push(Step::Stands {
+                says: format!(
+                    "{}, and then run {} again. The profile is left as it is until then",
+                    stands.join("; "),
+                    Call::of(layout, &found.this)
+                        .after(&Again::of(options))
+                        .again("setup", &[], "")
+                ),
+            });
+        }
     }
     steps.push(Step::Record);
     Plan {
@@ -540,6 +637,7 @@ fn plan_setup(options: &Options, found: &Found) -> Plan {
 /// The steps of undo.
 fn plan_undo(options: &Options, found: &Found) -> Plan {
     let layout = &found.layout;
+    let again = found.again(options);
     let program = found
         .record
         .as_ref()
@@ -552,6 +650,7 @@ fn plan_undo(options: &Options, found: &Found) -> Plan {
         found.this.clone()
     };
     let mut steps = Vec::new();
+    let (of_others, last);
     match &found.record {
         Some(record) => {
             steps.extend(
@@ -562,14 +661,22 @@ fn plan_undo(options: &Options, found: &Found) -> Plan {
                         says,
                     }),
             );
-            for profile in record.profiles() {
-                steps.push(Step::Child {
-                    program: child.clone(),
-                    words: harness::words(profile, true),
-                });
-            }
-            let logon = match record.logon {
-                Some(LogonDone::Installed) => ["daemon", "uninstall"],
+            let undone = undo_profiles(options, found, &child, &mut steps);
+            of_others = undone.of_others;
+            // A setup that ended before it could note the entry left one that the system still names.
+            let logon = match (record.logon, found.entry.as_deref()) {
+                (Some(LogonDone::Installed), _) => ["daemon", "uninstall"],
+                (_, Some(runs)) if harness::same_profile(runs, &program) => ["daemon", "uninstall"],
+                (_, Some(runs)) => {
+                    steps.push(Step::Skip {
+                        step: "logon",
+                        says: format!(
+                            "the start at logon of this home runs another program, {}, and is left",
+                            runs.display()
+                        ),
+                    });
+                    ["daemon", "stop"]
+                }
                 _ => ["daemon", "stop"],
             };
             steps.push(Step::Child {
@@ -581,26 +688,28 @@ fn plan_undo(options: &Options, found: &Found) -> Plan {
                 PathDone::Registry { .. } | PathDone::Files { .. }
             ) {
                 steps.push(Step::RemovePath {
-                    folder: layout.bin.clone(),
+                    folder: program.parent().unwrap_or(&layout.bin).to_path_buf(),
                     done: record.path.clone(),
                 });
             }
-            steps.push(Step::RemoveBinary {
+            last = Step::RemoveBinary {
                 target: program,
-                made: record.made.clone(),
-            });
+                made: with_the_home(options, found, &installed, record.made.clone()),
+                look: Box::new(undone.look),
+            };
         }
         None => {
-            if !options.no_harness {
-                for (profile, state) in &found.profiles {
-                    if matches!(state, Profile::Set | Profile::Other(_)) {
-                        steps.push(Step::Child {
-                            program: child.clone(),
-                            words: harness::words(profile, true),
-                        });
-                    }
-                }
+            if found.installed && !options.no_harness {
+                steps.push(Step::Skip {
+                    step: "harness",
+                    says: format!(
+                        "the home {} holds no record of setup, so undo knows of no profile of Claude Code but those of the words, the environment and your own folder: name any other with --config-dir, since its hooks run the program that goes",
+                        layout.home.display()
+                    ),
+                });
             }
+            let undone = undo_profiles(options, found, &child, &mut steps);
+            of_others = undone.of_others;
             // A session that reaches no start at logon cannot remove an entry of it either.
             let logon = if options.no_logon || !found.logon {
                 ["daemon", "stop"]
@@ -622,21 +731,32 @@ fn plan_undo(options: &Options, found: &Found) -> Plan {
                     done: found.path.clone(),
                 });
             }
-            if found.installed {
-                steps.push(Step::RemoveBinary {
+            last = if found.installed {
+                Step::RemoveBinary {
                     target: program,
-                    made: Vec::new(),
-                });
+                    made: with_the_home(options, found, &installed, of_the_prefix(layout)),
+                    look: Box::new(undone.look),
+                }
             } else {
-                steps.push(Step::Skip {
+                Step::Skip {
                     step: "remove_binary",
                     says: format!(
                         "no program is installed at {}, and nothing is removed",
                         program.display()
                     ),
-                });
-            }
+                }
+            };
         }
+    }
+    if !found.stale.is_empty() {
+        steps.push(Step::Forget {
+            folders: found.stale.clone(),
+            lines: found
+                .stale
+                .iter()
+                .filter_map(|folder| harness::line_before(folder))
+                .collect(),
+        });
     }
     steps.push(Step::Record);
     let holds_hive = found.record.is_some() || found.database;
@@ -650,26 +770,333 @@ fn plan_undo(options: &Options, found: &Found) -> Plan {
         });
     } else if options.remove_home {
         steps.push(Step::RemoveHome {
-            program: installed,
+            program: within(&installed, &layout.home).unwrap_or(installed),
             made: found
                 .record
                 .as_ref()
-                .map_or_else(Vec::new, |record| record.made.clone()),
+                .map_or_else(|| of_the_prefix(layout), |record| record.made.clone()),
         });
     } else {
         steps.push(Step::Skip {
             step: "remove_home",
             says: format!(
-                "the home {} is kept, with its database and logs: hive setup --undo --remove-home removes it",
-                layout.home.display()
+                "the home {} is kept, with its database and logs: {} removes it",
+                layout.home.display(),
+                Call::of(layout, &found.this).after(&again).again(
+                    "setup --undo --remove-home",
+                    &[],
+                    ""
+                )
+            ),
+        });
+    }
+    steps.push(last);
+    let (path, folder) = found.record.as_ref().map_or_else(
+        || (&found.path, layout.bin.as_path()),
+        |record| (&record.path, record.program.parent().unwrap_or(&layout.bin)),
+    );
+    if *path == PathDone::WasThere && !options.no_path {
+        steps.push(Step::Skip {
+            step: "remove_path",
+            says: format!(
+                "an entry for {} on your Path is left as it is, since nothing shows that setup put it there: take it out by hand where you want it gone",
+                folder.display()
             ),
         });
     }
     Plan {
         undo: true,
         steps,
-        record: found.record.clone(),
+        record: found.record.clone().map(|mut record| {
+            for profile in of_others {
+                remove_profile(&mut record, profile);
+            }
+            record
+        }),
     }
+}
+
+impl Found {
+    /// The words of the run that a command which goes on from it repeats: of `--gone`, those that undo
+    /// takes.
+    pub fn again(&self, options: &Options) -> Again {
+        Again {
+            gone: self.gone.clone(),
+            ..Again::of(options)
+        }
+    }
+
+    /// What stands in the way of taking Hive's entries out of a profile.
+    fn standing(&self, profile: &Path) -> Option<&str> {
+        self.standing
+            .iter()
+            .find(|(named, _)| named == profile)
+            .map(|(_, why)| why.as_str())
+    }
+}
+
+/// What undo says of a profile whose entries are of another install.
+fn of_another(profile: &Path, others: &[String]) -> String {
+    let whose = if others.is_empty() {
+        "hooks over HTTP".to_owned()
+    } else {
+        others.join(", ")
+    };
+    format!(
+        "{} belongs to another Hive ({whose}), and is left to it",
+        profile.display()
+    )
+}
+
+/// What [`undo_profiles`] leaves to the rest of the plan.
+struct Undone<'f> {
+    /// The profiles of the record that belong to another Hive now: they leave the record.
+    of_others: Vec<&'f PathBuf>,
+    /// The last look before the program goes.
+    look: Look,
+}
+
+/// The steps of undo for every profile that anything knows of: the record of setup, and those that
+/// the words, the environment, the user's folder and the records of block B12 name
+/// ([`Found::profiles`]). It takes back those whose entries are of this Hive
+/// ([`harness::owned`]). Without the program that undo removes, each of their hooks would fail. A
+/// profile that belongs to another Hive is said and left, also where the record names it, as after
+/// it was handed over, and leaves the record. Each folder is taken once, however it is spelled,
+/// and one of the record that holds nothing of Hive's any more has nothing to take back.
+///
+/// Where a status line cannot be put back, or the home keeps the record of a profile whose folder
+/// nothing names, undo says so and stops before it changes anything. What a settings file that does
+/// not read holds is for the last look to say, once all else is taken back.
+fn undo_profiles<'f>(
+    options: &Options,
+    found: &'f Found,
+    child: &Path,
+    steps: &mut Vec<Step>,
+) -> Undone<'f> {
+    let again = found.again(options);
+    let recorded = found.record.as_ref().map_or(&[][..], Record::profiles);
+    let state_of = |profile: &Path| {
+        found
+            .recorded
+            .iter()
+            .find(|(named, _)| named == profile)
+            .map(|(_, state)| state)
+    };
+    // One that the person names is said, also where it holds nothing.
+    let named = |profile: &Path| {
+        let mut by_hand = options.profiles.iter();
+        by_hand.any(|named| harness::same_profile(named, profile))
+    };
+    let mut seen: Vec<&PathBuf> = Vec::new();
+    let (mut taken, mut of_others, mut left) = (Vec::new(), Vec::new(), Vec::new());
+    // A profile of the record whose state was not read is taken: the record names it.
+    let of_record = recorded
+        .iter()
+        .map(|profile| (profile, state_of(profile), true));
+    let beside = found
+        .profiles
+        .iter()
+        .filter(|_| !options.no_harness)
+        .map(|(profile, state)| (profile, Some(state), false));
+    for (profile, state, of_record) in of_record.chain(beside) {
+        if seen
+            .iter()
+            .any(|known| harness::same_profile(known, profile))
+        {
+            continue;
+        }
+        // The last look has nothing to read there.
+        let mut gone = found.gone.iter();
+        if gone.any(|gone| harness::same_folder(gone, profile)) {
+            continue;
+        }
+        seen.push(profile);
+        match state {
+            None | Some(Profile::Set | Profile::Part(_)) => taken.push(profile),
+            Some(Profile::Other(others)) => {
+                left.push(of_another(profile, others));
+                if of_record {
+                    of_others.push(profile);
+                }
+            }
+            // Where no program is there, no look follows that would say it.
+            Some(Profile::Unreadable(why)) if found.record.is_none() && !found.installed => {
+                left.push(format!("{why}, and nothing is taken out of it"));
+            }
+            Some(Profile::Unreadable(_)) => {}
+            // The last look says that it is not there, and keeps the program.
+            Some(Profile::NoFolder) if found.away.contains(profile) => {}
+            Some(Profile::NoFolder) if of_record => left.push(format!(
+                "the folder {} is not there any more, and nothing is taken out of it",
+                profile.display()
+            )),
+            Some(Profile::Clear) if of_record => {
+                let mut says = format!(
+                    "{} holds nothing of Hive's any more, and nothing is taken out of it",
+                    profile.display()
+                );
+                // Its hooks went by another way than Hive's own, or they are where it went.
+                if harness::holds_record(&found.layout.home, profile) {
+                    says.push_str(&format!(
+                        ". Where this folder is a new one in the place of one that was renamed, that one runs the program still: {} takes the hooks out of it",
+                        Call::of(&found.layout, &found.this).after(&again).again(
+                            "setup --undo",
+                            &[],
+                            harness::ITS_FOLDER
+                        )
+                    ));
+                }
+                left.push(says);
+            }
+            Some(Profile::Clear) if named(profile) => left.push(format!(
+                "{} holds nothing of Hive's, and nothing is taken out of it",
+                profile.display()
+            )),
+            Some(Profile::Clear | Profile::NoFolder) => {}
+        }
+    }
+    left.extend(found.gone.iter().map(|folder| {
+        format!(
+            "the profile {} is said to be gone, and nothing is taken out of it",
+            folder.display()
+        )
+    }));
+    let standing = taken.iter().filter_map(|profile| found.standing(profile));
+    let stands: Vec<String> = standing.map(str::to_owned).collect();
+    let mut nameless = None;
+    if !found.unnamed.is_empty() {
+        let records: Vec<String> = found
+            .unnamed
+            .iter()
+            .map(|folder| folder.display().to_string())
+            .collect();
+        let more = format!(
+            "the home keeps the record of a profile of Claude Code in {}, which does not name the folder of the profile, and its hooks run the program that undo removes",
+            records.join(" and in ")
+        );
+        if !found.installed {
+            left.push(format!("{more}: it is gone already, and they are left"));
+        } else if !options.no_harness {
+            let gone = found.unnamed.iter().chain(&found.away);
+            let gone: Vec<&Path> = gone.map(PathBuf::as_path).collect();
+            let gone =
+                Call::of(&found.layout, child)
+                    .after(&again)
+                    .again("setup --undo", &gone, "");
+            // Such a profile may be there still, so the way that keeps it whole comes first.
+            nameless = Some(format!(
+                "{more}. Look for the folder whose settings.json names {}: {} takes them out, with that folder where \"its folder\" stands. With --no-harness they are left, and the program with them. {}. Only where that folder was deleted, {gone} takes the rest back",
+                found.layout.program().display(),
+                Call::of(&found.layout, child).after(&again).again(
+                    "setup --undo",
+                    &[],
+                    harness::ITS_FOLDER
+                ),
+                harness::NOT_SEEN
+            ));
+        }
+    }
+    if !found.wrong.is_empty() {
+        steps.push(Step::Stands {
+            says: format!(
+                "{}. Nothing is taken back. Without it the command is {}",
+                found.wrong.join("; "),
+                Call::of(&found.layout, child)
+                    .after(&again)
+                    .again("setup --undo", &[], "")
+            ),
+        });
+    } else if !stands.is_empty() || nameless.is_some() {
+        let mut says = Vec::new();
+        if !stands.is_empty() {
+            says.push(format!(
+                "{}, and then run {} again",
+                stands.join("; "),
+                Call::of(&found.layout, child)
+                    .after(&again)
+                    .again("setup --undo", &[], "")
+            ));
+        }
+        says.extend(nameless);
+        steps.push(Step::Stands {
+            says: format!("{}. Nothing is taken back until then", says.join("; ")),
+        });
+    }
+    steps.extend(left.into_iter().map(|says| Step::Skip {
+        step: "harness",
+        says,
+    }));
+    steps.extend(taken.iter().map(|profile| Step::Child {
+        program: child.to_path_buf(),
+        words: harness::words(profile, true),
+    }));
+    for profile in &found.looked {
+        if !seen
+            .iter()
+            .any(|known| harness::same_profile(known, profile))
+        {
+            seen.push(profile);
+        }
+    }
+    let paths = |of: &[&PathBuf]| of.iter().map(|profile| (*profile).clone()).collect();
+    let look = Look {
+        profiles: paths(&seen),
+        taken: paths(&taken),
+        home: found.layout.home.clone(),
+        default_home: found.default_home.clone(),
+        unnamed: if options.no_harness {
+            found.unnamed.clone()
+        } else {
+            Vec::new()
+        },
+        away: found.away.clone(),
+        leaves: options.no_harness,
+        again,
+    };
+    Undone { of_others, look }
+}
+
+/// How a person calls the Hive of `program`: by this program, where that one is gone already.
+fn calls(layout: &Layout, program: &Path) -> Call {
+    let this = std::env::current_exe().ok().filter(|_| !program.is_file());
+    Call::of(layout, this.as_deref().unwrap_or(program))
+}
+
+/// What undo says of a program that its last look keeps, and whether it stops there: `None` where the
+/// program goes.
+fn keeps(seen: &Seen, program: &Path, call: &Call) -> Option<(bool, String)> {
+    let all = |of: &[(PathBuf, String)]| {
+        let says: Vec<&str> = of.iter().map(|(_, says)| says.as_str()).collect();
+        says.join("; ")
+    };
+    if !seen.held.is_empty() {
+        let stays = if program.is_file() {
+            "is kept"
+        } else {
+            "is gone, and not all that runs it"
+        };
+        let mut says = format!("{} {stays}: {}", program.display(), all(&seen.held));
+        if !seen.ends {
+            let undo = call.again("setup --undo", &[], "");
+            says.push_str(&format!(". Then run {undo}"));
+        }
+        return Some((true, says));
+    }
+    (!seen.shared.is_empty() && program.is_file()).then(|| {
+        (
+            false,
+            format!("{} is kept: {}", program.display(), all(&seen.shared)),
+        )
+    })
+}
+
+/// Paths in a line.
+fn listed(paths: &[PathBuf]) -> String {
+    let paths: Vec<String> = paths
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    paths.join(" and in ")
 }
 
 /// The words of undo that differ from the record, each said once: the record decides.
@@ -689,7 +1116,7 @@ fn differences(options: &Options, record: &Record) -> Vec<String> {
         said.push("--no-harness differs from the record, which set up profiles: the record decides, and they are taken back".to_owned());
     }
     if !options.profiles.is_empty() && options.profiles != record.profiles() {
-        said.push("--config-dir differs from the profiles of the record: the record decides, and its profiles are taken back".to_owned());
+        said.push("--config-dir differs from the profiles of the record: the record decides, and its profiles are taken back, with each named that holds the entries of this program".to_owned());
     }
     said
 }
@@ -712,7 +1139,10 @@ pub fn next_of_the_harness(options: &Options, found: &Found) -> Option<String> {
     none.then(|| {
         format!(
             "Hive sees no session of Claude Code yet: {}",
-            harness::first(&options.profiles)
+            harness::first(
+                &options.profiles,
+                Some(&Call::of(&found.layout, &found.layout.program()))
+            )
         )
     })
 }
@@ -748,10 +1178,10 @@ pub(super) fn remove_profile(record: &mut Record, profile: &Path) {
 
 /// What runs a step. The program's own is [`Real`]; a test has its own.
 pub trait Doer {
-    /// Does one step, and says what it did for the record. [`Step::Record`] and [`Step::Skip`] are
-    /// the runner's own, and never reach a doer. The step of the path calls `note` before each
-    /// thing that it writes, and the runner writes the record then, so that the record names what
-    /// was written also where the step fails or the process ends inside it.
+    /// Does one step, and says what it did for the record. [`Step::Record`], [`Step::Stands`],
+    /// [`Step::Forget`] and [`Step::Skip`] are the runner's own, and never reach a doer. The step of the path calls
+    /// `note` before each thing that it writes, and the runner writes the record then, so that the
+    /// record names what was written also where the step fails or the process ends inside it.
     fn step(
         &mut self,
         step: &Step,
@@ -784,6 +1214,9 @@ pub enum Done {
     /// The child did all but change the entry of the start at logon, which this user may not
     /// change: what it said, with the command that takes the entry away.
     Locked(String),
+    /// Windows: the entry of the start at logon is registered and right, and its daemon does not run,
+    /// since no session of the user is at the desktop, in which alone the entry starts it.
+    AtTheDesktop,
     /// The record goes with the home, as the last of it, so that an undo that ends before that is
     /// gone on with by the next.
     WithTheHome,
@@ -805,35 +1238,228 @@ pub fn carry_out(
     Ok(run(&plan, &found.layout, doer, output))
 }
 
-/// The outcome of a dry run: each step planned, and nothing done. The removal of a home that the run
-/// would refuse ([`may_go`]) is said as failed, with why. `user` is the user's folder.
+/// The outcome of a dry run: each step planned, and nothing done. The last look of undo is made, as
+/// if undo had taken out what it would. The removal of a home that the run would refuse ([`may_go`])
+/// is said as failed, with why, and ends the dry run as it ends the run. `user` is the user's folder.
 pub fn planned(plan: &Plan, layout: &Layout, user: Option<&Path>) -> Outcome {
-    let refused = |step: &Step| match step {
-        Step::RemoveHome { .. } => may_go(&layout.home, user).err(),
-        _ => None,
-    };
+    let mut steps = Vec::new();
+    let recorded = was_a_home(plan, layout);
+    let kept = last_look(plan, layout, true);
+    for step in &plan.steps {
+        let mut ran = |step: &Step, state, says| {
+            steps.push(Ran {
+                step: step.name().to_owned(),
+                state,
+                says,
+            });
+        };
+        if let Some(kept) = kept.as_ref().filter(|kept| kept.stops && looks_first(step)) {
+            ran(kept.step, State::Planned, kept.says.clone());
+            break;
+        }
+        match kept
+            .as_ref()
+            .and_then(|kept| stays(step, kept, layout, recorded))
+        {
+            Some(says) => ran(step, State::Skipped, says),
+            None if matches!(step, Step::Skip { .. }) => {
+                ran(step, State::Skipped, step.line(layout, plan.undo));
+            }
+            None => {
+                let mut says = step.line(layout, plan.undo);
+                if matches!(step, Step::RemoveHome { .. })
+                    && let Err(error) = may_go(&layout.home, user)
+                {
+                    ran(step, State::Failed, format!("{says}: {error}"));
+                    break;
+                }
+                if kept.is_some() && recorded && matches!(step, Step::RemoveHome { .. }) {
+                    says.push_str(BUT_THE_RECORD);
+                }
+                ran(step, State::Planned, says);
+            }
+        }
+    }
     Outcome {
         setup: FORMAT,
         undo: plan.undo,
-        steps: plan
-            .steps
-            .iter()
-            .map(|step| {
-                let says = step.line(layout, plan.undo);
-                let (state, says) = match refused(step) {
-                    Some(error) => (State::Failed, format!("{says}: {error}")),
-                    None if matches!(step, Step::Skip { .. }) => (State::Skipped, says),
-                    None => (State::Planned, says),
-                };
-                Ran {
-                    step: step.name().to_owned(),
-                    state,
-                    says,
-                }
-            })
-            .collect(),
+        steps,
         record: plan.record.clone(),
     }
+}
+
+/// What stays of a home that goes while the program is kept.
+const BUT_THE_RECORD: &str = ", but for the record of what keeps the program";
+
+/// Whether the home had a record before the run, or is one by what lies in it: only then is a record written into
+/// it, or an undo would make a home of Hive of a folder of the person.
+fn was_a_home(plan: &Plan, layout: &Layout) -> bool {
+    plan.record.is_some() || made::is_home(&layout.home)
+}
+
+/// A program that the last look of undo keeps.
+struct Kept<'p> {
+    /// The step that would remove it.
+    step: &'p Step,
+    /// The program.
+    program: &'p Path,
+    /// What the look found.
+    seen: Seen,
+    /// Whether undo stops there.
+    stops: bool,
+    /// What undo says of it.
+    says: String,
+}
+
+/// Whether the last look comes before the step: what goes with the program goes only where it goes,
+/// so the look comes before the first of them, and again right before the program goes.
+fn looks_first(step: &Step) -> bool {
+    matches!(
+        step,
+        Step::RemovePath { .. }
+            | Step::Forget { .. }
+            | Step::Record
+            | Step::RemoveHome { .. }
+            | Step::RemoveBinary { .. }
+    )
+}
+
+/// The folders that go with the binary where they are empty then: those that setup made, and the home
+/// where undo takes it and the program lies in it. A home that is a link stays.
+fn with_the_home(
+    options: &Options,
+    found: &Found,
+    program: &Path,
+    mut made: Vec<PathBuf>,
+) -> Vec<PathBuf> {
+    let home = &found.layout.home;
+    let link = std::fs::symlink_metadata(home).is_ok_and(|home| home.is_symlink());
+    if options.remove_home && !link && lies_in(program, home) && !made.contains(home) {
+        made.push(home.clone());
+    }
+    made
+}
+
+/// The folders of a prefix, for an undo without a record, as the second of two of which the first
+/// took the record away: each goes only where it is empty.
+fn of_the_prefix(layout: &Layout) -> Vec<PathBuf> {
+    layout.prefix.iter().fold(Vec::new(), |mut made, prefix| {
+        made.extend([layout.bin.clone(), prefix.clone()]);
+        made
+    })
+}
+
+/// The last look of undo: `None` where the program may go, or the plan removes none. `dry` is a dry
+/// run, which has taken nothing out.
+fn last_look<'p>(plan: &'p Plan, layout: &Layout, dry: bool) -> Option<Kept<'p>> {
+    plan.steps.iter().find_map(|step| {
+        let Step::RemoveBinary { target, look, .. } = step else {
+            return None;
+        };
+        let call = calls(layout, target).after(&look.again);
+        let seen = look.sees(target, &call, dry);
+        let (stops, says) = keeps(&seen, target, &call)?;
+        Some(Kept {
+            step,
+            program: target,
+            seen,
+            stops,
+            says,
+        })
+    })
+}
+
+impl Kept<'_> {
+    /// The records of the profiles that nothing names, for which the program is kept.
+    fn unnamed(&self) -> &[PathBuf] {
+        match self.step {
+            Step::RemoveBinary { look, .. } => &look.unnamed,
+            _ => &[],
+        }
+    }
+
+    /// Whether the home keeps the record of a profile that no look reads.
+    fn unread(&self) -> bool {
+        matches!(self.step, Step::RemoveBinary { look, .. } if !(look.unnamed.is_empty() && look.away.is_empty()))
+    }
+}
+
+/// What undo says of a step that it passes over since the program is kept for another home: `None`
+/// for a step that runs all the same. `recorded` is whether there is a record to keep.
+fn stays(step: &Step, kept: &Kept<'_>, layout: &Layout, recorded: bool) -> Option<String> {
+    match step {
+        Step::RemoveBinary { .. } => Some(kept.says.clone()),
+        Step::RemovePath { folder, .. } => Some(format!(
+            "{} stays on the user's path, with the program that is kept",
+            folder.display()
+        )),
+        Step::RemoveHome { .. } if lies_in(kept.program, &layout.home) => Some(format!(
+            "the home {} stays, since the program that is kept lies in it",
+            layout.home.display()
+        )),
+        Step::RemoveHome { .. } if kept.unread() => Some(format!(
+            "the home {} stays, since it keeps the record of a profile that was not found",
+            layout.home.display()
+        )),
+        Step::Record if recorded => Some(format!(
+            "the record {} stays, since it names the program that is kept",
+            record::file(&layout.home).display()
+        )),
+        _ => None,
+    }
+}
+
+/// A file by its path in `folder` as `folder` is spelled, where it lies there: the two are compared as
+/// the system resolves them, so a folder in another case on Windows, or through a link, is the same.
+fn within(file: &Path, folder: &Path) -> Option<PathBuf> {
+    if file.starts_with(folder) {
+        return Some(file.to_path_buf());
+    }
+    let (file, resolved) = (
+        std::fs::canonicalize(file).ok()?,
+        std::fs::canonicalize(folder).ok()?,
+    );
+    let below = file.strip_prefix(resolved).ok()?;
+    Some(folder.join(below))
+}
+
+/// Whether a file lies in a folder ([`within`]).
+fn lies_in(file: &Path, folder: &Path) -> bool {
+    within(file, folder).is_some()
+}
+
+/// Notes in the record the profiles that a last look kept the program for, and writes it. Where
+/// the home is one without a record, this makes one, so that the next undo finds them
+/// ([`was_a_home`]).
+fn note_looked(
+    record: &mut Option<Record>,
+    kept: &Kept<'_>,
+    plan: &Plan,
+    layout: &Layout,
+    had: bool,
+) -> io::Result<()> {
+    if record.is_none() && had {
+        let mut made = Record::new(layout.prefix.clone(), kept.program.to_path_buf());
+        for step in &plan.steps {
+            if let Step::RemovePath { done, .. } = step {
+                made.path = done.clone();
+            }
+        }
+        *record = Some(made);
+    }
+    let Some(record) = record else {
+        return Ok(());
+    };
+    // The record of a profile that nothing names is no profile to look at.
+    let unnamed = kept.unnamed();
+    let kept_for = kept.seen.held.iter().chain(&kept.seen.shared);
+    for (profile, _) in kept_for.filter(|(profile, _)| !unnamed.contains(profile)) {
+        let mut known = record.profiles().iter().chain(&record.looked_at);
+        if !known.any(|known| harness::same_profile(known, profile)) {
+            record.looked_at.push(profile.clone());
+        }
+    }
+    record::write(&layout.home, record)
 }
 
 /// Runs the steps of a plan in order with a doer (the module doc), saying each on `output` as it
@@ -846,10 +1472,66 @@ pub fn run(plan: &Plan, layout: &Layout, doer: &mut dyn Doer, output: &mut dyn W
     let mut ran = Vec::new();
     // The program whose daemon was stopped, until a daemon runs again.
     let mut stopped = None;
+    let had = was_a_home(plan, layout);
+    // The program, where it is kept for another home.
+    let mut shared = None;
+    let mut looked = false;
+    // The record that undo removed, which comes back where the program does not go after it.
+    let mut removed = None;
+    // Whether the entry of the start at logon stands, and waits for a logon at the desktop.
+    let mut waits = false;
     for step in &plan.steps {
         if let Step::Skip { says, .. } = step {
             said(&mut ran, output, step, State::Skipped, says.clone());
             continue;
+        }
+        if plan.undo
+            && looks_first(step)
+            && shared.is_none()
+            && (!looked || matches!(step, Step::RemoveBinary { .. }))
+            && let Some(kept) = last_look(plan, layout, false)
+        {
+            record = record.or(removed.take());
+            if let Err(error) = note_looked(&mut record, &kept, plan, layout, had) {
+                let says = format!("{}. {}", kept.says, not_written(home, &error));
+                said(&mut ran, output, kept.step, State::Failed, says);
+                break;
+            }
+            if kept.stops {
+                said(&mut ran, output, kept.step, State::Failed, kept.says);
+                break;
+            }
+            shared = Some(kept);
+        }
+        looked |= looks_first(step);
+        let recorded = record.is_some();
+        if let Some(says) = shared
+            .as_ref()
+            .and_then(|kept| stays(step, kept, layout, recorded))
+        {
+            said(&mut ran, output, step, State::Skipped, says);
+            continue;
+        }
+        if waits
+            && let Step::Child { program, words } = step
+            && let [.., profile] = words.as_slice()
+            && matches!(crate::daemon::ids::read_ids(home), Ok(None))
+        {
+            let says = format!(
+                "the hooks of {} are set once the daemon has started in this home: {} sets them then",
+                Path::new(profile).display(),
+                Call::of(layout, program).line("setup claude", &[Path::new(profile)])
+            );
+            said(&mut ran, output, step, State::Skipped, says);
+            continue;
+        }
+        if let Step::Child { words: child, .. } = step
+            && *child == words(&["daemon", "install"])
+            && let Some(record) = record.as_mut()
+        {
+            // Before the entry is registered: a start that fails after it leaves the entry, and
+            // undo takes out what the record names.
+            record.logon = Some(LogonDone::Installed);
         }
         if let Step::StopDaemon { program } = step
             && doer.daemon_runs()
@@ -863,59 +1545,78 @@ pub fn run(plan: &Plan, layout: &Layout, doer: &mut dyn Doer, output: &mut dyn W
                 .as_ref()
                 .map_or(Ok(()), |record| record::write(home, record))
         };
-        let done = before.and_then(|()| match step {
+        if let Err(error) = before {
+            let says = not_written(home, &error);
+            said(&mut ran, output, &Step::Record, State::Failed, says);
+            break;
+        }
+        let done = match step {
             Step::Record if plan.undo && takes_home(plan) => Ok(Done::WithTheHome),
             Step::Record if plan.undo => record::remove(home).map(|()| Done::Nothing),
             Step::Record => Ok(Done::Nothing),
+            Step::Forget { folders, .. } => harness::forget(folders).map(|()| Done::Nothing),
+            Step::Stands { .. } => Err(io::Error::other(step.line(layout, plan.undo))),
             _ => doer.step(step, output, &mut |path| {
                 record.as_mut().map_or(Ok(()), |record| {
                     record.path = merged(&record.path, path);
                     record::write(home, record)
                 })
             }),
-        });
+        };
         let done = match done {
             Ok(done) => done,
             Err(error) => {
-                let says = format!("{}: {error}", step.line(layout, plan.undo));
+                let mut says = if matches!(step, Step::Stands { .. }) {
+                    error.to_string()
+                } else {
+                    format!("{}: {error}", step.line(layout, plan.undo))
+                };
+                if let Some(record) = &removed
+                    && let Err(error) = record::write(home, record)
+                {
+                    says.push_str(&format!(", and {}", not_written(home, &error)));
+                }
                 said(&mut ran, output, step, State::Failed, says);
                 break;
             }
         };
-        if matches!(step, Step::Child { words, .. } if starts(words)) {
+        waits |= done == Done::AtTheDesktop;
+        if matches!(step, Step::Child { words, .. } if starts(words)) && !waits {
             stopped = None;
         }
         if let Some(record) = record.as_mut() {
             note(record, step, &done, plan.undo);
         }
         let after = match step {
-            Step::Guard | Step::RemoveHome { .. } => Ok(()),
+            Step::Guard => Ok(()),
+            // The record of a program that is kept is all that stays of the home.
+            Step::RemoveHome { .. } if shared.is_none() => Ok(()),
             Step::Record if plan.undo => Ok(()),
             _ => record
                 .as_ref()
                 .map_or(Ok(()), |record| record::write(home, record)),
         };
-        let (state, says) = told(step, &done, layout, plan.undo);
+        let (state, mut says) = told(step, &done, layout, plan.undo);
+        if shared.is_some() && record.is_some() && matches!(step, Step::RemoveHome { .. }) {
+            says.push_str(BUT_THE_RECORD);
+        }
         if let Err(error) = after {
             said(
                 &mut ran,
                 output,
                 step,
                 State::Failed,
-                format!(
-                    "{says}, and the record {} is not written: {error}",
-                    record::file(home).display()
-                ),
+                format!("{says}, and {}", not_written(home, &error)),
             );
             break;
         }
         said(&mut ran, output, step, state, says);
         if plan.undo && matches!(step, Step::Record) {
-            record = None;
+            removed = record.take();
         }
     }
     let failed = ran.last().is_some_and(|ran| ran.state == State::Failed);
-    if let Some(program) = stopped.filter(|_| failed) {
+    if let Some(program) = stopped.filter(|_| failed || waits) {
         let step = Step::StartAgain {
             program: program.clone(),
         };
@@ -936,6 +1637,14 @@ pub fn run(plan: &Plan, layout: &Layout, doer: &mut dyn Doer, output: &mut dyn W
     }
 }
 
+/// What is said of a record that does not write.
+fn not_written(home: &Path, error: &io::Error) -> String {
+    format!(
+        "the record {} is not written: {error}",
+        record::file(home).display()
+    )
+}
+
 /// Whether a plan takes the home, and the record with it.
 fn takes_home(plan: &Plan) -> bool {
     plan.steps
@@ -947,7 +1656,7 @@ fn takes_home(plan: &Plan) -> bool {
 /// command says at the end, and keeps it for the outcome.
 fn said(ran: &mut Vec<Ran>, output: &mut dyn Write, step: &Step, state: State, says: String) {
     if !matches!(state, State::Failed | State::Left) {
-        let _ = writeln!(output, "hive setup: {says}");
+        tell(output, "hive setup", &says);
     }
     ran.push(Ran {
         step: step.name().to_owned(),
@@ -1093,6 +1802,10 @@ fn told(step: &Step, done: &Done, layout: &Layout, undo: bool) -> (State, String
                 }
             }
         },
+        (Step::Child { program, .. }, Done::AtTheDesktop) => done_with(format!(
+            "the start at logon is registered, and no session of yours is at the desktop now: the daemon starts at your next logon there, and {} starts it now",
+            Call::of(layout, program).line("daemon start", &[])
+        )),
         (Step::Child { words, .. }, Done::Locked(why)) => (
             State::Left,
             if stops(words) {
@@ -1102,6 +1815,7 @@ fn told(step: &Step, done: &Done, layout: &Layout, undo: bool) -> (State, String
             },
         ),
         (Step::Child { words, .. }, _) => {
+            let line = in_a_line(words);
             let words: Vec<String> = words
                 .iter()
                 .map(|word| word.to_string_lossy().into_owned())
@@ -1128,7 +1842,7 @@ fn told(step: &Step, done: &Done, layout: &Layout, undo: bool) -> (State, String
                 }
                 _ => "it ended with 0".to_owned(),
             };
-            done_with(format!("{says} (hive {})", words.join(" ")))
+            done_with(format!("{says} (hive {line})"))
         }
         (Step::RemovePath { folder, .. }, Done::OffPath(kept)) if !kept.is_empty() => {
             let kept: Vec<String> = kept.iter().map(|file| file.display().to_string()).collect();
@@ -1148,6 +1862,18 @@ fn told(step: &Step, done: &Done, layout: &Layout, undo: bool) -> (State, String
         )),
         (Step::RemoveBinary { target, .. }, _) => {
             done_with(format!("{} is removed", target.display()))
+        }
+        (Step::Forget { folders, lines }, _) => {
+            let mut says = format!(
+                "what the home kept of profiles that are not its own any more is removed, in {}",
+                listed(folders)
+            );
+            for line in lines {
+                says.push_str(&format!(
+                    "; the status line that stood there before setup was {line}"
+                ));
+            }
+            done_with(says)
         }
         (Step::RemoveHome { .. }, Done::Home(taken)) => done_with(taken.said(&layout.home, true)),
         (Step::Record, Done::WithTheHome) => done_with(format!(
@@ -1240,13 +1966,26 @@ impl Doer for Real {
             Step::Child { program, words } if words.iter().any(|word| word == "--undo") => {
                 self.child_or_this(program, words, output)
             }
-            Step::Child { program, words } => self.child(program, words, output),
+            Step::Child {
+                program,
+                words: child,
+            } => match self.child(program, child, output) {
+                Err(_)
+                    if *child == words(&["daemon", "install"])
+                        && !super::session::at_the_desktop()
+                        && entry_of(program, &self.home)
+                            .is_some_and(|runs| harness::same_profile(&runs, program)) =>
+                {
+                    Ok(Done::AtTheDesktop)
+                }
+                done => done,
+            },
             Step::RemovePath { folder, done } => {
                 // Without the user's folder, Hive's line is told by its form alone.
                 let user = self.user.as_deref().unwrap_or(Path::new(""));
                 path::undo(folder, done, user).map(Done::OffPath)
             }
-            Step::RemoveBinary { target, made } => {
+            Step::RemoveBinary { target, made, .. } => {
                 #[cfg(windows)]
                 if binary::same_file(&self.this, target) {
                     return super::remove::hand_over(target, made, &self.home)
@@ -1261,7 +2000,9 @@ impl Doer for Real {
                 binary::remove_folders(made);
                 Ok(Done::Home(taken))
             }
-            Step::Record | Step::Skip { .. } => Ok(Done::Nothing),
+            Step::Record | Step::Skip { .. } | Step::Stands { .. } | Step::Forget { .. } => {
+                Ok(Done::Nothing)
+            }
         }
     }
 
@@ -1332,7 +2073,7 @@ fn stopped(
             format!(
                 "the daemon's process {process} did not end within {} s; end it and run {} again",
                 most.as_secs(),
-                if undo { "hive setup --undo" } else { "setup" }
+                if undo { "undo" } else { "setup" }
             ),
         ))
     }
@@ -1382,11 +2123,8 @@ impl Real {
             Err(error) => error.to_string(),
             Ok(_) => format!("the system ended {} as it started", program.display()),
         };
-        let _ = writeln!(
-            output,
-            "hive setup: {why}; {} does this step in its place",
-            self.this.display()
-        );
+        let says = format!("{why}; {} does this step in its place", self.this.display());
+        tell(output, "hive setup", &says);
         ended(&self.ran(&self.this, words, output)?, words, output)
     }
 
@@ -1450,18 +2188,23 @@ fn followed(
         });
         if let Some(mut from) = from {
             let mut piece = [0; 4096];
+            let mut lines = Vec::new();
             loop {
                 match io::Read::read(&mut from, &mut piece) {
                     Ok(0) => break,
                     Ok(read) => {
-                        let _ = output.write_all(&piece[..read]);
-                        let _ = output.flush();
+                        lines.extend_from_slice(&piece[..read]);
+                        if let Some(end) = lines.iter().rposition(|byte| *byte == b'\n') {
+                            let rest = lines.split_off(end + 1);
+                            pass_on(&std::mem::replace(&mut lines, rest), output);
+                        }
                         stdout.extend_from_slice(&piece[..read]);
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     Err(_) => break,
                 }
             }
+            pass_on(&lines, output);
         }
         errors.join().unwrap_or_default()
     });
@@ -1470,6 +2213,15 @@ fn followed(
         stdout,
         stderr,
     })
+}
+
+/// Gives whole lines that a child wrote to `output`, each as [`tell`] prints one.
+fn pass_on(lines: &[u8], output: &mut dyn Write) {
+    for line in String::from_utf8_lossy(lines).split_inclusive('\n') {
+        let end = line.trim_end_matches(['\r', '\n']).len();
+        let _ = write!(output, "{}{}", printable(&line[..end]), &line[end..]);
+    }
+    let _ = output.flush();
 }
 
 /// Whether a program did not come to run: the system did not start it, or killed it before it said
@@ -1485,6 +2237,20 @@ fn never_started(ran: &io::Result<std::process::Output>) -> bool {
     killed && ran.stdout.is_empty() && ran.stderr.is_empty()
 }
 
+/// The program that the entry of the start at logon of `home` runs, where the system has one. A home
+/// that is not there has none, and is not made for the question. What the system does not say is not
+/// known, and so is no entry to take out.
+pub fn entry_of(program: &Path, home: &Path) -> Option<PathBuf> {
+    use crate::daemon::install::{Entry, Installed, installed};
+    if !home.is_dir() {
+        return None;
+    }
+    match Entry::of(program, home).and_then(|entry| installed(&entry)) {
+        Ok(Installed::Yes { program }) => Some(program),
+        Ok(Installed::No) | Err(_) => None,
+    }
+}
+
 /// Gives what a child wrote on its standard error to `output`, and is the error of one that ended
 /// with another code than 0 ([`Real::child`]), but where all that a child with `words` left is an
 /// entry that is locked ([`locked`]). What it printed is there already ([`followed`]).
@@ -1494,7 +2260,7 @@ fn ended(
     output: &mut dyn Write,
 ) -> io::Result<Done> {
     if ran.status.success() {
-        let _ = output.write_all(&ran.stderr);
+        pass_on(&ran.stderr, output);
         return Ok(Done::Nothing);
     }
     let errors = String::from_utf8_lossy(&ran.stderr);
@@ -1509,7 +2275,9 @@ fn ended(
     Err(io::Error::other(if errors.is_empty() {
         format!("it ended with {code}")
     } else {
-        format!("it ended with {code}: {errors}")
+        // One line, since the end of a line is shown as its escape.
+        let errors: Vec<&str> = errors.lines().map(str::trim).collect();
+        format!("it ended with {code}: {}", errors.join(" "))
     }))
 }
 
@@ -1760,7 +2528,7 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!(
-                "the daemon's process {} did not end within 0 s; end it and run hive setup --undo again",
+                "the daemon's process {} did not end within 0 s; end it and run undo again",
                 kept.process
             ),
             "undo names itself"
@@ -1777,6 +2545,12 @@ mod tests {
         runs: bool,
         starts_again: bool,
         locked: bool,
+        /// Whether the entry of the start at logon waits for the desktop.
+        waits: bool,
+        /// Whether the record reads between the steps.
+        reads: bool,
+        /// A file that somebody writes while the entry of the path is taken out, and its text.
+        meanwhile: Option<(PathBuf, String)>,
     }
 
     impl Doer for Seen {
@@ -1791,8 +2565,15 @@ mod tests {
             note: &mut Note<'_>,
         ) -> io::Result<Done> {
             self.steps.push(step.clone());
-            self.records
-                .push(record::read(&self.home).expect("the record reads"));
+            if self.reads {
+                self.records
+                    .push(record::read(&self.home).expect("the record reads"));
+            }
+            if self.waits
+                && matches!(step, Step::Child { words: child, .. } if *child == words(&["daemon", "install"]))
+            {
+                return Ok(Done::AtTheDesktop);
+            }
             let path = PathDone::Files {
                 files: vec![FileDone {
                     file: self.home.join(".profile"),
@@ -1801,6 +2582,12 @@ mod tests {
             };
             if matches!(step, Step::AddPath { .. }) {
                 note(&path)?;
+            }
+            if let Some((file, text)) = &self.meanwhile
+                && matches!(step, Step::RemovePath { .. })
+            {
+                fs::create_dir_all(file.parent().expect("a folder"))?;
+                fs::write(file, text)?;
             }
             if self.fail == Some(step.name()) {
                 return Err(io::Error::other("the test fails it"));
@@ -1846,6 +2633,16 @@ mod tests {
             missing: Vec::new(),
             record: None,
             profiles: vec![(home.folder().join("profile"), Profile::Clear)],
+            recorded: Vec::new(),
+            standing: Vec::new(),
+            unnamed: Vec::new(),
+            away: Vec::new(),
+            gone: Vec::new(),
+            wrong: Vec::new(),
+            entry: None,
+            stale: Vec::new(),
+            looked: Vec::new(),
+            default_home: None,
             path: PathDone::NotAsked,
             layout,
         }
@@ -1861,6 +2658,9 @@ mod tests {
             runs: true,
             starts_again: true,
             locked: false,
+            waits: false,
+            reads: true,
+            meanwhile: None,
         }
     }
 
@@ -1871,6 +2671,199 @@ mod tests {
             .iter()
             .map(|ran| (ran.step.as_str(), ran.state))
             .collect()
+    }
+
+    /// What undo says of a program that its last look keeps: the home only where the next undo needs
+    /// it named, and no word of a program that is gone where only another home would run it.
+    #[test]
+    fn a_program_that_is_kept_says_what_to_run_next() {
+        let home = Home::new("setup-steps-keeps").expect("a folder of the test");
+        let mut layout = found(&home).layout;
+        let program = layout.program();
+        let of = |says: &str| vec![(home.folder().join("profile"), says.to_owned())];
+        let held = harness::Seen {
+            held: of("it is held"),
+            ..harness::Seen::default()
+        };
+        let shared = harness::Seen {
+            shared: of("it is shared"),
+            ..harness::Seen::default()
+        };
+        assert_eq!(
+            keeps(
+                &harness::Seen::default(),
+                &program,
+                &calls(&layout, &program)
+            ),
+            None
+        );
+        let (stops, says) = keeps(&held, &program, &calls(&layout, &program)).expect("it is held");
+        assert!(
+            stops && says.contains("is gone, and not all that runs it"),
+            "{says}"
+        );
+        assert_eq!(
+            keeps(&shared, &program, &calls(&layout, &program)),
+            None,
+            "it is gone already"
+        );
+        fs::create_dir_all(&layout.bin).expect("the folder of the program");
+        fs::write(&program, "a program").expect("the program");
+        let named = Call::of(&layout, &program);
+        let named = Call {
+            home: Some(layout.home.clone()),
+            ..named
+        };
+        let named = format!("Then run {}", named.line("setup --undo", &[]));
+        layout.default_home = false;
+        let (stops, says) = keeps(&held, &program, &calls(&layout, &program)).expect("it is held");
+        assert!(stops && says.contains("is kept: it is held"), "{says}");
+        assert!(says.ends_with(&named), "{says}");
+        layout.default_home = true;
+        let (_, says) = keeps(&held, &program, &calls(&layout, &program)).expect("it is held");
+        assert!(!says.contains("--home"), "{says}");
+        let (stops, says) =
+            keeps(&shared, &program, &calls(&layout, &program)).expect("it is shared");
+        assert!(!stops && says.ends_with("is kept: it is shared"), "{says}");
+    }
+
+    /// The commands in the lines of the steps are read by a shell as they are meant: the program, the
+    /// words and the home, whatever their names hold, and nothing of a name runs.
+    #[cfg(unix)]
+    #[test]
+    fn the_commands_of_the_steps_run_nothing_of_a_name() {
+        let test = Home::new("setup-steps-names").expect("a folder of the test");
+        // A shell that took a sign of the line for one of its own would read this file and make another.
+        fs::write(test.folder().join("the"), "").expect("a file");
+        let files = || {
+            let read = fs::read_dir(test.folder()).expect("the folder");
+            let names = read.map(|entry| entry.expect("an entry").file_name());
+            names.collect::<std::collections::BTreeSet<_>>()
+        };
+        for (name, shown) in [
+            ("a plain name", "a plain name"),
+            ("a$(touch ran)'b", "a$(touch ran)'b"),
+            ("a`touch ran`;touch ran", "a`touch ran`;touch ran"),
+            ("a\n$(touch ran)\u{1b}[2J", r"a\u{a}$(touch ran)\u{1b}[2J"),
+        ] {
+            let folder = test.folder().join(name);
+            let mut layout = found(&test).layout;
+            layout.home = folder.join("home");
+            let program = folder.join("hive");
+            let before = files();
+            let child = Step::Child {
+                program: program.clone(),
+                words: harness::words(&folder, true),
+            };
+            for step in [Step::StartAgain { program }, child] {
+                let mut output = Vec::new();
+                tell(&mut output, "hive setup", &step.line(&layout, true));
+                let text = String::from_utf8(output).expect("text");
+                assert_eq!(
+                    text.matches(char::is_control).count(),
+                    1,
+                    "{name:?}: {text:?}"
+                );
+                let (_, line) = text.trim_end().split_once("run ").expect("a command");
+                let (command, home) = line.split_once(" with HIVE_HOME=").expect("the home");
+                let sh = |line: &str| {
+                    std::process::Command::new("sh")
+                        .args(["-c", line])
+                        .current_dir(test.folder())
+                        .output()
+                        .expect("the shell runs")
+                };
+                // The program is not there, so the line as it is runs nothing, and neither does a name.
+                assert!(!sh(command).status.success(), "{name:?}: {text}");
+                let ran = sh(&format!("printf '%s\\n' {home} {command}"));
+                assert_eq!(files(), before, "{name:?}: {text}");
+                let read = String::from_utf8(ran.stdout).expect("text");
+                let read: Vec<&str> = read.lines().collect();
+                let at = format!("{}/{shown}", test.folder().display());
+                // Words that are no program stand in the place of a path that no line can hold.
+                let the = if name.contains('\n') {
+                    "the program "
+                } else {
+                    ""
+                };
+                assert_eq!(
+                    read.first(),
+                    Some(&format!("{at}/home").as_str()),
+                    "{name:?}: {text}"
+                );
+                assert_eq!(
+                    read.get(1),
+                    Some(&format!("{the}{at}/hive").as_str()),
+                    "{name:?}: {text}"
+                );
+                if matches!(step, Step::Child { .. }) {
+                    assert_eq!(read.last(), Some(&at.as_str()), "{name:?}: {text}");
+                }
+            }
+        }
+    }
+
+    /// With a program that another home runs, its folder stays on the path. The record stays too,
+    /// and the home where it holds the program.
+    #[test]
+    fn what_goes_with_a_program_that_is_kept() {
+        let home = Home::new("setup-steps-stays").expect("a folder of the test");
+        let layout = found(&home).layout;
+        let path = Step::RemovePath {
+            folder: layout.bin.clone(),
+            done: PathDone::NotAsked,
+        };
+        let binary = Step::RemoveBinary {
+            target: PathBuf::new(),
+            made: Vec::new(),
+            look: Box::new(Look {
+                profiles: Vec::new(),
+                taken: Vec::new(),
+                home: PathBuf::new(),
+                default_home: None,
+                unnamed: Vec::new(),
+                away: Vec::new(),
+                leaves: false,
+                again: Again::default(),
+            }),
+        };
+        let kept = |program| Kept {
+            step: &binary,
+            program,
+            seen: harness::Seen::default(),
+            stops: false,
+            says: String::new(),
+        };
+        let steps = [
+            path,
+            Step::Record,
+            Step::RemoveHome {
+                program: PathBuf::new(),
+                made: Vec::new(),
+            },
+            binary.clone(),
+        ];
+        let elsewhere = home.folder().join("elsewhere").join("hive");
+        let within = layout.home.join("bin").join("hive");
+        for (program, stay) in [
+            (&elsewhere, vec!["remove_path", "record", "remove_binary"]),
+            (
+                &within,
+                vec!["remove_path", "record", "remove_home", "remove_binary"],
+            ),
+        ] {
+            let stayed: Vec<&str> = steps
+                .iter()
+                .filter(|step| stays(step, &kept(program), &layout, true).is_some())
+                .map(Step::name)
+                .collect();
+            assert_eq!(stayed, stay, "{}", program.display());
+        }
+        assert_eq!(
+            stays(&Step::Record, &kept(&elsewhere), &layout, false),
+            None,
+            "no record, none to keep"
+        );
     }
 
     /// Setup over an installed Hive stops its daemon first. Whichever step fails before the daemon
@@ -2030,7 +3023,11 @@ mod tests {
             matches!(record.path, PathDone::Files { .. }),
             "the path's step is in it"
         );
-        assert_eq!(record.logon, None, "the step that failed is not");
+        assert_eq!(
+            record.logon,
+            Some(LogonDone::Installed),
+            "a start that failed may leave the entry, which undo takes out"
+        );
         assert_eq!(record.harness, HarnessDone::NotAsked);
         assert!(record.made_home, "setup made the home");
         assert_eq!(outcome.record, Some(record));
@@ -2103,10 +3100,10 @@ mod tests {
             [
                 (0, false, None),
                 (1, false, None),
-                (1, true, None),
+                (1, true, Some(LogonDone::Installed)),
                 (1, true, Some(LogonDone::Installed)),
             ],
-            "each step begins with the record of the steps before it"
+            "each step begins with the record of the steps before it, and the entry is noted before it is registered"
         );
         let record = record::read(&found.layout.home)
             .expect("it reads")
@@ -2178,7 +3175,8 @@ mod tests {
                 .collect();
             assert_eq!(left, [("logon", State::Left)]);
             if options.undo {
-                let kept = doer.records.last().and_then(Option::as_ref);
+                // The program goes after the record.
+                let kept = doer.records.iter().rev().find_map(Option::as_ref);
                 assert_eq!(
                     kept.and_then(|record| record.logon),
                     Some(LogonDone::Installed),
@@ -2268,6 +3266,18 @@ mod tests {
         let left = record::read(&found.layout.home)
             .expect("it reads")
             .expect("the record of what is left stays");
+        let before = found.record.as_ref().expect("the record of setup");
+        assert_eq!(
+            left,
+            Record {
+                harness: HarnessDone::NotAsked,
+                logon: None,
+                path: PathDone::NotAsked,
+                made: left.made.clone(),
+                ..before.clone()
+            },
+            "it is the one of setup, and no new one"
+        );
         assert_eq!(
             left.harness,
             HarnessDone::NotAsked,
@@ -2288,10 +3298,170 @@ mod tests {
         assert_eq!(
             record::read(&found.layout.home).expect("it reads"),
             None,
-            "the record is removed last"
+            "the record is removed"
         );
         assert!(found.layout.home.is_dir(), "the home is kept");
         assert!(!found.layout.home.join(record::FOLDER).exists());
+    }
+
+    /// Over SSH on Windows, with no session at the desktop, the entry stands and starts nothing: setup
+    /// says so and ends well, sets no hooks that need the ids of a home whose daemon never ran, and
+    /// starts a daemon again that it had stopped.
+    #[test]
+    fn an_entry_that_waits_for_the_desktop_is_no_failure() {
+        for upgrade in [false, true] {
+            let home = Home::new("setup-steps-desktop").expect("a folder of the test");
+            let mut found = found(&home);
+            found.installed = upgrade;
+            let mut doer = seen(&found, None);
+            doer.waits = true;
+            let outcome = carry_out(&Options::default(), &found, &mut doer, &mut io::sink())
+                .expect("setup runs");
+            assert!(outcome.done(), "{outcome:?}");
+            let of = |name: &str| outcome.steps.iter().find(|ran| ran.step == name);
+            let logon = of("logon").expect("the step of the start at logon");
+            assert!(logon.says.contains("your next logon there"), "{logon:?}");
+            let hooks = of("harness").expect("the step of the hooks");
+            assert_eq!(hooks.state, State::Skipped, "{hooks:?}");
+            assert_eq!(of("start_again").is_some(), upgrade, "{outcome:?}");
+            let record = outcome.record.expect("a record");
+            assert_eq!(record.logon, Some(LogonDone::Installed));
+        }
+    }
+
+    /// A record that does not write is said as itself, by its file, and not as the step before which
+    /// it was to be written.
+    #[test]
+    fn a_record_that_does_not_write_is_named_by_its_file() {
+        let home = Home::new("setup-steps-unwritten").expect("a folder of the test");
+        let found = found(&home);
+        // A folder in the place of the file, which no system lets a file take.
+        let file = record::file(&found.layout.home);
+        fs::create_dir_all(file.join("held")).expect("a folder in its place");
+        let mut doer = seen(&found, None);
+        doer.reads = false;
+        let outcome = carry_out(&Options::default(), &found, &mut doer, &mut io::sink())
+            .expect("a process that is not elevated runs");
+        let last = outcome.steps.last().expect("a step");
+        assert_eq!((last.step.as_str(), last.state), ("record", State::Failed));
+        assert!(
+            last.says.contains(&file.display().to_string()),
+            "{}",
+            last.says
+        );
+    }
+
+    /// The program goes last of all: whichever part of undo fails before it, it is there to run undo
+    /// again, and the record says what is left.
+    #[test]
+    fn undo_that_fails_keeps_the_program_and_the_record() {
+        for fail in ["harness", "logon", "remove_path", "remove_home"] {
+            let home = Home::new("setup-steps-program-last").expect("a folder of the test");
+            let mut found = found(&home);
+            let mut doer = seen(&found, None);
+            let setup = carry_out(&Options::default(), &found, &mut doer, &mut io::sink())
+                .expect("setup runs");
+            found.record = setup.record;
+            found.installed = true;
+            let undo = Options {
+                undo: true,
+                remove_home: true,
+                ..Options::default()
+            };
+            let plan = plan(&undo, &found);
+            if !plan.steps.iter().any(|step| step.name() == fail) {
+                panic!("undo has no step {fail}: {:?}", plan.steps);
+            }
+            let mut doer = seen(&found, Some(fail));
+            let outcome = carry_out(&undo, &found, &mut doer, &mut io::sink()).expect("undo runs");
+            assert!(!outcome.done(), "{fail}");
+            assert!(
+                !doer
+                    .steps
+                    .iter()
+                    .any(|step| matches!(step, Step::RemoveBinary { .. })),
+                "{fail}: the program stays"
+            );
+            assert!(
+                record::read(&found.layout.home)
+                    .expect("it reads")
+                    .is_some(),
+                "{fail}: the record stays"
+            );
+        }
+    }
+
+    /// Hooks of another home that are set while undo runs, after its first look: the look right before
+    /// the program goes finds them, keeps the program, and puts the record back.
+    #[test]
+    fn hooks_that_are_set_while_undo_runs_keep_the_program_and_bring_the_record_back() {
+        let home = Home::new("setup-steps-meanwhile").expect("a folder of the test");
+        let mut found = found(&home);
+        let mut doer = seen(&found, None);
+        let setup =
+            carry_out(&Options::default(), &found, &mut doer, &mut io::sink()).expect("setup runs");
+        found.record = setup.record;
+        found.installed = true;
+        let program = found.layout.program();
+        fs::create_dir_all(program.parent().expect("a folder")).expect("the folder of the program");
+        fs::write(&program, "").expect("the program");
+        let profile = home.folder().join("profile");
+        found.looked = vec![profile.clone()];
+        let other = home.folder().join("other");
+        fs::create_dir_all(&other).expect("the other home");
+        let hook = serde_json::json!({
+            "type": "command",
+            "command": found.layout.program(),
+            "args": ["hook", "claude-code", "--home", other],
+        });
+        let settings = serde_json::json!({"hooks": {"Stop": [{"hooks": [hook]}]}});
+        let undo = Options {
+            undo: true,
+            ..Options::default()
+        };
+        for meanwhile in [false, true] {
+            let mut doer = seen(&found, None);
+            if meanwhile {
+                record::write(&found.layout.home, found.record.as_ref().expect("a record"))
+                    .expect("the record of a later setup");
+                doer.meanwhile = Some((profile.join("settings.json"), settings.to_string()));
+            }
+            let outcome = carry_out(&undo, &found, &mut doer, &mut io::sink()).expect("undo runs");
+            assert!(outcome.done(), "{:?}", outcome.steps);
+            let removes = |step: &Step| matches!(step, Step::RemoveBinary { .. });
+            assert_eq!(doer.steps.iter().any(removes), !meanwhile);
+            let record = record::read(&found.layout.home).expect("the record reads");
+            let made = record.as_ref().map(|record| record.made.clone());
+            let looked = record.map(|record| record.looked_at);
+            assert_eq!(looked, meanwhile.then(|| vec![profile.clone()]));
+            // It is the record of setup, and no new one, which would know of nothing that setup made.
+            assert_eq!(made, meanwhile.then(|| vec![found.layout.bin.clone()]));
+        }
+    }
+
+    /// A program lies in a home however the two are spelled: in another case on Windows, or through
+    /// a link.
+    #[test]
+    fn a_program_lies_in_a_home_however_it_is_spelled() {
+        let test = Home::new("setup-steps-lies").expect("a folder of the test");
+        let home = test.folder().join("home");
+        let program = home.join("bin").join("hive");
+        fs::create_dir_all(home.join("bin")).expect("the folders");
+        fs::write(&program, "").expect("the program");
+        #[cfg(windows)]
+        let other = PathBuf::from(home.display().to_string().to_uppercase());
+        #[cfg(unix)]
+        let other = {
+            let link = test.folder().join("link");
+            std::os::unix::fs::symlink(&home, &link).expect("a link");
+            link
+        };
+        assert!(lies_in(&program, &home));
+        assert_eq!(
+            within(&program, &other),
+            Some(other.join("bin").join("hive"))
+        );
+        assert!(!lies_in(&program, &test.folder().join("another")));
     }
 
     #[test]
@@ -2414,8 +3584,9 @@ mod tests {
         let plan = plan(&undo, &found);
         let of = |user: &Path| {
             let outcome = planned(&plan, &found.layout, Some(user));
-            let last = outcome.steps.last().expect("a step").clone();
-            (last.state, last.says, outcome.done())
+            let goes = outcome.steps.iter().find(|ran| ran.step == "remove_home");
+            let goes = goes.expect("the step of the home").clone();
+            (goes.state, goes.says, outcome.done())
         };
         let (state, says, done) = of(&found.layout.home);
         assert_eq!((state, done), (State::Failed, false));
@@ -2631,9 +3802,10 @@ mod tests {
             folder: user,
         };
         let plan = plan(&undo, &found);
-        let last = plan.steps.last().expect("a step");
+        let takes = |step: &&Step| matches!(step, Step::RemoveHome { .. });
+        let home_goes = plan.steps.iter().find(takes).expect("a step");
         let done = real
-            .step(last, &mut io::sink(), &mut |_| Ok(()))
+            .step(home_goes, &mut io::sink(), &mut |_| Ok(()))
             .expect("it goes");
         assert_eq!(done, Done::Home(Taken::default()));
         assert!(!found.layout.home.exists());
@@ -2771,6 +3943,16 @@ mod tests {
             missing: missing(&layout, Some(&folder)),
             record: None,
             profiles: Vec::new(),
+            recorded: Vec::new(),
+            standing: Vec::new(),
+            unnamed: Vec::new(),
+            away: Vec::new(),
+            gone: Vec::new(),
+            wrong: Vec::new(),
+            entry: None,
+            stale: Vec::new(),
+            looked: Vec::new(),
+            default_home: None,
             path: PathDone::NotAsked,
             layout: layout.clone(),
         };

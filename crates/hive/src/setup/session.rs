@@ -16,6 +16,9 @@
 //!   `hive daemon start` there, and says so. The look reads files and starts no program: on Linux
 //!   it looks for that socket, and on macOS it asks whether the console is the user's.
 //!
+//! - **A session at the desktop** ([`at_the_desktop`]). On Windows the entry starts the daemon in a
+//!   session at the desktop alone, so over SSH with none there setup says when the daemon starts.
+//!
 //! The calls of the system that name the user of the process and read the token of Windows are
 //! not in the standard library: the unsafe code is allowed by name in the two inner modules.
 
@@ -63,6 +66,21 @@ pub fn root(uid: u32) -> bool {
 /// system does not let this process read is no proof that it is not elevated, so it is refused.
 pub fn judged(token: Option<Token>) -> bool {
     token.is_none_or(|token| token.full != Some(false) || token.system != Some(false))
+}
+
+/// Whether a session of the user is at a desktop, on Windows, where an entry of the start at logon
+/// starts its program in such a session alone: the one of this process, or one in which a program of
+/// the user runs. A session of OpenSSH is none. What the system does not say counts as one, so that
+/// nothing is passed over for it. Every other system has no such rule.
+pub fn at_the_desktop() -> bool {
+    #[cfg(windows)]
+    {
+        token::at_the_desktop().unwrap_or(true)
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
 }
 
 /// The effective user of this process, on the systems that have one.
@@ -161,11 +179,19 @@ mod token {
     use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
 
     use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Security::{
-        GetTokenInformation, IsWellKnownSid, TOKEN_ELEVATION_TYPE, TOKEN_QUERY, TOKEN_USER,
-        TokenElevationType, TokenElevationTypeFull, TokenUser, WinLocalSystemSid,
+        EqualSid, GetTokenInformation, IsWellKnownSid, TOKEN_ELEVATION_TYPE, TOKEN_QUERY,
+        TOKEN_USER, TokenElevationType, TokenElevationTypeFull, TokenSessionId, TokenUser,
+        WinLocalSystemSid,
     };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
 
     /// The most bytes of the user of a token: a `TOKEN_USER` and a SID of at most 68 bytes.
     const USER_MOST: usize = 128;
@@ -178,18 +204,120 @@ mod token {
     /// session has no split token, as where User Account Control is off, runs setup as themselves,
     /// in their own folders and keys. `None` where the token does not open.
     pub(super) fn read() -> Option<Token> {
-        let mut raw: HANDLE = std::ptr::null_mut();
-        // SAFETY: the handle of the current process is a pseudo handle that needs no closing, and
-        // the call writes one handle into `raw`.
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut raw) } == 0 {
-            return None;
-        }
-        // SAFETY: the call gave a handle of a token, which this value owns and closes.
-        let token = unsafe { OwnedHandle::from_raw_handle(raw) };
+        // SAFETY: the handle of the current process is a pseudo handle that needs no closing.
+        let token = of_process(unsafe { GetCurrentProcess() })?;
         Some(Token {
             full: full(&token),
             system: system(&token),
         })
+    }
+
+    /// Whether this process, or another of its user, runs in a session other than 0, which is that of
+    /// the services: `None` where the system does not say.
+    pub(super) fn at_the_desktop() -> Option<bool> {
+        // SAFETY: the handle of the current process is a pseudo handle that needs no closing.
+        let own = of_process(unsafe { GetCurrentProcess() })?;
+        if session(&own)? != 0 {
+            return Some(true);
+        }
+        let own = user(&own)?;
+        // SAFETY: the call takes two numbers and gives a handle or INVALID_HANDLE_VALUE.
+        let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if raw == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        // SAFETY: the call gave a handle of a snapshot, which this value owns and closes.
+        let snapshot = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: u32::try_from(size_of::<PROCESSENTRY32W>()).unwrap_or(u32::MAX),
+            ..Default::default()
+        };
+        // SAFETY: the snapshot is open, and the entry holds its own size, as the call asks.
+        let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle(), &raw mut entry) };
+        while more != 0 {
+            if runs_at_a_desktop(entry.th32ProcessID, &own) {
+                return Some(true);
+            }
+            // SAFETY: as above.
+            more = unsafe { Process32NextW(snapshot.as_raw_handle(), &raw mut entry) };
+        }
+        Some(false)
+    }
+
+    /// Whether the process `process` is of the user `own` and runs in a session other than 0. One
+    /// that does not open is another user's, or has ended.
+    fn runs_at_a_desktop(process: u32, own: &User) -> bool {
+        // SAFETY: the call takes numbers and gives a handle or none.
+        let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process) };
+        if raw.is_null() {
+            return false;
+        }
+        // SAFETY: the call gave a handle of a process, which this value owns and closes.
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let Some(token) = of_process(handle.as_raw_handle()) else {
+            return false;
+        };
+        session(&token).is_some_and(|session| session != 0)
+            && user(&token).is_some_and(|user| {
+                // SAFETY: each buffer holds a whole TOKEN_USER, whose SID lies in the same buffer.
+                unsafe {
+                    let (one, other) = (
+                        &*user.as_ptr().cast::<TOKEN_USER>(),
+                        &*own.as_ptr().cast::<TOKEN_USER>(),
+                    );
+                    EqualSid(one.User.Sid, other.User.Sid) != 0
+                }
+            })
+    }
+
+    /// The token of a process, open to be read.
+    fn of_process(process: HANDLE) -> Option<OwnedHandle> {
+        let mut raw: HANDLE = std::ptr::null_mut();
+        // SAFETY: the handle of the process is open, and the call writes one handle into `raw`.
+        if unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut raw) } == 0 {
+            return None;
+        }
+        // SAFETY: the call gave a handle of a token, which this value owns and closes.
+        Some(unsafe { OwnedHandle::from_raw_handle(raw) })
+    }
+
+    /// The session of a token.
+    fn session(token: &OwnedHandle) -> Option<u32> {
+        let (mut session, mut size) = (0_u32, 0_u32);
+        // SAFETY: the buffer is a number of 32 bits, as the class asks, and the token is open.
+        let read = unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                TokenSessionId,
+                (&raw mut session).cast(),
+                4,
+                &raw mut size,
+            )
+        };
+        (read != 0).then_some(session)
+    }
+
+    /// A `TOKEN_USER` with its SID, in a buffer of pointers' alignment, on the heap, so that the SID
+    /// to which it points stays where it is.
+    type User = Box<[usize; USER_MOST / size_of::<usize>()]>;
+
+    /// The user of a token.
+    fn user(token: &OwnedHandle) -> Option<User> {
+        let mut buffer: User = Box::new([0; USER_MOST / size_of::<usize>()]);
+        let mut size = 0_u32;
+        let length = u32::try_from(USER_MOST).unwrap_or(u32::MAX);
+        // SAFETY: the buffer is aligned for a TOKEN_USER and of the length given, and the token is
+        // open. The call writes the TOKEN_USER and the SID that it points to into the buffer.
+        let read = unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                TokenUser,
+                buffer.as_mut_ptr().cast(),
+                length,
+                &raw mut size,
+            )
+        };
+        (read != 0).then_some(buffer)
     }
 
     /// Whether the token is the full one of a split pair: `None` where it does not read.
@@ -212,26 +340,9 @@ mod token {
 
     /// Whether the user of the token is SYSTEM: `None` where it does not read.
     fn system(token: &OwnedHandle) -> Option<bool> {
-        // A buffer of pointers' alignment, as TOKEN_USER asks.
-        let mut buffer = [0_usize; USER_MOST / size_of::<usize>()];
-        let mut size = 0_u32;
-        let length = u32::try_from(size_of_val(&buffer)).unwrap_or(u32::MAX);
-        // SAFETY: the buffer is aligned for a TOKEN_USER and of the length given, and the token is
-        // open. The call writes the TOKEN_USER and the SID that it points to into the buffer.
-        let read = unsafe {
-            GetTokenInformation(
-                token.as_raw_handle(),
-                TokenUser,
-                buffer.as_mut_ptr().cast(),
-                length,
-                &raw mut size,
-            )
-        };
-        if read == 0 {
-            return None;
-        }
-        // SAFETY: the call wrote a whole TOKEN_USER at the start of the buffer, whose SID lies in
-        // the buffer, which lives until the end of this function.
+        let buffer = user(token)?;
+        // SAFETY: the buffer holds a whole TOKEN_USER at its start, whose SID lies in the buffer,
+        // which lives until the end of this function.
         Some(unsafe {
             let user = &*buffer.as_ptr().cast::<TOKEN_USER>();
             IsWellKnownSid(user.User.Sid, WinLocalSystemSid) != 0

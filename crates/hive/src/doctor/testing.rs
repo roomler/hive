@@ -29,6 +29,7 @@ pub(crate) fn record(program: &Path) -> Record {
         logon: Some(LogonDone::Started),
         harness: HarnessDone::NotAsked,
         harness_asked: Some(false),
+        looked_at: Vec::new(),
     }
 }
 

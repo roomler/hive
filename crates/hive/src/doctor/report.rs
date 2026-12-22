@@ -455,6 +455,20 @@ mod tests {
         );
     }
 
+    /// The name of a folder may hold what moves the text of a terminal: the text of the report shows
+    /// it as its escape, and it makes no line of its own.
+    #[test]
+    fn what_moves_the_text_of_a_terminal_is_shown_as_its_escape() {
+        let name = "a\u{1b}[2J\u{202e}b\nc";
+        let shown = r"a\u{1b}[2J\u{202e}b\u{a}c";
+        let check = Check::warn(Id::Home, format!("says {name}"), format!("do {name}"));
+        let text = Report::of("0.1.0", System::Linux, vec![check]).text();
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[1].ends_with(&format!("says {shown}")), "{text:?}");
+        assert!(lines[2].ends_with(&format!("do {shown}")), "{text:?}");
+        assert!(!text.contains(['\u{1b}', '\u{202e}']), "{text:?}");
+    }
+
     #[test]
     fn harness_ids_start_with_harness_dot() {
         for id in Id::ALL {

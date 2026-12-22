@@ -391,6 +391,7 @@ mod tests {
                 profiles: vec![PathBuf::from("recorded")],
             },
             harness_asked: Some(true),
+            looked_at: Vec::new(),
         };
         assert_eq!(
             profiles(&machine, Some(&record), &[]),
