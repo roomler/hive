@@ -43,7 +43,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use hive_core::clock::{SeededEntropy, SimulatedClock};
 use hive_core::event::permission::PermissionVerdict;
 use hive_core::event::session::CarryHow;
-use hive_core::event::{Event, Keying, KindName, Source, session};
+use hive_core::event::{Data, Event, Keying, KindName, Source, session};
 use hive_core::id::{ExternalId, NodeId, SessionId};
 use hive_core::name::RuleName;
 use hive_core::placement::{DialSetting, Placement, PlacementFields};
@@ -270,6 +270,7 @@ macro_rules! adapter_suite {
             a_resume_names_no_place_of_a_machine,
             a_declaration_names_only_kinds_of_this_build_under_their_keying,
             an_unkeyed_kind_comes_only_from_its_declared_source,
+            the_words_of_a_request_are_handed_over_beside_it_and_in_no_event,
             a_session_by_hand_has_its_derived_id,
             a_launched_session_has_the_id_hive_gave,
             an_end_hive_caused_is_not_written_by_the_adapter,
@@ -923,6 +924,59 @@ pub fn an_unkeyed_kind_comes_only_from_its_declared_source<A: Adapter>(
         },
     );
 }
+
+/// The words that an adapter hands over of a request for a permission name a request of the same
+/// observation, each request once, and say something; and no event of the observation holds them,
+/// since an event takes no words past the sanitizer. A call whose words are shorter than
+/// [`SHORT_WORDS`] may read as a word of an event by chance, so it is not looked for.
+pub fn the_words_of_a_request_are_handed_over_beside_it_and_in_no_event<A: Adapter>(
+    make: impl Fn() -> A,
+    recording: impl Fn(&Take) -> Recording,
+    _controls: impl Fn() -> Controls<A>,
+) {
+    let adapter = make();
+    hold::<A, _>(
+        "the_words_of_a_request_are_handed_over_beside_it_and_in_no_event",
+        "the words of a request belong to a request of their observation, and stand in no event",
+        OBSERVE,
+        (version(adapter.declaration()), any_session(), scene()),
+        |(version, session, scene)| {
+            let adapter = make();
+            let take = Take::new(version.clone(), session.clone());
+            for (input, observed) in &observe_all(&adapter, &recording(&take), scene)? {
+                let mut named = BTreeSet::new();
+                for asked in &observed.asked {
+                    let request = observed.events.iter().any(|event| {
+                        event.id == asked.request
+                            && matches!(event.data, Data::PermissionRequested(_))
+                    });
+                    let wrong = if !request {
+                        "name no permission.requested of the same observation"
+                    } else if !named.insert(asked.request) {
+                        "are the second of their request"
+                    } else if asked.words.trim().is_empty() {
+                        "say nothing"
+                    } else if asked.words.len() >= SHORT_WORDS
+                        && (observed.events.iter()).any(|event| {
+                            texts(event).iter().any(|text| text.contains(&asked.words))
+                        })
+                    {
+                        "stand in an event as well"
+                    } else {
+                        continue;
+                    };
+                    return fail(format!(
+                        "The input {input} gave words of a request that {wrong}: {asked:?}. Next: hand the whole input of the call over in Observed::asked, once, under the id of its permission.requested, and put nothing of it in an event"
+                    ));
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+/// The fewest bytes of the words of a request that are looked for in the events.
+const SHORT_WORDS: usize = 8;
 
 /// With nothing launched, every event that names a session names the session that the person
 /// started, with the tree that is derived from the harness, the node where the declaration's ids

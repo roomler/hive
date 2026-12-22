@@ -4,7 +4,7 @@ use core::fmt;
 
 use hive_core::clock::{Clock, Entropy};
 use hive_core::event::workspace::Folder;
-use hive_core::event::{Event, Source};
+use hive_core::event::{Event, EventId, Source};
 use hive_core::id::{
     AgentId, ExternalId, NodeId, PersonId, ReportedName, RunId, SessionId, TurnId, WorkspaceId,
 };
@@ -46,6 +46,9 @@ pub trait Adapter: Send + Sync {
     ///   A session starts once, and its folder is that of the first start of it that Hive takes.
     /// - Outside text reaches the rules only as the texts of [`Observed::ask`], which the
     ///   sanitizer's rules check first.
+    /// - What a session asks to do with a tool, in a request for a permission, is in no event. It
+    ///   is handed over beside them, in [`Observed::asked`], for the daemon to sanitise and to
+    ///   keep as a body.
     /// - It reads the time and draws randomness through `cx` and through nothing else. A time the
     ///   harness stated is the time of its event, and the clock's time only stands where the
     ///   harness stated none.
@@ -464,6 +467,13 @@ pub struct Observed {
     /// of its own. An observation made as before, from `Observed::default`, names none, and
     /// [`Observed::with_seen`] names them.
     pub seen: Vec<Seen>,
+    /// What the session asks to do in each request for a permission among the events, where the
+    /// input said it ([`Asked`]), at most once for each request. The person grants a call and not
+    /// a tool, so the daemon shows them these words: it passes them through its sanitizer, stores
+    /// what passed as a body, and writes `permission.reported` with that body in the job that
+    /// writes the request, before the inbox raises the item of the request. Where the sanitizer
+    /// passes nothing, nothing of them is stored and no report is written.
+    pub asked: Vec<Asked>,
 }
 
 impl Observed {
@@ -472,6 +482,39 @@ impl Observed {
     pub fn with_seen(mut self, seen: Vec<Seen>) -> Self {
         self.seen = seen;
         self
+    }
+}
+
+/// What a session asks to do with a tool, in the words of its harness, for one request for a
+/// permission ([`Observed::asked`]).
+///
+/// The agent wrote the words, and they may hold a secret. So they stand in no event, they are no
+/// body before the sanitizer of the daemon passed them, and printing this type for debugging shows
+/// how long they are and nothing of them.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Asked {
+    /// The event `permission.requested` of the same observation that they belong to.
+    pub request: EventId,
+    /// The whole input of the call as the harness gave it, with nothing left out and nothing cut:
+    /// the person decides on what they are shown, so a part that is missing here is one that they
+    /// grant unseen.
+    pub words: String,
+}
+
+impl Asked {
+    /// The words of the request `request`.
+    pub fn new(request: EventId, words: String) -> Self {
+        Self { request, words }
+    }
+}
+
+impl fmt::Debug for Asked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Asked")
+            .field("request", &self.request)
+            .field("words", &format_args!("{} bytes", self.words.len()))
+            .finish()
     }
 }
 
@@ -609,6 +652,23 @@ mod tests {
         for body in [&b"{}"[..], b"", b"not json"] {
             assert!(toy.hooked(body, None).is_none());
             assert!(toy.hooked(body, Some(&version)).is_none());
+        }
+    }
+
+    /// The words of a request may hold a secret, so printing an observation for debugging shows how
+    /// many bytes they are and none of them.
+    #[test]
+    fn the_words_of_a_request_are_not_printed_for_debugging() {
+        let request = EventId::new(hive_core::time::Timestamp::MIN, [1; 10]);
+        let words = "deploy --token not-a-real-token";
+        let observed = Observed {
+            asked: vec![Asked::new(request, words.to_owned())],
+            ..Observed::default()
+        };
+        for printed in [format!("{observed:?}"), format!("{observed:#?}")] {
+            assert!(!printed.contains("token"), "{printed}");
+            assert!(printed.contains("31 bytes"), "{printed}");
+            assert!(printed.contains(&request.to_string()), "{printed}");
         }
     }
 
