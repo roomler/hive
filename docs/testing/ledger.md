@@ -157,7 +157,7 @@ Row `command`. Each command of the table of commands that is in the binary, by i
 | `import` | phase 1, B13 | none | [crates/hive/src/import/command.rs](../../crates/hive/src/import/command.rs) | tested |
 | `inbox` | phase 1, B15 | [crates/hive/fixtures/cli/cache.txt](../../crates/hive/fixtures/cli/cache.txt) | [crates/hive/src/cli/inbox/mod.rs](../../crates/hive/src/cli/inbox/mod.rs) | tested |
 | `jobs` | phase 2, B34 | [crates/hive/fixtures/cli/cache.txt](../../crates/hive/fixtures/cli/cache.txt) | [crates/hive/src/cli/jobs/tests.rs](../../crates/hive/src/cli/jobs/tests.rs) | tested |
-| `node` | phase 4, B53 | none | [crates/hive/src/daemon/harness.rs](../../crates/hive/src/daemon/harness.rs) | waits for B53 |
+| `node` | phase 4, B53 | none | [crates/hive/src/cli/why/mod.rs](../../crates/hive/src/cli/why/mod.rs) | waits for B53 |
 | `nodes` | phase 4, B54 | none | [crates/hive/src/cli/status/mod.rs](../../crates/hive/src/cli/status/mod.rs) | waits for B54 |
 | `open` | phase 1, B17 | none | [crates/hive/src/cli/open/mod.rs](../../crates/hive/src/cli/open/mod.rs) | tested |
 | `plan` | phase 3, B45 | none | none | waits for B45 |
@@ -181,6 +181,7 @@ Row `command`. Each command of the table of commands that is in the binary, by i
 | `templates` | phase 3, B46 | none | none | waits for B46 |
 | `tree` | phase 1, B15 | [crates/hive/fixtures/cli/cache.txt](../../crates/hive/fixtures/cli/cache.txt) | [crates/hive/src/cli/mod.rs](../../crates/hive/src/cli/mod.rs) | tested |
 | `tui` | phase 1, B16 | none | [crates/hive/src/cli/tui/mod.rs](../../crates/hive/src/cli/tui/mod.rs) | tested |
+| `why` | phase 2, B36 | [crates/hive/fixtures/cli/cache.txt](../../crates/hive/fixtures/cli/cache.txt) | [crates/hive/src/cli/why/mod.rs](../../crates/hive/src/cli/why/mod.rs) | tested |
 
 ## Hook events
 
