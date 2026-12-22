@@ -16,7 +16,10 @@ pub(crate) use crate::daemon::home::testing::let_others_write;
 pub(crate) use crate::daemon::home::{make_own_folder, read_own, write_own};
 pub(crate) use crate::daemon::lock::HomeLock;
 pub use crate::daemon::sources::pause;
+pub(crate) use crate::setup::claude::files::OsFiles;
 pub use crate::setup::claude::main as setup_claude;
+pub(crate) use crate::setup::claude::record::{read as read_kept, record_folder};
+pub(crate) use crate::setup::claude::{home_node, options as claude_options, profile_key};
 pub use hive_claude::setup::{is_hive_handler, is_hive_status_line};
 
 use hive_claude::hooks::point::HookPoint;

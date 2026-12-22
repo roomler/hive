@@ -28,7 +28,7 @@ use crate::cli::words::{Command, Kind, Run, Streams, Value, Word};
 
 use super::binary;
 use super::harness;
-use super::joins::setup_claude;
+use super::joins::{claude_options, setup_claude};
 use super::layout::{Layout, NoLayout};
 use super::path;
 use super::record::{self, PathDone};
@@ -144,9 +144,25 @@ pub const COMMAND: Command = Command {
         },
     ],
     clashes: &[],
-    subcommands: crate::setup::claude::COMMAND.subcommands,
+    subcommands: &[Command {
+        run: Run::Passed(claude_passed),
+        ..crate::setup::claude::COMMAND.subcommands[0]
+    }],
     run: Run::Passed(passed),
 };
+
+/// `hive setup claude` of block B12 with the words after `claude`, as the command line passes them
+/// on.
+fn claude_passed(home: &Path, words: &[&str], streams: &mut Streams<'_>) -> ExitCode {
+    claude(home, words, streams.output, streams.errors)
+}
+
+/// Runs `hive setup claude`, and notes in the record of setup what became of its profiles.
+fn claude(home: &Path, words: &[&str], output: &mut dyn Write, errors: &mut dyn Write) -> ExitCode {
+    let code = setup_claude(words, home, output, errors);
+    note_claude(words, home, errors);
+    code
+}
 
 /// The words of `hive setup`, as the command line passes them on.
 fn passed(home: &Path, words: &[&str], streams: &mut Streams<'_>) -> ExitCode {
@@ -286,7 +302,7 @@ pub fn main(
     match asked {
         Asked::Claude(rest) => {
             let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
-            setup_claude(&rest, home, output, errors)
+            claude(home, &rest, output, errors)
         }
         Asked::RemoveAfter {
             process,
@@ -294,6 +310,46 @@ pub fn main(
             made,
         } => remove_after(process, &program, &made, errors),
         Asked::Setup(options) => setup(home, &options, output, errors),
+    }
+}
+
+/// Notes in the record of the home, where there is one, the profiles that `hive setup claude` with
+/// `words` set up or took out, so that undo and the doctor know those that the person set up by
+/// hand, whatever the environment names then. What the home keeps of a profile and what its
+/// settings hold say what became of it, so a command that failed for one of several is noted for
+/// the others, and a profile that still holds an entry of Hive's stays in the record.
+fn note_claude(words: &[&str], home: &Path, errors: &mut dyn Write) {
+    let user = std::env::home_dir();
+    let Ok(asked) = claude_options(words, &|name| std::env::var_os(name), user.as_deref()) else {
+        return;
+    };
+    let Ok(Some(before)) = record::read(home) else {
+        return;
+    };
+    if asked.dry_run || asked.turn_key {
+        return;
+    }
+    let mut record = before.clone();
+    for profile in &asked.profiles {
+        let profile = std::path::absolute(profile).unwrap_or_else(|_| profile.clone());
+        match (asked.undo, harness::keeps(home, &profile)) {
+            (false, true) => steps::add_profile(&mut record, &profile),
+            (true, false)
+                if harness::read(&profile, &record.program, None) == harness::Profile::Clear =>
+            {
+                steps::remove_profile(&mut record, &profile);
+            }
+            _ => {}
+        }
+    }
+    if record != before
+        && let Err(error) = record::write(home, &record)
+    {
+        let _ = writeln!(
+            errors,
+            "hive setup claude: the record {} does not name the profile: {error}",
+            record::file(home).display()
+        );
     }
 }
 
@@ -432,7 +488,14 @@ fn setup(
             let _ = writeln!(errors, "hive setup: {refused}");
             ExitCode::FAILURE
         }
-        Ok(outcome) => ended(&outcome, &options, &found.layout, output, errors),
+        Ok(outcome) => {
+            let code = ended(&outcome, &options, &found.layout, output, errors);
+            let next = steps::next_of_the_harness(&options, &found);
+            if let Some(next) = next.filter(|_| outcome.done() && !options.json) {
+                let _ = writeln!(output, "hive setup: {next}");
+            }
+            code
+        }
     }
 }
 

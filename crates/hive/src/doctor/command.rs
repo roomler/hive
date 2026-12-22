@@ -17,20 +17,26 @@
 //! The record of setup in the home ([`crate::setup::record`]) says which program was installed
 //! and which profiles of the harness were set up. The profiles that the checks read are those of
 //! `--config-dir`, else those of the record, else the one of the environment
-//! ([`crate::setup::harness::profiles`]); none where the record says that setup was asked for no
-//! harness and no `--config-dir` names one.
+//! ([`crate::setup::harness::profiles`]). Without `--config-dir` the profile that
+//! `CLAUDE_CONFIG_DIR` names and the one of the user's folder are read beside those, and what is
+//! wrong with one of them is a warning: Hive sees no session under it. Where the record says that the person passed
+//! `--no-harness` and no `--config-dir` names one, the one of the environment is read only where it
+//! holds an entry of Hive's, as after a `hive setup claude` by hand. A record that names no profile
+//! and does not say that is no word of the person: setup found no Claude Code, or did not end, or
+//! a build before the field wrote it.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use super::checks::harness::{PROJECT, usual};
 use super::checks::{self, Given};
 use super::machine::Machine;
 use super::report::{Id, Report};
 use crate::cli::code::Code;
 use crate::cli::words::{Command, Kind, Run, Streams, Value, Word};
-use crate::setup::harness;
-use crate::setup::record::{self, HarnessDone, Record};
+use crate::setup::harness::{self, Profile};
+use crate::setup::record::{self, Record};
 
 /// The name of the command.
 pub const NAME: &str = "doctor";
@@ -114,13 +120,23 @@ pub struct Asked {
 /// What the checks are given on a machine, for a home and the words: the record of the home, and
 /// the profiles that the words, the record or the environment name.
 pub fn given<'a>(machine: &'a dyn Machine, home: &Path, asked: &Asked) -> Given<'a> {
-    let record = record::read(home).ok().flatten();
+    let (record, record_unread) = match record::read(home) {
+        Ok(record) => (record, None),
+        Err(error) => (None, Some(error.to_string())),
+    };
     let profiles = profiles(machine, record.as_ref(), &asked.profiles);
+    let beside = if asked.profiles.is_empty() {
+        beside(machine, &profiles)
+    } else {
+        Vec::new()
+    };
     Given {
         machine,
         home: home.to_owned(),
         record,
+        record_unread,
         profiles,
+        beside,
         hive: env!("CARGO_PKG_VERSION"),
         built_at: option_env!("HIVE_BUILT_AT"),
     }
@@ -131,18 +147,46 @@ fn profiles(machine: &dyn Machine, record: Option<&Record>, named: &[PathBuf]) -
     if !named.is_empty() {
         return named.to_vec();
     }
-    match record.map(|record| &record.harness) {
-        Some(HarnessDone::NotAsked) => Vec::new(),
-        Some(HarnessDone::Claude { profiles }) if !profiles.is_empty() => profiles.clone(),
-        _ => match machine.user() {
-            Some(user) => harness::profiles(&[], &|name| machine.var(name), &user),
-            None => machine
-                .var(harness::CONFIG_VAR)
-                .map(PathBuf::from)
-                .into_iter()
-                .collect(),
-        },
+    let usual = usual(machine);
+    match record {
+        Some(record) if !record.profiles().is_empty() => record.profiles().to_vec(),
+        Some(record) if record.harness_asked == Some(false) => usual
+            .filter(|profile| {
+                matches!(
+                    harness::read(profile, &record.program, None),
+                    Profile::Set | Profile::Other(_)
+                )
+            })
+            .into_iter()
+            .collect(),
+        _ => usual.into_iter().collect(),
     }
+}
+
+/// The profiles that a session may run under beside those that the checks read ([`Given::beside`]).
+fn beside(machine: &dyn Machine, read: &[PathBuf]) -> Vec<PathBuf> {
+    if read.is_empty() {
+        return Vec::new();
+    }
+    let named = machine
+        .var(harness::CONFIG_VAR)
+        .filter(|folder| !folder.is_empty())
+        .map(PathBuf::from);
+    let own = machine
+        .user()
+        .map(|user| user.join(PROJECT))
+        .filter(|folder| folder.is_dir());
+    let mut beside: Vec<PathBuf> = Vec::new();
+    for profile in named.into_iter().chain(own) {
+        let known = read
+            .iter()
+            .chain(&beside)
+            .any(|known| harness::same_profile(known, &profile));
+        if !known {
+            beside.push(profile);
+        }
+    }
+    beside
 }
 
 /// Runs the doctor on a machine, for the home that the command line found, and prints the report
@@ -238,6 +282,7 @@ mod tests {
     use super::*;
     use crate::doctor::report::State;
     use crate::doctor::testing::Fake;
+    use crate::setup::record::HarnessDone;
 
     #[test]
     fn the_values_of_only_are_the_names_of_the_checks_in_their_order() {
@@ -344,17 +389,42 @@ mod tests {
             harness: HarnessDone::Claude {
                 profiles: vec![PathBuf::from("recorded")],
             },
+            harness_asked: Some(true),
         };
         assert_eq!(
             profiles(&machine, Some(&record), &[]),
             vec![PathBuf::from("recorded")]
         );
+        let recorded = [PathBuf::from("recorded")];
+        assert_eq!(
+            beside(&machine, &recorded),
+            vec![PathBuf::from("from-the-environment")],
+            "the sessions of this environment are of the profile that it names"
+        );
+        assert_eq!(
+            beside(&machine, &[PathBuf::from("from-the-environment")]),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(
+            beside(&machine, &[]),
+            Vec::<PathBuf>::new(),
+            "the person asked for no profile"
+        );
         assert_eq!(profiles(&machine, Some(&record), &named), named.to_vec());
         record.harness = HarnessDone::NotAsked;
+        for asked in [None, Some(true)] {
+            record.harness_asked = asked;
+            assert_eq!(
+                profiles(&machine, Some(&record), &[]),
+                vec![PathBuf::from("from-the-environment")],
+                "{asked:?}: a record without a profile is no word of the person"
+            );
+        }
+        record.harness_asked = Some(false);
         assert_eq!(
             profiles(&machine, Some(&record), &[]),
             Vec::<PathBuf>::new(),
-            "setup asked for no harness: no profile is read"
+            "the person passed --no-harness: no profile is read"
         );
         machine.user = None;
         assert_eq!(

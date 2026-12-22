@@ -45,11 +45,18 @@ pub struct Given<'a> {
     pub machine: &'a dyn Machine,
     /// The home that the command line found.
     pub home: PathBuf,
-    /// The record of setup in the home, where there is one.
+    /// The record of setup in the home, where there is one that reads.
     pub record: Option<Record>,
+    /// Why the record of setup in the home does not read, where one is there that does not.
+    pub record_unread: Option<String>,
     /// The profiles of the harness: those of `--config-dir`, else those of the record, else the
-    /// one of the environment. Empty where setup was asked for no harness.
+    /// one of the environment. Empty where the person passed `--no-harness` to setup and the
+    /// profile of the environment holds no entry of Hive's.
     pub profiles: Vec<PathBuf>,
+    /// The other profiles that a session may run under, which the person did not ask Hive for: the
+    /// one that the environment names, and the one of the user's folder where it is there. Empty
+    /// where `--config-dir` or `--no-harness` says which count.
+    pub beside: Vec<PathBuf>,
     /// The version of this build.
     pub hive: &'static str,
     /// When this build was made, as the release sets it at build time, where it did.
@@ -180,7 +187,7 @@ pub fn on_path(machine: &dyn Machine, name: &str) -> Option<PathBuf> {
 }
 
 /// Whether a file is there and may be run.
-fn runnable(file: &Path) -> bool {
+pub fn runnable(file: &Path) -> bool {
     let Ok(metadata) = fs::metadata(file) else {
         return false;
     };

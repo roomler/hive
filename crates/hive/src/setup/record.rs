@@ -62,6 +62,10 @@ pub struct Record {
     /// The profiles of the harness that setup set up, as `--config-dir` named them or as the
     /// environment gave the one.
     pub harness: HarnessDone,
+    /// Whether the last setup was asked to set up the harness: `false` where the person passed
+    /// `--no-harness`. `None` in the record of a build before this field, which does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_asked: Option<bool>,
 }
 
 /// What setup did to the path.
@@ -134,6 +138,7 @@ impl Record {
             path: PathDone::NotAsked,
             logon: None,
             harness: HarnessDone::NotAsked,
+            harness_asked: None,
         }
     }
 
@@ -299,6 +304,20 @@ mod tests {
             harness: HarnessDone::Claude {
                 profiles: vec![PathBuf::from("/work/user/.claude")],
             },
+            harness_asked: None,
+        }
+    }
+
+    #[test]
+    fn a_record_says_whether_the_harness_was_asked_for_and_one_from_before_does_not() {
+        let home = Home::new("setup-record-asked").expect("a folder of the test");
+        for asked in [None, Some(false), Some(true)] {
+            let mut record = format_1();
+            record.harness_asked = asked;
+            write(home.folder(), &record).expect("the record is written");
+            let text = fs::read_to_string(file(home.folder())).expect("the record reads");
+            assert_eq!(text.contains("harness_asked"), asked.is_some(), "{text}");
+            assert_eq!(read(home.folder()).expect("it reads"), Some(record));
         }
     }
 

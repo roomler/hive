@@ -229,6 +229,18 @@ impl Findings {
         self.found(State::Fail, says.into(), advice.into());
     }
 
+    /// The findings of a part of which nothing hangs that Hive was asked for: what failed there is
+    /// a warning here.
+    pub fn milder(&mut self, part: Self) {
+        self.state = self.state.max(part.state.min(State::Warn));
+        self.says.extend(part.says);
+        for advice in part.advice {
+            if !self.advice.contains(&advice) {
+                self.advice.push(advice);
+            }
+        }
+    }
+
     /// Whether a finding so far failed.
     pub fn failed(&self) -> bool {
         self.state == State::Fail

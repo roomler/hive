@@ -87,6 +87,24 @@ fn beside(file: &Path, ending: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// What a person does to have a new database in the place of `file`. The daemon ends first, since it
+/// would go on with the file that it holds, and the log and its index go too: SQLite would write a
+/// log of another database into the new one.
+fn anew(file: &Path) -> String {
+    format!(
+        "stop the daemon with hive daemon stop, move {} away with the files -wal and -shm beside it, and start the daemon with hive daemon start, which makes a new one",
+        file.display()
+    )
+}
+
+/// What a person does to put a backup in the place of `file`, as [`anew`] says.
+fn restore(file: &Path) -> String {
+    format!(
+        "stop the daemon with hive daemon stop, move {} away with the files -wal and -shm beside it, put a backup that hive db backup made in its place, and start the daemon with hive daemon start",
+        file.display()
+    )
+}
+
 /// The check `home`.
 pub fn home(given: &Given<'_>, done: &[Check]) -> Check {
     let _ = done;
@@ -117,13 +135,30 @@ pub fn home(given: &Given<'_>, done: &[Check]) -> Check {
     }
     let mut findings = Findings::of(Id::Home);
     findings.pass(format!("the home is {}", home.display()));
+    if let Some(why) = &given.record_unread {
+        findings.warn(
+            format!("{why}. Neither hive setup nor its undo runs until it reads"),
+            format!(
+                "run hive setup of the newer Hive where one wrote it, or else take {} out and run hive setup, which writes it anew",
+                crate::setup::record::file(home).display()
+            ),
+        );
+    }
     match others_may_write(home) {
         Ok(false) => findings.pass("no other user may write it"),
         Ok(true) => findings.fail(
             rights_line(home)
                 .map(|line| line.trim_start_matches("hive daemon: ").to_owned())
                 .unwrap_or_else(|| format!("others may write into the home {}", home.display())),
-            "make the home writable by its user alone",
+            if cfg!(windows) {
+                "make the home writable by its user alone, in its properties, under Security"
+                    .to_owned()
+            } else {
+                format!(
+                    "make the home writable by its user alone, with chmod go-w \"{}\"",
+                    home.display()
+                )
+            },
         ),
         Err(error) if error.kind() == io::ErrorKind::Unsupported => {
             findings.pass(format!("its rights are not judged: {error}"));
@@ -137,7 +172,7 @@ pub fn home(given: &Given<'_>, done: &[Check]) -> Check {
         Ok(()) => findings.pass("it lies on a local disk and in no synced folder"),
         Err(not_local) => findings.fail(
             not_local.to_string(),
-            "move the home to a local folder that no sync client copies, set HIVE_HOME to it, and run hive setup",
+            "stop the daemon with hive daemon uninstall, move the home to a local folder that no sync client copies, set HIVE_HOME to it for every program of the user, and run hive setup",
         ),
     }
     findings.check()
@@ -163,7 +198,7 @@ pub fn database(given: &Given<'_>, done: &[Check]) -> Check {
                         "there is no database at {}, though setup started the daemon of the home",
                         file.display()
                     ),
-                    "start the daemon with hive daemon start, which makes it",
+                    "start the daemon again with hive daemon restart, which makes it",
                 )
             } else {
                 Check::warn(
@@ -207,20 +242,14 @@ pub fn database(given: &Given<'_>, done: &[Check]) -> Check {
                     file.display(),
                     head.application
                 ),
-                format!(
-                    "move {} away, and start the daemon, which makes a new one",
-                    file.display()
-                ),
+                anew(&file),
             );
         }
         Err(why) => {
             return Check::fail(
                 Id::Database,
                 format!("{} is no store of Hive: {why}", file.display()),
-                format!(
-                    "restore a backup of {}, or move it away and start the daemon, which makes a new one",
-                    file.display()
-                ),
+                format!("{}; or {}", restore(&file), anew(&file)),
             );
         }
     };
@@ -243,8 +272,8 @@ pub fn database(given: &Given<'_>, done: &[Check]) -> Check {
                 Id::Database,
                 format!("the database cannot be checked: {}", backup::cause(&error)),
                 format!(
-                    "run hive db check, and restore a backup of {} where it names a damage",
-                    file.display()
+                    "run hive db check, and where it names a damage {}",
+                    restore(&file)
                 ),
             );
         }
@@ -275,8 +304,8 @@ pub fn database(given: &Given<'_>, done: &[Check]) -> Check {
                 said.join("; ")
             ),
             format!(
-                "run hive db check for all of them, and restore a backup of {}",
-                file.display()
+                "run hive db check for all of them, and then {}",
+                restore(&file)
             ),
         );
     }

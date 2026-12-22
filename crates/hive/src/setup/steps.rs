@@ -389,6 +389,7 @@ fn plan_setup(options: &Options, found: &Found) -> Plan {
     env!("CARGO_PKG_VERSION").clone_into(&mut record.hive);
     record.prefix.clone_from(&layout.prefix);
     record.program.clone_from(&program);
+    record.harness_asked = Some(!options.no_harness);
     record.made_home |= !found.home_exists;
     for folder in &found.missing {
         if !record.made.contains(folder) {
@@ -636,11 +637,37 @@ fn differences(options: &Options, record: &Record) -> Vec<String> {
     said
 }
 
+/// What the person does next after a setup that asked for the harness and set up none of its
+/// profiles, since Claude Code has made none of their folders: `None` where a profile is set up, now
+/// or by an earlier setup of the record, and where setup was not asked for one. `hive doctor` says the same.
+pub fn next_of_the_harness(options: &Options, found: &Found) -> Option<String> {
+    let none = !options.undo
+        && !options.no_harness
+        && !found.profiles.is_empty()
+        && found
+            .record
+            .as_ref()
+            .is_none_or(|record| record.profiles().is_empty())
+        && found
+            .profiles
+            .iter()
+            .all(|(_, state)| *state == Profile::NoFolder);
+    none.then(|| {
+        format!(
+            "Hive sees no session of Claude Code yet: {}",
+            harness::first(&options.profiles)
+        )
+    })
+}
+
 /// Adds a profile to the record, where it is not there.
-fn add_profile(record: &mut Record, profile: &Path) {
+pub(super) fn add_profile(record: &mut Record, profile: &Path) {
     match &mut record.harness {
         HarnessDone::Claude { profiles } => {
-            if !profiles.iter().any(|named| named == profile) {
+            if !profiles
+                .iter()
+                .any(|named| harness::same_profile(named, profile))
+            {
                 profiles.push(profile.to_path_buf());
             }
         }
@@ -653,9 +680,9 @@ fn add_profile(record: &mut Record, profile: &Path) {
 }
 
 /// Takes a profile out of the record.
-fn remove_profile(record: &mut Record, profile: &Path) {
+pub(super) fn remove_profile(record: &mut Record, profile: &Path) {
     if let HarnessDone::Claude { profiles } = &mut record.harness {
-        profiles.retain(|named| named != profile);
+        profiles.retain(|named| !harness::same_profile(named, profile));
         if profiles.is_empty() {
             record.harness = HarnessDone::NotAsked;
         }

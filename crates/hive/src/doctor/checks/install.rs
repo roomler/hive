@@ -102,10 +102,12 @@ pub fn binary(given: &Given<'_>, done: &[Check]) -> Check {
             "run the installed program",
         ),
     }
+    // The step of the path comes before the one of the daemon, so a record that names neither is of
+    // a setup that stopped before it, and not of `--no-path`.
     let path_left_alone = given
         .record
         .as_ref()
-        .is_some_and(|record| record.path == PathDone::NotAsked);
+        .is_some_and(|record| record.path == PathDone::NotAsked && record.logon.is_some());
     match on_path(machine, PROGRAM) {
         Some(first) if is_the(&first, &program) => {
             findings.pass("it is the first hive on the path");
@@ -125,7 +127,10 @@ pub fn binary(given: &Given<'_>, done: &[Check]) -> Check {
         }
         None => findings.warn(
             "no hive is on the path: the hooks name the program by its full path, and a person who types hive does not find it",
-            "open a new terminal, which reads the path again, or run hive setup without --no-path",
+            format!(
+                "open a new terminal, which reads the path again; where hive is not found there, run hive setup without --no-path, or put {} on the path by hand",
+                program.parent().unwrap_or(&program).display()
+            ),
         ),
     }
     let left = leftovers(&program);
@@ -180,7 +185,10 @@ fn zone(program: &Path) -> Check {
         Err(error) => Check::warn(
             Id::Marks,
             format!("the mark of a download on the installed program cannot be read: {error}"),
-            "run hive doctor again from a folder on a local disk",
+            format!(
+                "look for it with Get-Item -Path '{}' -Stream * in PowerShell",
+                program.display()
+            ),
         ),
     }
 }
@@ -271,8 +279,8 @@ pub fn logon(given: &Given<'_>, done: &[Check]) -> Check {
                 "install it again with hive daemon install",
             ),
             Some(LogonDone::Started) => findings.warn(
-                "the daemon has no start at logon: setup was asked for none, so it is started by hand",
-                "start it at each logon with hive daemon install",
+                "the daemon has no start at logon: setup started it once, with --no-logon or in a session that reaches no start at logon, so it is started by hand after each logon",
+                "start it at each logon with hive daemon install, in a terminal of the desktop where this one does not reach the start at logon",
             ),
             None => findings.warn(
                 "the daemon has no start at logon",

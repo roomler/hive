@@ -28,6 +28,7 @@ pub(crate) fn record(program: &Path) -> Record {
         path: PathDone::NotAsked,
         logon: Some(LogonDone::Started),
         harness: HarnessDone::NotAsked,
+        harness_asked: Some(false),
     }
 }
 
@@ -84,7 +85,9 @@ impl Fake {
             machine: self,
             home: home.to_owned(),
             record: None,
+            record_unread: None,
             profiles: Vec::new(),
+            beside: Vec::new(),
             hive: "0.1.0",
             built_at: None,
         }

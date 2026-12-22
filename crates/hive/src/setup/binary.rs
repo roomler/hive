@@ -11,7 +11,7 @@
 //! Where a program is in place already:
 //!
 //! - it is the running program itself (setup run again from the installed binary): nothing is
-//!   written;
+//!   written, and what an earlier setup left beside it is removed where nothing holds it;
 //! - on macOS and Linux the new file is moved onto it, which a program that runs it lets happen:
 //!   that program keeps the old file, which goes when it ends;
 //! - on Windows it is moved aside to `<bin>/<name>.old` first, which Windows allows while a hook
@@ -72,6 +72,11 @@ pub fn beside(target: &Path, ending: &str) -> PathBuf {
 /// done between two tries of a removal.
 pub fn place(source: &Path, target: &Path, pause: &dyn Fn(Duration)) -> io::Result<Placed> {
     if target.exists() && same_file(source, target) {
+        // `hive doctor` sends the person here for them. One that is still held stays, and the
+        // doctor names it again.
+        for left in leftovers(target) {
+            let _ = remove_if_there(&left);
+        }
         return Ok(Placed::Same);
     }
     let folder = target.parent().ok_or_else(|| {
@@ -110,6 +115,7 @@ pub fn place(source: &Path, target: &Path, pause: &dyn Fn(Duration)) -> io::Resu
         Ok(Placed::Replaced { left })
     } else {
         fs::rename(&new, target)?;
+        let _ = remove_if_there(&beside(target, OLD));
         Ok(Placed::Replaced { left: None })
     }
 }

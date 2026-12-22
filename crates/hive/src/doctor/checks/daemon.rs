@@ -26,7 +26,8 @@
 //!   endpoint protection that scans each start can cause, is a `fail` that names the time and the
 //!   folder to exclude. The child is the shim itself, so it posts the probe as a hook would, and
 //!   where the daemon does not answer it within the shim's wait it keeps it as a hook would: the
-//!   daemon drains it and skips it. `skip` where `daemon` failed, and where `database` failed:
+//!   daemon drains it and skips it. `skip` where the installed program is not there, since no hook
+//!   can start then, where `daemon` failed, and where `database` failed:
 //!   the daemon takes each hook into its store, so a database that fails fails each hook too.
 
 use std::ffi::OsString;
@@ -296,7 +297,14 @@ pub fn roundtrip(given: &Given<'_>, done: &[Check]) -> Check {
     }
     match given.program() {
         Ok(program) if program.is_file() => hook(given, &program, &mut findings),
-        _ => findings.pass("no hook is started, since the installed program is not there"),
+        _ if findings.failed() => {}
+        // The hooks of a profile name that program, so each of them fails: no `pass` here.
+        _ => {
+            return Check::skip(
+                Id::Roundtrip,
+                "needs the installed program, which is not there: the daemon answers a hook, and none can start",
+            );
+        }
     }
     findings.check()
 }
