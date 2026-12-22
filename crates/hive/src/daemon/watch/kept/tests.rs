@@ -2,8 +2,6 @@
 //! the tests tell of, and a daemon that starts, stops and ends in the middle of a write over the
 //! system's own processes.
 
-use std::process::{Child, Command, Stdio};
-
 use hive_core::clock::{SeededEntropy, SimulatedClock};
 use hive_core::time::Duration;
 use hive_testkit::runner::home::Home;
@@ -11,11 +9,12 @@ use hive_testkit::runner::home::Home;
 use super::super::tests::{Told, draw_session, ends, hook, hub, minute, post, record, tick, ticks};
 use super::*;
 use crate::daemon::diagnostics::Queue;
+use crate::daemon::harness::testing::Claude;
 use crate::daemon::holder::{self, Holder, Holders, Whose, climbed};
 use crate::daemon::hub::Request;
 use crate::daemon::hub::testing::Hubbed;
 use crate::daemon::listen::{self, Config, Started};
-use crate::daemon::watch::HARNESS_PROCESS;
+use crate::daemon::watch::{HARNESS_PROCESS, Looked};
 
 /// The boot of the system of a test that tells what runs.
 const BOOT: Uuid = Uuid::from_u128(0x5a);
@@ -59,10 +58,19 @@ fn under(id: u32, made: u64) -> Held {
     Held::Under(Process { id, made })
 }
 
-/// What the watch holds, without its sessions.
+/// What the watch follows, in the order of the sessions: [`Watched::harnesses`] without the
+/// processes that it keeps beside.
+fn followed(watched: &Watched) -> Vec<(SessionId, Held)> {
+    let sessions = watched.sessions.iter();
+    sessions
+        .map(|(session, hold)| (*session, hold.held))
+        .collect()
+}
+
+/// [`followed`], without its sessions.
 fn held(watched: &Watched) -> Vec<Held> {
-    let harnesses = watched.harnesses();
-    harnesses.into_iter().map(|(_, held)| held).collect()
+    let followed = followed(watched);
+    followed.into_iter().map(|(_, held)| held).collect()
 }
 
 /// The file of `home`.
@@ -190,6 +198,26 @@ fn a_process_of_which_the_system_does_not_tell_is_held_and_never_ends_its_sessio
     assert_eq!(ends(&hubbed), ["lost"], "a harness that ran since");
 }
 
+/// The start asks of each process that still runs whether the system shows its environment, so a
+/// session with more rights than the daemon is told as one before the first tick and the first hook.
+/// No later look asks again.
+#[test]
+fn a_start_tells_the_sessions_with_more_rights_than_the_daemon() {
+    let (home, told) = (home(), Arc::new(Told::default()));
+    let [one, two] = [1, 2].map(draw_session);
+    write_kept(&home, &[(one, 41, 7), (two, 42, 7)]);
+    told.runs(41, 7);
+    told.runs(42, 7);
+    told.shows(42, Shown::Closed);
+    let clock = SimulatedClock::new(minute(0));
+    let (mut watched, _lines) = start_on(&home, Arc::clone(&told) as _, Some(BOOT), &clock);
+    assert_eq!(watched.closed(), Some((two, 42)));
+    assert_eq!(told.asked_shown(), [41, 42]);
+    assert_eq!(watched.look(|_| false), Looked::default());
+    assert_eq!(told.asked_shown(), Vec::<u32>::new());
+    assert_eq!(watched.closed(), Some((two, 42)));
+}
+
 /// Processes of a test that ended, of which the system tells at each question that `fails` does not
 /// name.
 struct Flaky {
@@ -206,6 +234,14 @@ impl Processes for Flaky {
         } else {
             Seen::Gone
         }
+    }
+
+    fn role(&self, _: Process) -> Role {
+        Role::Harness
+    }
+
+    fn shown(&self, _: Process) -> Shown {
+        Shown::Open
     }
 }
 
@@ -425,7 +461,7 @@ fn a_session_held_by_a_record_is_let_go_by_it_after_a_restart() {
     assert_eq!(again.len(), 2);
     again.moved_on(&record(52, 7, "other", minute(1)), None);
     again.moved_on(&record(53, 7, "other", minute(1)), None);
-    assert_eq!(again.harnesses(), [(by_hook, under(53, 7))]);
+    assert_eq!(followed(&again), [(by_hook, under(53, 7))]);
     again.look(|_| false);
     assert_eq!(kept(&home).held.len(), 1, "it leaves the file on the tick");
 }
@@ -499,6 +535,14 @@ impl Processes for Slow {
         self.clock
             .advance(Duration::from_millis(400).expect("a duration"));
         self.told.process(id)
+    }
+
+    fn role(&self, process: Process) -> Role {
+        self.told.role(process)
+    }
+
+    fn shown(&self, process: Process) -> Shown {
+        self.told.shown(process)
     }
 }
 
@@ -596,6 +640,7 @@ fn a_session_is_held_by_the_file_alone_until_its_harness_is_named() {
         let mut watched = start(&home, &told);
         watched.look(|_| false);
         assert!(watched.by_the_file_alone(session), "a tick names nothing");
+        assert!(!watched.knows(session), "the file lets nothing through");
         watched
     };
     let mut hook = begun();
@@ -616,6 +661,7 @@ fn a_session_is_held_by_the_file_alone_until_its_harness_is_named() {
             !watched.by_the_file_alone(session),
             "the case {n}: Watched::hold in crates/hive/src/daemon/watch.rs"
         );
+        assert!(watched.knows(session), "the case {n}");
     }
     assert!(!hook.by_the_file_alone(new), "a session that a hook named");
     assert!(!other.by_the_file_alone(new), "one that it does not hold");
@@ -628,17 +674,60 @@ fn a_session_is_held_by_the_file_alone_until_its_harness_is_named() {
     }
 }
 
+/// What comes from a process that the file named is a session's for as long as the process runs,
+/// whatever a later hook names, and also where the file was read only after that hook. The ticks
+/// drop it once it is gone, and the start keeps none that is.
+#[test]
+fn a_process_that_the_file_named_counts_until_it_is_gone() {
+    let (home, told) = (home(), Arc::new(Told::default()));
+    let session = draw_session(1);
+    told.runs(41, 7);
+    told.runs(42, 7);
+    write_kept(&home, &[(session, 41, 7)]);
+    let both = [(session, under(42, 7)), (session, under(41, 7))];
+
+    let mut watched = start(&home, &told);
+    watched.watch(&[session], 42, minute(1));
+    assert_eq!(watched.harnesses(), both, "Watched::take_up");
+    watched.look(|_| false);
+    assert_eq!(watched.harnesses(), both, "a tick while both run");
+
+    // The hook came before the file could be read.
+    write_kept(&home, &[(session, 41, 7)]);
+    let (said, _lines) = Diagnostics::new();
+    let mut late = Watched::new(told.clone());
+    late.watch(&[session], 42, minute(1));
+    late.keeping = Some(Keeping {
+        path: file(&home),
+        boot: Some(BOOT),
+        said,
+        started: minute(0),
+        read: Reading::Refused,
+        behind: false,
+        failed: false,
+    });
+    late.look(|_| false);
+    assert_eq!(late.harnesses(), both, "a file that a tick reads");
+
+    told.ended(41);
+    watched.look(|_| false);
+    assert_eq!(watched.harnesses(), both[..1]);
+    write_kept(&home, &[(session, 41, 7)]);
+    assert!(start(&home, &told).harnesses().is_empty(), "the start");
+}
+
 /// A file that names for a session another process that runs than its own, as another process of
 /// the user may write one, makes the watch hold the session while its real harness counts as no
 /// session's: only the word that the file alone says so tells that from a session whose process is
-/// known. A record that the harness wrote before the start changes nothing of it, and the next hook
-/// of the session takes it back.
+/// known. A record that the harness wrote before the start does not move the watch, though what
+/// comes from the harness is the session's from then on, and the next hook of the session takes it
+/// back.
 #[test]
 fn a_file_that_names_another_process_for_a_session_is_its_only_word() {
     let home = home();
     let session = draw_session(1);
-    let [harness, another] = [child(), child()];
-    let made = |child: &Child| keeper::start_of(child.id()).expect("the child runs");
+    let [harness, another] = [Claude::start(), Claude::start()];
+    let made = |of: &Claude| keeper::start_of(of.id()).expect("the harness runs");
     let forged = KeptWatch {
         version: VERSION,
         boot: keeper::boot(),
@@ -661,19 +750,24 @@ fn a_file_that_names_another_process_for_a_session_is_its_only_word() {
         let mut tree = holder::OfTheSystem::default();
         climbed(&holders, &watched.harnesses(), &mut tree)
     };
+    assert_eq!(whose(&watched), Whose::NoSession);
+    assert!(!watched.knows(session));
     let own = record(harness.id(), made(&harness), "one", minute(-1));
     watched.watch_record(session, &own, minute(-1));
     assert!(watched.holds(session));
-    assert_eq!(whose(&watched), Whose::NoSession);
+    assert_eq!(
+        whose(&watched),
+        Whose::Session(session, harness.id()),
+        "the record names it"
+    );
     assert!(
         watched.by_the_file_alone(session),
         "so it is taken as unknown"
     );
     watched.watch(&[session], harness.id(), minute(0));
-    assert_eq!(whose(&watched), Whose::Session(session));
+    assert_eq!(whose(&watched), Whose::Session(session, harness.id()));
     assert!(!watched.by_the_file_alone(session));
-    ended(harness);
-    ended(another);
+    assert_eq!(watched.harnesses().len(), 2, "both count while they run");
 }
 
 /// A hook that names a process of which the system has not told since the start shows that the
@@ -811,7 +905,7 @@ fn a_file_that_cannot_be_read_yet_is_read_by_a_tick_and_never_lost() {
     let all = [(waits, 41), (moved, 45), (new, 44)];
     let mut all = all.map(|(session, id)| (session, under(id, 7)));
     all.sort_unstable_by_key(|&(session, _)| session);
-    assert_eq!(watched.harnesses(), all, "the tick read it");
+    assert_eq!(followed(&watched), all, "the tick read it");
     assert_eq!(start(&home, &told).harnesses(), all, "and kept them all");
     assert!(watched.by_the_file_alone(waits));
     assert!(!watched.by_the_file_alone(moved));
@@ -903,9 +997,9 @@ fn posted(started: &Started, input: &str, id: Option<u32>) -> u16 {
 /// The harnesses that the daemon `started` holds.
 fn harnesses(started: &Started) -> Vec<(SessionId, Held)> {
     let hub = started.hub.lock().unwrap_or_else(PoisonError::into_inner);
-    let harnesses = hub.watched().harnesses();
+    let followed = followed(&hub.watched());
     drop(hub);
-    harnesses
+    followed
 }
 
 /// The kinds of the events in the log of the daemon `started` that say that a session started or
@@ -931,20 +1025,47 @@ fn spans(started: &Started) -> Vec<String> {
         .collect()
 }
 
-/// A child of the test that runs until its input ends.
-fn child() -> Child {
-    Command::new("sort")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("the system's sort starts")
-}
+/// An entry that names a process that can be no harness, as an earlier build of Hive wrote one at
+/// the word of a hook, is let go of at the start and leaves the file at the next tick. It counts for
+/// no session then, also where a hook named the harness before the file could be read. One whose
+/// program the system does not say stays, as one of which it has not told, until it does.
+#[test]
+fn an_entry_that_names_no_harness_leaves_the_file_at_the_start() {
+    let (home, told) = (home(), Arc::new(Told::default()));
+    let [one, two, three] = [1, 2, 3].map(draw_session);
+    write_kept(&home, &[(one, 41, 7), (two, 77, 3), (three, 78, 4)]);
+    for id_and_made in [(41, 7), (77, 3), (78, 4)] {
+        told.runs(id_and_made.0, id_and_made.1);
+    }
+    told.plays(77, Role::Other);
+    told.plays(78, Role::Untold);
+    let clock = SimulatedClock::new(minute(0));
+    let (mut watched, lines) = start_on(&home, Arc::clone(&told) as _, Some(BOOT), &clock);
+    assert_eq!(
+        watched.harnesses(),
+        [(one, under(41, 7)), (three, under(78, 4))]
+    );
+    let words = lines.taken();
+    assert!(words.contains("the process 77 was named"), "{words}");
+    assert_eq!(words.lines().count(), 1, "{words}");
+    told.plays(78, Role::Other);
+    assert_eq!(watched.look(|_| false), Looked::default());
+    assert_eq!(watched.harnesses(), [(one, under(41, 7))]);
+    let left: Vec<SessionId> = kept(&home).held.iter().map(|held| held.session).collect();
+    assert_eq!(left, [one]);
 
-/// Ends a [`child`].
-fn ended(mut child: Child) {
-    drop(child.stdin.take());
-    child.wait().expect("the child ends");
+    // The file could not be read at the start, and a hook named the harness since.
+    let (mut late, _lines) = start_on(&home, Arc::clone(&told) as _, Some(BOOT), &clock);
+    late.watch(&[two], 41, minute(1));
+    late.named.insert((two, 77, 3), Shown::Unsaid);
+    assert_eq!(late.look(|_| false), Looked::default());
+    let of_two = |watched: &Watched| -> Vec<Held> {
+        let all = watched.harnesses().into_iter();
+        all.filter(|(of, _)| *of == two)
+            .map(|(_, held)| held)
+            .collect()
+    };
+    assert_eq!(of_two(&late), [under(41, 7)]);
 }
 
 /// A daemon that stops and starts again over the system's own processes: a process below the
@@ -955,16 +1076,15 @@ fn ended(mut child: Child) {
 fn after_a_restart_of_the_daemon_a_child_of_the_harness_is_still_the_sessions() {
     let home = home();
     let started = daemon(&home);
-    let harness = std::process::id();
+    let (harness, below) = Claude::with_a_child();
     let start = hook("SessionStart", "waits");
-    assert_eq!(posted(&started, &start, Some(harness)), 200);
+    assert_eq!(posted(&started, &start, Some(harness.id())), 200);
     let before = harnesses(&started);
     listen::stop(started).expect("the daemon stops");
 
-    let below = child();
     let whose = |started: &Started| {
         let holders = Holders::Held(vec![Holder {
-            id: below.id(),
+            id: below,
             end_made: None,
         }]);
         let mut tree = holder::OfTheSystem::default();
@@ -972,10 +1092,10 @@ fn after_a_restart_of_the_daemon_a_child_of_the_harness_is_still_the_sessions() 
     };
     let started = daemon(&home);
     assert_eq!(harnesses(&started), before, "held before any hook");
-    assert_eq!(whose(&started), Whose::Session(before[0].0));
+    assert_eq!(whose(&started), Whose::Session(before[0].0, harness.id()));
     listen::stop(started).expect("the daemon stops");
 
-    // The harness ended, and the system gave its id to the process of the test.
+    // The harness ended, and the system gave its id to another one.
     let mut earlier = kept(&home);
     earlier.held[0].made -= 1;
     write(&file(&home), &earlier).expect("the file is written");
@@ -983,7 +1103,6 @@ fn after_a_restart_of_the_daemon_a_child_of_the_harness_is_still_the_sessions() 
     assert_eq!(harnesses(&started), [], "a later process under its id");
     assert_eq!(whose(&started), Whose::NoSession);
     listen::stop(started).expect("the daemon stops");
-    ended(below);
 }
 
 /// Has the daemon of `home` end at `step` of its next write of the file.
@@ -1005,13 +1124,14 @@ fn a_daemon_that_ends_in_a_write_leaves_the_session_live_and_held_right_or_not_a
     for step in [Step::Beside, Step::Moved] {
         let home = home();
         let started = daemon(&home);
-        let earlier = child();
+        let earlier = Claude::start();
         let start = hook("SessionStart", "one");
         assert_eq!(posted(&started, &start, Some(earlier.id())), 200);
         let session = harnesses(&started)[0].0;
-        ended(earlier);
+        drop(earlier);
 
-        let harness = std::process::id();
+        let claude = Claude::start();
+        let harness = claude.id();
         let on = hook("PreToolUse", "one");
         // The keeper undoes the job that ended, and the hook is not taken.
         ends_at(&home, step);
@@ -1019,7 +1139,7 @@ fn a_daemon_that_ends_in_a_write_leaves_the_session_live_and_held_right_or_not_a
         listen::stop(started).expect("the daemon stops");
 
         let started = daemon(&home);
-        let now = keeper::start_of(harness).expect("the process of the test runs");
+        let now = keeper::start_of(harness).expect("the harness runs");
         let holds = [(session, under(harness, now))];
         let after = harnesses(&started);
         match step {
@@ -1045,7 +1165,8 @@ fn a_session_that_the_store_never_kept_is_let_go_on_the_first_tick() {
     let started = daemon(&home);
     ends_at(&home, Step::Moved);
     let start = hook("SessionStart", "one");
-    assert_eq!(posted(&started, &start, Some(std::process::id())), 500);
+    let harness = Claude::start();
+    assert_eq!(posted(&started, &start, Some(harness.id())), 500);
     listen::stop(started).expect("the daemon stops");
 
     let started = daemon(&home);

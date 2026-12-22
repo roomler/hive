@@ -3260,6 +3260,74 @@ where
     }
 }
 
+/// The path below which the commands of the inbox lie.
+const ITEMS: &str = "/v1/inbox/";
+
+/// The paths of the two steps on the way to the credential of a page.
+const PAGES: [&str; 2] = ["/v1/codes", "/v1/open"];
+
+/// The refusal of a command of the inbox, or of a step on the way to a page, that does not come from
+/// the person (`inbox/sender.rs`), or `None` for one that does and for any other request, given its
+/// body `body`. A connection whose ends the listener does not know is one that the system does not
+/// tell of, and so is one whose question panicked.
+async fn not_the_persons<S>(
+    hub: &Arc<Mutex<Hub<S>>>,
+    owned: &Arc<Owned>,
+    body: &[u8],
+    accepted: Option<Accepted>,
+) -> Option<Answer>
+where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync,
+{
+    let path = owned.path.as_str();
+    if owned.method != "POST" || !(path.starts_with(ITEMS) || PAGES.contains(&path)) {
+        return None;
+    }
+    let (asking, given) = (Arc::clone(owned), body.to_vec());
+    let asked = on_the_hub(hub, move |hub| {
+        hub.asks_whose(
+            &Asked {
+                method: &asking.method,
+                path: &asking.path,
+                headers: &asking.headers(),
+            },
+            &given,
+        )
+    });
+    let harnesses = match asked.await {
+        Some(harnesses) => harnesses?,
+        None => return Some(server::refuse(ErrorCode::Internal)),
+    };
+    let whose = match accepted {
+        Some(accepted) => asked_of_the_system(move || holder::whose(&accepted, harnesses)).await,
+        None => holder::Whose::Untold(holder::Untold::Unanswered),
+    };
+    let judging = Arc::clone(owned);
+    on_the_hub(hub, move |hub| {
+        hub.not_the_persons(
+            &Asked {
+                method: &judging.method,
+                path: &judging.path,
+                headers: &judging.headers(),
+            },
+            whose,
+        )
+    })
+    .await
+    .unwrap_or_else(|| Some(server::refuse(ErrorCode::Internal)))
+}
+
+/// What `asks` says of whose a connection is, asked off the workers of the runtime: unanswered where
+/// it panicked, so that a question that failed lets nobody through as the person.
+async fn asked_of_the_system(
+    asks: impl FnOnce() -> holder::Whose + Send + 'static,
+) -> holder::Whose {
+    tokio::task::spawn_blocking(asks)
+        .await
+        .unwrap_or(holder::Whose::Untold(holder::Untold::Unanswered))
+}
+
 /// The answer to one request ([`unproven`]), with the proof of its nonce under `proof` where the
 /// request had one well-formed nonce (`hive_api::contract::proof`). Every answer of the handler
 /// passes here, whatever it is: the refusal of the door, a whole answer, a file of the web UI, a
@@ -3333,6 +3401,7 @@ where
         .extensions()
         .get::<ConnectInfo<Pace>>()
         .map_or_else(Pace::default, |ConnectInfo(pace)| pace.clone());
+    let accepted = connection(&request);
     let (head, body) = request.into_parts();
     let owned = Arc::new(Owned {
         method: head.method.as_str().to_owned(),
@@ -3423,6 +3492,12 @@ where
         let _ = tokio::runtime::Handle::current()
             .spawn(read_after(Arc::clone(hub), Arc::clone(before)))
             .await;
+    }
+    // An answer to an item of the inbox is the person's, and so is a page, and never that of the
+    // processes of a session, which the system is asked of outside the lock of the hub
+    // (`inbox/sender.rs`).
+    if let Some(refused) = not_the_persons(hub, &owned, &body, accepted).await {
+        return response(refused, closes);
     }
     // A hook that ends a turn or a session, or takes one up again, comes after the hooks of the
     // spool of its session from before it, which the drain hands to the hub ahead of it within the
@@ -4246,6 +4321,7 @@ mod tests {
     use hive_core::clock::{SeededEntropy, SimulatedClock};
     use hive_core::id::{NodeId, PersonId, ProjectId, RANDOM_BYTES, RunId, SessionId};
     use hive_core::name::RunName;
+    use hive_core::needs::NeedsYouId;
     use hive_core::time::Timestamp;
     use hive_rules::contract::{Answer as RuleAnswer, Point};
     use hive_store::contract::{
@@ -10301,6 +10377,239 @@ mod tests {
         });
     }
 
+    /// A question of the system that panics is one that the system did not answer, and what it was
+    /// asked for is then refused as from a sender that nobody names (`inbox/sender.rs`).
+    #[test]
+    fn a_question_of_the_system_that_panics_is_unanswered() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime of the test");
+        let told = runtime.block_on(async {
+            (
+                asked_of_the_system(|| holder::Whose::NoSession).await,
+                asked_of_the_system(|| panic!("the question of the test")).await,
+            )
+        });
+        let unanswered = holder::Whose::Untold(holder::Untold::Unanswered);
+        assert_eq!(told, (holder::Whose::NoSession, unanswered));
+    }
+
+    /// A command of the inbox with the token of `api.json` is refused where it comes from the
+    /// processes of a session, on whatever item, where the system names no process that sent it, and
+    /// where the watch knows no process of the live session that asked (`inbox/sender.rs`). A command
+    /// with the credential of a page of the person, and a read, are not asked about. So a session
+    /// may not make itself a page either: the making of a one-time code and its use are refused to
+    /// its processes and to nobody else, a code whose use was refused still opens the person's page,
+    /// and nothing is asked of a code that does not wait to be used. Nothing of this stands while
+    /// steering is off.
+    #[test]
+    fn a_command_of_the_inbox_and_a_page_are_refused_to_the_processes_of_a_session() {
+        /// The answer to a request of the inbox that passes: no daemon serves the inbox yet.
+        const PASSED: u16 = 501;
+
+        let mine = std::process::id().to_string();
+        // The process that the hooks of the session name, whether the system says that it is gone,
+        // whether the session ended, whether the listener knows the ends of the connection, and what
+        // the refusal says. The hubs are made ahead of the runtime, as the hub blocks where it
+        // writes.
+        let cases = [
+            (
+                Some(mine.as_str()),
+                false,
+                false,
+                true,
+                Some("a process of a session"),
+            ),
+            (
+                Some("41"),
+                true,
+                false,
+                false,
+                Some("names no process that sent"),
+            ),
+            (
+                None,
+                false,
+                false,
+                true,
+                Some("does not know which process"),
+            ),
+            // The session that asked is no more, so no process of it can answer.
+            (None, false, true, true, None),
+            // The end of a session that still runs takes nothing away.
+            (
+                Some(mine.as_str()),
+                false,
+                true,
+                true,
+                Some("a process of a session"),
+            ),
+            // The last process that its hooks named did not run, so no process of it is known, as of
+            // a session on another system of this machine, whose ids name nothing here.
+            (
+                Some("41"),
+                true,
+                false,
+                true,
+                Some("does not know which process"),
+            ),
+            // The session runs as another process, and this one is no part of it.
+            (Some("41"), false, false, true, None),
+        ]
+        .map(|(process, gone, ended, known, says)| {
+            let (hubbed, item) =
+                crate::daemon::hub::inboxed::asked_on_a_socket(process, gone, ended);
+            let case = format!("{process:?}, gone {gone}, ended {ended}, known {known}");
+            (case, hubbed, item, known, says)
+        });
+        let off = crate::daemon::hub::inboxed::off_on_a_socket(&mine);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime of the test");
+        runtime.block_on(async {
+            let mut listening = Listening {
+                listener: Some(
+                    tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                        .await
+                        .expect("a port that the system gives"),
+                ),
+                next: None,
+                bounds: Bounds::DAEMON,
+                connections: Arc::default(),
+            };
+            let address = listening.local_addr().expect("the address of the listener");
+            let ((taken, _), client) =
+                tokio::join!(listening.accept(), tokio::net::TcpStream::connect(address));
+            let client = client.expect("a connection of the test");
+            let until = Timestamp::from_unix_millis(1_893_484_860_000).expect("a time");
+            let commands = [
+                ("/defer", serde_json::json!({ "until": until })),
+                ("/answer", serde_json::json!({ "choice": 0 })),
+            ];
+            for (case, hubbed, item, known, says) in cases {
+                let (token, page) = (hubbed.token.clone(), hubbed.page.clone());
+                let hub = Arc::new(Mutex::new(hubbed.hub));
+                let mut sent = 0_u8;
+                let mut ask = |method: &str, path: &str, bearer: &str, body: Vec<u8>, known| {
+                    sent += 1;
+                    let mut request = axum::http::Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header("Host", format!("127.0.0.1:{PORT}"))
+                        .header(
+                            "Hive-Command",
+                            format!("019af463-8f9b-7000-8000-0000000000{sent:02x}"),
+                        )
+                        .body(Body::from(body))
+                        .expect("a request");
+                    // A page hands its code in with no credential.
+                    if !bearer.is_empty() {
+                        let bearer = bearer.parse().expect("a header");
+                        request.headers_mut().insert("Authorization", bearer);
+                    }
+                    if known {
+                        let ends = ConnectInfo(taken.pace.clone());
+                        request.extensions_mut().insert(ends);
+                    }
+                    let hub = Arc::clone(&hub);
+                    async move {
+                        let proof = ProofKey::from_bytes([3; 32]);
+                        let served = answer(&hub, &proof, &Stop::default(), &None, request).await;
+                        let status = served.status().as_u16();
+                        let body = axum::body::to_bytes(served.into_body(), usize::MAX)
+                            .await
+                            .expect("the body of the answer");
+                        (status, String::from_utf8_lossy(&body).into_owned())
+                    }
+                };
+                let (status, listed) = ask("GET", "/v1/inbox", &token, Vec::new(), known).await;
+                assert_eq!(status, PASSED, "a read, {case}: {listed}");
+                for (command, body) in &commands {
+                    let path = format!("/v1/inbox/{item}{command}");
+                    let body = body.to_string().into_bytes();
+                    let (status, words) = ask("POST", &path, &token, body.clone(), known).await;
+                    let Some(says) = says else {
+                        assert_eq!(status, PASSED, "{command}, {case}: {words}");
+                        continue;
+                    };
+                    assert_eq!(status, 422, "{command}, {case}: {words}");
+                    assert!(words.contains(says), "{command}, {case}: {words}");
+                    let (status, words) = ask("POST", &path, &page, body, known).await;
+                    assert_eq!(status, PASSED, "{command} of the page, {case}: {words}");
+                }
+                // Whose it is comes before what it is about: a session is refused on an item that
+                // no view holds as well.
+                let no_item = format!(
+                    "/v1/inbox/{}/answer",
+                    NeedsYouId::new(until, [7; RANDOM_BYTES])
+                );
+                let body = commands[1].1.to_string().into_bytes();
+                let (status, words) = ask("POST", &no_item, &token, body, known).await;
+                let of_a_session = says.is_some_and(|says| says.contains("a process of a session"));
+                let nobodys = says.is_some_and(|says| says.contains("names no process"));
+                let refused = if of_a_session || nobodys { 422 } else { PASSED };
+                assert_eq!(status, refused, "no item, {case}: {words}");
+                // The way to a page is refused to a process of a session, and to nobody else.
+                let code = |words: &str| -> Vec<u8> {
+                    let made: serde_json::Value = serde_json::from_str(words).expect("a code");
+                    serde_json::json!({ "code": made["code"] })
+                        .to_string()
+                        .into_bytes()
+                };
+                let (status, words) = ask("POST", "/v1/codes", &token, Vec::new(), known).await;
+                if of_a_session {
+                    assert_eq!(status, 403, "a code, {case}: {words}");
+                    assert!(
+                        words.contains("Run hive open in a terminal"),
+                        "{case}: {words}"
+                    );
+                } else {
+                    assert_eq!(status, 201, "a code, {case}: {words}");
+                }
+                let (status, words) = ask("POST", "/v1/codes", &token, Vec::new(), false).await;
+                assert_eq!(
+                    status, 201,
+                    "a code of one that nobody names, {case}: {words}"
+                );
+                let code = code(&words);
+                if of_a_session {
+                    let (status, words) = ask("POST", "/v1/open", "", code.clone(), known).await;
+                    assert_eq!(status, 403, "the use of a code, {case}: {words}");
+                    assert!(
+                        words.contains("Run hive open in a terminal"),
+                        "{case}: {words}"
+                    );
+                }
+                let (status, words) = ask("POST", "/v1/open", "", code.clone(), false).await;
+                assert_eq!(
+                    status, 200,
+                    "a code whose use was refused opens, {case}: {words}"
+                );
+                // Nothing is asked of a code that does not wait to be used, by whoever hands it in.
+                let (status, words) = ask("POST", "/v1/open", "", code, known).await;
+                assert_eq!(status, 401, "a used code, {case}: {words}");
+            }
+            // While steering is off, nothing is asked of a session.
+            let token = off.token.clone();
+            let hub = Arc::new(Mutex::new(off.hub));
+            let mut request = axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/codes")
+                .header("Host", format!("127.0.0.1:{PORT}"))
+                .header("Authorization", token)
+                .body(Body::empty())
+                .expect("a request");
+            let ends = ConnectInfo(taken.pace.clone());
+            request.extensions_mut().insert(ends);
+            let proof = ProofKey::from_bytes([3; 32]);
+            let served = answer(&hub, &proof, &Stop::default(), &None, request).await;
+            assert_eq!(served.status().as_u16(), 201, "steering is off");
+            drop(client);
+            drop(taken);
+        });
+    }
+
     /// The connection of a request on a connection that the listener took, as the handler finds
     /// it.
     fn accepted(taken: &Paced) -> Accepted {
@@ -10371,15 +10680,15 @@ mod tests {
                 Timestamp::from_unix_millis(1_893_484_800_000).expect("a time"),
                 [1; RANDOM_BYTES],
             );
-            let mine = [(
+            let mine = vec![(
                 session,
                 crate::daemon::watch::Held::Under(
                     crate::daemon::sources::process(std::process::id()).expect("this process runs"),
                 ),
             )];
             assert_eq!(
-                holder::whose(&accepted, &mine),
-                holder::Whose::Session(session),
+                holder::whose(&accepted, mine.clone()),
+                holder::Whose::Session(session, std::process::id()),
                 "the connection of this process, held as a harness"
             );
             first
@@ -10410,7 +10719,7 @@ mod tests {
                 "the daemon's end of the first stands no more"
             );
             assert_eq!(
-                holder::whose(&accepted, &mine),
+                holder::whose(&accepted, mine),
                 holder::Whose::Untold(holder::Untold::Gone),
                 "the holder of the later connection is not taken for that of the first"
             );

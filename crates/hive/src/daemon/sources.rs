@@ -36,7 +36,33 @@
 //! read of `/proc` with too many files open. A failed question is no answer that the process is
 //! gone. A refusal says that the process of the id is not one of this user's: where the system
 //! answered of a process of the id before, the id names another process now (`watch.rs`).
+//!
+//! # Its program and its environment
+//!
+//! Of a process of this user the daemon also asks which program it runs ([`program`]) and what one
+//! variable of its environment says ([`variable`]), to tell whose a connection is (`harness.rs`,
+//! `holder.rs`). A harness may replace its own file while it runs, so the name of a program is the one
+//! that it was started by. Windows keeps the path of the file as the process started, and holds the
+//! environment in the memory of the process, where its block of parameters points to it. Linux gives
+//! the name of the process and the link to its file, and the environment with which it started
+//! (`/proc/<id>/environ`). macOS gives the file (`proc_pidpath`), and the path by which the process
+//! was started, its arguments and its environment in one block (`KERN_PROCARGS2`), of a program that
+//! it protects without the environment.
+//!
+//! An environment may hold a secret. The daemon reads the whole of it, looks it through for the one
+//! variable, and wipes what it read: nothing else of it is kept, logged or said. One that is longer
+//! than 4 MiB does not read, so that no process makes the daemon read more. Neither does an empty
+//! one: every process is started with an environment, and one that is empty is that of a process
+//! whose program the system still puts in place, or one that the system does not give. A process that
+//! ended since it was named, whose id the system gave to another, is not asked for it: each answer
+//! counts only where the process still runs after it, made at its time.
+//!
+//! A process with more rights than the daemon runs as the person all the same, as a terminal that
+//! the person opened as an administrator, and the daemon has the least rights always. The system
+//! says when it was made and which program it runs, and refuses its environment. [`shown`] says
+//! that of a process: whether the system refuses it, and not whether a read failed.
 
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -211,6 +237,179 @@ pub fn created(id: u32) -> Option<Timestamp> {
     Timestamp::from_unix_millis(system::unix_millis(made)?).ok()
 }
 
+/// The program that a process runs, as the system names it (the module doc, Its program and its
+/// environment).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Program {
+    /// The name that it was started by: on Linux the one that the process goes by, which is that name
+    /// until the process sets another, and elsewhere the name of the file that was started, whatever
+    /// it is called now.
+    pub name: String,
+    /// Its file, where the system says it: on Windows as it was called as the process started, and
+    /// elsewhere as it is called now, with every link followed.
+    pub file: Option<PathBuf>,
+}
+
+/// The program that `process` runs, or `None` where the process runs no more or the system does not
+/// say it.
+pub fn program(process: Process) -> Option<Program> {
+    let program = system::program(process.id)?;
+    runs(process).then_some(program)
+}
+
+/// What the environment of a process says of one variable.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Variable {
+    /// It is set, to this value.
+    Set(String),
+    /// It is not set.
+    Unset,
+    /// The environment does not read: the process runs no more, the system refuses it, or the
+    /// question failed.
+    Unread,
+}
+
+/// What the environment of `process` says of the variable `name`.
+pub fn variable(process: Process, name: &str) -> Variable {
+    match system::environment(process.id, |block| system::value_in(block, name)) {
+        Ok(value) if runs(process) => value.map_or(Variable::Unset, Variable::Set),
+        _ => Variable::Unread,
+    }
+}
+
+/// Whether the system shows this user the environment of a process (the module doc, Its program and
+/// its environment).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Shown {
+    /// It does.
+    Open,
+    /// It refuses it, as that of a process with more rights.
+    Closed,
+    /// It said neither: the read failed for another reason, or the process runs no more.
+    Unsaid,
+}
+
+/// Whether the system shows this user the environment of `process`.
+pub fn shown(process: Process) -> Shown {
+    match system::environment(process.id, |_| ()) {
+        Ok(()) if runs(process) => Shown::Open,
+        Err(NotRead::Refused) if runs(process) => Shown::Closed,
+        _ => Shown::Unsaid,
+    }
+}
+
+/// Why an environment does not read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NotRead {
+    /// The system refuses it to this user.
+    Refused,
+    /// No process of the id runs, the environment is empty or too long, or the question failed.
+    Failed,
+}
+
+/// The most bytes of an environment that is read. One that is longer does not read. macOS bounds what
+/// it gives by itself.
+#[cfg(any(windows, target_os = "linux"))]
+const ENVIRONMENT_MOST: usize = 4 * 1024 * 1024;
+
+/// What `from` gives up to its end, where that is one byte at the least and `most` at the most. The
+/// place is made once at its full length, so no copy of what it held is left behind, and one that is
+/// not given is wiped.
+#[cfg(any(target_os = "linux", test))]
+fn to_the_end(from: &mut impl std::io::Read, most: usize) -> Result<Vec<u8>, NotRead> {
+    let mut block = vec![0_u8; most + 1];
+    let mut length = 0;
+    let read = loop {
+        match block.get_mut(length..) {
+            Some(room) if !room.is_empty() => match from.read(room) {
+                Ok(0) if length > 0 => break Ok(()),
+                Ok(0) => break Err(NotRead::Failed),
+                Ok(more) => length += more,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => break Err(refused_or_failed(&error)),
+            },
+            _ => break Err(NotRead::Failed),
+        }
+    };
+    if let Err(why) = read {
+        wipe(&mut block);
+        return Err(why);
+    }
+    block.truncate(length);
+    Ok(block)
+}
+
+/// Why the error `error` of a read of an environment kept it from this user.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn refused_or_failed(error: &std::io::Error) -> NotRead {
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        NotRead::Refused
+    } else {
+        NotRead::Failed
+    }
+}
+
+/// Whether `process` runs now.
+fn runs(process: Process) -> bool {
+    seen(process.id) == Seen::Runs(process)
+}
+
+/// The value of the variable `name` in a block of an environment as Linux and macOS lay it: each
+/// variable as its name, `=` and its value, ended by a zero.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn in_bytes(block: &[u8], name: &str) -> Option<String> {
+    block.split(|byte| *byte == 0).find_map(|entry| {
+        let value = entry.strip_prefix(name.as_bytes())?.strip_prefix(b"=")?;
+        Some(String::from_utf8_lossy(value).into_owned())
+    })
+}
+
+/// The path by which a process was started and its environment, in the block that macOS gives of it:
+/// the count of the arguments, four bytes, then that path, the zeros that fill it up, the arguments
+/// and the environment, each of these ended by a zero. `None` where the block ends before the
+/// environment.
+#[cfg(any(target_os = "macos", test))]
+fn started_with(block: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (count, rest) = block.split_first_chunk::<4>()?;
+    let count = usize::try_from(i32::from_ne_bytes(*count)).ok()?;
+    let end = rest.iter().position(|byte| *byte == 0)?;
+    let (path, filled) = rest.split_at(end);
+    let first = filled.iter().position(|byte| *byte != 0);
+    let mut rest = filled.get(first.unwrap_or(filled.len())..)?;
+    for _ in 0..count {
+        let end = rest.iter().position(|byte| *byte == 0)?;
+        rest = rest.get(end + 1..)?;
+    }
+    Some((path, rest))
+}
+
+/// The value of the variable `name` in the environment of a process of Windows: each variable as
+/// its name, `=` and its value in words of two bytes, ended by a zero word, and the block by an
+/// empty one. Windows takes names that differ in the case of their letters for one.
+#[cfg(any(windows, test))]
+fn in_words(block: &[u16], name: &str) -> Option<String> {
+    block
+        .split(|word| *word == 0)
+        .take_while(|entry| !entry.is_empty())
+        .find_map(|entry| {
+            // The first word may be a `=` that is part of a name, as those of the drives have it.
+            let at = 1 + entry
+                .iter()
+                .skip(1)
+                .position(|word| *word == u16::from(b'='))?;
+            let (named, value) = entry.split_at(at);
+            let named = String::from_utf16(named).ok()?;
+            (named.eq_ignore_ascii_case(name)).then(|| String::from_utf16_lossy(&value[1..]))
+        })
+}
+
+/// Overwrites `block`, which held an environment.
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
+fn wipe<T: Default + Copy>(block: &mut [T]) {
+    block.fill(T::default());
+    std::hint::black_box(&*block);
+}
+
 /// What a system's own question says of the process of an id: the time at which the system made
 /// it, in the system's own unit, where it runs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -225,19 +424,166 @@ enum Made {
 #[cfg(windows)]
 #[allow(
     unsafe_code,
-    reason = "the calls of Windows that open a process by its id and read its times and its end, which the standard library does not give"
+    reason = "the calls of Windows that open a process by its id and read its times, its end, its program and its environment, which the standard library does not give"
 )]
 mod system {
+    use core::ffi::c_void;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt as _;
     use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+    use std::path::PathBuf;
 
+    use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation};
     use windows_sys::Win32::Foundation::{
-        ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, STILL_ACTIVE,
+        ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, STATUS_SUCCESS,
+        STILL_ACTIVE,
     };
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_NAME_NATIVE,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ, QueryFullProcessImageNameW,
     };
 
-    use super::Made;
+    pub(super) use super::in_words as value_in;
+    use super::{ENVIRONMENT_MOST, Made, NotRead, Program, wipe};
+
+    /// The most words of a path that Windows gives.
+    const PATH_MOST: usize = 32_768;
+
+    // Where a process of 64 bits lays what the read goes by: the block of its parameters in the
+    // block of the process, and in it the place of its environment and the length of that in bytes.
+    // Windows documents none of the three, and has kept them since they were laid; the tests read
+    // the environment of a process by them.
+    const PARAMETERS: usize = 0x20;
+    const ENVIRONMENT: usize = 0x80;
+    const ENVIRONMENT_SIZE: usize = 0x3f0;
+
+    /// Why the call of Windows that failed last on this thread did.
+    fn not_read() -> NotRead {
+        // SAFETY: the call reads the last error of this thread.
+        if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+            NotRead::Refused
+        } else {
+            NotRead::Failed
+        }
+    }
+
+    /// The process `id`, opened with the rights `rights`.
+    fn opened(id: u32, rights: u32) -> Result<OwnedHandle, NotRead> {
+        // SAFETY: the call takes plain values and gives a handle or null.
+        let handle = unsafe { OpenProcess(rights, 0, id) };
+        if handle.is_null() {
+            return Err(not_read());
+        }
+        // SAFETY: the handle is open and nothing else owns it, so it is closed once.
+        Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+    }
+
+    /// The program that the process `id` runs.
+    pub(super) fn program(id: u32) -> Option<Program> {
+        let process = opened(id, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+        let mut path = vec![0_u16; PATH_MOST];
+        let mut length = u32::try_from(path.len()).ok()?;
+        // SAFETY: the handle is open; the path is `length` words long and lives through the call,
+        // which writes no more than that to it, and to `length` the count of the words.
+        let read = unsafe {
+            QueryFullProcessImageNameW(
+                process.as_raw_handle(),
+                // The path as the process started. The other form is the path that the file has now.
+                PROCESS_NAME_NATIVE,
+                path.as_mut_ptr(),
+                &raw mut length,
+            )
+        };
+        if read == 0 {
+            return None;
+        }
+        let file = PathBuf::from(OsString::from_wide(
+            path.get(..usize::try_from(length).ok()?)?,
+        ));
+        Some(Program {
+            name: file.file_name()?.to_string_lossy().into_owned(),
+            file: Some(file),
+        })
+    }
+
+    /// Reads `into.len()` values of the memory of `process` at `at`. Every value of every byte is a
+    /// value of the two types that it is called with, the word of two bytes and that of an address.
+    fn read<T: Copy>(process: &OwnedHandle, at: usize, into: &mut [T]) -> Result<(), NotRead> {
+        let size = size_of_val(into);
+        let mut wrote = 0_usize;
+        // SAFETY: the handle is open; the place is `size` bytes long and lives through the call,
+        // which writes no more than that to it, and the count to a place of its own. The address is
+        // of the other process, and the call fails where nothing that reads lies there.
+        let read = unsafe {
+            ReadProcessMemory(
+                process.as_raw_handle(),
+                at as *const c_void,
+                into.as_mut_ptr().cast(),
+                size,
+                &raw mut wrote,
+            )
+        };
+        if read == 0 {
+            Err(not_read())
+        } else if wrote == size {
+            Ok(())
+        } else {
+            Err(NotRead::Failed)
+        }
+    }
+
+    /// The address, or the length, that lies in the memory of `process` `further` from `at`, where
+    /// it is not zero.
+    fn word(process: &OwnedHandle, at: usize, further: usize) -> Result<usize, NotRead> {
+        let mut word = [0_usize];
+        read(
+            process,
+            at.checked_add(further).ok_or(NotRead::Failed)?,
+            &mut word,
+        )?;
+        if word[0] == 0 {
+            Err(NotRead::Failed)
+        } else {
+            Ok(word[0])
+        }
+    }
+
+    /// What `within` finds in the environment of the process `id`.
+    pub(super) fn environment<T>(id: u32, within: impl FnOnce(&[u16]) -> T) -> Result<T, NotRead> {
+        if size_of::<usize>() != 8 {
+            return Err(NotRead::Failed);
+        }
+        let process = opened(id, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ)?;
+        // The record of what Windows says of a process first: six words, the second of which is the
+        // place of the block of the process.
+        let mut basic = [0_usize; 6];
+        let mut wrote = 0_u32;
+        // SAFETY: the handle is open; the record is a place of its own of the size given, which the
+        // call writes no more than, and the count is a place of its own.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                process.as_raw_handle(),
+                ProcessBasicInformation,
+                basic.as_mut_ptr().cast(),
+                u32::try_from(size_of_val(&basic)).unwrap_or(0),
+                &raw mut wrote,
+            )
+        };
+        if status != STATUS_SUCCESS || basic[1] == 0 {
+            return Err(NotRead::Failed);
+        }
+        let parameters = word(&process, basic[1], PARAMETERS)?;
+        let environment = word(&process, parameters, ENVIRONMENT)?;
+        let size = word(&process, parameters, ENVIRONMENT_SIZE)?;
+        if size > ENVIRONMENT_MOST {
+            return Err(NotRead::Failed);
+        }
+        let mut block = vec![0_u16; size / size_of::<u16>()];
+        let found = read(&process, environment, &mut block).map(|()| within(&block));
+        wipe(&mut block);
+        found
+    }
 
     /// The hundreds of nanoseconds between the start of 1601, where Windows counts its times
     /// from, and the start of Unix time.
@@ -307,7 +653,29 @@ mod system {
     reason = "the calls of the system that read its real-time clock and its clock since it started in nanoseconds, and the length of its tick, which the standard library does not give"
 )]
 mod system {
-    use super::Made;
+    pub(super) use super::in_bytes as value_in;
+    use super::{ENVIRONMENT_MOST, Made, NotRead, Program, refused_or_failed, to_the_end, wipe};
+
+    /// The program that the process `id` runs: the second field of its line in `/proc`, which stands
+    /// in brackets, and the link to its file, which another user does not read.
+    pub(super) fn program(id: u32) -> Option<Program> {
+        let line = std::fs::read_to_string(format!("/proc/{id}/stat")).ok()?;
+        let name = line.get(line.find('(')? + 1..line.rfind(')')?)?;
+        Some(Program {
+            name: name.to_owned(),
+            file: std::fs::read_link(format!("/proc/{id}/exe")).ok(),
+        })
+    }
+
+    /// What `within` finds in the environment of the process `id`.
+    pub(super) fn environment<T>(id: u32, within: impl FnOnce(&[u8]) -> T) -> Result<T, NotRead> {
+        let mut file = std::fs::File::open(format!("/proc/{id}/environ"))
+            .map_err(|error| refused_or_failed(&error))?;
+        let mut block = to_the_end(&mut file, ENVIRONMENT_MOST)?;
+        let found = within(&block);
+        wipe(&mut block);
+        Ok(found)
+    }
 
     /// The tick at which Linux made the process `id`, counted since the system started (the 22nd
     /// field of `/proc/<id>/stat`), where it runs and has not ended.
@@ -380,12 +748,98 @@ mod system {
 #[cfg(target_os = "macos")]
 #[allow(
     unsafe_code,
-    reason = "the call of the system that reads what it knows of a process, which the standard library does not give"
+    reason = "the calls of the system that read what it knows of a process, its program and its environment, which the standard library does not give"
 )]
 mod system {
     use core::ffi::c_int;
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt as _;
+    use std::path::PathBuf;
 
-    use super::Made;
+    pub(super) use super::in_bytes as value_in;
+    use super::{Made, NotRead, Program, refused_or_failed, started_with, wipe};
+
+    /// The program that the process `id` runs: by the path that started it, and its file, which the
+    /// system does not name once the file is gone.
+    pub(super) fn program(id: u32) -> Option<Program> {
+        let file = file(id);
+        let started = with_the_block(id, |path, _| {
+            PathBuf::from(OsString::from_vec(path.to_vec()))
+        });
+        let named = started.ok().or_else(|| file.clone())?;
+        Some(Program {
+            name: named.file_name()?.to_string_lossy().into_owned(),
+            file,
+        })
+    }
+
+    /// The file of the program that the process `id` runs.
+    fn file(id: u32) -> Option<PathBuf> {
+        let pid = c_int::try_from(id).ok()?;
+        let mut path = vec![0_u8; usize::try_from(libc::PROC_PIDPATHINFO_MAXSIZE).ok()?];
+        let room = u32::try_from(path.len()).ok()?;
+        // SAFETY: the path is `room` bytes long and lives through the call, which writes no more
+        // than that to it and gives the count of the bytes.
+        let wrote = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), room) };
+        let wrote = usize::try_from(wrote).ok().filter(|wrote| *wrote > 0)?;
+        path.truncate(wrote);
+        Some(PathBuf::from(OsString::from_vec(path)))
+    }
+
+    /// What `read` gives of the path by which the process `id` was started and of its environment,
+    /// where the system gives them. The block that holds them is wiped after.
+    fn with_the_block<T>(id: u32, read: impl FnOnce(&[u8], &[u8]) -> T) -> Result<T, NotRead> {
+        let mut most = [0_u8; size_of::<c_int>()];
+        asked(&mut [libc::CTL_KERN, libc::KERN_ARGMAX], &mut most)?;
+        let most = usize::try_from(c_int::from_ne_bytes(most)).map_err(|_| NotRead::Failed)?;
+        let mut block = vec![0_u8; most];
+        let pid = c_int::try_from(id).map_err(|_| NotRead::Failed)?;
+        let size = asked(&mut [libc::CTL_KERN, libc::KERN_PROCARGS2, pid], &mut block);
+        let given = size.and_then(|size| {
+            block
+                .get(..size)
+                .and_then(started_with)
+                .map(|(path, environment)| read(path, environment))
+                .ok_or(NotRead::Failed)
+        });
+        wipe(&mut block);
+        given
+    }
+
+    /// What the system gives for the question `question`, written to `into`: the count of the bytes.
+    fn asked(question: &mut [c_int], into: &mut [u8]) -> Result<usize, NotRead> {
+        let count = libc::c_uint::try_from(question.len()).map_err(|_| NotRead::Failed)?;
+        let mut size = into.len();
+        // SAFETY: the question is as long as its count says; the place is `size` bytes long and
+        // lives through the call, which writes no more than that to it, and the count to `size`; it
+        // sets nothing.
+        let code = unsafe {
+            libc::sysctl(
+                question.as_mut_ptr(),
+                count,
+                into.as_mut_ptr().cast(),
+                &raw mut size,
+                core::ptr::null_mut(),
+                0,
+            )
+        };
+        if code != 0 {
+            Err(refused_or_failed(&std::io::Error::last_os_error()))
+        } else if size <= into.len() {
+            Ok(size)
+        } else {
+            Err(NotRead::Failed)
+        }
+    }
+
+    /// What `within` finds in the environment of the process `id`. Of a program that the system
+    /// protects it gives the arguments and no environment, which so is one that does not read.
+    pub(super) fn environment<T>(id: u32, within: impl FnOnce(&[u8]) -> T) -> Result<T, NotRead> {
+        with_the_block(id, |_, environment| {
+            (!environment.is_empty()).then(|| within(environment))
+        })?
+        .ok_or(NotRead::Failed)
+    }
 
     /// The time at which macOS made the process `id`, in microseconds of Unix time, where it runs
     /// and has not ended.
@@ -437,11 +891,26 @@ mod system {
 /// A system that says nothing of a process here.
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 mod system {
-    use super::Made;
+    use super::{Made, NotRead, Program};
 
     /// Nothing.
     pub(super) fn made(_id: u32) -> Made {
         Made::Unanswered
+    }
+
+    /// Nothing.
+    pub(super) fn program(_id: u32) -> Option<Program> {
+        None
+    }
+
+    /// Nothing.
+    pub(super) fn environment<T>(_id: u32, _within: impl FnOnce(&[u8]) -> T) -> Result<T, NotRead> {
+        Err(NotRead::Failed)
+    }
+
+    /// Nothing.
+    pub(super) fn value_in(_block: &[u8], _name: &str) -> Option<String> {
+        None
     }
 
     /// Nothing.
@@ -468,6 +937,258 @@ mod tests {
     /// Whether the second number is the first counted on by one, either way.
     fn counted(first: u128, second: u128) -> bool {
         second == first.wrapping_add(1) || first == second.wrapping_add(1)
+    }
+
+    /// The variable of a block of Linux or macOS is the one of its whole name, with its value to its
+    /// end, and no part of another value is one.
+    #[test]
+    fn a_variable_of_a_block_of_bytes_is_the_one_of_its_whole_name() {
+        let block = b"A=1\0XPID=7\0NOTE=PID=8\0PID=42=x\0PID=43\0EMPTY=\0";
+        assert_eq!(in_bytes(block, "PID").as_deref(), Some("42=x"));
+        assert_eq!(in_bytes(block, "EMPTY").as_deref(), Some(""));
+        assert_eq!(in_bytes(block, "pid"), None, "another name");
+        assert_eq!(in_bytes(block, "PI"), None);
+        assert_eq!(in_bytes(b"", "PID"), None);
+    }
+
+    /// The environment of the block of macOS begins after the arguments that it counts, so no
+    /// argument that reads as a variable is one.
+    #[test]
+    fn the_environment_of_a_block_of_macos_begins_after_its_arguments() {
+        let block = |count: i32, rest: &[u8]| [&count.to_ne_bytes()[..], rest].concat();
+        let whole = block(2, b"/bin/sleep\0\0\0\0sleep\0PID=1\0PID=42\0A=1\0");
+        let (path, environment) = started_with(&whole).expect("a block");
+        assert_eq!(path, b"/bin/sleep");
+        assert_eq!(in_bytes(environment, "PID").as_deref(), Some("42"));
+        let bare = block(1, b"/bin/sleep\0\0sleep\0");
+        assert_eq!(started_with(&bare), Some((&b"/bin/sleep"[..], &b""[..])));
+        for cut in [
+            block(3, b"/bin/sleep\0\0sleep\0PID=1\0"),
+            block(-1, b"/bin/sleep\0"),
+            b"\x01\0".to_vec(),
+        ] {
+            assert_eq!(started_with(&cut), None, "{cut:?}");
+        }
+    }
+
+    /// The variable of a block of Windows is the one of its whole name in letters of either case,
+    /// up to the empty entry that ends the block, past the entries of the drives.
+    #[test]
+    fn a_variable_of_a_block_of_words_is_the_one_of_its_whole_name_in_either_case() {
+        let words = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+        let block = words("=C:=C:\\work\0XPID=7\0Pid=42=x\0EMPTY=\0\0PAST=1\0");
+        assert_eq!(in_words(&block, "PID").as_deref(), Some("42=x"));
+        assert_eq!(in_words(&block, "EMPTY").as_deref(), Some(""));
+        assert_eq!(in_words(&block, "=C:").as_deref(), Some("C:\\work"));
+        assert_eq!(in_words(&block, "PAST"), None, "the block ended");
+        assert_eq!(in_words(&block, "PI"), None);
+    }
+
+    /// A harness that replaces its program while it runs still goes by the name that started it: on
+    /// Windows the file of the old program gets another name, and elsewhere it may go.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_program_whose_file_was_renamed_goes_by_the_name_that_started_it() {
+        let home = hive_testkit::runner::home::Home::new("renamed").expect("a folder of the test");
+        let named = |name: &str| home.folder().join(name);
+        let (before, after) = (named("claude.exe"), named("claude.exe.old.17"));
+        let own = std::env::current_exe().expect("this program");
+        std::fs::hard_link(&own, &before)
+            .or_else(|_| std::fs::copy(&own, &before).map(|_| ()))
+            .expect("this program under another name");
+        let mut child = std::process::Command::new(&before)
+            .args(["daemon::sources::tests::waits", "--exact", "--ignored"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("this program starts");
+        let process = process(child.id()).expect("the child runs");
+        let name = || program(process).expect("the system says its program").name;
+        assert_eq!(name(), "claude.exe");
+        std::fs::rename(&before, &after).expect("the file gets another name");
+        assert_eq!(name(), "claude.exe", "its file has another name now");
+        drop(child.stdin.take());
+        child.wait().expect("the child ends");
+    }
+
+    /// The system's own answers of a child: its program, and one variable of the environment that
+    /// it was started with. A process that is another one now, or none, says neither.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_system_says_the_program_and_a_variable_of_a_process_of_this_user() {
+        // The program of this test, which macOS does not protect as it does its own.
+        let mut child = child_with([("HIVE_TEST_PROCESS", "4711".to_owned())]);
+        let process = process(child.id()).expect("the child runs");
+        let own = std::env::current_exe().expect("this program");
+        let of = program(process).expect("the system says its program");
+        assert_eq!(
+            of.file.as_deref().and_then(std::path::Path::file_name),
+            own.file_name()
+        );
+        assert!(!of.name.is_empty());
+        let said = |name| variable(process, name);
+        assert_eq!(said("HIVE_TEST_PROCESS"), Variable::Set("4711".to_owned()));
+        assert_eq!(said("HIVE_TEST_NO_SUCH_VARIABLE"), Variable::Unset);
+        assert_eq!(shown(process), Shown::Open);
+        let later = Process {
+            made: process.made + 1,
+            ..process
+        };
+        assert_eq!(program(later), None, "another process of the id");
+        assert_eq!(variable(later, "HIVE_TEST_PROCESS"), Variable::Unread);
+        assert_eq!(shown(later), Shown::Unsaid);
+        drop(child.stdin.take());
+        child.wait().expect("the child ends");
+        assert_eq!(program(process), None, "it ended");
+        assert_eq!(variable(process, "HIVE_TEST_PROCESS"), Variable::Unread);
+        assert_eq!(shown(process), Shown::Unsaid, "gone, and not refused");
+    }
+
+    /// The program of this test as a child that waits for the end of its input, with `given` in its
+    /// environment. It has said its first word, so the system has put its program and its
+    /// environment in place: Linux gives an empty one for a moment after the start.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    fn child_with(given: impl IntoIterator<Item = (&'static str, String)>) -> std::process::Child {
+        let mut child = std::process::Command::new(std::env::current_exe().expect("this program"))
+            .args(["daemon::sources::tests::waits", "--exact", "--ignored"])
+            .envs(given)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("this program starts");
+        let said = child.stdout.as_mut().expect("its output");
+        std::io::Read::read_exact(said, &mut [0]).expect("the first word of the child");
+        child
+    }
+
+    /// The most of an environment is read whole, and one byte more is not read, however long it
+    /// goes on. An empty one does not read either, and neither does one whose read fails, which is
+    /// refused only where the system says so. Nothing is read past the bound.
+    #[test]
+    fn an_environment_reads_up_to_its_bound_and_an_empty_one_does_not() {
+        /// Gives a byte for each that is asked, up to `left`, a few at a time, and then `ends`.
+        struct Gives {
+            left: usize,
+            gave: usize,
+            ends: Option<std::io::ErrorKind>,
+        }
+
+        impl std::io::Read for Gives {
+            fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+                let more = into.len().min(self.left).min(7);
+                if let Some(kind) = self.ends.take_if(|_| more == 0) {
+                    return Err(kind.into());
+                }
+                into[..more].fill(b'x');
+                self.left -= more;
+                self.gave += more;
+                Ok(more)
+            }
+        }
+
+        const MOST: usize = 64;
+        let ends = std::io::ErrorKind::PermissionDenied;
+        let fails = std::io::ErrorKind::OutOfMemory;
+        let goes_on = std::io::ErrorKind::Interrupted;
+        for (left, end, read) in [
+            (0, None, Err(NotRead::Failed)),
+            (1, None, Ok(1)),
+            (MOST, None, Ok(MOST)),
+            (MOST, Some(goes_on), Ok(MOST)),
+            (MOST + 1, None, Err(NotRead::Failed)),
+            (usize::MAX, None, Err(NotRead::Failed)),
+            (0, Some(ends), Err(NotRead::Refused)),
+            (5, Some(fails), Err(NotRead::Failed)),
+        ] {
+            let mut gives = Gives {
+                left,
+                gave: 0,
+                ends: end,
+            };
+            let block = to_the_end(&mut gives, MOST);
+            assert_eq!(block.map(|block| block.len()), read, "{left}, {end:?}");
+            assert!(gives.gave <= MOST + 1, "{left}: {} were read", gives.gave);
+        }
+    }
+
+    /// Windows gives an environment of any length, so one past the bound is not read, and one
+    /// that is long and within it is.
+    #[cfg(windows)]
+    #[test]
+    fn a_long_environment_of_a_process_reads_up_to_the_bound() {
+        const EACH: usize = 32_000;
+        let long = |bytes: usize| {
+            (0..bytes / (2 * EACH)).map(|n| {
+                let name: &'static str = Box::leak(format!("HIVE_TEST_LONG_{n}").into_boxed_str());
+                (name, "x".repeat(EACH))
+            })
+        };
+        for (bytes, reads) in [
+            (ENVIRONMENT_MOST / 2, true),
+            (ENVIRONMENT_MOST + 4 * EACH, false),
+        ] {
+            let mut child = child_with(long(bytes));
+            let process = process(child.id()).expect("the child runs");
+            let first = variable(process, "HIVE_TEST_LONG_0");
+            assert_eq!(matches!(first, Variable::Set(_)), reads, "{bytes} bytes");
+            let told = if reads { Shown::Open } else { Shown::Unsaid };
+            assert_eq!(
+                shown(process),
+                told,
+                "{bytes} bytes: too long, and not refused"
+            );
+            drop(child.stdin.take());
+            child.wait().expect("the child ends");
+        }
+    }
+
+    /// The system refuses the environment of a process with more rights, and says when it was made
+    /// and which program it runs. Here it is a child that takes the right to read its memory from
+    /// everyone, as Windows does of a process of an administrator for one that has fewer rights.
+    #[cfg(windows)]
+    #[test]
+    fn the_environment_of_a_process_with_more_rights_is_refused() {
+        use std::os::windows::io::AsRawHandle as _;
+
+        crate::daemon::harness::testing::without_the_right_to_debug();
+        let mut child = child_with([("HIVE_TEST_PROCESS", "4711".to_owned())]);
+        let process = process(child.id()).expect("the child runs");
+        assert_eq!(shown(process), Shown::Open);
+        crate::daemon::harness::testing::shows_no_memory(child.as_raw_handle());
+        assert_eq!(seen(child.id()), Seen::Runs(process));
+        assert!(program(process).is_some(), "the system says its program");
+        assert_eq!(variable(process, "HIVE_TEST_PROCESS"), Variable::Unread);
+        assert_eq!(shown(process), Shown::Closed);
+        drop(child.stdin.take());
+        child.wait().expect("the child ends");
+        assert_eq!(shown(process), Shown::Unsaid, "it runs no more");
+    }
+
+    /// The system refuses the environment of a process with more rights, and says when it was made:
+    /// the first process, which is the administrator's.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_environment_of_a_process_with_more_rights_is_refused() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let own = std::fs::metadata("/proc/self").expect("this process");
+        let first = process(1).expect("the first process runs");
+        // An administrator is shown every environment.
+        let told = if own.uid() == 0 {
+            Shown::Open
+        } else {
+            Shown::Closed
+        };
+        assert_eq!(shown(first), told);
+    }
+
+    /// A process of the tests above: it waits for the end of its input.
+    #[test]
+    #[ignore = "a process that another test starts, which waits for the end of its input"]
+    fn waits() {
+        let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
     }
 
     #[test]

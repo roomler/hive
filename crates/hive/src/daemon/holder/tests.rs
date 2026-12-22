@@ -23,14 +23,28 @@ fn under(id: u32, made: u64) -> Held {
 }
 
 /// A tree that a test draws: what the system says of each id, and the ids asked, in their order.
-/// An id that the test names nowhere names no process.
+/// An id that the test names nowhere names no process, and an environment that it names nowhere
+/// names no harness.
 #[derive(Default)]
 struct Drawn {
     named: BTreeMap<u32, Named>,
     asked: Vec<u32>,
+    around: BTreeMap<u32, Around>,
+    /// The processes whose environments were asked, in their order.
+    asked_around: Vec<u32>,
+    /// The processes that run another program than that of a harness.
+    others: Vec<u32>,
+    /// The processes whose programs were asked, in their order.
+    asked_role: Vec<u32>,
 }
 
 impl Drawn {
+    /// Says `around` of the environment of the process `id`.
+    fn says_around(&mut self, id: u32, around: Around) -> &mut Self {
+        self.around.insert(id, around);
+        self
+    }
+
     /// A chain from the root down: each id, made at its time, a child of the one before it.
     fn chain(processes: &[(u32, u64)]) -> Self {
         let mut drawn = Self::default();
@@ -59,6 +73,21 @@ impl Tree for Drawn {
         self.asked.push(id);
         self.named.get(&id).copied().unwrap_or(Named::Gone)
     }
+
+    fn around(&mut self, process: Process) -> Around {
+        self.asked_around.push(process.id);
+        let around = self.around.get(&process.id).copied();
+        around.unwrap_or(Around::Silent)
+    }
+
+    fn role(&mut self, process: Process) -> Role {
+        self.asked_role.push(process.id);
+        if self.others.contains(&process.id) {
+            Role::Other
+        } else {
+            Role::Harness
+        }
+    }
 }
 
 /// A tree that no climb may ask.
@@ -67,6 +96,14 @@ struct Unasked;
 impl Tree for Unasked {
     fn named(&mut self, id: u32) -> Named {
         panic!("the climb asked of {id}, where it had nothing to look for");
+    }
+
+    fn around(&mut self, process: Process) -> Around {
+        panic!("the climb asked of the environment of {process:?}");
+    }
+
+    fn role(&mut self, process: Process) -> Role {
+        panic!("the climb asked of the program of {process:?}");
     }
 }
 
@@ -106,28 +143,29 @@ impl OwnEnd for DrawnEnd {
 
 #[test]
 fn the_daemons_end_is_looked_at_after_the_holders_and_one_that_stands_no_more_is_untold() {
-    let harnesses = [(session(1), under(3, 30))];
+    let looks = Looks::new();
+    let told = |own: &DrawnEnd, lookup: &dyn Fn() -> Holders| {
+        looks.whose(own, vec![(session(1), under(3, 30))], |questions| {
+            let lookup = |connections: &[Connection]| vec![lookup(); connections.len()];
+            look(questions, lookup, &mut five());
+        })
+    };
     let own = DrawnEnd(Cell::new(true));
     assert_eq!(
-        told(&own, &harnesses, |_| held(&[5]), &mut five()),
-        Whose::Session(session(1)),
+        told(&own, &|| held(&[5])),
+        Whose::Session(session(1), 3),
         "the end stands, so the holders are those of the connection"
     );
     assert_eq!(
-        told(
-            &own,
-            &harnesses,
-            |_| {
-                own.0.set(false);
-                held(&[5])
-            },
-            &mut Unasked
-        ),
+        told(&own, &|| {
+            own.0.set(false);
+            held(&[5])
+        }),
         Whose::Untold(Untold::Gone),
         "a connection reset while the system named the holders, whose two ends a later one may have"
     );
     assert_eq!(
-        told(&own, &harnesses, |_| held(&[5]), &mut Unasked),
+        told(&own, &|| held(&[5])),
         Whose::Untold(Untold::Gone),
         "a connection whose daemon's end stands no more"
     );
@@ -143,7 +181,7 @@ fn a_holder_made_after_the_clients_end_is_a_later_process_and_ends_the_climb_unt
     assert_eq!(
         climbed(&later, &[(session(1), under(9, 5))], &mut tree),
         Whose::Untold(Untold::Gone),
-        "the process 5, made at 50, under the id of the one that made the end at 45"
+        "nobody that the system names holds it: the process 5, made at 50, under the id of the one that made the end at 45"
     );
     assert_eq!(tree.asked, [5], "the climb goes no further");
     let maker = Holders::Held(vec![Holder {
@@ -152,7 +190,7 @@ fn a_holder_made_after_the_clients_end_is_a_later_process_and_ends_the_climb_unt
     }]);
     assert_eq!(
         climbed(&maker, &[(session(1), under(3, 30))], &mut five()),
-        Whose::Session(session(1)),
+        Whose::Session(session(1), 3),
         "the process made no later than the end"
     );
 }
@@ -162,7 +200,7 @@ fn a_harness_that_holds_the_connection_makes_it_its_sessions() {
     let mut tree = five();
     assert_eq!(
         climbed(&held(&[3]), &[(session(1), under(3, 30))], &mut tree),
-        Whose::Session(session(1))
+        Whose::Session(session(1), 3)
     );
     assert_eq!(tree.asked, [3], "the climb ends at the harness");
 }
@@ -180,7 +218,7 @@ fn a_child_of_a_harness_at_any_depth_is_its_sessions() {
                 ],
                 &mut tree
             ),
-            Whose::Session(session(1)),
+            Whose::Session(session(1), harness),
             "a child of the harness {harness}"
         );
     }
@@ -223,7 +261,7 @@ fn a_harness_under_the_id_of_a_process_made_at_another_time_is_another_process()
 }
 
 #[test]
-fn a_parent_made_after_its_child_is_a_later_process_and_ends_the_climb_untold() {
+fn a_parent_made_after_its_child_is_a_later_process_and_the_connection_is_not_placed() {
     let mut tree = five();
     tree.says(
         4,
@@ -234,14 +272,14 @@ fn a_parent_made_after_its_child_is_a_later_process_and_ends_the_climb_untold() 
     );
     assert_eq!(
         climbed(&held(&[5]), &[(session(1), under(3, 30))], &mut tree),
-        Whose::Untold(Untold::Gone),
+        Whose::Unplaced(Untold::Gone, Around::Silent),
         "the parent of 5 ended, and a later process took its id"
     );
     assert_eq!(tree.asked, [5, 4], "the climb goes no further");
 }
 
 #[test]
-fn a_parent_that_the_system_does_not_tell_ends_the_climb_untold() {
+fn a_climb_that_breaks_off_above_the_holder_is_not_placed_and_at_the_holder_untold() {
     for (named, why) in [
         (Named::Gone, Untold::Gone),
         (Named::Refused, Untold::Refused),
@@ -251,8 +289,15 @@ fn a_parent_that_the_system_does_not_tell_ends_the_climb_untold() {
         tree.says(4, named);
         assert_eq!(
             climbed(&held(&[5]), &[(session(1), under(3, 30))], &mut tree),
-            Whose::Untold(why),
+            Whose::Unplaced(why, Around::Silent),
             "a parent of which the system says {named:?}"
+        );
+        let mut tree = five();
+        tree.says(5, named);
+        assert_eq!(
+            climbed(&held(&[5]), &[(session(1), under(3, 30))], &mut tree),
+            Whose::Untold(why),
+            "a holder of which the system says {named:?} is nobody that it names"
         );
     }
 }
@@ -281,7 +326,7 @@ fn holders_that_the_system_does_not_tell_are_untold() {
 }
 
 #[test]
-fn answers_that_form_no_tree_are_untold() {
+fn answers_that_form_no_tree_place_nothing() {
     let mut cycle = Drawn::default();
     cycle
         .says(
@@ -300,7 +345,7 @@ fn answers_that_form_no_tree_are_untold() {
         );
     assert_eq!(
         climbed(&held(&[5]), &[(session(1), under(3, 30))], &mut cycle),
-        Whose::Untold(Untold::Unanswered),
+        Whose::Unplaced(Untold::Unanswered, Around::Silent),
         "a climb that meets a process twice"
     );
     let deep: Vec<(u32, u64)> = (1..=u32::try_from(CLIMB_MOST).expect("a count") + 1)
@@ -310,7 +355,7 @@ fn answers_that_form_no_tree_are_untold() {
     let bottom = u32::try_from(CLIMB_MOST).expect("a count") + 1;
     assert_eq!(
         climbed(&held(&[bottom]), &[(session(1), under(0, 99))], &mut deep),
-        Whose::Untold(Untold::Unanswered),
+        Whose::Unplaced(Untold::Unanswered, Around::Silent),
         "a climb past the most"
     );
     assert_eq!(deep.asked.len(), CLIMB_MOST);
@@ -328,7 +373,7 @@ fn a_process_whose_time_the_system_does_not_tell_is_climbed_past() {
     );
     assert_eq!(
         climbed(&held(&[5]), &[(session(1), under(3, 30))], &mut tree),
-        Whose::Session(session(1)),
+        Whose::Session(session(1), 3),
         "the harness above a process of another user"
     );
     let mut tree = five();
@@ -341,20 +386,31 @@ fn a_process_whose_time_the_system_does_not_tell_is_climbed_past() {
     );
     assert_eq!(
         climbed(&held(&[5]), &[(session(1), under(4, 40))], &mut tree),
-        Whose::Untold(Untold::Refused),
-        "a process under the id of a harness whose time the system does not tell may be it"
+        Whose::Unplaced(Untold::Refused, Around::Silent),
+        "a process under the id of a harness, and the system does not tell its time"
     );
 }
 
 #[test]
-fn the_id_of_a_harness_whose_question_failed_makes_the_climb_untold_and_a_harness_above_tells() {
+fn the_id_of_a_harness_whose_question_failed_is_that_harness_where_no_other_stands_above() {
     assert_eq!(
         climbed(
             &held(&[5]),
             &[(session(1), Held::Unanswered(4))],
             &mut five()
         ),
-        Whose::Untold(Untold::Unanswered)
+        Whose::Session(session(1), 4)
+    );
+    let mut broken = five();
+    broken.says(3, Named::Gone);
+    assert_eq!(
+        climbed(
+            &held(&[5]),
+            &[(session(1), Held::Unanswered(4))],
+            &mut broken
+        ),
+        Whose::Session(session(1), 4),
+        "also where the climb breaks off above it"
     );
     assert_eq!(
         climbed(
@@ -365,7 +421,7 @@ fn the_id_of_a_harness_whose_question_failed_makes_the_climb_untold_and_a_harnes
             ],
             &mut five()
         ),
-        Whose::Session(session(2))
+        Whose::Session(session(2), 2)
     );
     assert_eq!(
         climbed(
@@ -376,6 +432,407 @@ fn the_id_of_a_harness_whose_question_failed_makes_the_climb_untold_and_a_harnes
         Whose::NoSession,
         "an unanswered harness that the climb does not meet"
     );
+    let mut other = five();
+    other.others = vec![4];
+    let unanswered = [(session(1), Held::Unanswered(4))];
+    assert_eq!(
+        climbed(&held(&[5]), &unanswered, &mut other),
+        Whose::NoSession,
+        "a process of the id that runs another program than a harness is none"
+    );
+}
+
+/// A command whose climb met no harness is the session's where the environment of a process that
+/// the climb passed names the harness of one: at the holder, or further up to where the climb broke
+/// off or ended.
+#[test]
+fn a_climb_that_meets_no_harness_goes_on_from_the_harness_that_an_environment_names() {
+    // The harness 9, made at 15 below the root, which nothing on the climb descends from.
+    let harness = [(session(1), under(9, 15))];
+    let beside = || {
+        let mut tree = five();
+        tree.says(
+            9,
+            Named::Runs {
+                made: Some(15),
+                parent: Some(1),
+            },
+        );
+        tree
+    };
+    for broken in [None, Some(Named::Gone), Some(Named::Refused)] {
+        for names in [5, 4] {
+            let mut tree = beside();
+            if let Some(broken) = broken {
+                tree.says(3, broken);
+            }
+            tree.says_around(names, Around::Names(9));
+            assert_eq!(
+                climbed(&held(&[5]), &harness, &mut tree),
+                Whose::Session(session(1), 9),
+                "{names} names it, and the system says {broken:?} of 3"
+            );
+        }
+    }
+    // The root was made before the harness, so it was started below none.
+    let mut tree = beside();
+    tree.says_around(1, Around::Names(9));
+    assert_eq!(
+        climbed(&held(&[5]), &harness, &mut tree),
+        Whose::NoSession,
+        "what the root says counts for nothing"
+    );
+    assert_eq!(tree.asked_around, [5, 4, 3, 2]);
+    // Where the climb meets a harness, no environment is asked, and none takes it to another.
+    let mut tree = beside();
+    tree.says_around(5, Around::Names(9));
+    let both = [(session(1), under(9, 15)), (session(2), under(3, 30))];
+    assert_eq!(
+        climbed(&held(&[5]), &both, &mut tree),
+        Whose::Session(session(2), 3)
+    );
+    assert_eq!(tree.asked_around, Vec::<u32>::new());
+}
+
+/// The process that an environment names may have been started below the harness of a session
+/// itself, or say below which it was: a harness that no hook named, which another one started.
+#[test]
+fn the_process_that_an_environment_names_is_climbed_from_as_the_holder_is() {
+    let harness = [(session(1), under(9, 15))];
+    let runs = |made, parent| Named::Runs {
+        made: Some(made),
+        parent: Some(parent),
+    };
+    let mut below = five();
+    below
+        .says(4, Named::Gone)
+        .says(9, runs(15, 1))
+        .says(8, runs(25, 9))
+        .says_around(5, Around::Names(8));
+    assert_eq!(
+        climbed(&held(&[5]), &harness, &mut below),
+        Whose::Session(session(1), 9),
+        "8 was started below the harness 9"
+    );
+    let mut said = five();
+    said.says(4, Named::Gone)
+        .says(9, runs(15, 1))
+        .says(8, runs(25, 7))
+        .says_around(5, Around::Names(8))
+        .says_around(8, Around::Names(9));
+    assert_eq!(
+        climbed(&held(&[5]), &harness, &mut said),
+        Whose::Session(session(1), 9),
+        "the climb from 8 breaks off at 7, and 8 names the harness 9"
+    );
+    let mut circle = five();
+    circle
+        .says(4, Named::Gone)
+        .says(8, runs(25, 7))
+        .says_around(5, Around::Names(8))
+        .says_around(8, Around::Names(5));
+    assert_eq!(
+        climbed(&held(&[5]), &harness, &mut circle),
+        Whose::Unplaced(Untold::Gone, Around::Names(8)),
+        "two that name each other are asked once each"
+    );
+    assert_eq!(circle.asked_around, [5, 8]);
+}
+
+/// An environment that leads to no session changes nothing but what is said of a sender that was not
+/// placed: one that does not read, one that names a process that is gone, that runs no session, or
+/// that was made after the one that names it, and so took the id of the one that is meant.
+#[test]
+fn an_environment_that_leads_to_no_session_lets_the_sender_pass_and_is_said() {
+    let harness = [(session(1), under(9, 60))];
+    let mut drawn = five();
+    drawn.says(
+        9,
+        Named::Runs {
+            made: Some(60),
+            parent: Some(1),
+        },
+    );
+    // The harness was made at 60, so nothing here was started below it, but the watch also holds
+    // one made before all, so that the climb goes on.
+    let harnesses = [harness[0], (session(2), under(77, 5))];
+    for around in [
+        Around::Silent,
+        Around::Unread,
+        Around::Names(6),
+        Around::Names(3),
+        Around::Names(9),
+    ] {
+        drawn.says_around(5, around);
+        drawn.says(4, Named::Gone);
+        assert_eq!(
+            climbed(&held(&[5]), &harnesses, &mut drawn),
+            Whose::Unplaced(Untold::Gone, around),
+            "{around:?}"
+        );
+        drawn.says(
+            4,
+            Named::Runs {
+                made: Some(40),
+                parent: Some(3),
+            },
+        );
+        assert_eq!(
+            climbed(&held(&[5]), &harnesses, &mut drawn),
+            Whose::NoSession,
+            "{around:?}, where the climb ends at the root"
+        );
+    }
+}
+
+/// The system gives the number of a harness that ended to a later process, so a number that an
+/// environment names counts only for a process that is a harness: one that runs the program of one, or
+/// one that the watch holds, whatever is said of its program.
+#[test]
+fn a_number_that_an_environment_names_counts_for_a_harness_alone() {
+    let harness = [(session(1), under(9, 15))];
+    let runs = |made, parent| Named::Runs {
+        made: Some(made),
+        parent: Some(parent),
+    };
+    let drawn = |others: &[u32]| {
+        let mut tree = five();
+        tree.says(4, Named::Gone)
+            .says(9, runs(15, 1))
+            .says(8, runs(25, 9));
+        tree.others.extend(others);
+        tree
+    };
+    for (names, others, whose) in [
+        (8, &[][..], Whose::Session(session(1), 9)),
+        (8, &[8], Whose::Unplaced(Untold::Gone, Around::Names(8))),
+        (9, &[9], Whose::Session(session(1), 9)),
+    ] {
+        let mut tree = drawn(others);
+        tree.says_around(5, Around::Names(names));
+        assert_eq!(
+            climbed(&held(&[5]), &harness, &mut tree),
+            whose,
+            "{names} is named, and {others:?} run other programs"
+        );
+    }
+}
+
+/// Of a sender that was not placed it is said what its own environment is, which holds what every
+/// process above it handed down: that it does not read stays said, whatever one above it names. One
+/// that names no harness is said to name what one above it does.
+#[test]
+fn what_is_said_of_a_sender_is_what_its_own_environment_is() {
+    let harness = [(session(1), under(77, 5))];
+    for (own, above, said) in [
+        (Around::Unread, Around::Silent, Around::Unread),
+        (Around::Unread, Around::Names(6), Around::Unread),
+        (Around::Silent, Around::Unread, Around::Silent),
+        (Around::Silent, Around::Names(6), Around::Names(6)),
+        (Around::Names(7), Around::Names(6), Around::Names(7)),
+    ] {
+        let mut tree = five();
+        tree.says(3, Named::Gone)
+            .says_around(5, own)
+            .says_around(4, above);
+        assert_eq!(
+            climbed(&held(&[5]), &harness, &mut tree),
+            Whose::Unplaced(Untold::Gone, said),
+            "{own:?} below {above:?}"
+        );
+    }
+    // The system does not say when it made the holder, as macOS of another user's, so no
+    // environment is asked of it.
+    let mut tree = five();
+    let untimed = Named::Runs {
+        made: None,
+        parent: Some(4),
+    };
+    tree.says(5, untimed).says(4, Named::Gone);
+    assert_eq!(
+        climbed(&held(&[5]), &harness, &mut tree),
+        Whose::Unplaced(Untold::Gone, Around::Unread)
+    );
+    assert_eq!(tree.asked_around, Vec::<u32>::new());
+}
+
+/// One look asks the system once of the environment and of the program of a process, for every
+/// question that comes to it.
+#[test]
+fn a_look_asks_once_of_each_environment_and_of_each_program() {
+    let mut drawn = five();
+    drawn
+        .says(4, Named::Gone)
+        .says(
+            8,
+            Named::Runs {
+                made: Some(25),
+                parent: Some(1),
+            },
+        )
+        .says_around(5, Around::Names(8));
+    drawn.others.push(8);
+    let questions: Vec<Question> = (1..=3)
+        .map(|port| Question {
+            connection: Connection {
+                daemon: "127.0.0.1:50000".parse().expect("an end"),
+                client: SocketAddr::new([127, 0, 0, 1].into(), port),
+            },
+            harnesses: vec![(session(1), under(9, 15))],
+            answer: Arc::default(),
+        })
+        .collect();
+    let mut tree = Once::new(drawn);
+    let lookup = |connections: &[Connection]| vec![held(&[5]); connections.len()];
+    look(&questions, lookup, &mut tree);
+    for question in &questions {
+        let told = *locked(&question.answer);
+        let unplaced = Whose::Unplaced(Untold::Gone, Around::Names(8));
+        assert_eq!(told, Some(unplaced));
+    }
+    assert_eq!(tree.tree.asked_around, [5]);
+    assert_eq!(tree.tree.asked_role, [8]);
+}
+
+/// The questions that wait while a look is made are answered by one more: each with its own answer,
+/// against its own harnesses, and the system is asked once of each process.
+#[test]
+fn the_questions_that_wait_are_answered_by_one_look() {
+    /// The daemon's end of a connection of the client's port `port`, which stands.
+    struct Port(u16);
+
+    impl OwnEnd for Port {
+        fn connection(&self) -> Connection {
+            Connection {
+                daemon: "127.0.0.1:50000".parse().expect("an end"),
+                client: SocketAddr::new([127, 0, 0, 1].into(), self.0),
+            }
+        }
+
+        fn stands(&self) -> bool {
+            true
+        }
+    }
+
+    const WAITING: u16 = 40;
+    let looks = Looks::new();
+    let taken = Mutex::new(Vec::new());
+    let asked = Mutex::new(Vec::new());
+    // The client of an even port is below the harness 3, and that of an odd one is the root.
+    let answered = |questions: &[Question]| {
+        locked(&taken).push(questions.len());
+        let mut tree = Once::new(five());
+        let lookup = |connections: &[Connection]| {
+            let of = |connection: &Connection| match connection.client.port() % 2 {
+                0 => held(&[5]),
+                _ => held(&[1]),
+            };
+            connections.iter().map(of).collect()
+        };
+        look(questions, lookup, &mut tree);
+        locked(&asked).push(tree.tree.asked.clone());
+    };
+    let (began, begins) = std::sync::mpsc::channel();
+    let (goes, go) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|threads| {
+        let (looks, answered) = (&looks, &answered);
+        let first = threads.spawn(move || {
+            looks.whose(&Port(2), vec![(session(9), under(3, 30))], |questions| {
+                began.send(()).expect("the test waits for it");
+                let _ = go.recv();
+                answered(questions);
+            })
+        });
+        begins.recv().expect("the first look begins");
+        let waiting: Vec<_> = (0..WAITING)
+            .map(|n| {
+                threads.spawn(move || {
+                    let of = session(u8::try_from(n % 4).expect("a small count"));
+                    let told = looks.whose(&Port(n), vec![(of, under(3, 30))], answered);
+                    (n, of, told)
+                })
+            })
+            .collect();
+        // A question that has its answer already did not wait for the first look.
+        while locked(&looks.waiting).questions.len() < usize::from(WAITING)
+            && !waiting.iter().any(|one| one.is_finished())
+        {
+            std::thread::yield_now();
+        }
+        goes.send(()).expect("the first look goes on");
+        assert_eq!(
+            first.join().expect("an answer"),
+            Whose::Session(session(9), 3)
+        );
+        for waited in waiting {
+            let (n, of, told) = waited.join().expect("an answer");
+            let whose = match n % 2 {
+                0 => Whose::Session(of, 3),
+                _ => Whose::NoSession,
+            };
+            assert_eq!(told, whose, "the question {n}");
+        }
+    });
+    assert_eq!(*locked(&taken), [1, usize::from(WAITING)], "two looks");
+    let asked = locked(&asked);
+    assert_eq!(asked[0], [5, 4, 3]);
+    let mut once = asked[1].clone();
+    once.sort_unstable();
+    assert_eq!(once, [1, 3, 4, 5], "each process once for all of them");
+    assert!(locked(&looks.waiting).questions.is_empty());
+}
+
+/// A look that panics answers its questions with no answer of the system, holds no later one up,
+/// and leaves nothing that waits for ever.
+#[test]
+fn a_look_that_panics_leaves_no_question_without_an_answer() {
+    let looks = Looks::new();
+    let (began, begins) = std::sync::mpsc::channel();
+    let (goes, go) = std::sync::mpsc::channel::<()>();
+    let ask = |look: &dyn Fn(&[Question])| {
+        looks.whose(
+            &DrawnEnd(Cell::new(true)),
+            vec![(session(1), under(3, 30))],
+            look,
+        )
+    };
+    std::thread::scope(|threads| {
+        let (ask, looks) = (&ask, &looks);
+        let first = threads.spawn(move || {
+            ask(&|_| {
+                began.send(()).expect("the test waits for it");
+                let _ = go.recv();
+            })
+        });
+        begins.recv().expect("the first look begins");
+        // Two more wait, and the look that takes both panics.
+        let both: Vec<_> = (0..2)
+            .map(|_| threads.spawn(move || ask(&|_| panic!("a look of the test fails"))))
+            .collect();
+        while locked(&looks.waiting).questions.len() < 2
+            && !both.iter().any(|one| one.is_finished())
+        {
+            std::thread::yield_now();
+        }
+        goes.send(()).expect("the first look goes on");
+        assert_eq!(
+            first.join().expect("an answer"),
+            Whose::Untold(Untold::Unanswered),
+            "a look that gave no answer"
+        );
+        let mut panicked = 0;
+        for one in both {
+            match one.join() {
+                Ok(told) => assert_eq!(told, Whose::Untold(Untold::Unanswered)),
+                Err(_) => panicked += 1,
+            }
+        }
+        assert_eq!(panicked, 1, "one look for both, whose thread panicked");
+    });
+    let told = ask(&|questions| {
+        look(questions, |of| vec![held(&[5]); of.len()], &mut five());
+    });
+    assert_eq!(told, Whose::Session(session(1), 3), "the next look");
 }
 
 #[test]
@@ -401,8 +858,8 @@ fn a_harness_above_any_holder_makes_the_connection_its_sessions() {
     .says(6, Named::Refused);
     assert_eq!(
         climbed(&held(&[5, 7]), &[(session(1), under(3, 30))], &mut tree),
-        Whose::Session(session(1)),
-        "one holder is the session's, though the climb of the other is untold"
+        Whose::Session(session(1), 3),
+        "one holder is the session's, though the climb of the other breaks off"
     );
     let mut tree = five();
     tree.says(
@@ -422,8 +879,14 @@ fn a_harness_above_any_holder_makes_the_connection_its_sessions() {
     );
     assert_eq!(
         climbed(&held(&[7, 8]), &[(session(1), under(3, 30))], &mut tree),
-        Whose::Untold(Untold::Refused),
-        "no holder is the session's, and the climb of one is untold"
+        Whose::Unplaced(Untold::Refused, Around::Silent),
+        "no holder is the session's, and the climb of one breaks off"
+    );
+    tree.says(8, Named::Gone);
+    assert_eq!(
+        climbed(&held(&[7, 8]), &[(session(1), under(3, 30))], &mut tree),
+        Whose::Untold(Untold::Gone),
+        "a holder that the system does not name comes before one that is not placed"
     );
 }
 
@@ -438,7 +901,9 @@ mod system {
     use std::time::Duration;
 
     use super::*;
+    use crate::daemon::harness::testing::Claude;
     use crate::daemon::sources::{self, Seen};
+    use crate::daemon::watch::{self, Watched};
 
     /// The daemon's end of a connection that the test took, as the listener of the daemon gives it.
     struct Own<'stream> {
@@ -457,7 +922,7 @@ mod system {
     }
 
     /// The daemon's end of the connection of `stream`, a connection that the test took.
-    fn own(stream: &TcpStream) -> Own<'_> {
+    fn own_end(stream: &TcpStream) -> Own<'_> {
         Own {
             stream,
             connection: connection(stream),
@@ -488,8 +953,13 @@ mod system {
     }
 
     /// The variable that tells [`helper`] what to do: `waits`, `connects:<port>`,
-    /// `starts:<port>` or `leaves:<port>`.
+    /// `starts:<port>`, `leaves:<port>` or `daemon:<port>`.
     const ASKED: &str = "HIVE_HOLDER_HELPER";
+
+    /// The variable that tells a helper that connects to show no memory first, as a process with
+    /// more rights than the daemon.
+    #[cfg(windows)]
+    const MORE_RIGHTS: &str = "HIVE_HOLDER_MORE_RIGHTS";
 
     /// The name of [`helper`] among the tests of the executable.
     const HELPER: &str = "daemon::holder::tests::system::helper";
@@ -503,7 +973,9 @@ mod system {
     /// the port on the loopback address, writes its id and a new line, and holds the connection
     /// until the test closes it. Asked to start, it starts a second that connects, and ends that
     /// one once its own input ends. Asked to leave, it starts a second that connects and ends at
-    /// once, so that the second outlives its parent.
+    /// once, so that the second outlives its parent. Asked to be the daemon, it watches the harness
+    /// that its environment names, asks whose a connection of its own is, and connects to the port
+    /// as well, where it writes its id if it is that harness's session's, and 0 if not.
     #[test]
     #[ignore = "a helper program of block B14 that the tests of this module start; it does nothing without its variable"]
     #[allow(
@@ -521,6 +993,10 @@ mod system {
                 let _ = io::stdin().read_to_end(&mut Vec::new());
             }
             "connects" => {
+                #[cfg(windows)]
+                if std::env::var_os(MORE_RIGHTS).is_some() {
+                    crate::daemon::harness::testing::this_shows_no_memory();
+                }
                 let port: u16 = port.parse().expect("a port");
                 let mut stream =
                     TcpStream::connect((Ipv4Addr::LOCALHOST, port)).expect("the test listens");
@@ -535,6 +1011,27 @@ mod system {
                     let _ = child.wait();
                 }
             }
+            "daemon" => {
+                let harness = std::env::var("CLAUDE_PID").expect("a harness started it");
+                let harness: u32 = harness.parse().expect("an id");
+                let mut watched = Watched::new(Arc::new(watch::OfTheSystem));
+                watched.watch(&[session(1)], harness, Timestamp::MIN);
+                let (listener, own_port) = listening();
+                let client =
+                    TcpStream::connect((Ipv4Addr::LOCALHOST, own_port)).expect("a connection");
+                let (server, _) = listener.accept().expect("the connection is taken");
+                let told = whose(&own_end(&server), watched.harnesses());
+                drop(client);
+                let id = if told == Whose::Session(session(1), harness) {
+                    std::process::id()
+                } else {
+                    0
+                };
+                let port: u16 = port.parse().expect("a port");
+                let mut stream =
+                    TcpStream::connect((Ipv4Addr::LOCALHOST, port)).expect("the test listens");
+                writeln!(stream, "{id}").expect("the id is written");
+            }
             other => panic!("the helper is asked to {other}"),
         }
     }
@@ -544,6 +1041,8 @@ mod system {
         Command::new(std::env::current_exe().expect("the test knows its program"))
             .args([HELPER, "--exact", "--ignored", "--nocapture", "--quiet"])
             .env(ASKED, asked)
+            // The tests may run below a harness themselves.
+            .env_remove("CLAUDE_PID")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -633,7 +1132,7 @@ mod system {
         let (listener, port) = listening();
         let middle = started(&format!("starts:{port}"));
         let (stream, client) = taken(listener);
-        let connection = own(&stream);
+        let connection = own_end(&stream);
         assert_ne!(client, middle.id(), "the child of the harness connects");
         assert_eq!(held_by(connection.connection), Some(vec![client]));
         let (theirs, others) = (session(1), session(2));
@@ -641,19 +1140,19 @@ mod system {
         assert_eq!(
             whose(
                 &connection,
-                &[(others, harness_of_others), (theirs, harness_of_theirs)]
+                vec![(others, harness_of_others), (theirs, harness_of_theirs)]
             ),
-            Whose::Session(theirs),
+            Whose::Session(theirs, middle.id()),
             "the connection of a child of a harness is the harness's session's"
         );
         assert_eq!(
-            whose(&connection, &[(others, harness_of_others)]),
+            whose(&connection, vec![(others, harness_of_others)]),
             Whose::NoSession,
             "the connection of a process outside the tree of every harness is no session's"
         );
         assert_eq!(
-            whose(&connection, &[(theirs, harness(std::process::id()))]),
-            Whose::Session(theirs),
+            whose(&connection, vec![(theirs, harness(std::process::id()))]),
+            Whose::Session(theirs, std::process::id()),
             "this test's process is above the harness, so the connection is in its tree as well"
         );
         drop(stream);
@@ -662,10 +1161,10 @@ mod system {
     }
 
     /// A process whose parent ended stands outside the tree of its session on Linux and macOS,
-    /// which hand it to another parent, and its climb is untold on Windows, which keeps the id of
-    /// the parent that ended (the module doc, The climb).
+    /// which hand it to another parent, and is not placed on Windows, which keeps the id of the
+    /// parent that ended (the module doc, The climb).
     #[test]
-    fn a_process_whose_parent_ended_is_no_sessions_or_untold_as_the_system_keeps_it() {
+    fn a_process_whose_parent_ended_is_no_sessions_or_not_placed_as_the_system_keeps_it() {
         let (listener, port) = listening();
         let middle = started(&format!("leaves:{port}"));
         let (stream, client) = taken(listener);
@@ -673,14 +1172,14 @@ mod system {
         let gone = middle.id();
         let left = within(move || middle.wait(), "the end of the parent").expect("an end");
         assert!(left.success(), "{left:?}");
-        let connection = own(&stream);
+        let connection = own_end(&stream);
         assert_eq!(held_by(connection.connection), Some(vec![client]));
-        let mine = [(session(1), harness(std::process::id()))];
-        let told = whose(&connection, &mine);
+        let mine = vec![(session(1), harness(std::process::id()))];
+        let told = whose(&connection, mine);
         if cfg!(windows) {
             assert_eq!(
                 told,
-                Whose::Untold(Untold::Gone),
+                Whose::Unplaced(Untold::Gone, Around::Silent),
                 "Windows keeps the id of the parent {gone} that ended"
             );
         } else {
@@ -710,9 +1209,272 @@ mod system {
         );
         assert_eq!(holders(connection), Holders::Gone);
         assert_eq!(
-            whose(&own(&server), &[(session(1), harness(std::process::id()))]),
+            whose(
+                &own_end(&server),
+                vec![(session(1), harness(std::process::id()))]
+            ),
             Whose::Untold(Untold::Gone)
         );
+    }
+
+    /// The system names the holders of several connections from one walk, each by its own.
+    #[test]
+    fn the_holders_of_several_connections_are_named_by_one_look() {
+        let (listener, port) = listening();
+        let below = started(&format!("connects:{port}"));
+        let (theirs, id) = taken(listener);
+        let (listener, port) = listening();
+        let mine = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).expect("a connection");
+        let (server, _) = listener.accept().expect("the connection is taken");
+        let gone = {
+            let (listener, port) = listening();
+            drop(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).expect("a connection"));
+            let (mut server, _) = listener.accept().expect("the connection is taken");
+            assert_eq!(server.read(&mut [0; 1]).expect("its end"), 0);
+            connection(&server)
+        };
+        let of = |held: &Holders| match held {
+            Holders::Held(held) => held.iter().map(|holder| holder.id).collect(),
+            _ => Vec::new(),
+        };
+        let asked = [connection(&theirs), gone, connection(&server)];
+        let found: Vec<Vec<u32>> = super::super::system::holders(&asked)
+            .iter()
+            .map(of)
+            .collect();
+        assert_eq!(found, [vec![id], Vec::new(), vec![std::process::id()]]);
+        drop((mine, theirs));
+        ended(below);
+    }
+
+    /// The shell in which an agent runs its commands: Git Bash on Windows, as the harness finds it.
+    fn shell() -> std::path::PathBuf {
+        if cfg!(windows) {
+            crate::cli::statusline::git_bash(&|name| std::env::var_os(name), &|file| file.is_file())
+                .expect("Git Bash, which this test needs, as the tests of the repository need git")
+        } else {
+            "/bin/sh".into()
+        }
+    }
+
+    /// The words of a command that starts [`helper`] in ways that take it out of the tree of the
+    /// shell, each with a name. `xargs` adds the last word itself.
+    fn lines() -> Vec<(&'static str, String)> {
+        let client = format!("\"$HIVE_TEST_CLIENT\" {HELPER} --exact --ignored --nocapture");
+        let mut lines = vec![
+            ("env", format!("env X=1 {client}")),
+            ("nohup", format!("nohup {client}")),
+            ("xargs", format!("echo --quiet | xargs {client}")),
+            ("a shell of a shell", format!("sh -c '{client}; true'")),
+            ("the background", format!("( {client} & )")),
+        ];
+        if cfg!(windows) {
+            lines.push(("timeout", format!("timeout 50 {client}")));
+            lines.push(("bash", format!("bash -c '{client}'")));
+        }
+        // The shell goes on after each, so it runs the command in a process beside its own.
+        for (_, line) in &mut lines {
+            line.push_str("; true");
+        }
+        lines
+    }
+
+    /// Whose the tree of the system alone says that the connection `held` is, once that is none of
+    /// `harnesses`. Each of [`lines`] takes its command out of the tree of its shell, where a process
+    /// between the two ends right after it started the next, and on a machine at full load a test may
+    /// ask before that.
+    #[cfg(windows)]
+    fn out_of_the_tree(held: Connection, harnesses: &[(SessionId, Held)]) -> Whose {
+        let harnesses = harnesses.to_vec();
+        within(
+            move || loop {
+                let mut tree = WithNoEnvironment(OfTheSystem::default());
+                let climb = climbed(&holders(held), &harnesses, &mut tree);
+                if !matches!(climb, Whose::Session(..)) {
+                    break climb;
+                }
+                std::thread::yield_now();
+            },
+            "the command leaves the tree of its session, and so",
+        )
+    }
+
+    /// The tree of the system, which says nothing of an environment.
+    struct WithNoEnvironment(OfTheSystem);
+
+    impl Tree for WithNoEnvironment {
+        fn named(&mut self, id: u32) -> Named {
+            self.0.named(id)
+        }
+
+        fn around(&mut self, _: Process) -> Around {
+            Around::Unread
+        }
+
+        fn role(&mut self, process: Process) -> Role {
+            self.0.role(process)
+        }
+    }
+
+    /// What a session with more rights than the daemon starts is no more the person's than what any
+    /// other session does, though the system refuses the daemon the environment of both and a program
+    /// of Git Bash took the command out of the tree. The processes of the test take the right to read
+    /// their memory from everyone, which is what Windows makes of the rights of an administrator
+    /// for a process that has fewer.
+    #[cfg(windows)]
+    #[test]
+    fn a_command_below_a_harness_with_more_rights_is_not_taken_for_the_persons() {
+        use crate::daemon::inbox::sender::{NotThePersons, Persons, not_the_persons};
+
+        crate::daemon::harness::testing::without_the_right_to_debug();
+        let shell = shell();
+        let own = std::env::current_exe().expect("the test knows its program");
+        let own = own.to_str().expect("a path in plain text");
+        for (name, line) in lines() {
+            let (listener, port) = listening();
+            let asked = format!("connects:{port}");
+            let given = [
+                ("HIVE_TEST_CLIENT", own),
+                (ASKED, asked.as_str()),
+                (MORE_RIGHTS, "1"),
+            ];
+            let harness = Claude::runs(&shell, &line, &given);
+            harness.has_more_rights();
+            let (stream, _) = taken(listener);
+            let mut watched = Watched::new(Arc::new(watch::OfTheSystem));
+            watched.watch(&[session(1)], harness.id(), Timestamp::MIN);
+            assert!(watched.knows(session(1)), "{name}: the harness counts");
+            assert_eq!(watched.closed(), Some((session(1), harness.id())), "{name}");
+            let connection = own_end(&stream);
+            let alone = out_of_the_tree(connection.connection, &watched.harnesses());
+            assert_eq!(
+                alone,
+                Whose::Unplaced(Untold::Gone, Around::Unread),
+                "{name}"
+            );
+            let whose = whose(&connection, watched.harnesses());
+            let judged = |closed| not_the_persons(whose, Persons::Code, None, closed);
+            let (of, id) = (session(1), harness.id());
+            if name == "the background" {
+                // The shell that stays between the two is one of the test, so its environment reads
+                // and names the harness.
+                assert_eq!(whose, Whose::Session(of, id), "{name}");
+                assert_eq!(
+                    judged(watched.closed()),
+                    Some(NotThePersons::PageOfASession(of, id))
+                );
+                continue;
+            }
+            assert_eq!(
+                whose,
+                Whose::Unplaced(Untold::Gone, Around::Unread),
+                "{name}"
+            );
+            assert_eq!(
+                judged(watched.closed()),
+                Some(NotThePersons::PageMayBeOfASession(of, id)),
+                "{name}"
+            );
+            assert_eq!(judged(None), None, "{name}: by the rights alone");
+            drop(stream);
+        }
+    }
+
+    /// A command that an agent runs in an ordinary way is its session's, also where the program that
+    /// starts it leaves it with a parent that ended, as Git Bash does on Windows for each of these,
+    /// and a shell that puts it into the background everywhere. The harness is one that a hook
+    /// named, by the rule of the daemon.
+    #[test]
+    fn a_command_that_another_program_starts_below_a_harness_is_the_sessions() {
+        let shell = shell();
+        let own = std::env::current_exe().expect("the test knows its program");
+        let own = own.to_str().expect("a path in plain text");
+        for (name, line) in lines() {
+            let (listener, port) = listening();
+            let asked = format!("connects:{port}");
+            let given = [("HIVE_TEST_CLIENT", own), (ASKED, asked.as_str())];
+            let harness = Claude::runs(&shell, &line, &given);
+            let (stream, client) = taken(listener);
+            let mut watched = Watched::new(Arc::new(watch::OfTheSystem));
+            watched.watch(&[session(1)], harness.id(), Timestamp::MIN);
+            let harnesses = watched.harnesses();
+            assert_eq!(harnesses.len(), 1, "{name}: the harness counts");
+            let connection = own_end(&stream);
+            assert_eq!(held_by(connection.connection), Some(vec![client]), "{name}");
+            let mut tree = WithNoEnvironment(OfTheSystem::default());
+            let climb = climbed(&holders(connection.connection), &harnesses, &mut tree);
+            if cfg!(windows) || name == "the background" {
+                assert!(
+                    matches!(climb, Whose::NoSession | Whose::Unplaced(..)),
+                    "{name}: the tree alone says {climb:?}"
+                );
+            }
+            assert_eq!(
+                whose(&connection, harnesses),
+                Whose::Session(session(1), harness.id()),
+                "{name}"
+            );
+            drop(stream);
+        }
+    }
+
+    /// A session that started the daemon in its own tree is still a session: the daemon descends from
+    /// its harness, which counts as one all the same.
+    #[test]
+    fn a_session_that_started_the_daemon_in_its_own_tree_is_a_session() {
+        let own = std::env::current_exe().expect("the test knows its program");
+        let own = own.to_str().expect("a path in plain text");
+        let (listener, port) = listening();
+        let asked = format!("daemon:{port}");
+        let line = format!("\"$HIVE_TEST_CLIENT\" {HELPER} --exact --ignored --nocapture; true");
+        let given = [("HIVE_TEST_CLIENT", own), (ASKED, asked.as_str())];
+        let harness = Claude::runs(&shell(), &line, &given);
+        let (stream, daemon) = taken(listener);
+        assert_ne!(daemon, 0, "the harness of the session does not count");
+        drop(stream);
+        drop(harness);
+    }
+
+    /// The same commands from a shell that no session started are no session's, whether their
+    /// environment names no harness or one that ended.
+    #[test]
+    fn a_command_that_another_program_starts_outside_a_session_is_no_sessions() {
+        let shell = shell();
+        let own = std::env::current_exe().expect("the test knows its program");
+        let ended_harness = {
+            let harness = Claude::start();
+            harness.id().to_string()
+        };
+        let harness = Claude::start();
+        let mut watched = Watched::new(Arc::new(watch::OfTheSystem));
+        watched.watch(&[session(1)], harness.id(), Timestamp::MIN);
+        for (name, line) in lines() {
+            for named in [None, Some(&ended_harness)] {
+                let (listener, port) = listening();
+                let mut command = Command::new(&shell);
+                command
+                    .arg("-c")
+                    .arg(&line)
+                    .env("HIVE_TEST_CLIENT", &own)
+                    .env(ASKED, format!("connects:{port}"))
+                    .env_remove("CLAUDE_PID")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                if let Some(named) = named {
+                    command.env("CLAUDE_PID", named);
+                }
+                let mut child = command.spawn().expect("the shell starts");
+                let (stream, _) = taken(listener);
+                let told = whose(&own_end(&stream), watched.harnesses());
+                assert!(
+                    matches!(told, Whose::NoSession | Whose::Unplaced(..)),
+                    "{name}, with {named:?}: {told:?}"
+                );
+                drop(stream);
+                within(move || child.wait(), "the shell ends").expect("the shell is waited for");
+            }
+        }
     }
 
     #[test]
@@ -749,8 +1511,91 @@ mod windows {
         MIB_TCPROW_OWNER_MODULE,
     };
 
-    use super::super::system::{Entry, Row as _, TRIES, found, of_tables, port, read, rows};
+    use super::super::system::{
+        Asked, Entry, ID, Listed, MADE, PARENT, Row as _, TRIES, found, listed, of_tables, port,
+        read, rows,
+    };
     use super::*;
+
+    /// The records of a snapshot as Windows lays them, each of `EACH` bytes and naming how far the
+    /// next one lies: of each process its id, its parent and the time at which it was made.
+    fn snapshot_of(processes: &[(u32, u32, u64)]) -> Vec<u64> {
+        const EACH: usize = 256;
+        let mut bytes = vec![0_u8; EACH * processes.len()];
+        for (at, &(id, parent, made)) in processes.iter().enumerate() {
+            let record = &mut bytes[at * EACH..][..EACH];
+            let next = if at + 1 == processes.len() { 0 } else { EACH };
+            let next = u32::try_from(next).expect("a length");
+            record[..4].copy_from_slice(&next.to_ne_bytes());
+            record[ID..][..4].copy_from_slice(&id.to_ne_bytes());
+            record[PARENT..][..4].copy_from_slice(&parent.to_ne_bytes());
+            record[MADE..][..8].copy_from_slice(&made.to_ne_bytes());
+        }
+        let (words, _) = bytes.as_chunks::<8>();
+        words.iter().copied().map(u64::from_ne_bytes).collect()
+    }
+
+    #[test]
+    fn a_snapshot_reads_to_its_last_record_and_not_past_its_buffer() {
+        let of = |parent, made| Listed { parent, made };
+        let buffer = snapshot_of(&[(4, 0, 7), (900, 4, 1 << 40), (1204, 900, 2 << 40)]);
+        let read = listed(&buffer).expect("three records");
+        assert_eq!(read.len(), 3);
+        assert_eq!(read.get(&4), Some(&of(0, 7)));
+        assert_eq!(read.get(&900), Some(&of(4, 1 << 40)), "a time of two words");
+        assert_eq!(read.get(&1204), Some(&of(900, 2 << 40)));
+        assert_eq!(
+            listed(&buffer[..buffer.len() - 32]),
+            None,
+            "a record that the buffer ends within"
+        );
+        assert_eq!(listed(&[]), None);
+        // The climb goes by the snapshot alone, whatever this user may open.
+        let mut tree = OfTheSystem(Asked(Some(Some(read))));
+        for (harness, whose) in [
+            (under(900, 1 << 40), Whose::Session(session(1), 900)),
+            (under(900, 3), Whose::NoSession),
+        ] {
+            let harnesses = [(session(1), harness)];
+            assert_eq!(
+                climbed(&super::held(&[1204]), &harnesses, &mut tree),
+                whose,
+                "{harness:?}"
+            );
+        }
+    }
+
+    /// The service of Windows below which the browser and the terminal of a person stand is one that
+    /// the person's user may not open, and so are the processes of the system. The snapshot names
+    /// the parent and the time of each, and agrees with the sources where those may ask.
+    #[test]
+    fn the_tree_names_a_process_that_this_user_may_not_open() {
+        use crate::daemon::sources::{Seen, seen};
+        let mut tree = OfTheSystem::default();
+        let Named::Runs { parent, .. } = tree.named(4) else {
+            panic!("Windows runs its own process, of the id 4");
+        };
+        assert_eq!(parent, None, "the root of the tree");
+        let Asked(Some(Some(all))) = &tree.0 else {
+            panic!("the snapshot was taken");
+        };
+        let ids: Vec<u32> = all.keys().copied().filter(|id| *id != 0).collect();
+        assert!(ids.contains(&std::process::id()));
+        for id in ids {
+            let Named::Runs { made, .. } = tree.named(id) else {
+                panic!("the snapshot names {id}");
+            };
+            if let Seen::Runs(process) = seen(id)
+                && made != Some(process.made)
+            {
+                assert!(
+                    made.is_none_or(|made| process.made > made),
+                    "the sources name {id} at {}, and the snapshot at {made:?}",
+                    process.made
+                );
+            }
+        }
+    }
 
     /// A word of four bytes of a table as Windows lays it in memory.
     fn word(bytes: [u8; 4]) -> u32 {
@@ -975,12 +1820,12 @@ mod windows {
             ..MIB_TCPROW_OWNER_MODULE::default()
         };
         assert_eq!(
-            of_tables(connection(), Some(vec![row]), None),
-            Holders::Held(vec![maker(77, 1234)])
+            of_tables(&[connection()], Some(vec![row]), None),
+            [Holders::Held(vec![maker(77, 1234)])]
         );
         assert_eq!(
-            of_tables(connection(), None, Some(Vec::new())),
-            Holders::Unanswered,
+            of_tables(&[connection()], None, Some(Vec::new())),
+            [Holders::Unanswered],
             "without the table of IPv4"
         );
     }
@@ -996,7 +1841,7 @@ mod windows {
                 &[(session(1), under(3, 30))],
                 &mut five()
             ),
-            Whose::Session(session(1)),
+            Whose::Session(session(1), 3),
             "the process 4, made at 40, made the end at 45"
         );
         let mut tree = five();
@@ -1038,8 +1883,16 @@ mod linux {
     #[cfg(target_endian = "little")]
     #[test]
     fn a_row_of_the_table_reads_as_linux_writes_it() {
-        use super::super::system::read;
+        use super::super::system::{Row, socket};
 
+        // The user and the inode of the row, where it is the client's of the connection.
+        let read = |line: &str, connection: Connection| {
+            let row = Row::read(line)?;
+            let clients = connection.is_clients(row.local, row.remote);
+            clients.then_some((row.user, row.inode))
+        };
+        assert_eq!(socket("socket:[12345]"), Some(12345));
+        assert_eq!(socket("pipe:[12345]"), None);
         assert_eq!(read(ROW, connection()), Some((1000, 12345)));
         let mapped = ROW.replace("0100007F:", "0000000000000000FFFF00000100007F:");
         assert_eq!(

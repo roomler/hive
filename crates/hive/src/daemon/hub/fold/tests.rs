@@ -57,11 +57,12 @@ use super::{
     ADDED_AT_MOST, AGAIN_MS, ANSWERS_FAIL, Hashes, Held, Joined, STEP, STEP_MS, WRITE_MS, rows_of,
 };
 use crate::daemon::diagnostics::{Diagnostics, Queue};
+use crate::daemon::harness::Role;
 use crate::daemon::keep::QUEUE_OF_JOBS;
 use crate::daemon::keep::testing::Holding;
 use crate::daemon::listen::{CLOSE_EVERY, tick_of_the_ends};
 use crate::daemon::served::Handing;
-use crate::daemon::sources::{Process, Seen};
+use crate::daemon::sources::{Process, Seen, Shown};
 use crate::daemon::stamp::{STAMP, Stamp};
 use crate::daemon::telemetry::{NotReceived, Received, Receiver, Signal};
 use crate::daemon::unseen::Unended;
@@ -2953,6 +2954,14 @@ impl Processes for Harnesses {
         } else {
             Seen::Runs(Process { id, made: 1 })
         }
+    }
+
+    fn role(&self, _: Process) -> Role {
+        Role::Harness
+    }
+
+    fn shown(&self, _: Process) -> Shown {
+        Shown::Open
     }
 }
 

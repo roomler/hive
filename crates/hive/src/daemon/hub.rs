@@ -149,13 +149,15 @@ use hive_adapter::{
 };
 use hive_api::contract::command::{Accepted, COMMAND, command_id};
 use hive_api::contract::cursor::{AnyUuid, Cursor};
-use hive_api::contract::door::{Admitted, Asked, Door, Reached, Token, admit, headers};
+use hive_api::contract::door::{
+    Admitted, Asked, Door, OpenRequest, Reached, Token, admit, headers, read_body,
+};
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::findings::FindingView;
 use hive_api::contract::live::{CONTENT_TYPE, Frame};
 use hive_api::contract::resource::Resource;
 use hive_api::contract::router::RouterSessionView;
-use hive_api::contract::routes::{Method, ROUTES, Takes};
+use hive_api::contract::routes::{Method, ROUTES, Takes, path_value};
 use hive_api::server::events::Listing;
 use hive_api::server::read::{Made, Projected, Rows, Views, World};
 use hive_api::server::rows::Named;
@@ -201,7 +203,9 @@ use self::fold::{Fold, RowsOf};
 use super::diagnostics::Diagnostics;
 use super::ends::{Ends, Gone, KeptEnd};
 use super::findings::{Found as Findings, Recorded};
+use super::holder::Whose;
 use super::hook_key::{self, Ask as KeyAsk, Judged, Keys, NotGiven, gone_on};
+use super::inbox::sender::{self, Persons};
 use super::inbox::{self as items, Unwritten};
 use super::keep::{Busy, Keeper};
 use super::live::{Ending, Growth, OwnReader, Place, Places, Watch};
@@ -222,7 +226,7 @@ use super::telemetry::{
 };
 use super::twins::{Door as HookDoor, Name, Twins};
 use super::unseen::{Fate, UNSEEN_FOR_MS, Unended, Unseen, held_past};
-use super::watch::{HARNESS_PROCESS, Lost, Watched, harness_process};
+use super::watch::{HARNESS_PROCESS, Held, Lost, Watched, harness_process};
 use super::{parts, ui};
 use crate::cli::hook::Dropped;
 use crate::rules::daemon::Rules;
@@ -1469,6 +1473,7 @@ where
         let priced = given.prices.unwrap_or_else(no_prices);
         let followers = followed(&parts.installation.zone, Some(priced.clone()));
         let taken = Arc::new(Mutex::new(Taken::in_memory(parts.clock.now())));
+        let watch = Watched::default().saying(&parts.diagnostics);
         let mut hub = Self {
             writes: Writes::Own(parts.store),
             flight: Arc::default(),
@@ -1505,7 +1510,7 @@ where
             assets: ui::ASSETS,
             places: Places::new(),
             growth: Growth::new(None),
-            watch: Arc::new(Mutex::new(Watched::default())),
+            watch: Arc::new(Mutex::new(watch)),
             quiet: Quiet::default(),
             unseen: Unseen::default(),
             records: BTreeMap::new(),
@@ -1628,7 +1633,7 @@ where
     /// Asks `processes` what runs, in place of the system, for the watch of the harnesses.
     #[cfg(test)]
     pub(crate) fn watch_with(&mut self, processes: Arc<dyn super::watch::Processes>) {
-        *lock(&self.watch) = Watched::new(processes);
+        *lock(&self.watch) = Watched::new(processes).saying(&self.diagnostics);
     }
 
     /// The watch of the harnesses, under its lock.
@@ -2711,6 +2716,76 @@ where
         token_of_api_json(&self.own, &self.door, headers)
     }
 
+    /// The harnesses against which the system is asked whose a request with the body `body` is, where
+    /// the request is for what only the person does and does not carry the credential of a page, or
+    /// `None` for any other request (`inbox/sender.rs`), and for one that hands in a code that does
+    /// not wait to be used, which its route refuses. The socket asks the system outside the lock of
+    /// the hub, and hands what it said to [`Hub::not_the_persons`].
+    pub fn asks_whose(&self, asked: &Asked<'_>, body: &[u8]) -> Option<Vec<(SessionId, Held)>> {
+        match self.persons(asked)? {
+            Persons::Item(_) => self.token_of_api_json(asked.headers).ok()?,
+            Persons::Code => {}
+            Persons::Page => {
+                // Read as its route reads it, so no body is a code there and none here.
+                let given: OpenRequest = read_body(body).ok()?;
+                // It is used on a copy, so the code still waits for the request that may use it.
+                let mut waiting = self.door.codes.clone();
+                waiting.redeem(&given.code, self.clock.now()).ok()?;
+            }
+        }
+        Some(lock(&self.watch).harnesses())
+    }
+
+    /// The refusal of a request for what only the person does that is not the person's, given
+    /// `whose` the system said that its connection is, or `None` where it is the person's, which its
+    /// route then answers. Whose it is comes first, so a session is refused on an item that the view
+    /// does not hold as well.
+    pub fn not_the_persons(&self, asked: &Asked<'_>, whose: Whose) -> Option<Answer> {
+        let persons = self.persons(asked)?;
+        // The live session that asked the item, where the view holds the item and one asked it.
+        let asker: Option<SessionId> = match persons {
+            Persons::Item(item) => {
+                let followers = self.projections();
+                let entry = one_of::<Inbox>(&followers).entry(item);
+                let tree = tree_of(&followers);
+                entry
+                    .and_then(|entry| entry.session)
+                    .filter(|session| !done(tree, *session))
+            }
+            Persons::Code | Persons::Page => None,
+        };
+        let (unheld, closed) = {
+            let watch = lock(&self.watch);
+            (asker.filter(|asker| !watch.knows(*asker)), watch.closed())
+        };
+        let not = sender::not_the_persons(whose, persons, unheld, closed);
+        if not.is_none()
+            && let Some(line) = sender::not_placed(whose, persons)
+        {
+            self.diagnostics.say(line);
+        }
+        not.map(|not| server::problem(&not.refuses(), &[]))
+    }
+
+    /// What of that which only the person does a request asks, where the door passes it while the
+    /// setting steer is on, or `None` for any other request.
+    fn persons(&self, asked: &Asked<'_>) -> Option<Persons> {
+        if !self.door.steer {
+            return None;
+        }
+        match admit(&self.door, asked).ok()?.reach() {
+            Reached::Credential { route, params, .. } => match route.id {
+                "inbox.answer" | "inbox.defer" => {
+                    path_value(&params, "item").ok().map(Persons::Item)
+                }
+                "codes.make" => Some(Persons::Code),
+                _ => None,
+            },
+            Reached::Code { route, .. } => (route.id == "open.redeem").then_some(Persons::Page),
+            _ => None,
+        }
+    }
+
     /// Whether the key of the hooks admits a request that the door refused for an unknown token,
     /// and the harness of its path where it does: a `POST` to the path of a hook, with the key or
     /// the previous key within its grace (`hook_key.rs`, What it admits). It counts nothing: the
@@ -3602,6 +3677,9 @@ where
                     continue;
                 };
                 if done(tree, session) || tree.launched(session) {
+                    // The watch does not follow it by this record, and its process is a session's
+                    // all the same while it runs.
+                    watch.name_record(session, record);
                     continue;
                 }
                 let written = record
@@ -5271,7 +5349,7 @@ mod fold;
 pub(crate) mod closer;
 
 #[cfg(test)]
-mod inboxed;
+pub(crate) mod inboxed;
 
 #[cfg(test)]
 mod late;
@@ -9579,6 +9657,14 @@ mod tests {
                 } else {
                     Said::Runs(Process { id, made: 1 })
                 }
+            }
+
+            fn role(&self, _: crate::daemon::sources::Process) -> crate::daemon::harness::Role {
+                crate::daemon::harness::Role::Harness
+            }
+
+            fn shown(&self, _: crate::daemon::sources::Process) -> crate::daemon::sources::Shown {
+                crate::daemon::sources::Shown::Open
             }
         }
 
