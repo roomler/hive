@@ -193,7 +193,7 @@ impl FileStore {
 
     /// The encrypted file of the vault `vault`, whose identity is kept where the opening of the
     /// store of the system `opened` says: in that store where it opened, in the key file where no
-    /// store of the system answers ([`BackendError::Unavailable`]), and nowhere where the store
+    /// store of the system answers ([`BackendError::leaves_the_file`]), and nowhere where the store
     /// refused at the opening, whose refusal is then the answer of every read of the key. The
     /// opener of the vault passes the answer of [`super::system::open`] as it came, with the store
     /// in an [`Arc`] that [`super::Backends::system`] holds too.
@@ -205,7 +205,7 @@ impl FileStore {
     ) -> Self {
         self.keeper = match opened {
             Ok(store) => Keeper::Store(store, vault.clone()),
-            Err(BackendError::Unavailable(_)) => Keeper::KeyFile,
+            Err(error) if error.leaves_the_file() => Keeper::KeyFile,
             Err(error) => Keeper::Refused(error),
         };
         self

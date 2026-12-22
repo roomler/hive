@@ -27,6 +27,7 @@ use std::sync::Arc;
 
 use hive_core::clock::NoEntropy;
 use hive_core::event::secret::Delivery;
+use hive_core::handle::Handle;
 use hive_core::id::NodeId;
 use hive_vault::backends::system::{self, SystemPlace};
 use hive_vault::backends::{Backend, BackendError, Interaction};
@@ -182,8 +183,49 @@ fn store_of(home: &Path, by: By) -> Result<Result<Box<dyn Backend>, BackendError
     };
     Ok(match system_of(home)? {
         System::Own => system::open(&SystemPlace::Own, interaction),
-        System::None => Err(BackendError::Unavailable(NAMES_NONE.to_owned())),
+        System::None => Err(BackendError::NoStore(NAMES_NONE.to_owned())),
     })
+}
+
+/// The most handles that the words of [`away`] name.
+const NAMED: usize = 8;
+
+/// The words of a key of the matcher that a store which does not answer, `why`, may hold: what is
+/// kept there, the values of `kept`, and the two ways on, the store reached again or given up. A
+/// handle is no secret, and no value is in them.
+fn away(why: &BackendError, kept: &[Handle]) -> String {
+    let none = matches!(why, BackendError::NoStore(_));
+    let holds = if kept.is_empty() {
+        "so the store of the system may hold it".to_owned()
+    } else {
+        let mut names: Vec<&str> = kept.iter().take(NAMED).map(Handle::as_str).collect();
+        let more = format!("{} more", kept.len().saturating_sub(NAMED));
+        if kept.len() > NAMED {
+            names.push(&more);
+        }
+        format!("and the store of the system keeps {}", names.join(", "))
+    };
+    let back = if none {
+        format!("take that line out of {SETTINGS} and run this where the store answers")
+    } else {
+        "run this where the store answers".to_owned()
+    };
+    let mut steps = Vec::new();
+    if !none {
+        steps.push(format!("write system = \"none\" to {SETTINGS} of the home"));
+    }
+    if !kept.is_empty() {
+        steps.push("remove each of these handles with hive secrets remove".to_owned());
+    }
+    steps.push("run hive secrets check".to_owned());
+    if !kept.is_empty() {
+        steps.push("add them again".to_owned());
+    }
+    format!(
+        "{why}; the key of the matcher is not in the encrypted file, {holds}: {back}, or, where \
+         that store is gone for good, {}",
+        steps.join(", then ")
+    )
 }
 
 /// Opens the vault of `home` for `by`, and makes it where it does not stand: for the person's
@@ -245,6 +287,7 @@ fn opening(home: &Path, node: NodeId, system: Result<Box<dyn Backend>, BackendEr
 pub fn said(error: &VaultError) -> String {
     match error {
         VaultError::Backend(error) => error.to_string(),
+        VaultError::Away { why, kept } => away(why, kept),
         VaultError::Book(error) => format!("the book of the vault does not read: {error}"),
         VaultError::Busy => "another command changes the vault now; run this one again".to_owned(),
         VaultError::Unknown(handle) => {

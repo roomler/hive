@@ -3,7 +3,7 @@
 //! shares, the folder is one of the test's own, and the clock is simulated.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -141,11 +141,21 @@ fn kit_with(test: &str, files: Arc<dyn Files>) -> Kit {
 /// The vault in the folder `root` on node 1, over `system` and `files`, with the keys of
 /// `seed`.
 fn opened(root: &Path, system: Box<dyn Backend>, files: Arc<dyn Files>, seed: u64) -> Vault {
+    opened_over(root, Ok(system), files, seed)
+}
+
+/// [`opened`] over `system`, or over no store of the system and why none answers.
+fn opened_over(
+    root: &Path,
+    system: Result<Box<dyn Backend>, BackendError>,
+    files: Arc<dyn Files>,
+    seed: u64,
+) -> Vault {
     let at = Timestamp::from_unix_millis(1_800_000_000_000).unwrap();
     Vault::open(Opening {
         folder: root.to_path_buf(),
         node: node(1),
-        system: Ok(system),
+        system,
         files,
         clock: Arc::new(SimulatedClock::new(at)),
         entropy: Arc::new(SeededEntropy::new(3)),
@@ -1994,6 +2004,262 @@ fn a_value_that_a_check_under_a_new_key_cannot_read_keeps_the_matcher_closed() {
     assert!(kit.vault.check().unwrap()[1].read.is_err());
     assert!(kit.vault.record(&second).unwrap().unwrap().seen);
     assert_eq!(found(&kit.vault, &text), [first, second]);
+}
+
+/// The files of a vault that a command may write: its book, its prints, its key file and the names
+/// of its encrypted files.
+fn written_files(folder: &Folder) -> (Vec<u8>, Vec<u8>, bool, Vec<PathBuf>) {
+    let read = |path: PathBuf| std::fs::read(path).unwrap_or_default();
+    let files = [folder.files(), folder.files().join("acme")]
+        .iter()
+        .flat_map(|folder| PlainFiles.list(folder).unwrap())
+        .collect();
+    (
+        read(folder.book()),
+        read(folder.known()),
+        folder.file_key().exists(),
+        files,
+    )
+}
+
+/// Why no store of the system answers a person who came by `ssh` and has no session bus.
+fn no_bus() -> BackendError {
+    BackendError::Unavailable("no session bus answers".to_owned())
+}
+
+/// Why no store of the system answers where the person says that the node has none.
+fn named_none() -> BackendError {
+    BackendError::NoStore("the settings name none".to_owned())
+}
+
+/// The vault of `kit` on node 1 where no store of the system answers, as `why` says.
+fn away_from(kit: &Kit, why: BackendError) -> Vault {
+    let folder = kit.scratch.folder();
+    opened_over(folder.root(), Err(why), Arc::new(PlainFiles), 11)
+}
+
+/// The answer where the store that does not answer, as `why` says, may hold the key of the matcher
+/// and keeps the values of `kept`.
+fn out_of_reach(why: BackendError, kept: &[&Handle]) -> VaultError {
+    VaultError::Away {
+        why,
+        kept: kept.iter().map(|handle| (*handle).clone()).collect(),
+    }
+}
+
+/// An add of `handle` to the encrypted file.
+fn in_the_file(handle: &Handle) -> Add {
+    Add {
+        backend: Some(BackendKind::File),
+        ..adding(handle)
+    }
+}
+
+/// Where no store of the system answers a command, a key of the matcher that a vault with a value
+/// in that store records is out of reach and not missing: a check and an add name that value, make
+/// no key in the encrypted file and change nothing, and the matcher still stands for a command that
+/// the store answers. So it is where the person says that the node has no store, until no record
+/// names a value in it: a check then makes the prints again without the store.
+#[test]
+fn a_command_that_no_store_of_the_system_answers_makes_no_key_of_the_matcher() {
+    let kit = kit("check-no-store");
+    let kept = kit.add("acme/kept", Delivery::Environment, everything(), 0);
+    let filed = handle("acme/filed");
+    let values = kit.canary.values();
+    kit.vault
+        .add(in_the_file(&filed), Secret::new(values[1].clone()))
+        .unwrap();
+    let folder = kit.scratch.folder();
+    let before = written_files(&folder);
+    let text = [text_of(&values[0]), text_of(&values[1])].concat();
+    let another = handle("acme/another");
+    for why in [no_bus(), named_none()] {
+        let away = away_from(&kit, why.clone());
+        let refused = out_of_reach(why, &[&kept]);
+        assert_eq!(
+            away.check().err().as_ref(),
+            Some(&refused),
+            "a check takes a key that is out of reach for one that is lost: Vault::check"
+        );
+        for add in [adding(&another), in_the_file(&another)] {
+            assert_eq!(
+                away.add(add, Secret::new(values[2].clone())).err().as_ref(),
+                Some(&refused),
+                "an add says that the key is missing, or makes one: Vault::add"
+            );
+        }
+        assert_eq!(away.matcher().err(), Some(refused), "the matcher is closed");
+        assert!(
+            written_files(&folder) == before,
+            "a command that the store did not answer changed the vault"
+        );
+        assert_eq!(found(&kit.vault, &text), [kept.clone(), filed.clone()]);
+    }
+
+    let gone = away_from(&kit, named_none());
+    let removed = gone.remove(&kept).unwrap();
+    assert!(gone.finish(removed).is_err(), "the store keeps the entry");
+    let checked = gone.check().unwrap();
+    assert_eq!(checked.len(), 1);
+    assert_eq!(checked[0].read, Ok(()));
+    gone.add(adding(&kept), Secret::new(values[0].clone()))
+        .unwrap();
+    assert_eq!(found(&gone, &text), [kept, filed]);
+}
+
+/// The key is out of reach as well where the book names no value in the store and the vault keeps
+/// a print that was taken under it: the one of a handle that another command removes now, whose
+/// removal may be taken back, the one of a removed handle, which stays for a session that may
+/// still hold the value, and the one of a value in the encrypted file. Only where the person says
+/// that the node has no store does a check make another key, and the print of a removed handle goes.
+#[test]
+fn a_print_that_the_vault_keeps_holds_its_key_while_no_store_answers() {
+    let kit = kit("prints-no-store");
+    let value = kit.add("acme/removed", Delivery::Environment, everything(), 0);
+    let folder = kit.scratch.folder();
+    let values = kit.canary.values();
+    let text = [text_of(&values[0]), text_of(&values[1])].concat();
+    let away = away_from(&kit, no_bus());
+    let refused = out_of_reach(no_bus(), &[]);
+
+    let change = kit.vault.remove(&value).unwrap();
+    assert_eq!(away.check().err().as_ref(), Some(&refused));
+    kit.vault.undo(change).unwrap();
+    assert_eq!(found(&kit.vault, &text), std::slice::from_ref(&value));
+
+    let change = kit.vault.remove(&value).unwrap();
+    kit.vault.finish(change).unwrap();
+    let filed = handle("acme/filed");
+    kit.vault
+        .add(in_the_file(&filed), Secret::new(values[1].clone()))
+        .unwrap();
+    let before = written_files(&folder);
+    assert_eq!(away.check().err().as_ref(), Some(&refused));
+    let another = Secret::new(values[2].clone());
+    assert_eq!(
+        away.add(adding(&handle("acme/another")), another).err(),
+        Some(refused),
+        "an add says that the key is missing: Vault::out_of_reach"
+    );
+    assert!(written_files(&folder) == before, "the vault is changed");
+    assert_eq!(found(&kit.vault, &text), [value, filed.clone()]);
+
+    let gone = away_from(&kit, named_none());
+    assert_eq!(gone.check().unwrap().len(), 1);
+    assert_eq!(found(&gone, &text), [filed]);
+}
+
+/// A key of the encrypted file that is not the one recorded, as in the entry without an id of a
+/// build before the ids, is not taken while the store that may hold the recorded one does not
+/// answer: the prints of the value in that store stay.
+#[test]
+fn another_key_in_the_file_is_not_taken_while_no_store_answers() {
+    let kit = kit("another-key-no-store");
+    let kept = kit.add("acme/kept", Delivery::Environment, everything(), 0);
+    let folder = kit.scratch.folder();
+    let file = crate::backends::file::FileStore::new(folder.clone(), Arc::new(PlainFiles));
+    let without_id = EntryName::matcher_without_id(kit.vault.id());
+    file.put(&without_id, &Secret::new(vec![9; MATCHER_KEY]))
+        .unwrap();
+    let before = written_files(&folder);
+    assert_eq!(
+        away_from(&kit, no_bus()).check().err(),
+        Some(out_of_reach(no_bus(), &[&kept])),
+        "a check takes prints under another key than the one that the store may hold"
+    );
+    assert!(written_files(&folder) == before, "the vault is changed");
+    let text = text_of(&kit.canary.values()[0]);
+    assert_eq!(found(&kit.vault, &text), [kept]);
+}
+
+/// So it is where the vault holds no print, as after a check under a new key that read no value: an
+/// add and a rotation, which make the key of a vault without prints, make none while the store that
+/// keeps a value and may hold the recorded key does not answer, and an add makes no key of the
+/// encrypted file.
+#[test]
+fn a_vault_without_prints_makes_no_key_while_the_store_of_a_value_does_not_answer() {
+    for of_a_file in [false, true] {
+        let kit = kit(&format!("no-prints-no-store-{of_a_file}"));
+        let kept = kit.add("acme/kept", Delivery::Environment, everything(), 0);
+        let filed = handle("acme/filed");
+        let values = kit.canary.values();
+        let folder = kit.scratch.folder();
+        if of_a_file {
+            let value = Secret::new(values[1].clone());
+            kit.vault.add(in_the_file(&filed), value).unwrap();
+            for file in PlainFiles.list(&folder.files().join("acme")).unwrap() {
+                PlainFiles.remove(&file).unwrap();
+            }
+        }
+        kit.take(&kit.key_entry()).unwrap();
+        kit.take(&kit.entry(&kept)).unwrap();
+        let checked = kit.vault.check().unwrap();
+        assert!(checked.iter().all(|one| one.read.is_err()));
+        assert!(kit.vault.records().unwrap().iter().all(|one| !one.seen));
+        let before = written_files(&folder);
+        assert_eq!(before.2, of_a_file, "the key of the encrypted file");
+        let away = away_from(&kit, no_bus());
+        let value = Secret::new(values[2].clone());
+        let refused = if of_a_file {
+            away.rotate(&filed, value).err()
+        } else {
+            away.add(adding(&filed), value).err()
+        };
+        assert_eq!(
+            refused,
+            Some(out_of_reach(no_bus(), &[&kept])),
+            "a key is made beside the one that the store may hold: Vault::match_key"
+        );
+        assert!(
+            written_files(&folder) == before,
+            "a command that the store did not answer changed the vault, of a file: {of_a_file}"
+        );
+    }
+}
+
+/// A value in the store that no print is taken of, as it is too short, and one of another node say
+/// nothing of the key of this node: with no store, an add of a vault without prints makes the key in
+/// the encrypted file, and so does a check where the person says that the node has no store.
+#[test]
+fn a_value_whose_prints_this_node_does_not_take_from_the_store_holds_nothing_back() {
+    let kit = kit("no-store-needed");
+    let short = Add {
+        delivery: Some(Delivery::Brokered),
+        ..adding(&handle("acme/short"))
+    };
+    kit.vault
+        .add(short, Secret::new(b"short".to_vec()))
+        .unwrap();
+    let values = kit.canary.values();
+    let folder = kit.scratch.folder();
+    let first = handle("acme/first");
+    let here = away_from(&kit, no_bus());
+    here.add(adding(&first), Secret::new(values[0].clone()))
+        .unwrap();
+    assert_eq!(found(&here, &text_of(&values[0])), [first]);
+
+    let kept = kit.add("acme/kept", Delivery::Environment, everything(), 1);
+    for key in PlainFiles.list(&folder.files()).unwrap() {
+        PlainFiles.remove(&key).unwrap();
+    }
+    assert_eq!(
+        away_from(&kit, named_none()).check().err(),
+        Some(out_of_reach(named_none(), &[&kept])),
+        "the value of this node"
+    );
+    let of_another_node = Vault::open(Opening {
+        folder: folder.root().to_path_buf(),
+        node: node(2),
+        system: Err(named_none()),
+        files: Arc::new(PlainFiles),
+        clock: Arc::new(SimulatedClock::new(
+            Timestamp::from_unix_millis(1_800_000_000_000).unwrap(),
+        )),
+        entropy: Arc::new(SeededEntropy::new(3)),
+        keys: Arc::new(SeededKeys::new(11)),
+    })
+    .unwrap();
+    assert!(of_another_node.check().is_ok(), "the value of another node");
 }
 
 /// A store over `kept` that runs `meanwhile` at its first read of a value, as a store that asks the

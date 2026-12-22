@@ -188,10 +188,22 @@ pub enum BackendError {
     },
     /// The store would ask the person for a yes, and the vault was opened without a person.
     Asks,
-    /// No store of this kind answers on this node, and why.
+    /// No store of this kind answers on this node, and why. The node may have one that another
+    /// session of the person reaches, as a session with a bus does on Linux.
     Unavailable(String),
+    /// The node has no store of the system, as the person says in the settings of the home, and
+    /// where they say so. What only such a store kept is lost to the node.
+    NoStore(String),
     /// The store refused, with the code and the words of the system.
     Failed(String),
+}
+
+impl BackendError {
+    /// Whether an opening of the store of the system that ended so leaves the encrypted file as
+    /// the store of the node: no store answers, or the node has none.
+    pub fn leaves_the_file(&self) -> bool {
+        matches!(self, Self::Unavailable(_) | Self::NoStore(_))
+    }
 }
 
 impl fmt::Display for BackendError {
@@ -204,7 +216,7 @@ impl fmt::Display for BackendError {
             Self::Asks => {
                 f.write_str("the store asks the person for a yes: run hive secrets check")
             }
-            Self::Unavailable(why) => write!(f, "no store answers: {why}"),
+            Self::Unavailable(why) | Self::NoStore(why) => write!(f, "no store answers: {why}"),
             Self::Failed(why) => write!(f, "the store refused: {why}"),
         }
     }
@@ -253,7 +265,7 @@ impl Backends {
     /// each, the store of the system is asked first and the encrypted file next, and the first that
     /// holds the entry gives it. A store that fails, at the opening or at the call, or would ask
     /// the person, is the answer, and no key is made in place of one that was not read: only a
-    /// store of the system that the opening found missing ([`BackendError::Unavailable`]) is
+    /// store of the system that the opening found missing ([`BackendError::leaves_the_file`]) is
     /// passed over. Where no store holds the key, a key of [`MATCHER_KEY`] random bytes from
     /// `keys` is made when `make` says so, which the vault says only where it holds no
     /// fingerprints yet, so that a lost key is said and never replaced by one under which no
@@ -282,7 +294,7 @@ impl Backends {
     ) -> Result<MatcherKey, BackendError> {
         let system = match &self.system {
             Ok(store) => Some(store.as_ref()),
-            Err(BackendError::Unavailable(_)) => None,
+            Err(error) if error.leaves_the_file() => None,
             Err(error) => return Err(error.clone()),
         };
         let stores: Vec<&dyn Backend> = system.into_iter().chain([self.file.as_ref()]).collect();
@@ -345,12 +357,12 @@ impl Backends {
 
     /// The backend of a new handle where the person names none: the store of the system, and the
     /// encrypted file only where the opening said that no store of the system answers
-    /// ([`BackendError::Unavailable`]). A store that refused at the opening is still the store of
+    /// ([`BackendError::leaves_the_file`]). A store that refused at the opening is still the store of
     /// the node, so its refusal is the answer of every call to it, and the vault never takes the
     /// file in its place.
     pub fn default_kind(&self) -> BackendKind {
-        match self.system {
-            Err(BackendError::Unavailable(_)) => BackendKind::File,
+        match &self.system {
+            Err(error) if error.leaves_the_file() => BackendKind::File,
             Ok(_) | Err(_) => BackendKind::System,
         }
     }
