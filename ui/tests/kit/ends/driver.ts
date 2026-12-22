@@ -155,8 +155,10 @@ export interface Browser {
    * on Linux. WebKit on another system may walk the buttons and the boxes alone, as Safari does
    * where the person did not ask for every item, so the engine is asked on a page of its own. */
   walksLinks: boolean;
-  /** A new tab whose requests to any origin but `origin` are refused and kept. */
-  tab(origin: string): Promise<Tab>;
+  /** A new tab whose requests to any origin but `origin` are refused and kept, but for `from`: the
+   * address in full of a page elsewhere from which the flow comes to that origin, such as the file
+   * of `hive open`. */
+  tab(origin: string, from?: string): Promise<Tab>;
   /** What reached the network of the browser past the loopback: the first line of each
    * connection that the cut took. The browser reaches no other address. */
   leaks(): string[];

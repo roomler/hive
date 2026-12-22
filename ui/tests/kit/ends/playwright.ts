@@ -125,10 +125,10 @@ export const launch: Launch = async (engine: Engine): Promise<Browser> => {
   return {
     engine,
     walksLinks: walks,
-    async tab(origin) {
+    async tab(origin, from) {
       const page = first ?? (await context.newPage());
       first = null;
-      const tab = await PlaywrightTab.open(page, origin);
+      const tab = await PlaywrightTab.open(page, origin, from);
       tabs.push(tab);
       return tab;
     },
@@ -293,7 +293,7 @@ class PlaywrightTab implements Tab {
     this.#origin = origin;
   }
 
-  static async open(page: Page, origin: string): Promise<PlaywrightTab> {
+  static async open(page: Page, origin: string, from?: string): Promise<PlaywrightTab> {
     const tab = new PlaywrightTab(page, origin);
     page.on("pageerror", (error) => tab.#errors.push(error.message));
     // Each document tells the kit of each breach of its policy by a line of its console, from
@@ -312,7 +312,7 @@ class PlaywrightTab implements Tab {
         at = await page.evaluate(() => window.location.href).catch(() => "");
       }
       tab.#sent.push({ target, method: request.method(), page: at });
-      if (own) {
+      if (own || target === from) {
         await route.continue();
       } else {
         tab.#refused.push(target);
