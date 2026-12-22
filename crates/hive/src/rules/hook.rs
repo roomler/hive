@@ -148,15 +148,15 @@ pub fn events(
                 session: ask.session,
                 turn: ask.turn,
                 actor: None,
-                data: Data::RuleDecided(rule::Decided {
-                    rule: decision.rule.clone(),
-                    project: None,
-                    point: points::stored(decision.point),
-                    call: call.clone(),
-                    asked: asked_of(decision.asked),
-                    done: done_of(decision.outcome),
+                data: Data::RuleDecided(rule::Decided::by_the_daemon(
+                    decision.rule.clone(),
+                    None,
+                    points::stored(decision.point),
+                    call.clone(),
+                    asked_of(decision.asked),
+                    done_of(decision.outcome),
                     took,
-                }),
+                )),
             })
             .map_err(NotRecorded::Event)
         })

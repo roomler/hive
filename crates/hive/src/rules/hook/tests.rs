@@ -312,18 +312,18 @@ fn a_refused_call_is_recorded_with_its_rule_and_joins_its_end() {
     let event = &events[0];
     assert_eq!(
         decided_data(event),
-        &rule::Decided {
-            rule: name("no-force-push"),
-            project: None,
-            point: points::stored(Point::ToolAboutToRun),
-            call: Some(rule::Call {
+        &rule::Decided::by_the_daemon(
+            name("no-force-push"),
+            None,
+            points::stored(Point::ToolAboutToRun),
+            Some(rule::Call {
                 harness_id: Some(external("toolu_01")),
                 tool: external("Bash"),
             }),
-            asked: rule::Asked::Deny,
-            done: rule::Done::Applied,
-            took: Duration::from_millis(3).unwrap_or_else(|error| panic!("{error:?}")),
-        }
+            rule::Asked::Deny,
+            rule::Done::Applied,
+            Duration::from_millis(3).unwrap_or_else(|error| panic!("{error:?}")),
+        )
     );
     assert_eq!(
         (
