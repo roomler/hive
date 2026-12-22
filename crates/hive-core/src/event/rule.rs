@@ -48,6 +48,33 @@ pub struct Decided {
     pub took: Duration,
 }
 
+impl Decided {
+    /// A decision of the daemon: what its list answered, or what it gave for a list that it could
+    /// not reach in time.
+    ///
+    /// Who makes a decision makes it here and not by its fields, so that a later version of the
+    /// kind adds a field without a change to them.
+    pub fn by_the_daemon(
+        rule: RuleName,
+        project: Option<ProjectId>,
+        point: Point,
+        call: Option<Call>,
+        asked: Asked,
+        done: Done,
+        took: Duration,
+    ) -> Self {
+        Self {
+            rule,
+            project,
+            point,
+            call,
+            asked,
+            done,
+            took,
+        }
+    }
+}
+
 impl Kind for Decided {
     const NAME: &'static str = "rule.decided";
     const VERSION: Version = Version::FIRST;
