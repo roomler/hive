@@ -32,18 +32,26 @@
 //! 120 s and `restart` 60 s, and each starts only where that much is left. A profile of nextest
 //! that stops a test sooner stops this one on a slow machine.
 //!
+//! **The selftest that is killed.** A run of the binary may end before a test that looks for it now
+//! and then sees it at work. So the run that [`a_killed_selftest_is_swept_by_the_next`] kills is a
+//! process of this test binary, [`HELD_TEST`], which runs the selftest with the checks as they are
+//! and is held at the check `session` ([`Held`]): its setup has ended, its daemon is up, and it goes
+//! no further before the test ends it. The sweep is that of the binary.
+//!
 //! **The report as the runner reads it.** The node runner reads the report through a reader of its
 //! own, [`hive_testkit::nodes::report`], since the kit is never a dependency of the binary.
 //! [`the_runner_reads_the_report_that_the_selftest_writes`] holds that it reads what a real run
 //! printed, with lines of a shell before it, as the selftest wrote it.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use hive::daemon::kept::{KEPT_FILE, read_kept};
+use hive::daemon::kept::read_kept;
 use hive::daemon::sources::{SystemClock, SystemEntropy};
 use hive::selftest::prefix::{MARKER, Prefix, ROOT_NAME, RUN};
 use hive::selftest::process::{in_prefix, runs as runs_process};
@@ -89,7 +97,16 @@ const RUNNER_VAR: &str = "RUNNER_ENVIRONMENT";
 /// The value of [`RUNNER_VAR`] on a runner that GitHub hosts.
 const GITHUB_HOSTED: &str = "github-hosted";
 
-/// The longest wait of a test for a run that it watches to reach a step.
+/// The variable that tells the child [`HELD_TEST`] that the test which kills it started it.
+const HELD_VAR: &str = "HIVE_TEST_HELD_SELFTEST";
+
+/// The test that is the child of [`a_killed_selftest_is_swept_by_the_next`].
+const HELD_TEST: &str = "the_child_that_is_held_at_its_session";
+
+/// The line that the child writes once its selftest is held at the check `session`.
+const HELD_LINE: &str = "held at session";
+
+/// The longest wait of a test for a daemon that was stopped to end.
 const WATCH: Duration = Duration::from_secs(120);
 
 /// The pause between two looks of a wait.
@@ -284,7 +301,28 @@ impl Profile {
 
     /// `hive` and `words`, in this profile alone.
     fn hive(&self, words: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_hive"));
+        self.command(Path::new(env!("CARGO_BIN_EXE_hive")), words)
+    }
+
+    /// The child [`HELD_TEST`] of this test binary, in this profile alone. It is killed while it
+    /// runs, so it writes its counts of coverage beside the profile, where a file that is cut short
+    /// fails no merge.
+    fn held(&self) -> Command {
+        let program = std::env::current_exe().expect("the path of the test executable");
+        let mut command = self.command(
+            &program,
+            &[HELD_TEST, "--exact", "--ignored", "--nocapture"],
+        );
+        command.env(HELD_VAR, "1").env(
+            "LLVM_PROFILE_FILE",
+            self.made.folder().join("held-%p.profraw"),
+        );
+        command
+    }
+
+    /// `program` and `words`, in this profile alone.
+    fn command(&self, program: &Path, words: &[&str]) -> Command {
+        let mut command = Command::new(program);
         command
             .args(words)
             .env_clear()
@@ -302,12 +340,8 @@ impl Profile {
     /// The process of a selftest of this profile, as [`Profile::selftest`] starts it, for a run in
     /// this process.
     fn env(&self) -> Env {
-        let system = System::here();
-        Env {
-            program: PathBuf::from(env!("CARGO_BIN_EXE_hive")),
-            system,
-            vars: KEPT
-                .iter()
+        env_of(
+            KEPT.iter()
                 .filter_map(|name| Some(((*name).to_owned(), std::env::var_os(name)?)))
                 .chain(
                     self.vars()
@@ -315,16 +349,26 @@ impl Profile {
                         .map(|(name, value)| (name.to_owned(), value)),
                 )
                 .collect(),
-            identity: identity::of_this_process(system).ok(),
-            elevated: elevated(),
-            nodes: vec!["quuxbox".to_owned()],
-            short_homes: Vec::new(),
-        }
+        )
     }
 
     /// Every path under the folder of the user.
     fn listed(&self) -> hive_testkit::nodes::files::Listing {
         list(&self.user, &[]).unwrap_or_else(|error| panic!("the profile lists: {error}"))
+    }
+}
+
+/// The process of a selftest of the binary under `vars`, for a run in this process.
+fn env_of(vars: BTreeMap<String, OsString>) -> Env {
+    let system = System::here();
+    Env {
+        program: PathBuf::from(env!("CARGO_BIN_EXE_hive")),
+        system,
+        vars,
+        identity: identity::of_this_process(system).ok(),
+        elevated: elevated(),
+        nodes: vec!["quuxbox".to_owned()],
+        short_homes: Vec::new(),
     }
 }
 
@@ -407,30 +451,23 @@ impl Drop for Started {
     }
 }
 
-/// Waits within [`WATCH`] until a run under `root` has a daemon up, by the file of its port in its
-/// home, and the hooks in its configuration folder, while `child` runs. The hooks are the last that
-/// `hive setup` puts in place, and on macOS and Linux a setup outlives the selftest that is killed:
-/// one that has not written them yet would write into the prefix that the next selftest sweeps. It
-/// fails where the child ended first or the wait passed.
-fn wait_for_a_daemon(root: &Path, child: &mut Child) -> PathBuf {
-    let deadline = Deadline::after(WATCH);
-    loop {
-        if let Some(run) = runs(root).into_iter().find(|run| {
-            run.join(MARKER).is_file()
-                && run.join("home").join(KEPT_FILE).is_file()
-                && run.join("harness").join("settings.json").is_file()
-        }) {
-            return run;
+/// Reads what `child` writes until it says that its selftest is held ([`HELD_LINE`]). It fails where
+/// the child ends first. The checks before it bound themselves, so the child says one or the other.
+fn wait_until_held(child: &mut Child) {
+    let output = child.stdout.take().expect("the child has an output");
+    let mut lines = Vec::new();
+    for line in BufReader::new(output).lines() {
+        let line = line.unwrap_or_else(|error| panic!("the output of the child reads: {error}"));
+        // The harness of the tests may leave its own words before the first line of a test.
+        if line.ends_with(HELD_LINE) {
+            return;
         }
-        if let Ok(Some(status)) = child.try_wait() {
-            panic!("the selftest ended before its daemon was up: {status}");
-        }
-        assert!(
-            !deadline.passed(),
-            "no run under the root had a daemon up within {WATCH:?}"
-        );
-        pause_between_tries(LOOK);
+        lines.push(line);
     }
+    panic!(
+        "the selftest ended before it was held: {}",
+        lines.join("\n")
+    );
 }
 
 /// Whether the check `hooks` of `report` failed by the time of the machine alone: every call made
@@ -738,6 +775,47 @@ impl Steps for Halfway {
     }
 }
 
+/// The checks as they are, but that `session` says that it is reached and waits there for as long as
+/// the input of this process is open, which is as long as the test that started it holds it.
+struct Held;
+
+impl Steps for Held {
+    fn session(&self, _: &Context<'_>) -> (CheckReport, Option<Tree>) {
+        let mut output = std::io::stdout();
+        writeln!(output, "{HELD_LINE}").expect("the line is written");
+        output.flush().expect("the line is written");
+        let _ = std::io::stdin().read(&mut [0]);
+        panic!("the test that started the selftest ended before it killed it");
+    }
+    fn setup(&self, context: &Context<'_>) -> CheckReport {
+        Real.setup(context)
+    }
+    fn doctor(&self, context: &Context<'_>) -> CheckReport {
+        Real.doctor(context)
+    }
+    fn hooks(&self, context: &Context<'_>) -> (CheckReport, Option<Hooks>) {
+        Real.hooks(context)
+    }
+    fn load(&self, context: &Context<'_>) -> (CheckReport, Option<Load>) {
+        Real.load(context)
+    }
+    fn restart(&self, context: &Context<'_>) -> (CheckReport, Option<Restart>) {
+        Real.restart(context)
+    }
+    fn logon(&self, context: &Context<'_>) -> CheckReport {
+        Real.logon(context)
+    }
+    fn undo(&self, context: &Context<'_>) -> CheckReport {
+        Real.undo(context)
+    }
+    fn take_back_logon(&self, context: &Context<'_>) -> Result<(), String> {
+        Real.take_back_logon(context)
+    }
+    fn stop_daemon(&self, context: &Context<'_>) -> Result<(), String> {
+        Real.stop_daemon(context)
+    }
+}
+
 /// Runs the selftest in a profile of its own, named `word`, with a setup that fails at a file at
 /// a place and says why in the words given, or whose binary may not be started after it where there
 /// is no place, and holds that its undo passes and leaves nothing, in the prefix, in the profile or
@@ -856,19 +934,46 @@ fn a_setup_whose_binary_may_not_be_started_is_undone_too() {
     assert!(ended.holds.contains(&"bin".to_owned()), "{ended:?}");
 }
 
+/// The child of [`a_killed_selftest_is_swept_by_the_next`]: the selftest of its profile, held at its
+/// session ([`Held`]). It does nothing where no test started it.
+#[test]
+#[ignore = "the child of a_killed_selftest_is_swept_by_the_next, which starts it"]
+fn the_child_that_is_held_at_its_session() {
+    if std::env::var_os(HELD_VAR).is_none() {
+        return;
+    }
+    let vars = std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value)))
+        .filter(|(name, _)| name != HELD_VAR)
+        .collect();
+    let asked = Asked {
+        json: true,
+        checks: Checks::of(&[Check::Session]),
+        within: Duration::from_secs(240),
+        root: None,
+    };
+    let report = selftest_with(&asked, &env_of(vars), &SystemClock, &SystemEntropy, &Held);
+    panic!("the selftest was not killed: {}", report.line());
+}
+
 #[test]
 fn a_killed_selftest_is_swept_by_the_next() {
     let profile = Profile::new("selftest-killed");
     let root = profile.root();
     let mut first = Started(
         profile
-            .selftest(&["--checks", "session"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .held()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .spawn()
-            .unwrap_or_else(|error| panic!("the binary starts: {error}")),
+            .unwrap_or_else(|error| panic!("the child starts: {error}")),
     );
-    let killed = wait_for_a_daemon(&root, &mut first.0);
+    wait_until_held(&mut first.0);
+    let held = runs(&root);
+    let [killed] = held.as_slice() else {
+        panic!("one run is under the root: {held:?}");
+    };
+    assert!(killed.join(MARKER).is_file(), "the run has its marker");
     let daemon = read_kept(&killed.join("home"))
         .unwrap_or_else(|error| panic!("the kept file of the daemon reads: {error}"))
         .unwrap_or_else(|| panic!("the daemon of the killed run kept its port"))
