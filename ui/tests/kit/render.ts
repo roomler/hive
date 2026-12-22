@@ -33,6 +33,11 @@ export class Renderer {
     return new Renderer(server);
   }
 
+  /** The module at `path`, from `ui/`, as the build makes it. */
+  async module<T>(path: string): Promise<T> {
+    return (await this.#server.ssrLoadModule(path)) as T;
+  }
+
   /** The HTML of the component at `path`, from `ui/`, with `props`. */
   async render(path: string, props: Record<string, unknown>): Promise<string> {
     const module = (await this.#server.ssrLoadModule(path)) as { default: Component };

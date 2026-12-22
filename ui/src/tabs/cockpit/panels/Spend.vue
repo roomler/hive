@@ -30,6 +30,6 @@ const groups = (spend: SpendPanel): [string, SpendRow[]][] => [
         <tr v-for="row in rows" :key="row.key"><th scope="row">{{ row.key }}</th><td>{{ row.today }}</td><td>{{ row.week }}</td></tr>
       </tbody>
     </table>
-    <template v-for="part in parts" :key="part.name"><component :is="part.component" v-if="part.place === 'foot'" /></template>
+    <template v-for="part in parts" :key="part.name"><component :is="part.component" :data-part="part.name" v-if="part.place === 'foot'" /></template>
   </section>
 </template>

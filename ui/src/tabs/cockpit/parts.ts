@@ -1,6 +1,7 @@
 // The parts that other blocks add to the Cockpit, found by their folders as the shell finds the
 // tabs: B38 writes `actions/part.ts`, B50 `launch/part.ts`, and no file of the Cockpit names them.
-// A part is drawn in the place of a panel that it names, with the id of the row it stands beside.
+// A part is drawn in the place of a panel that it names, with the id of the row it stands beside, or,
+// beside an agent of a run, with the id of the agent's live session.
 
 import type { Component } from "vue";
 
@@ -9,21 +10,46 @@ export type PanelName = "needs" | "runs" | "limits" | "spend" | "cache";
 
 /** What a part tells the Cockpit. */
 export interface CockpitPart {
-  /** The name of its folder. */
+  /** The name of its folder, or, for one part of several of a folder, that name, a `/` and a name of
+   * its own, as `actions/runs`: no folder holds a `/` in its name, so no two folders clash. */
   name: string;
   /** The panel that it stands in. */
   panel: PanelName;
-  /** Beside each row, given the row's `id`, or once at the foot of the panel. */
-  place: "row" | "foot";
+  /** Beside each row, given the row's `id`; in Runs beside each agent that has a live session of its
+   * own, and beside no other agent, so that what a part does reaches no other agent's session; or
+   * once at the foot of the panel. A part beside an agent is given the `id` of that session, and the
+   * `number` and the `name` of the agent as the page shows them, which its buttons say in their
+   * accessible names (`Stop #3 lead-legend`). It stands for that session alone: where the agent goes
+   * on in another one, the part is drawn afresh. */
+  place: "row" | "agent" | "foot";
+  /** What is drawn, with one element at its root. The panel marks that element with `data-part`, by
+   * which the flows of the Cockpit leave the parts out of the page that they hold. So each folder
+   * of a part has flows of its own, `ui/tests/<folder>/ends/`. */
   component: Component;
 }
 
-/** The parts of the modules that a glob import found, in the order of their names. */
-export function collect(modules: Record<string, { part: CockpitPart }>): CockpitPart[] {
-  return Object.values(modules)
-    .map((module) => module.part)
-    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+/** What `part.ts` of a folder gives: its part, or its parts where it stands in more than one panel. */
+export interface PartModule {
+  part: CockpitPart | CockpitPart[];
+}
+
+/** The parts of the modules that a glob import found, in the order of the names of their folders, and
+ * the parts of one folder in the order in which it gives them. A part named after another folder, and
+ * two parts of one name, are mistakes of a build. */
+export function collect(modules: Record<string, PartModule>): CockpitPart[] {
+  const folders = Object.entries(modules)
+    .map(([path, module]) => ({ path, folder: path.split("/").at(-2) ?? "", parts: [module.part].flat() }))
+    .sort((a, b) => (a.folder < b.folder ? -1 : a.folder > b.folder ? 1 : 0));
+  const names = new Set<string>();
+  for (const { path, folder, parts } of folders) {
+    for (const { name } of parts) {
+      if (name !== folder && !(name.startsWith(`${folder}/`) && name.length > folder.length + 1)) throw new Error(`the part of ${path} is named ${name}`);
+      if (names.has(name)) throw new Error(`two parts are named ${name}`);
+      names.add(name);
+    }
+  }
+  return folders.flatMap(({ parts }) => parts);
 }
 
 /** Every part that is built. */
-export const PARTS: CockpitPart[] = collect(import.meta.glob<{ part: CockpitPart }>("./*/part.ts", { eager: true }));
+export const PARTS: CockpitPart[] = collect(import.meta.glob<PartModule>("./*/part.ts", { eager: true }));

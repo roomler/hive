@@ -55,7 +55,7 @@ export const PARTS = {
   empty: { name: "the sentences of the empty panels", rows: ".cockpit .panel .empty", cells: "" },
   needs: { name: "Needs you", rows: ".cockpit .needs li[data-id]", cells: ":scope > span", id: "data-id" },
   runs: { name: "Runs", rows: ".cockpit .runs article[data-id]", cells: ":scope > h3, :scope > .figures > span", id: "data-id" },
-  agents: { name: "the agents of Runs", rows: ".cockpit .runs tbody > tr[data-id]", cells: "td, th", id: "data-id" },
+  agents: { name: "the agents of Runs", rows: ".cockpit .runs tbody > tr[data-id]", cells: "td:not(.parts), th", id: "data-id" },
   limits: { name: "Limits", rows: ".cockpit .limits .account[data-id]", cells: "h3, p > span, dt, dd > span", id: "data-id" },
   spend: { name: "Spend", rows: ".cockpit .spend tbody > tr", cells: "th, td" },
   today: { name: "the cache of today", rows: ".cockpit .cache > .today", cells: ":scope > span" },

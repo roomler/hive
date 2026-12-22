@@ -4,7 +4,8 @@ money went), or one sentence where nothing has run on the installation. It draws
 say and keeps nothing, so a test draws it from rows of its own. The parts that other blocks add
 stand in the panel that they name. At any width nothing leaves a panel or the page, and a figure is
 never cut for a name (B16's D18): a name wraps where it must, in any place, and each figure keeps
-its line. Runs, whose cards hold thirteen columns, scrolls sideways in its own panel. -->
+its line. Runs, whose cards hold thirteen columns, scrolls sideways in its own panel, and the parts beside an
+agent wrap within a column that the narrowest panel holds whole. -->
 <script setup lang="ts">
 import type { CockpitPage } from "./model/rows.ts";
 import type { CockpitPart, PanelName } from "./parts.ts";
@@ -59,6 +60,7 @@ const of = (panel: PanelName): CockpitPart[] => props.parts.filter((part) => par
 .cockpit table { border-collapse: collapse; font-variant-numeric: tabular-nums; }
 .cockpit th, .cockpit td { text-align: left; padding: 0.1em 0.75em 0.1em 0; white-space: nowrap; }
 .cockpit .spend th[scope="row"] { white-space: normal; }
+.cockpit td.parts { white-space: normal; min-width: 14em; }
 .cockpit .summary > span, .cockpit h3, .cockpit .who, .cockpit .name, .cockpit .spend th[scope="row"] { min-width: 0; overflow-wrap: anywhere; }
 .cockpit li > span:not(.who):not(.name), .cockpit dd > span, .cockpit .today > span { white-space: nowrap; }
 .cockpit .branch { font-family: var(--mono); white-space: pre; color: var(--muted); }

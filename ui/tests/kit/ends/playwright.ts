@@ -401,8 +401,25 @@ class PlaywrightTab implements Tab {
     return { role: found?.[1] ?? tag, name: (found?.[2] ?? "").replace(/\\(.)/g, "$1"), ringed };
   }
 
-  aria(selector: string): Promise<string> {
-    return this.#page.locator(selector).ariaSnapshot();
+  async aria(selector: string, without?: string): Promise<string> {
+    if (without === undefined) return this.#page.locator(selector).ariaSnapshot();
+    // Hidden from the tree while it is read, and shown again after it.
+    await this.#page.locator(without).evaluateAll((found) => {
+      for (const element of found.filter((one) => !one.hasAttribute("aria-hidden"))) {
+        element.setAttribute("aria-hidden", "true");
+        element.setAttribute("data-left-out", "");
+      }
+    });
+    try {
+      return await this.#page.locator(selector).ariaSnapshot();
+    } finally {
+      await this.#page.locator("[data-left-out]").evaluateAll((found) => {
+        for (const element of found) {
+          element.removeAttribute("aria-hidden");
+          element.removeAttribute("data-left-out");
+        }
+      });
+    }
   }
 
   contrast(): Promise<LowContrast[]> {

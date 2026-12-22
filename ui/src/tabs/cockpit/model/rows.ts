@@ -72,6 +72,9 @@ export interface RunBlock {
 /** One agent of a run's tree. */
 export interface AgentRow {
   id: string;
+  /** Its session, where it has one of its own that has not ended, for a part that acts on it; else
+   * nothing, as for a worker inside its parent's session. */
+  session: string | null;
   /** Its card number: its place in the order of the tree, from 1. */
   number: number;
   /** The branches before its name: `|- `, `` `- ``, and the lines above it. */

@@ -5,7 +5,10 @@ beside them. Where the API cut a list of runs, the foot says that there are more
 that more runs ended today than are shown, and the count of live runs says `+`. A quiet run, every
 session of which ended, is counted apart and says when it went quiet, when it closes and the time
 left to its close. Where the list of
-the runs that ended today was cut, a panel with no run says only that none is live. -->
+the runs that ended today was cut, a panel with no run says only that none is live. A column at the
+end of the tree holds the parts of other blocks beside an agent, where there is one. A part there
+stands for one session: its key names the session, so an agent that goes on in another one gets a
+fresh part, and what a person was asked about the last one is asked no more. -->
 <script setup lang="ts">
 import { computed } from "vue";
 
@@ -15,6 +18,9 @@ import { MORE_LIVE, type More, type RunBlock } from "../model/rows.ts";
 
 const props = defineProps<{ runs: RunBlock[]; live: number; quiet: number; more: More; parts: CockpitPart[] }>();
 const emit = defineEmits<{ open: [run: string] }>();
+
+/** The parts that stand beside an agent. */
+const beside = computed(() => props.parts.filter((part) => part.place === "agent"));
 
 /** What the panel says of the runs that ended today beside its rows. */
 const ended = computed(() => endedSaid(props.runs.length, props.more.ended));
@@ -32,7 +38,7 @@ const ended = computed(() => endedSaid(props.runs.length, props.more.ended));
       <p class="figures">
         <span>{{ run.project }}</span> <span>{{ run.duration }}</span> <span>agent time {{ run.agentTime }}</span> <span>{{ run.cost }}</span>
         <template v-if="run.tasks !== null">{{ " " }}<span>tasks {{ run.tasks }}</span></template> <span class="state">{{ run.state }}<template v-if="run.closesIn !== null">, in {{ run.closesIn }}</template></span>
-        <template v-for="part in parts" :key="part.name"><component :is="part.component" v-if="part.place === 'row'" :id="run.id" /></template>
+        <template v-for="part in parts" :key="part.name"><component :is="part.component" :data-part="part.name" v-if="part.place === 'row'" :id="run.id" /></template>
       </p>
       <table v-if="run.agents !== null && run.agents.length > 0">
         <caption class="hidden">The agents of {{ run.name }}, in the order of its tree</caption>
@@ -51,6 +57,7 @@ const ended = computed(() => endedSaid(props.runs.length, props.more.ended));
             <th scope="col">State</th>
             <th scope="col">Requests</th>
             <th scope="col">Cost</th>
+            <th v-if="beside.length > 0" scope="col" data-part>Actions</th>
           </tr>
         </thead>
         <tbody>
@@ -68,6 +75,7 @@ const ended = computed(() => endedSaid(props.runs.length, props.more.ended));
             <td class="state">{{ agent.state }}</td>
             <td>{{ agent.requests }}</td>
             <td>{{ agent.cost }}</td>
+            <td v-if="beside.length > 0" class="parts" data-part><template v-if="agent.session !== null"><component :is="part.component" :data-part="part.name" v-for="part in beside" :id="agent.session" :key="`${agent.session} ${part.name}`" :number="agent.number" :name="agent.name" /></template></td>
           </tr>
         </tbody>
       </table>
@@ -75,6 +83,6 @@ const ended = computed(() => endedSaid(props.runs.length, props.more.ended));
     </article>
     <p v-if="more.live" class="more">{{ MORE_LIVE }}</p>
     <p v-if="ended.foot !== null" class="more">{{ ended.foot }}</p>
-    <template v-for="part in parts" :key="part.name"><component :is="part.component" v-if="part.place === 'foot'" /></template>
+    <template v-for="part in parts" :key="part.name"><component :is="part.component" :data-part="part.name" v-if="part.place === 'foot'" /></template>
   </section>
 </template>
