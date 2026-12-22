@@ -21,16 +21,27 @@ fn point() -> impl Strategy<Value = Point> {
 
 /// The generators of the kinds of the rule family.
 pub(super) fn rule_kinds() -> Vec<Generator> {
+    // A decision of the daemon, and now and then one of the shim.
     let decided = (
-        (name(), of(id(ProjectId::new))),
+        (
+            name(),
+            of(id(ProjectId::new)),
+            proptest::bool::weighted(0.3),
+        ),
         point(),
         of(call()),
         every(),
         every(),
         duration(),
     )
-        .prop_map(|((rule, project), point, call, asked, done, took)| {
-            rule::Decided::by_the_daemon(rule, project, point, call, asked, done, took)
+        .prop_map(|((rule, project, shims), point, call, asked, done, took)| {
+            let decided =
+                rule::Decided::by_the_daemon(rule, project, point, call, asked, done, took);
+            if shims {
+                decided.made_by_the_shim()
+            } else {
+                decided
+            }
         });
     vec![kind(decided)]
 }

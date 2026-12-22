@@ -1289,13 +1289,34 @@
           "type": "null"
         },
         "data": {
-          "$ref": "#/$defs/rule.decided"
+          "$ref": "#/$defs/rule.decided.v1"
         },
         "kind": {
           "const": "rule.decided"
         },
         "version": {
           "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data"
+      ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "type": "null"
+        },
+        "data": {
+          "$ref": "#/$defs/rule.decided"
+        },
+        "kind": {
+          "const": "rule.decided"
+        },
+        "version": {
+          "const": 2
         }
       },
       "required": [
@@ -3114,6 +3135,16 @@
           "description": "A reference.",
           "type": "string",
           "const": "reference"
+        }
+      ]
+    },
+    "By": {
+      "description": "Who gave the answer of a decision, where it was not the daemon.\n\nSerialised as `\"shim\"`.",
+      "oneOf": [
+        {
+          "description": "The hook handler, by the table of the list in force, since no daemon answered it in time.\nThe drain recorded the decision afterwards.",
+          "type": "string",
+          "const": "shim"
         }
       ]
     },
@@ -9280,7 +9311,68 @@
       ]
     },
     "rule.decided": {
-      "description": "`rule.decided`: a rule of the interceptor's list decided at a point.\n\nOne event for each rule whose answer counted in the answer of the list, in the order of the\nlist. A call that a rule refused names the call, by the harness's id of it where it has one\nand by the tool as the harness names it, so that it joins its `tool.called` and its\n`tool.finished`, whose outcome `refused` is the fact while this event says which rule refused\nit. A refusal for a match of the sanitizer is `secret.caught`, which says which secret. The rule\nis in the data, so the event names no actor, as `secret.caught` has it. The agent and the run\nare the envelope's. Serialised as `{\"rule\":\"no-force-push\",\"project\":null,\"point\":\"tool.before_call\",\n\"call\":{\"harness_id\":\"toolu_01\",\"tool\":\"Bash\"},\"asked\":\"deny\",\"done\":\"applied\",\"took\":3}`.",
+      "description": "`rule.decided`: a rule of the interceptor's list decided at a point.\n\nOne event for each rule whose answer counted in the answer of the list, in the order of the\nlist. A call that a rule refused names the call, by the harness's id of it where it has one\nand by the tool as the harness names it, so that it joins its `tool.called` and its\n`tool.finished`, whose outcome `refused` is the fact while this event says which rule refused\nit. A refusal for a match of the sanitizer is `secret.caught`, which says which secret. The rule\nis in the data, so the event names no actor, as `secret.caught` has it. The agent and the run\nare the envelope's.\n\nThe second version adds who gave the answer where it was not the daemon. A decision is written\nin the lowest version that holds it: one of the daemon in the first, byte for byte as before the\nsecond version, and one of the shim in the second. The reader reads both, the first as a\ndecision of the daemon, and refuses a text of the second version that the first holds. A daemon\nthat answered a hook too late decided on it as well, so the log may hold a decision of each for\none input, and the one of the shim is the one that was applied. Serialised as\n`{\"rule\":\"no-force-push\",\"project\":null,\"point\":\"tool.before_call\",\n\"call\":{\"harness_id\":\"toolu_01\",\"tool\":\"Bash\"},\"asked\":\"deny\",\"done\":\"applied\",\"took\":3}`, and in\nthe second version with `\"by\":\"shim\"` at its end.",
+      "type": "object",
+      "properties": {
+        "asked": {
+          "description": "What the rule asked for.",
+          "$ref": "#/$defs/Asked"
+        },
+        "by": {
+          "description": "Who gave the answer, or `None` for the daemon. It stands only in the second version, which\nthis build writes for a decision of another alone, so the schema of that version asks for\nit.",
+          "$ref": "#/$defs/By"
+        },
+        "call": {
+          "description": "The call, where the point is one of a call, or `None`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Call"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "done": {
+          "description": "What was done with what it asked for.",
+          "$ref": "#/$defs/Done"
+        },
+        "point": {
+          "description": "The point of the interceptor where it decided, by its stored name.",
+          "$ref": "#/$defs/Point"
+        },
+        "project": {
+          "description": "The project whose files declare the rule, or `None` for a rule of the installation's own,\nas the sanitizer's, the rules built into Hive and those of the installation's file are. It\nscopes the rule's name.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rule": {
+          "description": "The rule, by its name in the project that declares it.",
+          "$ref": "#/$defs/RuleName"
+        },
+        "took": {
+          "description": "How long the whole ask of the list took, as the asker measured it. A rule reads no clock,\nso the time is that of the ask and not of the rule alone. In a decision of the shim it is the\ntime that the shim waited for the daemon before it answered, or `0` where the frame of the\nhook in the spool holds no such time, as one that an older shim wrote. An average leaves\nthose out.",
+          "$ref": "#/$defs/Duration"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "rule",
+        "point",
+        "asked",
+        "done",
+        "took",
+        "by"
+      ]
+    },
+    "rule.decided.v1": {
+      "description": "The first version of `rule.decided`, which this build writes for a decision of the daemon and\nreads through the upcast of the second: the decision, and nobody named. Serialised as\n`{\"rule\":\"no-force-push\",\"project\":null,\"point\":\"tool.before_call\",\n\"call\":{\"harness_id\":\"toolu_01\",\"tool\":\"Bash\"},\"asked\":\"deny\",\"done\":\"applied\",\"took\":3}`.",
       "type": "object",
       "properties": {
         "asked": {

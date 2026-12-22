@@ -9,9 +9,11 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
+use super::kind::{read_kind, sealed};
 use super::template::Point;
-use super::{Depth, Keying, Kind, Version, Who};
+use super::{Depth, EventError, Keying, Kind, Version, Who};
 use crate::id::{ExternalId, ProjectId};
 use crate::name::RuleName;
 use crate::time::Duration;
@@ -24,10 +26,20 @@ use crate::time::Duration;
 /// `tool.finished`, whose outcome `refused` is the fact while this event says which rule refused
 /// it. A refusal for a match of the sanitizer is `secret.caught`, which says which secret. The rule
 /// is in the data, so the event names no actor, as `secret.caught` has it. The agent and the run
-/// are the envelope's. Serialised as `{"rule":"no-force-push","project":null,"point":"tool.before_call",
-/// "call":{"harness_id":"toolu_01","tool":"Bash"},"asked":"deny","done":"applied","took":3}`.
+/// are the envelope's.
+///
+/// The second version adds who gave the answer where it was not the daemon. A decision is written
+/// in the lowest version that holds it: one of the daemon in the first, byte for byte as before the
+/// second version, and one of the shim in the second. The reader reads both, the first as a
+/// decision of the daemon, and refuses a text of the second version that the first holds. A daemon
+/// that answered a hook too late decided on it as well, so the log may hold a decision of each for
+/// one input, and the one of the shim is the one that was applied. Serialised as
+/// `{"rule":"no-force-push","project":null,"point":"tool.before_call",
+/// "call":{"harness_id":"toolu_01","tool":"Bash"},"asked":"deny","done":"applied","took":3}`, and in
+/// the second version with `"by":"shim"` at its end.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = by_required)]
 pub struct Decided {
     /// The rule, by its name in the project that declares it.
     pub rule: RuleName,
@@ -44,9 +56,35 @@ pub struct Decided {
     /// What was done with what it asked for.
     pub done: Done,
     /// How long the whole ask of the list took, as the asker measured it. A rule reads no clock,
-    /// so the time is that of the ask and not of the rule alone.
+    /// so the time is that of the ask and not of the rule alone. In a decision of the shim it is the
+    /// time that the shim waited for the daemon before it answered, or `0` where the frame of the
+    /// hook in the spool holds no such time, as one that an older shim wrote. An average leaves
+    /// those out.
     pub took: Duration,
+    /// Who gave the answer, or `None` for the daemon. It stands only in the second version, which
+    /// this build writes for a decision of another alone, so the schema of that version asks for
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "By")]
+    pub by: Option<By>,
 }
+
+/// Who gave the answer of a decision, where it was not the daemon.
+///
+/// Serialised as `"shim"`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum By {
+    /// The hook handler, by the table of the list in force, since no daemon answered it in time.
+    /// The drain recorded the decision afterwards.
+    Shim,
+}
+
+/// The second version of `rule.decided`, which names who gave the answer.
+const SECOND: Version = match Version::new(2) {
+    Some(version) => version,
+    None => Version::FIRST,
+};
 
 impl Decided {
     /// A decision of the daemon: what its list answered, or what it gave for a list that it could
@@ -71,16 +109,105 @@ impl Decided {
             asked,
             done,
             took,
+            by: None,
+        }
+    }
+
+    /// The same decision as one that the shim made, `took` the time of its wait.
+    #[must_use]
+    pub fn made_by_the_shim(self) -> Self {
+        Self {
+            by: Some(By::Shim),
+            ..self
         }
     }
 }
 
 impl Kind for Decided {
     const NAME: &'static str = "rule.decided";
-    const VERSION: Version = Version::FIRST;
+    const VERSION: Version = SECOND;
+    const OLDEST: Version = Version::FIRST;
     const DEPTH: (Depth, Depth) = (Depth::Installation, Depth::Turn);
     const WHO: Who = Who::Absent;
     const KEYING: Keying = Keying::Unkeyed;
+
+    /// The first version for a decision of the daemon, and the second for one of the shim.
+    fn version(&self) -> Version {
+        if self.by.is_none() {
+            Version::FIRST
+        } else {
+            SECOND
+        }
+    }
+
+    /// The first version, which this build writes for every decision of the daemon.
+    fn older_schemas(
+        generator: &mut schemars::SchemaGenerator,
+    ) -> Vec<(Version, schemars::Schema)> {
+        vec![(Version::FIRST, DecidedV1::json_schema(generator))]
+    }
+
+    /// The first version: a decision of the daemon.
+    fn upcast(version: Version, data: &RawValue) -> Result<Self, EventError> {
+        let old: DecidedV1 = read_kind(version, data)?;
+        Ok(Self::by_the_daemon(
+            old.rule,
+            old.project,
+            old.point,
+            old.call,
+            old.asked,
+            old.done,
+            old.took,
+        ))
+    }
+}
+
+/// The schema of the second version asks for who gave the answer, as this build writes that version
+/// for a decision of the shim alone.
+fn by_required(schema: &mut schemars::Schema) {
+    if let Some(required) = schema
+        .get_mut("required")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        required.push("by".into());
+    }
+}
+
+/// The first version of `rule.decided`, which this build writes for a decision of the daemon and
+/// reads through the upcast of the second: the decision, and nobody named. Serialised as
+/// `{"rule":"no-force-push","project":null,"point":"tool.before_call",
+/// "call":{"harness_id":"toolu_01","tool":"Bash"},"asked":"deny","done":"applied","took":3}`.
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DecidedV1 {
+    /// The rule, by its name in the project that declares it.
+    rule: RuleName,
+    /// The project whose files declare the rule, or `None` for a rule of the installation's own,
+    /// as the sanitizer's, the rules built into Hive and those of the installation's file are. It
+    /// scopes the rule's name.
+    project: Option<ProjectId>,
+    /// The point of the interceptor where it decided, by its stored name.
+    point: Point,
+    /// The call, where the point is one of a call, or `None`.
+    call: Option<Call>,
+    /// What the rule asked for.
+    asked: Asked,
+    /// What was done with what it asked for.
+    done: Done,
+    /// How long the whole ask of the list took, as the asker measured it. A rule reads no clock,
+    /// so the time is that of the ask and not of the rule alone.
+    took: Duration,
+}
+
+// The list names the second version alone, so the first says by hand that it is of the list.
+impl sealed::Listed for DecidedV1 {}
+
+impl Kind for DecidedV1 {
+    const NAME: &'static str = Decided::NAME;
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = Decided::DEPTH;
+    const WHO: Who = Decided::WHO;
+    const KEYING: Keying = Decided::KEYING;
 }
 
 /// The call that a point of a call is about, as `tool.called` names it. Serialised as
@@ -135,8 +262,11 @@ pub enum Done {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::EventError;
+    use crate::event::Data;
     use crate::event::tests::{EVENT, PERSON, read, round_trip, text};
+
+    /// A decision of the shim: the data of the second version.
+    const BY_THE_SHIM: &str = r#"{"rule":"no-force-push","project":null,"point":"tool.before_call","call":{"harness_id":"toolu_01","tool":"Bash"},"asked":"deny","done":"unreached","took":250,"by":"shim"}"#;
 
     const DATA: &str = r#"{"rule":"no-force-push","project":null,"point":"tool.before_call","call":{"harness_id":"toolu_01","tool":"Bash"},"asked":"deny","done":"applied","took":3}"#;
 
@@ -154,6 +284,43 @@ mod tests {
         round_trip(&text(EVENT, "rule.decided", callless, "null", Depth::Turn));
         let by_person = read(&text(EVENT, "rule.decided", DATA, PERSON, Depth::Turn));
         assert_eq!(by_person.unwrap_err(), EventError::Actor);
+    }
+
+    #[test]
+    fn a_decision_is_written_in_the_lowest_version_that_holds_it() {
+        let in_version = |data: &str, version: u32| {
+            text(EVENT, "rule.decided", data, "null", Depth::Turn)
+                .replace(r#""version":1"#, &format!(r#""version":{version}"#))
+        };
+        round_trip(&in_version(BY_THE_SHIM, 2));
+        let Data::RuleDecided(shim) = &read(&in_version(BY_THE_SHIM, 2)).unwrap().data else {
+            panic!("a decision");
+        };
+        assert_eq!((shim.by, shim.version()), (Some(By::Shim), SECOND));
+        let Data::RuleDecided(daemon) = &read(&in_version(DATA, 1)).unwrap().data else {
+            panic!("a decision");
+        };
+        assert_eq!((daemon.by, daemon.version()), (None, Version::FIRST));
+        assert_eq!(serde_json::to_string(daemon).unwrap(), DATA);
+        let asked = daemon.clone().made_by_the_shim();
+        assert_eq!(
+            asked,
+            Decided {
+                by: Some(By::Shim),
+                ..daemon.clone()
+            }
+        );
+
+        let nobody = BY_THE_SHIM.replace(r#""by":"shim""#, r#""by":null"#);
+        let daemon_named = BY_THE_SHIM.replace(r#""by":"shim""#, r#""by":"daemon""#);
+        for (why, wrong) in [
+            ("the first version names nobody", in_version(BY_THE_SHIM, 1)),
+            ("the first version holds it", in_version(DATA, 2)),
+            ("nobody is absent and not null", in_version(&nobody, 2)),
+            ("the daemon is not named", in_version(&daemon_named, 2)),
+        ] {
+            assert!(read(&wrong).is_err(), "{why}: {wrong}");
+        }
     }
 
     #[test]

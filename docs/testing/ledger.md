@@ -44,7 +44,7 @@ Row `kind`. The current version of each kind of the ledger of kinds, by its gold
 | `plan.question_asked` | plan, version 1 | [crates/hive-core/golden/plan.question_asked/v1.jsonl](../../crates/hive-core/golden/plan.question_asked/v1.jsonl) | tested |
 | `plan.rejected` | plan, version 1 | [crates/hive-core/golden/plan.rejected/v1.jsonl](../../crates/hive-core/golden/plan.rejected/v1.jsonl) | tested |
 | `route.checked` | route, version 1 | [crates/hive-core/golden/route.checked/v1.jsonl](../../crates/hive-core/golden/route.checked/v1.jsonl) | tested |
-| `rule.decided` | rule, version 1 | [crates/hive-core/golden/rule.decided/v1.jsonl](../../crates/hive-core/golden/rule.decided/v1.jsonl) | tested |
+| `rule.decided` | rule, version 2 | [crates/hive-core/golden/rule.decided/v2.jsonl](../../crates/hive-core/golden/rule.decided/v2.jsonl) | tested |
 | `run.defined` | run, version 1 | [crates/hive-core/golden/run.defined/v1.jsonl](../../crates/hive-core/golden/run.defined/v1.jsonl) | tested |
 | `run.ended` | run, version 1 | [crates/hive-core/golden/run.ended/v1.jsonl](../../crates/hive-core/golden/run.ended/v1.jsonl) | tested |
 | `run.started` | run, version 1 | [crates/hive-core/golden/run.started/v1.jsonl](../../crates/hive-core/golden/run.started/v1.jsonl) | tested |

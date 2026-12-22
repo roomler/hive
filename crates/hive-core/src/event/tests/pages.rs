@@ -1603,6 +1603,12 @@ const IN_PROSE: &[Said] = &[
         words: "by its fingerprint alone where that is all that is known of it",
     },
     Said {
+        of: "By",
+        value: "shim",
+        page: "docs/concepts/event.md",
+        words: "`by` whom, `shim`, where the hook handler answered since no daemon did in time",
+    },
+    Said {
         of: "DerivedHow",
         value: "resumed",
         page: "docs/concepts/session.md",
