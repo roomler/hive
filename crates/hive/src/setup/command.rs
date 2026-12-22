@@ -33,7 +33,7 @@ use super::layout::{Layout, NoLayout};
 use super::path;
 use super::record::{self, PathDone};
 use super::session;
-use super::steps::{self, Found, Options, Outcome, Real, carry_out, planned};
+use super::steps::{self, Found, Options, Outcome, Real, State, carry_out, planned};
 
 /// The words that setup and undo take. Undo takes the same words as setup, so a program that set
 /// up with some words undoes with them; where the home holds a record, the record decides what is
@@ -533,7 +533,8 @@ fn dry_run(
     ExitCode::SUCCESS
 }
 
-/// The end of a run: the outcome as JSON, or the line that says where a failed run stopped.
+/// The end of a run: the outcome as JSON, or, once, the step at which a failed run stopped and why,
+/// that the daemon was not started again where that failed too, and what to run next.
 fn ended(
     outcome: &Outcome,
     options: &Options,
@@ -549,15 +550,31 @@ fn ended(
     if outcome.done() {
         return code;
     }
-    let failed = outcome.steps.last().map_or("", |ran| ran.says.as_str());
+    let mut failed = outcome
+        .steps
+        .iter()
+        .filter(|ran| ran.state == State::Failed);
+    let logon = failed.clone().any(|ran| ran.step == "logon");
+    if let Some(ran) = failed.next() {
+        let _ = writeln!(
+            errors,
+            "hive setup: stopped: the step {} failed: {}",
+            ran.step, ran.says
+        );
+    }
+    for ran in failed {
+        let _ = writeln!(errors, "hive setup: failed as well: {}", ran.says);
+    }
     let next = if options.undo {
         "hive setup --undo again goes on from there"
+    } else if logon && !options.no_logon {
+        "hive setup again goes on from there, with --no-logon it goes on without the start at logon, and hive setup --undo takes back what was done"
     } else {
         "hive setup again goes on from there, and hive setup --undo takes back what was done"
     };
     let _ = writeln!(
         errors,
-        "hive setup: stopped: {failed}\nThe steps that ran are in the record {}: {next}",
+        "The steps that ran are in the record {}: {next}",
         record::file(&layout.home).display()
     );
     ExitCode::FAILURE
@@ -595,6 +612,83 @@ mod tests {
             String::from_utf8(output).expect("text"),
             String::from_utf8(errors).expect("text"),
         )
+    }
+
+    /// The end of a run that failed names the step, says each failure once, and says what to run.
+    #[test]
+    fn a_failed_run_says_each_failure_once_and_what_to_run_next() {
+        let ran = |step: &str, state, says: &str| steps::Ran {
+            step: step.to_owned(),
+            state,
+            says: says.to_owned(),
+        };
+        let layout = Layout::under(
+            System::here(),
+            &std::env::temp_dir().join("hive-test-no-prefix"),
+            None,
+        )
+        .expect("a full path");
+        let says = |options: &Options, steps: Vec<steps::Ran>| {
+            let outcome = Outcome {
+                setup: steps::FORMAT,
+                undo: options.undo,
+                steps,
+                record: None,
+            };
+            let (mut output, mut errors) = (Vec::new(), Vec::new());
+            let code = ended(&outcome, options, &layout, &mut output, &mut errors);
+            assert_eq!(code, ExitCode::FAILURE);
+            assert!(output.is_empty(), "the standard output holds no failure");
+            String::from_utf8(errors).expect("text")
+        };
+        let setup = Options::default();
+        let said = says(
+            &setup,
+            vec![
+                ran("guard", State::Done, "the guard passed"),
+                ran("logon", State::Failed, "no entry was registered"),
+                ran("start_again", State::Failed, "no daemon answered"),
+            ],
+        );
+        assert!(
+            said.starts_with(
+                "hive setup: stopped: the step logon failed: no entry was registered\nhive setup: failed as well: no daemon answered\n"
+            ),
+            "{said}"
+        );
+        for once in [
+            "no entry was registered",
+            "no daemon answered",
+            "--no-logon",
+        ] {
+            assert_eq!(said.matches(once).count(), 1, "{once}: {said}");
+        }
+        assert!(
+            said.contains("hive setup again") && said.contains("hive setup --undo"),
+            "{said}"
+        );
+        let said = says(
+            &setup,
+            vec![
+                ran("add_path", State::Failed, "a start file does not read"),
+                ran("start_again", State::Done, "the daemon runs again"),
+            ],
+        );
+        assert!(
+            said.contains("stopped: the step add_path failed: a start file does not read")
+                && !said.contains("the daemon runs again")
+                && !said.contains("--no-logon"),
+            "{said}"
+        );
+        let undo = Options {
+            undo: true,
+            ..Options::default()
+        };
+        let said = says(&undo, vec![ran("logon", State::Failed, "no stop")]);
+        assert!(
+            said.contains("hive setup --undo again") && !said.contains("--no-logon"),
+            "{said}"
+        );
     }
 
     #[test]
