@@ -15,6 +15,10 @@
 //! blocks its agent. An answer goes back to the hook that holds a permission, into the session of
 //! any other item that a session raised, and to Hive for the rest.
 //!
+//! A log names the texts of an item as bodies that no store of the kit holds, so the mock gives words
+//! of its own, made from the kind of the item and the place of each option ([`said`]), and none for
+//! an answer whose log names no words.
+//!
 //! The mock writes no event. It takes a command that no rule refuses and answers it `202` with
 //! the id of the command as the id of its event and the cursor of what it released, and what it
 //! serves stays as its log says. It keeps the answer of each command by its id while it runs, so
@@ -25,7 +29,8 @@ use std::collections::BTreeMap;
 
 use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::inbox::{
-    AnswerInForce, AnswerRequest, DeferRequest, InboxItemView, ItemState, WayView,
+    AnswerInForce, AnswerRequest, DeferRequest, InboxItemView, ItemState, OptionSaid, Said,
+    WayView, Words,
 };
 use hive_core::actor::Actor;
 use hive_core::decider::Decider;
@@ -97,6 +102,7 @@ pub fn items(
                     unpriced: false,
                     way,
                     rule_takes: None,
+                    said: Some(said(&raised.kind, raised.options.len())),
                 });
                 continue;
             }
@@ -130,6 +136,12 @@ pub fn items(
                     at: event.at,
                     choice: answered.choice,
                 });
+                if let Some(said) = &mut view.said {
+                    said.answer = answered
+                        .text
+                        .as_ref()
+                        .map(|_| Words::of("The mock's words of the answer."));
+                }
             }
             Data::NeedsYouExpired(_) if !closed => view.state = ItemState::Expired,
             Data::NeedsYouWithdrawn(_) if !closed => view.state = ItemState::Withdrawn,
@@ -144,6 +156,34 @@ pub fn items(
         view.blocked = u32::from(waits(view) && view.agent.is_some());
     }
     items
+}
+
+/// The words that the mock gives an item of `kind` with `options` options, which no answer has yet.
+fn said(kind: &NeedsYouKind, options: usize) -> Said {
+    let question = match kind {
+        NeedsYouKind::Permission { .. } => "May the tool run?",
+        NeedsYouKind::Question {} => "Which way shall the agent go?",
+        NeedsYouKind::Plan {} => "Shall the plan start?",
+        NeedsYouKind::Gate { .. } => "Shall the workflow go on?",
+        NeedsYouKind::Done {} => "The agent finished its turn. What is next?",
+        NeedsYouKind::Limit { .. } => "An account is used up. Shall the work move?",
+        NeedsYouKind::Budget { .. } => "A budget is reached. Shall the work go on?",
+        NeedsYouKind::Failure { .. } => "The work failed. What is next?",
+        NeedsYouKind::Review { .. } => "Does the work hold?",
+        NeedsYouKind::Secret { .. } => "A secret was caught. Was it rotated?",
+        NeedsYouKind::Firing { .. } => "A firing was held. Shall it run?",
+        NeedsYouKind::Handle { .. } => "May the secret be used?",
+    };
+    Said {
+        question: Some(Words::of(question)),
+        options: (1..=options)
+            .map(|place| OptionSaid {
+                text: Some(Words::of(&format!("Option {place}"))),
+                then: Some(Words::of(&format!("The agent takes option {place}."))),
+            })
+            .collect(),
+        answer: None,
+    }
 }
 
 /// Whether an item waits for the person: nobody answered it, or a standing rule took its
@@ -218,13 +258,45 @@ pub(super) fn refused(
 
 #[cfg(test)]
 mod tests {
-    use hive_api::contract::inbox::AnswerRequest;
+    use hive_api::contract::inbox::{AnswerRequest, WORDS_MOST};
     use hive_core::actor::Actor;
     use hive_core::id::{AgentId, PersonId, RANDOM_BYTES};
 
     use super::{Command, refused, waits};
     use crate::mock_api::golden::GoldenLog;
     use crate::mock_api::{check, seed};
+
+    /// The mock gives each item words of its own: the question, and one text and one effect for each
+    /// option, each within the bound of the contract.
+    #[test]
+    fn every_item_has_words_for_its_question_and_for_each_option() {
+        let log = GoldenLog::read(&seed::folder()).expect("the seed log reads");
+        let items = check::seed_items(&log);
+        assert!(!items.is_empty(), "the seed log holds items");
+        for item in &items {
+            let said = item.said.as_ref().expect("the mock gives an item words");
+            assert_eq!(
+                said.options.len(),
+                item.options.len(),
+                "an option of the item {} has no words",
+                item.number
+            );
+            let texts: Vec<_> = said
+                .options
+                .iter()
+                .flat_map(|option| [&option.text, &option.then])
+                .chain([&said.question])
+                .collect();
+            for words in texts {
+                let words = words.as_ref().expect("the mock holds every text");
+                assert!(
+                    !words.text.is_empty() && words.text.len() <= WORDS_MOST && !words.cut,
+                    "the item {} has empty words, or words past the bound: {words:?}",
+                    item.number
+                );
+            }
+        }
+    }
 
     /// Only the person answers an item: an agent's answer to an item that waits, which the
     /// person's same answer passes, is `422 command_refused`.

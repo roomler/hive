@@ -29,6 +29,8 @@ Most kinds stop an agent. Three do not. While a plan waits, no agent of the work
 
 Each item carries where it came from (run, agent and path in the tree), the question, the options with a recommended one where there is one, what the agent will do on each answer, and the context needed to decide without opening a terminal.
 
+The API gives the words of an item with it: the question, each option with what the agent then does, and the answer in force where it was given in words. They are sanitised before the API gives them, as every text is that Hive stores and that may hold a secret ([Sanitizer](sanitizer.md)), and each text is bounded and says where it was cut. The words come from an agent, so every surface draws them as text alone: no markup, no link and no control character in them is acted on.
+
 An item's options do not change once it is raised. The recommendation and the choice of an answer name an option by its place in the list, and rest on that.
 
 ## Ordered by what waiting costs
