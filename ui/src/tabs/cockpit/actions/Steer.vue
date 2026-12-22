@@ -7,10 +7,10 @@ no live region here. -->
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 
 import { useShell } from "../../../shell/context.ts";
-import { commandsOf } from "./commands.ts";
+import { commandsOf, wordsOf } from "./commands.ts";
 import { leaves } from "./focus.ts";
 import { questionOf } from "./question.ts";
-import { type Action, ALARMS, saidOf, shortOf, whoSaid } from "./steer.ts";
+import { type Action, ALARMS, nameOf, shortOf, whoSaid } from "./steer.ts";
 
 /** The row (`Row`). Needs you gives no number. */
 const props = defineProps<{ id: string; number?: number; name?: string; run?: string; node?: string | null }>();
@@ -55,10 +55,10 @@ function away(): void {
     <button ref="stop" type="button" :aria-label="`Stop ${who}`" :aria-disabled="sending" @click="(event) => ask('stop', event)">Stop</button>
     <button type="button" :aria-label="`Pause ${who}`" :aria-disabled="sending" @click="(event) => ask('pause', event)">Pause</button>
     <template v-if="held !== null">
-      <p class="became" :class="{ alarm: ALARMS.includes(held.stand.at) }">{{ saidOf(held.action, held.stand) }}</p>
-      <button v-if="held.stand.at !== 'sending'" type="button" :aria-label="`Put away what became of the ${held.action} of ${who}`" @click="away">Put away</button>
+      <p class="became" :class="{ alarm: ALARMS.includes(held.stand.at) }">{{ wordsOf(held) }}</p>
+      <button v-if="held.stand.at !== 'sending'" type="button" :aria-label="`Put away what became of the ${nameOf(held.action, who)}`" @click="away">Put away</button>
     </template>
-    <p v-else-if="last !== undefined && sending" class="became">{{ saidOf(last.action, last.stand) }}</p>
+    <p v-else-if="last !== undefined && sending" class="became">{{ wordsOf(last) }}</p>
   </div>
 </template>
 

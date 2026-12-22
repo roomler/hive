@@ -1,6 +1,7 @@
 <!-- Stop and pause of one session, given its id and the words by which its row names it (`Steer.vue`). A
-row of Needs you with no session that lives, as a plan that waits or a failure, has no such action. The panel
-gives a part of its own to each session, so these stand for one session as long as they stand. -->
+row of Needs you with no session that lives, as a plan that waits or a failure, has no such action (`Needs.vue`
+draws them beside those of its item). The panel gives a part of its own to each session, so these stand for
+one session as long as they stand. -->
 <script setup lang="ts">
 import Steer from "./Steer.vue";
 

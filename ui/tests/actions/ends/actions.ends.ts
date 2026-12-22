@@ -248,7 +248,7 @@ test("where the row of a session leaves Needs you, its question stays as it is, 
         assert.ok(after !== undefined, "the session needs the person no more at a later checkpoint");
         await running.release?.(after);
       } while ((await waiting()).includes(session));
-      const kept = `${panel} .became-of li[data-session="${session}"]`;
+      const kept = `${panel} .became-of li[data-on="${session}"]`;
       await tab.wait(kept);
       assert.match((await tab.texts(`${kept} > p`))[0]!, new RegExp(`^Stop of .+, .+, session ${session.slice(-8)}: Not stopped\\. `), "the refusal outlives the row, and names the agent, the run and the session");
       assert.equal(await stands(tab, ask), true, "the question is still open, over the page, with the focus in it");
@@ -362,7 +362,7 @@ test("where the session of an agent ends, its question says so and takes no answ
     await tab.wait(CLOSED);
     const focus = await tab.focused();
     assert.match(`${focus.role} ${focus.name}`, /^heading Runs /, "the button that asked is gone, so the focus goes to the heading of the panel");
-    const kept = `.cockpit .runs .became-of li[data-session="${session}"]`;
+    const kept = `.cockpit .runs .became-of li[data-on="${session}"]`;
     await tab.wait(kept);
     assert.deepEqual(await tab.texts(`${kept} > p`), [`Stop of ${who}: Not stopped. ${OFF}`], "the refusal outlives the buttons");
     assert.deepEqual(await tab.texts(".cockpit .panel.needs .became-of li"), [], "it stands in the panel of the press alone");
@@ -381,7 +381,7 @@ test("where an agent goes on in another session, the focus on its buttons stays 
     const focus = await tab.focused();
     assert.equal(`${focus.role} ${focus.name}`, "rowheader coordinator", "the focus goes to the header of the row, and not to the top of the page");
     assert.deepEqual(await tab.texts(`${part} > .became`), [], "what became of the stop of the last session is not said of this one");
-    await tab.wait(`.cockpit .runs .became-of li[data-session="${session}"]`);
+    await tab.wait(`.cockpit .runs .became-of li[data-on="${session}"]`);
     await tab.click(`${part} > button:nth-of-type(1)`);
     await tab.wait(asks("runs"));
     await meant(tab, asks("runs"));

@@ -1,7 +1,9 @@
-// What became of the commands on sessions, one for each session: the last one. It is held for the
-// page and not for a row, since a stop that works takes the row of the session away, and a refusal may
-// come after the row left. It stands until the person puts it away or asks another command of the same
-// session, and two ends of it are read from the daemon:
+// What became of the commands on sessions and on items of the inbox, one for each: the last one. It is
+// held for the page and not for a row, since a stop that works takes the row of the session away and an
+// answer that of its item, and a refusal may come after the row left. It stands until the person puts it
+// away or asks another command of the same session or item. An answer that the daemon took, and an item
+// that it put aside, make room for the next one that it takes, so they never pile up. Two ends of a
+// command on a session are read from the daemon:
 //
 // - a session that was to stop reads as ended once the daemon says that it ended, and not before;
 // - the words of a pause go once the session runs again.
@@ -18,44 +20,50 @@
 import { type ShallowRef, shallowRef } from "vue";
 
 import { type Api, Unreached } from "../../../api/client.ts";
-import type { SessionView } from "../../../api/generated.ts";
+import type { Accepted, AnswerRequest, DeferRequest, SessionView } from "../../../api/generated.ts";
 import type { Press } from "../../../api/press.ts";
 import type { Shell } from "../../../shell/context.ts";
 import type { PanelName } from "../parts.ts";
 import { AGAIN_MS, Follow, type Given, sessionOf } from "./follow.ts";
-import { type Action, broke, openOf, saidOf, type Stand } from "./steer.ts";
+import { broke, type Deed, openOf, saidOf, type Stand, titleOf } from "./steer.ts";
 
 /** How long a command waits for its answer before it reads as not known, in milliseconds. */
 export const SEND_MS = 30_000;
 /** For how many minutes after its answer a command is followed so. */
 export const FOLLOW_MINUTES = 10;
 
-/** The last command on a session. */
+/** The last command on a session or on an item. */
 export interface Held {
-  action: Action;
-  /** The session, as the question named it. */
+  action: Deed;
+  /** The session or the item, as the question named it. */
   who: string;
   /** The panel in which the person asked for it, which says what became of it. */
   panel: PanelName;
   stand: Stand;
+  /** What more is said of it, whatever becomes of it. */
+  note?: string;
 }
 
 /** The words that a reader of the screen is told next. */
 export interface News {
-  session: string;
+  /** The session or the item. */
+  on: string;
   panel: PanelName;
   text: string;
 }
 
-/** The route of an action. */
-const ROUTE = { stop: "sessions.stop", pause: "sessions.interrupt" } as const satisfies Record<Action, string>;
+/** A command, with the id of the session or of the item that it acts on. */
+export type Order =
+  | { action: "stop" | "pause"; on: string }
+  | { action: "answer"; on: string; body: AnswerRequest }
+  | { action: "aside"; on: string; body: DeferRequest };
 
-/** The commands on the sessions of the installation. */
+/** The commands on the sessions of the installation and on the items of its inbox. */
 export class Commands {
-  /** The last command on each session, the one that changed last at the end. */
+  /** The last command on each session and on each item, by its id, the one that changed last at the end. */
   readonly held: ShallowRef<ReadonlyMap<string, Held>> = shallowRef(new Map());
   readonly news: ShallowRef<News | null> = shallowRef(null);
-  /** The rows that say what became of the command on their session, by panel and session. */
+  /** The rows that say what became of the command on their session or item, by panel and id. */
   readonly #rows: ShallowRef<ReadonlyMap<string, number>> = shallowRef(new Map());
   /** The first view of a session whose pause was taken: whether it ran, and since when. */
   readonly #ran = new WeakMap<Held, { running: boolean; since: string }>();
@@ -72,65 +80,80 @@ export class Commands {
     this.#follow = new Follow(given, () => this.#look(), AGAIN_MS);
   }
 
-  /** Sends the command for `press`, unless one for the session is on its way. Where no answer came in
-   * time it reads as not known, and an answer that comes later still says what became of it. */
-  async send(press: Press, session: string, asked: Pick<Held, "action" | "who" | "panel">): Promise<void> {
-    if (this.held.value.get(session)?.stand.at === "sending") return;
-    let held: Held = { ...asked, stand: { at: "sending" } };
-    this.#stands(session, held);
+  /** Sends the command for `press`, unless one on the same session or item is on its way. Where it brings no
+   * answer in time it is not known, and what comes later still is said, unless the person put it away or
+   * asked another one meanwhile. */
+  async send(press: Press, order: Order, asked: Pick<Held, "who" | "panel" | "note">): Promise<void> {
+    const { action, on } = order;
+    if (this.held.value.get(on)?.stand.at === "sending") return;
+    let held: Held = { ...asked, action, stand: { at: "sending" } };
+    this.#stands(on, held);
     const says = (stand: Stand): void => {
       // The person put it away or asked another meanwhile, or the session ended.
-      if (this.held.value.get(session) !== held) return;
-      held = { ...asked, stand };
+      if (this.held.value.get(on) !== held) return;
+      held = { ...asked, action, stand };
       this.#since.set(held, this.#given.clock.now());
       this.#follow.renews();
-      this.#stands(session, held);
+      this.#stands(on, held);
     };
     const cancel = this.#given.clock.after(SEND_MS, () => {
       press.giveUp();
-      says(broke(asked.action, new Unreached("the daemon gave no answer in time")));
+      says(broke(action, new Unreached("the daemon gave no answer in time")));
     });
     let stand: Stand;
     try {
-      await this.#given.api.command(press, ROUTE[asked.action], { session });
+      await this.#command(press, order);
       stand = { at: "taken" };
     } catch (error) {
-      stand = broke(asked.action, error);
+      stand = broke(action, error);
     }
     cancel();
     says(stand);
   }
 
-  /** The person read what became of the command on the session. */
-  putAway(session: string): void {
-    const held = new Map(this.held.value);
-    held.delete(session);
-    this.#holds(held);
-    if (this.news.value?.session === session) this.news.value = null;
+  #command(press: Press, order: Order): Promise<Accepted> {
+    const { api } = this.#given;
+    switch (order.action) {
+      case "stop":
+        return api.command(press, "sessions.stop", { session: order.on });
+      case "pause":
+        return api.command(press, "sessions.interrupt", { session: order.on });
+      case "answer":
+        return api.command(press, "inbox.answer", { item: order.on }, order.body);
+      case "aside":
+        return api.command(press, "inbox.defer", { item: order.on }, order.body);
+    }
   }
 
-  /** A row of `panel` says what became of the command on `session`, until the function given back is
-   * called. */
-  beside(panel: PanelName, session: string): () => void {
+  /** The person read what became of the command on the session or the item. */
+  putAway(on: string): void {
+    const held = new Map(this.held.value);
+    held.delete(on);
+    this.#holds(held);
+    if (this.news.value?.on === on) this.news.value = null;
+  }
+
+  /** A row of `panel` says what became of the command on a session or an item, until the function given
+   * back is called. */
+  beside(panel: PanelName, on: string): () => void {
     const count = (by: number): void => {
       const rows = new Map(this.#rows.value);
-      rows.set(`${panel} ${session}`, (rows.get(`${panel} ${session}`) ?? 0) + by);
+      rows.set(`${panel} ${on}`, (rows.get(`${panel} ${on}`) ?? 0) + by);
       this.#rows.value = rows;
     };
     count(1);
     return () => count(-1);
   }
 
-  /** The commands of `panel` that no row of it says any more, by their sessions. */
+  /** The commands of `panel` that no row of it says any more, by their sessions and items. */
   alone(panel: PanelName): [string, Held][] {
-    return [...this.held.value].filter(([session, held]) => held.panel === panel && (this.#rows.value.get(`${panel} ${session}`) ?? 0) === 0);
+    return [...this.held.value].filter(([on, held]) => held.panel === panel && (this.#rows.value.get(`${panel} ${on}`) ?? 0) === 0);
   }
 
-  #stands(session: string, held: Held): void {
-    const all = new Map(this.held.value);
-    all.delete(session);
-    all.set(session, held);
-    this.news.value = { session, panel: held.panel, text: `${held.action === "stop" ? "Stop" : "Pause"} of ${held.who}: ${saidOf(held.action, held.stand)}` };
+  #stands(on: string, held: Held): void {
+    const all = new Map([...this.held.value].filter(([of, one]) => of !== on && !(settled(held) && settled(one))));
+    all.set(on, held);
+    this.news.value = { on, panel: held.panel, text: `${titleOf(held.action)} ${held.who}: ${wordsOf(held)}` };
     this.#holds(all);
   }
 
@@ -144,7 +167,7 @@ export class Commands {
 
   /** Whether what became of a command may still change by itself. */
   #open(held: Held): boolean {
-    return (held.stand.at === "taken" || held.stand.at === "unknown") && !this.#over.has(held);
+    return onSession(held) && (held.stand.at === "taken" || held.stand.at === "unknown") && !this.#over.has(held);
   }
 
   async #look(): Promise<number | null> {
@@ -186,6 +209,23 @@ export class Commands {
     this.#ran.set(held, { running, since: view.since });
     return false;
   }
+}
+
+/** What the page says of a command, with what more is said of it. */
+export function wordsOf(held: Held): string {
+  const said = saidOf(held.action, held.stand);
+  return held.note === undefined ? said : `${said} ${held.note}`;
+}
+
+/** Whether a command acts on a session. */
+function onSession(held: Held): boolean {
+  return held.action === "stop" || held.action === "pause";
+}
+
+/** Whether a command is one on an item of the inbox that the daemon took, of which nothing is left to
+ * say. */
+function settled(held: Held): boolean {
+  return !onSession(held) && held.stand.at === "taken";
 }
 
 /** The commands of each shell. They outlive the tab, which the person may leave and come back to. */
