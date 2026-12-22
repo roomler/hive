@@ -103,6 +103,10 @@ pub enum Refused {
     /// The program of the harness is not named by an absolute path, so the folder the process
     /// starts in could choose it.
     NotAbsolute,
+    /// The program of the harness is not named with its ending `.exe`, on Windows. What the name
+    /// starts would then depend on who starts it: the standard library adds the ending, and the
+    /// system does not.
+    NoEnding,
     /// An id of a session is not the UUID that the harness takes, so it names no session and no
     /// folder of one.
     Id,
@@ -141,12 +145,14 @@ pub enum Refused {
 impl fmt::Display for Refused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Shim => f.write_str(
-                "the program of the harness needs a shell to run: give the native binary of Claude Code",
-            ),
+            Self::Shim => write!(f, "the program of the harness needs a shell to run: {NAME_IT}"),
             Self::NotAbsolute => {
                 f.write_str("the program of the harness is not named by an absolute path")
             }
+            Self::NoEnding => write!(
+                f,
+                "the program of the harness is not named with its ending: {NAME_IT}"
+            ),
             Self::Id => f.write_str("an id of a session is not a UUID"),
             Self::Role => f.write_str("the definition renders another role than the launch's"),
             Self::Connectors => f.write_str(
@@ -225,6 +231,14 @@ pub fn command_line_length(program: &Path, words: &[String]) -> usize {
     length
 }
 
+/// What a person gives in the place of a program that Hive does not start, in the words of each
+/// refusal of one.
+const NAME_IT: &str = if cfg!(windows) {
+    "give the whole path of the native binary of Claude Code, which ends in `claude.exe`"
+} else {
+    "give the whole path of the native binary of Claude Code"
+};
+
 /// The extensions of a program that runs only through a shell, in lower case.
 const SHIMS: &[&str] = &["cmd", "bat", "ps1"];
 
@@ -258,26 +272,10 @@ pub fn folder(sessions: &Path, session: &ExternalId) -> PathBuf {
     sessions.join(session.as_str())
 }
 
-/// What a launch, a resume or a fork starts: the flags, the environment, the folders and the id,
-/// where every flag that widens was asked for by the person's definition.
-///
-/// It checks, in this order, and refuses at the first that fails: that the program is a native
-/// binary named by an absolute path; that every id is a UUID; that a fork gives a new id; that the
-/// definition renders the launch's role; that its connectors read as an MCP configuration; that
-/// the profile's settings are there, that every settings file that is there reads, that Hive's
-/// setup stands in the profile's, that none sets an override, and that no settings file of the
-/// workspace sets `apiKeyHelper` ([`profile::check`]); that every flag renders
-/// ([`args::render`]); and that the command line stays within what Windows starts
-/// ([`COMMAND_LINE_MOST`]).
-pub fn plan(
-    launch: &Launch,
-    start: &Start,
-    definition: &Definition,
-    login: &Login,
-    settings: &Settings,
-    program: &Path,
-    sessions: &Path,
-) -> Result<Plan, Refused> {
+/// Whether `program` is one that Hive starts: a native binary, named by an absolute path and on
+/// Windows with its ending. The plan of a launch and the question for the version both ask this,
+/// so that they never judge one name differently.
+pub fn native(program: &Path) -> Result<(), Refused> {
     // Windows drops the dots and the spaces at the end of a file name, and so does the standard
     // library before it decides to run a file through `cmd.exe`: `claude.cmd. ` is `claude.cmd`.
     let name = program
@@ -298,6 +296,36 @@ pub fn plan(
     if !program.is_absolute() {
         return Err(Refused::NotAbsolute);
     }
+    let ending = name
+        .rsplit_once('.')
+        .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("exe"));
+    if cfg!(windows) && !ending {
+        return Err(Refused::NoEnding);
+    }
+    Ok(())
+}
+
+/// What a launch, a resume or a fork starts: the flags, the environment, the folders and the id,
+/// where every flag that widens was asked for by the person's definition.
+///
+/// It checks, in this order, and refuses at the first that fails: that the program is one
+/// that Hive starts ([`native`]); that every id is a UUID; that a fork gives a new id; that the
+/// definition renders the launch's role; that its connectors read as an MCP configuration; that
+/// the profile's settings are there, that every settings file that is there reads, that Hive's
+/// setup stands in the profile's, that none sets an override, and that no settings file of the
+/// workspace sets `apiKeyHelper` ([`profile::check`]); that every flag renders
+/// ([`args::render`]); and that the command line stays within what Windows starts
+/// ([`COMMAND_LINE_MOST`]).
+pub fn plan(
+    launch: &Launch,
+    start: &Start,
+    definition: &Definition,
+    login: &Login,
+    settings: &Settings,
+    program: &Path,
+    sessions: &Path,
+) -> Result<Plan, Refused> {
+    native(program)?;
     if !start.ids().iter().all(|id| is_uuid(id.as_str())) {
         return Err(Refused::Id);
     }

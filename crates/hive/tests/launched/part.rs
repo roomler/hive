@@ -1487,6 +1487,15 @@ fn a_launch_keeps_its_session_before_its_keeper_starts_so_that_a_daemon_killed_a
         .unwrap_or_else(|answer| panic!("the launch is refused: {}", answer.status))
         .expect("a launch names its session");
     daemon.within("the session is launched", || first.held() == [session]);
+    // The part holds the session from its record on, which is before the launch asks for its
+    // definition, so the look is waited for by itself.
+    daemon.within("the launch asks for its definition", || {
+        !peeking
+            .found
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    });
     let folder = kept_folders(home.folder())
         .remove(&session)
         .expect("the launched session is kept for the next start");

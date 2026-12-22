@@ -90,7 +90,7 @@ use super::env::{Login, anthropic_folder, make_anthropic_folder};
 use super::profile::{LOCAL, PROJECT, SETTINGS, Settings, Where};
 use super::spawn::{Held, Lines, Spawn};
 use super::stream::{Waiting, Waits};
-use super::{Refused, Start, plan, stream};
+use super::{Refused, Start, native, plan, stream};
 use crate::carry::{Carried, carried};
 use crate::{render, steer};
 
@@ -591,6 +591,7 @@ impl Lines for Reader {
 
 impl Control for ClaudeControl {
     fn installed(&self) -> Result<Tested, ControlError> {
+        native(&self.seams.program).map_err(harness_error)?;
         let Some(version) = self
             .seams
             .spawn

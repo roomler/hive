@@ -69,7 +69,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek as _, SeekFrom, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdin, Command, ExitCode, ExitStatus, Stdio};
+use std::process::{ExitCode, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -80,6 +80,7 @@ use hive_core::clock::Clock;
 use hive_core::time::{Duration, Timestamp};
 use serde::{Deserialize, Serialize};
 
+use super::start::{Input, Start};
 use super::tree::{self, Bounds, Tree};
 use crate::daemon::home::{append_own, make_own_folder, write_own_file};
 
@@ -706,20 +707,14 @@ fn tell_reach(reached: &[u8]) {
 fn start(spec: &KeepSpec) -> io::Result<Tree> {
     let errors = append_own(&spec.folder.join(ERRORS))?;
     let holder = tree::hold_this_process()?;
-    let mut command = Command::new(&spec.program);
-    command
-        .args(&spec.args)
-        .current_dir(&spec.dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::from(errors));
-    for name in &spec.remove {
-        command.env_remove(name);
-    }
-    for (name, value) in &spec.set {
-        command.env(name, value);
-    }
-    holder.start(command)
+    holder.start(Start {
+        program: &spec.program,
+        args: &spec.args,
+        dir: &spec.dir,
+        remove: &spec.remove,
+        set: &spec.set,
+        errors,
+    })
 }
 
 /// Overwrites bytes that held a secret before they are let go.
@@ -761,7 +756,7 @@ struct Keep {
     /// The session's stream.
     path: PathBuf,
     /// The harness's standard input, until the harness ended.
-    input: Mutex<Option<ChildStdin>>,
+    input: Mutex<Option<Input>>,
     /// What the harness's standard input was given and takes once ([`once`]); locked under `input`.
     given: Mutex<BTreeMap<String, Option<String>>>,
     /// The tree, until it ended.
