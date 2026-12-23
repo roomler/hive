@@ -164,7 +164,11 @@ fn over_http(file: &Path) {
     for (point, groups) in settings["hooks"].as_object_mut().expect("hooks") {
         if point != "SessionStart" {
             *groups = json!([{"hooks": [
-                {"type": "http", "url": "http://127.0.0.1:1/hooks/claude-code"}
+                {
+                    "type": "http",
+                    "url": "http://127.0.0.1:1/hooks/claude-code",
+                    "headers": {"Authorization": "Bearer an-invented-key-of-forty-three-characters-0"}
+                }
             ]}]);
         }
     }
