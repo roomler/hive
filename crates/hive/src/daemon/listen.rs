@@ -9739,6 +9739,22 @@ mod tests {
             .enable_all()
             .build()
             .expect("a runtime of the test");
+        // A hook of its own holds the writer first: the writer takes every job that waits into its
+        // group before it runs the first, so a group of two hooks of the spool would leave the third
+        // the room that it is to wait for.
+        let _own = answering(
+            &runtime,
+            &started,
+            &None,
+            hook_of(
+                &started,
+                &stamp_at(5),
+                of_worker_named("SubagentStart", "s", "w0"),
+            ),
+        );
+        beginning
+            .recv_timeout(WAIT)
+            .expect("the hook of its own holds the writer");
         let handing = {
             let (drain, runtime) = (Arc::clone(&drain), runtime.handle().clone());
             thread::spawn(move || {
@@ -9752,12 +9768,10 @@ mod tests {
                 drain.ahead(&end, &mut within).map(|ahead| ahead.cut)
             })
         };
-        beginning
-            .recv_timeout(WAIT)
-            .expect("the first hook handed holds the writer");
         assert!(
-            comes(|| in_flight(&drain) == 2),
-            "the second hook is queued, and the third waits for room"
+            comes(|| in_flight(&drain) == 1),
+            "the first hook of the spool is queued, and the second waits for room: {} in flight",
+            in_flight(&drain)
         );
         // The wait of the test holds the stop, as a wait of a handing does, until it has seen
         // whether a task spawned once it was told still runs.
