@@ -567,6 +567,15 @@ impl Doors {
         }
     }
 
+    /// A hook that is to be set aside, with each value masked, or `None` while nothing can search it. A
+    /// home without a sanitizer has it as it came.
+    pub(crate) fn searched(&self, bytes: &[u8]) -> Option<Vec<u8>> {
+        match &self.sanitizer {
+            Some(sanitizer) => sanitizer.input(bytes),
+            None => Some(bytes.to_vec()),
+        }
+    }
+
     /// Reads `input`, that of a hook or of a part, once the values are known. A long one takes its time,
     /// so no lock is held.
     pub(crate) fn read(&self, input: &[u8]) -> AsRead {
