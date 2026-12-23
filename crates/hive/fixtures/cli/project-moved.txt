@@ -66,9 +66,9 @@ banner · clients/website · running · 5m · $0.00 · agents 5m
 flowchart TB
     a1["designer<br/>5m · $0.00"]
 -- hive sessions (0)
- #  agent     run       harness    gen  node     cost  state
- 1  designer  banner    hive-fake  g1   laptop  $0.00  running 5m
- 2  clerk     invoices  hive-fake  g1   laptop  $0.00  idle for you 6m
+ #  id        agent     run       harness    gen  node     cost  state
+ 1  9c3c02bd  designer  banner    hive-fake  g1   laptop  $0.00  running 5m
+ 2  66c18704  clerk     invoices  hive-fake  g1   laptop  $0.00  idle for you 6m
 -- hive events (0)
 2030-01-08T09:00:00Z  run.started                run 01b900c0
 2030-01-08T09:00:00Z  (unread: kind)
@@ -161,9 +161,9 @@ banner · clients/website · running · 10m · $0.00 · agents 10m
 flowchart TB
     a1["designer<br/>10m · $0.00"]
 -- hive sessions (0)
- #  agent     run       harness    gen  node     cost  state
- 1  designer  banner    hive-fake  g1   laptop  $0.00  running 10m
- 2  clerk     invoices  hive-fake  g1   laptop  $0.00  idle for you 11m
+ #  id        agent     run       gen  node     cost  state
+ 1  9c3c02bd  designer  banner    g1   laptop  $0.00  running 10m
+ 2  66c18704  clerk     invoices  g1   laptop  $0.00  idle for you 11m
 -- hive events (0)
 2030-01-08T09:00:00Z  run.started                run 01b900c0
 2030-01-08T09:00:00Z  (unread: kind)
@@ -266,9 +266,9 @@ banner · clients/website · needs you · 24m · $0.01 · agents 24m
 flowchart TB
     a1["designer<br/>24m · $0.01"]
 -- hive sessions (0)
- #  agent     run       harness    gen  node     cost  state
- 1  designer  banner    hive-fake  g1   laptop  $0.01  idle for you 4m
- 2  clerk     invoices  hive-fake  g1   laptop  $0.01  idle for you <1m
+ #  id        agent     run       gen  node     cost  state
+ 1  9c3c02bd  designer  banner    g1   laptop  $0.01  idle for you 4m
+ 2  66c18704  clerk     invoices  g1   laptop  $0.01  idle for you <1m
 -- hive events (0)
 2030-01-08T09:00:00Z  run.started                run 01b900c0
 2030-01-08T09:00:00Z  (unread: kind)

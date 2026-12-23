@@ -63,9 +63,9 @@ flowchart TB
     a2["picker-3<br/>15m · $0.34"]
     a1 --> a2
 -- hive sessions (0)
- #  agent     run        harness    gen  node     cost  state
- 1  picker-3  harvest-3  hive-fake  g1   laptop  $0.34  ended 30m
- 2  sorter-3  harvest-3  hive-fake  g1   laptop  $1.10  ended 25m
+ #  id        agent     run        harness    gen  node     cost  state
+ 1  5e688de7  picker-3  harvest-3  hive-fake  g1   laptop  $0.34  ended 30m
+ 2  f49632e5  sorter-3  harvest-3  hive-fake  g1   laptop  $1.10  ended 25m
 -- hive events (0)
 2030-01-10T09:00:00Z  run.started                run 01b90b0d
 2030-01-10T09:00:00Z  (unread: kind)
@@ -197,11 +197,11 @@ flowchart TB
     a2["picker-4<br/>18m · $0.38"]
     a1 --> a2
 -- hive sessions (0)
- #  agent     run        harness    gen  node     cost  state
- 1  picker-4  harvest-4  hive-fake  g1   laptop  $0.38  ended 37m
- 2  sorter-4  harvest-4  hive-fake  g1   laptop  $1.26  ended 30m
- 3  picker-3  harvest-3  hive-fake  g1   laptop  $0.34  ended 1h40m
- 4  sorter-3  harvest-3  hive-fake  g1   laptop  $1.10  ended 1h35m
+ #  id        agent     run        harness    gen  node     cost  state
+ 1  deb9dde0  picker-4  harvest-4  hive-fake  g1   laptop  $0.38  ended 37m
+ 2  642d2e9e  sorter-4  harvest-4  hive-fake  g1   laptop  $1.26  ended 30m
+ 3  5e688de7  picker-3  harvest-3  hive-fake  g1   laptop  $0.34  ended 1h40m
+ 4  f49632e5  sorter-3  harvest-3  hive-fake  g1   laptop  $1.10  ended 1h35m
 -- hive events (0)
 2030-01-10T09:00:00Z  run.started                run 01b90b0d
 2030-01-10T09:00:00Z  (unread: kind)

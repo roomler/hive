@@ -75,10 +75,10 @@ flowchart TB
     a1 --> a2
     a1 --> a3
 -- hive sessions (0)
- #  agent        run         harness    gen  node     cost  state
- 1  researcher   export-214  hive-fake  g1   laptop  $0.35  ended 6m
- 2  developer-1  export-214  hive-fake  g1   laptop  $1.46  running 22m
- 3  coordinator  export-214  hive-fake  g1   laptop  $0.93  running 30m
+ #  id        agent        run         gen  node     cost  state
+ 1  0e8370b8  researcher   export-214  g1   laptop  $0.35  ended 6m
+ 2  3b1506e4  developer-1  export-214  g1   laptop  $1.46  running 22m
+ 3  2aa35ae9  coordinator  export-214  g1   laptop  $0.93  running 30m
 -- hive events (0)
 2030-01-04T19:02:00Z  run.started                run 01b8ee4e
 2030-01-04T19:02:00Z  (unread: kind)
@@ -257,11 +257,11 @@ flowchart TB
     a1 --> a3
     a1 --> a4
 -- hive sessions (0)
- #  agent        run         harness    gen  node     cost  state
- 1  developer-2  export-214  hive-fake  g1   laptop  $1.28  running 19m
- 2  researcher   export-214  hive-fake  g1   laptop  $0.35  ended 36m
- 3  developer-1  export-214  hive-fake  g1   laptop  $3.19  ended 5m
- 4  coordinator  export-214  hive-fake  g1   laptop  $1.61  running 1h00m
+ #  id        agent        run         gen  node     cost  state
+ 1  49677d91  developer-2  export-214  g1   laptop  $1.28  running 19m
+ 2  0e8370b8  researcher   export-214  g1   laptop  $0.35  ended 36m
+ 3  3b1506e4  developer-1  export-214  g1   laptop  $3.19  ended 5m
+ 4  2aa35ae9  coordinator  export-214  g1   laptop  $1.61  running 1h00m
 -- hive events (0)
 2030-01-04T19:02:00Z  run.started                run 01b8ee4e
 2030-01-04T19:02:00Z  (unread: kind)
@@ -440,11 +440,11 @@ flowchart TB
     a1 --> a3
     a1 --> a4
 -- hive sessions (0)
- #  agent        run         harness    gen  node     cost  state
- 1  developer-2  export-214  hive-fake  g1   laptop  $1.68  running 49m
- 2  researcher   export-214  hive-fake  g1   laptop  $0.35  ended 1h06m
- 3  developer-1  export-214  hive-fake  g1   laptop  $3.19  ended 35m
- 4  coordinator  export-214  hive-fake  g1   laptop  $2.71  running 1h30m
+ #  id        agent        run         gen  node     cost  state
+ 1  49677d91  developer-2  export-214  g1   laptop  $1.68  running 49m
+ 2  0e8370b8  researcher   export-214  g1   laptop  $0.35  ended 1h06m
+ 3  3b1506e4  developer-1  export-214  g1   laptop  $3.19  ended 35m
+ 4  2aa35ae9  coordinator  export-214  g1   laptop  $2.71  running 1h30m
 -- hive events (0)
 2030-01-04T19:02:00Z  run.started                run 01b8ee4e
 2030-01-04T19:02:00Z  (unread: kind)
@@ -623,13 +623,13 @@ flowchart TB
     a1 --> a3
     a1 --> a4
 -- hive sessions (0)
- #  agent        run         harness    gen  node     cost  state
- 1  coordinator  export-214  hive-fake  g2   laptop  $0.49  running 22m
- 2  developer-2  export-214  hive-fake  g2   laptop  $1.34  running 29m
- 3  developer-2  export-214  hive-fake  g1   laptop  $1.68  ended 29m
- 4  researcher   export-214  hive-fake  g1   laptop  $0.35  ended 1h36m
- 5  developer-1  export-214  hive-fake  g1   laptop  $3.19  ended 1h05m
- 6  coordinator  export-214  hive-fake  g1   laptop  $3.07  ended 22m
+ #  id        agent        run         gen  node     cost  state
+ 1  b1bbe6ac  coordinator  export-214  g2   laptop  $0.49  running 22m
+ 2  8ec40a40  developer-2  export-214  g2   laptop  $1.34  running 29m
+ 3  49677d91  developer-2  export-214  g1   laptop  $1.68  ended 29m
+ 4  0e8370b8  researcher   export-214  g1   laptop  $0.35  ended 1h36m
+ 5  3b1506e4  developer-1  export-214  g1   laptop  $3.19  ended 1h05m
+ 6  2aa35ae9  coordinator  export-214  g1   laptop  $3.07  ended 22m
 -- hive events (0)
 2030-01-04T19:02:00Z  run.started                run 01b8ee4e
 2030-01-04T19:02:00Z  (unread: kind)
@@ -811,15 +811,15 @@ flowchart TB
     a1 --> a4
     a1 --> a5
 -- hive sessions (0)
- #  agent        run         harness        gen  node     cost  state
- 1  developer-2  export-214  hive-fake      g3   laptop  $1.28  running 19m
- 2  reviewer     export-214  hive-fake-two  g1   laptop  $1.31  running 22m
- 3  coordinator  export-214  hive-fake      g2   laptop  $1.15  running 52m
- 4  developer-2  export-214  hive-fake      g2   laptop  $1.34  ended 19m
- 5  developer-2  export-214  hive-fake      g1   laptop  $1.68  ended 59m
- 6  researcher   export-214  hive-fake      g1   laptop  $0.35  ended 2h06m
- 7  developer-1  export-214  hive-fake      g1   laptop  $3.19  ended 1h35m
- 8  coordinator  export-214  hive-fake      g1   laptop  $3.07  ended 52m
+ #  id        agent        run         gen  node     cost  state
+ 1  d9cc56e2  developer-2  export-214  g3   laptop  $1.28  running 19m
+ 2  b93e5f9f  reviewer     export-214  g1   laptop  $1.31  running 22m
+ 3  b1bbe6ac  coordinator  export-214  g2   laptop  $1.15  running 52m
+ 4  8ec40a40  developer-2  export-214  g2   laptop  $1.34  ended 19m
+ 5  49677d91  developer-2  export-214  g1   laptop  $1.68  ended 59m
+ 6  0e8370b8  researcher   export-214  g1   laptop  $0.35  ended 2h06m
+ 7  3b1506e4  developer-1  export-214  g1   laptop  $3.19  ended 1h35m
+ 8  2aa35ae9  coordinator  export-214  g1   laptop  $3.07  ended 52m
 -- hive events (0)
 2030-01-04T19:02:00Z  run.started                run 01b8ee4e
 2030-01-04T19:02:00Z  (unread: kind)
@@ -1010,15 +1010,15 @@ flowchart TB
     a1 --> a4
     a1 --> a5
 -- hive sessions (0)
- #  agent        run         harness        gen  node     cost  state
- 1  developer-2  export-214  hive-fake      g3   laptop  $1.71  running 49m
- 2  reviewer     export-214  hive-fake-two  g1   laptop  $4.00  waiting <1m
- 3  coordinator  export-214  hive-fake      g2   laptop  $2.25  running 1h22m
- 4  developer-2  export-214  hive-fake      g2   laptop  $1.34  ended 49m
- 5  developer-2  export-214  hive-fake      g1   laptop  $1.68  ended 1h29m
- 6  researcher   export-214  hive-fake      g1   laptop  $0.35  ended 2h36m
- 7  developer-1  export-214  hive-fake      g1   laptop  $3.19  ended 2h05m
- 8  coordinator  export-214  hive-fake      g1   laptop  $3.07  ended 1h22m
+ #  id        agent        run         gen  node     cost  state
+ 1  d9cc56e2  developer-2  export-214  g3   laptop  $1.71  running 49m
+ 2  b93e5f9f  reviewer     export-214  g1   laptop  $4.00  waiting <1m
+ 3  b1bbe6ac  coordinator  export-214  g2   laptop  $2.25  running 1h22m
+ 4  8ec40a40  developer-2  export-214  g2   laptop  $1.34  ended 49m
+ 5  49677d91  developer-2  export-214  g1   laptop  $1.68  ended 1h29m
+ 6  0e8370b8  researcher   export-214  g1   laptop  $0.35  ended 2h36m
+ 7  3b1506e4  developer-1  export-214  g1   laptop  $3.19  ended 2h05m
+ 8  2aa35ae9  coordinator  export-214  g1   laptop  $3.07  ended 1h22m
 -- hive events (0)
 2030-01-04T19:02:00Z  run.started                run 01b8ee4e
 2030-01-04T19:02:00Z  (unread: kind)
@@ -1209,15 +1209,15 @@ flowchart TB
     a1 --> a4
     a1 --> a5
 -- hive sessions (0)
- #  agent        run         harness        gen  node     cost  state
- 1  developer-2  export-214  hive-fake      g3   laptop  $1.71  running 1h01m
- 2  reviewer     export-214  hive-fake-two  g1   laptop  $4.00  waiting 12m
- 3  coordinator  export-214  hive-fake      g2   laptop  $3.02  running 1h34m
- 4  developer-2  export-214  hive-fake      g2   laptop  $1.34  ended 1h01m
- 5  developer-2  export-214  hive-fake      g1   laptop  $1.68  ended 1h41m
- 6  researcher   export-214  hive-fake      g1   laptop  $0.35  ended 2h48m
- 7  developer-1  export-214  hive-fake      g1   laptop  $3.19  ended 2h17m
- 8  coordinator  export-214  hive-fake      g1   laptop  $3.07  ended 1h34m
+ #  id        agent        run         gen  node     cost  state
+ 1  d9cc56e2  developer-2  export-214  g3   laptop  $1.71  running 1h01m
+ 2  b93e5f9f  reviewer     export-214  g1   laptop  $4.00  waiting 12m
+ 3  b1bbe6ac  coordinator  export-214  g2   laptop  $3.02  running 1h34m
+ 4  8ec40a40  developer-2  export-214  g2   laptop  $1.34  ended 1h01m
+ 5  49677d91  developer-2  export-214  g1   laptop  $1.68  ended 1h41m
+ 6  0e8370b8  researcher   export-214  g1   laptop  $0.35  ended 2h48m
+ 7  3b1506e4  developer-1  export-214  g1   laptop  $3.19  ended 2h17m
+ 8  2aa35ae9  coordinator  export-214  g1   laptop  $3.07  ended 1h34m
 -- hive events (0)
 2030-01-04T19:02:00Z  run.started                run 01b8ee4e
 2030-01-04T19:02:00Z  (unread: kind)

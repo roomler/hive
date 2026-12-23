@@ -122,7 +122,7 @@ _hive() {
             return 0
             ;;
         hive__subcmd__list)
-            opts="-h --help --limit --state --order --since --after --next --session --note --run --loud --project --json --tree"
+            opts="-h --help --limit --state --order --since --after --next --session --agent --note --run --loud --project --json --tree"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -153,6 +153,10 @@ _hive() {
                     return 0
                     ;;
                 --session)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --agent)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;

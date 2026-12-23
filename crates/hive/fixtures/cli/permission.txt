@@ -71,9 +71,9 @@ flowchart TB
     a2["developer<br/>#lt;1m · $0.00"]
     a1 --> a2
 -- hive sessions (0)
- #  agent        run     harness    gen  node     cost  state
- 1  developer    export  hive-fake  g1   laptop  $0.00  waiting <1m
- 2  coordinator  export  hive-fake  g1   laptop  $0.01  running <1m
+ #  id        agent        run     harness    gen  node     cost  state
+ 1  612211c5  developer    export  hive-fake  g1   laptop  $0.00  waiting <1m
+ 2  57a82ac2  coordinator  export  hive-fake  g1   laptop  $0.01  running <1m
 -- hive events (0)
 2030-01-07T08:00:00Z  run.started                run 01b8fb63
 2030-01-07T08:00:00Z  (unread: kind)
@@ -144,9 +144,9 @@ flowchart TB
     a2["developer<br/>1m · $0.00"]
     a1 --> a2
 -- hive sessions (0)
- #  agent        run     harness    gen  node     cost  state
- 1  developer    export  hive-fake  g1   laptop  $0.00  idle <1m
- 2  coordinator  export  hive-fake  g1   laptop  $0.01  idle for you <1m
+ #  id        agent        run     gen  node     cost  state
+ 1  612211c5  developer    export  g1   laptop  $0.00  idle <1m
+ 2  57a82ac2  coordinator  export  g1   laptop  $0.01  idle for you <1m
 -- hive events (0)
 2030-01-07T08:00:00Z  run.started                run 01b8fb63
 2030-01-07T08:00:00Z  (unread: kind)

@@ -62,8 +62,8 @@ nightly-import · books · running · 2m · $0.27 · agents 2m · tasks 0/1
 flowchart TB
     a1["importer<br/>2m · $0.27"]
 -- hive sessions (0)
- #  agent     run             harness    gen  node     cost  state
- 1  importer  nightly-import  hive-fake  g1   laptop  $0.27  running 2m
+ #  id        agent     run             gen  node     cost  state
+ 1  da16bf7c  importer  nightly-import  g1   laptop  $0.27  running 2m
 -- hive events (0)
 2030-01-08T02:00:00Z  run.started                run 01b8ff40
 2030-01-08T02:00:00Z  (unread: kind)
@@ -178,8 +178,8 @@ nightly-import · books · met · 4m · $0.60 · agents 4m · tasks 1/1
 flowchart TB
     a1["importer<br/>4m · $0.60"]
 -- hive sessions (0)
- #  agent     run             harness    gen  node     cost  state
- 1  importer  nightly-import  hive-fake  g1   laptop  $0.60  ended <1m
+ #  id        agent     run             harness    gen  node     cost  state
+ 1  da16bf7c  importer  nightly-import  hive-fake  g1   laptop  $0.60  ended <1m
 -- hive events (0)
 2030-01-08T02:00:00Z  run.started                run 01b8ff40
 2030-01-08T02:00:00Z  (unread: kind)

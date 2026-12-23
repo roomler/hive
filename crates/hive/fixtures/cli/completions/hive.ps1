@@ -35,6 +35,7 @@ Register-ArgumentCompleter -Native -CommandName 'hive' -ScriptBlock {
             [CompletionResult]::new('--after', '--after', [CompletionResultType]::ParameterName, 'A word of the fixed table: it says what it is.')
             [CompletionResult]::new('--next', '--next', [CompletionResultType]::ParameterName, 'A word of the fixed table: it says what it is.')
             [CompletionResult]::new('--session', '--session', [CompletionResultType]::ParameterName, 'A word of the fixed table: it says what it is.')
+            [CompletionResult]::new('--agent', '--agent', [CompletionResultType]::ParameterName, 'A word of the fixed table: it says what it is.')
             [CompletionResult]::new('--note', '--note', [CompletionResultType]::ParameterName, 'A word of the fixed table: it says what it is.')
             [CompletionResult]::new('--run', '--run', [CompletionResultType]::ParameterName, 'A word of the fixed table: it says what it is.')
             [CompletionResult]::new('--project', '--project', [CompletionResultType]::ParameterName, 'Narrows to these projects, by path or id, a parent with its subtree.')

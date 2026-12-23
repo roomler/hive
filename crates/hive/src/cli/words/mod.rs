@@ -107,7 +107,10 @@ pub enum Value {
     Projects,
     /// A run, by its id or its name.
     Run,
-    /// An id of the thing named, as `session`.
+    /// A session, by its id, by the last or the first characters of it, or by the name of its run
+    /// (`super::look::named`).
+    Session,
+    /// An id of the thing named, as `agent`.
     Id(&'static str),
     /// A calendar day, `2026-12-06`.
     Day,
@@ -137,6 +140,7 @@ impl Value {
             Self::OneOf(choices) | Self::ListOf(choices) => choices.join("|"),
             Self::Projects => "a,b".to_owned(),
             Self::Run => "run".to_owned(),
+            Self::Session => "session".to_owned(),
             Self::Id(what) | Self::Text(what) => (*what).to_owned(),
             Self::Day => "day".to_owned(),
             Self::Count { .. } => "n".to_owned(),
@@ -155,6 +159,10 @@ impl Value {
             Self::Count { least, most } => format!("a whole number from {least} to {most}"),
             Self::Projects => "projects by their paths or ids, split at commas".to_owned(),
             Self::Run => "a run by its id or its name".to_owned(),
+            Self::Session => {
+                "a session by its id, its last 8 characters or the name of its run".to_owned()
+            }
+            Self::Id(what @ "agent") => format!("the id of an {what}"),
             Self::Id(what) => format!("the id of a {what}"),
             Self::Day => "a day, as 2026-12-06".to_owned(),
             Self::Cursor => "a cursor of the log".to_owned(),
@@ -167,7 +175,7 @@ impl Value {
     /// Whether `value` reads as what it takes. The engine holds a value to it before a look opens,
     /// so a value that does not read ends the command with 2 whether or not a daemon runs: a word
     /// of a closed list, the bounds of a number, and the grammar of a cursor, a day, an id and the
-    /// token of a next page, each read as the API reads it. A run, by its id or its name, and a
+    /// token of a next page, each read as the API reads it. A run, by its id or its name, a session and a
     /// project are held by the command that names them, which can say what they name.
     pub fn reads(&self, value: &str) -> bool {
         match self {
@@ -183,7 +191,12 @@ impl Value {
             Self::Day => value.parse::<Day>().is_ok(),
             Self::Next => value.parse::<PageToken>().is_ok(),
             Self::Id(what) => id_reads(what, value),
-            Self::Flag | Self::Projects | Self::Run | Self::Path | Self::Text(_) => true,
+            Self::Flag
+            | Self::Projects
+            | Self::Run
+            | Self::Session
+            | Self::Path
+            | Self::Text(_) => true,
         }
     }
 }

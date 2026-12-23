@@ -33,6 +33,7 @@ _arguments "${_arguments_options[@]}" : \
 '--after=[A word of the fixed table\: it says what it is.]:cursor:_default' \
 '--next=[A word of the fixed table\: it says what it is.]:next:_default' \
 '*--session=[A word of the fixed table\: it says what it is.]:session:_default' \
+'--agent=[A word of the fixed table\: it says what it is.]:agent:_default' \
 '--note=[A word of the fixed table\: it says what it is.]:note:_default' \
 '--run=[A word of the fixed table\: it says what it is.]:run:_default' \
 '--project=[Narrows to these projects, by path or id, a parent with its subtree.]:a,b:_default' \

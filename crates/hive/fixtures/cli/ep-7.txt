@@ -65,9 +65,9 @@ flowchart TB
     a2["render-1<br/>38m · $9.01"]
     a1 --> a2
 -- hive sessions (0)
- #  agent        run   harness    gen  node     cost  state
- 1  render-1     ep-7  hive-fake  g1   laptop  $9.01  running 38m
- 2  coordinator  ep-7  hive-fake  g1   laptop  $6.78  running 1h00m
+ #  id        agent        run   harness    gen  node     cost  state
+ 1  9b56a4d2  render-1     ep-7  hive-fake  g1   laptop  $9.01  running 38m
+ 2  58072d0d  coordinator  ep-7  hive-fake  g1   laptop  $6.78  running 1h00m
 -- hive events (0)
 2030-01-07T10:00:00Z  run.started                run 01b8fbd1
 2030-01-07T10:00:00Z  (unread: kind)
@@ -228,12 +228,12 @@ flowchart TB
     a1 --> a4
     a1 --> a5
 -- hive sessions (0)
- #  agent         run   harness    gen  node      cost  state
- 1  render-3      ep-7  hive-fake  g1   laptop   $3.17  running 16m
- 2  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 41m
- 3  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 16m
- 4  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 57m
- 5  coordinator   ep-7  hive-fake  g1   laptop  $13.57  running 2h00m
+ #  id        agent         run   harness    gen  node      cost  state
+ 1  8eace3db  render-3      ep-7  hive-fake  g1   laptop   $3.17  running 16m
+ 2  b044f0b4  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 41m
+ 3  c0995bb8  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 16m
+ 4  9b56a4d2  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 57m
+ 5  58072d0d  coordinator   ep-7  hive-fake  g1   laptop  $13.57  running 2h00m
 -- hive events (0)
 2030-01-07T10:00:00Z  run.started                run 01b8fbd1
 2030-01-07T10:00:00Z  (unread: kind)
@@ -409,17 +409,17 @@ flowchart TB
     a1 --> a9
     a1 --> a10
 -- hive sessions (0)
-  #  agent         run   harness    gen  node      cost  state
-  1  reader-4      ep-7  hive-fake  g1   laptop   $0.45  running 2m
-  2  reader-1      ep-7  hive-fake  g1   laptop   $0.45  running 2m
-  3  reader-3      ep-7  hive-fake  g1   laptop   $0.45  running 2m
-  4  reader-2      ep-7  hive-fake  g1   laptop   $0.45  running 2m
-  5  render-4      ep-7  hive-fake  g1   laptop   $8.17  running 35m
-  6  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 35m
-  7  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 1h41m
-  8  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 1h16m
-  9  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 1h57m
- 10  coordinator   ep-7  hive-fake  g1   laptop  $20.25  running 3h00m
+  #  id        agent         run   harness    gen  node      cost  state
+  1  72ac8133  reader-4      ep-7  hive-fake  g1   laptop   $0.45  running 2m
+  2  dcf2a195  reader-1      ep-7  hive-fake  g1   laptop   $0.45  running 2m
+  3  42db9eb1  reader-3      ep-7  hive-fake  g1   laptop   $0.45  running 2m
+  4  1318b24a  reader-2      ep-7  hive-fake  g1   laptop   $0.45  running 2m
+  5  a208a4b0  render-4      ep-7  hive-fake  g1   laptop   $8.17  running 35m
+  6  8eace3db  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 35m
+  7  b044f0b4  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 1h41m
+  8  c0995bb8  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 1h16m
+  9  9b56a4d2  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 1h57m
+ 10  58072d0d  coordinator   ep-7  hive-fake  g1   laptop  $20.25  running 3h00m
 -- hive events (0)
 2030-01-07T10:00:00Z  run.started                run 01b8fbd1
 2030-01-07T10:00:00Z  (unread: kind)
@@ -599,17 +599,17 @@ flowchart TB
     a1 --> a9
     a1 --> a10
 -- hive sessions (0)
-  #  agent         run   harness    gen  node      cost  state
-  1  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 40m
-  2  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 40m
-  3  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 40m
-  4  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 40m
-  5  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 54m
-  6  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 1h35m
-  7  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 2h41m
-  8  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 2h16m
-  9  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 2h57m
- 10  coordinator   ep-7  hive-fake  g1   laptop  $23.65  running 10m
+  #  id        agent         run   harness    gen  node      cost  state
+  1  72ac8133  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 40m
+  2  dcf2a195  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 40m
+  3  42db9eb1  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 40m
+  4  1318b24a  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 40m
+  5  a208a4b0  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 54m
+  6  8eace3db  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 1h35m
+  7  b044f0b4  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 2h41m
+  8  c0995bb8  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 2h16m
+  9  9b56a4d2  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 2h57m
+ 10  58072d0d  coordinator   ep-7  hive-fake  g1   laptop  $23.65  running 10m
 -- hive events (0)
 2030-01-07T10:00:00Z  run.started                run 01b8fbd1
 2030-01-07T10:00:00Z  (unread: kind)
@@ -787,18 +787,18 @@ flowchart TB
     a1 --> a10
     a1 --> a11
 -- hive sessions (0)
-  #  agent         run   harness    gen  node      cost  state
-  1  finish        ep-7  hive-fake  g1   laptop   $2.78  ended <1m
-  2  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 1h14m
-  3  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 1h14m
-  4  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 1h14m
-  5  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 1h14m
-  6  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 1h28m
-  7  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 2h09m
-  8  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 3h15m
-  9  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 2h50m
- 10  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 3h31m
- 11  coordinator   ep-7  hive-fake  g1   laptop  $27.46  running 44m
+  #  id        agent         run   harness    gen  node      cost  state
+  1  daee50a9  finish        ep-7  hive-fake  g1   laptop   $2.78  ended <1m
+  2  72ac8133  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 1h14m
+  3  dcf2a195  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 1h14m
+  4  42db9eb1  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 1h14m
+  5  1318b24a  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 1h14m
+  6  a208a4b0  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 1h28m
+  7  8eace3db  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 2h09m
+  8  b044f0b4  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 3h15m
+  9  c0995bb8  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 2h50m
+ 10  9b56a4d2  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 3h31m
+ 11  58072d0d  coordinator   ep-7  hive-fake  g1   laptop  $27.46  running 44m
 -- hive events (0)
 2030-01-07T10:00:00Z  run.started                run 01b8fbd1
 2030-01-07T10:00:00Z  (unread: kind)
@@ -976,20 +976,20 @@ flowchart TB
     a1 --> a10
     a1 --> a11
 -- hive sessions (0)
-  #  agent         run   harness    gen  node      cost  state
-  1  finish        ep-7  hive-fake  g3   laptop   $1.66  running 10m
-  2  finish        ep-7  hive-fake  g2   laptop   $2.78  ended 10m
-  3  finish        ep-7  hive-fake  g1   laptop   $2.78  ended 26m
-  4  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 1h40m
-  5  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 1h40m
-  6  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 1h40m
-  7  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 1h40m
-  8  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 1h54m
-  9  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 2h35m
- 10  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 3h41m
- 11  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 3h16m
- 12  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 3h57m
- 13  coordinator   ep-7  hive-fake  g1   laptop  $30.43  running 1h10m
+  #  id        agent         run   harness    gen  node      cost  state
+  1  e0f808c8  finish        ep-7  hive-fake  g3   laptop   $1.66  running 10m
+  2  1042e5b3  finish        ep-7  hive-fake  g2   laptop   $2.78  ended 10m
+  3  daee50a9  finish        ep-7  hive-fake  g1   laptop   $2.78  ended 26m
+  4  72ac8133  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 1h40m
+  5  dcf2a195  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 1h40m
+  6  42db9eb1  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 1h40m
+  7  1318b24a  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 1h40m
+  8  a208a4b0  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 1h54m
+  9  8eace3db  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 2h35m
+ 10  b044f0b4  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 3h41m
+ 11  c0995bb8  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 3h16m
+ 12  9b56a4d2  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 3h57m
+ 13  58072d0d  coordinator   ep-7  hive-fake  g1   laptop  $30.43  running 1h10m
 -- hive events (0)
 2030-01-07T10:00:00Z  run.started                run 01b8fbd1
 2030-01-07T10:00:00Z  (unread: kind)
@@ -1168,24 +1168,24 @@ flowchart TB
     a1 --> a10
     a1 --> a11
 -- hive sessions (0)
-  #  agent         run   harness    gen  node      cost  state
-  1  finish        ep-7  hive-fake  g7   laptop   $0.89  running 6m
-  2  finish        ep-7  hive-fake  g6   laptop   $2.78  ended 6m
-  3  finish        ep-7  hive-fake  g5   laptop   $2.78  ended 22m
-  4  finish        ep-7  hive-fake  g4   laptop   $2.78  ended 38m
-  5  finish        ep-7  hive-fake  g3   laptop   $2.78  ended 54m
-  6  finish        ep-7  hive-fake  g2   laptop   $2.78  ended 1h10m
-  7  finish        ep-7  hive-fake  g1   laptop   $2.78  ended 1h26m
-  8  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 2h40m
-  9  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 2h40m
- 10  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 2h40m
- 11  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 2h40m
- 12  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 2h54m
- 13  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 3h35m
- 14  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 4h41m
- 15  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 4h16m
- 16  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 4h57m
- 17  coordinator   ep-7  hive-fake  g1   laptop  $36.05  running 10m
+  #  id        agent         run   harness    gen  node      cost  state
+  1  79931546  finish        ep-7  hive-fake  g7   laptop   $0.89  running 6m
+  2  73ef157d  finish        ep-7  hive-fake  g6   laptop   $2.78  ended 6m
+  3  431c7c5f  finish        ep-7  hive-fake  g5   laptop   $2.78  ended 22m
+  4  ddef50c2  finish        ep-7  hive-fake  g4   laptop   $2.78  ended 38m
+  5  e0f808c8  finish        ep-7  hive-fake  g3   laptop   $2.78  ended 54m
+  6  1042e5b3  finish        ep-7  hive-fake  g2   laptop   $2.78  ended 1h10m
+  7  daee50a9  finish        ep-7  hive-fake  g1   laptop   $2.78  ended 1h26m
+  8  72ac8133  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 2h40m
+  9  dcf2a195  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 2h40m
+ 10  42db9eb1  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 2h40m
+ 11  1318b24a  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 2h40m
+ 12  a208a4b0  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 2h54m
+ 13  8eace3db  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 3h35m
+ 14  b044f0b4  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 4h41m
+ 15  c0995bb8  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 4h16m
+ 16  9b56a4d2  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 4h57m
+ 17  58072d0d  coordinator   ep-7  hive-fake  g1   laptop  $36.05  running 10m
 -- hive events (0)
 2030-01-07T10:00:00Z  run.started                run 01b8fbd1
 2030-01-07T10:00:00Z  (unread: kind)
@@ -1364,26 +1364,26 @@ flowchart TB
     a1 --> a10
     a1 --> a11
 -- hive sessions (0)
-  #  agent         run   harness    gen  node      cost  state
-  1  finish        ep-7  hive-fake  g9   laptop   $2.78  ended <1m
-  2  finish        ep-7  hive-fake  g8   laptop   $2.78  ended 16m
-  3  finish        ep-7  hive-fake  g7   laptop   $2.78  ended 32m
-  4  finish        ep-7  hive-fake  g6   laptop   $2.78  ended 48m
-  5  finish        ep-7  hive-fake  g5   laptop   $2.78  ended 1h04m
-  6  finish        ep-7  hive-fake  g4   laptop   $2.78  ended 1h20m
-  7  finish        ep-7  hive-fake  g3   laptop   $2.78  ended 1h36m
-  8  finish        ep-7  hive-fake  g2   laptop   $2.78  ended 1h52m
-  9  finish        ep-7  hive-fake  g1   laptop   $2.78  ended 2h08m
- 10  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 3h22m
- 11  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 3h22m
- 12  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 3h22m
- 13  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 3h22m
- 14  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 3h36m
- 15  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 4h17m
- 16  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 5h23m
- 17  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 4h58m
- 18  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 5h39m
- 19  coordinator   ep-7  hive-fake  g1   laptop  $40.83  running 52m
+  #  id        agent         run   harness    gen  node      cost  state
+  1  fccbfe23  finish        ep-7  hive-fake  g9   laptop   $2.78  ended <1m
+  2  54825343  finish        ep-7  hive-fake  g8   laptop   $2.78  ended 16m
+  3  79931546  finish        ep-7  hive-fake  g7   laptop   $2.78  ended 32m
+  4  73ef157d  finish        ep-7  hive-fake  g6   laptop   $2.78  ended 48m
+  5  431c7c5f  finish        ep-7  hive-fake  g5   laptop   $2.78  ended 1h04m
+  6  ddef50c2  finish        ep-7  hive-fake  g4   laptop   $2.78  ended 1h20m
+  7  e0f808c8  finish        ep-7  hive-fake  g3   laptop   $2.78  ended 1h36m
+  8  1042e5b3  finish        ep-7  hive-fake  g2   laptop   $2.78  ended 1h52m
+  9  daee50a9  finish        ep-7  hive-fake  g1   laptop   $2.78  ended 2h08m
+ 10  72ac8133  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 3h22m
+ 11  dcf2a195  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 3h22m
+ 12  42db9eb1  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 3h22m
+ 13  1318b24a  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 3h22m
+ 14  a208a4b0  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 3h36m
+ 15  8eace3db  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 4h17m
+ 16  b044f0b4  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 5h23m
+ 17  c0995bb8  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 4h58m
+ 18  9b56a4d2  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 5h39m
+ 19  58072d0d  coordinator   ep-7  hive-fake  g1   laptop  $40.83  running 52m
 -- hive events (0)
 2030-01-07T10:00:00Z  run.started                run 01b8fbd1
 2030-01-07T10:00:00Z  (unread: kind)
@@ -1564,28 +1564,28 @@ flowchart TB
     a1 --> a11
     a1 --> a12
 -- hive sessions (0)
-  #  agent         run   harness    gen  node      cost  state
-  1  texts         ep-7  hive-fake  g1   laptop   $0.19  running 1m
-  2  finish        ep-7  hive-fake  g10  laptop   $3.05  ended 1m
-  3  finish        ep-7  hive-fake  g9   laptop   $2.78  ended 18m
-  4  finish        ep-7  hive-fake  g8   laptop   $2.78  ended 34m
-  5  finish        ep-7  hive-fake  g7   laptop   $2.78  ended 50m
-  6  finish        ep-7  hive-fake  g6   laptop   $2.78  ended 1h06m
-  7  finish        ep-7  hive-fake  g5   laptop   $2.78  ended 1h22m
-  8  finish        ep-7  hive-fake  g4   laptop   $2.78  ended 1h38m
-  9  finish        ep-7  hive-fake  g3   laptop   $2.78  ended 1h54m
- 10  finish        ep-7  hive-fake  g2   laptop   $2.78  ended 2h10m
- 11  finish        ep-7  hive-fake  g1   laptop   $2.78  ended 2h26m
- 12  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 3h40m
- 13  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 3h40m
- 14  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 3h40m
- 15  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 3h40m
- 16  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 3h54m
- 17  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 4h35m
- 18  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 5h41m
- 19  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 5h16m
- 20  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 5h57m
- 21  coordinator   ep-7  hive-fake  g1   laptop  $42.84  running 1h10m
+  #  id        agent         run   harness    gen  node      cost  state
+  1  7086b1e3  texts         ep-7  hive-fake  g1   laptop   $0.19  running 1m
+  2  392990df  finish        ep-7  hive-fake  g10  laptop   $3.05  ended 1m
+  3  fccbfe23  finish        ep-7  hive-fake  g9   laptop   $2.78  ended 18m
+  4  54825343  finish        ep-7  hive-fake  g8   laptop   $2.78  ended 34m
+  5  79931546  finish        ep-7  hive-fake  g7   laptop   $2.78  ended 50m
+  6  73ef157d  finish        ep-7  hive-fake  g6   laptop   $2.78  ended 1h06m
+  7  431c7c5f  finish        ep-7  hive-fake  g5   laptop   $2.78  ended 1h22m
+  8  ddef50c2  finish        ep-7  hive-fake  g4   laptop   $2.78  ended 1h38m
+  9  e0f808c8  finish        ep-7  hive-fake  g3   laptop   $2.78  ended 1h54m
+ 10  1042e5b3  finish        ep-7  hive-fake  g2   laptop   $2.78  ended 2h10m
+ 11  daee50a9  finish        ep-7  hive-fake  g1   laptop   $2.78  ended 2h26m
+ 12  72ac8133  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 3h40m
+ 13  dcf2a195  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 3h40m
+ 14  42db9eb1  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 3h40m
+ 15  1318b24a  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 3h40m
+ 16  a208a4b0  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 3h54m
+ 17  8eace3db  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 4h35m
+ 18  b044f0b4  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 5h41m
+ 19  c0995bb8  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 5h16m
+ 20  9b56a4d2  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 5h57m
+ 21  58072d0d  coordinator   ep-7  hive-fake  g1   laptop  $42.84  running 1h10m
 -- hive events (0)
 2030-01-07T10:00:00Z  run.started                run 01b8fbd1
 2030-01-07T10:00:00Z  (unread: kind)
@@ -1770,30 +1770,30 @@ flowchart TB
     a1 --> a12
     a1 --> a13
 -- hive sessions (0)
-  #  agent         run   harness    gen  node      cost  state
-  1  thumbnail     ep-7  hive-fake  g2   laptop   $2.39  ended 21m
-  2  thumbnail     ep-7  hive-fake  g1   laptop   $2.39  ended 34m
-  3  texts         ep-7  hive-fake  g1   laptop   $2.98  ended 47m
-  4  finish        ep-7  hive-fake  g10  laptop   $3.05  ended 1h01m
-  5  finish        ep-7  hive-fake  g9   laptop   $2.78  ended 1h18m
-  6  finish        ep-7  hive-fake  g8   laptop   $2.78  ended 1h34m
-  7  finish        ep-7  hive-fake  g7   laptop   $2.78  ended 1h50m
-  8  finish        ep-7  hive-fake  g6   laptop   $2.78  ended 2h06m
-  9  finish        ep-7  hive-fake  g5   laptop   $2.78  ended 2h22m
- 10  finish        ep-7  hive-fake  g4   laptop   $2.78  ended 2h38m
- 11  finish        ep-7  hive-fake  g3   laptop   $2.78  ended 2h54m
- 12  finish        ep-7  hive-fake  g2   laptop   $2.78  ended 3h10m
- 13  finish        ep-7  hive-fake  g1   laptop   $2.78  ended 3h26m
- 14  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 4h40m
- 15  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 4h40m
- 16  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 4h40m
- 17  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 4h40m
- 18  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 4h54m
- 19  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 5h35m
- 20  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 6h41m
- 21  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 6h16m
- 22  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 6h57m
- 23  coordinator   ep-7  hive-fake  g1   laptop  $47.40  running <1m
+  #  id        agent         run   harness    gen  node      cost  state
+  1  bab9db51  thumbnail     ep-7  hive-fake  g2   laptop   $2.39  ended 21m
+  2  2eb72197  thumbnail     ep-7  hive-fake  g1   laptop   $2.39  ended 34m
+  3  7086b1e3  texts         ep-7  hive-fake  g1   laptop   $2.98  ended 47m
+  4  392990df  finish        ep-7  hive-fake  g10  laptop   $3.05  ended 1h01m
+  5  fccbfe23  finish        ep-7  hive-fake  g9   laptop   $2.78  ended 1h18m
+  6  54825343  finish        ep-7  hive-fake  g8   laptop   $2.78  ended 1h34m
+  7  79931546  finish        ep-7  hive-fake  g7   laptop   $2.78  ended 1h50m
+  8  73ef157d  finish        ep-7  hive-fake  g6   laptop   $2.78  ended 2h06m
+  9  431c7c5f  finish        ep-7  hive-fake  g5   laptop   $2.78  ended 2h22m
+ 10  ddef50c2  finish        ep-7  hive-fake  g4   laptop   $2.78  ended 2h38m
+ 11  e0f808c8  finish        ep-7  hive-fake  g3   laptop   $2.78  ended 2h54m
+ 12  1042e5b3  finish        ep-7  hive-fake  g2   laptop   $2.78  ended 3h10m
+ 13  daee50a9  finish        ep-7  hive-fake  g1   laptop   $2.78  ended 3h26m
+ 14  72ac8133  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 4h40m
+ 15  dcf2a195  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 4h40m
+ 16  42db9eb1  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 4h40m
+ 17  1318b24a  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 4h40m
+ 18  a208a4b0  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 4h54m
+ 19  8eace3db  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 5h35m
+ 20  b044f0b4  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 6h41m
+ 21  c0995bb8  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 6h16m
+ 22  9b56a4d2  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 6h57m
+ 23  58072d0d  coordinator   ep-7  hive-fake  g1   laptop  $47.40  running <1m
 -- hive events (0)
 2030-01-07T10:00:00Z  run.started                run 01b8fbd1
 2030-01-07T10:00:00Z  (unread: kind)
@@ -1981,33 +1981,33 @@ flowchart TB
     a1 --> a13
     a1 --> a14
 -- hive sessions (0)
-  #  agent         run   harness    gen  node      cost  state
-  1  second-pass   ep-7  hive-fake  g3   laptop   $2.60  ended 13m
-  2  second-pass   ep-7  hive-fake  g2   laptop   $2.64  ended 27m
-  3  second-pass   ep-7  hive-fake  g1   laptop   $2.64  ended 42m
-  4  thumbnail     ep-7  hive-fake  g2   laptop   $2.39  ended 1h21m
-  5  thumbnail     ep-7  hive-fake  g1   laptop   $2.39  ended 1h34m
-  6  texts         ep-7  hive-fake  g1   laptop   $2.98  ended 1h47m
-  7  finish        ep-7  hive-fake  g10  laptop   $3.05  ended 2h01m
-  8  finish        ep-7  hive-fake  g9   laptop   $2.78  ended 2h18m
-  9  finish        ep-7  hive-fake  g8   laptop   $2.78  ended 2h34m
- 10  finish        ep-7  hive-fake  g7   laptop   $2.78  ended 2h50m
- 11  finish        ep-7  hive-fake  g6   laptop   $2.78  ended 3h06m
- 12  finish        ep-7  hive-fake  g5   laptop   $2.78  ended 3h22m
- 13  finish        ep-7  hive-fake  g4   laptop   $2.78  ended 3h38m
- 14  finish        ep-7  hive-fake  g3   laptop   $2.78  ended 3h54m
- 15  finish        ep-7  hive-fake  g2   laptop   $2.78  ended 4h10m
- 16  finish        ep-7  hive-fake  g1   laptop   $2.78  ended 4h26m
- 17  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 5h40m
- 18  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 5h40m
- 19  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 5h40m
- 20  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 5h40m
- 21  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 5h54m
- 22  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 6h35m
- 23  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 7h41m
- 24  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 7h16m
- 25  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 7h57m
- 26  coordinator   ep-7  hive-fake  g1   laptop  $52.92  idle for you 10m
+  #  id        agent         run   gen  node      cost  state
+  1  2a1302f2  second-pass   ep-7  g3   laptop   $2.60  ended 13m
+  2  ba411971  second-pass   ep-7  g2   laptop   $2.64  ended 27m
+  3  774242d6  second-pass   ep-7  g1   laptop   $2.64  ended 42m
+  4  bab9db51  thumbnail     ep-7  g2   laptop   $2.39  ended 1h21m
+  5  2eb72197  thumbnail     ep-7  g1   laptop   $2.39  ended 1h34m
+  6  7086b1e3  texts         ep-7  g1   laptop   $2.98  ended 1h47m
+  7  392990df  finish        ep-7  g10  laptop   $3.05  ended 2h01m
+  8  fccbfe23  finish        ep-7  g9   laptop   $2.78  ended 2h18m
+  9  54825343  finish        ep-7  g8   laptop   $2.78  ended 2h34m
+ 10  79931546  finish        ep-7  g7   laptop   $2.78  ended 2h50m
+ 11  73ef157d  finish        ep-7  g6   laptop   $2.78  ended 3h06m
+ 12  431c7c5f  finish        ep-7  g5   laptop   $2.78  ended 3h22m
+ 13  ddef50c2  finish        ep-7  g4   laptop   $2.78  ended 3h38m
+ 14  e0f808c8  finish        ep-7  g3   laptop   $2.78  ended 3h54m
+ 15  1042e5b3  finish        ep-7  g2   laptop   $2.78  ended 4h10m
+ 16  daee50a9  finish        ep-7  g1   laptop   $2.78  ended 4h26m
+ 17  72ac8133  reader-4      ep-7  g1   laptop   $4.82  ended 5h40m
+ 18  dcf2a195  reader-1      ep-7  g1   laptop   $4.91  ended 5h40m
+ 19  42db9eb1  reader-3      ep-7  g1   laptop   $4.91  ended 5h40m
+ 20  1318b24a  reader-2      ep-7  g1   laptop   $4.91  ended 5h40m
+ 21  a208a4b0  render-4      ep-7  g1   laptop   $9.92  ended 5h54m
+ 22  8eace3db  render-3      ep-7  g1   laptop   $9.84  ended 6h35m
+ 23  b044f0b4  pilot-review  ep-7  g1   laptop   $8.41  ended 7h41m
+ 24  c0995bb8  render-2      ep-7  g1   laptop   $9.84  ended 7h16m
+ 25  9b56a4d2  render-1      ep-7  g1   laptop   $9.84  ended 7h57m
+ 26  58072d0d  coordinator   ep-7  g1   laptop  $52.92  idle for you 10m
 -- hive events (0)
 2030-01-07T10:00:00Z  run.started                run 01b8fbd1
 2030-01-07T10:00:00Z  (unread: kind)
@@ -2197,34 +2197,34 @@ flowchart TB
     a1 --> a14
     a1 --> a15
 -- hive sessions (0)
-  #  agent         run   harness    gen  node      cost  state
-  1  voice         ep-7  hive-fake  g1   laptop   $5.29  running 23m
-  2  second-pass   ep-7  hive-fake  g3   laptop   $2.60  ended 1h13m
-  3  second-pass   ep-7  hive-fake  g2   laptop   $2.64  ended 1h27m
-  4  second-pass   ep-7  hive-fake  g1   laptop   $2.64  ended 1h42m
-  5  thumbnail     ep-7  hive-fake  g2   laptop   $2.39  ended 2h21m
-  6  thumbnail     ep-7  hive-fake  g1   laptop   $2.39  ended 2h34m
-  7  texts         ep-7  hive-fake  g1   laptop   $2.98  ended 2h47m
-  8  finish        ep-7  hive-fake  g10  laptop   $3.05  ended 3h01m
-  9  finish        ep-7  hive-fake  g9   laptop   $2.78  ended 3h18m
- 10  finish        ep-7  hive-fake  g8   laptop   $2.78  ended 3h34m
- 11  finish        ep-7  hive-fake  g7   laptop   $2.78  ended 3h50m
- 12  finish        ep-7  hive-fake  g6   laptop   $2.78  ended 4h06m
- 13  finish        ep-7  hive-fake  g5   laptop   $2.78  ended 4h22m
- 14  finish        ep-7  hive-fake  g4   laptop   $2.78  ended 4h38m
- 15  finish        ep-7  hive-fake  g3   laptop   $2.78  ended 4h54m
- 16  finish        ep-7  hive-fake  g2   laptop   $2.78  ended 5h10m
- 17  finish        ep-7  hive-fake  g1   laptop   $2.78  ended 5h26m
- 18  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 6h40m
- 19  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 6h40m
- 20  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 6h40m
- 21  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 6h40m
- 22  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 6h54m
- 23  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 7h35m
- 24  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 8h41m
- 25  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 8h16m
- 26  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 8h57m
- 27  coordinator   ep-7  hive-fake  g1   laptop  $56.31  running 30m
+  #  id        agent         run   harness    gen  node      cost  state
+  1  8ba73a6e  voice         ep-7  hive-fake  g1   laptop   $5.29  running 23m
+  2  2a1302f2  second-pass   ep-7  hive-fake  g3   laptop   $2.60  ended 1h13m
+  3  ba411971  second-pass   ep-7  hive-fake  g2   laptop   $2.64  ended 1h27m
+  4  774242d6  second-pass   ep-7  hive-fake  g1   laptop   $2.64  ended 1h42m
+  5  bab9db51  thumbnail     ep-7  hive-fake  g2   laptop   $2.39  ended 2h21m
+  6  2eb72197  thumbnail     ep-7  hive-fake  g1   laptop   $2.39  ended 2h34m
+  7  7086b1e3  texts         ep-7  hive-fake  g1   laptop   $2.98  ended 2h47m
+  8  392990df  finish        ep-7  hive-fake  g10  laptop   $3.05  ended 3h01m
+  9  fccbfe23  finish        ep-7  hive-fake  g9   laptop   $2.78  ended 3h18m
+ 10  54825343  finish        ep-7  hive-fake  g8   laptop   $2.78  ended 3h34m
+ 11  79931546  finish        ep-7  hive-fake  g7   laptop   $2.78  ended 3h50m
+ 12  73ef157d  finish        ep-7  hive-fake  g6   laptop   $2.78  ended 4h06m
+ 13  431c7c5f  finish        ep-7  hive-fake  g5   laptop   $2.78  ended 4h22m
+ 14  ddef50c2  finish        ep-7  hive-fake  g4   laptop   $2.78  ended 4h38m
+ 15  e0f808c8  finish        ep-7  hive-fake  g3   laptop   $2.78  ended 4h54m
+ 16  1042e5b3  finish        ep-7  hive-fake  g2   laptop   $2.78  ended 5h10m
+ 17  daee50a9  finish        ep-7  hive-fake  g1   laptop   $2.78  ended 5h26m
+ 18  72ac8133  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 6h40m
+ 19  dcf2a195  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 6h40m
+ 20  42db9eb1  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 6h40m
+ 21  1318b24a  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 6h40m
+ 22  a208a4b0  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 6h54m
+ 23  8eace3db  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 7h35m
+ 24  b044f0b4  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 8h41m
+ 25  c0995bb8  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 8h16m
+ 26  9b56a4d2  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 8h57m
+ 27  58072d0d  coordinator   ep-7  hive-fake  g1   laptop  $56.31  running 30m
 -- hive events (0)
 2030-01-07T10:00:00Z  run.started                run 01b8fbd1
 2030-01-07T10:00:00Z  (unread: kind)
@@ -2418,38 +2418,38 @@ flowchart TB
     a1 --> a15
     a1 --> a16
 -- hive sessions (0)
-  #  agent         run   harness    gen  node      cost  state
-  1  reshoot       ep-7  hive-fake  g1   laptop   $0.06  running <1m
-  2  voice         ep-7  hive-fake  g4   laptop   $2.23  running 11m
-  3  voice         ep-7  hive-fake  g3   laptop   $5.46  ended 11m
-  4  voice         ep-7  hive-fake  g2   laptop   $5.46  ended 35m
-  5  voice         ep-7  hive-fake  g1   laptop   $5.46  ended 59m
-  6  second-pass   ep-7  hive-fake  g3   laptop   $2.60  ended 2h13m
-  7  second-pass   ep-7  hive-fake  g2   laptop   $2.64  ended 2h27m
-  8  second-pass   ep-7  hive-fake  g1   laptop   $2.64  ended 2h42m
-  9  thumbnail     ep-7  hive-fake  g2   laptop   $2.39  ended 3h21m
- 10  thumbnail     ep-7  hive-fake  g1   laptop   $2.39  ended 3h34m
- 11  texts         ep-7  hive-fake  g1   laptop   $2.98  ended 3h47m
- 12  finish        ep-7  hive-fake  g10  laptop   $3.05  ended 4h01m
- 13  finish        ep-7  hive-fake  g9   laptop   $2.78  ended 4h18m
- 14  finish        ep-7  hive-fake  g8   laptop   $2.78  ended 4h34m
- 15  finish        ep-7  hive-fake  g7   laptop   $2.78  ended 4h50m
- 16  finish        ep-7  hive-fake  g6   laptop   $2.78  ended 5h06m
- 17  finish        ep-7  hive-fake  g5   laptop   $2.78  ended 5h22m
- 18  finish        ep-7  hive-fake  g4   laptop   $2.78  ended 5h38m
- 19  finish        ep-7  hive-fake  g3   laptop   $2.78  ended 5h54m
- 20  finish        ep-7  hive-fake  g2   laptop   $2.78  ended 6h10m
- 21  finish        ep-7  hive-fake  g1   laptop   $2.78  ended 6h26m
- 22  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 7h40m
- 23  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 7h40m
- 24  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 7h40m
- 25  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 7h40m
- 26  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 7h54m
- 27  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 8h35m
- 28  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 9h41m
- 29  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 9h16m
- 30  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 9h57m
- 31  coordinator   ep-7  hive-fake  g1   laptop  $61.93  running 10m
+  #  id        agent         run   harness    gen  node      cost  state
+  1  18f02fba  reshoot       ep-7  hive-fake  g1   laptop   $0.06  running <1m
+  2  2c1b160f  voice         ep-7  hive-fake  g4   laptop   $2.23  running 11m
+  3  64da8d31  voice         ep-7  hive-fake  g3   laptop   $5.46  ended 11m
+  4  7a0a6c87  voice         ep-7  hive-fake  g2   laptop   $5.46  ended 35m
+  5  8ba73a6e  voice         ep-7  hive-fake  g1   laptop   $5.46  ended 59m
+  6  2a1302f2  second-pass   ep-7  hive-fake  g3   laptop   $2.60  ended 2h13m
+  7  ba411971  second-pass   ep-7  hive-fake  g2   laptop   $2.64  ended 2h27m
+  8  774242d6  second-pass   ep-7  hive-fake  g1   laptop   $2.64  ended 2h42m
+  9  bab9db51  thumbnail     ep-7  hive-fake  g2   laptop   $2.39  ended 3h21m
+ 10  2eb72197  thumbnail     ep-7  hive-fake  g1   laptop   $2.39  ended 3h34m
+ 11  7086b1e3  texts         ep-7  hive-fake  g1   laptop   $2.98  ended 3h47m
+ 12  392990df  finish        ep-7  hive-fake  g10  laptop   $3.05  ended 4h01m
+ 13  fccbfe23  finish        ep-7  hive-fake  g9   laptop   $2.78  ended 4h18m
+ 14  54825343  finish        ep-7  hive-fake  g8   laptop   $2.78  ended 4h34m
+ 15  79931546  finish        ep-7  hive-fake  g7   laptop   $2.78  ended 4h50m
+ 16  73ef157d  finish        ep-7  hive-fake  g6   laptop   $2.78  ended 5h06m
+ 17  431c7c5f  finish        ep-7  hive-fake  g5   laptop   $2.78  ended 5h22m
+ 18  ddef50c2  finish        ep-7  hive-fake  g4   laptop   $2.78  ended 5h38m
+ 19  e0f808c8  finish        ep-7  hive-fake  g3   laptop   $2.78  ended 5h54m
+ 20  1042e5b3  finish        ep-7  hive-fake  g2   laptop   $2.78  ended 6h10m
+ 21  daee50a9  finish        ep-7  hive-fake  g1   laptop   $2.78  ended 6h26m
+ 22  72ac8133  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 7h40m
+ 23  dcf2a195  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 7h40m
+ 24  42db9eb1  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 7h40m
+ 25  1318b24a  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 7h40m
+ 26  a208a4b0  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 7h54m
+ 27  8eace3db  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 8h35m
+ 28  b044f0b4  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 9h41m
+ 29  c0995bb8  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 9h16m
+ 30  9b56a4d2  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 9h57m
+ 31  58072d0d  coordinator   ep-7  hive-fake  g1   laptop  $61.93  running 10m
 -- hive events (0)
 2030-01-07T10:00:00Z  run.started                run 01b8fbd1
 2030-01-07T10:00:00Z  (unread: kind)
@@ -2644,42 +2644,42 @@ flowchart TB
     a1 --> a15
     a1 --> a16
 -- hive sessions (0)
-  #  agent         run   harness    gen  node      cost  state
-  1  voice         ep-7  hive-fake  g6   laptop   $5.38  ended 1m
-  2  reshoot       ep-7  hive-fake  g3   laptop   $4.89  ended 8m
-  3  reshoot       ep-7  hive-fake  g2   laptop   $4.89  ended 25m
-  4  voice         ep-7  hive-fake  g5   laptop   $5.38  ended 24m
-  5  reshoot       ep-7  hive-fake  g1   laptop   $4.96  ended 42m
-  6  voice         ep-7  hive-fake  g4   laptop   $5.38  ended 47m
-  7  voice         ep-7  hive-fake  g3   laptop   $5.46  ended 1h11m
-  8  voice         ep-7  hive-fake  g2   laptop   $5.46  ended 1h35m
-  9  voice         ep-7  hive-fake  g1   laptop   $5.46  ended 1h59m
- 10  second-pass   ep-7  hive-fake  g3   laptop   $2.60  ended 3h13m
- 11  second-pass   ep-7  hive-fake  g2   laptop   $2.64  ended 3h27m
- 12  second-pass   ep-7  hive-fake  g1   laptop   $2.64  ended 3h42m
- 13  thumbnail     ep-7  hive-fake  g2   laptop   $2.39  ended 4h21m
- 14  thumbnail     ep-7  hive-fake  g1   laptop   $2.39  ended 4h34m
- 15  texts         ep-7  hive-fake  g1   laptop   $2.98  ended 4h47m
- 16  finish        ep-7  hive-fake  g10  laptop   $3.05  ended 5h01m
- 17  finish        ep-7  hive-fake  g9   laptop   $2.78  ended 5h18m
- 18  finish        ep-7  hive-fake  g8   laptop   $2.78  ended 5h34m
- 19  finish        ep-7  hive-fake  g7   laptop   $2.78  ended 5h50m
- 20  finish        ep-7  hive-fake  g6   laptop   $2.78  ended 6h06m
- 21  finish        ep-7  hive-fake  g5   laptop   $2.78  ended 6h22m
- 22  finish        ep-7  hive-fake  g4   laptop   $2.78  ended 6h38m
- 23  finish        ep-7  hive-fake  g3   laptop   $2.78  ended 6h54m
- 24  finish        ep-7  hive-fake  g2   laptop   $2.78  ended 7h10m
- 25  finish        ep-7  hive-fake  g1   laptop   $2.78  ended 7h26m
- 26  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 8h40m
- 27  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 8h40m
- 28  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 8h40m
- 29  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 8h40m
- 30  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 8h54m
- 31  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 9h35m
- 32  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 10h41m
- 33  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 10h16m
- 34  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 10h57m
- 35  coordinator   ep-7  hive-fake  g1   laptop  $67.66  running <1m
+  #  id        agent         run   harness    gen  node      cost  state
+  1  ecaf93aa  voice         ep-7  hive-fake  g6   laptop   $5.38  ended 1m
+  2  ca37dc89  reshoot       ep-7  hive-fake  g3   laptop   $4.89  ended 8m
+  3  8ae84136  reshoot       ep-7  hive-fake  g2   laptop   $4.89  ended 25m
+  4  a0549d0b  voice         ep-7  hive-fake  g5   laptop   $5.38  ended 24m
+  5  18f02fba  reshoot       ep-7  hive-fake  g1   laptop   $4.96  ended 42m
+  6  2c1b160f  voice         ep-7  hive-fake  g4   laptop   $5.38  ended 47m
+  7  64da8d31  voice         ep-7  hive-fake  g3   laptop   $5.46  ended 1h11m
+  8  7a0a6c87  voice         ep-7  hive-fake  g2   laptop   $5.46  ended 1h35m
+  9  8ba73a6e  voice         ep-7  hive-fake  g1   laptop   $5.46  ended 1h59m
+ 10  2a1302f2  second-pass   ep-7  hive-fake  g3   laptop   $2.60  ended 3h13m
+ 11  ba411971  second-pass   ep-7  hive-fake  g2   laptop   $2.64  ended 3h27m
+ 12  774242d6  second-pass   ep-7  hive-fake  g1   laptop   $2.64  ended 3h42m
+ 13  bab9db51  thumbnail     ep-7  hive-fake  g2   laptop   $2.39  ended 4h21m
+ 14  2eb72197  thumbnail     ep-7  hive-fake  g1   laptop   $2.39  ended 4h34m
+ 15  7086b1e3  texts         ep-7  hive-fake  g1   laptop   $2.98  ended 4h47m
+ 16  392990df  finish        ep-7  hive-fake  g10  laptop   $3.05  ended 5h01m
+ 17  fccbfe23  finish        ep-7  hive-fake  g9   laptop   $2.78  ended 5h18m
+ 18  54825343  finish        ep-7  hive-fake  g8   laptop   $2.78  ended 5h34m
+ 19  79931546  finish        ep-7  hive-fake  g7   laptop   $2.78  ended 5h50m
+ 20  73ef157d  finish        ep-7  hive-fake  g6   laptop   $2.78  ended 6h06m
+ 21  431c7c5f  finish        ep-7  hive-fake  g5   laptop   $2.78  ended 6h22m
+ 22  ddef50c2  finish        ep-7  hive-fake  g4   laptop   $2.78  ended 6h38m
+ 23  e0f808c8  finish        ep-7  hive-fake  g3   laptop   $2.78  ended 6h54m
+ 24  1042e5b3  finish        ep-7  hive-fake  g2   laptop   $2.78  ended 7h10m
+ 25  daee50a9  finish        ep-7  hive-fake  g1   laptop   $2.78  ended 7h26m
+ 26  72ac8133  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 8h40m
+ 27  dcf2a195  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 8h40m
+ 28  42db9eb1  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 8h40m
+ 29  1318b24a  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 8h40m
+ 30  a208a4b0  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 8h54m
+ 31  8eace3db  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 9h35m
+ 32  b044f0b4  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 10h41m
+ 33  c0995bb8  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 10h16m
+ 34  9b56a4d2  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 10h57m
+ 35  58072d0d  coordinator   ep-7  hive-fake  g1   laptop  $67.66  running <1m
 -- hive events (0)
 2030-01-07T10:00:00Z  run.started                run 01b8fbd1
 2030-01-07T10:00:00Z  (unread: kind)
@@ -2872,42 +2872,42 @@ flowchart TB
     a1 --> a15
     a1 --> a16
 -- hive sessions (0)
-  #  agent         run   harness    gen  node      cost  state
-  1  voice         ep-7  hive-fake  g6   laptop   $5.38  ended 26m
-  2  reshoot       ep-7  hive-fake  g3   laptop   $4.89  ended 33m
-  3  reshoot       ep-7  hive-fake  g2   laptop   $4.89  ended 50m
-  4  voice         ep-7  hive-fake  g5   laptop   $5.38  ended 49m
-  5  reshoot       ep-7  hive-fake  g1   laptop   $4.96  ended 1h07m
-  6  voice         ep-7  hive-fake  g4   laptop   $5.38  ended 1h12m
-  7  voice         ep-7  hive-fake  g3   laptop   $5.46  ended 1h36m
-  8  voice         ep-7  hive-fake  g2   laptop   $5.46  ended 2h00m
-  9  voice         ep-7  hive-fake  g1   laptop   $5.46  ended 2h24m
- 10  second-pass   ep-7  hive-fake  g3   laptop   $2.60  ended 3h38m
- 11  second-pass   ep-7  hive-fake  g2   laptop   $2.64  ended 3h52m
- 12  second-pass   ep-7  hive-fake  g1   laptop   $2.64  ended 4h07m
- 13  thumbnail     ep-7  hive-fake  g2   laptop   $2.39  ended 4h46m
- 14  thumbnail     ep-7  hive-fake  g1   laptop   $2.39  ended 4h59m
- 15  texts         ep-7  hive-fake  g1   laptop   $2.98  ended 5h12m
- 16  finish        ep-7  hive-fake  g10  laptop   $3.05  ended 5h26m
- 17  finish        ep-7  hive-fake  g9   laptop   $2.78  ended 5h43m
- 18  finish        ep-7  hive-fake  g8   laptop   $2.78  ended 5h59m
- 19  finish        ep-7  hive-fake  g7   laptop   $2.78  ended 6h15m
- 20  finish        ep-7  hive-fake  g6   laptop   $2.78  ended 6h31m
- 21  finish        ep-7  hive-fake  g5   laptop   $2.78  ended 6h47m
- 22  finish        ep-7  hive-fake  g4   laptop   $2.78  ended 7h03m
- 23  finish        ep-7  hive-fake  g3   laptop   $2.78  ended 7h19m
- 24  finish        ep-7  hive-fake  g2   laptop   $2.78  ended 7h35m
- 25  finish        ep-7  hive-fake  g1   laptop   $2.78  ended 7h51m
- 26  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 9h05m
- 27  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 9h05m
- 28  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 9h05m
- 29  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 9h05m
- 30  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 9h19m
- 31  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 10h00m
- 32  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 11h06m
- 33  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 10h41m
- 34  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 11h22m
- 35  coordinator   ep-7  hive-fake  g1   laptop  $70.42  running 25m
+  #  id        agent         run   harness    gen  node      cost  state
+  1  ecaf93aa  voice         ep-7  hive-fake  g6   laptop   $5.38  ended 26m
+  2  ca37dc89  reshoot       ep-7  hive-fake  g3   laptop   $4.89  ended 33m
+  3  8ae84136  reshoot       ep-7  hive-fake  g2   laptop   $4.89  ended 50m
+  4  a0549d0b  voice         ep-7  hive-fake  g5   laptop   $5.38  ended 49m
+  5  18f02fba  reshoot       ep-7  hive-fake  g1   laptop   $4.96  ended 1h07m
+  6  2c1b160f  voice         ep-7  hive-fake  g4   laptop   $5.38  ended 1h12m
+  7  64da8d31  voice         ep-7  hive-fake  g3   laptop   $5.46  ended 1h36m
+  8  7a0a6c87  voice         ep-7  hive-fake  g2   laptop   $5.46  ended 2h00m
+  9  8ba73a6e  voice         ep-7  hive-fake  g1   laptop   $5.46  ended 2h24m
+ 10  2a1302f2  second-pass   ep-7  hive-fake  g3   laptop   $2.60  ended 3h38m
+ 11  ba411971  second-pass   ep-7  hive-fake  g2   laptop   $2.64  ended 3h52m
+ 12  774242d6  second-pass   ep-7  hive-fake  g1   laptop   $2.64  ended 4h07m
+ 13  bab9db51  thumbnail     ep-7  hive-fake  g2   laptop   $2.39  ended 4h46m
+ 14  2eb72197  thumbnail     ep-7  hive-fake  g1   laptop   $2.39  ended 4h59m
+ 15  7086b1e3  texts         ep-7  hive-fake  g1   laptop   $2.98  ended 5h12m
+ 16  392990df  finish        ep-7  hive-fake  g10  laptop   $3.05  ended 5h26m
+ 17  fccbfe23  finish        ep-7  hive-fake  g9   laptop   $2.78  ended 5h43m
+ 18  54825343  finish        ep-7  hive-fake  g8   laptop   $2.78  ended 5h59m
+ 19  79931546  finish        ep-7  hive-fake  g7   laptop   $2.78  ended 6h15m
+ 20  73ef157d  finish        ep-7  hive-fake  g6   laptop   $2.78  ended 6h31m
+ 21  431c7c5f  finish        ep-7  hive-fake  g5   laptop   $2.78  ended 6h47m
+ 22  ddef50c2  finish        ep-7  hive-fake  g4   laptop   $2.78  ended 7h03m
+ 23  e0f808c8  finish        ep-7  hive-fake  g3   laptop   $2.78  ended 7h19m
+ 24  1042e5b3  finish        ep-7  hive-fake  g2   laptop   $2.78  ended 7h35m
+ 25  daee50a9  finish        ep-7  hive-fake  g1   laptop   $2.78  ended 7h51m
+ 26  72ac8133  reader-4      ep-7  hive-fake  g1   laptop   $4.82  ended 9h05m
+ 27  dcf2a195  reader-1      ep-7  hive-fake  g1   laptop   $4.91  ended 9h05m
+ 28  42db9eb1  reader-3      ep-7  hive-fake  g1   laptop   $4.91  ended 9h05m
+ 29  1318b24a  reader-2      ep-7  hive-fake  g1   laptop   $4.91  ended 9h05m
+ 30  a208a4b0  render-4      ep-7  hive-fake  g1   laptop   $9.92  ended 9h19m
+ 31  8eace3db  render-3      ep-7  hive-fake  g1   laptop   $9.84  ended 10h00m
+ 32  b044f0b4  pilot-review  ep-7  hive-fake  g1   laptop   $8.41  ended 11h06m
+ 33  c0995bb8  render-2      ep-7  hive-fake  g1   laptop   $9.84  ended 10h41m
+ 34  9b56a4d2  render-1      ep-7  hive-fake  g1   laptop   $9.84  ended 11h22m
+ 35  58072d0d  coordinator   ep-7  hive-fake  g1   laptop  $70.42  running 25m
 -- hive events (0)
 2030-01-07T10:00:00Z  run.started                run 01b8fbd1
 2030-01-07T10:00:00Z  (unread: kind)
