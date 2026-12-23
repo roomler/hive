@@ -225,8 +225,9 @@ struct OfSession {
 pub struct Inbox {
     items: BTreeMap<NeedsYouId, Parts>,
     /// The place of every item raised, by the time of its earliest raise and then by its id: the
-    /// order of the numbers, which the fold keeps.
-    order: BTreeSet<(Timestamp, NeedsYouId)>,
+    /// order of the numbers, which the fold keeps. The number of an item is its place here, so a list
+    /// of many items counts through them for none.
+    order: Vec<(Timestamp, NeedsYouId)>,
     /// The items that wait, in the order of their numbers.
     waits: BTreeSet<(Timestamp, NeedsYouId)>,
     /// The requests that no item is about and whose turn and session have not ended, by time and
@@ -271,14 +272,14 @@ impl Inbox {
     /// The number of an item.
     pub fn number(&self, item: NeedsYouId) -> Option<Number> {
         let (&(raised_at, _), _) = self.items.get(&item)?.raises.first_key_value()?;
-        let before = self.order.range(..(raised_at, item)).count();
+        let before = self.order.binary_search(&(raised_at, item)).ok()?;
         u32::try_from(before + 1).ok().map(Number)
     }
 
     /// The item of a number.
     pub fn by_number(&self, number: Number) -> Option<NeedsYouId> {
         let place = usize::try_from(number.0.checked_sub(1)?).ok()?;
-        self.order.iter().nth(place).map(|&(_, item)| item)
+        self.order.get(place).map(|&(_, item)| item)
     }
 
     /// Every item, in the order of their numbers.
@@ -603,11 +604,15 @@ impl Inbox {
         );
         let after = parts.raises.first_key_value().map(|(&(at, _), _)| at);
         if let Some(at) = before {
-            self.order.remove(&(at, item.id));
+            if let Ok(place) = self.order.binary_search(&(at, item.id)) {
+                self.order.remove(place);
+            }
             self.waits.remove(&(at, item.id));
         }
-        if let Some(at) = after {
-            self.order.insert((at, item.id));
+        if let Some(at) = after
+            && let Err(place) = self.order.binary_search(&(at, item.id))
+        {
+            self.order.insert(place, (at, item.id));
         }
         self.rewait(item.id);
     }
