@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use hive_adapter::{
-    Adapter, Cx, EndedTurn, HarnessVersion, Input, Known, Observed, OpenCall, OpenRequest, Seen,
-    Skipped, Standing, Tested, Tree, Warning,
+    Adapter, Asked, Cx, EndedTurn, HarnessVersion, Input, Known, Observed, OpenCall, OpenRequest,
+    Seen, Skipped, Standing, Tested, Tree, Warning,
 };
 use hive_core::actor::Actor;
 use hive_core::clock::{Entropy, NoEntropy, SeededEntropy, SimulatedClock, draw};
@@ -3259,6 +3259,45 @@ fn request_of(observed: &Observed) -> (EventId, &permission::Requested) {
         panic!("a request: {event:?}");
     };
     (event.id, requested)
+}
+
+/// The person decides on the call and not on the tool, so the whole input of the call is handed over
+/// beside the request, byte for byte as the harness wrote it, in a session of any version and
+/// whether or not Hive can tell the call; and none of it is in an event.
+#[test]
+fn what_a_request_would_do_is_handed_over_as_it_was_written_and_in_no_event() {
+    let input = r#"{"command": "git push \\\n  origin  export", "description": "Push \"it\"", "timeout": 1.50}"#;
+    let mut request = serde_json::to_string(&without(permission_request("Bash"), &["tool_input"]))
+        .expect("an input of the tests is JSON");
+    request.truncate(request.len() - 1);
+    let request = format!(r#"{request},"tool_input":{input}}}"#);
+    let calls = Standing::new(vec![own_call(CALL, "Bash")], Vec::new());
+    let known: [&dyn Known; 2] = [&Nothing, &LaunchedWith(Open(calls))];
+    for known in known {
+        let observed = observed_at(request.as_bytes(), known, start(), &SeededEntropy::new(7));
+        let (id, _) = request_of(&observed);
+        assert_eq!(observed.asked, [Asked::new(id, input.to_owned())]);
+        let event = serde_json::to_string(one(&observed)).expect("an event is JSON");
+        for word in ["push", "timeout", "description"] {
+            assert!(!event.contains(word), "{word} stands in {event}");
+        }
+    }
+}
+
+/// A request with no input of its call is a request all the same, and hands over no words, so that
+/// nobody is shown a call that the harness did not say. A hook of another point, whose input holds
+/// the input of its call as well, hands over nothing.
+#[test]
+fn a_request_that_does_not_say_what_it_would_do_hands_over_no_words() {
+    let unsaid = without(permission_request("Bash"), &["tool_input"]);
+    let null = with(permission_request("Bash"), &[("tool_input", Value::Null)]);
+    for input in [unsaid, null] {
+        let observed = observed(&input, &Nothing);
+        request_of(&observed);
+        assert!(observed.asked.is_empty(), "{observed:?}");
+    }
+    let called = observed(&pre_tool_use("Bash"), &Nothing);
+    assert!(called.asked.is_empty(), "{called:?}");
 }
 
 /// T130: in a session that Hive launched, a request where one call of its agent and tool stands in

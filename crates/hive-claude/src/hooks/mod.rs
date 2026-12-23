@@ -20,7 +20,7 @@
 //! | `UserPromptSubmit` | `turn.started`; and `turn.reported` with the person as its actor, where the context names the person and the prompt does not begin with the tag of a task's notice | derived from `prompt_id`; the report on the start |
 //! | `UserPromptExpansion` | `skill.loaded` of `command_name` whole, where `expansion_type` is `slash_command` | made |
 //! | `PreToolUse` | `tool.called`, with its class ([`class`]); and, where the turn of the session's own agent ended at or after the time of the input, the closing of that end ([The closings](#the-closings)) | derived from `tool_use_id`; the closing as at that end |
-//! | `PermissionRequest` | `permission.requested`, with the class of its tool, and the call's `tool_use_id` where it is keyed | derived from the `tool_use_id` of its call where Hive launched the session and one call of its agent and tool stands in its turn ([The request of a call](#the-request-of-a-call)); made elsewhere, since the input names no id of its call |
+//! | `PermissionRequest` | `permission.requested`, with the class of its tool, and the call's `tool_use_id` where it is keyed; beside it, and in no event, what the call would do ([`Observed::asked`]) | derived from the `tool_use_id` of its call where Hive launched the session and one call of its agent and tool stands in its turn ([The request of a call](#the-request-of-a-call)); made elsewhere, since the input names no id of its call |
 //! | `PostToolUse` | `tool.finished` as `ok`; `tool.reported` with `duration_ms`; `permission.decided` as `allow`; for `Skill` whose `tool_response.success` is true, `skill.loaded` of `tool_input.skill`; for `TaskCreate` and `TaskUpdate`, the events of a task of the harness's own list ([The task list](#the-task-list)) | derived from `tool_use_id`; the report on the end; the event of a task made, the first draw of its input |
 //! | `PostToolUseFailure` | `tool.finished` as `interrupted` where `is_interrupt` is true and `failed` otherwise; `tool.reported` with `duration_ms`; `permission.decided` as `allow`, since the call ran | derived from `tool_use_id`; the report on the end |
 //! | `PermissionDenied` | `permission.decided` as `deny`, and `tool.finished` as `refused` | derived from `tool_use_id` |
@@ -213,7 +213,8 @@ mod tests;
 use std::collections::BTreeSet;
 
 use hive_adapter::{
-    Cx, Declaration, HarnessVersion, Observed, OpenCall, Seen, Skipped, Tested, Tree, Warning,
+    Asked, Cx, Declaration, HarnessVersion, Observed, OpenCall, Seen, Skipped, Tested, Tree,
+    Warning,
 };
 use hive_core::actor::Actor;
 use hive_core::clock::draw;
@@ -384,6 +385,14 @@ pub fn observe_stated(
         });
     }
     place.read(point, &common, payload, &mut observed);
+    if point == HookPoint::PermissionRequest {
+        let request = (observed.events.iter())
+            .find(|event| matches!(event.data, Data::PermissionRequested(_)))
+            .map(|event| event.id);
+        if let (Some(request), Some(words)) = (request, ask::call_asked(bytes)) {
+            observed.asked.push(Asked::new(request, words));
+        }
+    }
     let seen = Seen::new(
         place.tree.session,
         place.session.clone(),

@@ -1,5 +1,5 @@
 //! What a hook of a tested version asks of the rule list: the subject of its point, taken from the
-//! same input as its events.
+//! same input as its events. And what a session asks to do in a request for a permission.
 //!
 //! | Point | Subject |
 //! |---|---|
@@ -9,10 +9,13 @@
 //! | `SubagentStart` | the worker: the whole input of the hook, since the point gives no input of the spawn. Its type is a word of the harness and not a role of Hive, and it names no model |
 //! | `SubagentStop`, `Stop` | nothing more than the point |
 //!
-//! This is the one place where the reading of a hook takes what was said: a rule may match on it.
-//! It goes into the ask alone, which the daemon answers and drops, and never into an event. It is
-//! read only for an input that asks, so an input of no tested version is read as before, with no
-//! text taken.
+//! This is the one place where the reading of a hook takes what was said, and none of it goes into
+//! an event. A rule may match on it: it goes into the ask, which the daemon answers and drops, and
+//! is read only for an input that asks. And the person decides on it: the `tool_input` of a
+//! `PermissionRequest`, of any version, goes beside the events into
+//! [`Observed::asked`](hive_adapter::Observed::asked), byte for byte as the harness wrote it
+//! ([`call_asked`]). It is JSON, so what an agent wrote into one value of it looks like no other
+//! value. Of every other input of no tested version no text is taken.
 //!
 //! A key that is not there, or a prompt of another form than text, reads as nothing, `null` or the
 //! empty text, and the point is asked all the same: a rule that refuses a tool by its name does so
@@ -89,6 +92,13 @@ pub(super) fn subject(
         Payload::Worker | Payload::Stopped => Subject::Lifecycle,
         _ => return None,
     })
+}
+
+/// What the call of a `PermissionRequest` would do: its `tool_input`, byte for byte, or `None` where
+/// the input holds none.
+pub(super) fn call_asked(bytes: &[u8]) -> Option<String> {
+    let said: Said = serde_json::from_slice(bytes).ok()?;
+    said.tool_input.map(|input| input.get().to_owned())
 }
 
 /// The value, or `null` where the input holds none.
