@@ -352,6 +352,16 @@ fn launched_by(bytes: &[u8]) -> Option<(String, (HarnessVersion, Tree))> {
 }
 
 impl Launches for OfThisHome {
+    /// A session whose record did not read counts, whatever the part holds, and so does any where the folder of
+    /// the sessions did not list: the rules are asked of it.
+    fn any(&self) -> bool {
+        let known = match &self.held {
+            Some(held) => held.any(),
+            None => !self.kept.is_empty(),
+        };
+        known || !self.listed || !self.unread.is_empty()
+    }
+
     /// Once the part runs it alone answers: a session that it let go and that goes on again was
     /// taken up by hand. Of a session whose record does not read it knows nothing, and the start does.
     fn version(&self, harness: &str, session: &str) -> Option<HarnessVersion> {
@@ -684,7 +694,9 @@ mod tests {
         let home = Home::new("launching-kept").expect("a folder");
         let folder = kept(&home, "one", "2.1.4");
         std::fs::write(kept(&home, "two", "2.1.5").join(KEPT), "{").expect("a record that was cut");
+        assert!(!OfThisHome::kept_in(&home.folder().join("another")).any());
         let known = OfThisHome::kept_in(home.folder());
+        assert!(known.any());
         std::fs::remove_dir_all(folder).expect("the session is let go");
         let version = |harness, session| text(known.version(harness, session));
         assert_eq!(version(HARNESS, SESSION), Some("2.1.4".to_owned()));
@@ -720,6 +732,7 @@ mod tests {
         let before: Arc<dyn Launches> = Arc::new(OfThisHome::kept_in(home.folder()));
         for (launches, when) in [(before, "no part runs"), (started, "the part runs")] {
             assert_eq!(launches.version(HARNESS, SESSION), None, "{when}");
+            assert!(!launches.any(), "{when}");
         }
     }
 
@@ -735,6 +748,7 @@ mod tests {
         let newest = TESTED.last().map(|(_, newest)| *newest);
         assert_eq!(asked(HARNESS).as_deref(), newest);
         assert_eq!(asked("hive-fake"), None);
+        assert!(of_home.any(), "its hooks pass by the rules");
         assert_eq!(of_home.tree(HARNESS, SESSION), None, "it knows no launch");
         let (launches, says) = started_over(&home, true, true);
         assert!(launches.is_none(), "the part runs over no list of sessions");
@@ -1142,6 +1156,23 @@ mod tests {
             known.held = Some(nothing);
             let version = text(known.version(HARNESS, SESSION));
             assert_eq!(version.as_deref(), (!let_go).then_some("2.1.4"));
+        }
+    }
+
+    /// A home whose one launched session has a record that does not read holds a session that it launched,
+    /// with the part and without it, so its hooks are looked at.
+    #[test]
+    fn a_home_whose_only_record_does_not_read_holds_a_launched_session() {
+        let cut = "0b2d7e90-61c4-4f3a-b8e2-0c9a1d4f7e36";
+        let home = Home::new("launching-only-unread").expect("a folder");
+        std::fs::write(kept(&home, cut, "2.1.4").join(KEPT), "{").expect("a record that was cut");
+        let started = told_of(&home, true).expect("the hub is told of the launches of the part");
+        let before: Arc<dyn Launches> = Arc::new(OfThisHome::kept_in(home.folder()));
+        let hook = serde_json::json!({"session_id": cut}).to_string();
+        for (launches, when) in [(before, "no part runs"), (started, "the part runs")] {
+            assert!(launches.any(), "{when}");
+            let version = known(HARNESS, hook.as_bytes(), None, Some(&*launches));
+            assert!(version.is_some(), "its hook is asked of no rule: {when}");
         }
     }
 

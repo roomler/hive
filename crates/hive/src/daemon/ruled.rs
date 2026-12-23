@@ -543,6 +543,12 @@ pub fn stated_in(note: &Note) -> Option<HarnessVersion> {
 
 /// What the daemon knows of the sessions that this home launched.
 pub trait Launches: Send + Sync {
+    /// Whether this home may hold a session that it launched, for which [`Launches::version`] is asked: false
+    /// only where it holds none. It is asked at each hook that is posted, so it takes no lock.
+    fn any(&self) -> bool {
+        true
+    }
+
     /// The version of the harness with which this home launched the session that the harness
     /// `harness` names `session` now, or `None` where it launched no such session. It is asked on
     /// the thread of the keeper, so it answers from memory. The word of a session is no source of
@@ -584,6 +590,10 @@ pub fn known(
     launches: Option<&dyn Launches>,
 ) -> Option<HarnessVersion> {
     let launches = launches?;
+    // The input is not read once more for a home that holds no session that it launched.
+    if framed.is_none() && !launches.any() {
+        return None;
+    }
     let named: Named = serde_json::from_slice(body).ok()?;
     launched_with(harness, &named.session_id, framed, launches)
 }
@@ -801,6 +811,80 @@ mod tests {
 
     fn ms(ms: u64) -> Duration {
         Duration::from_millis(ms)
+    }
+
+    /// Launches of one session, which count how often they are asked for its version.
+    struct Counted {
+        any: bool,
+        times: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Launches for Counted {
+        fn any(&self) -> bool {
+            self.any
+        }
+
+        fn version(&self, _: &str, _: &str) -> Option<HarnessVersion> {
+            self.times.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            HarnessVersion::from_reported("2.1.4").ok()
+        }
+    }
+
+    /// A posted hook of a home that holds no session that it launched is known for none without a look
+    /// at its input. One of the spool may be of a session that ended since, so it is looked at.
+    #[test]
+    fn a_home_that_holds_no_launched_session_is_not_asked_for_one() {
+        let version = HarnessVersion::from_reported("2.1.4").ok();
+        let body = br#"{"session_id":"one"}"#;
+        for (any, framed, asked) in [
+            (true, None, 1),
+            (false, None, 0),
+            (false, Some(&version), 1),
+        ] {
+            let launches = Counted {
+                any,
+                times: std::sync::atomic::AtomicUsize::new(0),
+            };
+            let known = known("claude-code", body, framed, Some(&launches));
+            assert_eq!(known, version.clone().filter(|_| asked == 1));
+            assert_eq!(launches.times.into_inner(), asked);
+        }
+    }
+
+    /// Launches of one session that the part let go since.
+    struct LetGo;
+
+    impl Launches for LetGo {
+        fn version(&self, _: &str, _: &str) -> Option<HarnessVersion> {
+            None
+        }
+
+        fn launched_once(&self, _: &str, _: &str) -> Option<HarnessVersion> {
+            HarnessVersion::from_reported("2.1.4").ok()
+        }
+    }
+
+    /// A session that Hive launched and let go, and that goes on, was taken up by the person by hand: a
+    /// hook that it posts is not known for one of a launched session, so no rule acts in it as in one. A
+    /// hook of it in the spool may be of the time before, and is known where its frame says so.
+    #[test]
+    fn a_session_taken_up_by_hand_is_not_known_for_a_launched_one() {
+        let version = HarnessVersion::from_reported("2.1.4").ok();
+        let of = |framed| {
+            known(
+                "claude-code",
+                br#"{"session_id":"one"}"#,
+                framed,
+                Some(&LetGo),
+            )
+        };
+        assert_eq!(of(None), None, "a posted hook");
+        assert_eq!(of(Some(&version)), version, "a hook of the spool");
+        assert_eq!(
+            of(Some(&None)),
+            None,
+            "a hook whose frame states no version"
+        );
     }
 
     /// The shim waits at each point for which its hook asks the rules as long as is said here.
