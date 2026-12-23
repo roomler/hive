@@ -30,6 +30,7 @@ use hive_tui::extend::{Ask, Extension};
 use hive_tui::live;
 use hive_tui::load::{self, Api as _, Asked, Loaded, Stale};
 
+use super::super::transcript::wire::{Hands, Wire};
 use super::{Failed, Options, api, remember, stream};
 
 /// What the cockpit leaves behind as it ends.
@@ -189,6 +190,7 @@ pub struct Wires {
     left: Arc<AtomicBool>,
     inputs: Post,
     stream: Option<stream::Stream>,
+    conversation: Wire,
 }
 
 impl Wires {
@@ -200,7 +202,11 @@ impl Wires {
         (calls, left): (Sender<Ask>, Arc<AtomicBool>),
         inputs: Post,
     ) -> Self {
+        let to = inputs.clone();
+        let hands: Hands =
+            Arc::new(move |number, handed| to.send(Input::Conversation(number, handed)).is_ok());
         Self {
+            conversation: Wire::new(home, hands, crate::daemon::sources::pause),
             home: home.to_path_buf(),
             jobs,
             calls,
@@ -220,6 +226,7 @@ impl Doer for Wires {
             Effect::Ask(ask) => {
                 let _ = self.calls.send(ask);
             }
+            Effect::Talk(talk) => self.conversation.does(talk),
             Effect::Stream {
                 connection,
                 narrowing,

@@ -92,6 +92,8 @@ use crate::load::{Asked, Inbox, Loaded, Stale};
 use crate::page::Page;
 use crate::page::words::since;
 use crate::page::zone::{Zone, next_tick};
+use crate::transcript::hand::{Handed, Number, Talk};
+use crate::transcript::view::Conversation;
 use crate::view::keys::{self, Command, Key};
 use crate::view::{Overlay, Step, View};
 
@@ -152,6 +154,8 @@ pub enum Input {
     /// What came on a connection of the stream since its last news, folded, and how it ended
     /// where it did.
     Stream(Connection, News),
+    /// What came for the conversation that was opened with this number.
+    Conversation(Number, Handed),
     /// A call that an extension asked for goes to the daemon now. Until then none of it was sent.
     Going {
         /// What the call does, as the extension named it ([`Ask::what`]).
@@ -223,6 +227,8 @@ pub enum Effect {
     },
     /// Remember this choice of projects for the next start.
     Remember(ProjectSet),
+    /// Read a conversation, and hand what comes back as [`Input::Conversation`].
+    Talk(Talk),
     /// Make a call of the API that an extension asked for, and hand back [`Input::Going`] as it goes
     /// and [`Input::Answered`]. It waits behind no load.
     Ask(Ask),
@@ -401,6 +407,8 @@ pub struct Cockpit {
     unanswered: Vec<String>,
     /// Whether the last key was one that quits while a call had no answer.
     leaving: bool,
+    /// The number of the conversation that was opened last.
+    talks: Number,
     /// The extensions that a key reaches.
     extensions: &'static [&'static dyn Extension],
 }
@@ -438,6 +446,7 @@ impl Cockpit {
             rest: Rest::NotAsked,
             unanswered: Vec::new(),
             leaving: false,
+            talks: Number::default(),
             extensions: crate::EXTENSIONS,
         };
         let first = Effect::Load {
@@ -467,6 +476,16 @@ impl Cockpit {
             Input::Inbox(inbox) => self.read = Some(*inbox),
             Input::Loaded(answer) => self.loaded(*answer, now, &mut effects),
             Input::Stream(connection, news) => self.stream(connection, news, now, &mut effects),
+            Input::Conversation(number, handed) => {
+                // What waited for the cockpit gives its place free, also where the view is closed.
+                let came = handed.take();
+                if number == self.talks
+                    && let Some(Overlay::Conversation(view, _)) = &mut self.view.overlay
+                    && view.take(came)
+                {
+                    draw(&mut effects);
+                }
+            }
             Input::Going { what } => {
                 let waits =
                     |outcome: &&mut Outcome| outcome.what == what && outcome.said == WAITING;
@@ -742,7 +761,11 @@ impl Cockpit {
             .as_ref()
             .map(|loaded| loaded.projects.as_slice())
             .unwrap_or_default();
+        let talked = self.talks_now();
         let step = self.view.on_key(key, page, projects, self.extensions);
+        if talked && !self.talks_now() {
+            effects.push(Effect::Talk(Talk::Close));
+        }
         self.rest = match (&self.view.overlay, self.rest) {
             (Some(Overlay::Panel(_)), Rest::NotAsked) => Rest::Undrawn,
             (Some(Overlay::Panel(_)), rest) => rest,
@@ -761,6 +784,18 @@ impl Cockpit {
                 self.load(now, effects);
             }
             Step::Narrow(set) => self.narrow(set, now, effects),
+            Step::Converse(whose, name, under) => {
+                self.talks = Number(self.talks.0 + 1);
+                let view = Conversation::new(whose, &name, self.zone.clone());
+                self.view.overlay = Some(Overlay::Conversation(Box::new(view), under));
+                draw(effects);
+                effects.push(Effect::Talk(Talk::Open(self.talks, whose)));
+                effects.push(Effect::Talk(Talk::State));
+            }
+            Step::Older(before) => {
+                draw(effects);
+                effects.push(Effect::Talk(Talk::Older(before)));
+            }
             Step::Ask(ask) => {
                 self.outcomes.push(Outcome::of(&ask.what, WAITING, false));
                 self.unanswered.push(ask.what.clone());
@@ -779,6 +814,11 @@ impl Cockpit {
             Step::Quit => effects.push(Effect::Quit),
         }
         self.says(effects);
+    }
+
+    /// Whether a conversation is open.
+    fn talks_now(&self) -> bool {
+        matches!(self.view.overlay, Some(Overlay::Conversation(..)))
     }
 
     /// A new choice of projects.
@@ -836,6 +876,10 @@ impl Cockpit {
         }
         self.repage(now, effects);
         self.said(now, effects);
+        if self.talks_now() {
+            // The log changed, so what it knows of the session may have.
+            effects.push(Effect::Talk(Talk::State));
+        }
         if self.link == Link::Wanted {
             self.position = Position::default();
             self.link = Link::Waiting;
@@ -1142,6 +1186,9 @@ pub fn wait_for(due: Timestamp, now: Timestamp) -> Option<std::time::Duration> {
 pub fn retry_after(now: Timestamp) -> Timestamp {
     after_ms(now, RETRY_MS)
 }
+
+#[cfg(test)]
+mod talks;
 
 #[cfg(test)]
 mod tests {

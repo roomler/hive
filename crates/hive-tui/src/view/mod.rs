@@ -22,6 +22,7 @@ pub mod keys;
 use core::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use hive_api::contract::cursor::TranscriptCursor;
 use hive_api::contract::query::ProjectSet;
 use hive_api::contract::views::ProjectView;
 use hive_core::id::{AgentId, ProjectId, RunId};
@@ -30,6 +31,8 @@ use crate::draw::layout::NEEDS_MOST;
 use crate::extend::{Ask, Extension, Panel, PanelStep, Reply};
 use crate::load::Stale;
 use crate::page::{Need, NeedsRow, Page, RunBlock};
+use crate::transcript::pages::Whose;
+use crate::transcript::view::{Conversation, Turn};
 use keys::{Command, Key};
 
 /// How many rows a key of a page moves the selection.
@@ -54,6 +57,11 @@ impl Selected {
             Self::Run(run) | Self::Card(run, _) => Some(*run),
         }
     }
+
+    /// Whether it is a run of which the page holds no agent, as one that ended and is closed.
+    fn is_an_unread_run(self, page: &Page) -> bool {
+        matches!(self, Self::Run(run) if block(page, run).is_some_and(|block| block.cards.is_empty()))
+    }
 }
 
 /// The mark of the inbox.
@@ -74,6 +82,9 @@ pub enum Overlay {
     Inbox(Marked),
     /// The picker of projects.
     Projects(Picker),
+    /// The conversation of a session ([`crate::transcript::view`]), and the mark of the inbox where
+    /// it was opened from an item, to which it closes.
+    Conversation(Box<Conversation>, Option<Marked>),
     /// Every key and what it does.
     Keys,
     /// A panel of another block ([`crate::extend`]).
@@ -120,12 +131,16 @@ pub enum Step {
     /// The person chose these projects, all where the set is empty: load everything again,
     /// connect the stream again, and remember the choice.
     Narrow(ProjectSet),
+    /// Open this conversation, with this name, over the page or over the inbox with this mark.
+    Converse(Whose, String, Option<Marked>),
+    /// The open conversation asks for lines that it does not hold. Draw again.
+    Older(TranscriptCursor),
     /// An extension asks the API ([`crate::extend::Ask`]).
     Ask(Ask),
     /// Draw the screen again, and pass the keys over until they rest: the open panel asks another
     /// question.
     Settle,
-    /// An extension does nothing, and says why.
+    /// A key does nothing, and says why.
     Say(String),
     /// Leave.
     Quit,
@@ -243,7 +258,8 @@ impl View {
         let runs: BTreeSet<RunId> = page.runs.iter().map(|block| block.run).collect();
         self.folds
             .retain(|row, _| row.run().is_none_or(|run| runs.contains(&run)));
-        if let Some(Overlay::Inbox(mark)) = &mut self.overlay {
+        if let Some(Overlay::Inbox(mark) | Overlay::Conversation(_, Some(mark))) = &mut self.overlay
+        {
             let at = inbox(page).position(|item| Some(item) == mark.item);
             if at.is_none() {
                 mark.item = None;
@@ -294,6 +310,7 @@ impl View {
             Some(Overlay::Panel(panel)) => self.on_panel(panel, key),
             Some(Overlay::Projects(picker)) => self.on_picker(picker, key),
             Some(Overlay::Inbox(mark)) => self.on_inbox(mark, key, page, extensions),
+            Some(Overlay::Conversation(view, under)) => self.on_conversation(view, under, key),
             Some(Overlay::Keys) => match keys::command(key, false) {
                 Some(Command::Quit) => Step::Quit,
                 Some(Command::Back | Command::Keys) => Step::Redraw,
@@ -305,6 +322,10 @@ impl View {
             Some(Overlay::Details(run, agent)) => match keys::command(key, false) {
                 Some(Command::Quit) => Step::Quit,
                 Some(Command::Back | Command::Details) => Step::Redraw,
+                Some(Command::Conversation) => {
+                    self.overlay = Some(Overlay::Details(run, agent));
+                    converse(page, Some(Selected::Card(run, agent)), None)
+                }
                 Some(_) => {
                     self.overlay = Some(Overlay::Details(run, agent));
                     Step::Nothing
@@ -359,6 +380,7 @@ impl View {
                 Some(row @ Selected::Run(_)) => self.open(row, &rows, at, page),
                 None => Step::Nothing,
             },
+            Command::Conversation => converse(page, self.selected, None),
             Command::Inbox => {
                 self.overlay = Some(Overlay::Inbox(Marked {
                     item: inbox(page).next(),
@@ -516,6 +538,10 @@ impl View {
                     Step::Nothing
                 }
             },
+            Some(Command::Conversation) => {
+                self.overlay = Some(Overlay::Inbox(mark));
+                converse(page, mark.item, Some(mark))
+            }
             Some(_) => {
                 self.overlay = Some(Overlay::Inbox(mark));
                 Step::Nothing
@@ -524,6 +550,27 @@ impl View {
                 self.overlay = Some(Overlay::Inbox(mark));
                 self.extend(key, mark.item, page, extensions)
             }
+        }
+    }
+
+    /// A key in a conversation. Closed, it gives way to the inbox where it was opened from there.
+    fn on_conversation(
+        &mut self,
+        mut view: Box<Conversation>,
+        under: Option<Marked>,
+        key: Key,
+    ) -> Step {
+        let turn = view.on_key(key);
+        if turn == Turn::Close {
+            self.overlay = under.map(Overlay::Inbox);
+            return Step::Redraw;
+        }
+        self.overlay = Some(Overlay::Conversation(view, under));
+        match turn {
+            Turn::Nothing | Turn::Close => Step::Nothing,
+            Turn::Redraw => Step::Redraw,
+            Turn::Older(before) => Step::Older(before),
+            Turn::Quit => Step::Quit,
         }
     }
 
@@ -612,6 +659,27 @@ impl View {
             }
         }
         Step::Nothing
+    }
+}
+
+/// What is said where a row has no conversation.
+pub const NO_CONVERSATION: &str = "The marked row has no session whose conversation can be read.";
+
+/// What is said of a run whose agents are not loaded.
+pub const OPEN_FIRST: &str = "The agents of this run are not loaded yet: open the run first.";
+
+/// Opens the conversation of the row `selected`, or says that it has none. Where the installation gives
+/// no conversations the key does nothing, as it is named nowhere.
+fn converse(page: &Page, selected: Option<Selected>, under: Option<Marked>) -> Step {
+    if !page.conversations {
+        return Step::Nothing;
+    }
+    match selected.and_then(|selected| page.conversation_of(&selected)) {
+        Some((whose, name)) => Step::Converse(whose, name, under),
+        None if selected.is_some_and(|row| row.is_an_unread_run(page)) => {
+            Step::Say(OPEN_FIRST.to_owned())
+        }
+        None => Step::Say(NO_CONVERSATION.to_owned()),
     }
 }
 

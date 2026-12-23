@@ -14,7 +14,7 @@ use crate::page::words::{self, LimitMark};
 use crate::page::{
     CardRow, CardState, LimitRow, NeedsRow, Page, RunBlock, RunRow, RunState, TodayRow, WindowCell,
 };
-use crate::view::keys::{BINDINGS, Binding, EVERY, GIVE_WAY};
+use crate::view::keys::{BINDINGS, Binding, CONVERSATION, EVERY, GIVE_WAY};
 use crate::view::{Overlay, Picker, Scroll, Selected, View};
 
 use super::colour::{Depth, Ink};
@@ -78,7 +78,11 @@ pub fn draw(buffer: &mut Buffer, shown: &Shown<'_>, depth: Depth) -> Drawn {
         // The keys are a list that no key scrolls, and a panel of an extension may end with what a
         // person has to read before the key that answers it, so both take every row between the head
         // and the key line.
-        let below = if matches!(overlay, Overlay::Keys | Overlay::Panel(_)) {
+        // A conversation takes them too, since it is read.
+        let below = if matches!(
+            overlay,
+            Overlay::Keys | Overlay::Panel(_) | Overlay::Conversation(..)
+        ) {
             areas.keys.y
         } else {
             areas.runs.y + areas.runs.height
@@ -89,7 +93,13 @@ pub fn draw(buffer: &mut Buffer, shown: &Shown<'_>, depth: Depth) -> Drawn {
             width: width - 4,
             height: below - areas.needs.y,
         };
-        (open, completes) = draw_overlay(&mut pen, over, overlay, shown);
+        (open, completes) = match overlay {
+            Overlay::Conversation(view, _) => {
+                view.draw(&mut pen, over);
+                (true, false)
+            }
+            overlay => draw_overlay(&mut pen, over, overlay, shown),
+        };
     }
     if let Some(outcome) = shown.outcome {
         draw_outcome(&mut pen, areas.keys.y, width, outcome);
@@ -1198,8 +1208,12 @@ fn bottom(
 /// extensions, the last first, and the keys stand.
 fn keys_line(pen: &mut Pen<'_>, area: Area, shown: &Shown<'_>) {
     let room = area.width.saturating_sub(1);
-    let bindings: Vec<&Binding> = BINDINGS
+    // The keys of the view stand in one list with those of the extensions, but for one that does
+    // nothing here.
+    let own = named(BINDINGS, shown);
+    let bindings: Vec<&Binding> = own
         .iter()
+        .copied()
         .chain(
             shown
                 .extensions
@@ -1222,8 +1236,8 @@ fn keys_line(pen: &mut Pen<'_>, area: Area, shown: &Shown<'_>) {
     };
     let order = GIVE_WAY
         .iter()
-        .filter_map(|keys| BINDINGS.iter().position(|binding| binding.keys == *keys))
-        .chain((BINDINGS.len()..bindings.len()).rev());
+        .filter_map(|keys| own.iter().position(|binding| binding.keys == *keys))
+        .chain((own.len()..bindings.len()).rev());
     let mut said = vec![true; bindings.len()];
     let mut pieces = line(&said);
     for at in order {
@@ -1236,6 +1250,14 @@ fn keys_line(pen: &mut Pen<'_>, area: Area, shown: &Shown<'_>) {
     pen.line(area.x, area.y, room, &pieces);
 }
 
+/// The keys of `bindings` that do something on this page: the one of a conversation only where the
+/// installation gives conversations.
+fn named(bindings: &'static [Binding], shown: &Shown<'_>) -> Vec<&'static Binding> {
+    let conversations = shown.page.is_some_and(|page| page.conversations);
+    let does = |binding: &&Binding| conversations || binding.keys != CONVERSATION.keys;
+    bindings.iter().filter(does).collect()
+}
+
 /// The lines of what is open over the page, its title, and the line that is selected.
 fn overlay_lines(
     overlay: &Overlay,
@@ -1245,8 +1267,8 @@ fn overlay_lines(
     let page = shown.page;
     match overlay {
         Overlay::Keys => {
-            let every: Vec<(&str, &str)> = EVERY
-                .iter()
+            let every: Vec<(&str, &str)> = named(EVERY, shown)
+                .into_iter()
                 .chain(
                     shown
                         .extensions
@@ -1274,6 +1296,8 @@ fn overlay_lines(
                 .collect();
             ("KEYS".to_owned(), lines, None)
         }
+        // It draws itself.
+        Overlay::Conversation(..) => (String::new(), Vec::new(), None),
         Overlay::Inbox(mark) => {
             let items = page.map_or(&[][..], |page| page.needs_you.as_slice());
             let none = layout::Kept::default();
@@ -2419,7 +2443,8 @@ mod tests {
 
     #[test]
     fn the_key_line_holds_every_key_at_80_columns_and_every_word_where_there_is_room() {
-        let page = sample_page();
+        let mut page = sample_page();
+        page.conversations = true;
         let view = View::new();
         for (width, extensions) in [
             (80u16, &[][..]),
