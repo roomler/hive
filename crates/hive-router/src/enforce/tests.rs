@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use hive_adapter::{AdapterLevel, Declaration, IdScope};
 use hive_core::account::{AccountFields, AccountKind};
-use hive_core::cost::{Count, Money};
+use hive_core::cost::Money;
 use hive_core::event::placement::Level;
 use hive_core::id::{
     AccountFingerprint, AgentId, NodeId, RANDOM_BYTES, RunId, SessionId, WorkspaceId,
@@ -19,7 +19,7 @@ use proptest::test_runner::TestCaseError;
 
 use super::accounts::Step;
 use super::*;
-use crate::budget::{HELD_FOR, Held, Hold, OfAccount, Spent, held};
+use crate::budget::{HELD_FOR, Held, Hold, OfAccount, Spent, Unpriced, held};
 use crate::contract::{Dial, Headroom, NodeState, Policy, Retry, Route, Share, Warm};
 use crate::rules::order::{Level as File, RuleDef};
 use crate::rules::{Rules, draw};
@@ -133,7 +133,7 @@ impl Book {
         let lines = self.spent.iter().filter(|(one, _)| counts && *one == place);
         Spent {
             money: micros(lines.map(|(_, spent)| spent).sum()),
-            unpriced: Count::ZERO,
+            ..Spent::NONE
         }
     }
 }
@@ -154,6 +154,10 @@ impl Spending for Book {
     fn held(&self, place: Place, at: Timestamp) -> Option<Held> {
         let of = self.held.iter().filter(|(one, _)| *one == place);
         held(of.map(|(_, hold)| *hold), at)
+    }
+
+    fn unpriced(&self, _: Place, _: Option<Day>) -> Vec<Unpriced> {
+        Vec::new()
     }
 }
 
@@ -3325,7 +3329,7 @@ fn a_model_that_no_rule_chose_is_weighed_at_its_price() {
         day: None,
         spent: Spent {
             money: micros(spent),
-            unpriced: Count::ZERO,
+            ..Spent::NONE
         },
         held: Some(Held {
             money: micros(held),

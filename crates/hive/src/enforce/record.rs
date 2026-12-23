@@ -48,10 +48,13 @@ impl Refusal {
         left_out: &[LeftOut],
         zone: &Zone,
     ) -> Self {
+        let standing = &bound.standing;
         Self {
-            reached: (bound.cure == Cure::Cap || bound.standing.reached())
-                .then(|| reached(&bound.standing, zone)),
-            run: match bound.standing.budget.place {
+            // Where the price of the tier's model is missing, the log names a reached budget only
+            // where the money that is known spent the cap, and never by an estimate.
+            reached: (bound.cure == Cure::Cap || standing.spent.money >= standing.budget.cap)
+                .then(|| reached(standing, zone)),
+            run: match standing.budget.place {
                 Place::Run(run) => Some(run),
                 Place::Project(_) | Place::Account(_) => None,
             },
@@ -187,6 +190,7 @@ mod tests {
                 spent: Spent {
                     money: micros(60),
                     unpriced: Count::new(2).unwrap_or_else(|error| panic!("{error:?}")),
+                    estimate: Money::ZERO,
                 },
                 held: Some(Held {
                     money: micros(15),

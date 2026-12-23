@@ -12,7 +12,7 @@ use hive_core::name::{HarnessName, RuleName};
 use hive_core::placement::AccountRef;
 use hive_core::placement::{Placement, PlacementFields};
 use hive_registry::kinds::project::AccountSelector;
-use hive_router::budget::{Budget, Held, OfAccount, OfRuns, Spending, Spent};
+use hive_router::budget::{Budget, Held, OfAccount, OfRuns, Spending, Spent, Unpriced};
 use hive_router::contract::{Dial, Policy, Retry, Route, Router};
 use hive_router::enforce::Pin;
 use hive_router::enforce::accounts::Line;
@@ -53,8 +53,8 @@ fn micros(amount: u64) -> Money {
     Money::from_micros(amount).unwrap_or_else(|error| panic!("{amount}: {error:?}"))
 }
 
-/// Every place has spent the same, and holds the same.
-struct Same(Spent, Money);
+/// Every place has spent the same, and holds the same, and nobody knows a price of the same models.
+struct Same(Spent, Money, &'static [&'static str]);
 
 impl Spending for Same {
     fn run(&self, _: RunId) -> Spent {
@@ -74,6 +74,14 @@ impl Spending for Same {
             money: self.1,
             since: at,
         })
+    }
+
+    fn unpriced(&self, _: Place, _: Option<Day>) -> Vec<Unpriced> {
+        let unpriced = |model: &&str| Unpriced {
+            model: Some(setting(model)),
+            by: Some(setting("claude-opus-5-5")),
+        };
+        self.2.iter().map(unpriced).collect()
     }
 }
 
@@ -121,6 +129,8 @@ struct Desk {
     routes: bool,
     /// What the short names give in this call.
     gives: &'static [(&'static str, &'static str)],
+    /// The models that the price table has no price for, each of a family that it knows.
+    new: &'static [&'static str],
 }
 
 /// What the short names give in a session of an agent on a model of another family.
@@ -209,6 +219,7 @@ impl Desk {
             asked: None,
             routes: true,
             gives: GIVES,
+            new: &[],
         }
     }
 
@@ -320,6 +331,12 @@ impl Desk {
         let files: Vec<Limited> = files.into_iter().chain(above).collect();
         // What the file gives is what the enforcement holds the worker to.
         assert!(of_days(&files).iter().all(|one| budgets.contains(one)));
+        // An older model of the family is the dearest, as `price` has it.
+        let price_by = |model: &DialSetting| {
+            let of = family(model).filter(|name| *name != "haiku" && *name != "fable")?;
+            let takes = model.as_str() == of || self.new.contains(&model.as_str());
+            takes.then(|| setting(&format!("claude-{of}-4-1")))
+        };
         outcome(&Known {
             level: self.level,
             launched: self.launched,
@@ -345,8 +362,11 @@ impl Desk {
                 budgets: &budgets,
                 zone: &Zone::named(self.zone)
                     .unwrap_or_else(|error| panic!("{}: {error:?}", self.zone)),
-                spending: &Same(self.spent, self.held),
-                price: &price,
+                spending: &Same(self.spent, self.held, self.new),
+                price: &|model| match family(model) {
+                    Some(name) if self.new.contains(&model.as_str()) => price(&setting(name)),
+                    _ => price(model),
+                },
             },
             files: &files,
             defined: defined.as_ref().map(|(model, effort)| Defined {
@@ -356,6 +376,7 @@ impl Desk {
             of: &self.of,
             script: self.script,
             asked: asked.as_ref(),
+            price_by: &price_by,
         })
     }
 
@@ -900,8 +921,13 @@ fn a_model_with_no_price_is_refused_for_the_price_and_names_no_reached_budget() 
         (&None, &BudgetCure::Price)
     );
     assert_eq!(refusal.refused(None).reached, None);
-    // Where the cap is spent as well a higher one would not do either, and the budget is reached.
+    // Where the cap is spent as well a higher one would not do either, and the budget is reached. The price
+    // would not do alone, and both are said.
     let spent = desk(100);
+    assert!(
+        words(&spent).ends_with(" $100.00 of $100.00 spent. The person gives that model a price. The budget is reached as well, so the person also changes the budget, or the work waits for the next day. The budget stands in acme/.hive/project.toml."),
+        "{spent:?}"
+    );
     assert_eq!(refused(&spent).bound.cure, BudgetCure::Price);
     assert_eq!(reached(refused(&spent)).spent, micros(100_000_000));
 }
@@ -1073,6 +1099,191 @@ fn requests_of_unknown_cost_make_the_spend_a_least() {
     assert_eq!(refused(&got).bound.unpriced, desk.spent.unpriced);
 }
 
+/// The budget of the project's day with $40.00 spent, and 12 requests of a new model of unknown cost that
+/// are taken to have cost so many dollars.
+fn estimated(level: Level, estimate: u64) -> Desk {
+    let mut desk = Desk::new(level).budget(Place::Project(project()), 40);
+    desk.spent.unpriced = Count::new(12).unwrap_or_else(|error| panic!("a count: {error:?}"));
+    desk.spent.estimate = micros(estimate * 1_000_000);
+    desk.new = &["claude-opus-6"];
+    desk
+}
+
+#[test]
+fn a_model_with_no_price_reaches_a_cap_by_an_estimate_that_is_named_as_one() {
+    for level in [Level::Advise, Level::Enforce] {
+        let got = estimated(level, 60).some();
+        assert_eq!(
+            words(&got),
+            "Hive starts no worker here: the budget of the project's day leaves too little for it, $40.00 of $100.00 spent, and an estimated $60.00 by the tokens that are known of 12 requests of unknown cost (claude-opus-6 at the price of claude-opus-5-5). The person changes the budget, or gives claude-opus-6 a price in the place of the estimate, or the work waits for the next day. The budget stands in acme/.hive/project.toml."
+        );
+        assert!(matches!(got.becomes, Becomes::Refused(_)), "{got:?}");
+        // The log holds the money that is known and the count, and never the sum of the two.
+        let refusal = refused(&got);
+        assert_eq!(refusal.bound.cure, BudgetCure::Cap);
+        let reached = reached(refusal);
+        assert_eq!(
+            (reached.spent, reached.unpriced.get()),
+            (micros(40_000_000), 12)
+        );
+        assert_eq!(refusal.bound.spent, micros(40_000_000));
+        // Each way out that it names starts a worker: a higher cap, a price by which the requests cost
+        // less, and the next day.
+        let mut raised = estimated(level, 60);
+        raised.budget = raised.budget.map(|budget| Budget {
+            cap: micros(200_000_000),
+            ..budget
+        });
+        let mut next = estimated(level, 0);
+        next.spent = Spent::NONE;
+        for (way, desk) in [
+            ("the cap", raised),
+            ("a price", estimated(level, 30)),
+            ("a day", next),
+        ] {
+            let got = desk.some();
+            assert!(
+                !matches!(got.becomes, Becomes::Refused(_)),
+                "{way}: {got:?}"
+            );
+        }
+    }
+    // Where the money that is known has spent the cap alone, no price lets the work through. Where one
+    // request is estimated and its model has a price by now, none is asked for.
+    let mut spent = estimated(Level::Enforce, 60);
+    spent.spent.money = micros(100_000_000);
+    assert!(
+        words(&spent.some())
+            .contains("(claude-opus-6 at the price of claude-opus-5-5). The person changes the budget, or the work waits"),
+        "{:?}",
+        spent.some()
+    );
+    let mut later = estimated(Level::Enforce, 60);
+    (later.new, later.spent.unpriced) = (&[], Count::new(1).unwrap_or(Count::ZERO));
+    assert!(
+        words(&later.some()).contains("and an estimated $60.00 by the tokens that are known of 1 request of unknown cost. The person changes the budget, or the work waits"),
+        "{:?}",
+        later.some()
+    );
+}
+
+#[test]
+fn an_estimate_is_said_where_it_lowers_a_tier_and_where_money_is_held() {
+    let lowered = estimated(Level::Advise, 55).some();
+    assert!(
+        words(&lowered).ends_with(" That is lowered: the budget of the project's day leaves too little for it, with an estimated $55.00 by the tokens that are known of 12 requests of unknown cost (claude-opus-6 at the price of claude-opus-5-5) counted in."),
+        "{lowered:?}"
+    );
+    let mut held = estimated(Level::Enforce, 50);
+    held.held = micros(10_000_000);
+    let held = held.some();
+    assert!(
+        words(&held).contains(" and leaves too little for it, $40.00 of $100.00 spent, and an estimated $50.00 by the tokens that are known of 12 requests of unknown cost (claude-opus-6 at the price of claude-opus-5-5)."),
+        "{held:?}"
+    );
+    assert_eq!(held.record, None, "no budget is reached by what is held");
+}
+
+#[test]
+fn a_worker_on_a_model_with_no_price_is_weighed_by_its_family_and_that_is_said() {
+    let says = " The model claude-opus-6 has no price, so it is weighed at the price of claude-opus-4-1 until it has one.";
+    let desk = |spent: u64| {
+        let mut desk = Desk::new(Level::Enforce).budget(Place::Project(project()), spent);
+        desk.models = ["other-large", "other-mid", "other-small"];
+        (desk.asked, desk.new) = (Some("claude-opus-6"), &["claude-opus-6"]);
+        desk
+    };
+    let last = desk(85).some();
+    assert!(
+        matches!(&last.becomes, Becomes::Advised(text) if text.ends_with(says)),
+        "{last:?}"
+    );
+    assert_eq!(last.hold, dollars(15));
+    let over = desk(86).some();
+    assert!(
+        matches!(&over.becomes, Becomes::Refused(text) if text.ends_with(says)),
+        "{over:?}"
+    );
+    let mut known = desk(85);
+    known.new = &[];
+    assert!(!words(&known.some()).contains("weighed"));
+}
+
+/// A tier whose own model has no price, held for what it costs, says whose price that is, at each level and
+/// in each way that a budget holds it, and once also where the worker would start on the same model.
+#[test]
+fn a_tier_that_is_held_at_the_price_of_another_model_says_whose() {
+    let says = " The model claude-opus-6 has no price, so it is weighed at the price of claude-opus-4-1 until it has one.";
+    let desk = |level: Level, spent: u64, held: u64| {
+        let mut desk = Desk::new(level).budget(Place::Project(project()), spent);
+        (desk.models[0], desk.new, desk.pinned) = ("claude-opus-6", &["claude-opus-6"], true);
+        desk.held = micros(held * 1_000_000);
+        desk
+    };
+    let times = |outcome: &Outcome, says: &str| words(outcome).matches(says).count();
+    for level in [Level::Advise, Level::Enforce] {
+        for (case, spent, held) in [("a cap", 95, 0), ("a hold", 60, 35)] {
+            let mut of = desk(level, spent, held);
+            let got = of.some();
+            assert_eq!(times(&got, says), 1, "{level:?}, {case}: {got:?}");
+            assert_eq!(
+                matches!(got.becomes, Becomes::Refused(_)),
+                level == Level::Enforce,
+                "{level:?}, {case}: {got:?}"
+            );
+            of.asked = Some("claude-opus-6");
+            let got = of.some();
+            assert_eq!(times(&got, says), 1, "{level:?}, {case}: {got:?}");
+            // The tier says no more where its model has a price.
+            of.new = &[];
+            let got = of.some();
+            assert!(!words(&got).contains("weighed"), "{level:?}: {got:?}");
+        }
+        // A reached budget refuses it whatever it costs.
+        let reached = desk(level, 100, 0).some();
+        assert!(!words(&reached).contains("weighed"), "{reached:?}");
+    }
+    // A tier that is lowered, one that names its model by a short name, and one that is no way out for a
+    // worker of whose model nobody knows anything.
+    let mut lowered = desk(Level::Advise, 95, 0);
+    lowered.pinned = false;
+    let got = lowered.some();
+    assert!(
+        words(&got).ends_with(&format!(" leaves too little for it.{says}")),
+        "{got:?}"
+    );
+    let mut named = desk(Level::Enforce, 95, 0);
+    (named.models[0], named.new) = ("opus", &[]);
+    let of_name = " The tier names its model as opus alone, so it is weighed at the price of claude-opus-4-1.";
+    assert_eq!(times(&named.some(), of_name), 1, "{:?}", named.some());
+    let mut fork = desk(Level::Enforce, 95, 0);
+    fork.of = self::fork();
+    let got = fork.some();
+    assert!(
+        matches!(&got.becomes, Becomes::Refused(text) if text.contains(" does not start here either: ") && text.contains(says)),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn a_tier_with_no_price_names_a_reached_budget_only_by_the_money_that_is_known() {
+    let mut desk = estimated(Level::Enforce, 60);
+    (desk.priced, desk.pinned) = (false, true);
+    let refusal = refused(&desk.some()).clone();
+    assert_eq!(
+        (&refusal.bound.cure, &refusal.reached),
+        (&BudgetCure::Price, &None)
+    );
+    // A price for the model of the tier would leave the budget reached by the estimate.
+    let got = desk.some();
+    assert!(
+        words(&got).contains(" The budget is reached as well, so the person also changes the budget, or gives claude-opus-6 a price in the place of the estimate, or the work waits for the next day."),
+        "{got:?}"
+    );
+    desk.spent.money = micros(100_000_000);
+    assert!(refused(&desk.some()).reached.is_some());
+}
+
 #[test]
 fn a_call_names_the_model_of_a_tier_only_by_a_name_that_gives_it() {
     for (model, gives, wanted) in [
@@ -1150,9 +1361,9 @@ fn a_short_name_in_a_call_is_weighed_as_the_model_that_it_gives() {
         ),
         "{unpriced:?}"
     );
-    // Where nobody can say what it gives, it is weighed at a price of its family, which the coordinator
+    // Where nobody can say what it gives, it is weighed at a price of another of its family, which the coordinator
     // reads: here one of four dollars.
-    let so = " Nobody can say which model sonnet gives here, so it is weighed at the price of a model of that family.";
+    let so = " Nobody can say which model sonnet gives here, so it is weighed at the price of claude-sonnet-4-1.";
     let last = desk(Level::Enforce, &[], 96);
     assert!(
         matches!(&last.becomes, Becomes::Advised(text) if text.ends_with(so)),

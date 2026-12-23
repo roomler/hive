@@ -132,9 +132,9 @@ pub struct Limits<'a> {
     /// What each place has spent, and what is held of it.
     pub spending: &'a dyn Spending,
     /// What a model costs, as [`crate::tiers::cost_of`] says at the time of the decision and as the
-    /// dials of the router's policy have it. A short name of which nobody can say what model it gives
-    /// costs what the caller takes for one of its family, and [`UNPRICED`] only where no model of the
-    /// family has a price.
+    /// dials of the router's policy have it. A model with no price costs what the dearest of its family
+    /// does ([`crate::budget::weigh::price_of`]), and so does a short name of which nobody can say what
+    /// model it gives. It is [`UNPRICED`] where nobody knows the family or no model of it has a price.
     pub price: &'a dyn Fn(&DialSetting) -> u64,
 }
 
