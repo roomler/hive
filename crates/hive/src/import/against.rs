@@ -37,6 +37,7 @@ use super::folders;
 use super::handle::{Handle, Kind, deny_listing};
 use super::importer::{Importer, Keep, Part, Progressing};
 use super::play::{self, Mirror, Op, Play};
+use super::progress::taken;
 use super::reference::{Id, Listed, Sight};
 use super::walk::{Judge, What};
 
@@ -125,7 +126,9 @@ impl Keep for Kept {
                 .extend(text.split_inclusive('\n').map(str::to_owned));
         }
         let observed = Observed::default();
-        self.bodies.extend(progress(&observed));
+        let body = progress(&observed);
+        body.as_ref().map_or(Ok(()), taken)?;
+        self.bodies.extend(body);
         Ok(observed)
     }
 }

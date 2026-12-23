@@ -11,7 +11,10 @@
 //! folders; and for each marked folder that kept its mark after a pass, the files that it handed
 //! its mark to. A memory written before an identity on Linux held the time of its birth holds
 //! identities without it, and each gets it where a tick first finds its file or folder
-//! ([`Memory::adopt`]). It grows with the sessions of the user, as the progress in the log does, and with
+//! ([`Memory::adopt`]). A memory of a build that took a want of open files for a refusal names no
+//! doubted files, which is how it is known ([`Memory::older`]): each of its marks is doubted, but
+//! one that a folder handed on which it still marks, until a tick finds the file ([`super::importer`], The marks
+//! of an older build). It grows with the sessions of the user, as the progress in the log does, and with
 //! the files and the folders of the user that a refusal marked: what another account owns is never
 //! marked.
 
@@ -52,6 +55,12 @@ pub(super) struct Memory {
     pub(super) marked: BTreeSet<Identity>,
     /// For each marked folder that kept its mark after a pass, the files that it handed it to.
     pub(super) handed: BTreeMap<Identity, BTreeSet<Identity>>,
+    /// The files that an older build may have marked, or read on from their ends, for a want of
+    /// open files, and that no tick found since.
+    pub(super) doubted: BTreeSet<Identity>,
+    /// Whether it was read from a file that names no doubted files, as an older build wrote it. No
+    /// file holds this.
+    pub(super) older: bool,
 }
 
 /// The file of the memory of the importer of `harness` in `home`, beside the list of folders.
@@ -81,6 +90,8 @@ impl Memory {
 
     /// Writes the memory to its file, whole.
     pub(super) fn write(&self, home: &Path, harness: &str) -> io::Result<()> {
+        #[cfg(test)]
+        super::handle::open::one_more()?;
         let path = file(home, harness);
         if let Some(folder) = path.parent() {
             make_own_folder(folder)?;
@@ -105,7 +116,12 @@ impl Memory {
             .handed
             .iter()
             .flat_map(|(folder, files)| std::iter::once(folder).chain(files));
-        bound.chain(&self.marked).chain(handed).copied().collect()
+        bound
+            .chain(&self.marked)
+            .chain(handed)
+            .chain(&self.doubted)
+            .copied()
+            .collect()
     }
 
     /// Puts `new` in the place of `old` everywhere in the memory: the same file or folder, whose
@@ -118,8 +134,10 @@ impl Memory {
                 }
             }
         }
-        if self.marked.remove(&old) {
-            self.marked.insert(new);
+        for identities in [&mut self.marked, &mut self.doubted] {
+            if identities.remove(&old) {
+                identities.insert(new);
+            }
         }
         if let Some(files) = self.handed.remove(&old) {
             self.handed.entry(new).or_default().extend(files);
@@ -164,11 +182,16 @@ impl Memory {
             "bindings": bindings,
             "marked": self.marked.iter().copied().map(identity_value).collect::<Vec<_>>(),
             "handed": handed,
+            "doubted": self.doubted.iter().copied().map(identity_value).collect::<Vec<_>>(),
         })
         .to_string()
     }
 
-    /// The memory that `bytes` hold as [`Memory::text`] writes it, `None` where they do not.
+    /// The memory that `bytes` hold as [`Memory::text`] writes it, `None` where they do not. Where
+    /// they name no doubted files, each marked file and the file of each marked session is doubted,
+    /// but one that a folder handed its mark to which is marked still. An older build let the mark of
+    /// a folder go in the look in which all under it passed, and the files that it had handed it to
+    /// are doubted as any other.
     fn of(bytes: &[u8]) -> Option<Self> {
         let value: Value = serde_json::from_slice(bytes).ok()?;
         let identities = |value: &Value| -> Option<Vec<Identity>> {
@@ -192,6 +215,17 @@ impl Memory {
             };
             let files = identities(files)?.into_iter().collect();
             memory.handed.insert(identity_of(folder)?, files);
+        }
+        if let Some(doubted) = value.get("doubted") {
+            memory.doubted = identities(doubted)?.into_iter().collect();
+        } else {
+            memory.older = true;
+            let sessions = memory.bindings.values().filter(|binding| binding.marked);
+            memory.doubted = sessions
+                .map(|binding| binding.identity)
+                .chain(memory.marked.iter().copied())
+                .filter(|file| !memory.handed.values().any(|files| files.contains(file)))
+                .collect();
         }
         Some(memory)
     }
@@ -319,6 +353,8 @@ mod tests {
             )]),
             marked: BTreeSet::from([folder, file]),
             handed: BTreeMap::from([(folder, BTreeSet::from([file]))]),
+            doubted: BTreeSet::from([file]),
+            older: false,
         };
         memory.write(home.folder(), "claude-code").unwrap();
         assert_eq!(Memory::read(home.folder(), "claude-code").unwrap(), memory);
@@ -354,6 +390,8 @@ mod tests {
             )]),
             marked: BTreeSet::from([folder, file, of(1, Some(1))]),
             handed: BTreeMap::from([(folder, BTreeSet::from([file, of(4, None)]))]),
+            doubted: BTreeSet::from([file]),
+            older: false,
         };
         let mut adopted = memory(of(2, None), of(3, None));
         assert_eq!(
@@ -364,6 +402,42 @@ mod tests {
         adopted.adopt(of(3, None), of(3, Some(30)));
         assert_eq!(adopted, memory(of(2, Some(20)), of(3, Some(30))));
         assert_eq!(adopted.unborn(), BTreeSet::from([of(4, None)]));
+    }
+
+    /// A memory of an older build, which names no doubted files, doubts each mark of a file and the
+    /// file of each marked session, but one that a folder handed its mark to; and one that names
+    /// them is taken at its word, though it names none.
+    #[test]
+    fn the_marks_of_an_older_build_are_doubted() {
+        let of = |file: u128| Identity {
+            volume: 7,
+            file,
+            born: None,
+        };
+        let bound = |file: u128, marked: bool| {
+            let binding = Binding {
+                identity: of(file),
+                hint: PathBuf::from("p-one"),
+                above: Vec::new(),
+                marked,
+            };
+            (format!("s-{file}"), binding)
+        };
+        let memory = Memory {
+            bindings: BTreeMap::from([bound(1, true), bound(2, false), bound(3, true)]),
+            marked: BTreeSet::from([of(3), of(4), of(5), of(9)]),
+            handed: BTreeMap::from([(of(9), BTreeSet::from([of(3), of(5)]))]),
+            ..Memory::default()
+        };
+        assert_eq!(Memory::of(memory.text().as_bytes()), Some(memory.clone()));
+        let mut text: Value = serde_json::from_str(&memory.text()).unwrap();
+        text.as_object_mut().unwrap().remove("doubted");
+        let older = Memory {
+            doubted: BTreeSet::from([of(1), of(4), of(9)]),
+            older: true,
+            ..memory
+        };
+        assert_eq!(Memory::of(text.to_string().as_bytes()), Some(older));
     }
 
     /// A file of the memory that is not the user's own fails the start with an error that names the

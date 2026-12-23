@@ -39,6 +39,10 @@
 //! stops such an open on Windows, and no oplock holds it back where it asks for the attributes
 //! alone, so an account that may read a file or list a folder cannot keep it from a look.
 //!
+//! An open, a listing or a read can fail because the system has no more open files or memory for
+//! this process ([`wanting`]). That says nothing of the folder or of the file, so no caller takes
+//! it for a refusal of either.
+//!
 //! A handle is held to the rule of its kind by what the handle itself reads ([`Handle::judge`],
 //! [`Handle::judge_listed`]), as [`folders`] says of the rule by path: on the systems with file
 //! modes its owner, its mode and on Linux its access ACL and its file system, and on Windows its
@@ -49,6 +53,8 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read as _, Seek as _};
 use std::path::Path;
+
+use hive_core::time::Timestamp;
 
 use super::folders::{self, Looks};
 
@@ -68,6 +74,9 @@ pub struct Handle {
     file: File,
     /// Which of the two it is, as the handle read it at its open.
     kind: Kind,
+    /// Its place in the count of the open handles of a test.
+    #[cfg(test)]
+    _counted: open::Counted,
 }
 
 /// What the listing of a folder says that an entry is. The entry may change before its open, which
@@ -137,20 +146,31 @@ impl Identity {
 }
 
 impl Handle {
+    /// The handle that holds `file` open, a folder or a plain file as `kind` says.
+    fn holding(file: File, kind: Kind) -> Self {
+        Self {
+            file,
+            kind,
+            #[cfg(test)]
+            _counted: open::Counted::new(),
+        }
+    }
+
     /// Opens the listed folder `folder`: on the systems with file modes through the links of its
     /// path, and on Windows as itself, so that a junction or another reparse point at the path is
     /// refused with [`folders::REPARSE`]. What is not a folder is the error of the system.
     pub fn listed(folder: &Path) -> io::Result<Self> {
-        Ok(Self {
-            file: system::listed(folder)?,
-            kind: Kind::Folder,
-        })
+        #[cfg(test)]
+        open::one_more()?;
+        Ok(Self::holding(system::listed(folder)?, Kind::Folder))
     }
 
     /// Looks at the listed folder `folder`, which does not open, for its identity and its owner
     /// alone (the module doc), through the links of its path as [`Handle::listed`] opens it. What
     /// is not a folder, and on Windows a reparse point, is the error `NotADirectory`.
     pub fn glimpse_listed(folder: &Path) -> io::Result<Glimpse> {
+        #[cfg(test)]
+        open::one_more()?;
         system::glimpse_listed(folder)
     }
 
@@ -184,6 +204,8 @@ impl Handle {
                 "an entry is opened by its own name alone",
             ));
         }
+        #[cfg(test)]
+        open::one_more()?;
         system::open(&self.file, name)
     }
 
@@ -203,6 +225,8 @@ impl Handle {
                 "an entry is looked at by its own name alone",
             ));
         }
+        #[cfg(test)]
+        open::one_more()?;
         system::glimpse(&self.file, name, path)
     }
 
@@ -216,6 +240,8 @@ impl Handle {
                 "the handle holds a file, which has no entries",
             ));
         }
+        #[cfg(test)]
+        open::one_more()?;
         system::names(&self.file)
     }
 
@@ -244,6 +270,31 @@ impl Handle {
     /// The length of the file that the handle holds.
     pub fn length(&self) -> io::Result<u64> {
         Ok(self.file.metadata()?.len())
+    }
+
+    /// When the file that the handle holds was last changed in any way, what it holds, its rights
+    /// or its names, in nanoseconds since 1970: the change time of its inode, which no user can
+    /// set. `None` on Windows, and for a time before 1970.
+    pub(super) fn changed(&self) -> io::Result<Option<u128>> {
+        #[cfg(unix)]
+        {
+            Ok(changed(&self.file.metadata()?))
+        }
+        #[cfg(not(unix))]
+        Ok(None)
+    }
+
+    /// Whether the mode of the file that the handle holds lets its group write it. Whether that
+    /// group is the user alone is then a question to the accounts, whose answer changes with no
+    /// change of the file. `false` on Windows, whose rights name each account in the file itself.
+    pub(super) fn group_writes(&self) -> io::Result<bool> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            Ok(self.file.metadata()?.mode() & 0o020 != 0)
+        }
+        #[cfg(not(unix))]
+        Ok(false)
     }
 
     /// At most `most` bytes of the file that the handle holds, from `from`: fewer where the file
@@ -276,6 +327,105 @@ impl Handle {
     }
 }
 
+/// Whether `error` says that the system has no more open files or memory for this process. It says
+/// nothing of the folder or the file that was to be opened, listed, judged or read.
+#[must_use]
+pub fn wanting(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    let wants = [libc::EMFILE, libc::ENFILE, libc::ENOMEM];
+    #[cfg(windows)]
+    let wants = {
+        use windows_sys::Win32::Foundation as codes;
+        [
+            codes::ERROR_TOO_MANY_OPEN_FILES,
+            codes::ERROR_NOT_ENOUGH_MEMORY,
+            codes::ERROR_OUTOFMEMORY,
+            codes::ERROR_NO_SYSTEM_RESOURCES,
+            codes::ERROR_COMMITMENT_LIMIT,
+            codes::ERROR_NOT_ENOUGH_QUOTA,
+        ]
+        .map(u32::cast_signed)
+    };
+    #[cfg(not(any(unix, windows)))]
+    let wants: [i32; 0] = [];
+    error
+        .raw_os_error()
+        .is_some_and(|code| wants.contains(&code))
+}
+
+/// Another error that says what `error` says, with its code of the system where it has one.
+pub(super) fn copied(error: &io::Error) -> io::Error {
+    match error.raw_os_error() {
+        Some(code) => io::Error::from_raw_os_error(code),
+        None => io::Error::new(error.kind(), error.to_string()),
+    }
+}
+
+/// When what `metadata` is of was last changed in any way, in nanoseconds since 1970: the change
+/// time of its inode, which no user can set. `None` for a time before 1970.
+#[cfg(unix)]
+pub(super) fn changed(metadata: &std::fs::Metadata) -> Option<u128> {
+    use std::os::unix::fs::MetadataExt as _;
+    let seconds = u128::try_from(metadata.ctime()).ok()?;
+    let nanos = u128::try_from(metadata.ctime_nsec()).ok()?;
+    Some(seconds * 1_000_000_000 + nanos)
+}
+
+/// The volume that holds the folder at `folder`, as [`Identity::volume`] names it. `None` where it
+/// does not read, and on Windows, where no change time is read that it could stand beside.
+pub(super) fn volume(folder: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some(std::fs::metadata(folder).ok()?.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = folder;
+        None
+    }
+}
+
+/// When the first folder of the home of the daemon at `home` was listed, in nanoseconds since 1970,
+/// where the system tells it: the birth of the folder that holds the file `list`, which is made just
+/// before the first list is written. No importer looked at anything in this home before it, as an
+/// importer looks at what is listed alone. `None` where the ids of the home, which it draws once at
+/// its first start, were drawn at `drawn`, before the home was born, or were not drawn yet, or where
+/// the list is older than its folder: that home was put here by a copy or from a backup, and the
+/// births of its folders say nothing of its importer. The time is inside the ids and no copy
+/// changes it. A folder of the list that alone was made anew by a copy is not told apart.
+pub(super) fn first_listed(home: &Path, drawn: Option<Timestamp>, list: &Path) -> Option<u128> {
+    let since = |time: io::Result<std::time::SystemTime>| {
+        time.ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|since| since.as_nanos())
+    };
+    let born = |folder: &Path| since(std::fs::metadata(folder).ok()?.created());
+    // The ids hold the millisecond in which they were drawn, and the home was born no later than at
+    // its end.
+    let drawn = drawn.and_then(|drawn| u128::try_from(drawn.unix_millis()).ok());
+    trusted(
+        born(list.parent()?),
+        born(home),
+        drawn.map(|millis| millis * 1_000_000 + 999_999),
+        since(std::fs::metadata(list).ok()?.modified()),
+    )
+}
+
+/// The time `first` of the birth of the folder of the list, where the home of the birth `home` tells
+/// it: its ids were drawn at `drawn`, no earlier than the home was born, and its list was written at
+/// `list`, no earlier than its folder was born. `None` where one of the four times does not read.
+pub(super) fn trusted(
+    first: Option<u128>,
+    home: Option<u128>,
+    drawn: Option<u128>,
+    list: Option<u128>,
+) -> Option<u128> {
+    let first = first?;
+    (drawn? >= home? && list? >= first).then_some(first)
+}
+
 /// Denies the user the listing of the folder at `folder`, or allows it again: on the systems with
 /// file modes by its mode, and on Windows by an entry of its DACL that denies the user the right to
 /// list it, before the entries that give the user and the system every right.
@@ -300,6 +450,103 @@ pub(super) fn deny_listing(folder: &Path, deny: bool) {
             folder,
             &format!("D:P{denied}(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)"),
         );
+    }
+}
+
+/// The count of the handles that a test holds open, and the limit that it sets on them: the seam at
+/// which a test meets the limit of open files without lowering that of its process. Both are of the
+/// thread, which is the one of the test and of the importer that it ticks.
+#[cfg(test)]
+pub(super) mod open {
+    use std::cell::Cell;
+    use std::io;
+
+    /// The error of the system where the process may open no further file.
+    #[cfg(unix)]
+    const NO_MORE: i32 = libc::EMFILE;
+    #[cfg(windows)]
+    const NO_MORE: i32 = windows_sys::Win32::Foundation::ERROR_TOO_MANY_OPEN_FILES.cast_signed();
+
+    thread_local! {
+        /// The handles that are open.
+        static OPEN: Cell<usize> = const { Cell::new(0) };
+        /// The most that were open at once since the last [`within`] began.
+        static MOST: Cell<usize> = const { Cell::new(0) };
+        /// The most that may be open.
+        static LIMIT: Cell<usize> = const { Cell::new(usize::MAX) };
+        /// The opens that the system still gives before it refuses one.
+        static LEFT: Cell<u64> = const { Cell::new(u64::MAX) };
+        /// The opens that it gives after that one, before it refuses the next.
+        static THEN: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// One open handle, counted for as long as it lives.
+    #[derive(Debug)]
+    pub(super) struct Counted;
+
+    impl Counted {
+        pub(super) fn new() -> Self {
+            OPEN.set(OPEN.get() + 1);
+            MOST.set(MOST.get().max(OPEN.get()));
+            Self
+        }
+    }
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            OPEN.set(OPEN.get() - 1);
+        }
+    }
+
+    /// The error of the system where the process may open no further file.
+    pub(in crate::import) fn no_more() -> io::Error {
+        io::Error::from_raw_os_error(NO_MORE)
+    }
+
+    /// Fails as the system does where one more open file would pass the limit, and where the opens
+    /// that [`after`] or [`but_one`] lets it give are made.
+    pub(in crate::import) fn one_more() -> io::Result<()> {
+        if OPEN.get() >= LIMIT.get() {
+            return Err(no_more());
+        }
+        if LEFT.get() == 0 {
+            LEFT.set(THEN.get());
+            return Err(no_more());
+        }
+        LEFT.set(LEFT.get() - 1);
+        Ok(())
+    }
+
+    /// The handles that are open now.
+    pub(in crate::import) fn held() -> usize {
+        OPEN.get()
+    }
+
+    /// Runs `run` with at most `limit` handles open at once: what it gave, and the most that were
+    /// open.
+    pub(in crate::import) fn within<T>(limit: usize, run: impl FnOnce() -> T) -> (T, usize) {
+        MOST.set(OPEN.get());
+        let before = LIMIT.replace(limit);
+        let ran = run();
+        LIMIT.set(before);
+        (ran, MOST.get())
+    }
+
+    /// Runs `run` where the system gives `opens` opens and none after them.
+    pub(in crate::import) fn after<T>(opens: u64, run: impl FnOnce() -> T) -> T {
+        let before = LEFT.replace(opens);
+        let ran = run();
+        LEFT.set(before);
+        ran
+    }
+
+    /// Runs `run` where the system gives `opens` opens, refuses the one after them, and gives every
+    /// later one, as where another part of the process gave its files back meanwhile.
+    pub(in crate::import) fn but_one<T>(opens: u64, run: impl FnOnce() -> T) -> T {
+        THEN.set(u64::MAX);
+        let ran = after(opens, run);
+        THEN.set(0);
+        ran
     }
 }
 
@@ -380,15 +627,9 @@ mod system {
         let file = File::from(unsafe { OwnedFd::from_raw_fd(descriptor) });
         let kind = file.metadata()?.file_type();
         Ok(if kind.is_dir() {
-            Opened::Folder(Handle {
-                file,
-                kind: Kind::Folder,
-            })
+            Opened::Folder(Handle::holding(file, Kind::Folder))
         } else if kind.is_file() {
-            Opened::File(Handle {
-                file,
-                kind: Kind::File,
-            })
+            Opened::File(Handle::holding(file, Kind::File))
         } else {
             Opened::Other
         })
@@ -635,14 +876,8 @@ mod system {
         let name: Vec<u16> = name.encode_wide().collect();
         let file = opened(Some(folder), &name, 0, READ)?;
         Ok(match kind(&file)? {
-            Some(Kind::Folder) => Opened::Folder(Handle {
-                file,
-                kind: Kind::Folder,
-            }),
-            Some(Kind::File) => Opened::File(Handle {
-                file,
-                kind: Kind::File,
-            }),
+            Some(Kind::Folder) => Opened::Folder(Handle::holding(file, Kind::Folder)),
+            Some(Kind::File) => Opened::File(Handle::holding(file, Kind::File)),
             None => Opened::Link,
         })
     }
