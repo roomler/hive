@@ -9,10 +9,9 @@
 //! without it each test passes at once and touches nothing. Each test uninstalls what it installed,
 //! also where it fails ([`Installed`]).
 //!
-//! The daemon of an entry that ended without a stop comes again by the system alone. A test holds it
-//! on macOS and Linux. Which ends of a program the Task Scheduler of Windows takes for a failure, its
-//! pages do not say, so there a test measures it and holds nothing: it writes one line for each case,
-//! which begins with `MEASURED-TASK`, into the log of the job.
+//! The daemon of an entry that ended without a stop comes again with no logon and no command, on the
+//! three systems. On Windows, where a process of the entry starts it and not the system, a test holds
+//! too that one that was stopped stays away for longer than two minutes.
 
 use std::io::{Read as _, Write as _};
 use std::path::Path;
@@ -197,8 +196,9 @@ fn install_starts_the_daemon_and_a_scenario_runs_through_the_command_line() {
     );
     let none = run(home.folder(), &["daemon", "stop"]);
     assert!(
-        none.code() == Some(0) && none.output.contains("hive daemon uninstall ends that"),
-        "a stop that finds none says that the entry may start one: {none:?}"
+        none.code() == Some(0)
+            && none.output.contains("hive daemon uninstall ends that") != cfg!(windows),
+        "a stop that finds none says that the entry may start one, but on Windows, where none comes: {none:?}"
     );
     logon(&entry);
     assert!(
@@ -336,139 +336,87 @@ fn comes_again(failure: Failure, looks: u32) -> Option<u32> {
 }
 
 /// A daemon that was killed, and one that ended since its home was held and not served, comes again
-/// with no logon and no command: systemd and launchd start it, seconds after its end.
-#[cfg(not(windows))]
+/// with no logon and no command: systemd, launchd and the starter of the task of Windows start it,
+/// seconds after its end.
 #[test]
-fn the_system_starts_a_daemon_again_that_failed() {
+fn a_daemon_that_failed_comes_again() {
     if !allowed() {
         return;
     }
     for failure in [Failure::Killed, Failure::Held] {
         assert!(
             comes_again(failure, 600).is_some(),
-            "{failure:?}: the system starts a daemon within a minute"
+            "{failure:?}: another daemon comes within a minute"
         );
     }
 }
 
-/// How often a test of Windows looks: for two and a half minutes, where a task waits a minute before
-/// it starts again.
-#[cfg(windows)]
-const LOOKS: u32 = 1500;
-
-/// What starts a task as its registration ends, as the logon does not in a test.
-#[cfg(windows)]
-const REGISTERED: &str = "<RegistrationTrigger><Enabled>true</Enabled></RegistrationTrigger>";
-
-/// The same, and each minute from then on.
-#[cfg(windows)]
-const EACH_MINUTE: &str = "<RegistrationTrigger><Repetition><Interval>PT1M</Interval></Repetition><Enabled>true</Enabled></RegistrationTrigger>";
-
-/// Registers a task with the settings of an entry whose program notes that it started and ends with
-/// `code`, and says when it started within [`LOOKS`] and what the Task Scheduler gives as its last
-/// result. `trigger` starts it, and where there is none, `schtasks /Run`.
-#[cfg(windows)]
-fn starts_of(code: i32, trigger: Option<&str>) -> String {
-    use hive::daemon::install::windows::{task_xml, user};
-
-    let home = Installed::new("ends-with");
-    let entry = home.entry();
-    let user = user().expect("Windows names the user");
-    let mut xml = task_xml(&entry, &user.sid);
-    let words = format!("/d /c echo x&gt;&gt;starts&amp; exit {code}");
-    for (element, holds) in [
-        ("Triggers", trigger.unwrap_or_default()),
-        ("Command", "cmd.exe"),
-        ("Arguments", &words),
-    ] {
-        let (open, close) = (format!("<{element}>"), format!("</{element}>"));
-        let (before, rest) = xml.split_once(&open).expect("the element begins");
-        let (_, after) = rest.split_once(&close).expect("the element ends");
-        xml = format!("{before}{open}{holds}{close}{after}");
-    }
-    let file = home.folder().join("task.xml");
-    let bytes: Vec<u8> = std::iter::once(0xfeff)
-        .chain(xml.encode_utf16())
-        .flat_map(u16::to_le_bytes)
-        .collect();
-    std::fs::write(&file, bytes).expect("the file of the task is written");
-    let tool = |words: &[&str]| {
-        let ran = Command::new("schtasks").args(words).output();
-        let ran = ran.expect("schtasks runs");
-        let (output, errors) = (&ran.stdout, &ran.stderr);
-        assert!(
-            ran.status.success(),
-            "schtasks {words:?}: {}",
-            String::from_utf8_lossy(errors)
-        );
-        String::from_utf8_lossy(output).into_owned()
-    };
-    let (name, file) = (entry.name(), file.to_string_lossy());
-    tool(&["/Create", "/XML", &file, "/TN", &name, "/F"]);
-    if trigger.is_none() {
-        logon(&entry);
-    }
-    let mut at = Vec::new();
-    for look in 0..LOOKS {
-        let notes = std::fs::read_to_string(home.folder().join("starts")).unwrap_or_default();
-        while at.len() < notes.lines().count() {
-            at.push(look / 10);
-        }
-        pause(LOOK);
-    }
-    let said = tool(&["/Query", "/TN", &name, "/V", "/FO", "LIST"]);
-    let last: Vec<&str> = said
-        .lines()
-        .filter(|line| line.starts_with("Last Result") || line.starts_with("Status"))
-        .collect();
-    format!("{} starts, after about {at:?} s; {last:?}", at.len())
-}
-
-/// Writes what the Task Scheduler does after the end of a program: for the daemon of an entry, killed
-/// or ended since its home was held, and for a program that ends with a code, which a trigger or the
-/// tool of the system started. The cases run side by side, and none of them fails the test.
+/// A daemon that was stopped on purpose stays away for longer than two minutes, twice the longest pause
+/// between two tries, whether it served as the stop came or had failed and was about to be tried again.
+/// The next logon starts it. The two run side by side.
 #[cfg(windows)]
 #[test]
-fn what_the_task_scheduler_starts_again_is_measured() {
+fn a_daemon_that_was_stopped_stays_away_until_the_next_logon() {
     if !allowed() {
         return;
     }
-    let mut cases = Vec::new();
-    for failure in [Failure::Killed, Failure::Held] {
-        let case = thread::spawn(move || match comes_again(failure, LOOKS) {
-            Some(look) => format!("another daemon after about {} s", look / 10),
-            None => "no other daemon".to_owned(),
-        });
-        cases.push((format!("the daemon of an entry, {failure:?}"), case));
-    }
-    // A clean end, an end with 1, the general error of Windows, and a program that read what it may
-    // not, as in a crash.
-    for code in [
-        0,
-        1,
-        0x8000_4005_u32.cast_signed(),
-        0xc000_0005_u32.cast_signed(),
-    ] {
-        for (starter, trigger) in [("the tool", None), ("a trigger", Some(REGISTERED))] {
-            let case = thread::spawn(move || starts_of(code, trigger));
-            cases.push((
-                format!("{starter}, a program that ends with {code:#x}"),
-                case,
-            ));
+    let cases = [false, true].map(|failed| thread::spawn(move || stays_away(failed)));
+    for case in cases {
+        if let Err(why) = case.join() {
+            std::panic::resume_unwind(why);
         }
     }
-    let case = thread::spawn(move || starts_of(1, Some(EACH_MINUTE)));
-    cases.push((
-        "a trigger each minute, a program that ends with 0x1".to_owned(),
-        case,
-    ));
-    for (case, runs) in cases {
-        let found = runs.join().unwrap_or_else(|why| {
-            let plain = why.downcast_ref::<&str>().copied();
-            let why = why.downcast_ref::<String>().map(String::as_str);
-            format!("not measured: {}", why.or(plain).unwrap_or("no word"))
-        });
-        // The handle itself, since what a test that passes prints by a macro is not shown.
-        let _ = writeln!(std::io::stderr(), "MEASURED-TASK {case}: {found}");
+}
+
+/// Stops the daemon of the entry of a new home, or where `failed` says so the tries after it was killed,
+/// and holds that the home has none for 130 s, and one after a logon.
+#[cfg(windows)]
+fn stays_away(failed: bool) {
+    const LOOKS: u32 = 1300;
+
+    let home = Installed::new("stays-away");
+    let done = run(home.folder(), &["daemon", "install"]);
+    assert_eq!(done.code(), Some(0), "{done:?}");
+    if failed {
+        let kept = read_kept(home.folder()).expect("daemon.json reads");
+        end_process(kept.expect("the entry has a daemon").process);
+        let log = home.folder().join("logs").join("daemon.log");
+        assert!(
+            until(|| std::fs::read_to_string(&log)
+                .is_ok_and(|log| log.contains("Another is started in"))),
+            "the starter waits to start another"
+        );
     }
+    let stopped = run(home.folder(), &["daemon", "stop"]);
+    assert_eq!(stopped.code(), Some(0), "{stopped:?}");
+    let kept = || read_kept(home.folder()).expect("daemon.json reads");
+    let last = kept();
+    for look in 0..LOOKS {
+        assert!(
+            !held(home.folder()) && kept() == last,
+            "a daemon came {} s after the stop, failed before it: {failed}",
+            look / 10
+        );
+        pause(LOOK);
+    }
+    logon(&home.entry());
+    assert!(
+        until(|| run(home.folder(), &["daemon", "status"]).code() == Some(0)),
+        "the next logon starts the daemon"
+    );
+    // The daemon needs nothing of the process of its task, not in the job of the task either.
+    let daemon = kept().expect("the daemon of the logon").process;
+    let asked = Command::new("powershell")
+        .args(["-NoProfile", "-Command"])
+        .arg(format!(
+            "(Get-CimInstance Win32_Process -Filter 'ProcessId={daemon}').ParentProcessId"
+        ))
+        .output()
+        .expect("powershell runs");
+    let starter = String::from_utf8_lossy(&asked.stdout).trim().parse();
+    end_process(starter.expect("the process that started the daemon"));
+    pause(Duration::from_secs(2));
+    let status = run(home.folder(), &["daemon", "status"]);
+    assert_eq!(status.code(), Some(0), "the daemon runs on: {status:?}");
+    assert_eq!(kept().map(|kept| kept.process), Some(daemon));
 }

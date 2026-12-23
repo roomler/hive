@@ -50,6 +50,14 @@ impl Spawned {
     pub fn ended(&mut self) -> io::Result<Option<Option<i32>>> {
         self.watched.ended()
     }
+
+    /// The handle of its process, for a wait on several.
+    #[cfg(windows)]
+    pub(super) fn handle(&self) -> std::os::windows::io::BorrowedHandle<'_> {
+        use std::os::windows::io::AsHandle as _;
+
+        self.watched.0.as_handle()
+    }
 }
 
 /// The program that runs now, which `start` and `install` start again.

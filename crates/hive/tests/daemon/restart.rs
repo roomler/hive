@@ -18,6 +18,8 @@ use hive::cli::client::read_answer;
 use hive::daemon::home::read_api_file;
 use hive::daemon::kept::read_kept;
 use hive::daemon::lock::HomeLock;
+#[cfg(windows)]
+use hive::daemon::sources::pause;
 use hive::daemon::spool::{BOUND, Kept, keep, waiting};
 use hive::daemon::stamp::{SEED_BYTES, STAMP, Stamp};
 use hive_api::contract::door::API_FILE;
@@ -496,4 +498,271 @@ fn a_second_daemon_of_one_home_ends_at_once_and_names_the_first() {
     );
     let status = run(&home.folder, &["daemon", "status"]);
     assert_eq!(status.code(), Some(0), "the first still runs: {status:?}");
+}
+
+/// The process of the task of Windows (`hive daemon --again`), which a test starts with no task. Its
+/// drop ends it, where the test failed before it ended by itself.
+#[cfg(windows)]
+struct Starter(std::process::Child);
+
+#[cfg(windows)]
+impl Starter {
+    /// The starter of the home.
+    fn new(home: &Path) -> Self {
+        Self::of(super::commands::hive(), home)
+    }
+
+    /// The starter of the home that runs `program`.
+    fn of(program: &Path, home: &Path) -> Self {
+        let child = std::process::Command::new(program)
+            .args(["daemon", "--again", "--home"])
+            .arg(home)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        Self(child.expect("the starter starts"))
+    }
+
+    /// The code with which it ended, `None` while it runs.
+    fn ended(&mut self) -> Option<i32> {
+        let ended = self.0.try_wait().expect("the system says whether it runs");
+        ended.map(|status| status.code().expect("a code"))
+    }
+
+    /// Whether it ends with this code.
+    fn ends_with(&mut self, code: i32) -> bool {
+        until(|| self.ended().is_some()) && self.ended() == Some(code)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Starter {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The process of the daemon of a home that answers.
+#[cfg(windows)]
+fn serving(home: &Path) -> Option<u32> {
+    super::commands::answering(home)?;
+    read_kept(home).ok().flatten().map(|kept| kept.process)
+}
+
+/// The starter of the task of Windows starts a daemon that was killed again, and one that was stopped
+/// not: it ends with the stop, before the command does.
+#[cfg(windows)]
+#[test]
+fn a_killed_daemon_of_a_starter_comes_again_and_a_stopped_one_does_not() {
+    let home = Started::new("starter");
+    let mut starter = Starter::new(&home.folder);
+    assert!(until(|| serving(&home.folder).is_some()), "it serves");
+    let first = serving(&home.folder).expect("a daemon");
+    super::commands::end_process(first);
+    assert!(
+        until(|| serving(&home.folder).is_some_and(|process| process != first)),
+        "another daemon serves"
+    );
+    let log = std::fs::read_to_string(home.folder.join("logs").join("daemon.log"));
+    let log = log.expect("the log of the home");
+    let said = format!("the process {first}, ended with the code");
+    assert!(log.contains(&said), "{said}: {log}");
+    // The second ran for less than a minute, so its failure is one of a row.
+    let second = serving(&home.folder).expect("the daemon that came");
+    super::commands::end_process(second);
+    assert!(
+        until(|| serving(&home.folder).is_some_and(|process| process != second)),
+        "a third daemon serves"
+    );
+    let log = std::fs::read_to_string(home.folder.join("logs").join("daemon.log"));
+    let log = log.expect("the log of the home");
+    assert!(log.contains("Another is started in 10 s"), "{log}");
+    let stopped = run(&home.folder, &["daemon", "stop"]);
+    assert_eq!(stopped.code(), Some(0), "{stopped:?}");
+    assert_eq!(starter.ended(), Some(0), "the stop waited for the starter");
+    assert!(!super::commands::held(&home.folder), "no daemon runs");
+}
+
+/// A stop that comes while no daemon runs and the starter waits to start the next one ends the starter.
+/// Until then the status says that one is tried again.
+#[cfg(windows)]
+#[test]
+fn a_stop_between_two_tries_of_a_starter_ends_them() {
+    let home = Started::new("between");
+    let lock = HomeLock::take(&home.folder).expect("the lock of the home");
+    let mut starter = Starter::new(&home.folder);
+    let log = home.folder.join("logs").join("daemon.log");
+    let tries = |count: usize| {
+        until(|| {
+            std::fs::read_to_string(&log)
+                .is_ok_and(|log| log.matches("Another is started in").count() == count)
+        })
+    };
+    assert!(tries(2), "it tries again after a failure");
+    assert_eq!(starter.ended(), None);
+    drop(lock);
+    let status = run(&home.folder, &["daemon", "status"]);
+    assert!(
+        status.code() == Some(3) && status.errors.contains("One is started within a minute"),
+        "{status:?}"
+    );
+    let stopped = run(&home.folder, &["daemon", "stop"]);
+    assert_eq!(stopped.code(), Some(0), "{stopped:?}");
+    assert_eq!(starter.ended(), Some(0), "the stop waited for the starter");
+    let status = run(&home.folder, &["daemon", "status"]);
+    assert!(
+        status.code() == Some(3) && !status.errors.contains("One is started"),
+        "{status:?}"
+    );
+}
+
+/// As a stop is done, the processes of the starter and of its daemon have ended, not their work alone, so
+/// neither holds the file of the program, which a setup writes anew then: a copy of the program that
+/// both ran is removed.
+#[cfg(windows)]
+#[test]
+fn a_stop_leaves_the_program_of_a_starter_and_its_daemon_free() {
+    let home = Started::new("program");
+    let place = hive_testkit::runner::home::Home::new("program-copy").expect("a folder");
+    let copy = place.folder().join("hive.exe");
+    std::fs::copy(super::commands::hive(), &copy).expect("the program is copied");
+    let mut starter = Starter::of(&copy, &home.folder);
+    assert!(until(|| serving(&home.folder).is_some()), "it serves");
+    let daemon = serving(&home.folder).expect("a daemon");
+    assert!(
+        std::fs::remove_file(&copy).is_err(),
+        "Windows holds the file of a program that runs"
+    );
+    let stopped = run(&home.folder, &["daemon", "stop"]);
+    let left = hive::daemon::sources::process(daemon);
+    assert_eq!(starter.ended(), Some(0), "the starter has ended");
+    assert!(left.is_none(), "the daemon has ended: {left:?}");
+    assert_eq!(stopped.code(), Some(0), "{stopped:?}");
+    // Windows itself, or what looks at new programs, may keep the file for an instant after both.
+    assert!(until(|| std::fs::remove_file(&copy).is_ok()), "it is free");
+}
+
+/// A daemon needs nothing of its starter: where that is ended, the daemon serves on, and stops as any
+/// other. A second starter of a home ends with 0 at once and leaves the first one there.
+#[cfg(windows)]
+#[test]
+fn a_daemon_serves_on_without_its_starter_and_a_home_has_one() {
+    let home = Started::new("alone");
+    let mut starter = Starter::new(&home.folder);
+    assert!(until(|| serving(&home.folder).is_some()), "it serves");
+    let first = serving(&home.folder);
+    assert!(Starter::new(&home.folder).ends_with(0), "a second one");
+    assert_eq!(starter.ended(), None, "the first one stays");
+    drop(starter);
+    pause(Duration::from_secs(1));
+    assert_eq!(serving(&home.folder), first, "the daemon serves on");
+    let stopped = run(&home.folder, &["daemon", "stop"]);
+    assert_eq!(stopped.code(), Some(0), "{stopped:?}");
+}
+
+/// A stop that nothing follows, since a process that is no daemon holds the home, ends the starter all the
+/// same: whoever ends that process then gets no daemon for it. Beside a held home the status speaks of
+/// no try.
+#[cfg(windows)]
+#[test]
+fn a_stop_that_fails_ends_the_tries_of_a_starter_too() {
+    let home = Started::new("fails");
+    let lock = HomeLock::take(&home.folder).expect("the lock of the home");
+    let mut starter = Starter::new(&home.folder);
+    let log = home.folder.join("logs").join("daemon.log");
+    assert!(
+        until(
+            || std::fs::read_to_string(&log).is_ok_and(|log| log.contains("Another is started in"))
+        ),
+        "it tries again after a failure"
+    );
+    let status = run(&home.folder, &["daemon", "status"]);
+    assert!(
+        status.code() == Some(3) && status.errors.contains("a process holds the home"),
+        "{status:?}"
+    );
+    let stopped = run(&home.folder, &["daemon", "stop"]);
+    assert!(
+        stopped.code() == Some(1) && stopped.errors.contains("No other one is started"),
+        "{stopped:?}"
+    );
+    assert_eq!(starter.ended(), Some(0), "the starter has ended");
+    drop(lock);
+}
+
+/// A starter that was told while its daemon runs, as by a stop which that daemon does not follow, leaves
+/// it alone, and starts no other once that one is killed.
+#[cfg(windows)]
+#[test]
+fn a_starter_that_was_told_starts_none_after_its_daemon_is_killed() {
+    let home = Started::new("told");
+    let mut starter = Starter::new(&home.folder);
+    assert!(until(|| serving(&home.folder).is_some()), "a daemon serves");
+    let daemon = serving(&home.folder).expect("a daemon");
+    let found = hive::daemon::again::Starter::of(&home.folder);
+    assert!(
+        found.expect("the name of the home").runs().is_some(),
+        "it is told"
+    );
+    assert_eq!(serving(&home.folder), Some(daemon), "it serves on");
+    assert_eq!(starter.ended(), None, "and its starter waits for its end");
+    super::commands::end_process(daemon);
+    assert!(starter.ends_with(0), "no other is started");
+    let log = std::fs::read_to_string(home.folder.join("logs").join("daemon.log"));
+    let log = log.expect("the log of the home");
+    assert!(!log.contains("Another is started"), "{log}");
+}
+
+/// A starter whose home goes between two tries ends with 1, and neither it nor its last line makes the
+/// home anew. Where its program does not start, it tries again, and where that is gone it ends too.
+#[cfg(windows)]
+#[test]
+fn a_starter_ends_where_its_home_or_its_program_is_gone() {
+    let place = Started::new("gone");
+    let (home, away) = (place.folder.join("home"), place.folder.join("away"));
+    std::fs::create_dir(&home).expect("the home is made");
+    let says = |home: &Path, words: &str| {
+        let log = home.join("logs").join("daemon.log");
+        until(|| std::fs::read_to_string(&log).is_ok_and(|log| log.contains(words)))
+    };
+    let lock = HomeLock::take(&home).expect("the lock of the home");
+    let mut starter = Starter::new(&home);
+    assert!(says(&home, "Another is started in 5 s"));
+    drop(lock);
+    std::fs::rename(&home, &away).expect("the home goes");
+    assert!(starter.ends_with(1), "the home is gone");
+    assert!(!home.exists(), "and is not made anew");
+
+    std::fs::rename(&away, &home).expect("the home is back");
+    std::fs::remove_dir_all(home.join("logs")).expect("its log goes");
+    let program = place.folder.join("hive.exe");
+    std::fs::copy(super::commands::hive(), &program).expect("the program is copied");
+    let lock = HomeLock::take(&home).expect("the lock of the home");
+    let mut starter = Starter::of(&program, &home);
+    assert!(says(&home, "Another is started in 5 s"));
+    std::fs::rename(&program, place.folder.join("moved.exe")).expect("the program moves");
+    std::fs::write(&program, b"no program").expect("a file in its place");
+    assert!(says(&home, "the daemon did not start"), "one that fails");
+    assert_eq!(starter.ended(), None, "is tried again");
+    std::fs::remove_file(&program).expect("the file goes");
+    assert!(starter.ends_with(1), "the program is gone");
+    assert!(says(&home, "is not there: none is started any more"));
+    drop(lock);
+}
+
+/// Beside a daemon that was started by hand the starter ends with 0 and leaves it alone.
+#[cfg(windows)]
+#[test]
+fn a_starter_ends_beside_a_home_that_is_served() {
+    let home = Started::new("by-hand");
+    let started = run(&home.folder, &["daemon", "start"]);
+    assert_eq!(started.code(), Some(0), "{started:?}");
+    let first = serving(&home.folder).expect("a daemon");
+    assert!(
+        Starter::new(&home.folder).ends_with(0),
+        "the home is served"
+    );
+    assert_eq!(serving(&home.folder), Some(first), "by the same daemon");
 }

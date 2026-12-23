@@ -56,6 +56,8 @@
 //! - [`command`]: `hive daemon` and its commands: start, stop, restart, status, install and
 //!   uninstall.
 //! - [`background`]: the start of a daemon that outlives the command that started it.
+//! - `again`: on Windows, the process of the entry of [`install`], which starts the daemon again after a
+//!   failure.
 //! - [`install`]: the start at logon on the three systems.
 //! - [`parts`]: the one list of the parts that run in the daemon and of the crates that serve
 //!   resources of the API.
@@ -76,6 +78,8 @@
 //! stops it on every system. `hive daemon start` starts it in the background and `stop` stops it
 //! from another command line. `install` starts it at logon.
 
+#[cfg(windows)]
+pub mod again;
 pub mod ahead;
 pub mod assets;
 pub mod background;
