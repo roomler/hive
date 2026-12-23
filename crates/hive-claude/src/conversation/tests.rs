@@ -583,6 +583,91 @@ fn the_records_of_the_harness_are_passed_over_each_with_its_reason() {
     }
 }
 
+/// The first rule: what was said stands in the chain of the conversation, so a record of a type that
+/// no recording holds is the harness's own where it stands outside of it.
+#[test]
+fn a_new_record_outside_the_chain_of_the_conversation_is_the_harness_s_own() {
+    let record =
+        json!({"type": "a-new-record", "sessionId": "s-1", "timestamp": AT, "state": "words"});
+    for whose in [Whose::Session, Whose::Worker] {
+        assert_eq!(read_value(&record, whose), Line::Passed);
+    }
+    // Whatever is of the chain, or may hold what was said, is told, a null among it.
+    for field in ["uuid", "parentUuid", "message", "content", "attachment"] {
+        assert!(CHAIN.contains(&field));
+        for value in [json!("a"), Value::Null] {
+            assert_eq!(
+                read_value(&with(record.clone(), field, value), Whose::Session),
+                unknown("a-new-record"),
+                "{field}"
+            );
+        }
+    }
+    assert_eq!(CHAIN.len(), 5);
+    // No line of these types is one of the harness's own by the rule, whatever it lacks.
+    for kind in ["user", "assistant", "system", "attachment"] {
+        assert_eq!(
+            read_value(&json!({"type": kind, "sessionId": "s-1"}), Whose::Session),
+            unknown(kind)
+        );
+    }
+}
+
+/// The recordings are the ground of the first rule: every line of them that says something has an id
+/// and names the line before it, and no record of the harness's own does either.
+#[test]
+fn the_chain_of_the_recordings_holds_every_line_that_was_said_and_no_other_record() {
+    let mut told = [0, 0];
+    for line in RECORDINGS.values().flat_map(|transcript| lines(transcript)) {
+        let value: Value = serde_json::from_slice(line).unwrap();
+        let kind = value["type"].as_str().unwrap();
+        let own = PASSED.iter().any(|(passed, _)| *passed == kind);
+        for field in ["uuid", "parentUuid"] {
+            assert_eq!(value.get(field).is_none(), own, "{kind}: {field}");
+        }
+        told[usize::from(own)] += 1;
+    }
+    assert!(told.iter().all(|count| *count > 100), "{told:?}");
+}
+
+/// The second rule: what the harness lays into the context by itself is its own, and what somebody may
+/// have given is said.
+#[test]
+fn a_new_attachment_is_the_harness_s_own_unless_its_name_says_that_somebody_gave_it() {
+    for kind in ["a_new_reminder", "another.new-listing", "Task_State"] {
+        assert_eq!(
+            read_value(&attachment_line(kind), Whose::Session),
+            Line::Passed,
+            "{kind}"
+        );
+    }
+    for word in GIVEN {
+        for kind in [
+            (*word).to_owned(),
+            format!("a_new_{word}s"),
+            word.to_ascii_uppercase(),
+        ] {
+            assert_eq!(
+                read_value(&attachment_line(&kind), Whose::Session),
+                unknown(&format!("attachment:{kind}")),
+            );
+        }
+    }
+    // What a person gives by the names that the harness has for it.
+    for kind in [
+        "queued_command",
+        "directory",
+        "selected_lines",
+        "pasted_text",
+        "agent_mention",
+    ] {
+        assert_eq!(
+            read_value(&attachment_line(kind), Whose::Session),
+            unknown(&format!("attachment:{kind}")),
+        );
+    }
+}
+
 /// The record names the account and its organisation, so it gives nothing in any form, not even a
 /// line that is not known.
 #[test]
@@ -617,12 +702,16 @@ fn a_form_that_is_not_known_is_said_to_be_so_with_its_type() {
     };
     let source = |source: Value| user_line(&json!([{"type": "image", "source": source}]));
     for (line, shape) in [
-        (json!({"type": "a-new-record"}), "a-new-record"),
-        (json!({"type": "User"}), "User"),
+        (
+            json!({"type": "a-new-record", "uuid": "u-1"}),
+            "a-new-record",
+        ),
+        (json!({"type": "User", "message": {}}), "User"),
         (json!({"type": ""}), ""),
+        (json!({"type": "two words"}), "two words"),
         (system_line("a_new_boundary"), "system:a_new_boundary"),
         (json!({"type": "system"}), "system"),
-        (attachment_line("a_new_kind"), "attachment:a_new_kind"),
+        (attachment_line("a_new_file"), "attachment:a_new_file"),
         (json!({"type": "attachment"}), "attachment"),
         (json!({"type": "user"}), "user"),
         (
@@ -743,11 +832,13 @@ fn a_form_that_is_not_known_is_said_to_be_so_with_its_type() {
 #[test]
 fn the_kind_of_a_line_that_is_not_known_is_given_where_it_is_a_plain_name() {
     let longest = "k".repeat(64);
-    for kind in ["hook_success", "a-new.kind2", longest.as_str()] {
+    for kind in ["hook_success", "a-new.file2"] {
         assert_eq!(
             read_value(&attachment_line(kind), Whose::Session),
             unknown(&format!("attachment:{kind}"))
         );
+    }
+    for kind in ["hook_success", "a-new.kind2", longest.as_str()] {
         assert_eq!(
             read_value(&system_line(kind), Whose::Session),
             unknown(&format!("system:{kind}"))
