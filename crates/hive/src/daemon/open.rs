@@ -35,7 +35,7 @@
 //!
 //! An end of a turn closes what stands in the turn at its time, by the closings that an adapter
 //! writes beside it, so the projection keeps of a turn that ended its id and its ends while its
-//! session stands, and of a session that ended the time of its end alone:
+//! session stands, and of a session that ended its end alone:
 //!
 //! - At an end of a turn (`turn.ended`) it drops the calls of that turn, their ends, its requests
 //!   and its decisions at or before the time of the end, and keeps the end. An event of the turn
@@ -47,12 +47,12 @@
 //!   its agent going at the end of a turn gives the turn a second end, which closes what came
 //!   between the two.
 //! - At an end of a session (`session.ended`) it drops what the session holds at or before the
-//!   time of the end, the ends of its turns among it, and keeps that time alone, so that an event
+//!   time of the end, the ends of its turns among it, and keeps that end alone, so that an event
 //!   of the session at or before it, which comes later, is not taken. A session that is taken up
 //!   again after its end goes on with what comes after that time, and its next end drops that.
 //!
 //! So what it holds grows with what stands open, with the ends of the turns of each session that
-//! stands, and with one time for each ended session, and not with the calls of the log.
+//! stands, and with one end for each ended session, and not with the calls of the log.
 //!
 //! It parts that by group ([`Parted`]): as a group folds, it forgets every session of the group,
 //! what stands open in it, the ends of its turns and the time of its end, so that it keeps nothing
@@ -70,8 +70,11 @@
 //! earlier one, as the projection finds it by its id ([`Parted::takes_again`]). An end of a turn or
 //! of a session dropped what was at or before its time: where it comes again at that time or later,
 //! it drops no less, and is taken in place too. Where it comes again earlier, what it dropped in
-//! between stands again, which the projection no longer holds, so it forgets the group and takes
-//! its events again from the log ([`Parted::step_back`]).
+//! between stands again. The projection keeps the time of the latest event that the ends of a
+//! session dropped, and that of the latest end but one, so it takes the end of a session in place
+//! where neither is after it. Otherwise, and for the end of a turn, it no longer holds what stands
+//! again, so it forgets the group and takes its events again from the log
+//! ([`Parted::step_back`]).
 //!
 //! One input is left open by this: an input of a session that Hive takes after the end of that
 //! session, though its hook ran before that end, finds no end of its turn, and an adapter leaves
@@ -80,6 +83,7 @@
 //! comes so, and a hook whose file of the spool the system did not let the daemon read until the
 //! passes marked it, which an end passes over (`listen.rs`, `Drain::missed`).
 
+use core::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use hive_adapter::{EndedTurn, OpenCall, OpenRequest, Standing};
@@ -98,8 +102,26 @@ type Point = (Timestamp, EventId);
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Outstanding {
     sessions: BTreeMap<SessionId, Held>,
-    /// The time of the latest end of each session that ended (the module doc, What it forgets).
-    ended: BTreeMap<SessionId, Timestamp>,
+    /// The latest end of each session that ended (the module doc, What it forgets).
+    ended: BTreeMap<SessionId, Ended>,
+}
+
+/// What it keeps of the ends of a session. Two are equal where the latest end is at one time: the
+/// rest says when an end that comes again is taken in place, and no answer reads it.
+#[derive(Clone, Eq, Debug)]
+struct Ended {
+    /// The latest end.
+    latest: Point,
+    /// A time that no other end of the session is after, or `None` where none other came.
+    others: Option<Timestamp>,
+    /// A time that no event which the ends dropped is after, or `None` where they dropped none.
+    dropped: Option<Timestamp>,
+}
+
+impl PartialEq for Ended {
+    fn eq(&self, other: &Self) -> bool {
+        self.latest.0 == other.latest.0
+    }
 }
 
 /// What the log holds of the calls and the requests of one session, each with its turn, and of
@@ -179,9 +201,17 @@ impl Held {
         self.drop_named(|(_, id), _| *id == event);
     }
 
-    /// Drops what it holds at or before `at`, the time of an end of its session.
-    fn end_session(&mut self, at: Timestamp) {
-        let after = |point: &Point| point.0 > at;
+    /// Drops what it holds at or before `at`, the time of an end of its session, and gives the
+    /// latest time of what it dropped.
+    fn end_session(&mut self, at: Timestamp) -> Option<Timestamp> {
+        let dropped = Cell::new(None);
+        let after = |point: &Point| {
+            let after = point.0 > at;
+            if !after {
+                dropped.set(dropped.get().max(Some(point.0)));
+            }
+            after
+        };
         self.calls.retain(|point, _| after(point));
         self.requests.retain(|point, _| after(point));
         self.drop_named(|point, _| !after(point));
@@ -189,6 +219,7 @@ impl Held {
             ends.retain(|point, _| after(point));
         }
         self.ends.retain(|_, ends| !ends.is_empty());
+        dropped.get()
     }
 }
 
@@ -205,8 +236,15 @@ impl Outstanding {
         };
         match &event.data {
             Data::SessionEnded(_) => {
-                if self.ended.get(&session).is_some_and(|end| event.at < *end) {
-                    return false;
+                // Another end than the latest dropped nothing that the latest does not drop.
+                let ended = self.ended.get_mut(&session);
+                if let Some(ended) = ended.filter(|ended| ended.latest.1 == event.id) {
+                    let until = ended.others.max(ended.dropped);
+                    if event.at < ended.latest.0 && until.is_some_and(|until| event.at < until) {
+                        return false;
+                    }
+                    ended.latest.0 = event.at;
+                    self.end_at(session, event.at);
                 }
             }
             Data::TurnEnded(_) => {
@@ -230,6 +268,20 @@ impl Outstanding {
             self.sessions.remove(&session);
         }
         true
+    }
+
+    /// Drops what an end of a session at a time drops, and notes it beside the ends.
+    fn end_at(&mut self, session: SessionId, at: Timestamp) {
+        let Some(held) = self.sessions.get_mut(&session) else {
+            return;
+        };
+        let dropped = held.end_session(at);
+        if held.is_empty() {
+            self.sessions.remove(&session);
+        }
+        if let Some(ended) = self.ended.get_mut(&session) {
+            ended.dropped = ended.dropped.max(dropped);
+        }
     }
 
     /// The calls and the requests that stand open in a session (the module doc); nothing for a
@@ -311,7 +363,7 @@ impl Outstanding {
     /// The time of the latest end of `session`, where the log holds one (the module doc, What it
     /// forgets).
     pub fn ended(&self, session: SessionId) -> Option<Timestamp> {
-        self.ended.get(&session).copied()
+        self.ended.get(&session).map(|ended| ended.latest.0)
     }
 
     /// Whether the projection keeps nothing of the turn `turn` of `session` but its ends, and with
@@ -393,18 +445,24 @@ impl Projection for Outstanding {
         let Some(session) = event.session else {
             return;
         };
-        // An event at or before the latest end of its session is of what that end forgot.
-        if self.ended.get(&session).is_some_and(|end| event.at <= *end) {
+        if let Data::SessionEnded(_) = &event.data {
+            let point = (event.at, event.id);
+            let ended = self.ended.entry(session).or_insert(Ended {
+                latest: point,
+                others: None,
+                dropped: None,
+            });
+            if ended.latest.1 != event.id {
+                let earlier = ended.latest.min(point).0;
+                ended.others = ended.others.max(Some(earlier));
+                ended.latest = ended.latest.max(point);
+            }
+            self.end_at(session, event.at);
             return;
         }
-        if let Data::SessionEnded(_) = &event.data {
-            self.ended.insert(session, event.at);
-            if let Some(held) = self.sessions.get_mut(&session) {
-                held.end_session(event.at);
-                if held.is_empty() {
-                    self.sessions.remove(&session);
-                }
-            }
+        // An event at or before the latest end of its session is of what that end forgot.
+        if let Some(ended) = (self.ended.get_mut(&session)).filter(|end| event.at <= end.latest.0) {
+            ended.dropped = ended.dropped.max(Some(event.at));
             return;
         }
         // Each of the other kinds sits in a turn, so its event names its agent and its turn.
@@ -1248,6 +1306,61 @@ mod tests {
         assert_eq!(calls(&kept, session(3)), ["toolu_02"]);
         assert_eq!(requests(&kept, session(3)), ["Bash"]);
         assert_eq!(kept.turn_ends(session(3), turn(3)).len(), 1);
+    }
+
+    /// An end of a session comes again at another time, beside another end of the session or alone:
+    /// it is taken in place at any later time, and at an earlier one unless the other end or an
+    /// event that an end dropped is after it, whether that event came before the end or after it.
+    /// What stands open is then what the same log gives with the end at that time.
+    #[test]
+    fn an_end_of_a_session_that_comes_again_is_taken_in_place_where_nothing_stands_again() {
+        let same = Before::new(BTreeSet::new(), None);
+        let cases = [
+            (None, vec![(12, true), (6, true), (3, true), (2, false)]),
+            (Some(5), vec![(12, true), (6, true), (5, true), (4, false)]),
+            (Some(8), vec![(12, true), (9, true), (8, true), (7, false)]),
+            (Some(20), vec![(25, true), (12, true), (3, true), (1, true)]),
+        ];
+        for (other, moves) in cases {
+            for late in [None, Some(4)] {
+                for (second, in_place) in &moves {
+                    let log = |end: u64| {
+                        let mut log = Log::default();
+                        log.call(1, first(), "Bash", Some("toolu_01"));
+                        log.request(3, first(), "Bash");
+                        log.session_end(10, first());
+                        // The same event at another time.
+                        let from = [10, end].map(|second| time(second).to_string());
+                        log.texts[2] = log.texts[2].replace(&from[0], &from[1]);
+                        if let Some(other) = other {
+                            log.session_end(other, first());
+                        }
+                        if let Some(late) = late {
+                            log.call(late, first(), "Edit", Some("toolu_02"));
+                        }
+                        log.call(30, first(), "Read", Some("toolu_03"));
+                        log.texts
+                    };
+                    let mut open = Outstanding::default();
+                    taken_again(&mut open, log(10));
+                    let mut store = store();
+                    store
+                        .append(vec![log(*second).swap_remove(2)])
+                        .expect("the store takes the event");
+                    let page = (store.reader())
+                        .read(&Scope::All, None, NonZeroUsize::MAX)
+                        .expect("the store reads");
+                    let end = page.entries[0].event().expect("the end of the session");
+                    let last = other.is_some_and(|other| other > 10);
+                    let in_place = *in_place && (last || late.is_none_or(|late| late <= *second));
+                    let when = format!("{second} beside {other:?}, late {late:?}");
+                    assert_eq!(open.takes_again(end, &same), in_place, "{when}");
+                    if in_place {
+                        assert_eq!(open, open_of(&log(*second)), "{when}");
+                    }
+                }
+            }
+        }
     }
 
     /// Gives the projection the events of `texts` that it reads, one after another, as the net of
