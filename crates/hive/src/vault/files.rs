@@ -23,7 +23,9 @@
 //!   home's readers (`daemon/home.rs`, The readers), which refuses a file whose rights let another
 //!   user change it. Every file that the vault writes names its owner and SYSTEM alone. A file
 //!   refused so is `PermissionDenied`, with words that name the file and how to make it its
-//!   owner's alone, which keep the user's own access, and nothing of what it holds.
+//!   owner's alone, which keep the user's own access, and nothing of what it holds. The command
+//!   in them holds the path so that the shell runs nothing in it (`setup/shell.rs`), and where no
+//!   line can hold it the words name no command.
 
 use std::fs;
 use std::io::{self, Write as _};
@@ -32,7 +34,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use hive_vault::folder::Files;
 
+use crate::cli::out::text::printable;
 use crate::daemon::home::{create_own, make_own_folder};
+use crate::setup::shell::quoted;
 
 /// The most bytes of one file of the vault that a read takes: far over the book and the prints of
 /// thousands of handles.
@@ -134,6 +138,30 @@ fn synced(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The path in the words of a refusal, with no sign that moves the text of a terminal.
+fn shown(path: &Path) -> String {
+    printable(&path.display().to_string()).into_owned()
+}
+
+/// What the words of a refusal say to do about the file at `path`: the command that `command` gives
+/// for the path as one word of a line, or that it is done by hand where no line can hold the path.
+fn make_its_owners_alone(path: &Path, command: impl FnOnce(&str) -> String) -> String {
+    quoted(path).map_or_else(
+        || {
+            "make it its owner's alone by hand, as its path holds a sign that no command holds \
+             safely"
+                .to_owned()
+        },
+        |path| {
+            format!(
+                "make it its owner's alone, as{} with {}",
+                path.shell_named(),
+                command(&path.word)
+            )
+        },
+    )
+}
+
 /// Reads a file of the vault where it is the user's own and private (the module doc, Reads).
 #[cfg(unix)]
 fn read_private(path: &Path) -> io::Result<Vec<u8>> {
@@ -158,31 +186,30 @@ fn read_private(path: &Path) -> io::Result<Vec<u8>> {
     if !metadata.is_file() {
         return Err(refused(format!(
             "{}, a file of the vault, is no plain file",
-            path.display()
+            shown(path)
         )));
     }
     if metadata.uid() != user::effective() {
         return Err(refused(format!(
             "another user owns {}, a file of the vault: the vault reads only its user's own files",
-            path.display()
+            shown(path)
         )));
     }
     if metadata.mode() & 0o077 != 0 {
         return Err(refused(format!(
-            "another user may read or change {}, a file of the vault, as its mode is {:o}: make it \
-             its owner's alone, as with chmod 600 \"{}\"",
-            path.display(),
+            "another user may read or change {}, a file of the vault, as its mode is {:o}: {}",
+            shown(path),
             metadata.mode() & 0o777,
-            path.display()
+            make_its_owners_alone(path, |path| format!("chmod 600 {path}"))
         )));
     }
     #[cfg(target_os = "macos")]
     if access_list::lets_in(&file)? {
         return Err(refused(format!(
             "another user may read or change {}, a file of the vault, as an entry of its access \
-             list allows it: make it its owner's alone, as with chmod -N \"{}\"",
-            path.display(),
-            path.display()
+             list allows it: {}",
+            shown(path),
+            make_its_owners_alone(path, |path| format!("chmod -N {path}"))
         )));
     }
     let mut bytes = Vec::new();
@@ -212,7 +239,7 @@ fn read_private(path: &Path) -> io::Result<Vec<u8>> {
     crate::daemon::home::read_own(path, FILE_MOST).map_err(|error| match NotOwn::of(&error) {
         Some(why) => io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("{}, a file of the vault, is refused: {why}", path.display()),
+            format!("{}, a file of the vault, is refused: {why}", shown(path)),
         ),
         None => error,
     })
@@ -355,6 +382,7 @@ mod rights {
     use std::path::Path;
     use std::ptr;
 
+    use super::{make_its_owners_alone, shown};
     use windows_sys::Win32::Foundation::{
         ERROR_SUCCESS, GENERIC_ALL, GENERIC_READ, HANDLE, LocalFree,
     };
@@ -426,11 +454,13 @@ mod rights {
                 format!(" *{}:F", self.user)
             };
             format!(
-                "{path} may be read by {who} besides its owner and SYSTEM, and the vault reads \
-                 no file that another may read: make it its owner's alone, as with icacls \
-                 \"{path}\" /inheritance:r /grant:r *{owner}:F{user} *{SYSTEM}:F{removed}",
-                path = path.display(),
-                owner = self.owner,
+                "{} may be read by {who} besides its owner and SYSTEM, and the vault reads no \
+                 file that another may read: {}",
+                shown(path),
+                make_its_owners_alone(path, |path| format!(
+                    "icacls {path} /inheritance:r /grant:r *{}:F{user} *{SYSTEM}:F{removed}",
+                    self.owner
+                ))
             )
         }
     }
@@ -539,7 +569,7 @@ mod rights {
         if owner.is_null() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!("{}, a file of the vault, names no owner", path.display()),
+                format!("{}, a file of the vault, names no owner", shown(path)),
             ));
         }
         let owner = text(owner)?;
