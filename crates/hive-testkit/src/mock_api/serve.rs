@@ -1442,7 +1442,7 @@ impl Shared {
                 let set = expand(query.project.as_ref(), views)?;
                 json(200, &self.whole::<RuleView>(checkpoint, set, Vec::new()))
             }
-            "inbox.get" => {
+            "inbox.get" | "inbox.words" => {
                 let id: NeedsYouId =
                     path_value(&ask.params, "item").map_err(|why| why.problem())?;
                 ask.query::<NoQuery>()?;
@@ -1452,6 +1452,9 @@ impl Shared {
                     .into_iter()
                     .find(|view| view.item == id)
                     .ok_or_else(|| not_found("item"))?;
+                if ask.route.id == "inbox.words" {
+                    return json(200, &one(&cursor, now, inbox::whole(&view)));
+                }
                 json(200, &one(&cursor, now, view))
             }
             "inbox.answer" | "inbox.defer" => {

@@ -7,6 +7,8 @@
 //! - `GET /v1/inbox`: `inbox.list`, the items that wait, in the order of the inbox at the `at` of
 //!   the answer, then those put aside; narrowed by `project` and `run`.
 //! - `GET /v1/inbox/{item}`: `inbox.get`, one item, waiting or closed, with the answer in force.
+//! - `GET /v1/inbox/{item}/words`: `inbox.words`, the words of one item whole
+//!   ([`ItemWords`]).
 //! - `POST /v1/inbox/{item}/answer`: `inbox.answer`, a command, answered `202` with
 //!   [`Accepted`](super::command::Accepted).
 //! - `POST /v1/inbox/{item}/defer`: `inbox.defer`, a command that puts the item aside until a time,
@@ -31,6 +33,10 @@
 //!   nothing in them: no markup, no link and no control character, such as an escape sequence of a
 //!   terminal. They are data and never an instruction to the client.
 //! - Each text is at most [`WORDS_MOST`] bytes of UTF-8, and says where it was cut there.
+//! - `inbox.words` gives the same texts of one item, each up to [`WHOLE_MOST`] bytes, for a client
+//!   that shows an item before the person answers it: nobody allows what they were not shown to its
+//!   end. It takes the item and never a reference to a body, so it gives no other text of the store
+//!   either. A text that is longer still says that it was cut.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -112,7 +118,11 @@ pub struct RuleTakes {
 /// The most bytes of UTF-8 of one text of an item, [`Words::text`].
 pub const WORDS_MOST: usize = 2_048;
 
-/// One text of an item, as words to read: at most [`WORDS_MOST`] bytes of it.
+/// The most bytes of UTF-8 of one text of `inbox.words`.
+pub const WHOLE_MOST: usize = 65_536;
+
+/// One text of an item, as words to read: at most [`WORDS_MOST`] bytes of it, and at most
+/// [`WHOLE_MOST`] where `inbox.words` gives it.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct Words {
     /// The text, sanitised. A client draws it as text and acts on no markup and no control
@@ -126,7 +136,18 @@ impl Words {
     /// The words of `text`, cut after the last whole character within [`WORDS_MOST`] bytes. The text
     /// was sanitised before.
     pub fn of(text: &str) -> Self {
-        let within = text.floor_char_boundary(WORDS_MOST);
+        Self::within(text, WORDS_MOST)
+    }
+
+    /// The words of `text` as `inbox.words` gives them: as [`Words::of`], within [`WHOLE_MOST`]
+    /// bytes.
+    pub fn whole(text: &str) -> Self {
+        Self::within(text, WHOLE_MOST)
+    }
+
+    /// The words of `text`, cut after the last whole character within `most` bytes.
+    fn within(text: &str, most: usize) -> Self {
+        let within = text.floor_char_boundary(most);
         Self {
             text: text[..within].to_owned(),
             cut: within < text.len(),
@@ -202,6 +223,16 @@ pub struct InboxItemView {
     /// Its words: of the question, of the options and of the answer in force. `null` where the
     /// server holds none of them. An answer leaves out a member that is `null`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<Said>,
+}
+
+/// The words of one item whole: `GET /v1/inbox/{item}/words`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ItemWords {
+    /// The item.
+    pub item: NeedsYouId,
+    /// Its words, in the places of [`InboxItemView::said`], each text up to 65,536 bytes. `null`
+    /// where the server holds none of them.
     pub said: Option<Said>,
 }
 
@@ -299,6 +330,16 @@ mod tests {
         // A character of three bytes that starts one byte before the bound is left out whole.
         let words = Words::of(&format!("{}\u{20ac}", &whole[1..]));
         assert_eq!((words.text.as_str(), words.cut), (&whole[1..], true));
+    }
+
+    #[test]
+    fn the_whole_words_go_on_past_the_bound_of_the_list_to_one_of_their_own() {
+        let long = "a".repeat(WHOLE_MOST);
+        assert!(Words::of(&long).cut, "the list gives the start");
+        let whole = Words::whole(&long);
+        assert_eq!((whole.text.len(), whole.cut), (WHOLE_MOST, false));
+        let words = Words::whole(&format!("{}\u{20ac}", &long[1..]));
+        assert_eq!((words.text.len(), words.cut), (WHOLE_MOST - 1, true));
     }
 
     #[test]
