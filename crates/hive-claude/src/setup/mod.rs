@@ -66,13 +66,18 @@
 //!
 //! **Undo without a record** ([`undo_unrecorded`]), where the home of setup is gone or undo runs
 //! under another home: undo takes out each group that holds Hive's handlers alone, found by what
-//! it is ([`is_hive_handler`]), with its comma and white space, and leaves every list and object
-//! around it, since it cannot tell which of them setup made. It cannot put the person's status line
+//! it is ([`whose`]), with its comma and white space, and leaves every list and object around it,
+//! since it cannot tell which of them setup made. It cannot put the person's status line
 //! command back, which was in the record alone: it leaves Hive's status line where it stands, and
 //! the command says so and what the person can do.
+//!
+//! **Whose an entry is** ([`whose`]): Hive's where it runs Hive's program, or posts to this machine,
+//! with the words or the path that setup writes. A hook of another program that ends in the same
+//! words is the person's: setup adds Hive's beside it, and undo leaves it byte for byte.
 
 pub mod json;
 pub mod launched;
+pub mod whose;
 
 use std::fmt;
 use std::ops::Range;
@@ -82,6 +87,10 @@ use hive_core::place::{Folder, System};
 use serde_json::Value;
 
 use self::json::{Member, Spanned, Style, Write};
+pub use self::whose::{
+    is_hive_handler, is_hive_status_line, is_hives_own_handler, is_hives_own_status_line,
+    like_hives, wraps_hive,
+};
 use crate::adapter::{HARNESS, harness};
 use crate::hooks::point::HookPoint;
 
@@ -101,7 +110,7 @@ pub const HOME_WORD: &str = "--home";
 
 /// The word that a hook carries which a launch of Hive gives its session, and which no hook of setup
 /// carries: `hive hook claude-code --launched`. Setup writes no such hook, and neither setup nor undo
-/// takes one for its own ([`is_hive_handler`]).
+/// takes one for its own ([`is_hives_own_handler`]).
 pub const LAUNCHED_WORD: &str = "--launched";
 
 /// The variable in which a launch of Hive says to the hooks of its session at which points it gave
@@ -217,6 +226,10 @@ pub enum SetupError {
     /// The file holds Hive's entries already: setup ran for this profile and was not undone, or
     /// someone wrote a hook of Hive into the file by hand.
     AlreadySet,
+    /// The status line runs `hive statusline` in a form that setup does not write
+    /// ([`whose::runs_hives_line`]): as the person's own command, which Hive's status line runs, it
+    /// would start itself without end.
+    Wrapped,
     /// `hooks`, the list of a point, or `statusLine` is of another type than the harness reads.
     Shape {
         /// The key, as `hooks.<point>` below `hooks`.
@@ -248,6 +261,9 @@ impl fmt::Display for SetupError {
             Self::NotAnObject => f.write_str("the file holds no JSON object"),
             Self::AlreadySet => f.write_str(
                 "the file holds a hook or the status line of Hive already: run setup with --undo first",
+            ),
+            Self::Wrapped => f.write_str(
+                "`statusLine` runs `hive statusline` in a form that setup does not write, and Hive's status line would start itself with it: take `statusLine` out, or write your own command there, and run setup again",
             ),
             Self::Shape { key } => write!(f, "`{key}` is of a type that the harness does not read"),
             Self::Twice { key } => write!(
@@ -340,52 +356,6 @@ fn shell_word(path: &str, system: System, shell: Shell, first: bool) -> String {
     }
 }
 
-/// Whether a status line command is Hive's: after ` statusline --profile ` it holds a key of a
-/// profile and nothing else, or a key and the home after ` --home `.
-pub fn is_hive_status_line(command: &str) -> bool {
-    let command = command.trim_end();
-    let home_tail = format!(" {HOME_WORD} ");
-    command.match_indices(STATUS_WORDS).any(|(at, words)| {
-        let rest = &command[at + words.len()..];
-        let key = rest.split_once(&home_tail).map_or(rest, |(key, _)| key);
-        ProfileKey::try_from(key.to_owned()).is_ok()
-    })
-}
-
-/// Whether the words after the binary are those of Hive's hook: [`HOOK_ARGS`], and a home after
-/// [`HOME_WORD`] where setup names one.
-fn hook_words(words: &[&str]) -> bool {
-    match words.strip_prefix(&HOOK_ARGS[..]) {
-        Some([]) => true,
-        Some([word, _home]) => *word == HOME_WORD,
-        _ => false,
-    }
-}
-
-/// Whether a handler of a hook is Hive's, whatever binary and home it names: a command whose
-/// `args` are [`HOOK_ARGS`], with a home after [`HOME_WORD`] or without, a command of the form
-/// with a shell whose last words are those, or a hook of the type `http` that posts to the path of
-/// this harness's hooks.
-pub fn is_hive_handler(handler: &Value) -> bool {
-    let text = |key: &str| handler.get(key).and_then(Value::as_str);
-    match text("type") {
-        Some("command") => match handler.get("args") {
-            Some(Value::Array(args)) => args
-                .iter()
-                .map(Value::as_str)
-                .collect::<Option<Vec<&str>>>()
-                .is_some_and(|words| hook_words(&words)),
-            Some(_) => false,
-            None => text("command").is_some_and(|command| {
-                let words: Vec<&str> = command.split_whitespace().collect();
-                (0..words.len()).any(|at| hook_words(&words[at..]))
-            }),
-        },
-        Some("http") => text("url").is_some_and(|url| url.ends_with(HOOK_PATH)),
-        _ => false,
-    }
-}
-
 /// Where each of Hive's hooks of the type `http` in a settings file posts, and the value of its
 /// header `Authorization`, the empty text where it has none: the address and the key that the file
 /// names, whatever else it holds. `None` where the file does not read as JSON.
@@ -402,7 +372,9 @@ pub fn http_named(text: &[u8]) -> Option<std::collections::BTreeSet<(String, Str
         .filter_map(|group| group.get("hooks").and_then(Value::as_array))
         .flatten();
     for handler in handlers {
-        if handler.get("type").and_then(Value::as_str) == Some("http") && is_hive_handler(handler) {
+        if handler.get("type").and_then(Value::as_str) == Some("http")
+            && is_hives_own_handler(handler, &[])
+        {
             let text = |value: Option<&Value>| {
                 value.and_then(Value::as_str).unwrap_or_default().to_owned()
             };
@@ -422,8 +394,23 @@ pub fn http_named(text: &[u8]) -> Option<std::collections::BTreeSet<(String, Str
 /// The points that a rule can close ([`HookPoint::closable`]) at which a settings file holds one of
 /// Hive's hooks of the type `http`, as a setup of the form `http` wrote them before such points
 /// stayed the command. A hook of that type whose daemon is down lets the call go on, so setup
-/// writes such a profile again. `None` where the file does not read as JSON.
+/// writes such a profile again. `None` where the file does not read as JSON. It takes the wide look
+/// ([`is_hive_handler`]), for a caller that says where a rule closes nothing.
 pub fn http_closable(text: &[u8]) -> Option<std::collections::BTreeSet<HookPoint>> {
+    closable_of(text, is_hive_handler)
+}
+
+/// [`http_closable`] for the hooks that are Hive's own, which setup writes again.
+pub fn own_http_closable(text: &[u8]) -> Option<std::collections::BTreeSet<HookPoint>> {
+    closable_of(text, |handler| is_hives_own_handler(handler, &[]))
+}
+
+/// The points that a rule can close at which the file holds a hook of the type `http` that `ours`
+/// takes.
+fn closable_of(
+    text: &[u8],
+    ours: impl Fn(&Value) -> bool,
+) -> Option<std::collections::BTreeSet<HookPoint>> {
     let root: Value = serde_json::from_slice(text).ok()?;
     let mut closable = std::collections::BTreeSet::new();
     let points = root.get(HOOKS).and_then(Value::as_object);
@@ -438,7 +425,7 @@ pub fn http_closable(text: &[u8]) -> Option<std::collections::BTreeSet<HookPoint
             .filter_map(|group| group.get("hooks").and_then(Value::as_array))
             .flatten();
         if handlers.any(|handler| {
-            handler.get("type").and_then(Value::as_str) == Some("http") && is_hive_handler(handler)
+            handler.get("type").and_then(Value::as_str) == Some("http") && ours(handler)
         }) {
             closable.insert(point);
         }
@@ -447,11 +434,15 @@ pub fn http_closable(text: &[u8]) -> Option<std::collections::BTreeSet<HookPoint
 }
 
 /// Whether a group of a point's list holds a handler of Hive's.
-fn holds_hive_handler(group: &Value) -> bool {
+fn holds_hive_handler(group: &Value, programs: &[&str]) -> bool {
     group
         .get("hooks")
         .and_then(Value::as_array)
-        .is_some_and(|handlers| handlers.iter().any(is_hive_handler))
+        .is_some_and(|handlers| {
+            handlers
+                .iter()
+                .any(|handler| is_hives_own_handler(handler, programs))
+        })
 }
 
 /// The handler that setup writes at a point.
@@ -687,9 +678,15 @@ fn object(text: &[u8]) -> Result<Spanned, SetupError> {
     Ok(root)
 }
 
+/// Whether a settings file holds a hook or the status line of Hive, where Hive's program may also be
+/// one of `programs`. A file that does not read holds none.
+pub fn holds_entries(text: &[u8], programs: &[&str]) -> bool {
+    object(text).is_ok_and(|root| already_set(text, &root, programs))
+}
+
 /// Whether the file holds a hook or the status line of Hive already, anywhere that the harness
 /// reads one.
-fn already_set(text: &[u8], root: &Spanned) -> bool {
+fn already_set(text: &[u8], root: &Spanned, programs: &[&str]) -> bool {
     let hooked = root.named(HOOKS).any(|hooks| {
         hooks
             .value
@@ -699,15 +696,17 @@ fn already_set(text: &[u8], root: &Spanned) -> bool {
             .any(|point| {
                 point.value.items().unwrap_or_default().iter().any(|group| {
                     json::value_at(text, &group.span)
-                        .is_some_and(|group| holds_hive_handler(&group))
+                        .is_some_and(|group| holds_hive_handler(&group, programs))
                 })
             })
     });
     let status = root.named(STATUS_LINE).any(|status| {
-        status
-            .value
-            .named("command")
-            .any(|command| command.value.text().is_some_and(is_hive_status_line))
+        status.value.named("command").any(|command| {
+            command
+                .value
+                .text()
+                .is_some_and(|line| is_hives_own_status_line(line, programs))
+        })
     });
     hooked || status
 }
@@ -748,7 +747,8 @@ pub fn plan(before: Option<&[u8]>, entries: &Entries) -> Result<Planned, SetupEr
     let text = before.unwrap_or_default();
     let root = object(text)?;
     let style = json::style(text);
-    if already_set(text, &root) {
+    let programs = [entries.binary.as_str()];
+    if already_set(text, &root, &programs) {
         return Err(SetupError::AlreadySet);
     }
     let mut edits = Vec::new();
@@ -800,6 +800,14 @@ pub fn plan(before: Option<&[u8]>, entries: &Entries) -> Result<Planned, SetupEr
         Some(status) => {
             let commands: Vec<&Member> = status.value.named("command").collect();
             match commands.as_slice() {
+                [command]
+                    if command.value.text().is_some_and(|line| {
+                        whose::runs_hives_line(line, &programs)
+                            || whose::names_profile(line, &entries.status_line)
+                    }) =>
+                {
+                    return Err(SetupError::Wrapped);
+                }
                 [command] if command.value.text().is_some() => {
                     chained = Some(text[command.value.span.clone()].to_vec());
                     edits.push((
@@ -854,14 +862,14 @@ struct Ours {
 }
 
 impl Ours {
-    fn of(after: &[u8]) -> Result<Self, SetupError> {
+    fn of(after: &[u8], programs: &[&str]) -> Result<Self, SetupError> {
         let root = object(after)?;
         let mut groups = Vec::new();
         for hooks in root.named(HOOKS) {
             for point in hooks.value.members().unwrap_or_default() {
                 for item in point.value.items().unwrap_or_default() {
                     if let Some(value) = json::value_at(after, &item.span)
-                        && holds_hive_handler(&value)
+                        && holds_hive_handler(&value, programs)
                     {
                         groups.push((point.key.clone(), value));
                     }
@@ -937,7 +945,9 @@ pub fn undo(now: &[u8], record: &Record) -> Result<Option<Vec<u8>>, SetupError> 
     if now == record.after.as_slice() {
         return Ok(record.before.clone());
     }
-    let ours = Ours::of(&record.after)?;
+    let programs = record.programs();
+    let programs: Vec<&str> = programs.iter().map(String::as_str).collect();
+    let ours = Ours::of(&record.after, &programs)?;
     let root = object(now)?;
     let root_members = root.members().unwrap_or_default();
     let mut edits = Vec::new();
@@ -948,6 +958,7 @@ pub fn undo(now: &[u8], record: &Record) -> Result<Option<Vec<u8>>, SetupError> 
             now,
             &hooks.value,
             &|point, group| ours.is_ours(point, group),
+            &programs,
             &record.made,
             record.before.as_deref(),
         )?;
@@ -978,10 +989,17 @@ pub fn undo(now: &[u8], record: &Record) -> Result<Option<Vec<u8>>, SetupError> 
                         .unwrap_or_default(),
                 ),
             }
-        } else if commands
-            .iter()
-            .any(|command| command.value.text().is_some_and(is_hive_status_line))
-        {
+        } else if commands.iter().any(|command| {
+            command.value.text().is_some_and(|line| {
+                // Also with something of the person's around it: their own command is in the
+                // record alone, which goes with undo.
+                whose::runs_hives_line(line, &programs)
+                    || ours
+                        .status
+                        .as_deref()
+                        .is_some_and(|own| whose::names_profile(line, own))
+            })
+        }) {
             return Err(SetupError::Changed {
                 key: STATUS_LINE.to_owned(),
             });
@@ -1021,6 +1039,7 @@ fn hooks_taken_out(
     now: &[u8],
     hooks: &Spanned,
     ours: &dyn Fn(&str, &Value) -> bool,
+    programs: &[&str],
     made: &Made,
     before: Option<&[u8]>,
 ) -> Result<Taken, SetupError> {
@@ -1031,7 +1050,7 @@ fn hooks_taken_out(
     };
     let Some(points) = hooks.members() else {
         return match json::value_at(now, &hooks.span) {
-            Some(value) if contains_hive(&value) => Err(SetupError::Changed {
+            Some(value) if contains_hive(&value, programs) => Err(SetupError::Changed {
                 key: HOOKS.to_owned(),
             }),
             _ => Ok(taken),
@@ -1041,7 +1060,9 @@ fn hooks_taken_out(
     for (index, point) in points.iter().enumerate() {
         let path = format!("{HOOKS}.{}", point.key);
         let Some(items) = point.value.items() else {
-            if json::value_at(now, &point.value.span).is_some_and(|value| contains_hive(&value)) {
+            if json::value_at(now, &point.value.span)
+                .is_some_and(|value| contains_hive(&value, programs))
+            {
                 return Err(SetupError::Changed { key: path });
             }
             continue;
@@ -1053,7 +1074,7 @@ fn hooks_taken_out(
             };
             if ours(&point.key, &value) {
                 gone.push(item_index);
-            } else if contains_hive(&value) {
+            } else if contains_hive(&value, programs) {
                 return Err(SetupError::Changed { key: path });
             }
         }
@@ -1097,8 +1118,9 @@ pub struct Unrecorded {
 /// and nothing else, every list and object around it left, and the command of Hive's status line
 /// where it still stands. A group that holds a handler of Hive's beside another member or handler
 /// was changed, and undo changes nothing ([`SetupError::Changed`]); a file with none of Hive's
-/// entries is [`SetupError::NotFound`].
-pub fn undo_unrecorded(now: &[u8]) -> Result<Unrecorded, SetupError> {
+/// entries is [`SetupError::NotFound`]. Hive's program may also be one of `programs`: the binary that
+/// runs undo, whatever its name.
+pub fn undo_unrecorded(now: &[u8], programs: &[&str]) -> Result<Unrecorded, SetupError> {
     let root = object(now)?;
     let alone = |_: &str, group: &Value| {
         group.as_object().is_some_and(|members| members.len() == 1)
@@ -1106,12 +1128,16 @@ pub fn undo_unrecorded(now: &[u8]) -> Result<Unrecorded, SetupError> {
                 .get("hooks")
                 .and_then(Value::as_array)
                 .is_some_and(|handlers| {
-                    !handlers.is_empty() && handlers.iter().all(is_hive_handler)
+                    !handlers.is_empty()
+                        && handlers
+                            .iter()
+                            .all(|handler| is_hives_own_handler(handler, programs))
                 })
     };
     let after = match one(&root, HOOKS, HOOKS)? {
         Some(hooks) => {
-            let taken = hooks_taken_out(now, &hooks.value, &alone, &Made::default(), None)?;
+            let taken =
+                hooks_taken_out(now, &hooks.value, &alone, programs, &Made::default(), None)?;
             taken.found.then(|| edited(now, taken.edits))
         }
         None => None,
@@ -1121,7 +1147,7 @@ pub fn undo_unrecorded(now: &[u8]) -> Result<Unrecorded, SetupError> {
             .value
             .named("command")
             .filter_map(|command| command.value.text())
-            .find(|command| is_hive_status_line(command))
+            .find(|command| is_hives_own_status_line(command, programs))
             .map(str::to_owned),
         None => None,
     };
@@ -1132,10 +1158,13 @@ pub fn undo_unrecorded(now: &[u8]) -> Result<Unrecorded, SetupError> {
 }
 
 /// Whether a value holds a handler of Hive's anywhere in it.
-fn contains_hive(value: &Value) -> bool {
+fn contains_hive(value: &Value, programs: &[&str]) -> bool {
     match value {
-        Value::Object(members) => is_hive_handler(value) || members.values().any(contains_hive),
-        Value::Array(items) => items.iter().any(contains_hive),
+        Value::Object(members) => {
+            is_hives_own_handler(value, programs)
+                || members.values().any(|value| contains_hive(value, programs))
+        }
+        Value::Array(items) => items.iter().any(|value| contains_hive(value, programs)),
         _ => false,
     }
 }
