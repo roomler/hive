@@ -605,6 +605,16 @@ impl Model {
         self.handed.remove(&id);
     }
 
+    /// The session `key` as the bindings and the marks of the home give it before the first tick after
+    /// a start, where no mark stands on its file, on it or on a folder over its file.
+    pub(super) fn kept(&self, key: &str) -> Option<&Session> {
+        let session = self.sessions.get(key)?;
+        let marked = session.marked
+            || self.marked.contains(&session.bound)
+            || session.above.iter().any(|over| self.marked.contains(over));
+        (!marked).then_some(session)
+    }
+
     /// What the readers may show of the session `key` after the last tick, which saw `sight`.
     pub(super) fn finding(&self, key: &str, sight: &Sight) -> Finding {
         let mut named = sight

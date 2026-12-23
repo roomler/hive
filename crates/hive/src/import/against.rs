@@ -5,7 +5,9 @@
 //! each session of the play what the model leaves ([`super::find`]): the file that the model bound,
 //! at its path, with its identity and the byte from which it may be shown, or the reason why not. A
 //! reader that opens that file by the same judgement reads what the play's file holds, or is
-//! refused where that judgement refuses. No anchored clause and no list of cases that do not count.
+//! refused where that judgement refuses. After each start and before its first tick the readers have
+//! the files that the bindings and the marks of the model give, and nothing else is looked at. No
+//! anchored clause and no list of cases that do not count.
 //!
 //! The judgement of the importer is the play's ([`Sighted`]): a folder or a file is refused where
 //! the sight of the tick gives it refused, a file before its first read by the judgement before a
@@ -568,15 +570,32 @@ impl Disk {
         Ok(())
     }
 
-    /// Holds that a start has looked at nothing yet, and that nobody finds the places of an importer
-    /// that went.
-    fn unlooked(&self, runs: bool) -> Result<(), String> {
+    /// Holds that a start gives the files that the model kept and has looked at nothing else yet, and
+    /// that nobody finds the places of an importer that went. A file in a folder whose listing is
+    /// denied does not open.
+    fn unlooked(&self, runs: bool, play: &Play) -> Result<(), String> {
         match self.places() {
             Some(places) if runs => {
                 for n in 1..=play::KEYS {
                     let found = places.find(&play::session(n));
-                    if found != Finding::NotLooked {
-                        return Err(format!("a start leaves {found:?} of the session {n}"));
+                    let kept = play.kept(n);
+                    let denied = kept.as_ref().is_some_and(|(path, _)| {
+                        let over = |denied: &String| path.starts_with(&format!("{denied}/"));
+                        play.denied().values().any(over)
+                    });
+                    let agrees = match (&found, &kept) {
+                        (Finding::At(place), Some((path, from))) => {
+                            place.listed.join(&place.under) == self.disk(path)
+                                && place.from() == *from as u64
+                        }
+                        (Finding::NotLooked, None) => true,
+                        (Finding::NotLooked, Some(_)) => denied,
+                        _ => false,
+                    };
+                    if !agrees {
+                        return Err(format!(
+                            "a start leaves {found:?} of the session {n} in the importer and {kept:?} in the model"
+                        ));
                     }
                 }
                 Ok(())
@@ -595,8 +614,8 @@ impl Mirror for Disk {
         match op {
             Op::Tick => self.tick(play, None),
             Op::Short(n) => self.tick(play, Some(*n)),
-            Op::Start => self.unlooked(true),
-            Op::Stop => self.unlooked(false),
+            Op::Start => self.unlooked(true, play),
+            Op::Stop => self.unlooked(false, play),
             _ => Ok(()),
         }
     }
