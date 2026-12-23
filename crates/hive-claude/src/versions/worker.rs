@@ -134,6 +134,24 @@ pub fn family(model: &DialSetting) -> Option<&'static str> {
     parts.find_map(|part| NAMES.into_iter().find(|name| *name == part))
 }
 
+/// What stands behind the name of a model that is asked for with the window of a million tokens.
+const WINDOW: &str = "[1m]";
+
+/// The model of a name that asks for the window of a million tokens as well, as `claude-opus-4-6[1m]`
+/// and `opus[1m]` do, and any other name as it is. The harness takes the end off, in either case of its
+/// letter, before it asks for the model (<https://code.claude.com/docs/en/model-config>, the context
+/// window of a pinned model, read on 2026-12-23). So the requests of a session name the model alone,
+/// and so does a price.
+pub fn without_window(model: &DialSetting) -> DialSetting {
+    let name = model.as_str();
+    let at = name.len().checked_sub(WINDOW.len());
+    let bare = at
+        .and_then(|at| name.split_at_checked(at))
+        .filter(|(_, end)| end.eq_ignore_ascii_case(WINDOW))
+        .and_then(|(bare, _)| DialSetting::try_from(bare.to_owned()).ok());
+    bare.unwrap_or_else(|| model.clone())
+}
+
 /// Whether the id of a model says its version: `claude-opus-5-6` and `claude-sonnet-5[1m]` do, and
 /// `opus`, `claude-opus-latest` and `claude-opus-1m`, which says a window alone, do not.
 fn says_version(model: &DialSetting) -> bool {
@@ -435,6 +453,27 @@ mod tests {
                     assert_eq!(given, None, "{release}: {name} of {parent}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_model_is_the_same_with_the_window_that_its_name_asks_for() {
+        for (name, model) in [
+            ("claude-opus-4-6[1m]", "claude-opus-4-6"),
+            ("claude-sonnet-5[1M]", "claude-sonnet-5"),
+            ("opus[1m]", "opus"),
+            // A name with a letter outside ASCII is stored with it encoded, and stays as it is stored.
+            ("modèle[1m]", "modèle"),
+            ("claude-opus-5-6", "claude-opus-5-6"),
+            // Another end says nothing of a window, and a window alone is of no model.
+            ("claude-opus-5-6[2m]", "claude-opus-5-6[2m]"),
+            ("claude-opus-1m", "claude-opus-1m"),
+            ("[1m]claude-opus-5-6", "[1m]claude-opus-5-6"),
+            ("[1m]", "[1m]"),
+            ("m]", "m]"),
+            ("modèle", "modèle"),
+        ] {
+            assert_eq!(without_window(&setting(name)), setting(model), "{name}");
         }
     }
 

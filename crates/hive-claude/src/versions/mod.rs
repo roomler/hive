@@ -19,6 +19,7 @@ use hive_adapter::{AdapterLevel, Capability, HarnessVersion, VersionRange, Write
 use hive_core::account::Limit;
 use hive_core::event::{KindName, Source, model_request, permission, session, skill, task, turn};
 
+pub mod definition;
 pub mod worker;
 
 /// The ranges of tested versions, each as its first and its last version.
