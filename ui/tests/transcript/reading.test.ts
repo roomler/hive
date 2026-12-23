@@ -149,6 +149,20 @@ test("the row under the eye stays where it is while a row comes between two othe
   assert.equal(page.reading.follows, false);
 });
 
+test("the oldest rows go while the end is followed, and the page stays at its end", () => {
+  const page = new Page(3_000);
+  page.first = 2_000;
+  page.end += 1;
+  page.reading.grew(page.first, page.end);
+  page.reading.look(page);
+  page.draw();
+  assert.deepEqual([page.reading.heights.first, page.reading.heights.end, page.below(), page.reading.below], [2_000, 3_001, 0, 0]);
+  assert.ok(page.whole());
+  page.scroll(-4_000);
+  page.comes(50, 0);
+  assert.ok(page.whole() && page.reading.heights.first === 1_950);
+});
+
 test("only the rows within a window of the window are drawn, wherever it stands and however many there are", () => {
   for (const count of [500, 20_000]) {
     const page = new Page(count);

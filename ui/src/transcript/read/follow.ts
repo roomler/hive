@@ -22,6 +22,9 @@
 // - **One stream.** It is closed with the view, and while the page is hidden (`pause`), since the server and
 //   the browser have few of them. One that the server has no place for is asked again, and one that fails
 //   at the server ever more seldom, up to `RETRY_MOST_MS`, while what is held stays.
+// - **What is held has a bound.** Of more than `HELD_MOST` items the oldest go, down to `HELD_KEPT` or a few
+//   more, while the page follows the end (`bounds`). They are lines before the first that is held as any
+//   other, and come again with their page when the person scrolls there.
 // - **A short page is no start.** A page of few items, or of none, may name an older one, as where it holds
 //   records of the harness's own: the page goes on with that one by itself where it brought none. Where no
 //   older one is named, the server gives no line before, and says why where it held lines back
@@ -30,7 +33,7 @@
 import { type Ref, ref, shallowRef } from "vue";
 
 import { Refused } from "../../api/client.ts";
-import type { TranscriptCursor, TranscriptItem, TranscriptPage, TranscriptResetReason } from "../../api/generated.ts";
+import type { TranscriptAppended, TranscriptCursor, TranscriptItem, TranscriptPage, TranscriptResetReason } from "../../api/generated.ts";
 import type { PageClock } from "../../shell/clock.ts";
 import { RETRY_MS, SILENT_MS } from "../../shell/live/store.ts";
 import { visible } from "../../shell/visible.ts";
@@ -45,6 +48,23 @@ export const RETRY_MOST_MS = 60_000;
 
 /** What the server says, as the page writes it: a name in it may be an agent's. */
 const words = (said: { says: string } | null | undefined): string | null => (said == null ? null : visible(said.says));
+
+/** The most items that are held while the page follows the end, and how many are left where there were more. */
+export const HELD_MOST = 5_000;
+export const HELD_KEPT = 3_000;
+
+/** How many items a part of what the stream gave has at the least, before the next one begins. */
+const PART = 50;
+
+/** A part of what is held, which can go with all that stands before it: a page, or what the stream gave. */
+interface Part {
+  /** Its first item. */
+  id: string;
+  /** What the page of the lines before it is asked for with, or `null` where there is none. */
+  before: TranscriptCursor | null;
+  /** How many records of the harness's own stand in it. */
+  passed: number;
+}
 
 /** Where a conversation comes from. Both throw as the client of the API does. */
 export interface Source {
@@ -117,6 +137,11 @@ export class Conversation {
   /** The load of the newest page, or `null` where none runs. */
   #loading: AbortController | null = null;
   #olderLoad: AbortController | null = null;
+  /** The parts of what is held, the oldest first. */
+  #parts: Part[] = [];
+  /** How many records stand before the first part and after the lines that were not loaded yet: those of pages
+   * that held no item. They go to the part that comes before them. */
+  #loose = 0;
   /** Whether the newest page had nothing to read. */
   #nothing = false;
   /** Whether what is held still has to give way to the newest page. */
@@ -189,7 +214,13 @@ export class Conversation {
         if (this.#olderLoad !== load) return;
         // Why there is nothing to read at the moment, the stream says.
         if (page.unread != null) throw new Error("the lines before cannot be read now");
+        const first = page.items.find((item) => !this.held.has(item.id));
         this.held.prepend(page.items);
+        this.#loose += page.passed;
+        if (first !== undefined) {
+          this.#parts.unshift({ id: first.id, before: page.older ?? null, passed: this.#loose });
+          this.#loose = 0;
+        }
         for (const items of this.#meanwhile) this.held.again(items);
         this.#meanwhile = [];
         this.passed.value += page.passed;
@@ -207,6 +238,35 @@ export class Conversation {
       if (error instanceof Refused && error.ended) this.#ends();
       else if (error instanceof Refused && error.problem?.error === "cursor_unknown") this.#drop("replaced");
     }
+  }
+
+  /** Drops the oldest items where more than `HELD_MOST` are held, but none from the number `spare` on. */
+  bounds(spare: number | null): void {
+    const { held } = this;
+    if (held.end - held.first <= HELD_MOST || this.#olderLoad !== null || this.#loading !== null) return;
+    const most = Math.min(held.end - HELD_KEPT, spare ?? held.end);
+    const numbers = this.#parts.map((part) => held.numberOf(part.id) ?? held.end);
+    const at = numbers.map((number) => number <= most).lastIndexOf(true);
+    const part = this.#parts[at];
+    if (at < 1 || part === undefined || part.before === null) return;
+    held.drop(numbers[at]!);
+    this.#parts = this.#parts.slice(at);
+    this.#loose = 0;
+    this.#before = part.before;
+    this.older.value = "some";
+    this.heldBack.value = null;
+    this.passed.value = this.#parts.reduce((sum, { passed }) => sum + passed, 0);
+  }
+
+  /** Adds what the stream gave after `place`, to the last part or as one of its own. */
+  #follows({ items, passed }: TranscriptAppended, place: TranscriptCursor | null): void {
+    const { held } = this;
+    const first = items.find((item) => !held.has(item.id));
+    const last = this.#parts.at(-1);
+    if (first !== undefined && (last === undefined || (place !== null && held.end - (held.numberOf(last.id) ?? held.end) >= PART))) this.#parts.push({ id: first.id, before: place, passed });
+    else if (last !== undefined) last.passed += passed;
+    else this.#loose += passed;
+    held.append(items);
   }
 
   /** Asks for a page, for `PAGE_MS` at the most. */
@@ -269,6 +329,9 @@ export class Conversation {
       this.#gone = false;
       this.held.clear();
       this.held.append(page.items);
+      const first = page.items[0];
+      this.#parts = first === undefined ? [] : [{ id: first.id, before: page.older ?? null, passed: page.passed }];
+      this.#loose = first === undefined ? page.passed : 0;
       this.passed.value = page.passed;
       this.unfinished.value = page.unfinished;
       this.#before = page.older ?? null;
@@ -358,7 +421,8 @@ export class Conversation {
         this.#retryMs = frame.ms;
         return;
       case "appended": {
-        const again = frame.data.cursor === (this.#lastId ?? this.#after);
+        const place = this.#lastId ?? this.#after;
+        const again = frame.data.cursor === place;
         this.#lastId = frame.data.cursor;
         // Without a page there is nothing that it follows on: the page that is loaded at `caught_up` holds it.
         if (this.#nothing) return;
@@ -368,7 +432,7 @@ export class Conversation {
           this.changes.value += 1;
           return;
         }
-        this.held.append(frame.data.items);
+        this.#follows(frame.data, place);
         this.passed.value += frame.data.passed;
         this.unfinished.value = 0;
         this.changes.value += 1;
@@ -385,8 +449,9 @@ export class Conversation {
         this.#refusals = 0;
         // The file reads again. What is held stands, with what the stream gave since. Where the newest page had
         // nothing to read, the stream may have begun at the end of a file that no page holds yet.
+        // Why there is nothing stays said until that page came: before it, nobody knows what was said.
         if (this.#nothing) void this.#load();
-        this.unread.value = null;
+        else this.unread.value = null;
         return;
       case "unread":
         this.unread.value = words(frame.data);

@@ -289,7 +289,7 @@ test("a file that is replaced, cut or gone is said, and nothing of the old one s
     await tell(running, "unread gone");
     await tab.wait(".conversation .unread");
     const says = ((await running.ask(`/v1/transcripts/${SESSION}`)) as TranscriptPage).unread!.says;
-    assert.ok((await tab.texts(".conversation .unread"))[0]!.startsWith(says), "the server's words");
+    assert.deepEqual(await tab.texts(".conversation .unread"), [`${says} What stands above was read before.`], "the server's words, and Hive's after them");
     await tab.reload();
     await tab.wait(".conversation .unread");
     assert.deepEqual(await tab.texts(".conversation .unread"), [says]);
@@ -412,7 +412,10 @@ test("a worker of another session than the one asked for is said as that and not
 test("the foot says which tool runs and since when, and it is no line of the conversation", async () => {
   await within(60, async (running, tab) => {
     const now = (text: string): Promise<void> => tab.waitFor((text) => (document.querySelector(".conversation .now")?.textContent ?? "").trim().startsWith(text), text);
-    await open(running, tab, `${PLACE}/${WORKER}`);
+    // The worker asks in a session of its own, which is the one that waits.
+    await open(running, tab, `transcript/${OTHER}`);
+    await now("The session waits for you since ");
+    await tab.goto(`/ui/${PLACE}/${WORKER}`);
     await now("The worker runs, and none of its tools does");
     const before = (await seen(tab)).drawn.at(-1);
     await running.release?.(CALLED);
@@ -491,6 +494,32 @@ test("a line that comes to a conversation of thousands draws that line, and no m
     }
     const { added, removed } = await tab.run<{ added: number; removed: number }>("window.counted");
     assert.ok(added <= 14 * 3 && removed <= 14 * 6, `14 lines drew ${added} rows and took ${removed} away`);
+  });
+});
+
+test("of a conversation that is followed for long the oldest lines go, and come again in their order when the person scrolls there", async () => {
+  await within(60, async (running, tab) => {
+    await open(running, tab);
+    await atEnd(tab, await lastOf(running));
+    await live(tab);
+    for (let step = 0; step < 6; step += 1) {
+      await tell(running, "append 1500");
+      await atEnd(tab, await lastOf(running));
+    }
+    const every = await everyOf(running);
+    const places = (): Promise<number[]> => tab.run<number[]>(`[...document.querySelectorAll(".conversation [data-item]")].map((row) => Number(row.ariaPosInSet ?? row.getAttribute("aria-posinset")))`);
+    const held = (await places()).at(-1)!;
+    assert.ok(held <= 5_000 && held < every.length, `${held} of ${every.length} are held`);
+    const first = every[every.length - held]!;
+    for (let step = 0; !(await seen(tab)).drawn.includes(first); step += 1) {
+      assert.ok(step < 20, "the first that is held is reached");
+      await scrollBy(tab, -1_000_000);
+    }
+    await goesBefore(tab, first);
+    const { drawn } = await seen(tab);
+    const from = every.indexOf(drawn[0]!);
+    assert.ok(from < every.length - held && drawn.includes(first));
+    assert.deepEqual(drawn, every.slice(from, from + drawn.length), "no line is missing where the lines went");
   });
 });
 

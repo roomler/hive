@@ -51,8 +51,10 @@ const pieces = computed(() => {
   return found;
 });
 
-/** Takes what came since, and chooses the rows. */
+/** Takes what came since, and chooses the rows. While the page follows the end, the oldest items go where
+ * there are too many: nobody reads there, and none of them holds the focus. */
 function takes(): void {
+  if (epoch === held.epoch && reading.follows) props.of.bounds(focused);
   if (epoch !== held.epoch) {
     epoch = held.epoch;
     focused = null;

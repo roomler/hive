@@ -94,6 +94,21 @@ export class Held {
     }
   }
 
+  /** Drops the items before the number `first`. Those after it keep their numbers. */
+  drop(first: number): void {
+    for (const item of this.#items.splice(0, first - this.#first)) {
+      this.#numbers.delete(item.id);
+      const { content } = item;
+      if (content.kind === "call" && content.call != null) this.#tools.delete(content.call);
+    }
+    this.#first = first;
+  }
+
+  /** The number of an item, or `undefined` where it is not held. */
+  numberOf(id: string): number | undefined {
+    return this.#numbers.get(id);
+  }
+
   /** Drops everything. */
   clear(): void {
     this.#items = [];

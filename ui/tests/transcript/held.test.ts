@@ -54,6 +54,17 @@ test("an item that comes again and is not held stands after the one before it in
   assert.deepEqual(ids(held).slice(-3), ["12.0", "12.1", "13.0"]);
 });
 
+test("the oldest items go, those after them keep their numbers, and they come again as any older ones", () => {
+  const held = new Held();
+  held.append([item("1.0", { kind: "call", call: "c", tool: shown("Count"), input: shown("{}") }), ...lines(2, 6)]);
+  held.drop(3);
+  assert.deepEqual([ids(held), held.first, held.end, held.at(3).id, held.numberOf("5.0"), held.has("1.0")], [["4.0", "5.0", "6.0"], 3, 6, "4.0", 4, false]);
+  assert.equal(held.toolOf(item("7.0", { kind: "result", call: "c", outcome: "ok", text: shown("x") })), null);
+  held.prepend(lines(2, 4));
+  held.append(lines(7, 7));
+  assert.deepEqual([ids(held), held.first], [["2.0", "3.0", "4.0", "5.0", "6.0", "7.0"], 1]);
+});
+
 test("a result names the tool of its call, also where the call came later with an older page", () => {
   const held = new Held();
   const result = item("5.0", { kind: "result", call: "call_1", outcome: "ok", text: shown("three") }, "tool");
