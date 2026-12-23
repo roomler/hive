@@ -1094,9 +1094,18 @@ impl Disk {
 
     /// Takes a file of the model as it stands: what a sync that begins now puts on the disk.
     fn synced(&self, path: &Path) {
+        self.synced_as(path, bytes_of);
+    }
+
+    /// Takes a file of the model as `read` gives it, which runs under the lock of its bytes.
+    fn synced_as(&self, path: &Path, read: impl Fn(&Path) -> Vec<u8>) {
         for (each, bytes) in &self.files {
             if each == path {
-                *bytes.lock().unwrap_or_else(PoisonError::into_inner) = bytes_of(each);
+                // The lock comes before the read. An assignment evaluates its right side first, so
+                // in one line the file would be read before the lock is held, and a thread that read
+                // it earlier could put its older copy over the newer one of another sync.
+                let mut bytes = bytes.lock().unwrap_or_else(PoisonError::into_inner);
+                *bytes = read(each);
             }
         }
     }
@@ -1120,6 +1129,33 @@ impl Disk {
             ],
         }
     }
+}
+
+/// The model of the disk reads a file under the lock of its bytes, so of two syncs of one file the
+/// later read is the one that stays. Read before the lock, an older copy of the journal could go
+/// over a newer one, and a loss of power would seem to take commits that were synced.
+#[test]
+fn the_model_of_the_disk_reads_a_file_under_the_lock_of_its_bytes() {
+    let at = |name: &str| (PathBuf::from(name), Mutex::new(b"before".to_vec()));
+    let disk = Disk {
+        files: [at("file"), at("journal")],
+    };
+    let reads = Cell::new(0);
+    disk.synced_as(Path::new("journal"), |path| {
+        assert_eq!(path, Path::new("journal"));
+        assert!(
+            disk.files[1].1.try_lock().is_err(),
+            "the journal is read while another sync may put its bytes"
+        );
+        reads.set(reads.get() + 1);
+        b"after".to_vec()
+    });
+    assert_eq!(reads.get(), 1, "a sync reads its file once");
+    assert_eq!(
+        disk.left(None),
+        [b"before".to_vec(), b"after".to_vec()],
+        "a sync takes its own file and no other"
+    );
 }
 
 /// The bytes of a file, none where it is not there.
