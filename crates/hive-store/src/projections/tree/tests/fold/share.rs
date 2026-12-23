@@ -37,11 +37,11 @@ const MIXED: [Spot; 6] = [
 /// a worker that it did not start is of a group of its own; and whether the late events of the
 /// worker are of its run alone, so that they do not say that its session went on.
 #[derive(Clone, Copy, Debug)]
-struct Shape {
-    sessions: u8,
-    own: bool,
-    child: bool,
-    run_alone: bool,
+pub(super) struct Shape {
+    pub(super) sessions: u8,
+    pub(super) own: bool,
+    pub(super) child: bool,
+    pub(super) run_alone: bool,
 }
 
 /// The run, the agent and the session of a side: of the lead's sessions the one that it shares.
@@ -181,17 +181,20 @@ fn at_place(log: &mut Log, second: u64, line: &Value, shape: Shape, spot: Spot) 
 }
 
 /// The ways in which an event of one side points at the other by what its data names: a question
-/// that the other side answers, a timer that ends on the other side, a question that its own side
-/// answers with no session, so that a session asked it and the agent answered it, a message and a
-/// task for its agent, and a worker that a harness reported in its session, by an event of the one
-/// side in a session of the other, or as the hooks write it, with its start or without; a report of
-/// a source about a call of the other side, which comes after the call or before it; and an event
-/// of each side in a session whose start never comes.
+/// that the other side answers, takes away, puts off or lets expire, a timer that ends on the other
+/// side, a question that its own side answers with no session, so that a session asked it and the
+/// agent answered it, a message and a task for its agent, and a worker that a harness reported in
+/// its session, by an event of the one side in a session of the other, or as the hooks write it,
+/// with its start or without; a report of a source about a call of the other side, which comes
+/// after the call or before it; and an event of each side in a session whose start never comes.
 ///
 /// Each with whether it links the two sides, so that neither folds while the other stands: no
 /// projection that folds joins a message or a task on the agent that it names.
-const POINTS: [(&str, bool); 12] = [
-    ("question", true),
+const POINTS: [(&str, bool); 15] = [
+    ("question answered", true),
+    ("question withdrawn", true),
+    ("question deferred", true),
+    ("question expired", true),
     ("timer fired", true),
     ("timer cancelled", true),
     ("own question", false),
@@ -215,16 +218,18 @@ fn points(log: &mut Log, what: &str, lines: &[Value], shape: Shape, side: usize)
     };
     let agent = json!(ids(shape, other).1);
     match what {
-        "question" | "own question" => {
+        "question answered" | "question withdrawn" | "question deferred" | "question expired"
+        | "own question" => {
             let mut raised = line("needs_you.raised");
             raised["data"]["kind"] = json!({"kind": "question"});
-            let mut answered = line("needs_you.answered");
-            answered["data"]["item"] = raised["data"]["id"].clone();
+            let way = what.strip_prefix("question ").unwrap_or("answered");
+            let mut closed = line(&format!("needs_you.{way}"));
+            closed["data"]["item"] = raised["data"]["id"].clone();
             // The question is of the side that has a session in every shape.
             at_place(log, 140, &raised, shape, [side; 3]);
-            answered["session"] = Value::Null;
-            let by = if what == "question" { other } else { side };
-            at_place(log, 150, &answered, shape, [by; 3]);
+            closed["session"] = Value::Null;
+            let by = if what == "own question" { side } else { other };
+            at_place(log, 150, &closed, shape, [by; 3]);
         }
         "timer fired" | "timer cancelled" => {
             let mut set = line("timer.set");
@@ -320,7 +325,7 @@ fn reported(log: &mut Log, second: u64, (run, parent, session): Ids, id: &str, s
 }
 
 /// The projections of the fold tests, and the times and the costs.
-fn daemon(parted: bool) -> Daemon {
+pub(super) fn daemon(parted: bool) -> Daemon {
     let prices = PriceTable::new(PriceTableFields {
         as_of: Timestamp::MIN,
         neutral: Vec::new(),
@@ -344,7 +349,7 @@ fn daemon(parted: bool) -> Daemon {
 /// memory holds, each under its id: for an agent whose sessions all stand or fold together its
 /// time and what it used as well, and for a session what its events gave to the times and the
 /// costs.
-fn answers(
+pub(super) fn answers(
     followers: &Followers,
     group: Option<&Group>,
     shape: Shape,
@@ -664,20 +669,26 @@ fn an_end_of_a_worker_in_the_run_of_its_lead_is_lost_to_neither() {
 fn a_worker_whose_own_worker_stands_is_lost_to_neither() {
     for (shape, way) in shapes() {
         for ends in [None, Some(4 * DAY)] {
-            let name = format!("a worker of the worker that ends at {ends:?}");
-            play(shape, way, &name, |log| {
-                let (of, session) = ((run_id(3), agent_id(3)), session_id(60));
-                let parent = Some(ids(shape, WORKER).1);
-                log.run(150, of.0, "nested");
-                log.agent(150, of, parent, "nested", Hosting::OwnSession);
-                log.session(151, of, session);
-                log.call(152, (of.0, of.1, session));
-                if let Some(second) = ends {
-                    log.ended(second, of, session);
-                    log.finished(second, of);
-                    log.run_ended(second + 1, of.0, RunOutcome::Met);
-                }
-            });
+            for hosting in [Hosting::OwnSession, Hosting::InSession] {
+                let name = format!("a worker of the worker, {hosting:?}, that ends at {ends:?}");
+                play(shape, way, &name, |log| {
+                    let (of, session) = ((run_id(3), agent_id(3)), session_id(60));
+                    let parent = Some(ids(shape, WORKER).1);
+                    log.run(150, of.0, "nested");
+                    log.agent(150, of, parent, "nested", hosting);
+                    if hosting == Hosting::OwnSession {
+                        log.session(151, of, session);
+                        log.call(152, (of.0, of.1, session));
+                    }
+                    if let Some(second) = ends {
+                        if hosting == Hosting::OwnSession {
+                            log.ended(second, of, session);
+                        }
+                        log.finished(second, of);
+                        log.run_ended(second + 1, of.0, RunOutcome::Met);
+                    }
+                });
+            }
         }
     }
 }

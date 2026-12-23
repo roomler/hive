@@ -2387,7 +2387,7 @@ impl Projection for Tree {
     }
 
     fn version(&self) -> u32 {
-        4
+        5
     }
 
     fn reads(&self) -> Reads {
