@@ -87,6 +87,62 @@ fn beside(file: &Path, ending: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// The commands that leave the home `home` to the user of this process alone on macOS and Linux,
+/// whose mode lets others write (`open`) or not. One that does not and that others may write all the
+/// same belongs to another user. `None` is a home whose mode does not read.
+#[cfg_attr(
+    not(unix),
+    allow(dead_code, reason = "read by the tests on every system")
+)]
+fn alone_by_mode(home: &Path, open: Option<bool>) -> String {
+    let home = home.display();
+    let own = format!("sudo chown \"$(id -un)\" \"{home}\"");
+    match open {
+        Some(true) => format!(
+            "run chmod go-w \"{home}\", which leaves the home to you alone; where that is refused, the home belongs to another user, and {own} comes first"
+        ),
+        Some(false) => {
+            format!("run {own}, which gives the home to you: it belongs to another user")
+        }
+        None => format!("run {own} && chmod 700 \"{home}\", which leaves the home to you alone"),
+    }
+}
+
+/// The commands that leave the home `home` to the user `user`, a SID, alone on Windows. The first
+/// takes out what somebody added to the rights of the folder, and the second what its own folder
+/// hands down. PowerShell and the command prompt both read them.
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "read by the tests on every system")
+)]
+fn alone_by_rights(home: &Path, user: &str) -> String {
+    let home = home.display();
+    format!(
+        "run icacls \"{home}\" /reset and then icacls \"{home}\" /inheritance:r /grant:r \"*{user}:(OI)(CI)F\" \"*S-1-5-18:(OI)(CI)F\", which leave the home to you and the system alone; where the home belongs to another user, an administrator first runs takeown /f \"{home}\" in your session"
+    )
+}
+
+/// What a person does about a home that others may write, or whose rights do not read.
+#[cfg(unix)]
+fn alone(home: &Path) -> String {
+    use std::os::unix::fs::MetadataExt as _;
+    let open = fs::metadata(home)
+        .ok()
+        .map(|metadata| metadata.mode() & 0o022 != 0);
+    alone_by_mode(home, open)
+}
+
+/// What a person does about a home that others may write, or whose rights do not read.
+#[cfg(windows)]
+fn alone(home: &Path) -> String {
+    crate::daemon::home::user_sid().map_or_else(
+        |_| {
+            "make the home writable by its user alone, in its properties, under Security".to_owned()
+        },
+        |user| alone_by_rights(home, &user),
+    )
+}
+
 /// What a person does to have a new database in the place of `file`. The daemon ends first, since it
 /// would go on with the file that it holds, and the log and its index go too: SQLite would write a
 /// log of another database into the new one.
@@ -129,7 +185,7 @@ pub fn home(given: &Given<'_>, done: &[Check]) -> Check {
             return Check::fail(
                 Id::Home,
                 format!("the home {} cannot be read: {error}", home.display()),
-                "give the folder of the home back to its user",
+                alone(home),
             );
         }
     }
@@ -150,23 +206,12 @@ pub fn home(given: &Given<'_>, done: &[Check]) -> Check {
             rights_line(home)
                 .map(|line| line.trim_start_matches("hive daemon: ").to_owned())
                 .unwrap_or_else(|| format!("others may write into the home {}", home.display())),
-            if cfg!(windows) {
-                "make the home writable by its user alone, in its properties, under Security"
-                    .to_owned()
-            } else {
-                format!(
-                    "make the home writable by its user alone, with chmod go-w \"{}\"",
-                    home.display()
-                )
-            },
+            alone(home),
         ),
         Err(error) if error.kind() == io::ErrorKind::Unsupported => {
             findings.pass(format!("its rights are not judged: {error}"));
         }
-        Err(error) => findings.warn(
-            format!("its rights cannot be read: {error}"),
-            "give the folder of the home back to its user",
-        ),
+        Err(error) => findings.warn(format!("its rights cannot be read: {error}"), alone(home)),
     }
     match local::judge(home, &given.machine.roots()) {
         Ok(()) => findings.pass("it lies on a local disk and in no synced folder"),
@@ -436,6 +481,37 @@ mod tests {
         let done = [home];
         assert_eq!(database(&given, &done).state, State::Skip);
         assert_eq!(bodies(&given, &done).state, State::Skip);
+    }
+
+    #[test]
+    fn a_home_that_others_may_write_is_mended_by_a_command_with_its_own_path() {
+        let home = Path::new("/work/user/a home");
+        let open = alone_by_mode(home, Some(true));
+        assert!(
+            open.starts_with("run chmod go-w \"/work/user/a home\", which"),
+            "{open}"
+        );
+        let own = "sudo chown \"$(id -un)\" \"/work/user/a home\"";
+        assert!(open.contains(own), "{open}");
+        let other = alone_by_mode(home, Some(false));
+        assert!(
+            other.starts_with(&format!("run {own}, which")) && !other.contains("chmod"),
+            "a mode that lets nobody else write is not what is wrong: {other}"
+        );
+        let unread = alone_by_mode(home, None);
+        assert!(
+            unread.starts_with(&format!("run {own} && chmod 700 ")),
+            "{unread}"
+        );
+        let rights = alone_by_rights(home, "S-1-5-21-1-2-3-1001");
+        for part in [
+            "run icacls \"/work/user/a home\" /reset and then icacls \"/work/user/a home\" /inheritance:r",
+            "\"*S-1-5-21-1-2-3-1001:(OI)(CI)F\"",
+            "takeown /f \"/work/user/a home\"",
+        ] {
+            assert!(rights.contains(part), "{part}: {rights}");
+        }
+        assert!(!rights.contains(" && "), "PowerShell 5 reads no such word");
     }
 
     #[test]

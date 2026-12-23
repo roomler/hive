@@ -117,7 +117,7 @@ pub(crate) const FAULTS: [Fault; 20] = [
         check: Id::Home,
         state: fail,
         says: "others may write into the home",
-        advice: "make the home writable by its user alone",
+        advice: "to you",
         serving: true,
         put: Put::Linked,
         seed: others_may_write,
@@ -505,22 +505,45 @@ fn mark_taken_off(clean: &mut Clean) {
     }
 }
 
+/// Runs the commands of the advice as it words them, in the shells that a person has: on Windows
+/// PowerShell and the command prompt.
 fn home_of_the_user_alone(clean: &mut Clean) {
-    let home = clean.home();
-    #[cfg(unix)]
-    let status = std::process::Command::new("chmod")
-        .arg("go-w")
-        .arg(&home)
-        .status()
-        .expect("chmod runs");
-    #[cfg(windows)]
-    let status = std::process::Command::new("icacls")
-        .arg(&home)
-        .args(["/remove", "*S-1-1-0"])
-        .stdout(std::process::Stdio::null())
-        .status()
-        .expect("icacls runs");
-    assert!(status.success(), "the home is its user's alone");
+    let report = clean.report();
+    let advice = report
+        .checks
+        .iter()
+        .find(|check| check.id == Id::Home)
+        .and_then(|check| check.advice.clone())
+        .expect("the home has an advice");
+    let commands = advice
+        .strip_prefix("run ")
+        .and_then(|advice| advice.split_once(", which"))
+        .map(|(commands, _)| commands)
+        .unwrap_or_else(|| panic!("the advice names commands: {advice}"));
+    for command in commands.split(" and then ") {
+        #[cfg(unix)]
+        let shells = [std::process::Command::new("sh")
+            .args(["-c", command])
+            .status()];
+        #[cfg(windows)]
+        let shells = {
+            use std::os::windows::process::CommandExt as _;
+            [
+                std::process::Command::new("powershell")
+                    .args(["-NoProfile", "-NonInteractive", "-Command", command])
+                    .stdout(std::process::Stdio::null())
+                    .status(),
+                std::process::Command::new("cmd")
+                    .raw_arg(format!("/D /S /C \"{command}\""))
+                    .stdout(std::process::Stdio::null())
+                    .status(),
+            ]
+        };
+        for ran in shells {
+            let status = ran.expect("the shell runs");
+            assert!(status.success(), "{command}: {status}");
+        }
+    }
 }
 
 fn bodies_a_folder_again(clean: &mut Clean) {
