@@ -4446,7 +4446,7 @@
                 "type": "null"
               }
             ],
-            "description": "What the sanitizer cannot do now, and left out while it does all that it is for."
+            "description": "What a person has to know of the sanitizer now, and left out where that is nothing."
           },
           "serves": {
             "description": "The resources this server serves.",
@@ -8071,7 +8071,7 @@
         "type": "object"
       },
       "SanitizerState": {
-        "description": "What the sanitizer of an installation cannot do now (`docs/concepts/sanitizer.md`, the rules).\n\nEach state is a name of its own, so that a client reads one that a later revision adds as a state\nof which it can say nothing, and not as a sanitizer that does all that it is for. Serialised as\n`{\"closed\":{\"since\":\"2026-12-23T17:00:00.000Z\",\"why\":\"...\"}}`.",
+        "description": "What a person has to know now of the sanitizer of an installation (`docs/concepts/sanitizer.md`, the\nrules): that it is closed, and which secrets passed while it was.\n\nEach state is a name of its own, so that a client reads one that a later revision adds as a state\nof which it can say nothing, and not as a sanitizer that does all that it is for. Serialised as\n`{\"closed\":{\"since\":\"2026-12-23T17:00:00.000Z\",\"why\":\"...\"},\"rotate\":{\"count\":1,\"first\":[...]}}`.",
         "properties": {
           "closed": {
             "anyOf": [
@@ -8083,6 +8083,17 @@
               }
             ],
             "description": "The vault gives no values: no body is stored, and a name in an event is checked against no more\nthan the values that were known last. It ends by itself once the vault answers."
+          },
+          "rotate": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SecretsToRotate"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The secrets whose value the sanitizer found in the log after it had passed, each until it is\nmarked as rotated or is removed. Left out where there is none."
           }
         },
         "type": "object"
@@ -8230,6 +8241,30 @@
             "type": "object"
           }
         ]
+      },
+      "SecretToRotate": {
+        "description": "One secret that a person has to rotate: its handle alone, and nothing of its value. Serialised as\n`{\"handle\":\"vault:acme/reports-db\",\"event\":\"<id>\"}`.",
+        "properties": {
+          "event": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EventId"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The first event that holds the value, and left out where the log names none."
+          },
+          "handle": {
+            "$ref": "#/components/schemas/Handle",
+            "description": "The handle."
+          }
+        },
+        "required": [
+          "handle"
+        ],
+        "type": "object"
       },
       "SecretUse": {
         "description": "A use of a value, as `secret.used` records it: when, on which node, by which agent in which\nrun, and how it was delivered.",
@@ -8418,6 +8453,29 @@
           "cursor",
           "at",
           "items"
+        ],
+        "type": "object"
+      },
+      "SecretsToRotate": {
+        "description": "The secrets that a person has to rotate, since their value stands in the log, which only grows.",
+        "properties": {
+          "count": {
+            "description": "How many there are in all.",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "first": {
+            "description": "The first of them by the name of the handle, 50 at most ([`ROTATE_MOST`]).",
+            "items": {
+              "$ref": "#/components/schemas/SecretToRotate"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "count",
+          "first"
         ],
         "type": "object"
       },
@@ -10494,7 +10552,7 @@
       "name": "MIT"
     },
     "title": "Hive API",
-    "version": "1.23.0"
+    "version": "1.24.0"
   },
   "openapi": "3.1.1",
   "paths": {
