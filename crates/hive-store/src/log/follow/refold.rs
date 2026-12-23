@@ -275,6 +275,7 @@ impl Followers {
         observe: &mut Observe<'_>,
     ) -> Result<Option<Position>, StoreError> {
         self.forget();
+        self.marks.insert(*pass.mark);
         let mut alone = BTreeSet::new();
         let mut at: Option<Position> = None;
         loop {

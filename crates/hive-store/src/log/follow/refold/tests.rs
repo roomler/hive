@@ -778,6 +778,65 @@ fn a_restart_keeps_the_rows_that_hold_and_writes_again_those_that_do_not() {
     );
 }
 
+/// The first start of a new build over the rows of the build before it, which stay in the store:
+/// where the two part the runs and the sessions into other groups, a late event brings back the
+/// group as the new build folded it, whole, and nothing of it is lost. In the one play the old
+/// group holds a session that stands for the new build, in the other it is a part of the group that
+/// the new build folded. Each play runs with either mark first in the order of the store, since a
+/// key finds the groups of both.
+#[test]
+fn a_late_event_after_an_update_brings_back_the_group_of_the_new_build() {
+    let step =
+        |n, hour, of, by| event(n, at(0, hour), Some(run(of)), Some(session(by)), "toy.step");
+    let ended = |n, of| event(n, at(0, 12), Some(run(of)), None, "toy.ended");
+    let moved = |of| again(2, at(0, 11), Some(run(of)), Some(session(2)));
+    // The run of the event 2 for the old build and for the new one, whether the run 2 ends, and
+    // the session that the late event names.
+    for (was, is, ends, late) in [(1, 2, false, 1), (2, 1, true, 2)] {
+        let builds = [mark("build-1"), mark("build-2")];
+        for (old, new) in [(builds[0], builds[1]), (builds[1], builds[0])] {
+            let note = format!(
+                "from run {was} to run {is}, the old mark first: {}",
+                old < new
+            );
+            let mut bench = (store(93), MemoryFolds::default());
+            bench.push(vec![step(1, 10, 1, 1), step(2, 10, was, 2), ended(3, 1)]);
+            if ends {
+                bench.push(vec![ended(4, 2)]);
+            } else {
+                bench.push(vec![step(4, 10, 2, 3)]);
+            }
+            restart(&mut bench, &old);
+            // The old build stopped before it took the event 2 again, or does not read what the
+            // new one reads there.
+            bench.push(vec![moved(is)]);
+            let (mut kept, _) = restart(&mut bench, &new);
+            let of_new = bench.folds().group_under(&new, run(1)).expect("reads");
+            let of_old = bench.folds().group_under(&old, run(1)).expect("reads");
+            assert!(of_new.is_some() && of_old != of_new, "{note}: {of_old:?}");
+
+            bench.push(vec![event(
+                9,
+                at(3, 1),
+                None,
+                Some(session(late)),
+                "toy.step",
+            )]);
+            let reader = bench.log();
+            let caught = kept
+                .catch_up_folded(reader.as_ref(), bench.folds())
+                .expect("the store in memory reads");
+            bench.folds().unfold(&caught.back).expect("the rows go");
+            assert!(kept.holds(&Key::Run(run(1))), "{note}: the run 1 is lost");
+            let mut plain = followers(true);
+            plain
+                .rebuild(reader.as_ref())
+                .expect("the store in memory reads");
+            same_as_never_folded(&kept, bench.folds(), &new, plain, &answers, &note);
+        }
+    }
+}
+
 /// A restart before any catch-up, over rows written before an event of their group came again
 /// elsewhere: the pass, which reads a page of one event at a time, meets the event as one that came
 /// again, and the run or the session at which the log held it before (`Reader::earlier`) finds the

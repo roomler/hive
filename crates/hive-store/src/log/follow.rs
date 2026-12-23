@@ -148,6 +148,9 @@ pub struct Followers {
     /// The projections that part their state by group.
     parted: Vec<Reach>,
     at: Option<Position>,
+    /// The marks under which they folded since they last took the log from its start
+    /// ([`Followers::counts`]).
+    marks: BTreeSet<Mark>,
     /// How many events one read of a pass asks for.
     page: NonZeroUsize,
 }
@@ -225,6 +228,7 @@ impl Default for Followers {
             kept: Vec::new(),
             parted: Vec::new(),
             at: None,
+            marks: BTreeSet::new(),
             page: PAGE,
         }
     }
@@ -482,7 +486,7 @@ impl Followers {
                 {
                     continue;
                 }
-                let Some(other) = folded.group(found.group)? else {
+                let Some(other) = folded.group_under(mark, found.group)? else {
                     continue;
                 };
                 if self.stands(&other) || self.records_in(folded, mark, &other)?.is_empty() {
@@ -563,6 +567,7 @@ impl Followers {
             folding.folded(now);
             return Ok(folds);
         };
+        self.marks.insert(*mark);
         for group in groups {
             if !self.stands(&group) {
                 let error = StoreError::new("the group stands in no projection, and is not folded");
@@ -791,6 +796,7 @@ impl Followers {
             kept.reset();
         }
         self.at = None;
+        self.marks.clear();
     }
 
     /// What a call gave. Where it failed, every projection is forgotten: a pass that failed may
@@ -1009,10 +1015,23 @@ impl Followers {
         }
     }
 
+    /// Whether the rows of a mark tell what these projections forgot: those of a mark under which
+    /// they folded do. The rows that a build before this one wrote stay in the store. They may
+    /// part the runs and the sessions into other groups than the projections do now, so that a
+    /// group of theirs holds a session that stands beside one that is folded, or a part of a group
+    /// that folded whole. Such a group is no group of this build, and a key leads to the one that
+    /// is. Where the projections folded nothing since they took the log from its start, everything
+    /// stands, and the rows of each mark go as the keys find them.
+    fn counts(&self, mark: &Mark) -> bool {
+        self.marks.is_empty() || self.marks.contains(mark)
+    }
+
     /// Brings back each group that a key finds folded at a change up to `until`, where no parted
     /// projection holds the key and the group is not in `back` already, with its events up to
-    /// `until`, and says whether it brought one back. A group of which a parted projection holds a
-    /// run or a session stands: it is listed in `back`, for its rows to go, and given nothing.
+    /// `until`, and says whether it brought one back. Rows of a mark that does not count
+    /// ([`Followers::counts`]) are passed over, and stay until a group of their run comes back. A
+    /// group of which a parted projection holds a run or a session stands: it is listed in `back`,
+    /// for its rows to go, and given nothing.
     fn back_to(
         &mut self,
         reader: &dyn Reader,
@@ -1027,10 +1046,13 @@ impl Followers {
                 continue;
             }
             for found in found_by(reader, folded, key, until + 1)? {
-                if found.change.get() > until || back.contains(&found.group) {
+                if found.change.get() > until
+                    || back.contains(&found.group)
+                    || !self.counts(&found.mark)
+                {
                     continue;
                 }
-                if let Some(group) = folded.group(found.group)? {
+                if let Some(group) = folded.group_under(&found.mark, found.group)? {
                     // A group in memory whose rows stayed, as after a start or a rebuild, takes
                     // none of its events again: its rows go.
                     back.push(found.group);
