@@ -50,7 +50,7 @@ use tokio::sync::watch;
 use super::diagnostics::Diagnostics;
 use super::home::{make_own_folder, write_own};
 use super::live::Watch;
-use super::parts::{Part, With};
+use super::parts::{Part, Stands, With, stays};
 use super::sources::Deadline;
 
 /// The file of the home that switches the export on.
@@ -66,6 +66,8 @@ pub const STATE: &str = "state.json";
 #[derive(Default)]
 pub struct Export {
     running: Option<Running>,
+    /// What it was told of its home ([`Part::home_stands`]).
+    stands: Option<Stands>,
 }
 
 /// An export that started.
@@ -90,6 +92,10 @@ impl Part for Export {
         "export"
     }
 
+    fn home_stands(&mut self, stands: &Stands) {
+        self.stands = Some(Arc::clone(stands));
+    }
+
     fn start(&mut self, with: &With<'_>) -> io::Result<()> {
         let Some(settings) = settings(with.home, with.port, with.diagnostics) else {
             return Ok(());
@@ -112,7 +118,10 @@ impl Part for Export {
             reader,
             clock: Arc::clone(&clock),
             settings,
-            kept: Box::new(StateFile::of(with.home)),
+            kept: Box::new(StateFile::of(
+                with.home,
+                self.stands.clone().unwrap_or_else(stays),
+            )),
             names: Box::new(Named::of(&known.world)),
             prices: known.prices,
             zone: Zone::named(&known.zone).unwrap_or_else(|_| Zone::utc()),
@@ -185,14 +194,17 @@ fn settings(home: &Path, port: u16, diagnostics: &Diagnostics) -> Option<Setting
 struct StateFile {
     folder: PathBuf,
     file: PathBuf,
+    /// Whether the home at the path is still the daemon's: the state of another daemon stays.
+    stands: Stands,
 }
 
 impl StateFile {
-    fn of(home: &Path) -> Self {
+    fn of(home: &Path, stands: Stands) -> Self {
         let folder = home.join(FOLDER);
         Self {
             file: folder.join(STATE),
             folder,
+            stands,
         }
     }
 }
@@ -207,6 +219,12 @@ impl Kept for StateFile {
     }
 
     fn save(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if !(self.stands)() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the home of the daemon was deleted or replaced under it",
+            ));
+        }
         make_own_folder(&self.folder)?;
         write_own(&self.file, bytes)
     }
@@ -424,12 +442,26 @@ mod tests {
         (started, queue, hub)
     }
 
+    /// The export keeps no state in the home at the path once that is another daemon's, or none.
+    #[test]
+    fn a_state_is_not_kept_in_a_home_that_is_another() {
+        let home = TestHome::new("export-replaced").expect("a home of the test");
+        let file = home.folder().join(FOLDER).join(STATE);
+        let mut gone = StateFile::of(home.folder(), Arc::new(|| false));
+        gone.save(b"{\"kept\":1}").expect_err("the home is gone");
+        assert!(!home.folder().join(FOLDER).exists(), "it makes no folder");
+        let mut other = StateFile::of(home.folder(), stays());
+        other.save(b"{\"kept\":2}").expect("the state is kept");
+        gone.save(b"{\"kept\":1}").expect_err("the home is another");
+        assert_eq!(fs::read(file).expect("the state"), b"{\"kept\":2}");
+    }
+
     /// The state of a home that holds no file of it reads as none kept, never as an error, and a
     /// state that was kept reads back, in a folder of its own that the save makes.
     #[test]
     fn a_missing_state_reads_as_none_and_a_kept_one_reads_back() {
         let home = TestHome::new("export-state").expect("a home of the test");
-        let mut state = StateFile::of(home.folder());
+        let mut state = StateFile::of(home.folder(), stays());
         assert_eq!(state.load().expect("a missing file is no error"), None);
         state.save(b"{\"kept\":1}").expect("the state is kept");
         assert!(home.folder().join(FOLDER).join(STATE).is_file());

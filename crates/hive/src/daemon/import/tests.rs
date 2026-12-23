@@ -913,6 +913,60 @@ fn an_importer_that_does_not_start_is_said_and_the_start_goes_on() {
     );
 }
 
+/// An importer whose home is another's, or gone, ends by itself. Before its first tick it reads no
+/// transcript and makes no memory in the home at the path, and at its stop it writes no progress.
+/// One whose home stays writes the progress at the end of the file as it stops.
+#[test]
+fn an_importer_whose_home_is_another_writes_nothing_there() {
+    let recorded = recorded();
+    // How often the importer finds its home before another is there, and the progresses in the log.
+    for (looks, progresses) in [(0, 0), (1, 1), (2, 2)] {
+        let (home, _) = listed("import-part-replaced", &recorded);
+        let (hub, writer) = hub();
+        let clock: Arc<dyn Clock> = lock(&hub).clock();
+        let (diagnostics, queue) = Diagnostics::new();
+        let looked = AtomicUsize::new(0);
+        let stands: parts::Stands = Arc::new(move || looked.fetch_add(1, Ordering::SeqCst) < looks);
+        let mut import = Import::default();
+        import.home_stands(&stands);
+        import
+            .start(&parts::With {
+                home: home.folder(),
+                diagnostics: &diagnostics,
+                writer: &writer,
+                clock: &clock,
+                port: PORT,
+                log: &*hub,
+                grace: WAIT,
+            })
+            .expect("the start of the daemon goes on");
+        let requests = || {
+            counted(&logged(&hub))
+                .get(&(
+                    "model_request.completed".to_owned(),
+                    "transcript_import".to_owned(),
+                ))
+                .copied()
+                .unwrap_or(0)
+        };
+        let bound = Bound::after(WAIT);
+        // The first tick reads the transcript whole, up to the last of its seven requests.
+        while (looks == 0 && import.is_on()) || (looks > 0 && requests() < 7) {
+            assert!(!bound.passed(), "{looks} looks: {}", queue.taken());
+            pause(Duration::from_millis(5));
+        }
+        import.stop();
+        let events = logged(&hub);
+        assert_eq!(progressed(&events).len(), progresses, "{looks} looks");
+        let memory = home
+            .folder()
+            .join(folders::FOLDER)
+            .join("claude-code.memory");
+        assert_eq!(memory.exists(), looks > 0, "{looks} looks");
+        assert_eq!(events.is_empty(), looks == 0, "{looks} looks");
+    }
+}
+
 /// The daemon starts the importer among its parts, after the export. The list is shared
 /// (`parts.rs`): a block adds the line of its own part, so the test holds the place of the
 /// importer and not the whole list.
