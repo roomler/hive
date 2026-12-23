@@ -231,6 +231,20 @@ test("the key End goes to the end as the button does and the key Home to the top
       await tab.waitFor(() => scrollY > 0 && document.querySelector(".conversation .start button")?.getAttribute("aria-disabled") !== "true", null);
       if (step % 2 === 1) await end("End");
     }
+    // In a field and in a dialog the keys are the browser's own.
+    await end("End");
+    for (const inside of ["<input>", "<dialog open><button>x</button></dialog>"]) {
+      const taken = await tab.run<boolean>(`(() => {
+        const holder = document.createElement("div");
+        holder.innerHTML = ${JSON.stringify(inside)};
+        document.querySelector(".conversation").append(holder);
+        const press = new KeyboardEvent("keydown", { key: "Home", bubbles: true, cancelable: true });
+        holder.querySelector("input, button").dispatchEvent(press);
+        holder.remove();
+        return press.defaultPrevented;
+      })()`);
+      assert.equal(taken, false, inside);
+    }
   });
 });
 
@@ -445,11 +459,14 @@ test("what a tool was given stands as names and values, wide and narrow, and a l
         }
         return { calls, wrong };
       })()`);
-    const found = new Set<string>();
+    const kinds = ["a_name_that_is_longer_than_the_column_of_the_names edits 1 old of new", "description command", "description command note", "description command timeout"];
     for (const width of [1280, 320]) {
+      const found = new Set<string>();
       await tab.size(width, 800);
       await covered(tab);
-      for (let step = 0; step < 8; step += 1) {
+      // In a narrow window the rows are higher, so more steps lead over the same calls.
+      for (let step = 0; step < 8 || found.size < kinds.length; step += 1) {
+        assert.ok(step < 60, `${width} pixels: every kind of call is near the end, and not ${[...found].join(", ")} alone`);
         const { calls, wrong } = await drawn();
         for (const call of calls) found.add(call);
         assert.deepEqual(wrong, [], `${width} pixels`);
@@ -460,10 +477,10 @@ test("what a tool was given stands as names and values, wide and narrow, and a l
         assert.deepEqual(await tab.overflow(".conversation .row, .conversation .text, .conversation .field dt, .conversation .field dd", ".conversation .below button"), []);
         await scrollBy(tab, -500);
       }
+      assert.deepEqual([...found].sort(), kinds);
       await tab.click(".conversation .below button");
       await atEnd(tab, await lastOf(running));
     }
-    assert.deepEqual([...found].sort(), ["a_name_that_is_longer_than_the_column_of_the_names edits 1 old of new", "description command", "description command note", "description command timeout"]);
     // The one of many lines opens by a key, and keeps its names.
     await tab.size(1280, 800);
     const long = (): Promise<string | null> =>
@@ -646,6 +663,21 @@ test("the head says the run, the agent and where the session stands, and stays i
           await tab.scheme(scheme);
           assert.deepEqual(await tab.contrast(), [], `${width} pixels in the ${scheme} scheme`);
         }
+        // A name of any length leaves the rest of the head in its place.
+        const pushed = await tab.run<string[]>(`(() => {
+          const top = document.querySelector(".conversation .top").getBoundingClientRect();
+          const names = [...document.querySelectorAll(".conversation h2 bdi")].filter((one) => one.checkVisibility());
+          const was = names.map((one) => one.textContent);
+          names.forEach((one) => (one.textContent = "long-name-".repeat(30)));
+          const out = [...document.querySelectorAll(".conversation .top a, .conversation .top .state, .conversation h2, .conversation h2 > *")].filter((one) => {
+            const own = one.getBoundingClientRect();
+            const spills = one.matches("h2 > *") && one.checkVisibility() && (own.right > one.parentElement.getBoundingClientRect().right + 1 || (one.scrollWidth > one.clientWidth + 1 && getComputedStyle(one).overflowX === "visible"));
+            return spills || own.right > top.right + 1 || own.bottom > top.bottom + 1;
+          });
+          names.forEach((one, n) => (one.textContent = was[n]));
+          return out.map((one) => one.textContent.trim().slice(0, 40));
+        })()`);
+        assert.deepEqual(pushed, [], `${width} pixels with long names`);
       }
     }
   });

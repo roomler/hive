@@ -71,8 +71,8 @@ test("where the daemon has no place for the stream, the foot says that and no re
 const LIVE = (): Response => new Response(JSON.stringify({ error: "busy", message: "No place." }), { status: 503 });
 
 /** The run of the session, whose log never answers. */
-function run(project: string, name: string, placement: object, state = "running", lead = "lead") {
-  const session = { session: { id: "s1", agent: "a1", generation: 2, started_at: "2030-01-04T21:40:00.000Z", end: null, placement }, run: "r1", state, since: "2030-01-04T22:14:00.000Z" };
+function run(project: string, name: string, placement: object, state = "running", lead = "lead", day = "2030-01-04") {
+  const session = { session: { id: "s1", agent: "a1", generation: 2, started_at: `${day}T21:40:00.000Z`, end: null, placement }, run: "r1", state, since: `${day}T22:14:00.000Z` };
   const tree = { run: { run: { id: "r1", name }, project_path: project }, sessions: [session], agents: [{ agent: { id: "a1", name: lead } }, { agent: { id: "a2", name: "counter", end: null }, started_at: "2030-01-04T22:02:00.000Z" }] };
   return (path: string): object | null => (path === "/v1/sessions/s1" ? session : path === "/v1/runs/r1/tree" ? tree : null);
 }
@@ -97,6 +97,26 @@ test("the head of a worker names the worker and its own start, and no model of i
   const html = await drawn(LIVE, run("shop", "export", { kind: "observed", model: "model-a" }, "idle"), "a2");
   assert.ok(top(html).startsWith("shop / export counterworks since 22:02"), top(html));
   assert.equal(about(html), "in-session worker of lead run shop/export started 22:02");
+});
+
+test("a time of another day is said with its day, and an end with the time at which it was", async () => {
+  const html = await drawn(LIVE, run("shop", "export", { kind: "observed", model: null }, "ended", "lead", "2030-01-03"));
+  assert.ok(top(html).endsWith("ended at Thu 3 Jan  22:14"), top(html));
+  assert.ok(about(html).endsWith("started Thu 3 Jan  21:40"), about(html));
+  assert.ok(said(html, '<p class="now">', "</p>").startsWith("The session ended at Thu 3 Jan  22:14, 24h03m ago"), said(html, '<p class="now">', "</p>"));
+});
+
+test("a conversation that is over promises no new line, and one that goes on does", async () => {
+  const open = (): Response => new Response(new ReadableStream({ start: (to) => to.enqueue(new TextEncoder().encode('id: 2.a\nevent: transcript_caught_up\ndata: {"cursor":"2.a"}\n\n')) }), { headers: { "content-type": "text/event-stream" } });
+  const placement = { kind: "observed", model: null };
+  assert.ok((await drawn(open, run("shop", "export", placement))).includes('<p class="stream">New lines come by themselves.'));
+  assert.ok(!(await drawn(open, run("shop", "export", placement, "ended"))).includes('class="stream"'));
+  assert.ok((await drawn(LIVE, run("shop", "export", placement, "ended"))).includes('<p class="stream">Hive serves as many'), "a stream that finds no place is said all the same");
+});
+
+test("a worker that the run does not hold has no head, and nothing of the session is said of it", async () => {
+  const html = await drawn(LIVE, run("shop", "export", { kind: "observed", model: "model-a" }), "a9");
+  assert.ok(!html.includes("<h2") && !html.includes('class="state"') && !html.includes('class="of"') && !html.includes('class="now"'), top(html));
 });
 
 test("a name in the head is text, and what hides in it is seen", async () => {

@@ -137,6 +137,28 @@ test("a session whose turn is done is read from now on", async () => {
   session.stop();
 });
 
+test("what ran in the turn before is not said of the next one while the log is read", async () => {
+  const daemon = new Daemon();
+  daemon.events = [{ kind: "tool.called", id: "1", tool: "Read" }];
+  const { session, streams, go, tools } = running(daemon);
+  await go(0);
+  assert.deepEqual(tools(), ["Read"]);
+  // The turn was stopped, and no end of its call was written.
+  daemon.state = "idle";
+  streams[0]!.give(event("r1"));
+  await go();
+  let release: () => void = () => {};
+  daemon.log = new Promise((done) => (release = done));
+  daemon.state = "running";
+  streams[0]!.give(event("r1"));
+  await go();
+  assert.equal(session.known.value!.running, null);
+  release();
+  await go();
+  assert.notEqual(session.known.value!.running, null);
+  session.stop();
+});
+
 test("a worker goes by its own calls and its own end, also while the turn of its host is done", async () => {
   const daemon = new Daemon();
   daemon.state = "idle";

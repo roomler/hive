@@ -15,7 +15,7 @@ import { computed, onUnmounted, ref, watch } from "vue";
 import { useShell } from "../shell/context.ts";
 import { useViews } from "../shell/views.ts";
 import { visible } from "../shell/visible.ts";
-import { dayOf, since, timeOfDay, zoneOr } from "../shell/words.ts";
+import { dayOf, head, since, timeOfDay, zoneOr } from "../shell/words.ts";
 import { followed } from "./door.ts";
 import List from "./list/List.vue";
 import { many } from "./model/row.ts";
@@ -63,10 +63,16 @@ const zone = computed(() => zoneOr(shell.installation.value.zone));
 const known = session.known;
 const today = computed(() => (session.now.value === null ? "" : dayOf(session.now.value, zone.value)));
 
+/** Whether the address names a worker that the run does not hold, or not yet: what the page knows is then the
+ * session's, and nothing of it is said of the worker. */
+const stranger = computed(() => props.whose.agent !== null && known.value !== null && known.value.worker === null);
+/** The time of day, with its day where that is not today. */
+const dayAnd = (at: number): string => (dayOf(at, zone.value) === today.value ? timeOfDay(at, zone.value) : head(at, zone.value));
+
 /** Whose conversation it is: the run as the Cockpit names it, the agent, its session, where it stands now, and
  * the model that it was started with, where Hive knows it. */
 const about = computed(() => {
-  if (known.value === null) return null;
+  if (known.value === null || stranger.value) return null;
   const { tree, session: view, agent, worker } = known.value;
   const name = agent?.agent.name ?? "an agent";
   const state = stateOf(view, worker);
@@ -79,9 +85,9 @@ const about = computed(() => {
     worker: worker !== null,
     what: worker !== null ? "in-session worker" : `session ${view.session.generation}`,
     of: visible(name),
-    started: started === null ? null : timeOfDay(Date.parse(started), zone.value),
+    started: started === null ? null : dayAnd(Date.parse(started)),
     model: worker === null && view.session.placement?.model != null ? visible(view.session.placement.model) : null,
-    state: state === null ? null : { words: state.words, at: at === null ? "" : `${state.over ? "at" : "since"} ${timeOfDay(at, zone.value)}` },
+    state: state === null ? null : { words: state.words, at: at === null ? "" : `${state.over ? "at" : "since"} ${dayAnd(at)}` },
   };
 });
 /** The conversation of the session that a worker runs in. */
@@ -92,14 +98,17 @@ function openHost(event: MouseEvent): void {
   views.open("transcript", host.value);
 }
 
+/** Whether what is shown is of a session or a worker that ended, so that nothing new is promised. */
+const over = computed(() => known.value !== null && !stranger.value && stateOf(known.value.session, known.value.worker)?.over === true);
+
 const now = computed(() => {
-  if (known.value === null || session.now.value === null) return null;
+  if (known.value === null || session.now.value === null || stranger.value) return null;
   const at = session.now.value;
   const said = nowOf(known.value.session, known.value.worker, known.value.running);
-  const when = (from: number): string => `since ${timeOfDay(from, zone.value)}, ${since(from, at)}`;
+  const when = (from: number): string => `since ${dayAnd(from)}, ${since(from, at)}`;
   return {
     words: said.words,
-    when: said.since === null ? "" : when(said.since),
+    when: said.since === null ? "" : over.value ? `at ${dayAnd(said.since)}, ${since(said.since, at)} ago` : when(said.since),
     tools: said.tools.map((tool) => ({ name: visible(tool.tool), when: when(tool.at) })),
     more: said.more,
   };
@@ -114,6 +123,8 @@ const STREAM: Record<StreamState, string> = {
   paused: "Paused while the page is hidden.",
   off: "",
 };
+/** What the foot says of the stream. Of a conversation that is over it says where the stream is at fault alone. */
+const stream = computed(() => (over.value && (talk.stream.value === "live" || talk.stream.value === "connecting") ? "" : STREAM[talk.stream.value]));
 const DROPPED: Record<string, string> = {
   cut: "The harness cut the file of this conversation. The page dropped what it held and goes by the file as it is now.",
   replaced: "The file of this conversation is another one now. The page dropped what it held and goes by the new one.",
@@ -205,7 +216,7 @@ const start = computed(() => {
     </p>
     <p v-if="droppedShort !== null" class="problem again">{{ droppedShort }}</p>
     <p v-if="talk.refused.value !== null" class="problem refused" role="status">The daemon refused to give new lines: {{ talk.refused.value }}. Load the page again to ask once more.</p>
-    <p v-else-if="talk.unread.value === null && STREAM[talk.stream.value] !== ''" class="stream">{{ STREAM[talk.stream.value] }}</p>
+    <p v-else-if="talk.unread.value === null && stream !== ''" class="stream">{{ stream }}</p>
     <p class="below">
       <span role="status">{{ below > 0 ? `${many(below, "new item")} below.` : "" }}</span>
       <button type="button" @click="list?.toEnd()">Go to the end</button>
