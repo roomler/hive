@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use hive_core::body::BodyRef;
 use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
-use hive_core::event::{Event, ReadEvent};
+use hive_core::event::{Event, KindName, ReadEvent};
 use hive_core::id::{ProjectId, RunId, SessionId};
 use hive_core::name::RunName;
 use hive_core::strategy::{
@@ -135,6 +135,15 @@ impl Reader for OnDiskReader {
         self.reader.read(scope, after, limit)
     }
 
+    fn of_kind(
+        &self,
+        kind: &KindName,
+        after: Option<&Position>,
+        limit: NonZeroUsize,
+    ) -> Result<Page, ReadError> {
+        self.reader.of_kind(kind, after, limit)
+    }
+
     fn ids_of(
         &self,
         scope: &Scope,
@@ -178,6 +187,60 @@ fn the_store_on_sqlite_gives_the_earlier_places_of_an_id() {
         matches!(earlier.as_deref(), Ok([])),
         "the store on SQLite gives the earlier places of an id, and none of an id that it never held: {earlier:?}. Look at read::earlier in crates/hive-store/src/sqlite/read.rs"
     );
+}
+
+/// A read of a kind finds the rows by their column and judges them by their texts
+/// (`Reader::of_kind`), through the wrapper that the suite runs on. A row without a kind is given
+/// for the kind that its text states, and one that the column calls another kind is given for
+/// neither, since the append writes the column from the text. A row whose text is no event fails a
+/// read of every event, and of the reads of a kind that of its own alone.
+#[test]
+fn the_store_on_sqlite_finds_a_kind_by_its_column_and_judges_it_by_its_text() {
+    let mut on_disk = make();
+    let event = |n: u8, kind: &str| {
+        let id = format!("00000000-0000-7000-8000-0000000000{n:02}");
+        json!({ "id": id, "kind": kind }).to_string()
+    };
+    let (one, other) = ("zz_one.kind", "zz_other.kind");
+    let texts = [
+        (1, one),
+        (2, other),
+        (3, one),
+        (4, one),
+        (5, other),
+        (6, one),
+    ];
+    on_disk
+        .append(texts.iter().map(|(n, kind)| event(*n, kind)).collect())
+        .expect("the store takes the events");
+    let changes = |on_disk: &OnDisk, kind: &str| -> Result<Vec<u64>, ReadError> {
+        let kind = KindName::try_from(kind.to_owned()).expect("a name of a kind");
+        let read = on_disk
+            .reader()
+            .of_kind(&kind, None, NonZeroUsize::MIN.saturating_add(9))?;
+        assert!(!read.more, "{read:?}");
+        assert_eq!(read.until.map(|until| until.change().get()), Some(6));
+        let events = read.entries.iter().filter_map(Entry::event);
+        Ok(events.map(|event| event.position.change().get()).collect())
+    };
+    let row = |on_disk: &OnDisk, sql: &str| {
+        assert_eq!(on_disk.store.connection.execute(sql, []).expect(sql), 1);
+    };
+    assert_eq!(changes(&on_disk, one).expect("they read"), [1, 3, 4, 6]);
+    assert_eq!(changes(&on_disk, other).expect("they read"), [2, 5]);
+    row(&on_disk, "UPDATE events SET kind = NULL WHERE change = 3");
+    row(
+        &on_disk,
+        "UPDATE events SET kind = 'zz_other.kind' WHERE change = 4",
+    );
+    assert_eq!(changes(&on_disk, one).expect("they read"), [1, 3, 6]);
+    assert_eq!(changes(&on_disk, other).expect("they read"), [2, 5]);
+    row(&on_disk, "UPDATE events SET text = '[]' WHERE change = 5");
+    assert_eq!(changes(&on_disk, one).expect("they read"), [1, 3, 6]);
+    let failed = changes(&on_disk, other);
+    assert!(matches!(failed, Err(ReadError::Store(_))), "{failed:?}");
+    let whole = on_disk.reader().read(&Scope::All, None, NonZeroUsize::MAX);
+    assert!(matches!(whole, Err(ReadError::Store(_))), "{whole:?}");
 }
 
 // The store against the store in memory, which the suite holds to the contract: the same appends
