@@ -97,11 +97,20 @@
 //! crash leaves the spool out, and the search after the drain does not. That window is accepted
 //! (decision T191): what the spool keeps, and what its drain sets aside, is readable by its owner
 //! alone on the three systems, which the suite holds by the judge of the vault (`vault/files.rs`).
-//! A hook that the daemon refuses is set aside in the folder of the unread as the harness gave it,
-//! with no end, before any sanitizer reads it: the test that holds it free of a value waits,
-//! ignored, for a later change of B30. The suite also holds that the values reached what it
-//! searches: the transcripts of the harness hold them, the spool held the hooks, the log holds the
-//! end of each call, and the answer of the receiver of telemetry was a success.
+//! The suite also holds that the values reached what it searches: the transcripts of the harness hold
+//! them, the spool held the hooks, the log holds the end of each call, and the answer of the receiver
+//! of telemetry was a success.
+//!
+//! Two more tests hold single doors of the sanitizer (`docs/concepts/sanitizer.md`) with values that
+//! JSON writes with an escape: one with a quotation mark, one with a backslash and one with a letter
+//! past ASCII.
+//!
+//! - **The names in events.** An event holds names that a harness gives, and a name can be a value:
+//!   the folder of a session, its model, the type of a worker, a tool of an MCP server, a skill, a
+//!   slash command and the error of a turn, from a hook, the folder and the model from the status
+//!   line, the model from telemetry, and the model again from a transcript of a session of its own,
+//!   of which the import reads the requests. The log holds the handle in the place of each.
+//! - **The hook that the spool sets aside** holds the handle as well.
 //!
 //! No test calls a model or a network, and the values and the token are invented. No assertion
 //! prints a value or a token: a place is named by its file, and a found value by its number and
@@ -111,9 +120,6 @@
 //!
 //! # What the suite does not hold
 //!
-//! - **A value that the harness gives as a name**, as the folder of a session, a model, a tool or a
-//!   skill: Hive writes it as that name today. Ticket #30 mends it, and each step adds its door here.
-//!   A value that JSON writes with an escape comes with it.
 //! - **What is asked in another way**: a path of the daemon outside `/v1`, the answer to a request
 //!   that writes, but for those that the suite sends itself, and an answer that says what is wrong
 //!   with a request.
@@ -175,6 +181,34 @@ const GRANTED: &str = "vault:acme/reports-db";
 
 /// The handle of the value that reaches the session without a grant another way.
 const PASTED: &str = "vault:acme/tracker-api";
+
+/// The handles of the values of [`Canary::escaped`], in their order.
+const ESCAPED: [&str; 3] = [
+    "vault:acme/quoted",
+    "vault:acme/slashed",
+    "vault:acme/accented",
+];
+
+/// The kinds of the events that hold a name which a harness gives.
+const NAMED: [&str; 9] = [
+    "agent.started",
+    "model_request.failed",
+    "permission.decided",
+    "session.reported",
+    "session.status_read",
+    "skill.loaded",
+    "tool.called",
+    "tool.finished",
+    "workspace.recorded",
+];
+
+/// The counts that a request of telemetry names for its event to be written.
+const TOKENS: [&str; 4] = [
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_creation_tokens",
+];
 
 /// The variable of the token of a grant, which the launcher puts into a session's environment.
 const GRANT_VAR: &str = "HIVE_VAULT_GRANT";
@@ -2504,7 +2538,7 @@ fn a_panic_of_a_thread_that_holds_a_value_is_said_without_it() {
 #[test]
 fn what_the_spool_keeps_and_sets_aside_is_readable_by_its_owner_alone() {
     let place = Place::new();
-    let mut daemon = set_aside(&place, br#"{"hook_event_name":"Stop"}"#);
+    let mut daemon = set_aside(&place, br#"{"hook_event_name":"Stop"}"#, || ());
     assert!(
         owners_alone(&place.home.join("spool").join(RETIRED)) > 0,
         "the folder of the unread holds the hook that was set aside"
@@ -2512,44 +2546,273 @@ fn what_the_spool_keeps_and_sets_aside_is_readable_by_its_owner_alone() {
     daemon.stop();
 }
 
-/// No planted value stands in a hook that the spool sets aside. It waits for a later change of
-/// B30 (decision T191): the folder of the unread keeps a hook that the daemon refused as the
-/// harness gave it, with no end, before any sanitizer reads it, so a value that a session's shell
-/// printed stands there. It is ignored on every system that Hive builds for, by a cfg of the
-/// family of the target, so that the coverage ledger lists it with its reason
-/// (`docs/testing/ledger.md`, Tests left out on a system), which it does not for a plain ignore.
+/// No value of the vault stands in a hook that the spool sets aside: a value that the shell of a
+/// session printed gives way to its handle, also where it stands in JSON inside a string.
 #[test]
-#[cfg_attr(
-    not(target_family = "wasm"),
-    ignore = "a refused hook is set aside in the folder of the unread before the sanitizer reads it (a later change of B30)"
-)]
 fn no_planted_value_stands_in_a_hook_that_the_spool_sets_aside() {
-    let canary = Canary::new(191, 1);
+    let canary = Canary::escaped(191);
     let place = Place::new();
-    let printed = text(&canary.values()[0]);
+    let printed: Vec<String> = canary.values().iter().map(|value| text(value)).collect();
     let body = json!({
         "hook_event_name": "PostToolUse",
         "tool_name": "Bash",
         "tool_input": { "command": CASE_COMMAND },
-        "tool_response": { "stdout": printed, "stderr": "" },
+        "tool_response": { "stdout": printed.join(" "), "stderr": json!(printed).to_string() },
     })
     .to_string();
-    let mut daemon = set_aside(&place, body.as_bytes());
+    assert_eq!(canary.search("the hook", body.as_bytes()).len(), 6);
+    let stores = || guarded(&place, &canary);
+    let mut daemon = set_aside(&place, body.as_bytes(), stores);
     daemon.stop();
+    let found = canary
+        .search_tree(&place.home, &[])
+        .unwrap_or_else(|why| panic!("every file of the home reads: {why}"));
+    assert!(found.is_empty(), "a planted value was found: {found:?}");
+    let unread = files(&place.home.join("spool").join(RETIRED).join("unread"));
+    let aside = fs::read(&unread[0]).unwrap_or_else(|why| panic!("what was set aside: {why}"));
+    for handle in ESCAPED {
+        assert!(contains(&aside, handle.as_bytes()), "it names {handle}");
+    }
+}
+
+/// Stores the values of `canary` in the vault of the place, each under its handle of [`ESCAPED`].
+fn guarded(place: &Place, canary: &Canary) {
+    for (handle, value) in ESCAPED.iter().zip(canary.values()) {
+        let added = place.run(&["secrets", "add", handle, "--everywhere"], value, &[]);
+        assert!(
+            added.status.success(),
+            "hive secrets add {handle}: {}",
+            canary.redacted(&added.stderr)
+        );
+    }
+}
+
+/// No value of the vault stands in a name that an event holds, whichever source gave it: the log
+/// holds the handle there. Each value stands in each name in a session of its own.
+#[test]
+fn no_planted_value_stands_in_the_names_of_events() {
+    let canary = Canary::escaped(1120);
+    let place = Place::new();
+    let mut daemon = Running::start(&place, "daemon-1.err", None);
+    guarded(&place, &canary);
+    let mut said: Vec<(String, Vec<u8>)> = Vec::new();
+    for (n, value) in canary.values().iter().enumerate() {
+        let name = text(value);
+        let session = format!("019af463-8f9b-7005-8203-0a0b0c0d1e0{n}");
+        let folder = format!("/srv/{name}/src");
+        let hook = |point: &str, more: Value| {
+            let mut hook = json!({
+                "hook_event_name": point,
+                "session_id": session,
+                "cwd": folder,
+                "prompt_id": format!("{session}-prompt"),
+            });
+            let hook = hook.as_object_mut().expect("an object");
+            hook.extend(more.as_object().expect("an object").clone());
+            json!(hook).to_string()
+        };
+        for body in [
+            hook(
+                "SessionStart",
+                json!({ "source": "startup", "model": name }),
+            ),
+            hook(
+                "UserPromptExpansion",
+                json!({ "expansion_type": "slash_command", "command_name": name }),
+            ),
+            hook(
+                "UserPromptSubmit",
+                json!({ "prompt": format!("/{name} now") }),
+            ),
+            hook(
+                "SubagentStart",
+                json!({ "agent_id": "a1", "agent_type": name }),
+            ),
+            hook(
+                "PreToolUse",
+                json!({ "tool_name": format!("mcp__docs__{name}"), "tool_use_id": "t1", "tool_input": {} }),
+            ),
+            hook(
+                "PostToolUse",
+                json!({ "tool_name": format!("mcp__docs__{name}"), "tool_use_id": "t1", "tool_input": {}, "tool_response": {} }),
+            ),
+            hook(
+                "PreToolUse",
+                json!({ "tool_name": "Skill", "tool_use_id": "t2", "tool_input": { "skill": name } }),
+            ),
+            hook(
+                "PostToolUse",
+                json!({ "tool_name": "Skill", "tool_use_id": "t2", "tool_input": { "skill": name }, "tool_response": { "success": true } }),
+            ),
+            hook(
+                "SubagentStop",
+                json!({ "agent_id": "a1", "agent_type": name }),
+            ),
+            hook("StopFailure", json!({ "error": name })),
+        ] {
+            let (status, answer) = ask(&place.home, "POST", "/hooks/claude-code", body.as_bytes());
+            assert_eq!(status, 200, "a hook of the session {n}");
+            said.push(("the answer to a hook".to_owned(), answer));
+        }
+        let line = json!({
+            "session_id": session,
+            "cwd": folder,
+            "model": { "id": name, "display_name": name },
+            "workspace": { "current_dir": folder, "project_dir": folder },
+        });
+        let shown = place.run(
+            &["statusline", "--profile", "canary"],
+            line.to_string().as_bytes(),
+            &[],
+        );
+        said.push(("the errors of the status line".to_owned(), shown.stderr));
+        let logs = telemetry(&session, "a prompt", &name)
+            .replace("a-model", &json_text(&name))
+            .replace("canary-request", &format!("{session}-side"));
+        // The event of a request names its model, and is written where the request names its tokens.
+        let mut logs: Value = serde_json::from_str(&logs).expect("the telemetry is JSON");
+        let request = &mut logs["resourceLogs"][0]["scopeLogs"][0]["logRecords"][3]["attributes"];
+        let request = request.as_array_mut().expect("the request of a model");
+        request.extend(TOKENS.map(|key| json!({ "key": key, "value": { "stringValue": "12" } })));
+        let logs = logs.to_string();
+        let (status, answer) = ask(
+            &place.home,
+            "POST",
+            "/telemetry/claude-code/v1/logs",
+            logs.as_bytes(),
+        );
+        assert!(
+            (200..300).contains(&status),
+            "the telemetry of the session {n}"
+        );
+        said.push(("the answer of the receiver of telemetry".to_owned(), answer));
+        let body = hook("SessionEnd", json!({ "reason": "other" }));
+        let (status, _) = ask(&place.home, "POST", "/hooks/claude-code", body.as_bytes());
+        assert_eq!(status, 200, "the end of the session {n}");
+        transcribed(&place, n, &name);
+    }
+    until_logged(&place.home, "session.ended", canary.values().len());
+    let projects = place.projects.to_str().expect("UTF-8");
+    let imported = place.run(&["import", "transcripts", projects], b"", &[]);
+    assert!(
+        imported.status.success(),
+        "hive import transcripts: {}",
+        canary.redacted(&imported.stderr)
+    );
+    said.push(("the output of the import".to_owned(), imported.stdout));
+    said.push(("the errors of the import".to_owned(), imported.stderr));
+    let (logged, pages) = events(&place.home);
+    for (handle, value) in ESCAPED.iter().zip(canary.values()) {
+        let kinds: Vec<&str> = logged
+            .iter()
+            .filter(|event| event["data"].to_string().contains(handle))
+            .filter_map(|event| event["kind"].as_str())
+            .collect();
+        for kind in NAMED {
+            assert!(
+                kinds.contains(&kind),
+                "an event {kind} names {handle}, and these do: {kinds:?}; the log: {}",
+                canary.redacted(&pages)
+            );
+        }
+        for source in ["transcript_import", "telemetry"] {
+            let read: Vec<&str> = logged
+                .iter()
+                .filter(|event| event["source"] == source)
+                .filter(|event| event["data"].to_string().contains(handle))
+                .filter_map(|event| event["kind"].as_str())
+                .collect();
+            assert!(
+                read.contains(&"model_request.completed"),
+                "a request of the source {source} names {handle} as its model, and these events do: {read:?}"
+            );
+        }
+        assert!(
+            !contains(&pages, value),
+            "the log holds the value of {handle}"
+        );
+    }
+    daemon.stop();
+    said.push(("every event of the log".to_owned(), pages));
+    said.push((
+        "the errors of the daemon".to_owned(),
+        daemon.said().into_bytes(),
+    ));
+    for (place, bytes) in &said {
+        let found = canary.search(place, bytes);
+        assert!(found.is_empty(), "a planted value was found: {found:?}");
+    }
     let found = canary
         .search_tree(&place.home, &[])
         .unwrap_or_else(|why| panic!("every file of the home reads: {why}"));
     assert!(found.is_empty(), "a planted value was found: {found:?}");
 }
 
+/// Writes the transcript of the session `n` of its own, in a folder, with a model and with a tool that
+/// each hold `name`, below the folder that the importer follows.
+fn transcribed(place: &Place, n: usize, name: &str) {
+    let session = format!("019af463-8f9b-7005-8203-0a0b0c0d2e0{n}");
+    let line = |at: usize, kind: &str, message: Value| {
+        let line = json!({
+            "type": kind,
+            "uuid": format!("019af463-8f9b-7005-8203-0a0b0c0d3e{n}{at}"),
+            "parentUuid": null,
+            "isSidechain": false,
+            "sessionId": session,
+            "promptId": format!("{session}-prompt"),
+            "requestId": format!("{session}-request"),
+            "cwd": format!("/srv/{name}/src"),
+            "timestamp": format!("2030-01-07T08:00:0{at}.000Z"),
+            "userType": "external",
+            "entrypoint": "cli",
+            "version": "2.1.332",
+            "message": message,
+        });
+        format!("{line}\n")
+    };
+    let call = json!({ "type": "tool_use", "id": "t1", "name": format!("mcp__docs__{name}"), "input": {} });
+    let lines = [
+        line(1, "user", json!({ "role": "user", "content": "a prompt" })),
+        line(
+            2,
+            "assistant",
+            json!({
+                "id": format!("{session}-message"),
+                "type": "message",
+                "role": "assistant",
+                "model": name,
+                "content": [call],
+                "stop_reason": "tool_use",
+                "usage": { "input_tokens": 3, "output_tokens": 5 },
+            }),
+        ),
+        line(
+            3,
+            "user",
+            json!({ "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "t1", "content": "done" }] }),
+        ),
+    ];
+    let folder = place.projects.join("shop");
+    fs::create_dir_all(&folder).unwrap_or_else(|why| panic!("a folder is made: {why}"));
+    fs::write(folder.join(format!("{session}.jsonl")), lines.concat())
+        .unwrap_or_else(|why| panic!("a transcript is written: {why}"));
+}
+
+/// `text` as a string of JSON holds it, without its quotation marks.
+fn json_text(text: &str) -> String {
+    let whole = json!(text).to_string();
+    whole[1..whole.len() - 1].to_owned()
+}
+
 /// Spools `body` as a hook of [`RETIRED`] through the shim while no daemon runs, as the harness
-/// runs it, once a daemon that started and stopped left the seed of the stamps, and holds the
-/// appended file of the harness readable by its owner alone. Then starts a daemon, whose drain
-/// refuses the hook and sets it aside, and gives it once the drain is done with the folder of the
-/// harness: the hook stands in the folder of the unread under its own name, not under the name of
-/// its writing (`<name>.new`), and no segment is left beside it.
-fn set_aside(place: &Place, body: &[u8]) -> Running {
+/// runs it, once a daemon that started, stood through `before_it_stops` and stopped left the seed of
+/// the stamps, and holds the appended file of the harness readable by its owner alone. Then starts a
+/// daemon, whose drain refuses the hook and sets it aside, and gives it once the drain is done with
+/// the folder of the harness: the hook stands in the folder of the unread under its own name, not
+/// under the name of its writing (`<name>.new`), and no segment is left beside it.
+fn set_aside(place: &Place, body: &[u8], before_it_stops: impl FnOnce()) -> Running {
     let mut first = Running::start(place, "daemon-1.err", None);
+    before_it_stops();
     let before = read_api_file(&place.home)
         .map(|api| api.token.as_str().to_owned())
         .ok();

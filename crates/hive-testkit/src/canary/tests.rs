@@ -336,3 +336,30 @@ fn a_file_that_cannot_be_read_is_an_error() {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(canary.search_tree(root, &[]).unwrap().len(), 1);
 }
+
+/// A value that JSON writes with an escape is found in a string of JSON, in one inside another, and
+/// in both where the writer writes ASCII alone.
+#[test]
+fn a_value_that_json_writes_with_an_escape_is_found_in_json() {
+    let canary = Canary::escaped(7);
+    assert_eq!(canary.values().len(), 3);
+    for (n, value) in canary.values().iter().enumerate() {
+        let value = std::str::from_utf8(value).expect("a canary value is text");
+        assert!(value.starts_with(MARKER));
+        let once = serde_json::json!({ "said": value }).to_string();
+        let twice = serde_json::json!({ "said": once }).to_string();
+        let ascii = |text: &str| -> String {
+            text.chars()
+                .map(|letter| match letter {
+                    '\u{e9}' => "\\u00e9".to_owned(),
+                    letter => letter.to_string(),
+                })
+                .collect()
+        };
+        for text in [value.to_owned(), once.clone(), twice, ascii(&once)] {
+            let found = canary.search("a stream", text.as_bytes());
+            assert_eq!(found.len(), 1, "value {n}");
+            assert_eq!(found[0].value, n);
+        }
+    }
+}
