@@ -53,11 +53,37 @@
 //! the variable. The header is a word of the hook and proves nothing: whether the daemon goes by it is
 //! the daemon's to decide.
 //!
+//! # Where the daemon does not answer in time
+//!
+//! The harness waits for the hook of the launch, and reads its answer. Where such a hook states a
+//! version ([`Around::stated`]) and the daemon has not answered within the wait of step 4, or has
+//! answered that it had no time left (`503`), the table of the list in force says what the point
+//! does (`rules/fallback.rs`):
+//!
+//! - At a point that no rule closes, and at one where the harness takes no refusal, the harness goes
+//!   on, and the input is kept as in step 6, with the time that the shim waited.
+//! - At a point that a rule closes the shim waits on, [`Around::closed`] in all, or for as long as
+//!   the budget of the hook leaves at a point that the harness waits for. An answer of the daemon
+//!   that comes by then goes to the harness. Otherwise the shim writes the refusal of that
+//!   rule in the form of the harness, and keeps the input in the spool with the name of the rule and
+//!   the time that it waited, from which the drain records the decision. Where nothing listens there
+//!   is no answer to wait for, and it refuses at once. It refuses as well where the daemon refused
+//!   the input, or the system gave no seed: no rule was asked then either.
+//! - The end of a turn or of a sub-agent is refused once. Where its input says that an end was
+//!   refused before (`stop_hook_active`), the shim lets it go and names the rule in the frame
+//!   ([`Note::let_go`]). With no daemon nothing else would ever let the agent end, and it would work
+//!   on, and spend, for as long as the daemon is down.
+//!
+//! An input over [`HOOK_MOST`], or one that does not read, names no point, and the harness goes on.
+//! A hook that states no version has no answer to give: the harness does not wait for it, or its
+//! version is not known.
+//!
 //! # It never fails the harness
 //!
 //! The shim ends with the code 0 whatever came of the input, and writes nothing to the harness
-//! but an answer of the daemon: the harness goes on as if no hook were set. A harness reads the
-//! code 2 as a block of what its hook was about (`cli/mod.rs`), and the shim never ends with it.
+//! but an answer of the daemon and the refusal of a rule that closes the point: the harness goes on
+//! as if no hook were set. A harness reads the code 2 as a block of what its hook was about
+//! (`cli/mod.rs`), and the shim never ends with it.
 //!
 //! # What it drops it counts
 //!
@@ -75,15 +101,17 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use hive_adapter::HarnessVersion;
+use hive_adapter::{Adapter as _, HarnessVersion, Tested};
 use hive_api::contract::door::ApiFile;
 use hive_api::contract::proof::{NONCE, Nonce, PROOF};
-use hive_claude::adapter::HARNESS as CLAUDE_CODE;
+use hive_claude::adapter::{ClaudeCode, HARNESS as CLAUDE_CODE};
 use hive_claude::hooks::point::HookPoint;
 use hive_claude::setup::launched::Launched;
 use hive_claude::setup::{LAUNCHED_VERSION, LAUNCHED_WORD, TIMEOUT};
 use hive_core::clock::Clock;
+use hive_core::name::RuleName;
 use hive_core::time::Timestamp;
+use hive_rules::contract::Point;
 
 use super::client::{ANSWER_MOST, Answered, read_answer};
 use super::statusline;
@@ -93,6 +121,7 @@ use crate::daemon::sources::{SystemClock, created, nonce_bytes, seed_bytes};
 use crate::daemon::spool::{self, BOUND, Bound, Kept, Note, SPOOL};
 use crate::daemon::stamp::{STAMP, Stamp};
 use crate::daemon::watch::HARNESS_PROCESS;
+use crate::rules::fallback::{CLOSED_WAIT, Fallback, fallback};
 
 pub mod launched;
 #[cfg(test)]
@@ -226,6 +255,9 @@ pub struct Around {
     /// The version of the harness that the launch started, where this is the hook that the launch gave
     /// the session ([`stated`]).
     pub stated: Option<HarnessVersion>,
+    /// The most that it waits in all for the daemon's answer at a point that a rule closes, before
+    /// it writes the refusal of that rule: [`CLOSED_WAIT`].
+    pub closed: Duration,
 }
 
 impl Around {
@@ -241,6 +273,7 @@ impl Around {
             bound: BOUND,
             launched: launched::said(harness, words, &|name| std::env::var_os(name)),
             stated: stated(harness, words, &|name| std::env::var_os(name)),
+            closed: CLOSED_WAIT,
         }
     }
 
@@ -250,19 +283,32 @@ impl Around {
     /// the hook is left after it, counted from [`Around::made`], and never shorter than
     /// [`Around::wait`].
     pub fn wait_for(&self, harness: &str, body: &[u8], clock: &dyn Clock) -> Duration {
+        self.waits_for(harness, body, clock).0
+    }
+
+    /// The wait of [`Around::wait_for`], and the most that the shim waits in all at a point that a
+    /// rule closes: [`Around::closed`], cut at a point that the harness waits for as the first is.
+    pub fn waits_for(&self, harness: &str, body: &[u8], clock: &dyn Clock) -> (Duration, Duration) {
         let Some(point) = waited(harness, body) else {
-            return self.wait;
+            return (self.wait, self.closed);
         };
+        let left = self.left(point, clock);
+        let cut = |wait: Duration| wait.min(left).max(self.wait);
+        (cut(self.waited), cut(self.closed))
+    }
+
+    /// What is left at the time on `clock` of the budget of a hook of `point` before
+    /// [`KEEP_ROOM`], counted from [`Around::made`], and no bound where that is not known.
+    fn left(&self, point: HookPoint, clock: &dyn Clock) -> Duration {
         let Some(made) = self.made else {
-            return self.waited;
+            return Duration::MAX;
         };
         let spent = clock.now().since(made).map_or(Duration::ZERO, |spent| {
             Duration::from_millis(spent.as_millis())
         });
-        let left = budget(point)
+        budget(point)
             .saturating_sub(KEEP_ROOM)
-            .saturating_sub(spent);
-        self.waited.min(left).max(self.wait)
+            .saturating_sub(spent)
     }
 }
 
@@ -325,6 +371,63 @@ pub fn stated(
         return None;
     }
     HarnessVersion::from_reported(env(LAUNCHED_VERSION)?.to_str()?).ok()
+}
+
+/// A point that a rule closes while no daemon answers: the rule, and what a refusal there needs.
+struct Closed {
+    adapter: ClaudeCode,
+    point: Point,
+    tested: Tested,
+    rule: RuleName,
+    /// Whether the harness was refused this end before, so that it is let go now.
+    is_let_go: bool,
+}
+
+impl Closed {
+    /// The point of `body`, an input of a harness of the version `version`, where that version is
+    /// tested, the harness takes a refusal at the point, and a rule of the table of `home` closes it.
+    fn of(home: &Path, version: &HarnessVersion, body: &[u8]) -> Option<Self> {
+        let adapter = ClaudeCode::observing();
+        let (point, tested) = adapter.hooked(body, Some(version))?;
+        let tested = tested?;
+        let can = adapter.declaration().points.get(&point)?;
+        if !can.and(point.most()).refuse {
+            return None;
+        }
+        match fallback(home, point) {
+            Fallback::Open => None,
+            Fallback::Closed(rule) => Some(Self {
+                adapter,
+                point,
+                tested,
+                rule,
+                is_let_go: matches!(point, Point::AgentSaysDone | Point::WorkerStopped)
+                    && refused_before(body),
+            }),
+        }
+    }
+
+    /// What the harness reads: the refusal of the rule, in its form, or nothing where the end is let
+    /// go.
+    fn reply(&self) -> Vec<u8> {
+        if self.is_let_go {
+            return Vec::new();
+        }
+        let can = self.adapter.declaration().points[&self.point];
+        let answer = Fallback::Closed(self.rule.clone()).answer(self.point, can);
+        self.adapter.reply(self.point, &answer, Some(&self.tested))
+    }
+}
+
+/// Whether `body`, the input of an end, says that the harness goes on since a hook refused an end
+/// before.
+fn refused_before(body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct End {
+        #[serde(default)]
+        stop_hook_active: bool,
+    }
+    serde_json::from_slice::<End>(body).is_ok_and(|end| end.stop_hook_active)
 }
 
 /// The home that the words of a hook or of the status line name after `--home`: setup names it so
@@ -407,34 +510,72 @@ fn handed(
     if cut {
         return Delivered::Dropped(Dropped::TooLarge);
     }
+    let stated = around.stated.as_ref();
     let Some(stamp) = around.stamp else {
+        if let Some(closed) = stated.and_then(|version| Closed::of(home, version, body)) {
+            let _ = output.write_all(&closed.reply());
+            let _ = output.flush();
+        }
         return Delivered::Dropped(Dropped::NoSeed);
     };
     let mut headers = vec![(STAMP, stamp.text())];
     if let Some(process) = around.harness {
         headers.push((HARNESS_PROCESS, process.to_string()));
     }
-    let version = around.stated.as_ref().map(HarnessVersion::as_str);
-    if let Some(version) = version {
-        headers.push((HARNESS_VERSION, version.to_owned()));
+    if let Some(version) = stated {
+        headers.push((HARNESS_VERSION, version.as_str().to_owned()));
     }
-    let wait = around.wait_for(harness, body, &SystemClock);
+    let (wait, closed_wait) = around.waits_for(harness, body, &SystemClock);
+    let most = stated.map_or(wait, |_| wait.max(closed_wait));
     let body: Arc<[u8]> = body.as_slice().into();
-    match post(home, &format!("{HOOKS}{harness}"), &headers, &body, wait) {
-        Ok(answered) if answered.status == 200 => {
-            let _ = output.write_all(&answered.body);
-            let _ = output.flush();
-            return Delivered::Answered;
+    let began = SystemClock.now();
+    let spent = || {
+        SystemClock
+            .now()
+            .since(began)
+            .unwrap_or(hive_core::time::Duration::ZERO)
+    };
+    let asked = posted(home, &format!("{HOOKS}{harness}"), &headers, &body, most);
+    let mut came = answer_of(&asked, wait);
+    let mut closed = None;
+    if !matches!(&came, Ok(answered) if answered.status == 200)
+        && let Some(found) = stated.and_then(|version| Closed::of(home, version, &body))
+    {
+        // The answer may still be on its way: the shim waits on for it (the module doc).
+        if came
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::TimedOut)
+        {
+            let spent = Duration::from_millis(spent().as_millis());
+            came = answer_of(&asked, closed_wait.saturating_sub(spent));
         }
-        Ok(answered) if matches!(answered.status, 400 | 404 | 405 | 413) => {
-            return Delivered::Dropped(Dropped::Refused);
-        }
-        Ok(_) | Err(_) => {}
+        closed = Some(found);
     }
-    let note = Note {
-        stated: version.map(str::to_owned),
+    if let Ok(answered) = &came
+        && answered.status == 200
+    {
+        let _ = output.write_all(&answered.body);
+        let _ = output.flush();
+        return Delivered::Answered;
+    }
+    let mut note = Note {
+        stated: stated.map(|version| version.as_str().to_owned()),
+        waited: stated.map(|_| spent()),
         ..Note::default()
     };
+    if let Some(closed) = closed {
+        let _ = output.write_all(&closed.reply());
+        let _ = output.flush();
+        let rule = Some(closed.rule.as_str().to_owned());
+        if closed.is_let_go {
+            note.let_go = rule;
+        } else {
+            note.closed = rule;
+        }
+    }
+    if matches!(&came, Ok(answered) if matches!(answered.status, 400 | 404 | 405 | 413)) {
+        return Delivered::Dropped(Dropped::Refused);
+    }
     match spool::keep_noted(home, harness, &stamp, &note, &body, &around.bound) {
         Ok(Kept::File(file)) => Delivered::Spooled(file),
         Ok(Kept::Full(_)) => Delivered::Dropped(Dropped::SpoolFull),
@@ -454,6 +595,38 @@ pub fn post(
     body: &Arc<[u8]>,
     wait: Duration,
 ) -> io::Result<Answered> {
+    answer_of(&posted(home, target, more, body, wait), wait)
+}
+
+/// The answer of the request `posted`, or an error where none came within `wait`: a request that
+/// is still on its way can be asked again for its answer.
+fn answer_of(
+    posted: &io::Result<mpsc::Receiver<io::Result<Answered>>>,
+    wait: Duration,
+) -> io::Result<Answered> {
+    let came = match posted {
+        Ok(came) => came,
+        Err(error) => return Err(io::Error::new(error.kind(), error.to_string())),
+    };
+    came.recv_timeout(wait).unwrap_or_else(|why| {
+        Err(io::Error::new(
+            match why {
+                mpsc::RecvTimeoutError::Timeout => io::ErrorKind::TimedOut,
+                mpsc::RecvTimeoutError::Disconnected => io::ErrorKind::BrokenPipe,
+            },
+            "the daemon did not answer within the wait",
+        ))
+    })
+}
+
+/// Posts `body` as [`post`] does, and gives where its answer comes, within `wait` at most.
+fn posted(
+    home: &Path,
+    target: &str,
+    more: &[(&str, String)],
+    body: &Arc<[u8]>,
+    wait: Duration,
+) -> io::Result<mpsc::Receiver<io::Result<Answered>>> {
     let file = read_api_file(home)?;
     let nonce = Nonce::from_bytes(nonce_bytes().map_err(io::Error::other)?);
     let mut head = format!(
@@ -475,12 +648,7 @@ pub fn post(
         .spawn(move || {
             let _ = said.send(asked(&file, &nonce, &head, &body, wait));
         })?;
-    came.recv_timeout(wait).unwrap_or_else(|_| {
-        Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "the daemon did not answer within the wait",
-        ))
-    })
+    Ok(came)
 }
 
 /// Asks one request on a connection of its own, and takes its answer where it carries the proof of
