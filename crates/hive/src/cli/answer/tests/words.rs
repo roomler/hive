@@ -62,6 +62,23 @@ fn yes_and_no_choose_nothing_where_no_single_option_says_so() {
     }
 }
 
+/// The daemon offers the refusal alone where it cannot show the call. A yes to such an item is told
+/// where the call can be allowed, and not to choose an option that is not there.
+#[test]
+fn a_yes_to_an_item_that_can_be_refused_alone_says_where_it_is_allowed() {
+    for item in [permission_of(&[DENY]), wordless(permission_of(&[DENY]))] {
+        let refused = body(&item, &words(None, "yes")).unwrap_err();
+        assert_eq!(
+            refused,
+            "Item 3 offers no yes, as it does not show the whole of what it asks to be allowed: no refuses it here, and it is allowed in the session itself alone."
+        );
+        assert_eq!(body(&item, &words(None, "no")), Ok(asked(Some(0), None)));
+    }
+    // An item that offers something else says of its own options what it does not know.
+    let refused = body(&permission_of(&[ALWAYS, DENY]), &words(None, "yes")).unwrap_err();
+    assert!(refused.contains("choose one with --option"), "{refused}");
+}
+
 #[test]
 fn a_permission_that_is_not_shown_whole_can_be_refused_and_not_granted() {
     let cut = |text: &dyn Fn(&mut Said) -> &mut Option<hive_api::contract::inbox::Words>| {

@@ -72,6 +72,13 @@ fn refuses_by_place(item: &InboxItemView, place: usize) -> bool {
         && (0..place).all(|place| words_of(item, place).is_none_or(|said| said.text == allow))
 }
 
+/// Whether the permission `item` can be refused alone: every option that it offers refuses the call.
+fn refused_alone(item: &InboxItemView) -> bool {
+    let mut places = (0..u32::MAX).take(item.options.len());
+    !item.options.is_empty()
+        && places.all(|place| verdict(item, place) == Some(PermissionVerdict::Deny))
+}
+
 /// Whether the option at `place`, from 0, of the permission `item` may be chosen: it refuses the call,
 /// or the daemon gave the question and the words of every option whole, so that the person sees what
 /// they let run, and what they could choose instead.
@@ -122,6 +129,12 @@ pub fn body(item: &InboxItemView, words: &Words) -> Result<AnswerRequest, String
             let mut those = (0..offered).filter(|place| verdict(item, *place) == Some(asked));
             match (those.next(), those.next()) {
                 (Some(place), None) => (Some(place), None),
+                // The daemon offers the refusal alone where it cannot show the call.
+                _ if asked == PermissionVerdict::Allow && refused_alone(item) => {
+                    return Err(format!(
+                        "Item {number} offers no yes, as it does not show the whole of what it asks to be allowed: no refuses it here, and it is allowed in the session itself alone."
+                    ));
+                }
                 _ => {
                     return Err(format!(
                         "Item {number} does not say which of its options is {lone}: choose one with --option."
