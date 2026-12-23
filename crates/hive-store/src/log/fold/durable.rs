@@ -35,7 +35,7 @@ pub(crate) fn event(
 }
 
 /// [`event`], with the run and the agent of its envelope where given, and its data.
-fn event_with(
+pub(crate) fn event_with(
     n: u64,
     when: Timestamp,
     of: Option<(RunId, AgentId)>,
@@ -92,7 +92,7 @@ fn widen(span: Option<Span>, when: Timestamp) -> Span {
 }
 
 /// The run that names the part of a session.
-fn part_of(session: SessionId) -> RunId {
+pub(crate) fn part_of(session: SessionId) -> RunId {
     session
         .to_string()
         .parse()
@@ -116,9 +116,27 @@ pub(crate) struct Durable {
     /// session of the agent continues it, as the tree joins a session to the latest of its agent.
     /// The record of a run holds it, so a later event takes it back with the run.
     latest: BTreeMap<AgentId, (Timestamp, ExternalId)>,
+    /// Whether it says which group is a part ([`Durable::beside_others`]).
+    says_parts: bool,
 }
 
 impl Durable {
+    /// One that is followed beside a projection that keeps no record of what a folded part leaves,
+    /// so it says which group is a part (`Parted::apart`). Alone it keeps the default: its own
+    /// record holds what its parts leave.
+    pub(crate) fn beside_others() -> Self {
+        Self {
+            says_parts: true,
+            ..Self::default()
+        }
+    }
+
+    /// The agents of a run.
+    fn agents_of(&self, run: RunId) -> impl Iterator<Item = AgentId> + '_ {
+        let of_run = self.agents.iter().filter(move |(_, (of, _))| *of == run);
+        of_run.map(|(agent, _)| *agent)
+    }
+
     /// How many entries it holds: each session with each of its events, each run and each agent.
     pub(crate) fn held(&self) -> usize {
         let events: usize = self.sessions.values().map(|spell| spell.events.len()).sum();
@@ -205,7 +223,10 @@ impl Projection for Durable {
     }
 
     fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            says_parts: self.says_parts,
+            ..Self::default()
+        };
     }
 }
 
@@ -296,6 +317,21 @@ impl Parted for Durable {
             .map(|(agent, (when, id))| format!("latest {agent} {when} {}", id.as_str()));
         let lines: Vec<String> = runs.chain(agents).chain(latest).collect();
         Some(lines.join("\n"))
+    }
+
+    /// Of the part of a session the agent of its run, where that stands, and of a run an agent of
+    /// its own, where a session of the run stands.
+    fn apart(&self, group: &Group) -> Option<AgentId> {
+        if !self.says_parts {
+            return None;
+        }
+        self.sessions
+            .iter()
+            .filter(|(session, spell)| {
+                group.sessions.contains(session)
+                    || (spell.run).is_some_and(|run| group.runs.contains(&run))
+            })
+            .find_map(|(_, spell)| self.agents_of(spell.run?).next())
     }
 
     fn take_back(&mut self, _: &Group, record: &str) -> Result<(), StoreError> {
