@@ -34,6 +34,7 @@
 
 pub mod follow;
 mod show;
+pub mod wire;
 
 #[cfg(test)]
 mod tests;

@@ -1,0 +1,185 @@
+//! The tool that runs in a session, from the events of its tool calls.
+//!
+//! A person who reads along sees nothing new while a tool runs for minutes. The event log knows of
+//! the call before the harness writes its result, so the view says what runs and since when. It
+//! says so beside the conversation, never as a line of it.
+
+use std::collections::BTreeMap;
+
+use hive_api::contract::cursor::Cursor;
+use hive_api::contract::live::{EventItem, EventPage};
+use hive_core::event::{Data, Event, ReadEvent};
+use hive_core::time::Timestamp;
+
+/// The kinds of the events that this reads, as the parameter `kind` names them: the calls and their
+/// ends, and the turns, at whose start and end no call of before still runs.
+pub const KINDS: &str = "tool.called,tool.finished,turn.started,turn.ended";
+
+/// The calls of a session that did not finish.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Running {
+    /// The cursor of the last event read, which the next page starts after.
+    after: Option<Cursor>,
+    /// The calls, by the harness's id of each, or by the event's where the harness gives none.
+    open: BTreeMap<String, (String, Timestamp)>,
+}
+
+impl Running {
+    /// The cursor to ask for events after, or `None` before the first page.
+    pub fn after(&self) -> Option<&Cursor> {
+        self.after.as_ref()
+    }
+
+    /// Takes a page of the events. Whether more follow it.
+    pub fn take(&mut self, page: &EventPage) -> bool {
+        for item in &page.items {
+            if let EventItem::Read { event, .. } = item
+                && let Ok(ReadEvent::Read(event)) = event.read()
+            {
+                self.event(&event);
+            }
+            self.after = Some(item.cursor().clone());
+        }
+        match &page.next {
+            Some(next) => {
+                self.after = Some(next.clone());
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Takes one event.
+    fn event(&mut self, event: &Event) {
+        match &event.data {
+            Data::ToolCalled(called) => {
+                let id = called
+                    .harness_id
+                    .as_ref()
+                    .map_or_else(|| event.id.to_string(), |id| id.as_str().to_owned());
+                self.open
+                    .insert(id, (called.tool.as_str().to_owned(), event.at));
+            }
+            Data::ToolFinished(finished) => match &finished.harness_id {
+                Some(id) => {
+                    self.open.remove(id.as_str());
+                }
+                // Without an id of the harness the end is that of the tool's oldest call.
+                None => {
+                    let oldest = (self.open.iter())
+                        .filter(|(_, (tool, _))| tool == finished.tool.as_str())
+                        .min_by_key(|(_, (_, at))| *at)
+                        .map(|(id, _)| id.clone());
+                    if let Some(id) = oldest {
+                        self.open.remove(&id);
+                    }
+                }
+            },
+            Data::TurnStarted(_) | Data::TurnEnded(_) => self.open.clear(),
+            _ => {}
+        }
+    }
+
+    /// The call that was made last of those that did not finish: the tool, and since when.
+    pub fn last(&self) -> Option<(String, Timestamp)> {
+        self.open.values().max_by_key(|(_, at)| *at).cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hive_core::strategy::examples;
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    /// The event of an example of `hive-core` of a tool call, with this kind, second and data. A
+    /// reader takes an id as its writer gave it.
+    fn event(kind: &str, second: u32, data: &Value) -> Value {
+        let example = examples()
+            .into_iter()
+            .find(|event| matches!(event.data, Data::ToolCalled(_)))
+            .expect("an example of a call");
+        let mut event = serde_json::to_value(&example).expect("an event is written");
+        event["kind"] = json!(kind);
+        event["at"] = json!(format!("2026-12-06T10:00:{second:02}.000Z"));
+        event["data"] = data.clone();
+        event["id"] = json!(format!("019af463-8f9b-7004-8203-0405060708{second:02}"));
+        event
+    }
+
+    fn called(second: u32, id: Option<&str>, tool: &str) -> Value {
+        let data = json!({ "harness_id": id, "tool": tool, "class": null });
+        event("tool.called", second, &data)
+    }
+
+    fn finished(second: u32, id: Option<&str>, tool: &str) -> Value {
+        let data = json!({ "harness_id": id, "tool": tool, "outcome": "ok" });
+        event("tool.finished", second, &data)
+    }
+
+    fn page(events: &[Value], next: Option<&str>) -> EventPage {
+        let items: Vec<Value> = (1..)
+            .zip(events)
+            .map(|(at, event)| {
+                json!({
+                    "state": "read", "cursor": format!("store.{at}"), "again": false,
+                    "event": event, "stored_version": 1,
+                })
+            })
+            .collect();
+        serde_json::from_value(json!({
+            "cursor": "store.99", "at": "2026-12-06T10:01:00.000Z", "narrowed": null,
+            "items": items, "next": next,
+        }))
+        .expect("a page")
+    }
+
+    fn last_of(events: &[Value]) -> Option<String> {
+        let mut running = Running::default();
+        assert!(!running.take(&page(events, None)));
+        running.last().map(|(tool, _)| tool)
+    }
+
+    #[test]
+    fn the_call_that_runs_is_the_last_that_did_not_finish() {
+        let calls = [called(1, Some("a"), "Bash"), called(2, Some("b"), "Read")];
+        assert_eq!(last_of(&calls).as_deref(), Some("Read"));
+        let mut one = calls.to_vec();
+        one.push(finished(3, Some("b"), "Read"));
+        assert_eq!(last_of(&one).as_deref(), Some("Bash"));
+        one.push(finished(4, Some("a"), "Bash"));
+        assert_eq!(last_of(&one), None);
+    }
+
+    #[test]
+    fn a_call_without_an_id_ends_with_the_end_of_its_tool() {
+        let mut events = vec![called(1, None, "Bash"), called(2, None, "Read")];
+        events.push(finished(3, None, "Read"));
+        assert_eq!(last_of(&events).as_deref(), Some("Bash"));
+    }
+
+    #[test]
+    fn no_call_runs_past_the_end_of_its_turn() {
+        let ended = event(
+            "turn.ended",
+            3,
+            &json!({ "cause": { "kind": "interrupted" } }),
+        );
+        assert_eq!(last_of(&[called(1, Some("a"), "Bash"), ended]), None);
+    }
+
+    #[test]
+    fn the_next_page_starts_after_the_last_event_read() {
+        let mut running = Running::default();
+        assert!(running.after().is_none());
+        assert!(running.take(&page(&[called(1, Some("a"), "Bash")], Some("store.7"))));
+        let after = |running: &Running| running.after().map(|after| after.as_str().to_owned());
+        assert_eq!(after(&running).as_deref(), Some("store.7"));
+        assert!(!running.take(&page(&[finished(2, Some("a"), "Bash")], None)));
+        assert_eq!(after(&running).as_deref(), Some("store.1"));
+        assert_eq!(running.last(), None);
+        assert!(!running.take(&page(&[], None)));
+        assert_eq!(after(&running).as_deref(), Some("store.1"));
+    }
+}
