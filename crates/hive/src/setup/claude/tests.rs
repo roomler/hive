@@ -2,10 +2,12 @@
 //! folder of a profile through the test kit, and writes its own invented settings into it.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use hive_core::id::NodeId;
 use hive_core::place::System;
@@ -45,6 +47,7 @@ enum Call {
     Rights,
     PutRights,
     Folders,
+    Hold,
 }
 
 /// The files of the system, with each call written down, and something done where setup makes a
@@ -130,6 +133,10 @@ impl Files for Watched<'_> {
     fn folders(&self, folder: &Path) -> std::io::Result<Vec<String>> {
         self.saw(Call::Folders, folder);
         OsFiles.folders(folder)
+    }
+    fn hold(&self, file: &Path) -> Result<Box<dyn files::Held + '_>, files::NotHeld> {
+        self.saw(Call::Hold, file);
+        OsFiles.hold(file)
     }
 }
 
@@ -367,7 +374,7 @@ fn without_a_named_profile_the_environment_names_it_and_then_the_users_home() {
 }
 
 /// Setup, its dry run, and undo open the settings file of the profile and the file beside it that
-/// they rename over it, and resolve the folder; nothing else of the profile. The files of the
+/// they rename over it, take the lock over that file, and resolve the folder; nothing else of the profile. The files of the
 /// harness that lie beside the settings, with its credentials among them, are never opened.
 #[test]
 fn setup_opens_no_file_of_the_profile_but_its_settings() {
@@ -401,6 +408,7 @@ fn setup_opens_no_file_of_the_profile_but_its_settings() {
         (Call::Resolve, profile.clone()),
         (Call::Read, settings.clone()),
         (Call::Link, settings.clone()),
+        (Call::Hold, settings.clone()),
         (Call::Create, beside.clone()),
         (Call::Rename, beside.clone()),
         (Call::Rename, settings.clone()),
@@ -754,6 +762,9 @@ impl Files for Linked {
     }
     fn folders(&self, folder: &Path) -> std::io::Result<Vec<String>> {
         OsFiles.folders(folder)
+    }
+    fn hold(&self, file: &Path) -> Result<Box<dyn files::Held + '_>, files::NotHeld> {
+        OsFiles.hold(file)
     }
 }
 
@@ -1364,6 +1375,9 @@ fn the_status_line_runs_in_git_bash_where_the_harness_finds_it() {
         fn folders(&self, _: &Path) -> std::io::Result<Vec<String>> {
             unreachable!()
         }
+        fn hold(&self, _: &Path) -> Result<Box<dyn files::Held + '_>, files::NotHeld> {
+            unreachable!()
+        }
     }
     let none = |_: &str| -> Option<OsString> { None };
     assert_eq!(
@@ -1694,6 +1708,9 @@ impl Files for Refusing {
     }
     fn folders(&self, folder: &Path) -> std::io::Result<Vec<String>> {
         OsFiles.folders(folder)
+    }
+    fn hold(&self, file: &Path) -> Result<Box<dyn files::Held + '_>, files::NotHeld> {
+        OsFiles.hold(file)
     }
 }
 
@@ -2140,5 +2157,756 @@ fn a_profile_that_is_written_again_has_its_line_of_before_said() {
         assert!(output.contains("written again with the key"), "{output}");
         let kept = "before an earlier setup was bash ~/.claude/line.sh\n";
         assert!(output.contains(kept) && output.contains(says), "{output}");
+    }
+}
+
+/// The lock is taken once at a time, by whichever spelling of the profile it is asked for, leaves
+/// nothing in the folder, and is free once it was let go.
+#[test]
+fn one_lock_at_a_time_is_held_over_a_profile_and_nothing_of_it_is_left() {
+    let place = Place::new("setup-lock");
+    std::fs::write(place.settings(), SETTINGS).unwrap();
+    let link = place.root.join("link");
+    link_folder(&place.profile, &link);
+    let held = OsFiles
+        .hold(&place.settings())
+        .unwrap_or_else(|why| panic!("{why:?}"));
+    for profile in [&place.profile, &link] {
+        assert!(
+            matches!(OsFiles.hold(&settings(profile)), Err(files::NotHeld::Other)),
+            "{} is held",
+            profile.display()
+        );
+    }
+    drop(held);
+    let names = || -> Vec<OsString> {
+        let entries = std::fs::read_dir(&place.profile).unwrap();
+        entries.map(|entry| entry.unwrap().file_name()).collect()
+    };
+    assert_eq!(names(), ["settings.json"]);
+    drop(
+        OsFiles
+            .hold(&settings(&link))
+            .unwrap_or_else(|why| panic!("{why:?}")),
+    );
+    assert_eq!(names(), ["settings.json"]);
+}
+
+/// The files of the system, whose lock over a profile answers as a test says, and whose waits take
+/// no time.
+struct Waiting<'a> {
+    files: Watched<'a>,
+    /// What the lock answers at its first looks: `true` where another holds it, `false` where the
+    /// system refuses it. After them it is that of the system.
+    answers: RefCell<VecDeque<bool>>,
+    /// Where links lead at the first looks at one. After them they are those of the system.
+    links: RefCell<VecDeque<Option<PathBuf>>>,
+    waited: Cell<Duration>,
+}
+
+impl Waiting<'_> {
+    fn new(answers: impl IntoIterator<Item = bool>) -> Self {
+        Self {
+            files: Watched::new(),
+            answers: RefCell::new(answers.into_iter().collect()),
+            links: RefCell::default(),
+            waited: Cell::new(Duration::ZERO),
+        }
+    }
+}
+
+impl Files for Waiting<'_> {
+    fn read(&self, path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+        self.files.read(path)
+    }
+    fn link(&self, path: &Path) -> std::io::Result<Option<PathBuf>> {
+        let link = self.links.borrow_mut().pop_front();
+        link.map_or_else(|| self.files.link(path), Ok)
+    }
+    fn create(&self, path: &Path, bytes: &[u8], like: Option<&Path>) -> std::io::Result<()> {
+        self.files.create(path, bytes, like)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        self.files.rename(from, to)
+    }
+    fn remove(&self, path: &Path) -> std::io::Result<()> {
+        self.files.remove(path)
+    }
+    fn folder(&self, path: &Path) -> std::io::Result<()> {
+        self.files.folder(path)
+    }
+    fn remove_folder(&self, path: &Path) -> std::io::Result<()> {
+        self.files.remove_folder(path)
+    }
+    fn resolve(&self, folder: &Path) -> Option<PathBuf> {
+        self.files.resolve(folder)
+    }
+    fn is_file(&self, path: &Path) -> bool {
+        self.files.is_file(path)
+    }
+    fn rights(&self, path: &Path) -> std::io::Result<Option<Rights>> {
+        self.files.rights(path)
+    }
+    fn create_own(&self, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+        self.files.create_own(path, bytes)
+    }
+    fn put_rights(&self, path: &Path, rights: &Rights) -> std::io::Result<()> {
+        self.files.put_rights(path, rights)
+    }
+    fn folders(&self, folder: &Path) -> std::io::Result<Vec<String>> {
+        self.files.folders(folder)
+    }
+    fn hold(&self, file: &Path) -> Result<Box<dyn files::Held + '_>, files::NotHeld> {
+        match self.answers.borrow_mut().pop_front() {
+            Some(true) => Err(files::NotHeld::Other),
+            Some(false) => Err(files::NotHeld::Refused(std::io::Error::other(
+                "an invented refusal",
+            ))),
+            None => self.files.hold(file),
+        }
+    }
+    fn wait(&self, pause: Duration) {
+        self.waited.set(self.waited.get() + pause);
+    }
+}
+
+/// A command that finds the lock held waits ten seconds at most. Once the lock is let go it does
+/// its work, and else it reads and writes nothing, ends with 1 and says that it can be run again. A
+/// folder that refuses the lock is set up all the same, and the command says what is missing.
+#[test]
+fn a_command_waits_for_the_lock_and_goes_on_only_where_the_folder_takes_none() {
+    let writes = |files: &Waiting<'_>| {
+        let calls = files.files.calls();
+        calls
+            .into_iter()
+            .filter(|(call, _)| !matches!(call, Call::Link | Call::Resolve | Call::IsFile))
+            .count()
+    };
+    for more in [&[][..], &["--undo"], &["--http"]] {
+        let place = Place::new("setup-waits");
+        std::fs::write(place.settings(), SETTINGS).unwrap();
+        if more == ["--undo"] {
+            let (code, _, errors) = place.run(&named_words(&place, &[]), &OsFiles);
+            assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+        }
+        let before = read(&place.settings());
+        let words = named_words(&place, more);
+
+        let held = Waiting::new([true; 1000]);
+        let (code, _, errors) = place.run(&words, &held);
+        assert_eq!(code, ExitCode::FAILURE, "{more:?}");
+        assert!(errors.contains("run the command again"), "{errors}");
+        assert_eq!(held.waited.get(), Duration::from_secs(10), "{more:?}");
+        assert_eq!(read(&place.settings()), before);
+        if more != ["--http"] {
+            assert_eq!(writes(&held), 0, "{more:?}: {:?}", held.files.calls());
+        }
+
+        let let_go = Waiting::new([true, true, false, true]);
+        let (code, output, errors) = place.run(&words, &let_go);
+        assert_eq!(code, ExitCode::SUCCESS, "{more:?}: {errors}");
+        assert_eq!(let_go.waited.get(), Duration::from_millis(400));
+        assert!(!output.contains("takes no lock"), "{output}");
+        assert_ne!(read(&place.settings()), before);
+    }
+    let place = Place::new("setup-no-lock");
+    let refused = Waiting::new([false; 1000]);
+    let (code, output, errors) = place.run(&named_words(&place, &[]), &refused);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    assert!(
+        output.contains("takes no lock (an invented refusal)")
+            && output.contains("run one at a time"),
+        "{output}"
+    );
+    assert!(place.settings().is_file());
+}
+
+/// A lock that the system refuses now and then is waited for: only refusals in a row say that the
+/// folder takes none. A link that leads elsewhere once the lock is held is followed again.
+#[test]
+fn the_lock_is_of_the_file_that_the_settings_lead_to_under_it() {
+    let place = Place::new("setup-lock-moves");
+    let files = Waiting::new([false, false, false, false, true, false, false, false, false]);
+    let mut output = Vec::new();
+    let held = hold(&files, &place.settings(), &mut output).unwrap();
+    assert!(held.is_some() && output.is_empty(), "{output:?}");
+    drop(held);
+
+    let [one, other] = ["one", "other"].map(|name| {
+        let folder = place.root.join(name);
+        std::fs::create_dir(&folder).unwrap();
+        folder.join("settings.json")
+    });
+    let files = Waiting::new([]);
+    files.links.borrow_mut().extend([
+        Some(one.clone()),
+        None,
+        Some(other.clone()),
+        None,
+        Some(other.clone()),
+        None,
+    ]);
+    let held = hold(&files, &place.settings(), &mut output).unwrap();
+    let looks: Vec<_> = files.files.calls();
+    assert_eq!(
+        looks,
+        [(Call::Hold, one.clone()), (Call::Hold, other.clone())]
+    );
+    assert!(OsFiles.hold(&one).is_ok(), "the first lock is let go");
+    assert!(matches!(OsFiles.hold(&other), Err(files::NotHeld::Other)));
+    drop(held);
+}
+
+/// A turn of the key holds the lock of every profile of the form, in one order whatever the order of
+/// their records, before it asks the daemon for the new key. Without one of them nothing is turned.
+#[test]
+fn a_turn_of_the_key_takes_every_lock_before_the_key_is_turned() {
+    let place = Place::new("setup-turn-locks");
+    let daemon = FakeDaemon::new();
+    let profiles = ["c", "a", "b"].map(|name| place.root.join(name));
+    for profile in &profiles {
+        std::fs::create_dir(profile).unwrap();
+        let words = ["--config-dir", profile.to_str().unwrap(), "--http"];
+        let (code, _, errors) = place.run_with(&words, &OsFiles, &daemon);
+        assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    }
+    let asked = daemon.asked();
+    let before = profiles.each_ref().map(|profile| read(&settings(profile)));
+    let held = OsFiles
+        .hold(&settings(&profiles[0]))
+        .unwrap_or_else(|why| panic!("{why:?}"));
+    let waits = Waiting::new([]);
+    let (code, _, errors) = place.run_with(&["--turn-key"], &waits, &daemon);
+    assert_eq!(code, ExitCode::FAILURE);
+    assert!(errors.contains("this one changed nothing"), "{errors}");
+    assert_eq!(daemon.asked(), asked, "no key is turned");
+    assert_eq!(
+        profiles.each_ref().map(|profile| read(&settings(profile))),
+        before
+    );
+    drop(held);
+
+    let watched = Watched::new();
+    let (code, _, errors) = place.run_with(&["--turn-key"], &watched, &daemon);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    assert_eq!(daemon.asked().len(), asked.len() + 1);
+    let locked: Vec<PathBuf> = watched
+        .calls()
+        .into_iter()
+        .filter(|(call, _)| *call == Call::Hold)
+        .map(|(_, path)| path)
+        .collect();
+    let order = ["a", "b", "c"].map(|name| settings(&place.root.join(name)));
+    assert_eq!(locked, order, "each lock once, in one order");
+}
+
+/// Undo under a home without a node waits for the lock as any other, and changes nothing without it.
+#[test]
+fn undo_without_a_node_takes_the_lock() {
+    let place = Place::new("setup-lock-no-node");
+    std::fs::write(place.settings(), SETTINGS).unwrap();
+    let (code, _, errors) = place.run(&named_words(&place, &[]), &OsFiles);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    let set = read(&place.settings());
+    let undo = |files: &dyn Files| {
+        let cx = Context {
+            home: &place.root.join("another-home"),
+            files,
+            env: &|_: &str| -> Option<OsString> { None },
+            user: Some(&place.root),
+            binary: Path::new(BINARY),
+            node: None,
+            system: System::here(),
+            daemon: &FakeDaemon::new(),
+        };
+        let mut errors = Vec::new();
+        let words = named_words(&place, &["--undo"]);
+        let code = run(&words, &cx, &mut Vec::new(), &mut errors);
+        (code, String::from_utf8(errors).unwrap())
+    };
+    let held = OsFiles
+        .hold(&place.settings())
+        .unwrap_or_else(|why| panic!("{why:?}"));
+    let waits = Waiting::new([]);
+    let (code, errors) = undo(&waits);
+    assert_eq!(code, ExitCode::FAILURE);
+    assert!(
+        errors.contains("another setup or undo is at work"),
+        "{errors}"
+    );
+    assert_eq!(waits.waited.get(), Duration::from_secs(10));
+    assert_eq!(read(&place.settings()), set);
+    drop(held);
+    let (code, errors) = undo(&OsFiles);
+    assert_eq!(code, ExitCode::FAILURE, "that home holds no record");
+    assert!(
+        errors.contains("the status line is still Hive's"),
+        "{errors}"
+    );
+    assert_ne!(read(&place.settings()), set, "the hooks are taken out");
+}
+
+/// A setup that writes another profile again, whose hooks name a port that the daemon left, takes
+/// the lock of that profile for it, and leaves it as it is without the lock.
+#[test]
+fn a_profile_whose_port_moved_is_written_again_under_its_lock() {
+    let place = Place::new("setup-lock-port");
+    let daemon = FakeDaemon::new();
+    let (code, _, errors) = place.run_with(&named_words(&place, &["--http"]), &OsFiles, &daemon);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    let set = read(&place.settings());
+    daemon.listens.set(4318);
+    let [one, two] = ["one", "two"].map(|name| {
+        let folder = place.root.join(name);
+        std::fs::create_dir(&folder).unwrap();
+        folder
+    });
+    let set_up = |profile: &Path, files: &dyn Files| {
+        let words = ["--config-dir", profile.to_str().unwrap(), "--http"];
+        place.run_with(&words, files, &daemon)
+    };
+    let held = OsFiles
+        .hold(&place.settings())
+        .unwrap_or_else(|why| panic!("{why:?}"));
+    let waits = Waiting::new([]);
+    let (code, _, errors) = set_up(&one, &waits);
+    assert_eq!(code, ExitCode::FAILURE);
+    assert!(
+        errors.contains(&place.settings().display().to_string())
+            && errors.contains("another setup or undo is at work"),
+        "{errors}"
+    );
+    assert_eq!(waits.waited.get(), Duration::from_secs(10));
+    assert_eq!(read(&place.settings()), set);
+    assert!(
+        settings(&one).is_file(),
+        "the profile that was named is set up"
+    );
+    drop(held);
+    let (code, _, errors) = set_up(&two, &OsFiles);
+    assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+    assert_ne!(read(&place.settings()), set, "written with the port of now");
+}
+
+/// Whole runs of the command over one profile at once, in many orders of their calls, over files in
+/// memory: the person's status line stands at every moment in the settings, or in the record of the
+/// home whose status line the settings hold.
+mod at_once {
+    use std::io;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+
+    use super::*;
+
+    /// The person's status line of [`SETTINGS`].
+    const LINE: &str = "bash ~/.claude/line.sh";
+    /// The calls of a turn that lasts until its run ends.
+    const ALL: usize = usize::MAX;
+    /// The calls of a turn that kills its run where it stands.
+    const KILL: usize = usize::MAX - 1;
+
+    /// The files, by their path.
+    type Texts = BTreeMap<PathBuf, Vec<u8>>;
+    /// The turns of a play: which run, and how many calls it makes.
+    type Turns = Vec<(usize, usize)>;
+
+    /// One run of the command, under the first or the second home.
+    #[derive(Clone, Copy, Debug)]
+    enum Run {
+        Set(usize),
+        Undo(usize),
+        Turn,
+    }
+
+    /// What two runs share.
+    struct State {
+        /// The place in `texts` of each file. A file that was renamed keeps its place, and so does
+        /// one that is still being written when another renames it.
+        disk: BTreeMap<PathBuf, usize>,
+        texts: Vec<Vec<u8>>,
+        /// Which run holds the lock over which file.
+        locks: BTreeMap<PathBuf, usize>,
+        turns: Turns,
+        ended: [bool; 2],
+        killed: [bool; 2],
+        /// Which run waits for a lock.
+        blocked: [bool; 2],
+        steps: [usize; 2],
+        /// The first moment at which the line stood nowhere, or the settings were no JSON.
+        lost: Option<String>,
+        log: Vec<String>,
+    }
+
+    struct World<'a> {
+        place: &'a Place,
+        homes: [PathBuf; 2],
+        records: [PathBuf; 2],
+        state: Mutex<State>,
+        moved: Condvar,
+    }
+
+    impl World<'_> {
+        fn state(&self) -> MutexGuard<'_, State> {
+            self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        /// Whether the line stands where it can be found.
+        fn stands(&self, state: &State) -> bool {
+            let json = |path: &Path| -> Option<serde_json::Value> {
+                serde_json::from_slice(&state.texts[*state.disk.get(path)?]).ok()
+            };
+            let Some(settings) = json(&self.place.settings()) else {
+                return false;
+            };
+            let command = settings["statusLine"]["command"]
+                .as_str()
+                .unwrap_or_default();
+            let record = &self.records[usize::from(command.contains("--home"))];
+            command == LINE
+                || (command.contains(" statusline --profile ")
+                    && json(&record.join("record.json"))
+                        .is_some_and(|record| record["chained"] == true)
+                    && json(&record.join("chained.json")).is_some_and(|line| line == LINE))
+        }
+    }
+
+    impl State {
+        /// The run that makes the next call: that of the first turn which is not used up, and after
+        /// the turns the first run that can.
+        fn next(&mut self) -> Option<usize> {
+            while let Some((run, left)) = self.turns.first().copied() {
+                if left == KILL {
+                    self.killed[run] = true;
+                    self.end(run);
+                } else if left > 0 && !self.ended[run] && !self.blocked[run] {
+                    return Some(run);
+                }
+                self.turns.remove(0);
+            }
+            (0..2).find(|run| !self.ended[*run] && !self.blocked[*run])
+        }
+
+        /// Ends a run, and lets go of its lock, as the system does.
+        fn end(&mut self, run: usize) {
+            self.ended[run] = true;
+            self.locks.retain(|_, holder| *holder != run);
+            self.blocked = [false; 2];
+        }
+    }
+
+    /// The files as one of the two runs has them: each call waits for the turn of its run.
+    struct Hands<'a>(&'a World<'a>, usize);
+
+    impl Hands<'_> {
+        /// Does one call. A call that gives `None` waits for a lock, and is done again once a lock
+        /// was let go.
+        fn step<T>(
+            &self,
+            what: &str,
+            path: &Path,
+            mut call: impl FnMut(&mut State) -> Option<T>,
+        ) -> T {
+            let Self(world, me) = *self;
+            let mut state = world.state();
+            loop {
+                let next = state.next();
+                world.moved.notify_all();
+                if state.killed[me] {
+                    drop(state);
+                    std::panic::resume_unwind(Box::new("killed"));
+                }
+                if next != Some(me) {
+                    state = world
+                        .moved
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    continue;
+                }
+                let Some(done) = call(&mut state) else {
+                    state.blocked[me] = true;
+                    continue;
+                };
+                if let Some(turn) = state.turns.first_mut()
+                    && turn.1 != ALL
+                {
+                    turn.1 -= 1;
+                }
+                state.steps[me] += 1;
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                state.log.push(format!("{me} {what} {name}"));
+                if state.lost.is_none() && !world.stands(&state) {
+                    state.lost = Some(state.log.join(", "));
+                }
+                return done;
+            }
+        }
+    }
+
+    struct Held<'a>(&'a Hands<'a>, PathBuf);
+
+    impl files::Held for Held<'_> {}
+
+    impl Drop for Held<'_> {
+        fn drop(&mut self) {
+            // The system lets go of the lock of a killed run ([`State::end`]).
+            if !std::thread::panicking() {
+                self.0.step("lets go", &self.1, |state| {
+                    state.blocked = [false; 2];
+                    state.locks.remove(&self.1)
+                });
+            }
+        }
+    }
+
+    impl Files for Hands<'_> {
+        fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
+            self.step("reads", path, |state| {
+                Some(Ok(state.disk.get(path).map(|at| state.texts[*at].clone())))
+            })
+        }
+        fn link(&self, _: &Path) -> io::Result<Option<PathBuf>> {
+            Ok(None)
+        }
+        fn create(&self, path: &Path, bytes: &[u8], _: Option<&Path>) -> io::Result<()> {
+            let at = self.step("makes", path, |state| {
+                if state.disk.contains_key(path) {
+                    return Some(Err(io::Error::from(ErrorKind::AlreadyExists)));
+                }
+                state.texts.push(Vec::new());
+                let at = state.texts.len() - 1;
+                state.disk.insert(path.to_owned(), at);
+                Some(Ok(at))
+            })?;
+            self.step("fills", path, |state| {
+                state.texts[at] = bytes.to_vec();
+                Some(Ok(()))
+            })
+        }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.step("renames to", to, |state| {
+                let Some(at) = state.disk.remove(from) else {
+                    return Some(Err(ErrorKind::NotFound.into()));
+                };
+                state.disk.insert(to.to_owned(), at);
+                Some(Ok(()))
+            })
+        }
+        fn remove(&self, path: &Path) -> io::Result<()> {
+            self.step("removes", path, |state| {
+                let gone = state.disk.remove(path);
+                Some(gone.map(|_| ()).ok_or(ErrorKind::NotFound.into()))
+            })
+        }
+        fn folder(&self, _: &Path) -> io::Result<()> {
+            Ok(())
+        }
+        fn remove_folder(&self, _: &Path) -> io::Result<()> {
+            Ok(())
+        }
+        fn resolve(&self, folder: &Path) -> Option<PathBuf> {
+            Some(folder.to_owned())
+        }
+        fn is_file(&self, _: &Path) -> bool {
+            false
+        }
+        fn rights(&self, _: &Path) -> io::Result<Option<Rights>> {
+            Ok(None)
+        }
+        fn create_own(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+            self.create(path, bytes, None)
+        }
+        fn put_rights(&self, _: &Path, _: &Rights) -> io::Result<()> {
+            Ok(())
+        }
+        fn folders(&self, folder: &Path) -> io::Result<Vec<String>> {
+            self.step("lists", folder, |state| {
+                let names: BTreeSet<String> = state
+                    .disk
+                    .keys()
+                    .filter_map(|path| path.strip_prefix(folder).ok()?.to_str())
+                    .filter_map(|below| below.split_once(std::path::MAIN_SEPARATOR))
+                    .map(|(name, _)| name.to_owned())
+                    .collect();
+                Some(Ok(names.into_iter().collect()))
+            })
+        }
+        fn hold(&self, file: &Path) -> Result<Box<dyn files::Held + '_>, files::NotHeld> {
+            self.step("holds", file, |state| {
+                if state.locks.contains_key(file) {
+                    return None;
+                }
+                state.locks.insert(file.to_owned(), self.1);
+                Some(())
+            });
+            Ok(Box::new(Held(self, file.to_owned())))
+        }
+    }
+
+    /// What a play left.
+    struct Played {
+        files: Texts,
+        steps: [usize; 2],
+        /// The calls until the line stood nowhere, where it did.
+        lost: Option<String>,
+    }
+
+    /// Does the runs over these files, their calls in the order of `turns`. `http` gives the first
+    /// run the form `http`.
+    fn play(place: &Place, files: &Texts, runs: &[Run], http: bool, turns: Turns) -> Played {
+        let homes = [place.home.clone(), place.root.join("second-home")];
+        let world = World {
+            place,
+            records: [0, 1].map(|home: usize| {
+                let folder = Folder::new(place.profile.to_str().unwrap()).unwrap();
+                let spelled = Spelling::of(System::here(), &folder).folder().unwrap();
+                record_folder(&homes[home], &entries::profile_key(node(), &spelled))
+            }),
+            homes,
+            state: Mutex::new(State {
+                disk: files.keys().cloned().zip(0..).collect(),
+                texts: files.values().cloned().collect(),
+                locks: BTreeMap::new(),
+                turns,
+                ended: [runs.is_empty(), runs.len() < 2],
+                killed: [false; 2],
+                blocked: [false; 2],
+                steps: [0; 2],
+                lost: None,
+                log: Vec::new(),
+            }),
+            moved: Condvar::new(),
+        };
+        let one = |me: usize, run: Run| {
+            let (home, mut words) = match run {
+                Run::Set(home) => (home, named_words(place, &[])),
+                Run::Undo(home) => (home, named_words(place, &["--undo"])),
+                Run::Turn => (0, vec!["--turn-key"]),
+            };
+            if http {
+                words.push("--http");
+            }
+            let daemon = FakeDaemon::new();
+            // Each run gets a key of its own.
+            *daemon.turns.borrow_mut() = u32::try_from(me).unwrap() * 10;
+            let cx = Context {
+                home: &world.homes[home],
+                files: &Hands(&world, me),
+                env: &|_| None,
+                user: Some(&place.root),
+                binary: Path::new(BINARY),
+                node: Some(node()),
+                system: System::here(),
+                daemon: &daemon,
+            };
+            // A run that loses the race may end with 1. What counts is what stands.
+            let _ = super::super::run(&words, &cx, &mut Vec::new(), &mut Vec::new());
+        };
+        std::thread::scope(|scope| {
+            for (me, run) in runs.iter().enumerate() {
+                let (world, one) = (&world, &one);
+                scope.spawn(move || {
+                    let done =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| one(me, *run)));
+                    let mut state = world.state();
+                    let killed = state.killed[me];
+                    state.end(me);
+                    world.moved.notify_all();
+                    drop(state);
+                    if let Err(why) = done
+                        && !killed
+                    {
+                        std::panic::resume_unwind(why);
+                    }
+                });
+            }
+        });
+        let state = world.state();
+        Played {
+            files: state
+                .disk
+                .iter()
+                .map(|(path, at)| (path.clone(), state.texts[*at].clone()))
+                .collect(),
+            steps: state.steps,
+            lost: state.lost.clone(),
+        }
+    }
+
+    /// Plays every pair of runs that can meet at a profile in every order of their calls with three
+    /// changes of turn, of which it takes each `stride`th, and each run killed after each of its
+    /// calls beside one that comes then. It gives the count of the orders.
+    fn play_all(stride: usize) -> usize {
+        let place = Place::new("setup-at-once");
+        let clean: Texts = [(place.settings(), SETTINGS.to_vec())].into();
+        let alone = |files: &Texts, run: Run, http: bool| {
+            let played = play(&place, files, &[run], http, Vec::new());
+            assert_eq!(played.lost, None, "{run:?} alone");
+            played
+        };
+        let set = alone(&clean, Run::Set(0), false).files;
+        let http = alone(&clean, Run::Set(0), true).files;
+        assert!(set != clean && http != clean && http != set);
+        let mut plays: Vec<(&Texts, [Run; 2], Turns)> = Vec::new();
+        for (before, runs) in [
+            (&clean, [Run::Set(0), Run::Set(0)]),
+            (&clean, [Run::Set(0), Run::Set(1)]),
+            (&clean, [Run::Set(0), Run::Undo(0)]),
+            (&set, [Run::Undo(0), Run::Set(0)]),
+            (&set, [Run::Undo(0), Run::Set(1)]),
+            (&set, [Run::Undo(0), Run::Undo(0)]),
+            (&http, [Run::Turn, Run::Undo(0)]),
+            (&http, [Run::Turn, Run::Turn]),
+            (&http, [Run::Turn, Run::Set(0)]),
+        ] {
+            let [first, second] = runs.map(|run| alone(before, run, false).steps[0]);
+            let mut orders = Vec::new();
+            for one in 0..=first {
+                for two in 1..=second {
+                    for three in 1..=first {
+                        orders.push(vec![(0, one), (1, two), (0, three), (1, ALL)]);
+                    }
+                }
+            }
+            let taken = orders.into_iter().step_by(stride);
+            let killed = (0..=first).map(|calls| vec![(0, calls), (0, KILL)]);
+            plays.extend(taken.chain(killed).map(|turns| (before, runs, turns)));
+        }
+        let at = AtomicUsize::new(0);
+        let lost = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    while let Some((before, runs, turns)) =
+                        plays.get(at.fetch_add(1, Ordering::Relaxed))
+                    {
+                        let played = play(&place, before, runs, false, turns.clone());
+                        if let Some(calls) = played.lost {
+                            lost.lock().unwrap().push(format!("{runs:?}: {calls}"));
+                        }
+                    }
+                });
+            }
+        });
+        let mut lost = lost.into_inner().unwrap();
+        lost.sort_by_key(String::len);
+        assert!(
+            lost.is_empty(),
+            "in {} of {} orders the person's status line stood nowhere for a moment, the shortest {}: look at alone in crates/hive/src/setup/claude/mod.rs",
+            lost.len(),
+            plays.len(),
+            lost[0]
+        );
+        plays.len()
+    }
+
+    #[test]
+    fn two_runs_over_one_profile_never_lose_the_status_line_of_the_person() {
+        assert!(play_all(23) > 1000);
+    }
+
+    #[test]
+    #[ignore = "by hand, after a change to what the command writes: every order that the test beside it takes a part of"]
+    fn two_runs_over_one_profile_in_every_order_never_lose_the_status_line_of_the_person() {
+        println!("{} orders", play_all(1));
     }
 }

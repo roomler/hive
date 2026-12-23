@@ -3,12 +3,29 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// The most links that setup follows from a settings file to the file that it names.
 const LINKS_MOST: usize = 40;
 
 /// The ending of the file that setup writes beside a file, before it renames it over the file.
 pub const BESIDE: &str = ".hive-new";
+
+/// The ending of the file beside a settings file that holds the lock on Windows ([`Files::hold`]).
+#[cfg(windows)]
+const LOCK: &str = ".hive-lock";
+
+/// The lock over one settings file, which is let go when it is dropped.
+pub trait Held {}
+
+/// Why a lock over a settings file was not taken.
+#[derive(Debug)]
+pub enum NotHeld {
+    /// Another process holds it.
+    Other,
+    /// The system takes no such lock here, as on some folders of a network.
+    Refused(io::Error),
+}
 
 /// The files that setup reads and writes. Every path that setup opens goes through it.
 pub trait Files {
@@ -49,6 +66,40 @@ pub trait Files {
     /// The names of the folders in a folder of Hive's home, and none where it is not there: setup
     /// lists the records of its home, and no folder of a profile.
     fn folders(&self, folder: &Path) -> io::Result<Vec<String>>;
+    /// Takes the lock over a settings file, which is no link, for as long as what it gives stands.
+    /// It never waits.
+    ///
+    /// The lock belongs to the file and to no home, so two homes meet at it, and it ends with the
+    /// process that holds it, however that ends. On macOS and Linux it is the lock of the system
+    /// (`flock`) on the folder of the file, which makes no file. A folder takes no such lock on
+    /// Windows. There it is a file beside the settings, `settings.json.hive-lock`, opened so that
+    /// no other process opens it, and which the system removes when it is closed. A loss of power
+    /// may leave that file, and it then holds nobody up, since the lock is the open file.
+    fn hold(&self, file: &Path) -> Result<Box<dyn Held + '_>, NotHeld>;
+    /// Waits before the next look at a lock that is held.
+    fn wait(&self, pause: Duration) {
+        crate::daemon::sources::pause(pause);
+    }
+}
+
+/// The open file is the lock on Windows, and its close lets go.
+#[cfg(windows)]
+impl Held for std::fs::File {}
+
+/// The open folder whose lock [`OsFiles`] holds.
+#[cfg(not(windows))]
+struct Lock(std::fs::File);
+
+#[cfg(not(windows))]
+impl Held for Lock {}
+
+#[cfg(not(windows))]
+impl Drop for Lock {
+    /// Unlocks, where the close alone would leave the lock to a copy of the open folder, which a
+    /// process that is being started has.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 /// The rights of a file, as setup keeps them to put them back.
@@ -219,6 +270,40 @@ impl Files for OsFiles {
     fn is_file(&self, path: &Path) -> bool {
         path.is_file()
     }
+
+    #[cfg(not(windows))]
+    fn hold(&self, file: &Path) -> Result<Box<dyn Held + '_>, NotHeld> {
+        let folder =
+            std::fs::File::open(file.parent().unwrap_or(file)).map_err(NotHeld::Refused)?;
+        match folder.try_lock() {
+            Ok(()) => Ok(Box::new(Lock(folder))),
+            Err(std::fs::TryLockError::WouldBlock) => Err(NotHeld::Other),
+            Err(std::fs::TryLockError::Error(why)) => Err(NotHeld::Refused(why)),
+        }
+    }
+
+    #[cfg(windows)]
+    fn hold(&self, file: &Path) -> Result<Box<dyn Held + '_>, NotHeld> {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+
+        let held = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(named(file, LOCK));
+        match held {
+            Ok(held) => Ok(Box::new(held)),
+            Err(why) if why.raw_os_error() == Some(ERROR_SHARING_VIOLATION.cast_signed()) => {
+                Err(NotHeld::Other)
+            }
+            Err(why) => Err(NotHeld::Refused(why)),
+        }
+    }
 }
 
 /// Why a file was not written.
@@ -269,10 +354,25 @@ pub fn through_links(files: &dyn Files, path: &Path) -> Result<PathBuf, NotWritt
     Err(NotWritten::Links)
 }
 
+/// What the lock over a settings file is of, as [`Files::hold`] takes it: the folder of the file, and on
+/// Windows the file as well. Two spellings of one give one. `None` where the folder is not there.
+pub fn lock_of(files: &dyn Files, file: &Path) -> Option<PathBuf> {
+    let folder = files.resolve(file.parent()?)?;
+    Some(match file.file_name() {
+        Some(name) if cfg!(windows) => folder.join(name),
+        _ => folder,
+    })
+}
+
 /// The file beside a file, that setup writes before it renames it over the file.
 pub fn beside(path: &Path) -> PathBuf {
+    named(path, BESIDE)
+}
+
+/// The file beside a file, of its name and this ending.
+fn named(path: &Path, ending: &str) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(BESIDE);
+    name.push(ending);
     path.with_file_name(name)
 }
 
