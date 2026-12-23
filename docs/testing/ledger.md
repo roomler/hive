@@ -153,7 +153,7 @@ Row `command`. Each command of the table of commands that is in the binary, by i
 | `check` | phase 1, B11 | none | [crates/hive/src/cli/check/mod.rs](../../crates/hive/src/cli/check/mod.rs) | tested |
 | `completions` | phase 1, B15 | none | [crates/hive/src/cli/completions/mod.rs](../../crates/hive/src/cli/completions/mod.rs) | tested |
 | `cost` | phase 1, B15 | [crates/hive/fixtures/cli/cache.txt](../../crates/hive/fixtures/cli/cache.txt) | [crates/hive/src/cli/cost/mod.rs](../../crates/hive/src/cli/cost/mod.rs) | tested |
-| `daemon` | phase 1, B14 | none | [crates/hive/src/daemon/diagnostics.rs](../../crates/hive/src/daemon/diagnostics.rs) | tested |
+| `daemon` | phase 1, B14 | none | [crates/hive/src/cli/transcript/tests.rs](../../crates/hive/src/cli/transcript/tests.rs) | tested |
 | `db` | phase 1, B08 | none | [crates/hive/src/cli/mod.rs](../../crates/hive/src/cli/mod.rs) | tested |
 | `detect` | phase 1, B20 | none | [crates/hive/src/cli/detect/mod.rs](../../crates/hive/src/cli/detect/mod.rs) | tested |
 | `doctor` | phase 1, B22 | none | [crates/hive/src/doctor/report.rs](../../crates/hive/src/doctor/report.rs) | tested |
@@ -184,6 +184,7 @@ Row `command`. Each command of the table of commands that is in the binary, by i
 | `steer` | phase 2, B38 | none | [crates/hive/src/cli/steer/tests.rs](../../crates/hive/src/cli/steer/tests.rs) | tested |
 | `telemetry` | phase 1, B13 | none | [crates/hive/src/import/headers.rs](../../crates/hive/src/import/headers.rs) | tested |
 | `templates` | phase 3, B46 | none | none | waits for B46 |
+| `transcript` | phase 2, B69 | none | [crates/hive/src/cli/transcript/tests.rs](../../crates/hive/src/cli/transcript/tests.rs) | tested |
 | `tree` | phase 1, B15 | [crates/hive/fixtures/cli/cache.txt](../../crates/hive/fixtures/cli/cache.txt) | [crates/hive/src/cli/mod.rs](../../crates/hive/src/cli/mod.rs) | tested |
 | `tui` | phase 1, B16 | none | [crates/hive/src/cli/tui/mod.rs](../../crates/hive/src/cli/tui/mod.rs) | tested |
 | `why` | phase 2, B36 | [crates/hive/fixtures/cli/cache.txt](../../crates/hive/fixtures/cli/cache.txt) | [crates/hive/src/cli/why/mod.rs](../../crates/hive/src/cli/why/mod.rs) | tested |

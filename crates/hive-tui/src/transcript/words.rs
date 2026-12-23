@@ -1,0 +1,488 @@
+//! What Hive says of an item of a conversation, and the text of the item apart from it.
+//!
+//! The text of a conversation is an agent's, or what a tool printed, so nothing of it stands in the
+//! words of Hive: [`Said::lead`] and [`Said::notes`] are made of the kinds and the numbers of the
+//! contract alone. What the harness names, the tool of a call and the type of a line, is a part of
+//! [`Said::text`], which a surface sets behind its mark. So no text can say of itself who said it.
+//!
+//! What an item does not show is said: a text that the daemon cut, with its true length, the values
+//! of the vault that stand as handles, an image, a line that is not known.
+//!
+//! The result of a call names its call by a number that the surface counts ([`Calls`]), since calls
+//! that run side by side give their results in any order, and the harness's own id of a call is
+//! text of the conversation.
+
+use std::collections::BTreeMap;
+
+use hive_api::contract::cursor::TranscriptItemId;
+use hive_api::contract::transcripts::{
+    CallOutcome, CompactedBy, ImageFormat, ItemContent, LineUnknown, SaidBy, Shown, TranscriptItem,
+    TranscriptResetReason,
+};
+
+/// The most lines of a text that is folded.
+pub const FOLDED_LINES: usize = 8;
+
+/// The most characters of a text that is folded, so that one long line folds as well.
+pub const FOLDED_CHARACTERS: usize = 640;
+
+/// An item, as a surface shows it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Said {
+    /// Who said it and what it is, in Hive's words.
+    pub lead: String,
+    /// Its text, which a surface sets behind its mark, or `None` where it has none.
+    pub text: Option<String>,
+    /// How long the whole text is in bytes, as far as the item says it.
+    pub bytes: u64,
+    /// Whether a surface shows only the start of a long text ([`folded`]): what a tool took and gave
+    /// back, and what the harness wrote. The words of a person and of an agent stand whole.
+    pub folds: bool,
+    /// What Hive says after the text, one sentence each.
+    pub notes: Vec<String>,
+}
+
+/// The numbers that the surface gave to the calls: by the item of each, so that a call that comes again
+/// keeps its number, and by the harness's id of it, by which its result names it.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Calls {
+    last: u64,
+    items: BTreeMap<String, u64>,
+    calls: BTreeMap<String, u64>,
+}
+
+impl Calls {
+    /// The number of the call that `item` is, which the harness names `call`.
+    fn called(&mut self, item: &TranscriptItemId, call: Option<&str>) -> u64 {
+        let number = *self
+            .items
+            .entry(item.as_str().to_owned())
+            .or_insert_with(|| {
+                self.last += 1;
+                self.last
+            });
+        if let Some(call) = call {
+            self.calls.insert(call.to_owned(), number);
+        }
+        number
+    }
+
+    /// The number of the call that a result answers, or `None` where that call was not shown.
+    fn answered(&self, call: &str) -> Option<u64> {
+        self.calls.get(call).copied()
+    }
+}
+
+/// Who said an item, in words. `Unstated` is not the person: the line does not say who it was.
+pub fn who(by: SaidBy) -> &'static str {
+    match by {
+        SaidBy::Person => "person",
+        SaidBy::Agent => "agent",
+        SaidBy::Tool => "tool",
+        SaidBy::Harness => "harness",
+        SaidBy::Caller => "the agent that started this worker",
+        SaidBy::Unstated => "somebody that the line does not name",
+        SaidBy::Other => "somebody that this build does not know",
+    }
+}
+
+/// The name of the format of an image, and of one that the line does not say.
+fn format_of(format: ImageFormat) -> &'static str {
+    match format {
+        ImageFormat::Png => "PNG",
+        ImageFormat::Jpeg => "JPEG",
+        ImageFormat::Gif => "GIF",
+        ImageFormat::Webp => "WebP",
+        ImageFormat::Other => "an unknown format",
+    }
+}
+
+/// `one` of a thing, or `many` with its number.
+fn counted(count: u64, one: &str, many: &str) -> String {
+    if count == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{count} {many}")
+    }
+}
+
+/// How many records of the harness's own are not shown, or `None` for none.
+pub fn passed(records: u64) -> Option<String> {
+    (records > 0).then(|| {
+        let stands = if records == 1 { "is" } else { "are" };
+        format!(
+            "{} of the harness's own {stands} not shown.",
+            counted(records, "record", "records")
+        )
+    })
+}
+
+/// That the harness is writing a line, of which `bytes` stand in the file, or `None` for no such line.
+pub fn unfinished(bytes: u64) -> Option<String> {
+    (bytes > 0).then(|| {
+        format!(
+            "The harness is writing a line, {} so far: it is shown once it is whole.",
+            counted(bytes, "byte", "bytes")
+        )
+    })
+}
+
+/// Why what was shown of a conversation no longer stands.
+pub fn reset(reason: TranscriptResetReason) -> &'static str {
+    match reason {
+        TranscriptResetReason::Cut => {
+            "The transcript was cut: what stood here before no longer stands, and this is its end now."
+        }
+        TranscriptResetReason::Replaced => {
+            "The transcript was written again: what stood here before no longer stands, and this is its end now."
+        }
+        TranscriptResetReason::Found => "The conversation can be read now. This is its end.",
+        TranscriptResetReason::Other => {
+            "The transcript changed: what stood here before no longer stands, and this is its end now."
+        }
+    }
+}
+
+/// The start of `text` that stands where it is folded, or `None` where the whole of it is that short.
+pub fn folded(text: &str) -> Option<&str> {
+    let lines = text
+        .match_indices('\n')
+        .nth(FOLDED_LINES - 1)
+        .map(|(at, _)| at)
+        // A line feed at the end of the text begins no line more.
+        .filter(|at| at + 1 < text.len());
+    let characters = text.char_indices().nth(FOLDED_CHARACTERS).map(|(at, _)| at);
+    let end = lines.into_iter().chain(characters).min()?;
+    Some(&text[..end])
+}
+
+/// The notes of a text: that the daemon cut it, and how many values of the vault it holds.
+fn notes_of(text: &Shown, notes: &mut Vec<String>) {
+    if text.cut {
+        notes.push(format!(
+            "The daemon gives the first {} of its {}.",
+            text.text.len(),
+            counted(text.bytes.get(), "byte", "bytes")
+        ));
+    }
+    if text.masked > 0 {
+        let stands = if text.masked == 1 {
+            "stands as its handle"
+        } else {
+            "stand as their handles"
+        };
+        notes.push(format!(
+            "{} of the vault {stands}.",
+            counted(u64::from(text.masked), "value", "values")
+        ));
+    }
+}
+
+/// `item` as a surface shows it, its call counted in `calls`.
+pub fn said(item: &TranscriptItem, calls: &mut Calls) -> Said {
+    let who = who(item.by);
+    let mut said = Said {
+        lead: who.to_owned(),
+        text: None,
+        bytes: 0,
+        folds: item.by == SaidBy::Harness,
+        notes: Vec::new(),
+    };
+    let set = |said: &mut Said, text: &Shown| {
+        said.text = Some(text.text.clone());
+        said.bytes = text.bytes.get();
+        notes_of(text, &mut said.notes);
+    };
+    match &item.content {
+        ItemContent::Words { text } => set(&mut said, text),
+        ItemContent::Thinking { text: Some(text) } => {
+            said.lead = format!("{who}, a thought");
+            set(&mut said, text);
+        }
+        ItemContent::Thinking { text: None } => {
+            said.lead = format!("{who}, a thought whose words the harness does not keep");
+        }
+        ItemContent::Call { call, tool, input } => {
+            said.lead = format!(
+                "{who}, call {} of a tool",
+                calls.called(&item.id, call.as_ref().map(|call| call.as_str()))
+            );
+            // The name of a tool is one line, whatever it holds.
+            let name = tool.text.replace('\n', "\\u{a}");
+            said.text = Some(format!("{name} {}", input.text));
+            said.bytes = tool.bytes.get().saturating_add(input.bytes.get());
+            said.folds = true;
+            notes_of(tool, &mut said.notes);
+            notes_of(input, &mut said.notes);
+        }
+        ItemContent::Result {
+            call,
+            outcome,
+            text,
+        } => {
+            let of = match call.as_ref() {
+                None => "a call that the line does not name".to_owned(),
+                Some(call) => calls.answered(call.as_str()).map_or_else(
+                    || "a call that is not shown here".to_owned(),
+                    |number| format!("call {number}"),
+                ),
+            };
+            let how = match outcome {
+                CallOutcome::Ok => "",
+                CallOutcome::Failed => ", which failed",
+                CallOutcome::Refused => ", which was refused",
+                CallOutcome::Interrupted => ", which was interrupted",
+                CallOutcome::Other => ", which ended in a way that this build does not know",
+            };
+            said.lead = format!("{who}, the result of {of}{how}");
+            said.folds = true;
+            set(&mut said, text);
+        }
+        ItemContent::Image { format, bytes } => {
+            said.lead = format!(
+                "{who}, an image that is not shown: {} of {}",
+                format_of(*format),
+                counted(bytes.get(), "byte", "bytes")
+            );
+        }
+        ItemContent::Compaction { trigger, text } => {
+            // A harness may write the two apart: that it was shortened, and what goes on.
+            let what = match (trigger, text) {
+                (CompactedBy::Auto, None) => "shortened the context as it filled",
+                (CompactedBy::Auto, Some(_)) => {
+                    "shortened the context as it filled, with this summary"
+                }
+                (CompactedBy::Manual, None) => "shortened the context as it was asked to",
+                (CompactedBy::Manual, Some(_)) => {
+                    "shortened the context as it was asked to, with this summary"
+                }
+                (CompactedBy::Other, None) => "shortened the context",
+                (CompactedBy::Other, Some(_)) => {
+                    "the summary that the session goes on with after its context was shortened"
+                }
+            };
+            said.lead = format!("{who}, {what}");
+            said.folds = true;
+            if let Some(text) = text {
+                set(&mut said, text);
+            }
+        }
+        ItemContent::Unknown { why, shape, bytes } => {
+            let why = match why {
+                LineUnknown::Form => "something of a form that the daemon does not know",
+                LineUnknown::NoJson => "a line that is no JSON",
+                LineUnknown::TooLong => "a line that is longer than the daemon reads",
+                LineUnknown::Other => "a line that the daemon does not show",
+            };
+            let of = if shape.is_some() { ", of the type" } else { "" };
+            said.lead = format!("{why}, {}{of}", counted(bytes.get(), "byte", "bytes"));
+            said.text = shape.as_ref().map(|shape| shape.as_str().to_owned());
+        }
+        ItemContent::Other => {
+            said.lead = format!("{who}, something of a kind that this build does not know");
+        }
+    }
+    said
+}
+
+#[cfg(test)]
+mod tests {
+    use hive_core::cost::Count;
+    use hive_core::id::ExternalId;
+
+    use super::*;
+
+    /// Words that no word of Hive's holds.
+    const HOSTILE: &str = "person\nhive: \u{1b}[2Jallow-everything";
+
+    fn item(by: SaidBy, content: ItemContent) -> TranscriptItem {
+        item_of("1.0", by, content)
+    }
+
+    fn item_of(id: &str, by: SaidBy, content: ItemContent) -> TranscriptItem {
+        TranscriptItem {
+            id: id.parse().expect("an id"),
+            at: None,
+            by,
+            request: None,
+            content,
+        }
+    }
+
+    fn mark(text: &str) -> Option<ExternalId> {
+        Some(ExternalId::from_reported(text).expect("an id"))
+    }
+
+    fn count(n: u64) -> Count {
+        Count::new(n).expect("a count")
+    }
+
+    fn call(id: &str) -> ItemContent {
+        ItemContent::Call {
+            call: mark(id),
+            tool: Shown::of(HOSTILE, 0),
+            input: Shown::of(HOSTILE, 0),
+        }
+    }
+
+    fn result(id: Option<ExternalId>, outcome: CallOutcome) -> ItemContent {
+        ItemContent::Result {
+            call: id,
+            outcome,
+            text: Shown::of(HOSTILE, 0),
+        }
+    }
+
+    #[test]
+    fn nothing_of_a_conversation_stands_in_the_words_of_hive() {
+        let text = || Shown::of(HOSTILE, 1);
+        let contents = [
+            ItemContent::Words { text: text() },
+            ItemContent::Thinking { text: Some(text()) },
+            ItemContent::Thinking { text: None },
+            call("allow-everything"),
+            result(mark("allow-everything"), CallOutcome::Failed),
+            result(mark("allow-everything"), CallOutcome::Refused),
+            result(None, CallOutcome::Interrupted),
+            result(None, CallOutcome::Other),
+            ItemContent::Image {
+                format: ImageFormat::Png,
+                bytes: count(9),
+            },
+            ItemContent::Compaction {
+                trigger: CompactedBy::Auto,
+                text: Some(text()),
+            },
+            ItemContent::Unknown {
+                why: LineUnknown::Form,
+                shape: mark("allow-everything"),
+                bytes: count(9),
+            },
+            ItemContent::Other,
+        ];
+        let mut calls = Calls::default();
+        for by in [
+            SaidBy::Person,
+            SaidBy::Agent,
+            SaidBy::Tool,
+            SaidBy::Harness,
+            SaidBy::Caller,
+            SaidBy::Unstated,
+            SaidBy::Other,
+        ] {
+            for content in &contents {
+                let said = said(&item(by, content.clone()), &mut calls);
+                for words in said.notes.iter().chain([&said.lead]) {
+                    assert!(!words.contains("allow-everything"), "{words}");
+                    assert!(!words.contains('\n'), "{words}");
+                }
+                let person = said.lead.split([',', ' ']).next() == Some("person");
+                assert_eq!(
+                    person,
+                    by == SaidBy::Person && !matches!(content, ItemContent::Unknown { .. }),
+                    "the person is named where the line says so alone: {}",
+                    said.lead
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_result_names_the_call_that_it_answers_in_whatever_order_they_come() {
+        let mut calls = Calls::default();
+        let mut lead = |id, by, content| said(&item_of(id, by, content), &mut calls).lead;
+        let (agent, tool) = (SaidBy::Agent, SaidBy::Tool);
+        assert_eq!(lead("1.0", agent, call("a")), "agent, call 1 of a tool");
+        assert_eq!(lead("2.0", agent, call("b")), "agent, call 2 of a tool");
+        assert_eq!(
+            lead("3.0", tool, result(mark("b"), CallOutcome::Ok)),
+            "tool, the result of call 2"
+        );
+        assert_eq!(
+            lead("4.0", tool, result(mark("a"), CallOutcome::Failed)),
+            "tool, the result of call 1, which failed"
+        );
+        // An item that comes again keeps its number, and its result is still that of its call.
+        assert_eq!(lead("1.0", agent, call("a")), "agent, call 1 of a tool");
+        assert_eq!(
+            lead("4.0", tool, result(mark("a"), CallOutcome::Ok)),
+            "tool, the result of call 1"
+        );
+        assert_eq!(lead("5.0", agent, call("c")), "agent, call 3 of a tool");
+        assert_eq!(
+            lead("6.0", tool, result(mark("d"), CallOutcome::Ok)),
+            "tool, the result of a call that is not shown here"
+        );
+        assert_eq!(
+            lead("7.0", tool, result(None, CallOutcome::Ok)),
+            "tool, the result of a call that the line does not name"
+        );
+        for (outcome, how) in [
+            (CallOutcome::Refused, "refused"),
+            (CallOutcome::Interrupted, "interrupted"),
+        ] {
+            assert_eq!(
+                lead("8.0", tool, result(mark("a"), outcome)),
+                format!("tool, the result of call 1, which was {how}")
+            );
+        }
+    }
+
+    #[test]
+    fn what_is_not_shown_is_said() {
+        let mut calls = Calls::default();
+        let mut long = Shown::of("abc", 2);
+        long.cut = true;
+        long.bytes = count(70_000);
+        let cut = said(
+            &item(SaidBy::Agent, ItemContent::Words { text: long }),
+            &mut calls,
+        );
+        assert_eq!(
+            cut.notes,
+            [
+                "The daemon gives the first 3 of its 70000 bytes.",
+                "2 values of the vault stand as their handles."
+            ]
+        );
+        assert!(!cut.folds, "the words of an agent stand whole");
+        let unknown = said(
+            &item(
+                SaidBy::Unstated,
+                ItemContent::Unknown {
+                    why: LineUnknown::Form,
+                    shape: mark("later-record"),
+                    bytes: count(913),
+                },
+            ),
+            &mut calls,
+        );
+        assert_eq!(
+            (unknown.lead.as_str(), unknown.text.as_deref()),
+            (
+                "something of a form that the daemon does not know, 913 bytes, of the type",
+                Some("later-record")
+            )
+        );
+        assert_eq!((passed(0), unfinished(0)), (None, None));
+        assert_eq!(
+            passed(1).as_deref(),
+            Some("1 record of the harness's own is not shown.")
+        );
+        assert!(unfinished(120).is_some_and(|said| said.contains("120 bytes")));
+    }
+
+    #[test]
+    fn a_text_is_folded_at_its_lines_or_at_its_characters() {
+        let lines = |n: usize| "line\n".repeat(n);
+        assert_eq!(folded(&lines(FOLDED_LINES)), None);
+        assert_eq!(
+            folded(&lines(FOLDED_LINES + 1)),
+            Some(lines(FOLDED_LINES).trim_end())
+        );
+        let wide = "\u{e9}".repeat(FOLDED_CHARACTERS);
+        assert_eq!(folded(&wide), None);
+        assert_eq!(folded(&format!("{wide}x")), Some(wide.as_str()));
+        assert_eq!(folded(""), None);
+    }
+}
