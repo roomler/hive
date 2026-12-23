@@ -132,7 +132,7 @@ use hive_store::contract::{
 use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 
-use super::hub::{Hub, NotWritten};
+use super::hub::{Hub, NotWritten, with_the_turn};
 use super::inbox::serve::Shown;
 use super::quiet::Look;
 use super::sources::Deadline;
@@ -727,29 +727,15 @@ where
     S::Reader: Send + Sync + 'static,
 {
     fn write(&self, job: PartJob) -> Result<(), NotWritten> {
-        let waiting = self
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .write(job)?;
+        let waiting = with_the_turn(&self.0, |_| false, |hub| hub.write(job))?;
         let kept = waiting.kept_now();
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .written(kept)
+        with_the_turn(&self.0, |_| true, |hub| hub.written(kept))
     }
 
     fn hand(&self, handing: Handing) -> Result<Observed, NotWritten> {
-        let (waiting, gave) = self
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .hand(handing)?;
+        let (waiting, gave) = with_the_turn(&self.0, |_| false, |hub| hub.hand(handing))?;
         let kept = waiting.kept_now();
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .written(kept)?;
+        with_the_turn(&self.0, |_| true, |hub| hub.written(kept))?;
         let observed = gave.lock().unwrap_or_else(PoisonError::into_inner).take();
         observed.ok_or(NotWritten::Lost)
     }

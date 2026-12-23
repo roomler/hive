@@ -68,7 +68,8 @@
 //!   where it still ended before the hold as the writer sees it. Every job that writes events goes through one door back
 //!   ([`Back::door`]): the job of a hook, of telemetry and of an import alike. Where its events
 //!   name a run, an agent, a session or a harness id that the writer's tree does not hold, which
-//!   the projections hold or the rows find folded, it brings the group back into the projections
+//!   the projections hold or the rows find folded, it reads the events of the group before it takes
+//!   the lock of the projections (`fold/before.rs`), brings the group back into the projections
 //!   (`Followers::back`), removes its rows in the same job, takes the tree, what stands open, the inbox and the ledger
 //!   again from the projections and observes the input again, so that the ingest files it as it
 //!   would have before the fold and writes no second start. The hub keeps a screen of the hashes
@@ -101,7 +102,7 @@ use hive_api::server::read::World;
 use hive_api::server::rows::{FORMAT, Making, Named, SESSIONS, of_group};
 use hive_core::clock::Clock;
 use hive_core::event::Event;
-use hive_core::id::{AgentId, NodeId, RunId};
+use hive_core::id::{AgentId, NodeId, RunId, SessionId};
 use hive_core::spine::Project;
 use hive_core::time::{Duration, Timestamp};
 use hive_orch::timers::book::Book;
@@ -115,11 +116,15 @@ use hive_store::projections::cost::Cost;
 use hive_store::projections::tree::Tree;
 use sha2::{Digest as _, Sha256};
 
+use self::before::Before;
+use super::turn::Apart;
 use super::{Beside, Given, Hub, Parts, Seed, Took, Viewed, Viewing, Waiting, lock, projected};
 use crate::daemon::listen::CLOSE_EVERY;
 use crate::daemon::quiet::Spent;
 use crate::daemon::router::Routing;
 use crate::daemon::taken::HOLD_MS;
+
+mod before;
 
 /// The most groups whose rows one job of the writer removes, so that a rebuild that brings back
 /// many holds the writer for a bounded time at each.
@@ -199,6 +204,9 @@ pub(super) struct Fold<S> {
     /// The projections of the hub, which the writer's view takes again where it would otherwise
     /// be built from the whole log, and once the hub rebuilt them.
     pub(super) seed: Seed,
+    /// The log as it was last committed, on a connection of its own, from which the jobs read the
+    /// events of the groups that they bring back (`fold/before.rs`).
+    log: Arc<dyn Reader + Send + Sync>,
     /// Where the tick of the ends stands.
     pub(super) ticks: Ticks,
 }
@@ -227,6 +235,7 @@ impl<S> Fold<S> {
         zone: &str,
         (rows_of, store): (RowsOf<S>, Box<dyn FoldedRead + Send + Sync>),
         seed: Seed,
+        log: Arc<dyn Reader + Send + Sync>,
     ) -> Self {
         let millis = |ms: i64| {
             Duration::from_millis(u64::try_from(ms).unwrap_or(u64::MAX))
@@ -246,6 +255,7 @@ impl<S> Fold<S> {
             failed: BTreeSet::new(),
             search: Arc::default(),
             seed,
+            log,
             ticks: Ticks::default(),
         }
     }
@@ -1413,7 +1423,8 @@ where
     /// ([`Back::door`]), or `None` where the hub does not fold.
     pub(super) fn back(&self) -> Option<Back<S>> {
         self.fold.as_ref().map(|fold| Back {
-            projections: Arc::clone(&self.followers),
+            projections: self.projections_apart(),
+            log: Arc::clone(&fold.log),
             joined: Arc::clone(&fold.joined),
             rows_of: fold.rows_of,
             mark: fold.mark,
@@ -1522,14 +1533,13 @@ where
         let (rows_of, joined) = (fold.rows_of, Arc::clone(&fold.joined));
         for (unit, runs) in back.chunks(UNFOLD).enumerate() {
             let runs = runs.to_vec();
-            let again =
-                (unit == 0).then(|| (Arc::clone(&self.viewed), Arc::clone(&self.followers)));
+            let again = (unit == 0).then(|| (Arc::clone(&self.viewed), self.projections_apart()));
             let counts = Counts::of(&joined);
             let counting = counts.clone();
             let job = move |writer: &mut S, view: Viewing<S>| {
                 Counted::of(rows_of(writer), &mut counting.keys()).unfold(&runs)?;
                 if let Some((viewed, projections)) = again {
-                    let taken = Viewed::taken(&lock(&projections));
+                    let taken = Viewed::taken(&projections.lock());
                     lock(&viewed).again(taken, writer, view)?;
                 }
                 Ok(Took::Folded)
@@ -1545,7 +1555,9 @@ where
 
 /// What a job of a hook needs to bring a folded group back into the writer's tree.
 pub(super) struct Back<S> {
-    pub(super) projections: Arc<Mutex<Followers>>,
+    pub(super) projections: Apart,
+    /// The log as it was last committed ([`Fold::log`]).
+    log: Arc<dyn Reader + Send + Sync>,
     pub(super) joined: Arc<Joined>,
     pub(super) rows_of: RowsOf<S>,
     pub(super) mark: Mark,
@@ -1609,6 +1621,9 @@ impl<S> Back<S> {
     /// session, it reads no more and leaves the projections alone. A group that the projections
     /// brought back themselves is in the writer's tree already, as the job that removed its rows
     /// took that tree again ([`Hub::unfold_back`]).
+    ///
+    /// The events of the groups are read before the lock of the projections, and the projections take
+    /// them under it (`fold/before.rs`), so that no request waits for a read as long as a session.
     pub(super) fn bring(
         &self,
         viewed: &mut Viewed,
@@ -1623,14 +1638,17 @@ impl<S> Back<S> {
         if !found {
             return Ok(false);
         }
-        let mut projections = lock(&self.projections);
-        let mut back = Ok(Vec::new());
-        view(writer, &mut |reader| {
-            let rows = self.joined.as_ref();
-            back = (projections.back(reader, rows, keys))
-                .and_then(|back| with_parts(&mut projections, reader, rows, &self.mark, back));
-        });
-        let back = back?;
+        let rows = self.joined.as_ref();
+        let mut before = Before::new();
+        let mut projections = before.read_for(
+            &self.projections,
+            self.log.as_ref(),
+            (rows, &self.mark),
+            keys,
+        )?;
+        let reader = before.over(self.log.as_ref());
+        let back = (projections.back(&reader, rows, keys))
+            .and_then(|back| with_parts(&mut projections, &reader, rows, &self.mark, back))?;
         // The end of the bring-back, once, after the parts that came back with the groups: a
         // projection that keeps parts applies there what a record that it took back
         // holds only until they come back.
@@ -1641,6 +1659,8 @@ impl<S> Back<S> {
         }
         let taken = Viewed::taken(&projections);
         drop(projections);
+        // The events that were read go once nothing waits for the projections.
+        drop(before);
         viewed.again(taken, writer, view)?;
         Ok(true)
     }
@@ -1648,6 +1668,31 @@ impl<S> Back<S> {
 
 /// How many rows of sessions a read of the parts of a group takes at a time.
 const PARTS: NonZeroUsize = NonZeroUsize::new(1000).expect("1000 is not zero");
+
+/// Gives `each` the sessions that the rows of a run under a mark name, those of its parts among
+/// them.
+fn sessions_of(
+    rows: &dyn FoldedRead,
+    mark: &Mark,
+    run: RunId,
+    each: &mut dyn FnMut(SessionId),
+) -> Result<(), StoreError> {
+    let narrow = Narrow {
+        run: Some(run),
+        ..Narrow::default()
+    };
+    let mut after = None;
+    loop {
+        let page = rows.page(mark, SESSIONS, Order::OldestFirst, after, &narrow, PARTS)?;
+        page.iter()
+            .filter_map(|row| row.session)
+            .for_each(&mut *each);
+        match page.last() {
+            Some(last) if page.len() == PARTS.get() => after = Some(last.place),
+            _ => return Ok(()),
+        }
+    }
+}
 
 /// Brings back the parts of each group of `back` that the projections took back, so that no
 /// group stands again without what its parts hold, as its parts folded with it ([`Wholes`]): the
@@ -1666,22 +1711,13 @@ pub(super) fn with_parts(
         let mut keys: BTreeSet<Key> = BTreeSet::new();
         for group in next.iter().filter_map(|run| rows.group(*run).transpose()) {
             for run in group?.runs {
-                let narrow = Narrow {
-                    run: Some(run),
-                    ..Narrow::default()
-                };
-                let mut after = None;
-                loop {
-                    let page =
-                        rows.page(mark, SESSIONS, Order::OldestFirst, after, &narrow, PARTS)?;
-                    let tree = super::tree_of(followers);
-                    let sessions = page.iter().filter_map(|row| row.session);
-                    keys.extend(sessions.map(Key::Session).filter(|key| !tree.holds(key)));
-                    match page.last() {
-                        Some(last) if page.len() == PARTS.get() => after = Some(last.place),
-                        _ => break,
+                let tree = super::tree_of(followers);
+                sessions_of(rows, mark, run, &mut |session| {
+                    let key = Key::Session(session);
+                    if !tree.holds(&key) {
+                        keys.insert(key);
                     }
-                }
+                })?;
             }
         }
         if keys.is_empty() {

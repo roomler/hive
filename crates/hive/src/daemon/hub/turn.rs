@@ -1,0 +1,436 @@
+//! The order of the locks of the hub, of its projections and of the jobs of the writer.
+//!
+//! The hub reads and moves its projections under its one lock. A job of the writer holds no lock of
+//! the hub, and some of them read the projections or bring a folded group back into them. A call
+//! that held the hub and waited for a job to let the projections go kept every other call waiting
+//! with it, the hooks that need no projections among them. So whoever wants the projections takes the
+//! turn at them first ([`Turn`]), and nobody waits for the turn while it holds the hub.
+//!
+//! The locks are taken in this order, and each may be left out:
+//!
+//! 1. the writer's view, and then the record of the inputs of the ends of turns. A job of the writer
+//!    holds them across its work, and no call on the hub waits for them.
+//! 2. the turn at the projections.
+//! 3. the hub.
+//! 4. the projections.
+//! 5. the rows that wait for the writer and the screen of the keys (`fold.rs`), and the records of the
+//!    takes, the twins and the answers and the watch of the harnesses, each of which a job takes for
+//!    a moment and waits for nothing under it.
+//!
+//! - **A job of the writer** takes the turn and then the projections, and never the hub ([`Apart`]).
+//! - **A call on the hub** that needs the projections looks, under the lock of the hub, whether the
+//!   turn is free. Where a job has it, the call lets the hub go, waits for the turn, and takes the hub
+//!   again with the turn in its hand ([`with_the_turn`]). It keeps the turn until it ends, so no job
+//!   takes the projections under it.
+//! - **A call that needs no projections**, such as one that hands a hook to the writer, takes the hub
+//!   alone and passes the calls that wait. That it asks for no projections is held in the debug
+//!   build (`Hub::projections`).
+//! - **The turn goes in the order in which it was asked for.** Calls that follow one another without
+//!   a pause would otherwise take it again and again before a job that waits for it, and with the job
+//!   waits every hook behind it.
+//! - **While the hub writes its store itself**, as at the start of the daemon, a job runs inside the
+//!   call that handed it, which has the turn already, so it takes none.
+
+use core::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+
+use hive_store::contract::Store;
+use hive_store::log::follow::Followers;
+
+use super::{Hub, lock};
+
+/// The turn at the projections of a hub (the module doc).
+#[derive(Default)]
+pub(super) struct Turn {
+    line: Mutex<Line>,
+    /// Told whenever the turn goes to the next in the line.
+    moved: Condvar,
+    /// Whether the jobs of the writer run on a thread of their own.
+    apart: AtomicBool,
+}
+
+/// Those who have the turn and who wait for it, by the numbers that they drew.
+#[derive(Default)]
+struct Line {
+    /// The number that the next who asks draws.
+    next: u64,
+    /// The number whose turn it is. It is `next` where the turn is free.
+    now: u64,
+}
+
+/// The turn at the projections, which goes to the next in the line with this.
+struct Has<'a>(&'a Turn);
+
+impl Drop for Has<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.line).now += 1;
+        self.0.moved.notify_all();
+    }
+}
+
+impl Turn {
+    /// The jobs of the writer run on a thread of their own from now on.
+    pub(super) fn jobs_run_apart(&self) {
+        self.apart.store(true, Ordering::SeqCst);
+    }
+
+    /// The turn of a job, once it is free, or none where the job runs inside a call on the hub.
+    fn of_a_job(&self) -> Option<Has<'_>> {
+        (self.apart.load(Ordering::SeqCst)).then(|| self.wait())
+    }
+
+    /// The turn, where it is free and nobody waits for it.
+    fn free(&self) -> Option<Has<'_>> {
+        let mut line = lock(&self.line);
+        if line.next != line.now {
+            return None;
+        }
+        line.next += 1;
+        Some(Has(self))
+    }
+
+    /// The turn, once everyone who asked before has had it.
+    fn wait(&self) -> Has<'_> {
+        let mut line = lock(&self.line);
+        let drawn = line.next;
+        line.next += 1;
+        while line.now != drawn {
+            line = (self.moved.wait(line)).unwrap_or_else(PoisonError::into_inner);
+        }
+        Has(self)
+    }
+}
+
+/// The projections of a hub for whoever holds no lock of it.
+#[derive(Clone)]
+pub(super) struct Apart {
+    projections: Arc<Mutex<Followers>>,
+    turn: Arc<Turn>,
+}
+
+impl Apart {
+    /// The projections `projections`, with the turn at them.
+    pub(super) fn of(projections: &Arc<Mutex<Followers>>, turn: &Arc<Turn>) -> Self {
+        Self {
+            projections: Arc::clone(projections),
+            turn: Arc::clone(turn),
+        }
+    }
+
+    /// The projections under their lock, once the turn at them is free.
+    pub(super) fn lock(&self) -> Held<'_> {
+        let turn = self.turn.of_a_job();
+        Held {
+            projections: lock(&self.projections),
+            _turn: turn,
+        }
+    }
+}
+
+/// The projections under their lock, with the turn at them, which goes after them.
+pub(super) struct Held<'a> {
+    projections: MutexGuard<'a, Followers>,
+    _turn: Option<Has<'a>>,
+}
+
+impl Deref for Held<'_> {
+    type Target = Followers;
+
+    fn deref(&self) -> &Followers {
+        &self.projections
+    }
+}
+
+impl DerefMut for Held<'_> {
+    fn deref_mut(&mut self) -> &mut Followers {
+        &mut self.projections
+    }
+}
+
+/// Runs `call` on the hub under its lock, with the turn at its projections where `needs` says that
+/// the call needs them. It waits for the turn with no lock of the hub held (the module doc).
+pub fn with_the_turn<S: Store, T>(
+    hub: &Mutex<Hub<S>>,
+    needs: impl FnOnce(&Hub<S>) -> bool,
+    call: impl FnOnce(&mut Hub<S>) -> T,
+) -> T {
+    let take = || hub.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut held = take();
+    if !needs(&held) && held.turn.apart.load(Ordering::SeqCst) {
+        held.alone = true;
+        let gave = call(&mut held);
+        held.alone = false;
+        return gave;
+    }
+    let turn = Arc::clone(&held.turn);
+    let taken = match turn.free() {
+        Some(taken) => taken,
+        None => {
+            drop(held);
+            let taken = turn.wait();
+            held = take();
+            taken
+        }
+    };
+    held.alone = false;
+    let gave = call(&mut held);
+    // The turn goes before the hub, so that the next call on the hub finds it free.
+    drop(taken);
+    gave
+}
+
+#[cfg(test)]
+mod tests {
+    use core::time::Duration;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread;
+
+    use hive_api::contract::door::Asked;
+    use hive_core::time::Timestamp;
+    use hive_store::contract::MemoryStore;
+
+    use super::super::testing::{PORT, hub_with};
+    use super::super::{Given, Hub, Request, Served, lock};
+    use super::with_the_turn;
+    use crate::daemon::hook_key::{Ask, Keys};
+    use crate::daemon::keep::testing::Holding;
+
+    /// The most that a test waits for another thread, which only a call that never ends reaches.
+    const WAIT: Duration = Duration::from_secs(30);
+
+    /// The input of a hook that starts a session.
+    const STARTS: &str = r#"{"hook_event_name":"SessionStart","session_id":"first","cwd":"/work/shop","source":"startup"}"#;
+
+    /// A hub whose jobs run apart, and the bearer of its token.
+    fn served() -> (Arc<Mutex<Hub<MemoryStore>>>, String) {
+        served_with(Given::default())
+    }
+
+    /// [`served`], with what `given` gives the hub beside its token.
+    fn served_with(given: Given) -> (Arc<Mutex<Hub<MemoryStore>>>, String) {
+        let mut hubbed = hub_with(7, |parts, token| {
+            let given = Given {
+                token: Some(token),
+                ..given
+            };
+            Hub::with(parts, given)
+        });
+        let _ = hubbed
+            .hub
+            .hand_over(Holding::start)
+            .expect("the keeper starts");
+        (Arc::new(Mutex::new(hubbed.hub)), hubbed.token)
+    }
+
+    /// Holds the projections of `hub` as a job of the writer does until the sender given goes, on a
+    /// thread of its own: the sender, and whether the thread let them go.
+    fn held_by_a_job(
+        hub: &Mutex<Hub<MemoryStore>>,
+    ) -> (mpsc::Sender<()>, Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let apart = lock(hub).projections_apart();
+        let let_go = Arc::new(AtomicBool::new(false));
+        let (held, holding) = mpsc::channel::<()>();
+        let (release, released) = mpsc::channel::<()>();
+        let job = {
+            let let_go = Arc::clone(&let_go);
+            thread::spawn(move || {
+                let projections = apart.lock();
+                let _ = held.send(());
+                let _ = released.recv_timeout(WAIT);
+                let_go.store(true, Ordering::SeqCst);
+                drop(projections);
+            })
+        };
+        holding
+            .recv_timeout(WAIT)
+            .expect("the job has the projections");
+        (release, let_go, job)
+    }
+
+    /// While a job of the writer has the projections, a call on the hub that needs them waits with
+    /// the hub free: a hook that the door admits is handed to the writer meanwhile. The call runs
+    /// once the job let the projections go. A call that waited for the projections under the lock of
+    /// the hub held every hook for as long as the job read a long session, 6.3 s on one machine.
+    #[test]
+    fn a_hook_is_handed_while_a_call_waits_for_the_projections_that_a_job_has() {
+        let (hub, token) = served();
+        let (release, let_go, job) = held_by_a_job(&hub);
+        let (asks, asked) = mpsc::channel::<()>();
+        let reads = {
+            let (hub, let_go) = (Arc::clone(&hub), Arc::clone(&let_go));
+            thread::spawn(move || {
+                let needs = |_: &Hub<MemoryStore>| {
+                    let _ = asks.send(());
+                    true
+                };
+                with_the_turn(&hub, needs, |hub| {
+                    let _ = hub.projections().at();
+                    let_go.load(Ordering::SeqCst)
+                })
+            })
+        };
+        asked.recv_timeout(WAIT).expect("the call has the hub");
+        let (answer, answers) = mpsc::channel();
+        let hooks = {
+            let hub = Arc::clone(&hub);
+            thread::spawn(move || {
+                let host = format!("127.0.0.1:{PORT}");
+                let headers = [("Host", host.as_str()), ("Authorization", token.as_str())];
+                let request = Request {
+                    method: "POST",
+                    path: "/hooks/claude-code",
+                    query: "",
+                    headers: &headers,
+                    body: STARTS.as_bytes(),
+                };
+                let needs = |hub: &Hub<MemoryStore>| {
+                    hub.needs_projections(&Asked {
+                        method: request.method,
+                        path: request.path,
+                        headers: &headers,
+                    })
+                };
+                let served = with_the_turn(&hub, needs, |hub| hub.serve(&request));
+                let _ = answer.send(matches!(served, Served::Waits(_)));
+            })
+        };
+        let handed = answers.recv_timeout(WAIT).expect("the hook is served");
+        assert!(handed, "the hook waits for its job alone");
+        assert!(
+            !let_go.load(Ordering::SeqCst),
+            "the hook is handed while the job still has the projections"
+        );
+        drop(release);
+        assert!(
+            reads.join().expect("the call ends"),
+            "the call runs once the job let the projections go"
+        );
+        job.join().expect("the job ends");
+        hooks.join().expect("the hook ends");
+    }
+
+    /// What a harness posts needs no projections, but a hook with the previous key of the hooks
+    /// within its grace, which asks for the sessions that stand. Every route of the API needs them.
+    #[test]
+    fn what_a_harness_posts_needs_no_projections_but_a_hook_with_the_previous_key() {
+        let keys = Keys::none();
+        let key = |ask, seed: u8| {
+            let at = Timestamp::from_unix_millis(1_893_484_800_000).expect("a time");
+            let key = (keys.give(ask, at, PORT, || Some([seed; 32]))).expect("the key is given");
+            format!("Bearer {}", key.expect("a key").as_str())
+        };
+        let previous = key(Ask::Give, 3);
+        let standing = key(Ask::Turn, 4);
+        let (hub, token) = served_with(Given {
+            hook_keys: Some(Arc::new(keys)),
+            ..Given::default()
+        });
+        let host = format!("127.0.0.1:{PORT}");
+        for (method, path, bearer, needs) in [
+            ("POST", "/hooks/claude-code", token.as_str(), false),
+            ("POST", "/statusline/claude-code", token.as_str(), false),
+            (
+                "POST",
+                "/telemetry/claude-code/v1/logs",
+                token.as_str(),
+                false,
+            ),
+            ("POST", "/hooks/claude-code", "Bearer another", false),
+            ("POST", "/hooks/claude-code", standing.as_str(), false),
+            ("POST", "/hooks/claude-code", previous.as_str(), true),
+            ("GET", "/v1/runs", token.as_str(), true),
+        ] {
+            let headers = [("Host", host.as_str()), ("Authorization", bearer)];
+            let asked = Asked {
+                method,
+                path,
+                headers: &headers,
+            };
+            assert_eq!(
+                lock(&hub).needs_projections(&asked),
+                needs,
+                "{method} {path}, {bearer}"
+            );
+        }
+    }
+
+    /// A call that needs the projections keeps the turn at them until it ends, so that no job takes
+    /// them under it, and lets it go then.
+    #[test]
+    fn a_call_has_the_turn_until_it_ends() {
+        let (hub, _) = served();
+        let free = |hub: &Hub<MemoryStore>| hub.turn.free().is_some();
+        assert!(!with_the_turn(&hub, |_| true, |hub| free(hub)));
+        assert!(with_the_turn(&hub, |_| false, |hub| free(hub)));
+        assert!(free(&lock(&hub)), "the turn is free after the call");
+    }
+
+    /// The turn goes to the job that waits for it, and not to a call that comes after the job: calls
+    /// that follow one another without a pause kept a job waiting for up to 15.6 s.
+    #[test]
+    fn a_job_that_waits_has_the_turn_before_a_call_that_comes_after_it() {
+        let (hub, _) = served();
+        let (turn, apart) = {
+            let hub = lock(&hub);
+            (Arc::clone(&hub.turn), hub.projections_apart())
+        };
+        let of_a_call = turn.free().expect("nobody has the turn");
+        let (release, released) = mpsc::channel::<()>();
+        let job = thread::spawn(move || {
+            let _projections = apart.lock();
+            let _ = released.recv_timeout(WAIT);
+        });
+        while lock(&turn.line).next < 2 {
+            thread::yield_now();
+        }
+        assert!(turn.free().is_none(), "a call has the turn");
+        drop(of_a_call);
+        assert!(turn.free().is_none(), "the job has it, or is the next");
+        drop(release);
+        job.join().expect("the job ends");
+        assert!(turn.free().is_some(), "the turn is free after the job");
+    }
+
+    /// Where the hub writes its store itself, a job runs inside the call that handed it, which has
+    /// the turn, so the job takes the projections without it.
+    #[test]
+    fn a_job_inside_a_call_waits_for_no_turn() {
+        let hubbed = hub_with(7, |parts, _| Hub::with(parts, Given::default()));
+        let hub = Arc::new(Mutex::new(hubbed.hub));
+        let (ran, runs) = mpsc::channel();
+        let call = thread::spawn(move || {
+            for needs in [false, true] {
+                with_the_turn(
+                    &hub,
+                    |_| needs,
+                    |hub| {
+                        let _ = hub.projections_apart().lock().at();
+                    },
+                );
+                let _ = ran.send(needs);
+            }
+        });
+        for needs in [false, true] {
+            assert_eq!(runs.recv_timeout(WAIT), Ok(needs), "the call ends");
+        }
+        call.join().expect("the calls end");
+    }
+
+    /// A call that says that it needs no projections and takes them all the same would wait for a
+    /// job under the lock of the hub: the debug build says so.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "said that it needs no projections")]
+    fn a_call_that_takes_the_projections_without_the_turn_is_told() {
+        let (hub, _) = served();
+        with_the_turn(
+            &hub,
+            |_| false,
+            |hub| {
+                let _ = hub.projections().at();
+            },
+        );
+    }
+}

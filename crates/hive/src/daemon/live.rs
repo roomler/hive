@@ -82,7 +82,9 @@
 use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+#[cfg(test)]
+use std::sync::PoisonError;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -99,7 +101,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinHandle;
 
 use super::diagnostics::Diagnostics;
-use super::hub::Hub;
+use super::hub::{Hub, with_the_turn};
 use super::served::{self, Aside, Beside, Frames};
 use super::sources::Deadline;
 
@@ -386,9 +388,7 @@ where
         stream.next_lent(
             &self.reader,
             &|judge| {
-                hub.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .with_views(|views| judge(views));
+                with_the_turn(hub, |_| true, |hub| hub.with_views(|views| judge(views)));
             },
             newest,
         )

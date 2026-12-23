@@ -18,13 +18,15 @@
 //! - **A route of the API**, which the server of `hive-api` answers from the projections.
 //!
 //! A hook is answered after its events are in the log and in the projections, so a read that
-//! follows the answer sees them. The hub is held by one lock. It writes the store that it was made
-//! with itself, or, once the daemon handed that store to the writer thread of the store on SQLite
-//! ([`Hub::hand_over`], `keep.rs`), through jobs of that thread. The input of a hook, and each
-//! part of a body of telemetry (`telemetry.rs`, In parts), go to that thread as one job, and the
-//! hub gives the wait for its answer ([`Served::Waits`]), which the socket waits for outside the
-//! lock of the hub: so the hooks in flight share one commit. The answer of a hook that no rule
-//! decided waits for no sync, so its job asks only that what it wrote be written (`keep.rs`):
+//! follows the answer sees them. The hub is held by one lock, and its projections, which the jobs
+//! of the writer read as well, by one of their own: `turn.rs` says in which order they are taken.
+//! It writes the store that it was made with itself, or, once the daemon handed that store to the
+//! writer thread of the store on SQLite ([`Hub::hand_over`], `keep.rs`), through jobs of that
+//! thread. The input of a hook, and each part of a body of telemetry (`telemetry.rs`, In parts), go
+//! to that thread as one job, and the hub gives the wait for its answer ([`Served::Waits`]), which
+//! the socket waits for outside the lock of the hub: so the hooks in flight share one commit.
+//! The answer of a hook that no rule decided waits for no sync, so its job asks only that what it
+//! wrote be written (`keep.rs`):
 //! its group commits without a sync of the journal, a crash of the daemon loses nothing of it, and
 //! the syncer of the store syncs the journal behind the answer, so that a loss of power may take
 //! the hooks answered since the last sync, a tail and never one in the middle
@@ -252,6 +254,8 @@ use hive_store::sqlite::SqliteReader;
 use tokio::sync::{Notify, oneshot};
 
 use self::fold::{Fold, RowsOf};
+pub use self::turn::with_the_turn;
+use self::turn::{Apart, Turn};
 use super::ahead::{Ahead, Pages};
 use super::diagnostics::Diagnostics;
 use super::ends::{Ends, Gone, KeptEnd};
@@ -356,6 +360,11 @@ pub struct Hub<S: Store> {
     ahead: Arc<Ahead>,
     /// The projections, which follow the log with one cursor.
     followers: Arc<Mutex<Followers>>,
+    /// The turn at the projections, which a job of the writer and a call on the hub take before them
+    /// (`turn.rs`).
+    turn: Arc<Turn>,
+    /// Whether the call on the hub that runs said that it needs no projections (`turn.rs`).
+    alone: bool,
     /// The error of the last fold of the log into the projections, where it failed: they stand
     /// reset until a fold passes (the module doc, A fold that fails).
     unfolded: Option<StoreError>,
@@ -638,7 +647,7 @@ fn changed_at(appended: &Appended) -> Option<Position> {
 #[must_use = "the inputs of the ends of turns are forgotten only when it runs"]
 pub struct ForgetEnds {
     ends: Arc<Mutex<Ends>>,
-    followers: Arc<Mutex<Followers>>,
+    projections: Apart,
     now: Timestamp,
     diagnostics: Diagnostics,
 }
@@ -653,7 +662,7 @@ impl ForgetEnds {
         let ended: BTreeMap<SessionId, Timestamp> = if sessions.is_empty() {
             BTreeMap::new()
         } else {
-            let followers = lock(&self.followers);
+            let followers = self.projections.lock();
             let open = one_of::<Outstanding>(&followers);
             sessions
                 .into_iter()
@@ -775,7 +784,7 @@ struct Viewed {
 /// (`Hub::find_ended`), finds every group that the projections hold.
 #[derive(Clone)]
 struct Seed {
-    projections: Arc<Mutex<Followers>>,
+    projections: Apart,
     again: Arc<AtomicBool>,
 }
 
@@ -871,7 +880,7 @@ impl Viewed {
         if (marked || self.at.is_none())
             && let Some(seed) = self.seed.clone()
         {
-            let taken = Viewed::taken(&lock(&seed.projections));
+            let taken = Viewed::taken(&seed.projections.lock());
             return self.again(taken, writer, view);
         }
         let mut caught = Ok(None);
@@ -890,7 +899,7 @@ impl Viewed {
         match caught {
             Ok(reached) => {
                 if rebuilt && let Some(seed) = self.seed.clone() {
-                    let taken = Viewed::taken(&lock(&seed.projections));
+                    let taken = Viewed::taken(&seed.projections.lock());
                     return self.again(taken, writer, view);
                 }
                 self.at = reached;
@@ -1776,6 +1785,7 @@ where
             Box::new(parts.store.reader()),
             parts.diagnostics.clone(),
         ));
+        let back = Arc::new(parts.store.reader());
         let world = homed(given.world, parts.installation.node);
         let priced = given.prices.unwrap_or_else(no_prices);
         let followers = followed(&parts.installation.zone, Some(priced.clone()));
@@ -1791,6 +1801,8 @@ where
             apart,
             ahead,
             followers: Arc::new(Mutex::new(followers)),
+            turn: Arc::default(),
+            alone: false,
             unfolded: None,
             priced,
             viewed: Arc::default(),
@@ -1851,7 +1863,7 @@ where
         };
         if let Some((rows, read)) = folds {
             let seed = Seed {
-                projections: Arc::clone(&hub.followers),
+                projections: hub.projections_apart(),
                 again: Arc::default(),
             };
             let fold = Fold::new(
@@ -1859,6 +1871,7 @@ where
                 &hub.installation.zone,
                 (rows, read),
                 seed,
+                back,
             );
             hub.rows = Some(Folds {
                 folds: Arc::clone(&fold.joined) as _,
@@ -1932,7 +1945,7 @@ where
         }
         ForgetEnds {
             ends: Arc::clone(&self.ends),
-            followers: Arc::clone(&self.followers),
+            projections: self.projections_apart(),
             now,
             diagnostics: self.diagnostics.clone(),
         }
@@ -2011,6 +2024,7 @@ where
             Writes::Own(store) => {
                 let (keeper, handle) = start(store)?;
                 self.writes = Writes::Kept(Arc::new(keeper));
+                self.turn.jobs_run_apart();
                 Ok(handle)
             }
             other => {
@@ -2077,11 +2091,26 @@ where
         }
     }
 
-    /// The projections, under their lock.
+    /// The projections, under their lock, for a call on the hub that has the turn at them
+    /// (`turn.rs`).
     fn projections(&self) -> MutexGuard<'_, Followers> {
-        self.followers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.has_the_turn();
+        lock(&self.followers)
+    }
+
+    /// Holds in the debug build that the call on the hub that runs, which takes the projections, did
+    /// not say that it needs none (`turn.rs`).
+    fn has_the_turn(&self) {
+        debug_assert!(
+            !self.alone,
+            "a call on the hub that said that it needs no projections takes them (turn.rs)"
+        );
+    }
+
+    /// The projections for whoever holds no lock of the hub, such as a job of the writer
+    /// (`turn.rs`).
+    fn projections_apart(&self) -> Apart {
+        Apart::of(&self.followers, &self.turn)
     }
 
     /// Runs `job` with the writer of the store and gives what it gave, once what it wrote is kept:
@@ -2756,6 +2785,27 @@ where
         self.serve_from(request, Origin::Posted(since))
     }
 
+    /// Whether serving `asked` needs the projections (`turn.rs`): not what a harness posts, a hook, a
+    /// status line or telemetry, which a job of the writer takes, but where a hook comes with the
+    /// previous key of the hooks within its grace, which asks for the sessions that stand
+    /// ([`Hub::stands_before`]).
+    pub fn needs_projections(&self, asked: &Asked<'_>) -> bool {
+        let by_the_key = matches!(Own::of(asked.path), Some(Own::Hook { .. }));
+        match Own::of(asked.path) {
+            Some(Own::Hook { .. } | Own::StatusLine { .. } | Own::Telemetry { .. }) => {
+                let mut asks = false;
+                if by_the_key && admit(&self.door, asked).is_err() {
+                    let _ = (self.hook_keys).judge(asked.headers, self.clock.now(), |_| {
+                        asks = true;
+                        true
+                    });
+                }
+                asks
+            }
+            _ => true,
+        }
+    }
+
     /// Serves the hook of the spool in `request`, which its frame says `note` of, as
     /// [`Hub::serve`] serves the hook that the shim posts: but no rule is asked, since the shim
     /// answered the harness and the harness has gone on (the module doc, The rules).
@@ -2823,8 +2873,9 @@ where
         let at = self.clock.now();
         // The answer reads the projections under their lock, and its cursor is the position that
         // they reflect. A handle of their own leaves the door of the hub free to change.
+        self.has_the_turn();
         let followers = Arc::clone(&self.followers);
-        let followers = followers.lock().unwrap_or_else(PoisonError::into_inner);
+        let followers = lock(&followers);
         let cursor = self.cursor_at(followers.at());
         let beside = Beside::of(
             &followers,
@@ -3643,7 +3694,7 @@ where
             Origin::Spooled(note) => Some(ruled::Shim::of(note)),
             Origin::Posted(_) => None,
         };
-        let followers = Arc::clone(&self.followers);
+        let projections = self.projections_apart();
         let asks_within = self.asks_within;
         let launches = self.launches.clone();
         let job = move |writer: &mut S, view: Viewing<S>| {
@@ -3759,7 +3810,7 @@ where
                     Some(decided)
                 } else {
                     let cache = ruled::reads_the_cache(&ask)
-                        .then(|| ruled::cache_now(&lock(&followers), &ask))
+                        .then(|| ruled::cache_now(&projections.lock(), &ask))
                         .flatten();
                     let within = due.asks_within(hub_clock.now(), asks_within);
                     let mut decided = rules.decide(ask, cache, within, hub_clock.as_ref());
@@ -4666,6 +4717,7 @@ where
         }
         let node = self.installation.node;
         let now = self.clock.now();
+        self.has_the_turn();
         let looked = {
             let Some(scheduling) = self.scheduling.as_mut() else {
                 return looking;
@@ -5028,9 +5080,10 @@ where
     /// What a job gave, once the projections caught up with what it wrote where it was kept: the one
     /// way in which the hub takes what became of a job. Where the log was read ahead of the lock of
     /// the hub since ([`Waiting::kept`]), the projections take what was read (`ahead.rs`).
-    /// Two reads of the store stay under the lock: that of a group that an event brings back, and,
-    /// after an event that comes again, those of the log from its start, once for each projection
-    /// that is then built again alone (`Projection::replace`).
+    /// Two reads of the store stay under the lock: that of a group that an event brings back whose
+    /// job went through no door that brought it back before ([`fold::Back::door`]), and, after an
+    /// event that comes again, those of the log from its start, once for each projection that is
+    /// then built again alone (`Projection::replace`).
     fn follow_kept(&mut self, kept: Kept) -> Result<Took, NotWritten> {
         let Kept(given, along) = kept;
         let took = given?;
@@ -5047,6 +5100,7 @@ where
             Some(pages) => pages,
             None => &self.reader,
         };
+        self.has_the_turn();
         let (reached, fold) = {
             let mut followers = lock(&self.followers);
             let fold = match (&mut self.fold, &mut self.writes) {
@@ -6272,6 +6326,7 @@ pub(crate) mod testing {
 }
 
 mod fold;
+mod turn;
 
 #[cfg(test)]
 pub(crate) mod asked;
