@@ -188,8 +188,12 @@ enum Meanwhile {
     Nothing,
     /// A new event of the run and the agent, of no session.
     New,
+    /// The event of the run of no session comes again in another run.
+    Left,
     /// A new event of the session of the second day.
     NewOfPart,
+    /// An event of the session of the second day comes again in another run.
+    LeftPart,
     /// An event of another run names the harness id of the session of the second day.
     Named,
     /// Nothing is written, and the rows of the part of the second day are gone.
@@ -207,7 +211,9 @@ fn a_start_keeps_the_parts_of_an_agent_only_with_their_rest() {
     for meanwhile in [
         Meanwhile::Nothing,
         Meanwhile::New,
+        Meanwhile::Left,
         Meanwhile::NewOfPart,
+        Meanwhile::LeftPart,
         Meanwhile::Named,
         Meanwhile::RowsGone,
     ] {
@@ -218,7 +224,7 @@ fn a_start_keeps_the_parts_of_an_agent_only_with_their_rest() {
                 let mut rows = MemoryFolds::default();
                 let mut daemon = both(true);
                 let texts = durable_log(3, 1).concat();
-                store.append(texts).expect("the store appends");
+                store.append(texts.clone()).expect("the store appends");
                 daemon
                     .catch_up(&store.reader())
                     .expect("the projections catch up");
@@ -228,11 +234,17 @@ fn a_start_keeps_the_parts_of_an_agent_only_with_their_rest() {
                 // The daemon is down.
                 let (lead, other) = (Some((run(1), agent(1))), Some((run(9), agent(9))));
                 let went_on = at(6, 0);
+                let again = |n: usize| -> String {
+                    let text = texts[n].replace(&run(1).to_string(), &run(9).to_string());
+                    let text = text.replace(&agent(1).to_string(), &agent(9).to_string());
+                    text.replace(&session(3).to_string(), &session(99).to_string())
+                };
                 let said = match meanwhile {
                     Meanwhile::Nothing => None,
                     Meanwhile::New => {
                         Some(said(90, went_on, run(1), agent(1), None, "durable.step"))
                     }
+                    Meanwhile::Left => Some(again(0)),
                     Meanwhile::NewOfPart => Some(event_with(
                         90,
                         went_on,
@@ -241,6 +253,7 @@ fn a_start_keeps_the_parts_of_an_agent_only_with_their_rest() {
                         "durable.step",
                         "{}",
                     )),
+                    Meanwhile::LeftPart => Some(again(7)),
                     Meanwhile::Named => {
                         let continues = r#"{"continues":"h1"}"#;
                         let own = Some(session(99));
