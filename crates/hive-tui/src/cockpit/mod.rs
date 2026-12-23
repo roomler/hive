@@ -1882,7 +1882,12 @@ mod tests {
     #[test]
     fn a_paste_that_a_question_does_not_take_as_text_takes_its_choice_back() {
         for text in ["2", "yes\r\n", ""] {
-            for after in [1, SETTLE_MS, 9_000] {
+            // Each Enter has a cockpit of its own, since the panel would take the choice back at an Enter
+            // that came too soon as well.
+            for (after, enter) in [1, SETTLE_MS, 9_000]
+                .into_iter()
+                .flat_map(|after| [(after, 1), (after, 1 + SETTLE_MS)])
+            {
                 let mut cockpit = asking();
                 typed(&mut cockpit, Key::Char('t'), at(0));
                 typed(&mut cockpit, Key::Char('1'), at(SETTLE_MS));
@@ -1892,10 +1897,8 @@ mod tests {
                 // The keys rest anew from the frame after it, and Enter then confirms nothing.
                 assert!(matches!(cockpit.rest, Rest::Undrawn));
                 cockpit.drawn(at(pasted), WHOLE);
-                for more in [1, 1 + SETTLE_MS] {
-                    let effects = typed(&mut cockpit, Key::Enter, at(pasted + more));
-                    assert!(!asks(&effects), "{text:?} {after} {more}");
-                }
+                let effects = typed(&mut cockpit, Key::Enter, at(pasted + enter));
+                assert!(!asks(&effects), "{text:?} {after} {enter}");
             }
         }
     }
