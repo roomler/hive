@@ -214,6 +214,7 @@ use hive_core::time::{Duration, Timestamp};
 use uuid::Uuid;
 
 use self::activity::{Activity, Ends, Idle, Online, State, StateAt};
+use self::fold::Named;
 use self::numbers::{Numbering, Numbers, Start};
 use self::places::{Place, Places};
 use crate::contract::{Projection, Reader, Reads, StoreError, Stored};
@@ -352,12 +353,16 @@ pub struct Tree {
     ends_in: Map<RunId, BTreeSet<AgentId>>,
     /// The runs that the `agent.finished` of each agent names: `ends_in` read the other way.
     ended_in: Map<AgentId, BTreeSet<RunId>>,
-    /// The sessions that the envelope of an event names with each run, so that a session whose
-    /// start never comes folds with its run ([`fold`]).
-    sessions_in: Map<RunId, BTreeSet<SessionId>>,
-    /// The runs that the envelope of an event names with each session: `sessions_in` read the
-    /// other way.
-    in_runs: Map<SessionId, BTreeSet<RunId>>,
+    /// What one event names together, from either side: for each run, agent, session, needs-you
+    /// item, timer and event that a report is about, what an event names beside it
+    /// ([`fold::Named`]). So a session whose start never comes folds with its run, and a piece of a
+    /// group that shares an event with the rest of it does not fold without it ([`fold`]).
+    named: Map<Named, BTreeSet<Named>>,
+    /// The session of each event of a kind that a report of a source can be about, by the id of the
+    /// event.
+    occurred: Map<Uuid, SessionId>,
+    /// The events of `occurred` of each session, which go with it.
+    occurred_in: Map<SessionId, BTreeSet<Uuid>>,
     /// The sessions whose start names each agent, by their starts and then by their ids.
     own: Map<AgentId, BTreeSet<(Timestamp, SessionId)>>,
     /// The sessions that state each id of a harness, in the same order.
@@ -420,10 +425,6 @@ pub struct Tree {
     /// The floors that the records of groups brought back hold, until the end of the bring-back
     /// (`fold::Tree::back_ended`): empty but within a bring-back.
     restored: Map<RunId, Timestamp>,
-    /// The session that hosts each agent of a part that came back, as the record of the part
-    /// names it: what an event of the agent names leans on it, so that the session comes back
-    /// with the agent ([`fold`]).
-    hosts: Map<AgentId, SessionId>,
 }
 
 /// What a change of facts reaches, to be made again.
@@ -2386,7 +2387,7 @@ impl Projection for Tree {
     }
 
     fn version(&self) -> u32 {
-        3
+        4
     }
 
     fn reads(&self) -> Reads {
@@ -2395,16 +2396,13 @@ impl Projection for Tree {
     }
 
     fn apply(&mut self, stored: &Stored) {
+        self.names_together(&stored.event);
         let ReadEvent::Read(event) = &stored.event else {
             return;
         };
         let said = (event.at, stored.event.id());
         let mut dirty = Dirty::default();
         self.take_going_on(event, &mut dirty);
-        if let (Some(run), Some(session)) = (event.run, event.session) {
-            self.sessions_in.entry(run).or_default().insert(session);
-            self.in_runs.entry(session).or_default().insert(run);
-        }
         let harness = match &event.data {
             Data::SessionStarted(data) => Some(&data.harness),
             Data::SessionMet(data) => Some(&data.harness),
@@ -2587,7 +2585,8 @@ mod tests {
 
         /// An event as [`Log::push`] writes it, from the source given, in a turn of its own where
         /// its kind is the start of one. A report has the id derived from the start that it is
-        /// about, the last start of its session in the log.
+        /// about, the last start of its session in the log, and what a harness reports of a worker
+        /// has the id derived from the harness's own id of it.
         fn push_from(
             &mut self,
             source: Source,
@@ -2624,6 +2623,12 @@ mod tests {
                     kind: KindName::of::<session::Started>(),
                     harness_id: harness_id.clone(),
                 });
+            }
+            if let (Data::AgentStarted(_) | Data::AgentFinished(_), Some(key)) =
+                (&fields.data, fields.key())
+            {
+                fields.source = Source::Hook;
+                fields.id = EventId::derived(&key);
             }
             if let Data::SessionReported(report) = &fields.data {
                 fields.id = EventId::reported(&ReportKey {

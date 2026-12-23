@@ -14,9 +14,12 @@ use crate::log::fold::{
     Parted as _, Place as Spot, Row,
 };
 use crate::log::follow::{Followers, Refolding, refolded_as_followed};
+use crate::projections::cost::spine::Spine;
+use crate::projections::time::Time;
 use crate::projections::tree::decisions::Decisions;
 
 mod cut;
+mod share;
 
 /// Where the fold of the tree is made.
 const FOLD: &str = "crates/hive-store/src/projections/tree/fold.rs";
@@ -1357,6 +1360,118 @@ fn a_worker_whose_parent_folded_brings_the_group_of_its_parent_back() {
     }
 }
 
+/// A worker in a run of its own folds apart from its lead, and is one group with it where an event
+/// of the session of the one names the run of the other, as where one source placed a call of the
+/// lead in the run of the worker: the two fold together, and a late event of either brings both
+/// back, with every answer that projections which never fold give.
+#[test]
+fn a_worker_that_shares_an_event_with_its_lead_folds_and_comes_back_with_it() {
+    for (shared, late) in [
+        (None, 0),
+        (Some(0), 0),
+        (Some(0), 1),
+        (Some(1), 0),
+        (Some(1), 1),
+    ] {
+        let mut log = Log::new();
+        let lead = log.by_hand_in(10, "lead", workspace(1));
+        log.turn(11, lead);
+        let worker: Ids = (run_id(7), agent_id(7), session_id(7));
+        let of = (worker.0, worker.1);
+        log.run(12, worker.0, "made");
+        log.agent(12, of, Some(lead.1), "worker", Hosting::OwnSession);
+        log.session(13, of, worker.2);
+        log.turn(14, worker);
+        // The event that the two share is of the session of the one and in the run of the other.
+        match shared {
+            Some(0) => log.turn(15, (worker.0, worker.1, lead.2)),
+            Some(_) => log.turn(15, (lead.0, lead.1, worker.2)),
+            None => {}
+        }
+        log.ended(16, of, worker.2);
+        log.finished(16, of);
+        log.run_ended(17, worker.0, RunOutcome::Met);
+        log.end(18, lead, EndCause::Closed {}, Source::Hook);
+        log.run_ended(18 + 3600, lead.0, RunOutcome::Closed);
+        let (mut folds, mut never) = (Daemon::new(true), Daemon::new(false));
+        take_both(&log, 0, &mut folds, &mut never);
+        let groups = folds.fold(time(2 * DAY), hold());
+        let note = format!("the event is of {shared:?}, the late one of {late}");
+        assert_eq!(
+            groups.len(),
+            1 + usize::from(shared.is_none()),
+            "{note}: {FOLD}"
+        );
+        let world = World::of(&log.texts);
+        same(
+            &folds,
+            &never,
+            &world,
+            time(2 * DAY),
+            &format!("{note}, folded"),
+        );
+
+        let from = log.texts.len();
+        log.turn(2 * DAY + 10, [lead, worker][late]);
+        take_both(&log, from, &mut folds, &mut never);
+        let world = World::of(&log.texts);
+        same(
+            &folds,
+            &never,
+            &world,
+            time(2 * DAY + 20),
+            &format!("{note}, back"),
+        );
+    }
+}
+
+/// A call of a tool in the session of a lead that a source placed in the run of its worker counts
+/// for the worker, also once the worker ended past the hold: while the lead stands, the tree that
+/// says whose the call is keeps the worker, and the call is not counted for the lead.
+#[test]
+fn a_call_that_a_lead_shares_with_its_worker_stays_the_workers_after_a_fold() {
+    let mut log = Log::new();
+    let lead = log.by_hand_in(10, "lead", workspace(1));
+    let worker: Ids = (run_id(7), agent_id(7), session_id(7));
+    let of = (worker.0, worker.1);
+    log.run(12, worker.0, "made");
+    log.agent(12, of, Some(lead.1), "worker", Hosting::OwnSession);
+    log.session(13, of, worker.2);
+    log.call(15, (worker.0, worker.1, lead.2));
+    log.ended(16, of, worker.2);
+    log.finished(16, of);
+    log.run_ended(17, worker.0, RunOutcome::Met);
+    let at = time(2 * DAY);
+    let uses = |followers: &Followers| {
+        let spine = Spine::of(followers.get::<Tree>().expect("the tree"));
+        let time = followers.get::<Time>().expect("the time");
+        [lead.1, worker.1].map(|agent| time.uses(&spine, agent, at))
+    };
+    let mut store = store();
+    store
+        .append(log.texts)
+        .expect("the store in memory appends");
+    let mut followers = Followers::new();
+    (followers.add_parted(Tree::default()))
+        .and_then(|()| followers.add_parted(Time::default()))
+        .expect("each projection is added once");
+    (followers.catch_up(&store.reader())).expect("the store in memory reads");
+    let before = uses(&followers);
+    let [of_lead, of_worker] = &before;
+    assert!(of_lead.is_empty() && of_worker.len() == 1, "{before:?}");
+    followers
+        .fold(
+            &SimulatedClock::new(at),
+            &mut Folding::new(hold(), Duration::from_millis(1).expect("a duration")),
+            &mark(),
+            &store.reader(),
+            &mut MemoryFolds::default(),
+            |_, _| Ok(Vec::new()),
+        )
+        .expect("the rows in memory are written");
+    assert_eq!(uses(&followers), before, "look at Tree::piece in {FOLD}");
+}
+
 /// A report on a folded session whose lineage names the id of another folded group brings back
 /// both on a path without the hub, where the net takes the keys of the report before the start of
 /// its session comes back: the ids of the lineage are named under each harness that a start
@@ -1651,8 +1766,7 @@ fn daily(log: &mut Log, day: u8, _: Option<u8>, second: u64) {
 }
 
 /// The agent of [`daily`] as a lead, which starts a worker in a run of its own each day that it
-/// works, hosted in its session, and the worker finishes with its run that day: the children of
-/// one lead grow by day.
+/// works, and the worker finishes with its run that day: the children of one lead grow by day.
 fn lead(log: &mut Log, day: u8, before: Option<u8>, second: u64) {
     daily(log, day, before, second);
     let (run, worker) = (run_id(100 + day), agent_id(100 + day));
@@ -1663,7 +1777,7 @@ fn lead(log: &mut Log, day: u8, before: Option<u8>, second: u64) {
         (run, worker),
         parent,
         "worker",
-        Hosting::InSession,
+        Hosting::OwnSession,
     );
     log.finished(second + 3, (run, worker));
     log.run_ended(second + 4, run, RunOutcome::Met);
@@ -1998,24 +2112,208 @@ fn a_log_in_the_golden_form_where_only_the_key_of_an_agent_joins_a_group() {
     );
 }
 
+/// The agent of [`daily`] for six days, which starts a worker in a run and a session of its own on
+/// each of them. The events `shared` come on the third day, each of a run and a session of two of
+/// them, and late events on the ninth and the twelfth day: one of the session of the worker of the
+/// third day, and one of the session of the lead on that day.
+fn workers_that_share(log: &mut Log, day: u8, second: u64, shared: &[(u8, u8)]) {
+    let lead = (run_id(1), agent_id(1), session_id(100 + day));
+    let worker = (run_id(100 + day), agent_id(100 + day), session_id(50 + day));
+    if day < 6 {
+        daily(log, day, None, second);
+        let of = (worker.0, worker.1);
+        log.run(second + 2, worker.0, &format!("worker-{day}"));
+        log.agent(second + 2, of, Some(lead.1), "worker", Hosting::OwnSession);
+        log.session(second + 3, of, worker.2);
+        log.turn(second + 4, worker);
+        log.ended(second + 6, of, worker.2);
+        log.finished(second + 6, of);
+        log.run_ended(second + 7, worker.0, RunOutcome::Met);
+    }
+    match day {
+        2 => {
+            for (run, session) in shared {
+                log.turn(
+                    second + 5,
+                    (run_id(*run), agent_id(*run), session_id(*session)),
+                );
+            }
+        }
+        8 => log.turn(second, (run_id(102), agent_id(102), session_id(52))),
+        11 => log.turn(second, (run_id(1), agent_id(1), session_id(102))),
+        _ => {}
+    }
+}
+
+/// A worker in a run of its own that the agent of [`daily`] hosts in its session of the third day
+/// and that works there: each event of it names its run and the session of its lead.
+fn a_worker_at_work(log: &mut Log, day: u8, _: Option<u8>, second: u64) {
+    if day == 2 {
+        let of = (run_id(60), agent_id(60));
+        log.run(second + 2, of.0, "worker");
+        log.agent(
+            second + 2,
+            of,
+            Some(agent_id(1)),
+            "worker",
+            Hosting::InSession,
+        );
+        log.turn(second + 2, (of.0, of.1, session_id(102)));
+        log.finished(second + 3, of);
+        log.run_ended(second + 3, of.0, RunOutcome::Met);
+    }
+}
+
+/// The agent of [`daily`] for six days, beside a session by hand of the third day whose run the
+/// ingest closes an hour after its end. The agent's session of that day names the run of the
+/// session by hand, so that the two are one group. Where `later`, its session of the fourth day
+/// names that run as well, and where `home`, the session by hand names the run of the agent. Late
+/// events come on the ninth and the twelfth day, of the session by hand and of the agent's session
+/// of the third day.
+fn by_hand_that_shares(log: &mut Log, day: u8, second: u64, later: bool, home: bool) {
+    if day < 6 {
+        daily(log, day, None, second + 10);
+    }
+    let (run, agent) = (run_id(1), agent_id(1));
+    let by_hand = by_hand_of(log, "by-hand");
+    match day {
+        2 => {
+            log.by_hand_in(second, "by-hand", workspace(1));
+            log.turn(second + 1, by_hand);
+            if home {
+                log.turn(second + 2, (run, agent, by_hand.2));
+            }
+            log.turn(second + 12, (by_hand.0, agent, session_id(102)));
+            if later {
+                log.turn(second + 12, (by_hand.0, agent, session_id(103)));
+            }
+            log.end(second + 3, by_hand, EndCause::Closed {}, Source::Hook);
+            log.run_ended(second + 3 + 3600, by_hand.0, RunOutcome::Closed);
+        }
+        8 => log.turn(second, by_hand),
+        11 => log.turn(second, (run, agent, session_id(102))),
+        _ => {}
+    }
+}
+
+/// The parts that the tree names of six days of a play, on the day after them, each by its
+/// sessions: `s2` is the session of the agent of [`daily`] on the third day, `w2` that of the worker
+/// of that day, and `h` the session by hand; `a` is a worker with no session of its own.
+fn parts_of(play: Play) -> String {
+    let mut log = Log::new();
+    for day in 0..6 {
+        play(&mut log, day, None, u64::from(day) * DAY + 100);
+    }
+    let mut names = BTreeMap::from([(by_hand_of(&log, "by-hand").2, "h".to_owned())]);
+    for day in 0..6 {
+        names.insert(session_id(100 + day), format!("s{day}"));
+        names.insert(session_id(50 + day), format!("w{day}"));
+    }
+    let mut never = Daemon::new(false);
+    never.take(&log.texts);
+    let ended = of(&never.followers).0.ended(time(7 * DAY));
+    let mut parts: Vec<String> = (ended.iter())
+        .map(|group| {
+            let mut sessions: Vec<&str> = (group.sessions.iter())
+                .map(|session| names[session].as_str())
+                .collect();
+            sessions.sort_unstable();
+            if sessions.is_empty() {
+                "a".to_owned()
+            } else {
+                sessions.join("+")
+            }
+        })
+        .collect();
+    parts.sort_unstable();
+    parts.join(" ")
+}
+
+/// What shares an event with the rest of its group is no part: a worker whose run an event of its
+/// lead's session names, a worker whose session an event places in the run of its lead, a session
+/// with a run that a later session of its agent names, and a session with another beside it that
+/// names the run of the agent, and a worker that works in the session of its lead, which hosts it.
+/// The sessions after such a session stay with it. A session with what it alone shares is a part.
+/// Every answer equals that of projections that never fold at the end of each day, before
+/// and after the fold, through the hub and through the net, as late events of what shares come.
+#[test]
+fn what_shares_an_event_with_the_rest_of_its_group_is_no_part() {
+    let plays: [(&str, Play, &str); 8] = [
+        (
+            "nothing is shared",
+            |log, day, _, at| workers_that_share(log, day, at, &[]),
+            "s1 s2 s3 s4 w0 w1 w2 w3 w4 w5",
+        ),
+        (
+            "the lead's session in the worker's run",
+            |log, day, _, at| workers_that_share(log, day, at, &[(102, 102)]),
+            "s1 w0 w1 w3 w4 w5",
+        ),
+        (
+            "the worker's session in the lead's run",
+            |log, day, _, at| workers_that_share(log, day, at, &[(1, 52)]),
+            "s1 s2 s3 s4 w0 w1 w3 w4 w5",
+        ),
+        (
+            "the lead's latest session in the worker's run",
+            |log, day, _, at| workers_that_share(log, day, at, &[(102, 105)]),
+            "s1 s2 s3 s4 w0 w1 w3 w4 w5",
+        ),
+        (
+            "a worker that its lead hosts works in the lead's session",
+            |log, day, before, at| {
+                workers_that_share(log, day, at, &[]);
+                a_worker_at_work(log, day, before, at);
+            },
+            "s1 w0 w1 w2 w3 w4 w5",
+        ),
+        (
+            "a session by hand whose run a session of the agent names",
+            |log, day, _, at| by_hand_that_shares(log, day, at, false, false),
+            "h+s2 s1 s3 s4",
+        ),
+        (
+            "a session by hand whose run two sessions of the agent name",
+            |log, day, _, at| by_hand_that_shares(log, day, at, true, false),
+            "s1",
+        ),
+        (
+            "a session by hand whose run a session of the agent names, and which names the agent's",
+            |log, day, _, at| by_hand_that_shares(log, day, at, false, true),
+            "s1",
+        ),
+    ];
+    for (name, play, parts) in plays {
+        assert_eq!(
+            parts_of(play),
+            parts,
+            "{name}: look at Tree::piece in {FOLD}"
+        );
+        for hub in [true, false] {
+            days(play, 1, hub, &format!("{name}, hub {hub},"));
+        }
+    }
+}
+
 /// The agent of [`daily`] for the days before `sessions`, which starts a worker in a run of its own
-/// on the day `host`, hosted in that day's session, with no end of its own, and whose run ends that
-/// day; where `ends` names a day, the agent finishes with its run on that day after its session.
-fn a_hosted_worker(log: &mut Log, day: u8, second: u64, sessions: u8, host: u8, ends: Option<u8>) {
+/// on the second day, with no end of its own, and whose run ends that day; where `ends` names a
+/// day, the agent finishes with its run on that day after its session.
+fn a_worker_of(
+    log: &mut Log,
+    day: u8,
+    second: u64,
+    hosting: Hosting,
+    sessions: u8,
+    ends: Option<u8>,
+) {
     if day < sessions {
         daily(log, day, None, second);
     }
     let (run, worker) = (run_id(50), agent_id(50));
-    if day == host {
+    if day == 1 {
         log.run(second + 2, run, "worker");
         let parent = Some(agent_id(1));
-        log.agent(
-            second + 2,
-            (run, worker),
-            parent,
-            "worker",
-            Hosting::InSession,
-        );
+        log.agent(second + 2, (run, worker), parent, "worker", hosting);
         log.run_ended(second + 4, run, RunOutcome::Met);
     }
     if ends == Some(day) {
@@ -2024,58 +2322,56 @@ fn a_hosted_worker(log: &mut Log, day: u8, second: u64, sessions: u8, host: u8, 
     }
 }
 
-/// The worker of [`a_hosted_worker`], hosted in the second of five sessions of its lead, and on the
+/// The worker of [`a_worker_of`], hosted in the second of five sessions of its lead, and on the
 /// eighth day a second end of its run, which names the run alone.
 fn a_worker_back_by_its_run(log: &mut Log, day: u8, _: Option<u8>, second: u64) {
-    a_hosted_worker(log, day, second, 5, 1, None);
+    a_worker_of(log, day, second, Hosting::InSession, 5, None);
     if day == 7 {
         log.run_ended(second, run_id(50), RunOutcome::Met);
     }
 }
 
-/// The worker of [`a_hosted_worker`], hosted in the second of five sessions of its lead, and on the
+/// The worker of [`a_worker_of`], hosted in the second of five sessions of its lead, and on the
 /// eighth day its own end, which names the worker.
 fn a_worker_back_by_its_end(log: &mut Log, day: u8, _: Option<u8>, second: u64) {
-    a_hosted_worker(log, day, second, 5, 1, None);
+    a_worker_of(log, day, second, Hosting::InSession, 5, None);
     if day == 7 {
         log.finished(second, (run_id(50), agent_id(50)));
     }
 }
 
-/// A worker in a run of its own folds as a part while its lead stands, and the session of the lead
-/// that hosts it, between the lead's first and latest, then folds as a part of its own. An event on
-/// the eighth day that names the worker's run alone, or the worker, brings the worker back, and in
-/// the next round of the net the session that hosts it, which the record of the worker names: the
-/// end of the worker, which reads the end of that session where it has none of its own or that
-/// session ended earlier, is that of projections that never fold. Every answer equals theirs at the
-/// end of each day, before and after the fold, through the hub and through the net.
+/// A worker in a run of its own that its lead hosts in a session of its own stands with that
+/// session while the lead stands: the end of the worker reads the end of that session where it has
+/// none of its own or that session ended earlier. The run of the worker and its own end come once
+/// more on the eighth day, and every answer equals that of projections that never fold at the end
+/// of each day, before and after the fold, through the hub and through the net.
 #[test]
-fn a_worker_that_comes_back_brings_back_the_session_that_hosts_it() {
+fn a_worker_that_its_lead_hosts_stands_with_the_session_that_hosts_it() {
     let plays: [(&str, Play); 2] = [
         ("an end of its run", a_worker_back_by_its_run),
         ("its own end", a_worker_back_by_its_end),
     ];
     for (by, play) in plays {
         for hub in [true, false] {
-            let what = format!("a worker whose host folded, back by {by}, hub {hub},");
+            let what = format!("a worker that its lead hosts, then {by}, hub {hub},");
             days(play, 1, hub, &what);
         }
     }
 }
 
-/// The worker of [`a_hosted_worker`], hosted in the latest of two sessions of its lead, which
-/// finishes with its run on the third day, and on the eighth day a second end of the worker's run.
+/// The worker of [`a_worker_of`], started in the latest of two sessions of its lead, which finishes
+/// with its run on the third day, and on the eighth day a second end of the worker's run.
 fn a_worker_of_a_lead_that_ended(log: &mut Log, day: u8, _: Option<u8>, second: u64) {
-    a_hosted_worker(log, day, second, 2, 1, Some(2));
+    a_worker_of(log, day, second, Hosting::OwnSession, 2, Some(2));
     if day == 7 {
         log.run_ended(second, run_id(50), RunOutcome::Met);
     }
 }
 
-/// The worker of [`a_hosted_worker`], hosted in the second of three sessions of its lead, which
-/// finishes with its run on the third day, and on the eighth day a second end of the worker's run.
+/// The worker of [`a_worker_of`], started in the second of three sessions of its lead, which finishes
+/// with its run on the third day, and on the eighth day a second end of the worker's run.
 fn a_worker_between_of_a_lead_that_ended(log: &mut Log, day: u8, _: Option<u8>, second: u64) {
-    a_hosted_worker(log, day, second, 3, 1, Some(2));
+    a_worker_of(log, day, second, Hosting::OwnSession, 3, Some(2));
     if day == 7 {
         log.run_ended(second, run_id(50), RunOutcome::Met);
     }
@@ -2084,9 +2380,9 @@ fn a_worker_between_of_a_lead_that_ended(log: &mut Log, day: u8, _: Option<u8>, 
 /// A worker in a run of its own folds as a part, and then the group of its lead, which finished
 /// with its run. An event on the eighth day that names the worker's run alone brings the worker
 /// back, and in the next round of the net the group of its lead, on which the start of each agent
-/// of the run leans by its parent, with the session that hosts the worker: the latest session of
-/// the lead, which folded with the lead's group, or a session between its first and its latest,
-/// which folded as a part of its own. Every answer equals that of projections that never fold at
+/// of the run leans by its parent: where the lead started it in its latest session, which folded
+/// with the lead's group, or in a session between its first and its latest, which folded as a part
+/// of its own. Every answer equals that of projections that never fold at
 /// the end of each day, before and after the fold, through the hub and through the net.
 #[test]
 fn a_worker_that_comes_back_by_its_run_alone_brings_back_its_lead() {
@@ -2099,7 +2395,7 @@ fn a_worker_that_comes_back_by_its_run_alone_brings_back_its_lead() {
     ];
     for (host, play) in plays {
         for hub in [true, false] {
-            let what = format!("a worker of a lead that ended, hosted in {host}, hub {hub},");
+            let what = format!("a worker of a lead that ended, started in {host}, hub {hub},");
             days(play, 1, hub, &what);
         }
     }
@@ -2482,7 +2778,7 @@ fn the_groups_that_ended_read_a_group_at_a_time_are_those_of_the_whole_tree() {
 }
 
 /// The lead of [`daily`] for three days, which on the second day starts two workers in runs of
-/// their own, hosted in its session, whose runs stand in the other order from their agents: the
+/// their own, whose runs stand in the other order from their agents: the
 /// worker of the lesser agent has the greater run. Both finish with their runs that day.
 fn two_workers_out_of_order(log: &mut Log, day: u8, before: Option<u8>, second: u64) {
     daily(log, day, before, second);
@@ -2497,7 +2793,7 @@ fn two_workers_out_of_order(log: &mut Log, day: u8, before: Option<u8>, second: 
             (run, worker),
             parent,
             "worker",
-            Hosting::InSession,
+            Hosting::OwnSession,
         );
         log.finished(second + 3, (run, worker));
         log.run_ended(second + 4, run, RunOutcome::Met);

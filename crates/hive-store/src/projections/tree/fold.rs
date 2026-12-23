@@ -7,17 +7,18 @@
 //! sessions that the tree links:
 //!
 //! - a run with every run absorbed into it and the run that absorbed it (`absorbed_runs`), the
-//!   agents whose start or whose end names it, the session that the ingest opened it around, and
-//!   every session that the envelope of an event names with it (`sessions_in`), so that a session
-//!   whose start, or whose agent's start, never comes folds with its run;
-//! - an agent with its run, the runs that its end names (`ends_in` read the other way), its parent
-//!   and its children, the agents that it absorbed and the agent that absorbed it, and the
-//!   sessions whose start names it or that stand under it;
-//! - a session with the agent that its start names and the agent that it stands under, the runs
-//!   that the envelopes of its events name, the session that it continues and those that continue
-//!   it (`joins`), and the run that Hive opened around it; and, for the id of its harness and for
-//!   each id that its lineage waits on (`wants`), every session that states that id or waits on
-//!   it.
+//!   agents whose start names it, and the session that the ingest opened it around;
+//! - an agent with its run, its parent and its children, the agents that it absorbed and the agent
+//!   that absorbed it, and the sessions whose start names it or that stand under it;
+//! - a session with the agent that its start names and the agent that it stands under, the session
+//!   that it continues and those that continue it (`joins`), and the run that Hive opened around
+//!   it; and, for the id of its harness and for each id that its lineage waits on (`wants`), every
+//!   session that states that id or waits on it;
+//! - every run, agent and session that one event names together, by its envelope or by what a
+//!   projection that folds joins it on (`Tree::names_together`), so that no event is of two groups:
+//!   a session or an agent whose start never comes folds with the run that its events name, and an
+//!   answer with the question of its item. What else the data of an event points at, such as the
+//!   agent that a message is for or that owns a task, links nothing.
 //!
 //! It is named by the least of its runs that no other absorbed. Its keys hold the ids of the
 //! harness that its sessions state and those that their lineages wait on. Every session that
@@ -37,21 +38,22 @@
 //!   It is named by the run of its id ([`RunId::derived`]). The first and the latest session of
 //!   each agent stay in memory, and those between fold in the order of their generations: one that
 //!   may not fold holds every later one, but a part that came back folds again. A session does not
-//!   fold as a part where a worker that stands is hosted in it, where an end of its runs or its
-//!   agents could stand again once it folded, or where another agent of its piece holds what parts
-//!   of its own left it, which the record of a part does not hold.
+//!   fold as a part where it hosts a worker, where an end of its runs or its agents could stand
+//!   again once it folded, or where another agent of its piece holds what parts of its own left it,
+//!   which the record of a part does not hold.
 //! - **A worker in a run of its own** (`Tree::worker_part`): an agent whose parent is an agent of
 //!   the group in another run, with what is of its run, while its parent stands. It is named by the
-//!   least of its runs that stand as themselves. The session of its parent that hosts it may fold
-//!   as a part once the worker has folded, or in the fold in which the worker folds, after it, and
-//!   comes back with the worker: which sessions fold as parts does not depend on whether a fold
-//!   came between the end of a worker and the end of its host.
+//!   least of its runs that stand as themselves. A worker that its lead hosts in a session of its
+//!   own is no part: its events are of that session, and its end is that of the session.
 //!
 //! A piece folds as a part only where it ended before the time of the fold, each of its agents,
 //! runs and sessions is absorbed into or stands under one of its own or what it is cut from, and
 //! no session outside it states an id of the harness that one of its sessions states, so the first
-//! session of an id stays where it is read (`Tree::may_fold`). The parts fold before the groups,
-//! and a group then folds as the rest that its parts leave, once that rest has ended.
+//! session of an id stays where it is read (`Tree::may_fold`), and only where no event names both
+//! it and what is left of its group (`Tree::piece`): what such an event gives, the tree, the times,
+//! the costs and the rest hold by its run, its agent or its session, so one of the two alone would
+//! take it from the other. The parts fold before the groups, and a group then folds as the rest
+//! that its parts leave, once that rest has ended.
 //!
 //! What the parts leave in memory does not grow with them (`Tree::leave`):
 //!
@@ -67,29 +69,23 @@
 //!   resumed each day do not grow with the days.
 //!
 //! The record of a part ([`Parted::record`]) holds the agent that its session stood under, its
-//! generation and the session that it continues; the record of a group that parts folded from
-//! holds what they left to it. Either names the session of another group that hosts each of its
-//! agents, as a session of a lead hosts a worker in a run of its own. A part that comes back takes
-//! back its record and keeps the generation that it folded with, so it is not counted twice. The
-//! tree holds a run or an agent by its own facts alone ([`Parted::holds`]), not by what the events
-//! of a part add. What an event names leans on the agent that each session it names stands under,
-//! and on the agent of the session around which Hive opened each run that it names; and, for
-//! its agent and each agent of each run that it names, on the parent of that agent and on the
-//! session that hosts it where the record of a part that came back names one
-//! ([`Parted::names`]). So a part that comes back brings back, in the next round of the net, the
-//! group that it is of, also by an event that names its run alone, such as the close that the
-//! ingest writes late, so the run of the part is absorbed again into the run of that group; and a
-//! worker brings back the session that hosts it, by which [`Tree::host`] and [`Tree::end`] read,
-//! whether the event names the worker or its run alone. A host that the record names goes once
-//! its session is back ([`Parted::back_ended`]).
+//! generation and the session that it continues; the record of a group that parts folded from holds
+//! what they left to it. A part that comes back takes back its record and keeps the generation that
+//! it folded with, so it is not counted twice. The tree holds a run or an agent by its own facts
+//! alone ([`Parted::holds`]), not by what the events of a part add. What an event names leans on
+//! the agent that each session it names stands under, and on the agent of the session around which
+//! Hive opened each run that it names; and, for its agent and each agent of each run that it names,
+//! on the parent of that agent ([`Parted::names`]). So a part that comes back brings back, in the
+//! next round of the net, the group that it is of, also by an event that names its run alone, such
+//! as the close that the ingest writes late, so the run of the part is absorbed again into the run
+//! of that group.
 //!
 //! Four cases are left. A session that starts late, before sessions of its agent that folded,
 //! does not move their generations, so their rows show the generations that they folded with. A
 //! session whose workers share its run does not fold as a part, so a conversation whose sessions
-//! start such workers still grows. A session in which a worker that stands is hosted waits to fold
-//! until the worker ends, and holds the later sessions of its agent with it. A session whose
-//! events name the run of another agent, some of whose sessions folded as parts, does not fold as
-//! a part while that agent stands, and holds the later sessions of its agent with it.
+//! start such workers still grows. A session that hosts a worker does not fold as a part, and
+//! holds the later sessions of its agent with it. Nor does a piece that shares an event with the
+//! rest of its group, which holds them too where it is of a session.
 //!
 //! # What a folded group leaves to what stands
 //!
@@ -140,12 +136,12 @@
 //! group of its item. One whose envelope names neither a session nor a run is kept by its item
 //! alone. It goes when the session that asked its item as a question folds, and it does not come
 //! back with that group. One whose item no question in memory asks, as an answer to an item of no
-//! run such as a limit, moves nothing that stands and is of no group. The end of every fold
-//! forgets it (`Activity::forget_loose`, by `Parted::folded`), whether or not a group folds, so
-//! it goes also in an installation where nothing runs. The daemon writes an answer after the raise that it fits, so
-//! its question does not come later: an answer that a log holds before its question, with a fold
-//! between the two, no longer moves the session of that question.
-//! The sessions that miss a start ([`Activity::unstarted`]) are those of the groups that stand.
+//! run such as a limit, moves nothing that stands and is of no group. The end of every fold forgets
+//! it (`Activity::forget_loose`, by `Parted::folded`), whether or not a group folds, so it goes
+//! also in an installation where nothing runs. The daemon writes an answer after the raise that it
+//! fits, so its question does not come later: an answer that a log holds before its question, with
+//! a fold between the two, no longer moves the session of that question. The sessions that miss a
+//! start ([`Activity::unstarted`]) are those of the groups that stand.
 //!
 //! # When a group has ended
 //!
@@ -160,14 +156,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hive_core::event::session::ReportOn;
-use hive_core::event::{Data, Event, ReadEvent};
-use hive_core::id::{AgentId, ExternalId, RunId, SessionId};
+use hive_core::event::{Data, Event, EventId, ReadEvent};
+use hive_core::id::{AgentId, ExternalId, RunId, SessionId, TimerId};
 use hive_core::name::HarnessName;
+use hive_core::needs::NeedsYouId;
+use hive_core::spine::Hosting;
 use hive_core::time::Timestamp;
+use uuid::Uuid;
 
 use super::activity::{Activity, Part};
 use super::decisions::Decisions;
-use super::{Sort, Tree, drop_from};
+use super::{Sort, Tree, drop_from, visited};
 use crate::contract::{StoreError, Stored};
 use crate::log::fold::{Group, Key, Parted};
 
@@ -202,8 +201,9 @@ impl Tree {
             + sets(&self.children)
             + sets(&self.ends_in)
             + sets(&self.ended_in)
-            + sets(&self.sessions_in)
-            + sets(&self.in_runs)
+            + sets(&self.named)
+            + self.occurred.len()
+            + sets(&self.occurred_in)
             + sets(&self.own)
             + harness
             + self.opened.len()
@@ -225,7 +225,6 @@ impl Tree {
             + self.folded.len()
             + self.kept.len()
             + self.floors.len()
-            + self.hosts.len()
             + self.world()
     }
 
@@ -237,15 +236,15 @@ impl Tree {
 
     /// The keys that an event names, by which the hub and the net of the catch-up (`Parted::names`)
     /// find a folded group to bring back before the event is taken: the run, the agent and the
-    /// session of its envelope, the parent that an `agent.started` names, the session that a
-    /// `session.launched` continues, the id of the harness that a start or a meeting of a session
-    /// states, and each id that the lineage of a report names. A start or a meeting also names each
-    /// id of the lineage that memory holds of its session, under its harness, since its session
-    /// waits on those ids from its start on. The ids of a lineage of a report are those of the
-    /// harness of its session, where memory holds its start, and are named under each harness that
-    /// a start named otherwise: on a path without the hub, the net takes the keys of a report on a
-    /// folded session before the group that holds its start comes back. The id of an end is that of
-    /// a prompt and names no session.
+    /// session of its envelope, the session in which a harness reported a worker, the parent that
+    /// an `agent.started` names, the session that a `session.launched` continues, the id of the
+    /// harness that a start or a meeting of a session states, and each id that the lineage of a
+    /// report names. A start or a meeting also names each id of the lineage that memory holds of
+    /// its session, under its harness, since its session waits on those ids from its start on. The
+    /// ids of a lineage of a report are those of the harness of its session, where memory holds its
+    /// start, and are named under each harness that a start named otherwise: on a path without the
+    /// hub, the net takes the keys of a report on a folded session before the group that holds its
+    /// start comes back. The id of an end is that of a prompt and names no session.
     pub fn named(&self, event: &Event) -> Vec<Key> {
         let mut keys: Vec<Key> = [
             event.run.map(Key::Run),
@@ -255,6 +254,9 @@ impl Tree {
         .into_iter()
         .flatten()
         .collect();
+        if let Some(Named::Workers(session)) = subject(&event.data) {
+            keys.push(Key::Session(session));
+        }
         match &event.data {
             Data::SessionStarted(started) => {
                 keys.extend(
@@ -311,7 +313,7 @@ impl Tree {
             || self.run_ends.contains_key(&run)
             || self.named_in.contains_key(&run)
             || self.ends_in.contains_key(&run)
-            || self.sessions_in.contains_key(&run)
+            || self.named.contains_key(&Named::Run(run))
             || self.absorbed_runs.contains_key(&run)
             || self.absorbed_from.contains_key(&run)
             || self.of_run.contains_key(&run)
@@ -338,6 +340,7 @@ impl Tree {
         let mut group = Group::of(run);
         group.runs.clear();
         let mut agents = Vec::new();
+        let mut things = BTreeSet::new();
         loop {
             if let Some(run) = runs.pop() {
                 if !group.runs.insert(run) {
@@ -345,15 +348,20 @@ impl Tree {
                 }
                 runs.extend(self.absorbed_runs.get(&run).copied());
                 runs.extend(self.absorbed_from.get(&run).into_iter().flatten().copied());
-                for named in [&self.named_in, &self.ends_in, &self.of_run] {
+                for named in [&self.named_in, &self.of_run] {
                     agents.extend(named.get(&run).into_iter().flatten().copied());
                 }
                 sessions.extend(self.opened.get(&run).copied());
-                sessions.extend(self.sessions_in.get(&run).into_iter().flatten().copied());
+                self.beside(Named::Run(run), &mut things, |other, _| {
+                    other.sort_into(&mut runs, &mut agents, &mut sessions);
+                });
             } else if let Some(agent) = agents.pop() {
                 if !group.agents.insert(agent) {
                     continue;
                 }
+                self.beside(Named::Agent(agent), &mut things, |other, _| {
+                    other.sort_into(&mut runs, &mut agents, &mut sessions);
+                });
                 if let Some((_, fields)) = self.agent_starts.get(&agent) {
                     runs.push(fields.run);
                     agents.extend(fields.parent);
@@ -362,7 +370,6 @@ impl Tree {
                     runs.push(node.agent.run);
                     agents.extend(node.agent.parent);
                 }
-                runs.extend(self.ended_in.get(&agent).into_iter().flatten().copied());
                 agents.extend(self.absorbed.get(&agent).copied());
                 for linked in [&self.children, &self.absorbed_into] {
                     agents.extend(linked.get(&agent).into_iter().flatten().copied());
@@ -376,7 +383,8 @@ impl Tree {
                 if !self.holds(&Key::Session(session)) || !group.sessions.insert(session) {
                     continue;
                 }
-                self.link_session(session, &mut group, &mut runs, &mut agents, &mut sessions);
+                let to = (&mut runs, &mut agents, &mut sessions);
+                self.link_session(session, &mut group, &mut things, to);
             } else {
                 break;
             }
@@ -396,9 +404,8 @@ impl Tree {
         &self,
         session: SessionId,
         group: &mut Group,
-        runs: &mut Vec<RunId>,
-        agents: &mut Vec<AgentId>,
-        sessions: &mut Vec<SessionId>,
+        things: &mut BTreeSet<Named>,
+        (runs, agents, sessions): (&mut Vec<RunId>, &mut Vec<AgentId>, &mut Vec<SessionId>),
     ) {
         if let Some((_, start)) = self.session_starts.get(&session) {
             agents.push(start.agent);
@@ -418,7 +425,9 @@ impl Tree {
             }
         }
         agents.extend(self.stands.get(&session).map(|(_, agent)| *agent));
-        runs.extend(self.in_runs.get(&session).into_iter().flatten().copied());
+        self.beside(Named::Session(session), things, |other, _| {
+            other.sort_into(runs, agents, sessions);
+        });
         sessions.extend(self.joins.get(&session).copied());
         sessions.extend(self.joined_by.get(&session).into_iter().flatten().copied());
         let around = RunId::derived(session);
@@ -459,9 +468,9 @@ impl Tree {
         (workers, sessions, rest)
     }
 
-    /// The parts and the rests that ended before `before` of the groups of the runs and the sessions
-    /// given, each group once, in the order of [`Parted::ended`]. A group that shows no run gives
-    /// none.
+    /// The parts and the rests that ended before `before` of the groups of the runs and the
+    /// sessions given, each group once, in the order of [`Parted::ended`]. A group that shows no
+    /// run gives none.
     fn ended_through(&self, keys: impl IntoIterator<Item = Key>, before: Timestamp) -> Vec<Group> {
         let mut seen: BTreeSet<Key> = BTreeSet::new();
         let (mut workers, mut sessions, mut groups) = (Vec::new(), Vec::new(), Vec::new());
@@ -535,10 +544,7 @@ impl Tree {
     /// the group ([`Tree::worker_part`]); and each session that stands under an agent of the
     /// group between its first and its latest ([`Tree::session_part`]), those after the first in
     /// the order of their generations up to the first that may not, and those that came back as
-    /// parts. The workers come first, so a session that hosts only workers that fold here folds
-    /// beside them, as it does once they folded before: which sessions fold as parts does not
-    /// depend on whether a fold came between the end of a worker and the end of its host. Gives
-    /// the parts with how many of them, first, are workers.
+    /// parts. Gives the parts with how many of them, first, are workers.
     fn parts(&self, whole: &Group, before: Timestamp) -> (Vec<Group>, usize) {
         let mut parts: Vec<Group> = Vec::new();
         let mut taken: BTreeSet<SessionId> = BTreeSet::new();
@@ -554,16 +560,19 @@ impl Tree {
             free
         };
         for agent in &whole.agents {
+            // A worker that lies in a piece already walked from the same parent is of that piece,
+            // whether it folds as a part or not, so its own walk would tell nothing more.
+            let mut walked: BTreeSet<AgentId> = BTreeSet::new();
             for child in self.children.get(agent).into_iter().flatten() {
-                if let Some(part) = self.worker_part(*agent, *child, before) {
+                if walked.contains(child) {
+                    continue;
+                }
+                if let Some(part) = self.worker_part(*agent, *child, before, &mut walked) {
                     take(part, &mut parts);
                 }
             }
         }
         let workers = parts.len();
-        let folding: BTreeSet<AgentId> = (parts.iter())
-            .flat_map(|part| part.agents.iter().copied())
-            .collect();
         for agent in &whole.agents {
             let under: Vec<SessionId> = (self.of_agent.get(agent).into_iter().flatten())
                 .map(|(_, session)| *session)
@@ -574,7 +583,7 @@ impl Tree {
                 if !back && !open {
                     continue;
                 }
-                let folds = match self.session_part(*session, *agent, before, &folding) {
+                let folds = match self.session_part(*session, *agent, before) {
                     Some(part) => take(part, &mut parts),
                     None => false,
                 };
@@ -631,7 +640,26 @@ impl Tree {
     /// the agent that it stands under, to the sessions that it continues or that continue it and
     /// to those that state or wait on its ids; from an agent or a run to the one that absorbed
     /// it; from an agent to a parent or a child in another run; and into the walls.
-    fn piece(&self, seed: Seed, walls: &Walls) -> Group {
+    ///
+    /// Gives the piece, and whether it is whole: it is not where an event names both the piece and
+    /// what is left of its group, by its run, its agent, its session or what a projection that
+    /// folds joins it on (`Tree::names_together`), such as a call of a tool in the session of a
+    /// lead under its worker, an end of the worker that names the run of the lead, or the start of
+    /// a worker of the piece that is not in it. Each projection holds what such an event gives by
+    /// one of these names, the times and the costs by its session: so one of the two alone would
+    /// leave memory with a part of what the other holds, and come back without a part of its own.
+    /// The piece is no part then, and folds and comes back with its group.
+    ///
+    /// Two kinds of event name what is left and are of the piece alone. Those of the session that
+    /// the walk starts at name the run and the agent that the session stands under, and they are of
+    /// that session, by which they come back and each projection holds them. An event that names
+    /// the session by its data alone, as the end of a worker that a harness reported in it, is of
+    /// the run and the agent of its envelope, and is none of these. The start of the agent that the
+    /// walk starts at names its parent, and it is of the run of that agent.
+    ///
+    /// Nor is it whole where an agent of the piece is hosted in a session outside it, whose end the
+    /// agent's is ([`Tree::hosted_in`]).
+    fn piece(&self, seed: Seed, walls: &Walls) -> (Group, bool) {
         let mut group = Group {
             run: walls.name,
             runs: BTreeSet::new(),
@@ -644,21 +672,37 @@ impl Tree {
             Seed::Session(session) => sessions.push(session),
             Seed::Agent(agent) => agents.push(agent),
         }
+        // Whether an event of `of` that names `other` is of the piece alone.
+        let own = |of: Named, other: Named, beside: bool| match other {
+            Named::Run(run) if walls.runs.contains(&run) => beside && seed.is(of),
+            Named::Agent(agent) if walls.agents.contains(&agent) => beside && seed.is(of),
+            Named::Session(session) => !walls.sessions.contains(&session),
+            _ => true,
+        };
+        let mut whole = true;
+        let mut things = BTreeSet::new();
         loop {
             if let Some(run) = runs.pop() {
                 if walls.runs.contains(&run) || !group.runs.insert(run) {
                     continue;
                 }
                 runs.extend(self.absorbed_from.get(&run).into_iter().flatten().copied());
-                for named in [&self.named_in, &self.ends_in, &self.of_run] {
+                for named in [&self.named_in, &self.of_run] {
                     agents.extend(named.get(&run).into_iter().flatten().copied());
                 }
                 sessions.extend(self.opened.get(&run).copied());
-                sessions.extend(self.sessions_in.get(&run).into_iter().flatten().copied());
+                self.beside(Named::Run(run), &mut things, |other, beside| {
+                    whole &= own(Named::Run(run), other, beside);
+                    other.sort_into(&mut runs, &mut agents, &mut sessions);
+                });
             } else if let Some(agent) = agents.pop() {
                 if walls.agents.contains(&agent) || !group.agents.insert(agent) {
                     continue;
                 }
+                self.beside(Named::Agent(agent), &mut things, |other, beside| {
+                    whole &= own(Named::Agent(agent), other, beside);
+                    other.sort_into(&mut runs, &mut agents, &mut sessions);
+                });
                 let run = self.agent_run(agent);
                 let same = |other: &AgentId| self.agent_run(*other) == run;
                 if let Some((_, fields)) = self.agent_starts.get(&agent) {
@@ -669,7 +713,6 @@ impl Tree {
                     runs.push(node.agent.run);
                     agents.extend(node.agent.parent.filter(same));
                 }
-                runs.extend(self.ended_in.get(&agent).into_iter().flatten().copied());
                 agents.extend(
                     self.absorbed_into
                         .get(&agent)
@@ -689,7 +732,10 @@ impl Tree {
                 if let Some((_, start)) = self.session_starts.get(&session) {
                     agents.push(start.agent);
                 }
-                runs.extend(self.in_runs.get(&session).into_iter().flatten().copied());
+                self.beside(Named::Session(session), &mut things, |other, beside| {
+                    whole &= own(Named::Session(session), other, beside);
+                    other.sort_into(&mut runs, &mut agents, &mut sessions);
+                });
                 let around = RunId::derived(session);
                 if self.opened.get(&around) == Some(&session) && self.holds_run(around) {
                     runs.push(around);
@@ -698,25 +744,148 @@ impl Tree {
                 break;
             }
         }
+        whole &= (group.agents.iter()).all(|agent| self.hosted_in(*agent, &group.sessions));
+        let started = |agent| self.children.get(agent).into_iter().flatten();
+        whole &= (group.agents.iter().flat_map(started)).all(|child| group.agents.contains(child));
         group.harness = self.harness_of(&group.sessions);
         group.runs.insert(group.run);
-        group
+        (group, whole)
+    }
+
+    /// Whether an agent that works in the session of its parent is hosted in one of `sessions`
+    /// ([`Tree::host`]): its end is that of the session where it has none of its own or where that
+    /// session ended earlier ([`Tree::end`]). One of its own session is hosted in none.
+    fn hosted_in(&self, agent: AgentId, sessions: &BTreeSet<SessionId>) -> bool {
+        (self.agents.get(&agent)).is_none_or(|node| node.agent.hosting != Hosting::InSession)
+            || (self.host(agent)).is_some_and(|host| sessions.contains(&host.id))
+    }
+
+    /// Gives each run, agent and session that an event names beside one, with `true`, and each that
+    /// an event names beside a needs-you item, a timer, the workers of a session or an event that
+    /// an event names beside it, with `false`: an answer is of the group of its question, the end
+    /// of a timer of the group in which it was set, the end of a worker that a harness reported of
+    /// the group of the session that it reported it in, and a report of the group of the event that
+    /// it is about, whatever the envelope of either names. A walk gives what lies beside such a
+    /// thing once, and holds in `things` those that it went through: where many name one item, the
+    /// walk would else go through all of them for each.
+    fn beside(&self, of: Named, things: &mut BTreeSet<Named>, mut give: impl FnMut(Named, bool)) {
+        for other in self.named.get(&of).into_iter().flatten() {
+            visited(1);
+            if let Named::Run(_) | Named::Agent(_) | Named::Session(_) = other {
+                give(*other, true);
+                continue;
+            }
+            if !things.insert(*other) {
+                continue;
+            }
+            for far in self.named.get(other).into_iter().flatten() {
+                visited(1);
+                if *far != of {
+                    give(*far, false);
+                }
+            }
+        }
+    }
+
+    /// Notes what an event names together: the run, the agent and the session of its envelope, also
+    /// where this build does not read the event, and what a projection that folds joins it on by
+    /// its data ([`subject`]). Each is noted beside the session, or beside the agent where the
+    /// event names no session, or beside the run: what lies in two pieces then lies beside one of
+    /// the first.
+    ///
+    /// Three links that an event states are not noted, since a group grows by them or is cut at
+    /// them: the parent of an agent, the session that a launched session continues, and the run
+    /// that started a run. A report names the event that it is about by its id alone, so the ids of
+    /// the events of each session that a report can be about are kept (`occurred`), and an event
+    /// that a report of another session is about, or that has yet to come, is noted beside the
+    /// sessions of both.
+    pub(super) fn names_together(&mut self, event: &ReadEvent) {
+        let (run, agent, session, subject) = match event {
+            ReadEvent::Read(event) => (event.run, event.agent, event.session, subject(&event.data)),
+            ReadEvent::Unread(unread) => (unread.run(), unread.agent(), unread.session(), None),
+        };
+        if let Some(session) = session {
+            match (event, subject) {
+                (_, Some(Named::Event(about))) => self.reported(session, about),
+                (ReadEvent::Read(event), _) if reported_on(&event.data) => {
+                    self.occurs(session, Uuid::from_bytes(*event.id.as_bytes()));
+                }
+                _ => {}
+            }
+        }
+        if let Some(Named::Workers(of)) = subject {
+            self.names_beside(Named::Session(of), Named::Workers(of));
+        }
+        let mut named = [
+            session.map(Named::Session),
+            agent.map(Named::Agent),
+            run.map(Named::Run),
+            subject.filter(|thing| !matches!(thing, Named::Event(_))),
+        ]
+        .into_iter()
+        .flatten();
+        let Some(first) = named.next() else {
+            return;
+        };
+        for other in named {
+            if other != first {
+                self.names_beside(first, other);
+            }
+        }
+    }
+
+    /// Notes one that an event names beside another, from either side.
+    fn names_beside(&mut self, one: Named, other: Named) {
+        if self.named.entry(one).or_default().insert(other) {
+            self.named.entry(other).or_default().insert(one);
+        }
+    }
+
+    /// Notes the event that a report of a session is about beside that session and the session of
+    /// the event, where those are two. While the event has yet to come, it is noted beside the
+    /// session of the report alone ([`Tree::occurs`]). An event of a session that folded is noted
+    /// as one that has yet to come, and a report whose session folds before its event comes is
+    /// joined with nothing: a source writes a report in the session of its event, whose id is
+    /// derived from that session, so no adapter writes a report that joins two.
+    fn reported(&mut self, session: SessionId, about: Uuid) {
+        match self.occurred.get(&about).copied() {
+            Some(of) if of == session => return,
+            Some(of) => self.names_beside(Named::Session(of), Named::Event(about)),
+            None => {}
+        }
+        self.names_beside(Named::Session(session), Named::Event(about));
+    }
+
+    /// Notes an event of a session that a report can be about, and joins the session to that of a
+    /// report that came before the event.
+    fn occurs(&mut self, session: SessionId, id: Uuid) {
+        let (session_named, reported) = (Named::Session(session), Named::Event(id));
+        self.occurred.insert(id, session);
+        self.occurred_in.entry(session).or_default().insert(id);
+        match self.named.get(&reported) {
+            Some(beside) if beside.iter().all(|other| *other == session_named) => {
+                self.forget_named(reported);
+            }
+            Some(_) => self.names_beside(session_named, reported),
+            None => {}
+        }
+    }
+
+    /// Forgets what events name beside one of those that an event names.
+    fn forget_named(&mut self, of: Named) {
+        for other in self.named.remove(&of).into_iter().flatten() {
+            drop_from(&mut self.named, other, &of);
+        }
     }
 
     /// A session that stands under an agent, between its first and its latest, as a part that
     /// folds while the agent stands: named by the run of its id ([`RunId::derived`]), with the
     /// agent and the run that it alone holds, such as those that a session started by hand
     /// brought and that the agent it continues absorbed. `None` where that piece may not fold
-    /// ([`Tree::may_fold`]), where another agent of it holds what parts of its own left it, where
-    /// an end of it could stand again once it has folded, or where a worker that stands is hosted
-    /// in it and does not fold as a part beside it, among the agents `folding`.
-    fn session_part(
-        &self,
-        session: SessionId,
-        agent: AgentId,
-        before: Timestamp,
-        folding: &BTreeSet<AgentId>,
-    ) -> Option<Group> {
+    /// ([`Tree::may_fold`]) or shares an event with the rest of the group ([`Tree::piece`]),
+    /// where another agent of it holds what parts of its own left it, where an end of it could
+    /// stand again once it has folded, or where it hosts a worker.
+    fn session_part(&self, session: SessionId, agent: AgentId, before: Timestamp) -> Option<Group> {
         let home = self.agent_run(agent)?;
         let others = (self.of_agent.get(&agent).into_iter().flatten())
             .map(|(_, other)| *other)
@@ -727,7 +896,10 @@ impl Tree {
             runs: BTreeSet::from([home]),
             sessions: others.collect(),
         };
-        let part = self.piece(Seed::Session(session), &walls);
+        let (part, whole) = self.piece(Seed::Session(session), &walls);
+        if !whole {
+            return None;
+        }
         let outside = |a: &AgentId| part.agents.contains(a) || *a == agent;
         // The record of a part holds what its session keeps and no more ([`Parted::record`]), so
         // no other agent of the piece may hold what its own parts left it: neither their count,
@@ -771,7 +943,6 @@ impl Tree {
                 (self.absorbed_into.get(&agent).into_iter().flatten())
                     .flat_map(|absorbed| self.children.get(absorbed).into_iter().flatten()),
             )
-            .filter(|child| !folding.contains(child))
             .any(|child| {
                 self.host(*child)
                     .is_some_and(|host| part.sessions.contains(&host.id))
@@ -781,8 +952,17 @@ impl Tree {
 
     /// A worker in a run of its own whose parent is an agent of a group, as a part that folds
     /// while its parent stands: named by the least of its runs that stand as themselves. `None`
-    /// where that piece may not fold ([`Tree::may_fold`]).
-    fn worker_part(&self, parent: AgentId, child: AgentId, before: Timestamp) -> Option<Group> {
+    /// where that piece may not fold ([`Tree::may_fold`]) or shares an event with the rest of the
+    /// group ([`Tree::piece`]).
+    ///
+    /// The agents of the piece go into `walked`, also where the piece is no part.
+    fn worker_part(
+        &self,
+        parent: AgentId,
+        child: AgentId,
+        before: Timestamp,
+        walked: &mut BTreeSet<AgentId>,
+    ) -> Option<Group> {
         let home = self.agent_run(parent)?;
         let own = self.agent_run(child)?;
         if own == home {
@@ -796,7 +976,11 @@ impl Tree {
                 .map(|(_, session)| *session)
                 .collect(),
         };
-        let mut part = self.piece(Seed::Agent(child), &walls);
+        let (mut part, whole) = self.piece(Seed::Agent(child), &walls);
+        walked.extend(part.agents.iter().copied());
+        if !whole {
+            return None;
+        }
         part.run = (part.runs.iter().copied())
             .filter(|run| self.run_as(*run) == *run && self.shown.contains_key(run))
             .min()?;
@@ -844,20 +1028,6 @@ impl Tree {
             (stating.into_iter().flatten()).all(|(_, session)| part.sessions.contains(session))
         });
         agents && runs && sessions && ids && self.ended_before(part, before)
-    }
-
-    /// The lines of the record of a group that name the session hosting each of its agents that
-    /// stands as itself, where that session is of another group ([`Tree::host`]), or where memory
-    /// holds no such session, as the record of a part that came back named it.
-    fn host_lines(&self, group: &Group) -> Vec<String> {
-        let hosted = (group.agents.iter()).filter(|agent| self.agents.contains_key(*agent));
-        hosted
-            .filter_map(|agent| {
-                let host = (self.host(*agent).map(|session| session.id))
-                    .or_else(|| self.hosts.get(agent).copied())?;
-                (!group.sessions.contains(&host)).then(|| format!("host {agent} {host}"))
-            })
-            .collect()
     }
 
     /// Leaves what a session that folds as a part keeps to the agent that it stands under: its
@@ -996,8 +1166,11 @@ impl Tree {
             self.opened.remove(&around);
         }
         self.numbers.keep(around, None);
-        for run in self.in_runs.remove(&session).into_iter().flatten() {
-            drop_from(&mut self.sessions_in, run, &session);
+        self.forget_named(Named::Session(session));
+        for event in self.occurred_in.remove(&session).into_iter().flatten() {
+            if self.occurred.get(&event) == Some(&session) {
+                self.occurred.remove(&event);
+            }
         }
         if let Some(join) = self.joins.remove(&session) {
             drop_from(&mut self.joined_by, join, &session);
@@ -1021,6 +1194,7 @@ impl Tree {
             }
         }
         self.agent_ends.remove(&agent);
+        self.forget_named(Named::Agent(agent));
         for run in self.ended_in.remove(&agent).into_iter().flatten() {
             drop_from(&mut self.ends_in, run, &agent);
         }
@@ -1035,7 +1209,6 @@ impl Tree {
         }
         self.of_agent.remove(&agent);
         self.folded.remove(&agent);
-        self.hosts.remove(&agent);
     }
 
     /// Forgets a run of a group, and drops it from what names it.
@@ -1046,9 +1219,7 @@ impl Tree {
         for agent in self.ends_in.remove(&run).into_iter().flatten() {
             drop_from(&mut self.ended_in, agent, &run);
         }
-        for session in self.sessions_in.remove(&run).into_iter().flatten() {
-            drop_from(&mut self.in_runs, session, &run);
-        }
+        self.forget_named(Named::Run(run));
         if let Some(into) = self.absorbed_runs.remove(&run) {
             drop_from(&mut self.absorbed_from, into, &run);
         }
@@ -1082,6 +1253,174 @@ pub(super) struct Kept {
     pub(super) generation: Option<u32>,
 }
 
+/// What an event names: a run, an agent or a session, or what a projection that folds joins it on
+/// by its data ([`subject`], `Tree::names_together`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(super) enum Named {
+    /// A run.
+    Run(RunId),
+    /// An agent.
+    Agent(AgentId),
+    /// A session.
+    Session(SessionId),
+    /// The workers that a harness reported in a session. It stands between the session and what the
+    /// envelopes of their starts and ends name, so that such an event is none of the session's own
+    /// ([`Tree::piece`]).
+    Workers(SessionId),
+    /// A needs-you item.
+    Item(NeedsYouId),
+    /// A timer.
+    Timer(TimerId),
+    /// An event that a report of a source is about.
+    Event(Uuid),
+}
+
+impl Named {
+    /// Puts a run, an agent or a session among those of its kind that a walk has yet to take.
+    fn sort_into(
+        self,
+        runs: &mut Vec<RunId>,
+        agents: &mut Vec<AgentId>,
+        sessions: &mut Vec<SessionId>,
+    ) {
+        match self {
+            Self::Run(run) => runs.push(run),
+            Self::Agent(agent) => agents.push(agent),
+            Self::Session(session) => sessions.push(session),
+            Self::Workers(_) | Self::Item(_) | Self::Timer(_) | Self::Event(_) => {}
+        }
+    }
+}
+
+/// What a projection that folds joins an event on beside its envelope: the session in which a
+/// harness reported a worker, the needs-you item that is raised, answered or taken away, the timer
+/// that is set or ends, or the event that a report of a source is about. Such an event is of the
+/// group of what it is joined with, and the two fold together.
+///
+/// Every kind stands here by its name, so that a new kind does not compile before somebody says
+/// whether a projection that folds joins on what its data points at. A pointer that none joins on
+/// links nothing: a worker that tells its lead by a message what it has done folds while the lead
+/// stands. A projection that folds and begins to join on one moves its kind up.
+fn subject(data: &Data) -> Option<Named> {
+    let event = |about: EventId| Some(Named::Event(Uuid::from_bytes(*about.as_bytes())));
+    match data {
+        // The session in which a harness reported a worker.
+        Data::AgentStarted(started) => {
+            (started.worker.as_ref()).map(|worker| Named::Workers(worker.session))
+        }
+        Data::AgentFinished(finished) => {
+            (finished.worker.as_ref()).map(|worker| Named::Workers(worker.session))
+        }
+        // The item. The request that an item is about is no link: the inbox keeps the request
+        // apart while the item waits.
+        Data::NeedsYouRaised(item) => Some(Named::Item(item.id)),
+        Data::NeedsYouAnswered(answered) => Some(Named::Item(answered.item)),
+        Data::NeedsYouExpired(expired) => Some(Named::Item(expired.item)),
+        Data::NeedsYouWithdrawn(withdrawn) => Some(Named::Item(withdrawn.item)),
+        Data::NeedsYouDeferred(deferred) => Some(Named::Item(deferred.item)),
+        // The timer.
+        Data::TimerSet(set) => Some(Named::Timer(set.timer)),
+        Data::TimerFired(fired) => Some(Named::Timer(fired.timer)),
+        Data::TimerCancelled(cancelled) => Some(Named::Timer(cancelled.timer)),
+        // The event that a report is about.
+        Data::TurnReported(reported) => event(reported.about),
+        Data::ToolReported(reported) => event(reported.about),
+        Data::PermissionReported(reported) => event(reported.about),
+        Data::ModelRequestReported(reported) => event(reported.about),
+        Data::SessionReported(reported) => event(reported.about),
+        Data::SessionGiven(given) => event(given.about),
+        // Kept: the parent of a run and the session that a session goes on from, which the tree
+        // keeps by themselves, since a group grows by them or is cut at them.
+        Data::RunStarted(_)
+        | Data::SessionStarted(_)
+        | Data::SessionLaunched(_)
+        | Data::SessionMet(_)
+        | Data::SessionResumed(_)
+        // Unjoined: the data points at an agent, a run, an item, a task or an event, and no
+        // projection that folds joins on it.
+        | Data::AgentMessageSent(_)
+        | Data::TaskCreated(_)
+        | Data::TaskUpdated(_)
+        | Data::TaskItemChecked(_)
+        | Data::TaskCheckFailed(_)
+        | Data::TemplateRan(_)
+        | Data::LoopIteration(_)
+        | Data::WorkflowStepFinished(_)
+        | Data::AnalysisFindingRecorded(_)
+        | Data::AnalysisProposalMade(_)
+        | Data::AnalysisProposalDecided(_)
+        | Data::ArtifactProduced(_)
+        | Data::SecretUsed(_)
+        | Data::SecretDenied(_)
+        | Data::SecretPassed(_)
+        | Data::BudgetRefused(_)
+        | Data::PlacementDecided(_)
+        | Data::NeedsYouRulesLapsed(_)
+        // Alone: the data points at nothing of a run, an agent or a session but the envelope's.
+        | Data::RunEnded(_)
+        | Data::RunDefined(_)
+        | Data::SessionEnded(_)
+        | Data::SessionCompacted(_)
+        | Data::SessionStatusRead(_)
+        | Data::SessionPrompted(_)
+        | Data::SessionInterrupted(_)
+        | Data::TurnStarted(_)
+        | Data::TurnEnded(_)
+        | Data::ToolCalled(_)
+        | Data::ToolFinished(_)
+        | Data::PermissionRequested(_)
+        | Data::PermissionDecided(_)
+        | Data::PermissionModeSet(_)
+        | Data::ModelRequestCompleted(_)
+        | Data::ModelRequestFailed(_)
+        | Data::ModelRequestRetried(_)
+        | Data::ModelRequestRefused(_)
+        | Data::ModelRequestFellBack(_)
+        | Data::SkillLoaded(_)
+        | Data::PlanMatched(_)
+        | Data::PlanChecked(_)
+        | Data::PlanQuestionAsked(_)
+        | Data::PlanQuestionAnswered(_)
+        | Data::PlanApproved(_)
+        | Data::PlanRejected(_)
+        | Data::ScheduleFired(_)
+        | Data::WorkflowStepStarted(_)
+        | Data::RouteChecked(_)
+        | Data::RuleDecided(_)
+        | Data::SecretCaught(_)
+        | Data::SecretExposed(_)
+        | Data::SecretStored(_)
+        | Data::SecretRotated(_)
+        | Data::SecretScoped(_)
+        | Data::SecretRemoved(_)
+        | Data::SecretAllowed(_)
+        | Data::AccountLimitObserved(_)
+        | Data::AccountProfileChanged(_)
+        | Data::BudgetSet(_)
+        | Data::BudgetReached(_)
+        | Data::WorkspaceRecorded(_)
+        | Data::ImportProgressed(_)
+        | Data::NeedsYouRulesConfirmed(_) => None,
+    }
+}
+
+/// Whether a report of a source can be about an event of this kind: the kinds that the `on` of the
+/// reports names. The ids of no other events are kept ([`Tree::occurs`]).
+pub(super) fn reported_on(data: &Data) -> bool {
+    matches!(
+        data,
+        Data::SessionStarted(_)
+            | Data::TurnStarted(_)
+            | Data::ToolFinished(_)
+            | Data::PermissionRequested(_)
+            | Data::PermissionDecided(_)
+            | Data::ModelRequestCompleted(_)
+            | Data::ModelRequestFailed(_)
+            | Data::ModelRequestRetried(_)
+            | Data::ModelRequestFellBack(_)
+    )
+}
+
 /// Where the walk of a piece starts ([`Tree::piece`]).
 #[derive(Clone, Copy)]
 enum Seed {
@@ -1089,6 +1428,14 @@ enum Seed {
     Session(SessionId),
     /// An agent.
     Agent(AgentId),
+}
+
+impl Seed {
+    /// Whether the walk starts at this session. No event but its own start names what is left of
+    /// the group through an agent that a walk starts at.
+    fn is(self, of: Named) -> bool {
+        matches!((self, of), (Self::Session(session), Named::Session(other)) if session == other)
+    }
 }
 
 /// What the walk of a piece does not cross, and the run that names the piece.
@@ -1102,8 +1449,7 @@ struct Walls {
 impl Parted for Tree {
     /// The parts that ended before `before`, the workers and then the sessions, and then the
     /// groups whose rest ended before it, each once and in the order of the runs that name them
-    /// (`Tree::parts`). A worker folds before a session that hosts it, so its record names that
-    /// session ([`Parted::record`]), as where the worker folded in an earlier fold.
+    /// (`Tree::parts`).
     fn ended(&self, before: Timestamp) -> Vec<Group> {
         self.ended_through(self.shown.keys().copied().map(Key::Run), before)
     }
@@ -1175,7 +1521,7 @@ impl Parted for Tree {
                     || self.resumed.contains_key(session)
                     || self.went_on.contains_key(session)
                     || self.stands.contains_key(session)
-                    || self.in_runs.contains_key(session)
+                    || self.named.contains_key(&Named::Session(*session))
             }
             Key::Harness(harness, harness_id) => {
                 self.by_harness
@@ -1192,12 +1538,10 @@ impl Parted for Tree {
     /// What an event names, as [`Tree::named`] gives it, and what it leans on where memory holds
     /// it: the agent that each session it names stands under, and the agent of the session around
     /// which Hive opened each run that it names; and for its agent and each agent of each run that
-    /// it names, the parent of that agent and the session that hosts it where the record
-    /// of a part that came back names one. So a part that comes back brings back the group that it
-    /// is of, also by an event that names its run alone, such as a late close of the ingest, and a
-    /// worker the session that hosts it, in the next round of the net, on every path that folds,
-    /// whether the event names the worker or its run alone. It costs a lookup more for each run
-    /// that an event names.
+    /// it names, the parent of that agent. So a part that comes back brings back the group that it
+    /// is of, also by an event that names its run alone, such as a late close of the ingest, in the
+    /// next round of the net, on every path that folds. It costs a lookup more for each run that an
+    /// event names.
     fn names(&self, event: &Stored) -> Vec<Key> {
         let ReadEvent::Read(event) = &event.event else {
             return Vec::new();
@@ -1237,7 +1581,6 @@ impl Parted for Tree {
         for agent in agents {
             let parent = (self.agent_starts.get(&agent)).and_then(|(_, fields)| fields.parent);
             leans.extend(parent.map(Key::Agent));
-            leans.extend(self.hosts.get(&agent).map(|host| Key::Session(*host)));
         }
         keys.extend(leans);
         keys.sort();
@@ -1248,12 +1591,10 @@ impl Parted for Tree {
     /// The record of a part: the agent that its session stood under, its generation and the
     /// session that it continues. The record of a group that parts folded from: what they left
     /// to each of its agents, what each of its sessions keeps of them, and the floor of each of
-    /// its runs that Hive opened. Either names the session of another group that hosts each of its
-    /// agents, as for a worker that folds as a part while its lead stands ([`Tree::host`]). `None`
-    /// for a group that no part folded from and whose agents no session of another group hosts.
+    /// its runs that Hive opened. `None` for a group that no part folded from and that
+    /// is no part of a session.
     fn record(&self, group: &Group) -> Option<String> {
         let mut lines = Vec::new();
-        let hosts = self.host_lines(group);
         for session in &group.sessions {
             if let Some((_, agent)) = self.stands.get(session)
                 && !group.agents.contains(agent)
@@ -1268,7 +1609,6 @@ impl Parted for Tree {
             }
         }
         if !lines.is_empty() {
-            lines.extend(hosts);
             return Some(lines.join("\n"));
         }
         for agent in &group.agents {
@@ -1291,7 +1631,6 @@ impl Parted for Tree {
                 ));
             }
         }
-        lines.extend(hosts);
         if lines.is_empty() {
             return None;
         }
@@ -1313,22 +1652,7 @@ impl Parted for Tree {
     /// before the floor go at the end of the same catch up, so the closes of a conversation resumed
     /// each day that comes back do not grow with the days. Where they came back, memory holds the
     /// ends that a tree that never folded them holds.
-    ///
-    /// It also drops each host that a record taken back named and that memory now holds, as a
-    /// session that hosts a worker comes back after the worker: [`Tree::host`] reads it in memory,
-    /// so the tree keeps a host only while its session is folded, whichever came back first. It
-    /// walks the hosts kept, which are those of the workers of parts that came back while their
-    /// host stays folded, at the end of each catch up through the net.
     fn back_ended(&mut self) {
-        let held: Vec<AgentId> = (self.hosts.keys())
-            .filter(|agent| {
-                (self.hosts.get(*agent)).is_some_and(|host| self.holds(&Key::Session(*host)))
-            })
-            .copied()
-            .collect();
-        for agent in held {
-            self.hosts.remove(&agent);
-        }
         for (run, floor) in core::mem::take(&mut self.restored).0 {
             let parted = (self.of_run.get(&run).into_iter().flatten())
                 .any(|agent| self.folded.contains_key(agent));
@@ -1350,11 +1674,9 @@ impl Parted for Tree {
     }
 
     /// Takes back what [`Tree::record`] wrote, before the events of the group come back. A floor
-    /// waits for the end of the bring-back ([`Parted::back_ended`]). A host that memory holds is
-    /// not kept, since [`Tree::host`] reads it there, and one that comes back later goes at the
-    /// end of the bring-back. Where every session
-    /// that folded as a part of an agent is back in memory, the agent keeps nothing of them
-    /// (`Tree::all_back`).
+    /// waits for the end of the bring-back ([`Parted::back_ended`]). Where every
+    /// session that folded as a part of an agent is back in memory, the agent keeps nothing of
+    /// them (`Tree::all_back`).
     fn take_back(&mut self, _: &Group, record: &str) -> Result<(), StoreError> {
         let unread = || StoreError::new(format!("the record of the tree `{record}` does not read"));
         let mut agents = BTreeSet::new();
@@ -1386,13 +1708,6 @@ impl Parted for Tree {
                     let run = run.parse().map_err(|_| unread())?;
                     let restored = self.restored.entry(run).or_insert(floor);
                     *restored = (*restored).max(floor);
-                }
-                ["host", agent, session] => {
-                    let session = session.parse().map_err(|_| unread())?;
-                    let agent = agent.parse().map_err(|_| unread())?;
-                    if !self.holds(&Key::Session(session)) {
-                        self.hosts.insert(agent, session);
-                    }
                 }
                 _ => return Err(unread()),
             }
