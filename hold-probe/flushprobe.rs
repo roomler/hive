@@ -54,7 +54,7 @@ fn main() {
             for _ in 0..dirty { let p = rng.next(pages); c.seek_write(&b, p * 4096).unwrap(); }
             if grow > 0 { let end = c.metadata().unwrap().len(); c.set_len(end + grow * 4096).unwrap(); for p in 0..grow { c.seek_write(&b, end + p * 4096).unwrap(); } }
             let done = Arc::new(AtomicBool::new(false)); let went = Arc::new(AtomicBool::new(false));
-            let (d, g, k, seed) = (done.clone(), went.clone(), kind.to_string(), rng.next(u64::MAX) | 1);
+            let folder = dir.to_string(); let (d, g, k, seed) = (done.clone(), went.clone(), kind.to_string(), rng.next(u64::MAX) | 1);
             let t = std::thread::spawn(move || {
                 let mut rng = Rng(seed); let mut b = vec![2u8; PAGE]; let mut took: Vec<f64> = vec![]; let map = map;
                 while !g.load(Ordering::Acquire) { std::hint::spin_loop(); }
@@ -67,6 +67,12 @@ fn main() {
                         "other-warm" | "other-cold" => { o.seek_read(&mut b, at).unwrap(); }
                         "map-warm" | "map-cold" => { b[0] ^= unsafe { map.as_ref().unwrap().p.add(at as usize).read_volatile() }; }
                         "write-warm" => { w.seek_write(&b, at).unwrap(); }
+                        // What a job may do beside the flush of the database: write the journal, grow it, and
+                        // write and sync the file of a body.
+                        "other-write" => { o.seek_write(&b, at).unwrap(); }
+                        "other-append" => { let end = o.metadata().unwrap().len(); o.seek_write(&b, end).unwrap(); }
+                        "body-sync" => { let p = format!("{folder}/body-{}", took.len()); let mut f = File::create(&p).unwrap(); f.write_all(&b).unwrap(); f.sync_all().unwrap(); drop(f); let _ = std::fs::remove_file(p); }
+                        "body-write" => { let p = format!("{folder}/body-{}", took.len()); let mut f = File::create(&p).unwrap(); f.write_all(&b).unwrap(); drop(f); let _ = std::fs::remove_file(p); }
                         "size" => { std::hint::black_box(w.metadata().unwrap().len()); }
                         x => panic!("{x}"),
                     }
