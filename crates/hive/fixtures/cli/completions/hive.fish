@@ -37,6 +37,7 @@ complete -c hive -n "__fish_hive_using_subcommand list" -l since -d 'A word of t
 complete -c hive -n "__fish_hive_using_subcommand list" -l after -d 'A word of the fixed table: it says what it is.' -r
 complete -c hive -n "__fish_hive_using_subcommand list" -l next -d 'A word of the fixed table: it says what it is.' -r
 complete -c hive -n "__fish_hive_using_subcommand list" -l session -d 'A word of the fixed table: it says what it is.' -r
+complete -c hive -n "__fish_hive_using_subcommand list" -l agent -d 'A word of the fixed table: it says what it is.' -r
 complete -c hive -n "__fish_hive_using_subcommand list" -l note -d 'A word of the fixed table: it says what it is.' -r
 complete -c hive -n "__fish_hive_using_subcommand list" -l run -d 'A word of the fixed table: it says what it is.' -r
 complete -c hive -n "__fish_hive_using_subcommand list" -l project -d 'Narrows to these projects, by path or id, a parent with its subtree.' -r

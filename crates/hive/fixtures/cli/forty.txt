@@ -113,25 +113,25 @@ flowchart TB
     a1 --> a17
     a17 --> a18
 -- hive sessions (0)
-  #  agent        run    harness    gen  node     cost  state
-  1  label-1      forty  hive-fake  g1   laptop  $0.04  running <1m
-  2  legend-5     forty  hive-fake  g1   laptop  $0.04  running <1m
-  3  road-1       forty  hive-fake  g1   laptop  $0.04  running 5m
-  4  legend-4     forty  hive-fake  g1   laptop  $0.09  running 5m
-  5  tile-2       forty  hive-fake  g1   laptop  $0.09  running 8m
-  6  legend-3     forty  hive-fake  g1   laptop  $0.18  running 10m
-  7  glyphs       forty  hive-fake  g1   laptop  $0.38  running 10m
-  8  font-1       forty  hive-fake  g1   laptop  $0.04  running 10m
-  9  lead-labels  forty  hive-fake  g1   laptop  $0.48  running 15m
- 10  legend-2     forty  hive-fake  g1   laptop  $0.27  running 15m
- 11  lead-roads   forty  hive-fake  g1   laptop  $0.58  running 20m
- 12  tile-1       forty  hive-fake  g1   laptop  $0.22  running 20m
- 13  legend-1     forty  hive-fake  g1   laptop  $0.36  running 20m
- 14  lead-fonts   forty  hive-fake  g1   laptop  $0.78  running 25m
- 15  lead-tiles   forty  hive-fake  g1   laptop  $0.87  running 30m
- 16  lead-legend  forty  hive-fake  g1   laptop  $1.42  idle 10m
- 17  survey       forty  hive-fake  g1   laptop  $0.22  ended 30m
- 18  coordinator  forty  hive-fake  g1   laptop  $5.36  running 20m
+  #  id        agent        run    harness    gen  node     cost  state
+  1  dace74f1  label-1      forty  hive-fake  g1   laptop  $0.04  running <1m
+  2  2ca4d671  legend-5     forty  hive-fake  g1   laptop  $0.04  running <1m
+  3  49f41f1f  road-1       forty  hive-fake  g1   laptop  $0.04  running 5m
+  4  99b8ed01  legend-4     forty  hive-fake  g1   laptop  $0.09  running 5m
+  5  b9d68542  tile-2       forty  hive-fake  g1   laptop  $0.09  running 8m
+  6  6f9dd67c  legend-3     forty  hive-fake  g1   laptop  $0.18  running 10m
+  7  b883224a  glyphs       forty  hive-fake  g1   laptop  $0.38  running 10m
+  8  2982264c  font-1       forty  hive-fake  g1   laptop  $0.04  running 10m
+  9  ea07cf8a  lead-labels  forty  hive-fake  g1   laptop  $0.48  running 15m
+ 10  c0f8a7bc  legend-2     forty  hive-fake  g1   laptop  $0.27  running 15m
+ 11  2d4ce7c4  lead-roads   forty  hive-fake  g1   laptop  $0.58  running 20m
+ 12  72abc164  tile-1       forty  hive-fake  g1   laptop  $0.22  running 20m
+ 13  88ead19e  legend-1     forty  hive-fake  g1   laptop  $0.36  running 20m
+ 14  31f6c70f  lead-fonts   forty  hive-fake  g1   laptop  $0.78  running 25m
+ 15  3635c928  lead-tiles   forty  hive-fake  g1   laptop  $0.87  running 30m
+ 16  7737f158  lead-legend  forty  hive-fake  g1   laptop  $1.42  idle 10m
+ 17  20374c19  survey       forty  hive-fake  g1   laptop  $0.22  ended 30m
+ 18  4ecf33ad  coordinator  forty  hive-fake  g1   laptop  $5.36  running 20m
 -- hive events (0)
 2030-01-09T09:00:00Z  run.started                run 01b905e6
 2030-01-09T09:00:00Z  (unread: kind)
@@ -349,26 +349,26 @@ flowchart TB
     a1 --> a18
     a18 --> a19
 -- hive sessions (0)
-  #  agent        run    harness    gen  node     cost  state
-  1  tile-3       forty  hive-fake  g1   laptop  $0.04  running <1m
-  2  label-1      forty  hive-fake  g1   laptop  $0.04  running 4m
-  3  legend-5     forty  hive-fake  g1   laptop  $0.09  running 4m
-  4  road-1       forty  hive-fake  g1   laptop  $0.04  running 9m
-  5  legend-4     forty  hive-fake  g1   laptop  $0.18  running 9m
-  6  tile-2       forty  hive-fake  g1   laptop  $0.13  running 12m
-  7  legend-3     forty  hive-fake  g1   laptop  $0.27  running 14m
-  8  glyphs       forty  hive-fake  g1   laptop  $0.54  ended <1m
-  9  font-1       forty  hive-fake  g1   laptop  $0.09  running 14m
- 10  lead-labels  forty  hive-fake  g1   laptop  $0.58  running 19m
- 11  legend-2     forty  hive-fake  g1   laptop  $0.31  running 19m
- 12  lead-roads   forty  hive-fake  g1   laptop  $0.68  running 24m
- 13  tile-1       forty  hive-fake  g1   laptop  $0.27  running 24m
- 14  legend-1     forty  hive-fake  g1   laptop  $0.40  running 24m
- 15  lead-fonts   forty  hive-fake  g1   laptop  $0.87  running 29m
- 16  lead-tiles   forty  hive-fake  g1   laptop  $0.97  running 34m
- 17  lead-legend  forty  hive-fake  g1   laptop  $1.42  idle 14m
- 18  survey       forty  hive-fake  g1   laptop  $0.22  ended 34m
- 19  coordinator  forty  hive-fake  g1   laptop  $5.57  running 24m
+  #  id        agent        run    harness    gen  node     cost  state
+  1  3ca40b9e  tile-3       forty  hive-fake  g1   laptop  $0.04  running <1m
+  2  dace74f1  label-1      forty  hive-fake  g1   laptop  $0.04  running 4m
+  3  2ca4d671  legend-5     forty  hive-fake  g1   laptop  $0.09  running 4m
+  4  49f41f1f  road-1       forty  hive-fake  g1   laptop  $0.04  running 9m
+  5  99b8ed01  legend-4     forty  hive-fake  g1   laptop  $0.18  running 9m
+  6  b9d68542  tile-2       forty  hive-fake  g1   laptop  $0.13  running 12m
+  7  6f9dd67c  legend-3     forty  hive-fake  g1   laptop  $0.27  running 14m
+  8  b883224a  glyphs       forty  hive-fake  g1   laptop  $0.54  ended <1m
+  9  2982264c  font-1       forty  hive-fake  g1   laptop  $0.09  running 14m
+ 10  ea07cf8a  lead-labels  forty  hive-fake  g1   laptop  $0.58  running 19m
+ 11  c0f8a7bc  legend-2     forty  hive-fake  g1   laptop  $0.31  running 19m
+ 12  2d4ce7c4  lead-roads   forty  hive-fake  g1   laptop  $0.68  running 24m
+ 13  72abc164  tile-1       forty  hive-fake  g1   laptop  $0.27  running 24m
+ 14  88ead19e  legend-1     forty  hive-fake  g1   laptop  $0.40  running 24m
+ 15  31f6c70f  lead-fonts   forty  hive-fake  g1   laptop  $0.87  running 29m
+ 16  3635c928  lead-tiles   forty  hive-fake  g1   laptop  $0.97  running 34m
+ 17  7737f158  lead-legend  forty  hive-fake  g1   laptop  $1.42  idle 14m
+ 18  20374c19  survey       forty  hive-fake  g1   laptop  $0.22  ended 34m
+ 19  4ecf33ad  coordinator  forty  hive-fake  g1   laptop  $5.57  running 24m
 -- hive events (0)
 2030-01-09T09:00:00Z  run.started                run 01b905e6
 2030-01-09T09:00:00Z  (unread: kind)
@@ -622,40 +622,40 @@ flowchart TB
     a27 --> a30
     a27 --> a31
 -- hive sessions (0)
-  #  agent        run    harness    gen  node     cost  state
-  1  font-4       forty  hive-fake  g1   laptop  $0.04  running 5m
-  2  road-5       forty  hive-fake  g1   laptop  $0.04  running 5m
-  3  label-4      forty  hive-fake  g1   laptop  $0.04  running 10m
-  4  tile-5       forty  hive-fake  g1   laptop  $0.13  running 12m
-  5  road-4       forty  hive-fake  g1   laptop  $0.09  running 15m
-  6  label-3      forty  hive-fake  g1   laptop  $0.09  running 20m
-  7  font-3       forty  hive-fake  g1   laptop  $0.09  running 20m
-  8  glyphs       forty  hive-fake  g3   laptop  $0.54  running 22m
-  9  tile-4       forty  hive-fake  g1   laptop  $0.27  running 24m
- 10  road-3       forty  hive-fake  g1   laptop  $0.13  running 25m
- 11  label-2      forty  hive-fake  g1   laptop  $0.13  running 30m
- 12  road-2       forty  hive-fake  g1   laptop  $0.18  running 35m
- 13  font-2       forty  hive-fake  g1   laptop  $0.13  running 35m
- 14  glyphs       forty  hive-fake  g2   laptop  $0.54  ended 22m
- 15  tile-3       forty  hive-fake  g1   laptop  $0.36  running 36m
- 16  label-1      forty  hive-fake  g1   laptop  $0.18  running 40m
- 17  legend-5     forty  hive-fake  g1   laptop  $0.54  ended 10m
- 18  road-1       forty  hive-fake  g1   laptop  $0.22  running 45m
- 19  legend-4     forty  hive-fake  g1   laptop  $0.54  ended 15m
- 20  tile-2       forty  hive-fake  g1   laptop  $0.54  running 48m
- 21  legend-3     forty  hive-fake  g1   laptop  $0.54  ended 20m
- 22  glyphs       forty  hive-fake  g1   laptop  $0.54  ended 36m
- 23  font-1       forty  hive-fake  g1   laptop  $0.18  running 50m
- 24  lead-labels  forty  hive-fake  g1   laptop  $1.75  running 55m
- 25  legend-2     forty  hive-fake  g1   laptop  $0.54  ended 25m
- 26  lead-roads   forty  hive-fake  g1   laptop  $2.04  running <1m
- 27  tile-1       forty  hive-fake  g1   laptop  $0.54  ended 10m
- 28  legend-1     forty  hive-fake  g1   laptop  $0.54  ended 30m
- 29  lead-fonts   forty  hive-fake  g1   laptop  $2.04  running 5m
- 30  lead-tiles   forty  hive-fake  g1   laptop  $2.14  running 10m
- 31  lead-legend  forty  hive-fake  g1   laptop  $2.32  ended <1m
- 32  survey       forty  hive-fake  g1   laptop  $0.22  ended 1h10m
- 33  coordinator  forty  hive-fake  g1   laptop  $7.48  running 1h00m
+  #  id        agent        run    harness    gen  node     cost  state
+  1  6886bac1  font-4       forty  hive-fake  g1   laptop  $0.04  running 5m
+  2  cd4302f6  road-5       forty  hive-fake  g1   laptop  $0.04  running 5m
+  3  9e2ead3f  label-4      forty  hive-fake  g1   laptop  $0.04  running 10m
+  4  6fa1f5f7  tile-5       forty  hive-fake  g1   laptop  $0.13  running 12m
+  5  30c23256  road-4       forty  hive-fake  g1   laptop  $0.09  running 15m
+  6  5fa67c47  label-3      forty  hive-fake  g1   laptop  $0.09  running 20m
+  7  56331798  font-3       forty  hive-fake  g1   laptop  $0.09  running 20m
+  8  9ac95f89  glyphs       forty  hive-fake  g3   laptop  $0.54  running 22m
+  9  4d6f9cb8  tile-4       forty  hive-fake  g1   laptop  $0.27  running 24m
+ 10  cd1968e1  road-3       forty  hive-fake  g1   laptop  $0.13  running 25m
+ 11  e8e4e92b  label-2      forty  hive-fake  g1   laptop  $0.13  running 30m
+ 12  05834bbb  road-2       forty  hive-fake  g1   laptop  $0.18  running 35m
+ 13  f56c570f  font-2       forty  hive-fake  g1   laptop  $0.13  running 35m
+ 14  007b8b75  glyphs       forty  hive-fake  g2   laptop  $0.54  ended 22m
+ 15  3ca40b9e  tile-3       forty  hive-fake  g1   laptop  $0.36  running 36m
+ 16  dace74f1  label-1      forty  hive-fake  g1   laptop  $0.18  running 40m
+ 17  2ca4d671  legend-5     forty  hive-fake  g1   laptop  $0.54  ended 10m
+ 18  49f41f1f  road-1       forty  hive-fake  g1   laptop  $0.22  running 45m
+ 19  99b8ed01  legend-4     forty  hive-fake  g1   laptop  $0.54  ended 15m
+ 20  b9d68542  tile-2       forty  hive-fake  g1   laptop  $0.54  running 48m
+ 21  6f9dd67c  legend-3     forty  hive-fake  g1   laptop  $0.54  ended 20m
+ 22  b883224a  glyphs       forty  hive-fake  g1   laptop  $0.54  ended 36m
+ 23  2982264c  font-1       forty  hive-fake  g1   laptop  $0.18  running 50m
+ 24  ea07cf8a  lead-labels  forty  hive-fake  g1   laptop  $1.75  running 55m
+ 25  c0f8a7bc  legend-2     forty  hive-fake  g1   laptop  $0.54  ended 25m
+ 26  2d4ce7c4  lead-roads   forty  hive-fake  g1   laptop  $2.04  running <1m
+ 27  72abc164  tile-1       forty  hive-fake  g1   laptop  $0.54  ended 10m
+ 28  88ead19e  legend-1     forty  hive-fake  g1   laptop  $0.54  ended 30m
+ 29  31f6c70f  lead-fonts   forty  hive-fake  g1   laptop  $2.04  running 5m
+ 30  3635c928  lead-tiles   forty  hive-fake  g1   laptop  $2.14  running 10m
+ 31  7737f158  lead-legend  forty  hive-fake  g1   laptop  $2.32  ended <1m
+ 32  20374c19  survey       forty  hive-fake  g1   laptop  $0.22  ended 1h10m
+ 33  4ecf33ad  coordinator  forty  hive-fake  g1   laptop  $7.48  running 1h00m
 -- hive events (0)
 2030-01-09T09:00:00Z  run.started                run 01b905e6
 2030-01-09T09:00:00Z  (unread: kind)
@@ -936,49 +936,49 @@ flowchart TB
     a32 --> a37
     a32 --> a38
 -- hive sessions (0)
-  #  agent        run    harness    gen  node     cost  state
-  1  glyphs       forty  hive-fake  g5   laptop  $0.10  running 2m
-  2  road-7       forty  hive-fake  g1   laptop  $0.04  running 5m
-  3  tile-7       forty  hive-fake  g1   laptop  $0.09  running 8m
-  4  label-6      forty  hive-fake  g1   laptop  $0.04  running 10m
-  5  font-5       forty  hive-fake  g1   laptop  $0.04  running 10m
-  6  road-6       forty  hive-fake  g1   laptop  $0.09  running 15m
-  7  glyphs       forty  hive-fake  g4   laptop  $0.54  ended 2m
-  8  label-5      forty  hive-fake  g1   laptop  $0.09  running 20m
-  9  tile-6       forty  hive-fake  g1   laptop  $0.22  running 20m
- 10  font-4       forty  hive-fake  g1   laptop  $0.09  running 25m
- 11  road-5       forty  hive-fake  g1   laptop  $0.13  running 25m
- 12  label-4      forty  hive-fake  g1   laptop  $0.13  running 30m
- 13  tile-5       forty  hive-fake  g1   laptop  $0.36  running 32m
- 14  road-4       forty  hive-fake  g1   laptop  $0.18  running 35m
- 15  label-3      forty  hive-fake  g1   laptop  $0.18  running 40m
- 16  font-3       forty  hive-fake  g1   laptop  $0.18  running 40m
- 17  glyphs       forty  hive-fake  g3   laptop  $0.54  ended 16m
- 18  tile-4       forty  hive-fake  g1   laptop  $0.45  running 44m
- 19  road-3       forty  hive-fake  g1   laptop  $0.22  running 45m
- 20  label-2      forty  hive-fake  g1   laptop  $0.22  running 50m
- 21  road-2       forty  hive-fake  g1   laptop  $0.27  running 55m
- 22  font-2       forty  hive-fake  g1   laptop  $0.22  running 55m
- 23  glyphs       forty  hive-fake  g2   laptop  $0.54  ended 42m
- 24  tile-3       forty  hive-fake  g1   laptop  $0.54  ended 6m
- 25  label-1      forty  hive-fake  g1   laptop  $0.27  running 1h00m
- 26  legend-5     forty  hive-fake  g1   laptop  $0.54  ended 30m
- 27  road-1       forty  hive-fake  g1   laptop  $0.27  running 1h05m
- 28  legend-4     forty  hive-fake  g1   laptop  $0.54  ended 35m
- 29  tile-2       forty  hive-fake  g1   laptop  $0.54  ended 18m
- 30  legend-3     forty  hive-fake  g1   laptop  $0.54  ended 40m
- 31  glyphs       forty  hive-fake  g1   laptop  $0.54  ended 56m
- 32  font-1       forty  hive-fake  g1   laptop  $0.27  running 1h10m
- 33  lead-labels  forty  hive-fake  g1   laptop  $2.24  running 15m
- 34  legend-2     forty  hive-fake  g1   laptop  $0.54  ended 45m
- 35  lead-roads   forty  hive-fake  g1   laptop  $2.24  running 20m
- 36  tile-1       forty  hive-fake  g1   laptop  $0.54  ended 30m
- 37  legend-1     forty  hive-fake  g1   laptop  $0.54  ended 50m
- 38  lead-fonts   forty  hive-fake  g1   laptop  $2.34  running 25m
- 39  lead-tiles   forty  hive-fake  g1   laptop  $2.43  running 30m
- 40  lead-legend  forty  hive-fake  g1   laptop  $2.32  ended 20m
- 41  survey       forty  hive-fake  g1   laptop  $0.22  ended 1h30m
- 42  coordinator  forty  hive-fake  g1   laptop  $8.54  running 1h20m
+  #  id        agent        run    harness    gen  node     cost  state
+  1  cca6a971  glyphs       forty  hive-fake  g5   laptop  $0.10  running 2m
+  2  747d711f  road-7       forty  hive-fake  g1   laptop  $0.04  running 5m
+  3  cb3f2176  tile-7       forty  hive-fake  g1   laptop  $0.09  running 8m
+  4  81f8da3d  label-6      forty  hive-fake  g1   laptop  $0.04  running 10m
+  5  312f411a  font-5       forty  hive-fake  g1   laptop  $0.04  running 10m
+  6  811e565a  road-6       forty  hive-fake  g1   laptop  $0.09  running 15m
+  7  dc7475f6  glyphs       forty  hive-fake  g4   laptop  $0.54  ended 2m
+  8  a7602df2  label-5      forty  hive-fake  g1   laptop  $0.09  running 20m
+  9  0a5b19b4  tile-6       forty  hive-fake  g1   laptop  $0.22  running 20m
+ 10  6886bac1  font-4       forty  hive-fake  g1   laptop  $0.09  running 25m
+ 11  cd4302f6  road-5       forty  hive-fake  g1   laptop  $0.13  running 25m
+ 12  9e2ead3f  label-4      forty  hive-fake  g1   laptop  $0.13  running 30m
+ 13  6fa1f5f7  tile-5       forty  hive-fake  g1   laptop  $0.36  running 32m
+ 14  30c23256  road-4       forty  hive-fake  g1   laptop  $0.18  running 35m
+ 15  5fa67c47  label-3      forty  hive-fake  g1   laptop  $0.18  running 40m
+ 16  56331798  font-3       forty  hive-fake  g1   laptop  $0.18  running 40m
+ 17  9ac95f89  glyphs       forty  hive-fake  g3   laptop  $0.54  ended 16m
+ 18  4d6f9cb8  tile-4       forty  hive-fake  g1   laptop  $0.45  running 44m
+ 19  cd1968e1  road-3       forty  hive-fake  g1   laptop  $0.22  running 45m
+ 20  e8e4e92b  label-2      forty  hive-fake  g1   laptop  $0.22  running 50m
+ 21  05834bbb  road-2       forty  hive-fake  g1   laptop  $0.27  running 55m
+ 22  f56c570f  font-2       forty  hive-fake  g1   laptop  $0.22  running 55m
+ 23  007b8b75  glyphs       forty  hive-fake  g2   laptop  $0.54  ended 42m
+ 24  3ca40b9e  tile-3       forty  hive-fake  g1   laptop  $0.54  ended 6m
+ 25  dace74f1  label-1      forty  hive-fake  g1   laptop  $0.27  running 1h00m
+ 26  2ca4d671  legend-5     forty  hive-fake  g1   laptop  $0.54  ended 30m
+ 27  49f41f1f  road-1       forty  hive-fake  g1   laptop  $0.27  running 1h05m
+ 28  99b8ed01  legend-4     forty  hive-fake  g1   laptop  $0.54  ended 35m
+ 29  b9d68542  tile-2       forty  hive-fake  g1   laptop  $0.54  ended 18m
+ 30  6f9dd67c  legend-3     forty  hive-fake  g1   laptop  $0.54  ended 40m
+ 31  b883224a  glyphs       forty  hive-fake  g1   laptop  $0.54  ended 56m
+ 32  2982264c  font-1       forty  hive-fake  g1   laptop  $0.27  running 1h10m
+ 33  ea07cf8a  lead-labels  forty  hive-fake  g1   laptop  $2.24  running 15m
+ 34  c0f8a7bc  legend-2     forty  hive-fake  g1   laptop  $0.54  ended 45m
+ 35  2d4ce7c4  lead-roads   forty  hive-fake  g1   laptop  $2.24  running 20m
+ 36  72abc164  tile-1       forty  hive-fake  g1   laptop  $0.54  ended 30m
+ 37  88ead19e  legend-1     forty  hive-fake  g1   laptop  $0.54  ended 50m
+ 38  31f6c70f  lead-fonts   forty  hive-fake  g1   laptop  $2.34  running 25m
+ 39  3635c928  lead-tiles   forty  hive-fake  g1   laptop  $2.43  running 30m
+ 40  7737f158  lead-legend  forty  hive-fake  g1   laptop  $2.32  ended 20m
+ 41  20374c19  survey       forty  hive-fake  g1   laptop  $0.22  ended 1h30m
+ 42  4ecf33ad  coordinator  forty  hive-fake  g1   laptop  $8.54  running 1h20m
 -- hive events (0)
 2030-01-09T09:00:00Z  run.started                run 01b905e6
 2030-01-09T09:00:00Z  (unread: kind)
@@ -1270,54 +1270,54 @@ flowchart TB
     a33 --> a39
     a1 --> a40
 -- hive sessions (0)
-  #  agent        run    harness    gen  node      cost  state
-  1  review       forty  hive-fake  g1   laptop   $0.04  running <1m
-  2  glyphs       forty  hive-fake  g8   laptop   $0.32  running 8m
-  3  glyphs       forty  hive-fake  g7   laptop   $0.54  ended 8m
-  4  glyphs       forty  hive-fake  g6   laptop   $0.54  ended 34m
-  5  tile-8       forty  hive-fake  g1   laptop   $0.54  ended 6m
-  6  glyphs       forty  hive-fake  g5   laptop   $0.54  ended 48m
-  7  road-7       forty  hive-fake  g1   laptop   $0.27  running 1h05m
-  8  tile-7       forty  hive-fake  g1   laptop   $0.54  ended 18m
-  9  label-6      forty  hive-fake  g1   laptop   $0.31  running 1h10m
- 10  font-5       forty  hive-fake  g1   laptop   $0.27  running 1h10m
- 11  road-6       forty  hive-fake  g1   laptop   $0.31  running 1h15m
- 12  glyphs       forty  hive-fake  g4   laptop   $0.54  ended 1h02m
- 13  label-5      forty  hive-fake  g1   laptop   $0.36  running 1h20m
- 14  tile-6       forty  hive-fake  g1   laptop   $0.54  ended 30m
- 15  font-4       forty  hive-fake  g1   laptop   $0.31  running 1h25m
- 16  road-5       forty  hive-fake  g1   laptop   $0.36  running 1h25m
- 17  label-4      forty  hive-fake  g1   laptop   $0.40  running 1h30m
- 18  tile-5       forty  hive-fake  g1   laptop   $0.54  ended 42m
- 19  road-4       forty  hive-fake  g1   laptop   $0.40  running 1h35m
- 20  label-3      forty  hive-fake  g1   laptop   $0.45  running 1h40m
- 21  font-3       forty  hive-fake  g1   laptop   $0.36  running 1h40m
- 22  glyphs       forty  hive-fake  g3   laptop   $0.54  ended 1h16m
- 23  tile-4       forty  hive-fake  g1   laptop   $0.54  ended 54m
- 24  road-3       forty  hive-fake  g1   laptop   $0.45  running 1h45m
- 25  label-2      forty  hive-fake  g1   laptop   $0.49  running 1h50m
- 26  road-2       forty  hive-fake  g1   laptop   $0.54  running 1h55m
- 27  font-2       forty  hive-fake  g1   laptop   $0.45  running 1h55m
- 28  glyphs       forty  hive-fake  g2   laptop   $0.54  ended 1h42m
- 29  tile-3       forty  hive-fake  g1   laptop   $0.54  ended 1h06m
- 30  label-1      forty  hive-fake  g1   laptop   $0.54  running 2h00m
- 31  legend-5     forty  hive-fake  g1   laptop   $0.54  ended 1h30m
- 32  road-1       forty  hive-fake  g1   laptop   $0.54  running 2h05m
- 33  legend-4     forty  hive-fake  g1   laptop   $0.54  ended 1h35m
- 34  tile-2       forty  hive-fake  g1   laptop   $0.54  ended 1h18m
- 35  legend-3     forty  hive-fake  g1   laptop   $0.54  ended 1h40m
- 36  glyphs       forty  hive-fake  g1   laptop   $0.54  ended 1h56m
- 37  font-1       forty  hive-fake  g1   laptop   $0.49  running 2h10m
- 38  lead-labels  forty  hive-fake  g1   laptop   $3.02  running 1h15m
- 39  legend-2     forty  hive-fake  g1   laptop   $0.54  ended 1h45m
- 40  lead-roads   forty  hive-fake  g1   laptop   $3.12  running 1h20m
- 41  tile-1       forty  hive-fake  g1   laptop   $0.54  ended 1h30m
- 42  legend-1     forty  hive-fake  g1   laptop   $0.54  ended 1h50m
- 43  lead-fonts   forty  hive-fake  g1   laptop   $3.12  running 1h25m
- 44  lead-tiles   forty  hive-fake  g1   laptop   $3.31  running 1h30m
- 45  lead-legend  forty  hive-fake  g1   laptop   $2.32  ended 1h20m
- 46  survey       forty  hive-fake  g1   laptop   $0.22  ended 2h30m
- 47  coordinator  forty  hive-fake  g1   laptop  $10.78  running 30m
+  #  id        agent        run    harness    gen  node      cost  state
+  1  f8fcb4aa  review       forty  hive-fake  g1   laptop   $0.04  running <1m
+  2  174b1494  glyphs       forty  hive-fake  g8   laptop   $0.32  running 8m
+  3  3b2df6b8  glyphs       forty  hive-fake  g7   laptop   $0.54  ended 8m
+  4  848d3f6e  glyphs       forty  hive-fake  g6   laptop   $0.54  ended 34m
+  5  3f2889be  tile-8       forty  hive-fake  g1   laptop   $0.54  ended 6m
+  6  cca6a971  glyphs       forty  hive-fake  g5   laptop   $0.54  ended 48m
+  7  747d711f  road-7       forty  hive-fake  g1   laptop   $0.27  running 1h05m
+  8  cb3f2176  tile-7       forty  hive-fake  g1   laptop   $0.54  ended 18m
+  9  81f8da3d  label-6      forty  hive-fake  g1   laptop   $0.31  running 1h10m
+ 10  312f411a  font-5       forty  hive-fake  g1   laptop   $0.27  running 1h10m
+ 11  811e565a  road-6       forty  hive-fake  g1   laptop   $0.31  running 1h15m
+ 12  dc7475f6  glyphs       forty  hive-fake  g4   laptop   $0.54  ended 1h02m
+ 13  a7602df2  label-5      forty  hive-fake  g1   laptop   $0.36  running 1h20m
+ 14  0a5b19b4  tile-6       forty  hive-fake  g1   laptop   $0.54  ended 30m
+ 15  6886bac1  font-4       forty  hive-fake  g1   laptop   $0.31  running 1h25m
+ 16  cd4302f6  road-5       forty  hive-fake  g1   laptop   $0.36  running 1h25m
+ 17  9e2ead3f  label-4      forty  hive-fake  g1   laptop   $0.40  running 1h30m
+ 18  6fa1f5f7  tile-5       forty  hive-fake  g1   laptop   $0.54  ended 42m
+ 19  30c23256  road-4       forty  hive-fake  g1   laptop   $0.40  running 1h35m
+ 20  5fa67c47  label-3      forty  hive-fake  g1   laptop   $0.45  running 1h40m
+ 21  56331798  font-3       forty  hive-fake  g1   laptop   $0.36  running 1h40m
+ 22  9ac95f89  glyphs       forty  hive-fake  g3   laptop   $0.54  ended 1h16m
+ 23  4d6f9cb8  tile-4       forty  hive-fake  g1   laptop   $0.54  ended 54m
+ 24  cd1968e1  road-3       forty  hive-fake  g1   laptop   $0.45  running 1h45m
+ 25  e8e4e92b  label-2      forty  hive-fake  g1   laptop   $0.49  running 1h50m
+ 26  05834bbb  road-2       forty  hive-fake  g1   laptop   $0.54  running 1h55m
+ 27  f56c570f  font-2       forty  hive-fake  g1   laptop   $0.45  running 1h55m
+ 28  007b8b75  glyphs       forty  hive-fake  g2   laptop   $0.54  ended 1h42m
+ 29  3ca40b9e  tile-3       forty  hive-fake  g1   laptop   $0.54  ended 1h06m
+ 30  dace74f1  label-1      forty  hive-fake  g1   laptop   $0.54  running 2h00m
+ 31  2ca4d671  legend-5     forty  hive-fake  g1   laptop   $0.54  ended 1h30m
+ 32  49f41f1f  road-1       forty  hive-fake  g1   laptop   $0.54  running 2h05m
+ 33  99b8ed01  legend-4     forty  hive-fake  g1   laptop   $0.54  ended 1h35m
+ 34  b9d68542  tile-2       forty  hive-fake  g1   laptop   $0.54  ended 1h18m
+ 35  6f9dd67c  legend-3     forty  hive-fake  g1   laptop   $0.54  ended 1h40m
+ 36  b883224a  glyphs       forty  hive-fake  g1   laptop   $0.54  ended 1h56m
+ 37  2982264c  font-1       forty  hive-fake  g1   laptop   $0.49  running 2h10m
+ 38  ea07cf8a  lead-labels  forty  hive-fake  g1   laptop   $3.02  running 1h15m
+ 39  c0f8a7bc  legend-2     forty  hive-fake  g1   laptop   $0.54  ended 1h45m
+ 40  2d4ce7c4  lead-roads   forty  hive-fake  g1   laptop   $3.12  running 1h20m
+ 41  72abc164  tile-1       forty  hive-fake  g1   laptop   $0.54  ended 1h30m
+ 42  88ead19e  legend-1     forty  hive-fake  g1   laptop   $0.54  ended 1h50m
+ 43  31f6c70f  lead-fonts   forty  hive-fake  g1   laptop   $3.12  running 1h25m
+ 44  3635c928  lead-tiles   forty  hive-fake  g1   laptop   $3.31  running 1h30m
+ 45  7737f158  lead-legend  forty  hive-fake  g1   laptop   $2.32  ended 1h20m
+ 46  20374c19  survey       forty  hive-fake  g1   laptop   $0.22  ended 2h30m
+ 47  4ecf33ad  coordinator  forty  hive-fake  g1   laptop  $10.78  running 30m
 -- hive events (0)
 2030-01-09T09:00:00Z  run.started                run 01b905e6
 2030-01-09T09:00:00Z  (unread: kind)
@@ -1606,55 +1606,55 @@ flowchart TB
     a33 --> a39
     a1 --> a40
 -- hive sessions (0)
-  #  agent        run    harness    gen  node      cost  state
-  1  glyphs       forty  hive-fake  g9   laptop   $0.54  ended <1m
-  2  review       forty  hive-fake  g1   laptop   $0.66  running 20m
-  3  glyphs       forty  hive-fake  g8   laptop   $0.54  ended 14m
-  4  glyphs       forty  hive-fake  g7   laptop   $0.54  ended 28m
-  5  glyphs       forty  hive-fake  g6   laptop   $0.54  ended 54m
-  6  tile-8       forty  hive-fake  g1   laptop   $0.54  ended 26m
-  7  glyphs       forty  hive-fake  g5   laptop   $0.54  ended 1h08m
-  8  road-7       forty  hive-fake  g1   laptop   $0.36  running 1h25m
-  9  tile-7       forty  hive-fake  g1   laptop   $0.54  ended 38m
- 10  label-6      forty  hive-fake  g1   laptop   $0.40  running 1h30m
- 11  font-5       forty  hive-fake  g1   laptop   $0.36  running 1h30m
- 12  road-6       forty  hive-fake  g1   laptop   $0.40  running 1h35m
- 13  glyphs       forty  hive-fake  g4   laptop   $0.54  ended 1h22m
- 14  label-5      forty  hive-fake  g1   laptop   $0.45  running 1h40m
- 15  tile-6       forty  hive-fake  g1   laptop   $0.54  ended 50m
- 16  font-4       forty  hive-fake  g1   laptop   $0.40  running 1h45m
- 17  road-5       forty  hive-fake  g1   laptop   $0.45  running 1h45m
- 18  label-4      forty  hive-fake  g1   laptop   $0.49  running 1h50m
- 19  tile-5       forty  hive-fake  g1   laptop   $0.54  ended 1h02m
- 20  road-4       forty  hive-fake  g1   laptop   $0.54  running 1h55m
- 21  label-3      forty  hive-fake  g1   laptop   $0.54  running 2h00m
- 22  font-3       forty  hive-fake  g1   laptop   $0.45  running 2h00m
- 23  glyphs       forty  hive-fake  g3   laptop   $0.54  ended 1h36m
- 24  tile-4       forty  hive-fake  g1   laptop   $0.54  ended 1h14m
- 25  road-3       forty  hive-fake  g1   laptop   $0.54  running 2h05m
- 26  label-2      forty  hive-fake  g1   laptop   $0.54  running 2h10m
- 27  road-2       forty  hive-fake  g1   laptop   $0.54  running 2h15m
- 28  font-2       forty  hive-fake  g1   laptop   $0.54  running 2h15m
- 29  glyphs       forty  hive-fake  g2   laptop   $0.54  ended 2h02m
- 30  tile-3       forty  hive-fake  g1   laptop   $0.54  ended 1h26m
- 31  label-1      forty  hive-fake  g1   laptop   $0.54  running 2h20m
- 32  legend-5     forty  hive-fake  g1   laptop   $0.54  ended 1h50m
- 33  road-1       forty  hive-fake  g1   laptop   $0.54  running 2h25m
- 34  legend-4     forty  hive-fake  g1   laptop   $0.54  ended 1h55m
- 35  tile-2       forty  hive-fake  g1   laptop   $0.54  ended 1h38m
- 36  legend-3     forty  hive-fake  g1   laptop   $0.54  ended 2h00m
- 37  glyphs       forty  hive-fake  g1   laptop   $0.54  ended 2h16m
- 38  font-1       forty  hive-fake  g1   laptop   $0.54  running 2h30m
- 39  lead-labels  forty  hive-fake  g1   laptop   $3.31  running 1h35m
- 40  legend-2     forty  hive-fake  g1   laptop   $0.54  ended 2h05m
- 41  lead-roads   forty  hive-fake  g1   laptop   $3.41  running 1h40m
- 42  tile-1       forty  hive-fake  g1   laptop   $0.54  ended 1h50m
- 43  legend-1     forty  hive-fake  g1   laptop   $0.54  ended 2h10m
- 44  lead-fonts   forty  hive-fake  g1   laptop   $3.41  running 1h45m
- 45  lead-tiles   forty  hive-fake  g1   laptop   $3.70  running 1h50m
- 46  lead-legend  forty  hive-fake  g1   laptop   $2.32  ended 1h40m
- 47  survey       forty  hive-fake  g1   laptop   $0.22  ended 2h50m
- 48  coordinator  forty  hive-fake  g1   laptop  $11.52  running 50m
+  #  id        agent        run    harness    gen  node      cost  state
+  1  657b9da0  glyphs       forty  hive-fake  g9   laptop   $0.54  ended <1m
+  2  f8fcb4aa  review       forty  hive-fake  g1   laptop   $0.66  running 20m
+  3  174b1494  glyphs       forty  hive-fake  g8   laptop   $0.54  ended 14m
+  4  3b2df6b8  glyphs       forty  hive-fake  g7   laptop   $0.54  ended 28m
+  5  848d3f6e  glyphs       forty  hive-fake  g6   laptop   $0.54  ended 54m
+  6  3f2889be  tile-8       forty  hive-fake  g1   laptop   $0.54  ended 26m
+  7  cca6a971  glyphs       forty  hive-fake  g5   laptop   $0.54  ended 1h08m
+  8  747d711f  road-7       forty  hive-fake  g1   laptop   $0.36  running 1h25m
+  9  cb3f2176  tile-7       forty  hive-fake  g1   laptop   $0.54  ended 38m
+ 10  81f8da3d  label-6      forty  hive-fake  g1   laptop   $0.40  running 1h30m
+ 11  312f411a  font-5       forty  hive-fake  g1   laptop   $0.36  running 1h30m
+ 12  811e565a  road-6       forty  hive-fake  g1   laptop   $0.40  running 1h35m
+ 13  dc7475f6  glyphs       forty  hive-fake  g4   laptop   $0.54  ended 1h22m
+ 14  a7602df2  label-5      forty  hive-fake  g1   laptop   $0.45  running 1h40m
+ 15  0a5b19b4  tile-6       forty  hive-fake  g1   laptop   $0.54  ended 50m
+ 16  6886bac1  font-4       forty  hive-fake  g1   laptop   $0.40  running 1h45m
+ 17  cd4302f6  road-5       forty  hive-fake  g1   laptop   $0.45  running 1h45m
+ 18  9e2ead3f  label-4      forty  hive-fake  g1   laptop   $0.49  running 1h50m
+ 19  6fa1f5f7  tile-5       forty  hive-fake  g1   laptop   $0.54  ended 1h02m
+ 20  30c23256  road-4       forty  hive-fake  g1   laptop   $0.54  running 1h55m
+ 21  5fa67c47  label-3      forty  hive-fake  g1   laptop   $0.54  running 2h00m
+ 22  56331798  font-3       forty  hive-fake  g1   laptop   $0.45  running 2h00m
+ 23  9ac95f89  glyphs       forty  hive-fake  g3   laptop   $0.54  ended 1h36m
+ 24  4d6f9cb8  tile-4       forty  hive-fake  g1   laptop   $0.54  ended 1h14m
+ 25  cd1968e1  road-3       forty  hive-fake  g1   laptop   $0.54  running 2h05m
+ 26  e8e4e92b  label-2      forty  hive-fake  g1   laptop   $0.54  running 2h10m
+ 27  05834bbb  road-2       forty  hive-fake  g1   laptop   $0.54  running 2h15m
+ 28  f56c570f  font-2       forty  hive-fake  g1   laptop   $0.54  running 2h15m
+ 29  007b8b75  glyphs       forty  hive-fake  g2   laptop   $0.54  ended 2h02m
+ 30  3ca40b9e  tile-3       forty  hive-fake  g1   laptop   $0.54  ended 1h26m
+ 31  dace74f1  label-1      forty  hive-fake  g1   laptop   $0.54  running 2h20m
+ 32  2ca4d671  legend-5     forty  hive-fake  g1   laptop   $0.54  ended 1h50m
+ 33  49f41f1f  road-1       forty  hive-fake  g1   laptop   $0.54  running 2h25m
+ 34  99b8ed01  legend-4     forty  hive-fake  g1   laptop   $0.54  ended 1h55m
+ 35  b9d68542  tile-2       forty  hive-fake  g1   laptop   $0.54  ended 1h38m
+ 36  6f9dd67c  legend-3     forty  hive-fake  g1   laptop   $0.54  ended 2h00m
+ 37  b883224a  glyphs       forty  hive-fake  g1   laptop   $0.54  ended 2h16m
+ 38  2982264c  font-1       forty  hive-fake  g1   laptop   $0.54  running 2h30m
+ 39  ea07cf8a  lead-labels  forty  hive-fake  g1   laptop   $3.31  running 1h35m
+ 40  c0f8a7bc  legend-2     forty  hive-fake  g1   laptop   $0.54  ended 2h05m
+ 41  2d4ce7c4  lead-roads   forty  hive-fake  g1   laptop   $3.41  running 1h40m
+ 42  72abc164  tile-1       forty  hive-fake  g1   laptop   $0.54  ended 1h50m
+ 43  88ead19e  legend-1     forty  hive-fake  g1   laptop   $0.54  ended 2h10m
+ 44  31f6c70f  lead-fonts   forty  hive-fake  g1   laptop   $3.41  running 1h45m
+ 45  3635c928  lead-tiles   forty  hive-fake  g1   laptop   $3.70  running 1h50m
+ 46  7737f158  lead-legend  forty  hive-fake  g1   laptop   $2.32  ended 1h40m
+ 47  20374c19  survey       forty  hive-fake  g1   laptop   $0.22  ended 2h50m
+ 48  4ecf33ad  coordinator  forty  hive-fake  g1   laptop  $11.52  running 50m
 -- hive events (0)
 2030-01-09T09:00:00Z  run.started                run 01b905e6
 2030-01-09T09:00:00Z  (unread: kind)
@@ -1942,56 +1942,56 @@ flowchart TB
     a33 --> a39
     a1 --> a40
 -- hive sessions (0)
-  #  agent        run    harness    gen  node      cost  state
-  1  glyphs       forty  hive-fake  g10  laptop   $0.54  running 43m
-  2  glyphs       forty  hive-fake  g9   laptop   $0.54  ended 43m
-  3  review       forty  hive-fake  g1   laptop   $1.41  running 33m
-  4  glyphs       forty  hive-fake  g8   laptop   $0.54  ended 57m
-  5  glyphs       forty  hive-fake  g7   laptop   $0.54  ended 1h11m
-  6  glyphs       forty  hive-fake  g6   laptop   $0.54  ended 1h37m
-  7  tile-8       forty  hive-fake  g1   laptop   $0.54  ended 1h09m
-  8  glyphs       forty  hive-fake  g5   laptop   $0.54  ended 1h51m
-  9  road-7       forty  hive-fake  g1   laptop   $0.54  running 2h08m
- 10  tile-7       forty  hive-fake  g1   laptop   $0.54  ended 1h21m
- 11  label-6      forty  hive-fake  g1   laptop   $0.54  running 2h13m
- 12  font-5       forty  hive-fake  g1   laptop   $0.54  running 2h13m
- 13  road-6       forty  hive-fake  g1   laptop   $0.54  running 2h18m
- 14  glyphs       forty  hive-fake  g4   laptop   $0.54  ended 2h05m
- 15  label-5      forty  hive-fake  g1   laptop   $0.54  running 2h23m
- 16  tile-6       forty  hive-fake  g1   laptop   $0.54  ended 1h33m
- 17  font-4       forty  hive-fake  g1   laptop   $0.54  running 2h28m
- 18  road-5       forty  hive-fake  g1   laptop   $0.54  running 2h28m
- 19  label-4      forty  hive-fake  g1   laptop   $0.54  running 2h33m
- 20  tile-5       forty  hive-fake  g1   laptop   $0.54  ended 1h45m
- 21  road-4       forty  hive-fake  g1   laptop   $0.54  running 2h38m
- 22  label-3      forty  hive-fake  g1   laptop   $0.54  running 2h43m
- 23  font-3       forty  hive-fake  g1   laptop   $0.54  running 2h43m
- 24  glyphs       forty  hive-fake  g3   laptop   $0.54  ended 2h19m
- 25  tile-4       forty  hive-fake  g1   laptop   $0.54  ended 1h57m
- 26  road-3       forty  hive-fake  g1   laptop   $0.54  running 2h48m
- 27  label-2      forty  hive-fake  g1   laptop   $0.54  running 2h53m
- 28  road-2       forty  hive-fake  g1   laptop   $0.54  running 2h58m
- 29  font-2       forty  hive-fake  g1   laptop   $0.54  running 2h58m
- 30  glyphs       forty  hive-fake  g2   laptop   $0.54  ended 2h45m
- 31  tile-3       forty  hive-fake  g1   laptop   $0.54  ended 2h09m
- 32  label-1      forty  hive-fake  g1   laptop   $0.54  running 3h03m
- 33  legend-5     forty  hive-fake  g1   laptop   $0.54  ended 2h33m
- 34  road-1       forty  hive-fake  g1   laptop   $0.54  running 3h08m
- 35  legend-4     forty  hive-fake  g1   laptop   $0.54  ended 2h38m
- 36  tile-2       forty  hive-fake  g1   laptop   $0.54  ended 2h21m
- 37  legend-3     forty  hive-fake  g1   laptop   $0.54  ended 2h43m
- 38  glyphs       forty  hive-fake  g1   laptop   $0.54  ended 2h59m
- 39  font-1       forty  hive-fake  g1   laptop   $0.54  running 3h13m
- 40  lead-labels  forty  hive-fake  g1   laptop   $3.90  running 2h18m
- 41  legend-2     forty  hive-fake  g1   laptop   $0.54  ended 2h48m
- 42  lead-roads   forty  hive-fake  g1   laptop   $3.90  running 2h23m
- 43  tile-1       forty  hive-fake  g1   laptop   $0.54  ended 2h33m
- 44  legend-1     forty  hive-fake  g1   laptop   $0.54  ended 2h53m
- 45  lead-fonts   forty  hive-fake  g1   laptop   $3.90  running 2h28m
- 46  lead-tiles   forty  hive-fake  g1   laptop   $3.90  running 2h33m
- 47  lead-legend  forty  hive-fake  g1   laptop   $2.32  ended 2h23m
- 48  survey       forty  hive-fake  g1   laptop   $0.22  ended 3h33m
- 49  coordinator  forty  hive-fake  g1   laptop  $12.70  running 1h33m
+  #  id        agent        run    harness    gen  node      cost  state
+  1  80f5ae29  glyphs       forty  hive-fake  g10  laptop   $0.54  running 43m
+  2  657b9da0  glyphs       forty  hive-fake  g9   laptop   $0.54  ended 43m
+  3  f8fcb4aa  review       forty  hive-fake  g1   laptop   $1.41  running 33m
+  4  174b1494  glyphs       forty  hive-fake  g8   laptop   $0.54  ended 57m
+  5  3b2df6b8  glyphs       forty  hive-fake  g7   laptop   $0.54  ended 1h11m
+  6  848d3f6e  glyphs       forty  hive-fake  g6   laptop   $0.54  ended 1h37m
+  7  3f2889be  tile-8       forty  hive-fake  g1   laptop   $0.54  ended 1h09m
+  8  cca6a971  glyphs       forty  hive-fake  g5   laptop   $0.54  ended 1h51m
+  9  747d711f  road-7       forty  hive-fake  g1   laptop   $0.54  running 2h08m
+ 10  cb3f2176  tile-7       forty  hive-fake  g1   laptop   $0.54  ended 1h21m
+ 11  81f8da3d  label-6      forty  hive-fake  g1   laptop   $0.54  running 2h13m
+ 12  312f411a  font-5       forty  hive-fake  g1   laptop   $0.54  running 2h13m
+ 13  811e565a  road-6       forty  hive-fake  g1   laptop   $0.54  running 2h18m
+ 14  dc7475f6  glyphs       forty  hive-fake  g4   laptop   $0.54  ended 2h05m
+ 15  a7602df2  label-5      forty  hive-fake  g1   laptop   $0.54  running 2h23m
+ 16  0a5b19b4  tile-6       forty  hive-fake  g1   laptop   $0.54  ended 1h33m
+ 17  6886bac1  font-4       forty  hive-fake  g1   laptop   $0.54  running 2h28m
+ 18  cd4302f6  road-5       forty  hive-fake  g1   laptop   $0.54  running 2h28m
+ 19  9e2ead3f  label-4      forty  hive-fake  g1   laptop   $0.54  running 2h33m
+ 20  6fa1f5f7  tile-5       forty  hive-fake  g1   laptop   $0.54  ended 1h45m
+ 21  30c23256  road-4       forty  hive-fake  g1   laptop   $0.54  running 2h38m
+ 22  5fa67c47  label-3      forty  hive-fake  g1   laptop   $0.54  running 2h43m
+ 23  56331798  font-3       forty  hive-fake  g1   laptop   $0.54  running 2h43m
+ 24  9ac95f89  glyphs       forty  hive-fake  g3   laptop   $0.54  ended 2h19m
+ 25  4d6f9cb8  tile-4       forty  hive-fake  g1   laptop   $0.54  ended 1h57m
+ 26  cd1968e1  road-3       forty  hive-fake  g1   laptop   $0.54  running 2h48m
+ 27  e8e4e92b  label-2      forty  hive-fake  g1   laptop   $0.54  running 2h53m
+ 28  05834bbb  road-2       forty  hive-fake  g1   laptop   $0.54  running 2h58m
+ 29  f56c570f  font-2       forty  hive-fake  g1   laptop   $0.54  running 2h58m
+ 30  007b8b75  glyphs       forty  hive-fake  g2   laptop   $0.54  ended 2h45m
+ 31  3ca40b9e  tile-3       forty  hive-fake  g1   laptop   $0.54  ended 2h09m
+ 32  dace74f1  label-1      forty  hive-fake  g1   laptop   $0.54  running 3h03m
+ 33  2ca4d671  legend-5     forty  hive-fake  g1   laptop   $0.54  ended 2h33m
+ 34  49f41f1f  road-1       forty  hive-fake  g1   laptop   $0.54  running 3h08m
+ 35  99b8ed01  legend-4     forty  hive-fake  g1   laptop   $0.54  ended 2h38m
+ 36  b9d68542  tile-2       forty  hive-fake  g1   laptop   $0.54  ended 2h21m
+ 37  6f9dd67c  legend-3     forty  hive-fake  g1   laptop   $0.54  ended 2h43m
+ 38  b883224a  glyphs       forty  hive-fake  g1   laptop   $0.54  ended 2h59m
+ 39  2982264c  font-1       forty  hive-fake  g1   laptop   $0.54  running 3h13m
+ 40  ea07cf8a  lead-labels  forty  hive-fake  g1   laptop   $3.90  running 2h18m
+ 41  c0f8a7bc  legend-2     forty  hive-fake  g1   laptop   $0.54  ended 2h48m
+ 42  2d4ce7c4  lead-roads   forty  hive-fake  g1   laptop   $3.90  running 2h23m
+ 43  72abc164  tile-1       forty  hive-fake  g1   laptop   $0.54  ended 2h33m
+ 44  88ead19e  legend-1     forty  hive-fake  g1   laptop   $0.54  ended 2h53m
+ 45  31f6c70f  lead-fonts   forty  hive-fake  g1   laptop   $3.90  running 2h28m
+ 46  3635c928  lead-tiles   forty  hive-fake  g1   laptop   $3.90  running 2h33m
+ 47  7737f158  lead-legend  forty  hive-fake  g1   laptop   $2.32  ended 2h23m
+ 48  20374c19  survey       forty  hive-fake  g1   laptop   $0.22  ended 3h33m
+ 49  4ecf33ad  coordinator  forty  hive-fake  g1   laptop  $12.70  running 1h33m
 -- hive events (0)
 2030-01-09T09:00:00Z  run.started                run 01b905e6
 2030-01-09T09:00:00Z  (unread: kind)

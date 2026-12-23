@@ -18,7 +18,7 @@
 //! the log, in the order of the log, and its last line says the cursor to go on from: the `next` of
 //! the page, or where the page read to the newest event, the cursor of the log then, after which
 //! `--follow` misses nothing, the cursor whole, since a cut one names no place. `--run`, `--session` and `--kind` narrow as the API does, a run named
-//! by its id or its name ([`Look::run`]). With `--json` it prints the page as the daemon gave it.
+//! by its id or its name ([`Look::run`]) and a session as `look::named` reads it. With `--json` it prints the page as the daemon gave it.
 //!
 //! With `--follow` it reads the live stream ([`follow`]). Its JSON is one line for each frame of
 //! the contract that carries data, `{"data":<item>,"frame":"event"}`, `{"data":<caught up>,
@@ -39,7 +39,7 @@ use hive_core::event::ReadEvent;
 use hive_core::time::Timestamp;
 
 use super::code::Code;
-use super::look::Look;
+use super::look::{Look, named};
 use super::out::text::{WIDTH, cut, printable, width_of};
 use super::words::{Call, Command, Kind, Run, Value, Word};
 use follow::Follower;
@@ -75,10 +75,10 @@ pub const COMMAND: Command = Command {
         },
         Word {
             name: "--session",
-            value: Value::Id("session"),
+            value: Value::Session,
             many: false,
             required: false,
-            about: "Shows the events of one session.",
+            about: "Shows the events of one session, by its id or the name of its run.",
         },
         Word {
             name: "--kind",
@@ -103,8 +103,8 @@ pub const COMMAND: Command = Command {
     run: Run::Parsed(run),
 };
 
-/// The routes that it asks: the page, or the stream, and the run of a name.
-pub const ASKS: &[&str] = &["events.list", "events.live", "runs.list"];
+/// The routes that it asks: the page, or the stream, and the run and the session of a name.
+pub const ASKS: &[&str] = &["events.list", "events.live", "runs.list", "sessions.list"];
 
 /// The columns of the kind of an event in a line: the longest name of a kind that this build knows.
 /// A longer name, of a later build, is cut.
@@ -193,7 +193,7 @@ pub fn line(item: &EventItem) -> String {
 }
 
 /// A time to the second, in UTC: `2030-01-07T08:00:01Z`.
-fn second(at: Timestamp) -> String {
+pub fn second(at: Timestamp) -> String {
     let text = at.to_string();
     match text.get(..19) {
         Some(head) if text.len() > 20 => format!("{head}Z"),
@@ -235,10 +235,14 @@ fn run(call: &mut Call<'_, '_>) -> Code {
             Err(fault) => return call.fault(&fault),
         }
     }
-    for (word, param) in [("--session", "session"), ("--kind", "kind")] {
-        if let Some(value) = parsed.one(word) {
-            params.push((param, value.to_owned()));
+    if let Some(word) = parsed.one("--session") {
+        match named::session(look, word) {
+            Ok(session) => params.push(("session", session.to_string())),
+            Err(not) => return not.said(call),
         }
+    }
+    if let Some(kinds) = parsed.one("--kind") {
+        params.push(("kind", kinds.to_owned()));
     }
     if parsed.flag("--follow") {
         let target = look.target("events.live", hive_tui::live::PATH, &params);

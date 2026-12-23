@@ -23,7 +23,8 @@
 //!
 //! A run that a command line names is named by its id or by its name ([`Look::run`]): a name is
 //! the newest run that holds it, among the projects of the look, and a name that no run holds is
-//! said by the command, which ends with 4.
+//! said by the command, which ends with 4. A session is named by its id, by the characters of it that the
+//! surfaces show, or by the name of its run ([`named`]).
 //!
 //! An answer is read twice: as the type of its route, for the text, and as a JSON value, for
 //! `--json`, which prints the answer as the daemon gave it, with every name that a later revision
@@ -48,6 +49,7 @@
 pub mod cockpit;
 #[cfg(test)]
 pub mod fake;
+pub mod named;
 
 use std::io;
 use std::path::{Path, PathBuf};

@@ -2,12 +2,14 @@
 //! state and its figures.
 //!
 //! ```text
-//!  #  agent        run   harness      gen  node    cost   state
-//!  1  editor-1     ep-7  claude-code  g1   laptop  $0.09  waiting 3m
-//!  2  coordinator  ep-7  claude-code  g2   laptop  $6.10  running 47m
+//!  #  id        agent        run   harness      gen  node    cost   state
+//!  1  9c41be07  editor-1     ep-7  claude-code  g1   laptop  $0.09  waiting 3m
+//!  2  5d20f6a1  coordinator  ep-7  claude-code  g2   laptop  $6.10  running 47m
 //! ```
 //!
-//! A session's number is its place on the page, from 1. Its agent and its run are named by the tree
+//! A session's number is its place on the page, from 1. Its id is said by its last characters, as the
+//! web UI says it, and a command that takes a session takes them ([`named`]). Where a row does not fit
+//! 80 columns, the harness is left out before a name is cut. Its agent and its run are named by the tree
 //! of its run (`runs.tree`, asked once for each run on the page), as the terminal cockpit names
 //! them, and by the first characters of their ids where the daemon has no tree of the run. The node
 //! is named by `nodes.list`, and is empty where no landscape named it yet. The state is that of the
@@ -28,7 +30,7 @@ use hive_core::placement::PlacementFields;
 
 use super::code::Code;
 use super::events::{named_run, no_run, short};
-use super::look::{Fault, Look};
+use super::look::{Fault, Look, named};
 use super::out::figure;
 use super::out::text::{Align, Column, Table, WIDTH, printable};
 use super::out::{Mark, Out};
@@ -196,11 +198,19 @@ pub fn state(session: &SessionView) -> &'static str {
     }
 }
 
+/// The column of the harness, which is that of every session on most nodes. `--json` names it.
+const HARNESS: usize = 4;
+
 /// The columns of the list.
 const COLUMNS: &[Column] = &[
     Column {
         head: "#",
         align: Align::Right,
+        shrinks: false,
+    },
+    Column {
+        head: "id",
+        align: Align::Left,
         shrinks: false,
     },
     Column {
@@ -248,6 +258,7 @@ pub fn render(page: &SessionPage, names: &Names) -> String {
         "No session.\n".to_owned()
     } else {
         let mut table = Table::new(COLUMNS);
+        table.give_way(&[HARNESS]);
         for (at, session) in page.items.iter().enumerate() {
             table.row(row(at, session, names, page));
         }
@@ -269,6 +280,7 @@ fn row(at: usize, session: &SessionView, names: &Names, page: &SessionPage) -> V
     };
     vec![
         (at + 1).to_string(),
+        named::shown(session.session.id),
         names.agent(session.run, session.session.agent),
         names.run_name(session.run),
         harness,
@@ -358,6 +370,7 @@ mod tests {
     use super::*;
     use crate::cli::client::{Api as _, Client};
     use crate::cli::events::testing::{mock, ran};
+    use crate::cli::look::fake;
     use crate::cli::out::text::width_of;
 
     /// The name of a state in the API.
@@ -454,12 +467,50 @@ mod tests {
                 .expect("the tree of its run holds the agent of a session");
             let cells: Vec<&str> = row.split_whitespace().collect();
             assert_eq!(
-                cells.get(1..3),
-                Some(&[agent.agent.name.as_str(), tree.item.run.run.name.as_str()][..]),
-                "the agent and the run by their names: {row}"
+                cells.get(1..4),
+                Some(
+                    &[
+                        named::shown(view.session.id).as_str(),
+                        agent.agent.name.as_str(),
+                        tree.item.run.run.name.as_str()
+                    ][..]
+                ),
+                "the end of its id, and the agent and the run by their names: {row}"
             );
             assert!(row.contains(&figure::money(&view.cost)), "{row}");
         }
+    }
+
+    /// A session started by hand, of the names and figures of a common day: its row is wider than 80 columns.
+    #[test]
+    fn the_harness_gives_way_before_a_name_is_cut() {
+        assert_eq!(COLUMNS[HARNESS].head, "harness");
+        let mut view = fake::session(1, (12, 701), "waiting", None, None);
+        let id = "5d20f6a1-8f9b-7000-8203-04059c41be07";
+        view["session"]["id"] = serde_json::json!(id);
+        let of = |name: &str| {
+            let run = fake::run_view(12, name, "shop", 5, (0, 0), 1, 0, None);
+            let agent = fake::agent_view(701, 12, "coordinator");
+            let page = fake::page(serde_json::json!([view]));
+            let page: SessionPage = serde_json::from_value(page).expect("a page of sessions");
+            let tree = serde_json::json!({"run": run, "agents": [agent], "sessions": [view]});
+            let names = Names {
+                trees: vec![serde_json::from_value(tree).expect("a tree")],
+                nodes: vec![
+                    serde_json::from_value(fake::node(902, Some("laptop"))).expect("a node"),
+                ],
+            };
+            render(&page, &names)
+        };
+        assert!(of("ep-7").contains(" harness "));
+        let long = of("session-7c1e2f3a");
+        assert!(!long.contains(" harness "), "{long}");
+        let row = long.lines().nth(1).expect("a row");
+        assert!(
+            row.starts_with(" 1  9c41be07  coordinator  session-7c1e2f3a  g"),
+            "{row}"
+        );
+        assert!(width_of(row) <= WIDTH, "{row}");
     }
 
     /// A token of the next page that the API allows, up to 128 characters, stands whole on the

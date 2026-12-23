@@ -97,8 +97,13 @@ fn a_value_that_does_not_read_ends_with_2_whether_or_not_a_daemon_runs() {
             "hive events: --after takes a cursor of the log, and \"store/7\" is none.",
         ),
         (
-            &["events", "--session", "019af463"],
-            "hive events: --session takes the id of a session, and \"019af463\" is none.",
+            &[
+                "transcript",
+                "019af463-8f9b-7004-8203-040506070809",
+                "--agent",
+                "019af463",
+            ],
+            "hive transcript: --agent takes the id of an agent, and \"019af463\" is none.",
         ),
         (
             &["cost", "--from", "2030-02-30"],

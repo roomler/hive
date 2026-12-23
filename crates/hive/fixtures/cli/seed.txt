@@ -70,9 +70,9 @@ flowchart TB
     a2["editor-1<br/>13m · $0.09"]
     a1 --> a2
 -- hive sessions (0)
- #  agent        run   harness      gen  node     cost  state
- 1  editor-1     ep-7  claude-code  g1   laptop  $0.09  waiting 5m
- 2  coordinator  ep-7  claude-code  g1   laptop  $0.42  running 22m
+ #  id        agent        run   harness      gen  node     cost  state
+ 1  00000000  editor-1     ep-7  claude-code  g1   laptop  $0.09  waiting 5m
+ 2  00000000  coordinator  ep-7  claude-code  g1   laptop  $0.42  running 22m
 -- hive events (0)
 2026-12-06T09:00:00Z  run.started                run 01a24a94
 2026-12-06T09:01:00Z  agent.started              run 01a24a94  agent 01a24a95
@@ -171,12 +171,12 @@ promo-3 · media/clips · met · 12m · $0.00 · agents 6m
 flowchart TB
     a1["coordinator<br/>6m · $0.00"]
 -- hive sessions (0)
- #  agent    run       harness   gen  node                 cost  state
- 1  coordi~  promo-3   claude-~  g2   laptop              $0.00  ended 11m
- 2  coordi~  promo-3   claude-~  g1   laptop              $0.00  ended 14m
- 3  cutter   trailer~  claude-~  g1   spare   $0.00 +1 unpriced  ended 19m
- 4  editor~  ep-7      claude-~  g1   laptop              $0.09  waiting 40m
- 5  coordi~  ep-7      claude-~  g1   laptop              $0.42  idle for you 5m
+ #  id        agent    run       gen  node                 cost  state
+ 1  00000000  coordi~  promo-3   g2   laptop              $0.00  ended 11m
+ 2  00000000  coordi~  promo-3   g1   laptop              $0.00  ended 14m
+ 3  00000000  cutter   trailer~  g1   spare   $0.00 +1 unpriced  ended 19m
+ 4  00000000  editor~  ep-7      g1   laptop              $0.09  waiting 40m
+ 5  00000000  coordi~  ep-7      g1   laptop              $0.42  idle for you 5m
 -- hive events (0)
 2026-12-06T09:00:00Z  run.started                run 01a24a94
 2026-12-06T09:01:00Z  agent.started              run 01a24a94  agent 01a24a95

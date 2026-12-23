@@ -195,6 +195,7 @@ fn value_name(word: &'static Word, value: Value) -> &'static str {
         Value::Flag | Value::OneOf(_) | Value::ListOf(_) => word.bare(),
         Value::Projects => "a,b",
         Value::Run => "run",
+        Value::Session => "session",
         Value::Id(what) | Value::Text(what) => what,
         Value::Day => "day",
         Value::Count { .. } => "n",
