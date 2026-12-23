@@ -221,7 +221,7 @@ use hive_core::cost::{PriceTable, PriceTableFields};
 use hive_core::event::{Data, Event, EventFields, EventId, Source};
 use hive_core::id::{ExternalId, NodeId, ProjectId, SessionId, TurnId, WorkspaceId};
 use hive_core::name::HarnessName;
-use hive_core::spine::{EndCause, Project, ProjectFields};
+use hive_core::spine::{EndCause, Project, ProjectFields, SessionEnd};
 use hive_core::time::{Duration, Timestamp};
 use hive_orch::inbox::facts::StoreFacts;
 use hive_orch::inbox::record::Inbox;
@@ -291,7 +291,7 @@ use super::telemetry::{
 };
 use super::twins::{Door as HookDoor, Name, Twins};
 use super::unseen::{Fate, UNSEEN_FOR_MS, Unended, Unseen, held_past};
-use super::watch::{HARNESS_PROCESS, Held, Lost, Watched, harness_process};
+use super::watch::{HARNESS_PROCESS, Held, Lost, Start, Watched, harness_process};
 use super::{parts, ui};
 use crate::cli::hook::Dropped;
 use crate::rules::daemon::Rules;
@@ -3875,9 +3875,22 @@ where
                 sessions.dedup();
                 (id, sessions)
             });
+            // Those that start or go on in it, or in one that it did not name.
+            let started: Vec<Start> = (events.iter())
+                .filter_map(|event| {
+                    let resumed = match event.data {
+                        Data::SessionStarted(_) => false,
+                        Data::SessionResumed(_) => true,
+                        _ => return None,
+                    };
+                    event.session.map(|session| Start { session, resumed })
+                })
+                .collect();
             let watched = |process: Option<(u32, Vec<SessionId>)>| {
+                let mut watch = lock(&watch);
+                watch.started(&started, process.as_ref().map(|(id, _)| *id), fired);
                 if let Some((id, sessions)) = process {
-                    lock(&watch).watch(&sessions, id, fired);
+                    watch.watch(&sessions, id, fired);
                 }
             };
             if again {
@@ -4347,7 +4360,10 @@ where
         let looked = {
             let followers = self.projections();
             let tree = tree_of(&followers);
-            lock(&self.watch).look(|session| done(tree, session))
+            let mut watch = lock(&self.watch);
+            let looked = watch.look(|session| done(tree, session));
+            watch.forget_starts(|session| end_of(tree, session));
+            looked
         };
         if looked.is_empty() {
             return None;
@@ -5397,11 +5413,14 @@ fn one_of<P: std::any::Any>(followers: &Followers) -> &P {
 /// Whether the watch of the harnesses lets go of a session: the tree holds no start of it, which
 /// no end of the ingest could end, or an end of it that stands.
 fn done(tree: &Tree, session: SessionId) -> bool {
-    tree.run_and_agent(session).is_none_or(|(_, agent)| {
-        tree.sessions(agent)
-            .iter()
-            .any(|record| record.id == session && record.end.is_some())
-    })
+    tree.run_and_agent(session).is_none() || end_of(tree, session).is_some()
+}
+
+/// The end of a session that stands, where the tree holds one.
+fn end_of(tree: &Tree, session: SessionId) -> Option<&SessionEnd> {
+    let (_, agent) = tree.run_and_agent(session)?;
+    let mut records = tree.sessions(agent).into_iter();
+    records.find(|record| record.id == session)?.end.as_ref()
 }
 
 /// Settles the sessions that the projection of the sessions with no end took since the last catch

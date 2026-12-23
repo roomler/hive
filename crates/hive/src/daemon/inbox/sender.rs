@@ -13,10 +13,10 @@
 //! - the system names no process that holds it;
 //! - the live session that asked the item, or that the prompt goes to, is one of which the watch
 //!   knows no process (`Watched::knows`), as after a start of the daemon and before the next hook of
-//!   that session, or where its hooks name none that can be a harness: no climb would find that
-//!   session, so nothing tells its processes from the person's. Of a session that Hive launched, its
-//!   keeper wrote which process that is, and the watch asks that record first (`watch/keepers.rs`),
-//!   so that a restart refuses no prompt of the person;
+//!   that session, where its hooks name none that can be a harness, or where the process that they
+//!   named ended: no climb would find that session, so nothing tells its processes from the person's.
+//!   Of a session that Hive launched, its keeper wrote which process that is, and the watch asks that
+//!   record first (`watch/keepers.rs`), so that a restart refuses no prompt of the person;
 //! - the climb from the sender broke off, the system does not give its environment, and a session
 //!   runs whose own process the system does not show the daemon either (`Watched::closed`), as one
 //!   that the person started in the terminal of an administrator. What such a session starts has more
