@@ -25,8 +25,8 @@ use hive_claude::adapter::{declaration, harness};
 use hive_claude::hooks::point::HookPoint;
 use hive_claude::launch::args::{Arg, Asked, Definition, Effect, Mode, Widening, render};
 use hive_claude::launch::control::{
-    AsksAQuestion, ClaudeControl, Definitions, Judged, Logins, Observing, Seams, ShownAnother,
-    Unheard, repository_root, settings,
+    AsksAQuestion, ClaudeControl, Definitions, Judged, Logins, Observing, Raised, Seams,
+    ShownAnother, Unheard, repository_root, settings,
 };
 use hive_claude::launch::env::{
     ANTHROPIC_CONFIG, CONFIG_DIR, EnvPlan, EnvValue, LOGINS, Login, OVERRIDES, anthropic_folder,
@@ -3204,6 +3204,10 @@ struct HeldLater {
     holds: AtomicBool,
     /// How often a stream said that nobody is told of a request.
     unheard: AtomicU64,
+    /// Whether it has no request looked at again.
+    leaves: AtomicBool,
+    /// The requests that waited no longer before anybody was told, each with whether it named its call.
+    unasked: Mutex<Vec<(Unheard, bool)>>,
 }
 
 impl Observing for HeldLater {
@@ -3217,7 +3221,11 @@ impl Observing for HeldLater {
 
     fn unheard(&self) -> bool {
         self.unheard.fetch_add(1, Ordering::SeqCst);
-        true
+        !self.leaves.load(Ordering::SeqCst)
+    }
+
+    fn unasked(&self, request: &Unheard, names: bool) {
+        self.unasked.lock().unwrap().push((request.clone(), names));
     }
 }
 
@@ -3302,8 +3310,8 @@ fn a_request_that_is_read_before_its_call_is_told_once_hive_holds_the_call() {
 
 /// A request that waits no longer is never told late: one whose call ran or was refused, one that the
 /// harness took back, one of a turn that ended and one of a session that nobody holds. So a stream
-/// that is read again from its start tells no request of a call that ended long ago. Where the
-/// context has none looked at again, none is kept.
+/// that is read again from its start tells no request of a call that ended long ago. The context hears
+/// of each, once, that nobody was told. Where the context has none looked at again, none is kept.
 #[test]
 fn a_request_that_waits_no_longer_is_not_told_late() {
     let closed = [
@@ -3326,12 +3334,262 @@ fn a_request_that_waits_no_longer_is_not_told_late() {
         daemon.holds.store(true, Ordering::SeqCst);
         assert_eq!(control.look_again(&|_| true), [], "{line:?}");
         assert_eq!(told_of(&sink).0, 0, "{line:?}");
+        for line in &closed {
+            spawn.write(line);
+        }
+        let request = Unheard {
+            session: id(NEW),
+            call: "toolu_1".into(),
+        };
+        assert_eq!(
+            *daemon.unasked.lock().unwrap(),
+            [(request, true)],
+            "{line:?}: look at wait in crates/hive-claude/src/launch/control.rs"
+        );
     }
 
     let scratch = Scratch::new("control-early-left");
     let (control, spawn, _) = read_in(&scratch, Arc::new(Standing));
     spawn.write(&asks);
     assert_eq!(control.look_again(&|_| true), []);
+}
+
+/// The last turn of the session `NEW`, as Hive holds it.
+fn last() -> TurnId {
+    let session = SessionId::derived(&harness(), None, &id(NEW));
+    TurnId::derived(session, &id("prompt-1"))
+}
+
+/// A context in which the session closes its request while the control looks at it.
+#[derive(Default)]
+struct Closes {
+    held: HeldLater,
+    /// The session that writes the line, in the next look.
+    next: Mutex<Option<Arc<Recorder>>>,
+}
+
+impl Observing for Closes {
+    fn with(&self, observe: &mut dyn FnMut(&Cx<'_>)) {
+        let next = self.next.lock().unwrap().take();
+        if let Some(session) = next {
+            session.write(&json!({
+                "type": "user",
+                "message": { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "toolu_1", "content": "" }
+                ] },
+            }));
+        }
+        self.held.with(observe);
+    }
+
+    fn unheard(&self) -> bool {
+        self.held.unheard()
+    }
+}
+
+/// A request that the session closes while the control looks at it is told to nobody any more, whether
+/// the look finds its call or it is raised without it.
+#[test]
+fn a_request_that_closes_while_it_is_looked_at_is_not_told() {
+    for held in [true, false] {
+        let scratch = Scratch::new("control-closes");
+        let daemon = Arc::new(Closes::default());
+        let (control, spawn, sink) = read_in(&scratch, Arc::clone(&daemon) as Arc<dyn Observing>);
+        spawn.write(&can_use("req-1", "Bash", "toolu_1", &json!({})));
+        let unheard = control.look_again(&|_| true);
+        assert_eq!(unheard.len(), 1);
+        daemon.held.holds.store(held, Ordering::SeqCst);
+        *daemon.next.lock().unwrap() = Some(Arc::clone(&spawn));
+        if held {
+            control.look_again(&|_| true);
+        } else {
+            assert_eq!(control.raise(&unheard[0], last()), None);
+        }
+        assert!(daemon.next.lock().unwrap().is_none(), "no look was made");
+        assert_eq!(told_of(&sink).0, 0, "the call was held: {held}");
+        assert_eq!(control.look_again(&|_| true), []);
+    }
+}
+
+/// A request of a worker is raised under the worker, in the turn of the session.
+#[test]
+fn a_request_of_a_worker_is_raised_under_that_worker() {
+    let scratch = Scratch::new("control-worker-raised");
+    let daemon = Arc::new(HeldLater::default());
+    let (control, spawn, sink) = read_in(&scratch, Arc::clone(&daemon) as Arc<dyn Observing>);
+    let mut asks = can_use("req-1", "Bash", "toolu_1", &json!({}));
+    asks["request"]["agent_id"] = json!("worker-1");
+    spawn.write(&asks);
+    let unheard = control.look_again(&|_| true);
+    assert_eq!(control.raise(&unheard[0], last()), Some(Raised::Named));
+    let kept = sink.kept.lock().unwrap();
+    let event = &kept.last().unwrap().events[0];
+    let worker = AgentId::worker(event.session.unwrap(), &id("worker-1"));
+    assert_eq!((event.agent, event.turn), (Some(worker), Some(last())));
+}
+
+/// A request whose call never reaches Hive, as where its hook failed, is raised without it: under the id
+/// that a hook would give it, in the turn that Hive names, with the words of the stream, and once,
+/// whatever comes later.
+#[test]
+fn a_request_whose_call_never_comes_is_raised_in_the_turn_that_runs() {
+    let scratch = Scratch::new("control-unheld");
+    let daemon = Arc::new(HeldLater::default());
+    let (control, spawn, sink) = read_in(&scratch, Arc::clone(&daemon) as Arc<dyn Observing>);
+    let waits = Unheard {
+        session: id(NEW),
+        call: "toolu_1".into(),
+    };
+    assert_eq!(control.raise(&waits, last()), None, "no request waits");
+    let input = json!({ "command": "ls" });
+    spawn.write(&can_use("req-1", "Bash", "toolu_1", &input));
+    assert_eq!(
+        control.raise(&waits, last()),
+        Some(Raised::Named),
+        "look at raise in crates/hive-claude/src/launch/control.rs"
+    );
+    {
+        let kept = sink.kept.lock().unwrap();
+        let event = &kept.last().unwrap().events[0];
+        assert_eq!(event.turn, Some(last()));
+        assert_eq!(
+            event.id,
+            EventId::derived(&EventKey {
+                session: event.session.unwrap(),
+                kind: KindName::of::<permission::Requested>(),
+                harness_id: id("toolu_1"),
+            }),
+            "keyed by the call, as the hooks key it"
+        );
+        assert!(event.agent.is_some() && event.run.is_some(), "{event:?}");
+    }
+    assert_eq!(told_of(&sink), (1, vec![input.to_string()]));
+    daemon.holds.store(true, Ordering::SeqCst);
+    assert_eq!(control.raise(&waits, last()), None, "it is raised twice");
+    assert_eq!(control.look_again(&|_| true), []);
+    assert_eq!(told_of(&sink).0, 1);
+}
+
+/// A request that waits for an answer is told, whatever of its line does not read: an input nested too
+/// deep or with a number past every bound, a tool that is empty, and an id or a tool that is too long. One whose call
+/// or tool does not read names no call, so that no yes reaches what nobody could be shown.
+#[test]
+fn a_request_whose_line_does_not_read_whole_is_raised_too() {
+    let long = "x".repeat(300);
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    for (tool, call, input, raised) in [
+        (
+            "Bash",
+            "toolu_1",
+            format!("{{\"in\":{deep}}}"),
+            Raised::Named,
+        ),
+        (
+            "Bash",
+            "toolu_1",
+            "{\"count\":1e400}".to_owned(),
+            Raised::Named,
+        ),
+        (&long, "toolu_1", "{}".to_owned(), Raised::Unread),
+        ("", "toolu_1", "{}".to_owned(), Raised::Unread),
+        ("Bash", &long, "{}".to_owned(), Raised::Unread),
+    ] {
+        let scratch = Scratch::new("control-unread");
+        let daemon = Arc::new(HeldLater::default());
+        daemon.holds.store(true, Ordering::SeqCst);
+        let (control, spawn, sink) = read_in(&scratch, Arc::clone(&daemon) as Arc<dyn Observing>);
+        let line = can_use("req-1", tool, call, &json!("the input")).to_string();
+        let lines = spawn.latest();
+        lines.line(0, line.replace("\"the input\"", &input).as_bytes());
+        assert_eq!(told_of(&sink).0, 0, "{tool} {call} {input}");
+        assert_eq!(daemon.unheard.load(Ordering::SeqCst), 1);
+        let unheard = control.look_again(&|_| true);
+        assert_eq!(unheard.len(), 1, "{tool} {call} {input}");
+        assert_eq!(control.raise(&unheard[0], last()), Some(raised));
+        assert_eq!(told_of(&sink), (1, vec![input.clone()]));
+        let kept = sink.kept.lock().unwrap();
+        let event = &kept.last().unwrap().events[0];
+        let Data::PermissionRequested(asked) = &event.data else {
+            panic!("another event: {event:?}");
+        };
+        let named = asked.harness_id.is_some();
+        assert_eq!(named, raised == Raised::Named, "{event:?}");
+    }
+}
+
+/// A request that lacks what an answer needs waits all the same, and is raised as one that does not read,
+/// with all that its line says. Two that name no call wait beside each other, each until it is taken back.
+#[test]
+fn requests_that_name_no_call_wait_beside_each_other() {
+    let scratch = Scratch::new("control-no-call");
+    let daemon = Arc::new(HeldLater::default());
+    let (control, spawn, sink) = read_in(&scratch, Arc::clone(&daemon) as Arc<dyn Observing>);
+    let bare = |request: &str| {
+        let mut asks = can_use(request, "Bash", "", &json!({}));
+        let keys = asks["request"].as_object_mut().unwrap();
+        keys.remove("tool_use_id").unwrap();
+        asks
+    };
+    let asked = ["req-1", "req-2", "req-3"].map(bare);
+    for line in &asked {
+        spawn.write(line);
+    }
+    spawn.write(&json!({ "type": "control_cancel_request", "request_id": "req-2" }));
+    let gone = daemon.unasked.lock().unwrap().clone();
+    assert_eq!(
+        gone.iter().map(|(_, names)| *names).collect::<Vec<_>>(),
+        [false]
+    );
+    let unheard = control.look_again(&|_| true);
+    assert_eq!(
+        unheard.len(),
+        2,
+        "look at wait in crates/hive-claude/src/launch/control.rs"
+    );
+    for request in &unheard {
+        assert_eq!(control.raise(request, last()), Some(Raised::Unread));
+    }
+    let (told, words) = told_of(&sink);
+    let words: Vec<Value> = words
+        .iter()
+        .map(|words| serde_json::from_str(words).unwrap())
+        .collect();
+    assert_eq!(
+        (told, words),
+        (
+            2,
+            vec![asked[0]["request"].clone(), asked[2]["request"].clone()]
+        )
+    );
+}
+
+/// The context hears of a request of which nobody was told where the session is stopped, and where the
+/// context has none looked at again, as for a stream whose session nobody can answer any more.
+#[test]
+fn a_request_that_a_stop_or_its_context_leaves_is_heard_of() {
+    for leaves in [true, false] {
+        let scratch = Scratch::new("control-left");
+        let daemon = Arc::new(HeldLater::default());
+        daemon.leaves.store(leaves, Ordering::SeqCst);
+        let spawn = Recorder::reporting(Some(VERSION));
+        let control = control_seeing(
+            &scratch,
+            Arc::clone(&spawn) as Arc<dyn Spawn>,
+            program(),
+            &[Capability::AnswerPermission],
+            Arc::clone(&daemon) as Arc<dyn Observing>,
+        );
+        let tested = token(VERSION);
+        let launched = control.launch(launch_in(&scratch), &tested, Arc::new(Nowhere));
+        spawn.write(&can_use("req-1", "Bash", "toolu_1", &json!({})));
+        assert_eq!(daemon.unasked.lock().unwrap().len(), usize::from(leaves));
+        control.stop(&launched.unwrap().reach, &tested).unwrap();
+        assert_eq!(
+            daemon.unasked.lock().unwrap().len(),
+            1,
+            "it leaves it: {leaves}"
+        );
+    }
 }
 
 /// The id of another session, which a second launch on the same control names.

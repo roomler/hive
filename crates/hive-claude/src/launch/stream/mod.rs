@@ -160,6 +160,20 @@ struct Request {
     agent_id: Option<String>,
 }
 
+/// The keys of a request that waits for an answer, each read on its own, so that one of another form hides
+/// no other.
+#[derive(Deserialize)]
+struct Asks<'a> {
+    #[serde(borrow)]
+    subtype: Option<&'a RawValue>,
+    #[serde(borrow)]
+    tool_name: Option<&'a RawValue>,
+    #[serde(borrow)]
+    tool_use_id: Option<&'a RawValue>,
+    #[serde(borrow)]
+    agent_id: Option<&'a RawValue>,
+}
+
 /// The input of the call that a `can_use_tool` asks about, as the line holds it.
 #[derive(Deserialize)]
 struct Asking {
@@ -178,13 +192,26 @@ struct AskedInput {
 pub struct Waiting {
     /// The id of the request, under which the answer goes.
     pub request: String,
-    /// The tool of the call.
+    /// The tool of the call, and no words where the line names none.
     pub tool: String,
-    /// The input of the call, byte for byte as the session asked for it, an object.
+    /// The input of the call, byte for byte as the session asked for it, an object. Of a request that is not
+    /// whole, all that the line says of it.
     pub input: Box<RawValue>,
+    /// Whether the line has all that an answer needs: the id of the request, the tool, the id of the call
+    /// and its input. No answer goes to a request that is not whole.
+    pub whole: bool,
     /// Whether the request names a worker of the session. One that names none counts as the main
     /// thread's.
     pub worker: bool,
+}
+
+impl Waiting {
+    /// Whether the request is whole and names its call, which is `call`, and its tool: both ids read.
+    pub fn names(&self, call: &str) -> bool {
+        self.whole
+            && ExternalId::from_reported(call).is_ok()
+            && ExternalId::from_reported(&self.tool).is_ok()
+    }
 }
 
 impl PartialEq for Waiting {
@@ -193,6 +220,7 @@ impl PartialEq for Waiting {
         self.request == other.request
             && self.tool == other.tool
             && self.input.get() == other.input.get()
+            && self.whole == other.whole
             && self.worker == other.worker
     }
 }
@@ -200,7 +228,8 @@ impl PartialEq for Waiting {
 /// What one line of the stream says of the requests that wait for Hive's answer.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Waits {
-    /// The harness asks for the permission of the call under this `tool_use_id`.
+    /// The harness asks for the permission of the call under this `tool_use_id`, which is empty where the
+    /// line names none.
     Asked(String, Waiting),
     /// These calls ran or were refused, so no request of theirs waits any longer: a `user` line
     /// with their `tool_result`, or a `system` `permission_denied` of one.
@@ -227,25 +256,37 @@ fn whole(line: &[u8]) -> Cow<'_, [u8]> {
 /// What a line of the stream says of the requests that wait, or `None` where it says nothing of
 /// them. Half of a character anywhere in the line hides nothing of it, and stays in the input that
 /// a yes sends back. A `can_use_tool` without its `request_id`, its tool, the id of its call or its input
-/// waits for no answer that Hive could give: a yes sends the input as the session asked for it,
-/// and an input made up in its place would not be that.
+/// waits as every other does, and for no answer that Hive could give ([`Waiting::whole`]): a yes sends the
+/// input as the session asked for it, and an input made up in its place would not be that.
 pub fn waits(line: &[u8]) -> Option<Waits> {
     let whole = whole(line);
     let told: Told<'_> = serde_json::from_slice(&whole).ok()?;
     match told.kind.as_str() {
         "control_request" => {
-            let request: Request = read(told.request?)?;
-            if request.subtype != "can_use_tool" {
+            let text = |value: Option<&RawValue>| value.and_then(read::<String>);
+            let asked = told.request?;
+            let request: Asks<'_> = read(asked)?;
+            if text(request.subtype)? != "can_use_tool" {
                 return None;
             }
+            let (tool, call) = (text(request.tool_name), text(request.tool_use_id));
+            // Of the line as it came, and not of the one made whole.
+            let input = serde_json::from_slice::<Asking>(line);
+            let input = input.ok().and_then(|asking| asking.request.input);
+            let agent = request.agent_id.filter(|agent| agent.get() != "null");
+            let whole = text(told.request_id).is_some()
+                && tool.is_some()
+                && call.as_ref().is_some_and(|call| !call.is_empty())
+                && input.is_some()
+                && agent.is_none_or(|agent| read::<String>(agent).is_some());
             let waiting = Waiting {
-                request: read(told.request_id?)?,
-                tool: request.tool_name?,
-                // Of the line as it came, and not of the one made whole.
-                input: serde_json::from_slice::<Asking>(line).ok()?.request.input?,
-                worker: request.agent_id.is_some(),
+                request: told.request_id.map(id_text).unwrap_or_default(),
+                tool: tool.unwrap_or_default(),
+                input: input.filter(|_| whole).unwrap_or_else(|| asked.to_owned()),
+                whole,
+                worker: agent.is_some(),
             };
-            Some(Waits::Asked(request.tool_use_id?, waiting))
+            Some(Waits::Asked(call.unwrap_or_default(), waiting))
         }
         "user" => {
             let blocks: Vec<&RawValue> = read(read::<Message<'_>>(told.message?)?.content)?;
@@ -260,10 +301,15 @@ pub fn waits(line: &[u8]) -> Option<Waits> {
         "system" if read::<String>(told.subtype?)? == "permission_denied" => {
             Some(Waits::Closed(vec![read(told.tool_use_id?)?]))
         }
-        "control_cancel_request" => Some(Waits::Cancelled(read(told.request_id?)?)),
+        "control_cancel_request" => Some(Waits::Cancelled(id_text(told.request_id?))),
         "result" => Some(Waits::Ended),
         _ => None,
     }
+}
+
+/// The id of a request as text: its own words, or those of the line where it is no text.
+fn id_text(id: &RawValue) -> String {
+    read(id).unwrap_or_else(|| id.get().to_owned())
 }
 
 /// The value as a `T`, or `None` where it has another form.
@@ -437,6 +483,66 @@ pub fn observe(
     observed.with_seen(vec![seen])
 }
 
+/// The tool of a request whose own words do not name it ([`observe_unheld`]).
+const UNREAD: &str = "unread";
+
+/// The request `waiting` of the call `call`, which the line of `input` opened and whose call Hive does not
+/// hold, in the turn `turn`: what [`observe`] makes of the line where Hive holds the call, with the agent
+/// that the line names. One of a worker, which can outlive the turn that started it, counts to that
+/// turn as well. Whether the request names its call is told beside it: where the id of the call or its tool
+/// does not read, it is told as a request of a tool that is not known and of no call, so that no yes goes
+/// to a call that nobody could be shown.
+pub fn observe_unheld(
+    declaration: &Declaration,
+    input: Input<'_>,
+    session: &ExternalId,
+    (call, waiting): (&str, &Waiting),
+    turn: TurnId,
+    cx: &Cx<'_>,
+) -> (Observed, bool) {
+    let tree = cx.known.session(session).unwrap_or_else(|| {
+        Tree::by_hand(
+            &declaration.harness,
+            declaration.session_ids,
+            cx.node,
+            session,
+        )
+    });
+    let agent = worker(input.bytes)
+        .and_then(|worker| ExternalId::from_reported(&worker).ok())
+        .map_or(tree.agent, |worker| AgentId::worker(tree.session, &worker));
+    let mut observed = Observed::default();
+    token(declaration, input.stated.cloned(), &mut observed);
+    let place = Place {
+        declaration,
+        tree,
+        session,
+        cx,
+    };
+    let words = waiting.input.get().to_owned();
+    let named = (
+        ExternalId::from_reported(call),
+        ExternalId::from_reported(&waiting.tool),
+    );
+    let names = if let (Ok(id), Ok(tool), true) = (named.0, named.1, waiting.whole) {
+        let open = OpenCall::new(Some(id), tool, agent, turn);
+        place.request(&waiting.tool, &open, Some(words), &mut observed);
+        true
+    } else {
+        place.unread(agent, turn, words, &mut observed);
+        false
+    };
+    let seen = Seen::new(place.tree.session, session.clone(), None);
+    (observed.with_seen(vec![seen]), names)
+}
+
+/// The worker that the request of a line names.
+fn worker(line: &[u8]) -> Option<String> {
+    let whole = whole(line);
+    let told: Told<'_> = serde_json::from_slice(&whole).ok()?;
+    read::<Request>(told.request?)?.agent_id
+}
+
 /// The skip of a line that the reader takes nothing of: its type, with the subtype of a line of the
 /// system or of a request, as `system/compact_boundary`. An answer to a request of Hive that refuses
 /// it, as an interrupt, is `control_response/error`.
@@ -544,22 +650,50 @@ impl Place<'_> {
         words: Option<String>,
         observed: &mut Observed,
     ) {
-        let Some((name, open)) = self.open(tool_name, id, observed) else {
-            return;
-        };
+        if let Some((name, open)) = self.open(tool_name, id, observed) {
+            self.request(&name, &open, words, observed);
+        }
+    }
+
+    /// The request of the permission of the call `open` of the tool that the harness names `name`, with
+    /// the `words` of the call.
+    fn request(&self, name: &str, open: &OpenCall, words: Option<String>, observed: &mut Observed) {
         let Some(harness_id) = open.harness_id.as_ref() else {
             return;
         };
         let requested = permission::Requested {
             harness_id: Some(harness_id.clone()),
-            class: class::class_of(&name, None),
+            class: class::class_of(name, None),
             tool: open.tool.clone(),
         };
         let id = self.keyed::<permission::Requested>(harness_id);
-        if write(observed, self.of_call(&open, id, requested.into())) {
+        if write(observed, self.of_call(open, id, requested.into())) {
             observed
                 .asked
                 .extend(words.map(|words| Asked::new(id, words)));
+        }
+    }
+
+    /// A request whose call or tool does not read, of the agent `agent` in the turn `turn`. It names no call,
+    /// so its id is made, and a stream that is read again tells it again.
+    fn unread(&self, agent: AgentId, turn: TurnId, words: String, observed: &mut Observed) {
+        let Ok(drawn) = draw(self.cx.clock, self.cx.entropy) else {
+            observed.skipped.push(Skipped::NoId {
+                what: "a request of a permission",
+            });
+            return;
+        };
+        let id = drawn.id(EventId::new);
+        let requested = permission::Requested {
+            harness_id: None,
+            class: None,
+            tool: ExternalId::from_reported(UNREAD).expect("a plain word"),
+        };
+        if write(
+            observed,
+            self.fields(id, requested.into(), agent, Some(turn)),
+        ) {
+            observed.asked.push(Asked::new(id, words));
         }
     }
 

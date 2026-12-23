@@ -109,8 +109,13 @@
 //! that tells of it waits in the spool. The person is told of the request once the daemon holds the
 //! call: a thread of the part looks at each such request again for as long as it waits, after pauses
 //! that grow from `LOOKS_FIRST` to [`AGAIN_FIRST`] by the daemon's clock, and holds back no other
-//! line of any session. Of one that waits longer than `UNHEARD_MOST` the daemon's log says that
-//! nobody was asked, once, and it is looked at on.
+//! line of any session. Where the call does not come within `UNHEARD_MOST`, as where its hook failed,
+//! the part raises the request without it, in the last turn of the session's own agent that
+//! the log names, whether or not the log holds an end of it: a request that waits is over with no end that
+//! came before it. Where the log names none, as where no hook reached Hive, the request has a turn of its
+//! own. Where the part can raise none, the daemon's log says once that nobody was asked, and the part tries
+//! on. The log says the same of a request that closed before anybody was told of it, for which nothing
+//! waits any more.
 //!
 //! An answer is not kept for the next start of the part, unlike a prompt: who handed it is told
 //! that it was not given, holds its event, and may hand it again.
@@ -150,6 +155,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::io;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SendError, Sender, TryRecvError};
@@ -163,18 +169,19 @@ use hive_adapter::{
     Launch, Observed, Reach, Sink, Standing, Steer, Tested, Tree,
 };
 use hive_claude::launch::control::{
-    AsksAQuestion, Came, ClaudeControl, Definitions, Judged, Logins, Observing, Seams,
+    AsksAQuestion, Came, ClaudeControl, Definitions, Judged, Logins, Observing, Raised, Seams,
     ShownAnother, Unheard, account, id_of,
 };
 use hive_claude::launch::rules::Hook;
 use hive_claude::launch::spawn::{Held, Spawn, Untold, WrittenBefore};
 use hive_core::clock::{Clock, Entropy};
 use hive_core::event::session::Ended;
-use hive_core::event::{Data, Event, EventFields, EventId, Source};
+use hive_core::event::{Data, Event, EventFields, EventId, ReadEvent, Source};
 use hive_core::id::{AgentId, ExternalId, NodeId, RunId, SessionId, TurnId};
 use hive_core::placement::AccountRef;
 use hive_core::spine::EndCause;
 use hive_core::time::Timestamp;
+use hive_store::contract::{Entry, Scope};
 
 use super::commands::{Commands, LaunchSeams, Recorded};
 #[cfg(target_os = "linux")]
@@ -293,8 +300,12 @@ const LOOKS_MOST: u32 = 5;
 /// after it is twice as long.
 const LOOKS_FIRST: u64 = 50;
 
+/// How many events of a session one read of the log takes, where the part looks for the last turn or for the
+/// requests of a permission.
+const EVENTS_PAGE: NonZeroUsize = NonZeroUsize::new(1_000).expect("not zero");
+
 /// How long, in milliseconds by the daemon's clock, a request for a permission waits for the daemon to
-/// hold its call before the daemon's log says that nobody was asked: half a minute, in which a start
+/// hold its call before it is raised without it: half a minute, in which a start
 /// of the daemon takes what waited in the spool.
 const UNHEARD_MOST: u64 = 30_000;
 
@@ -448,6 +459,21 @@ pub(super) struct Shared {
     /// The threads of the part that read a stream themselves now ([`reattached`]), each with why
     /// its reading gives nothing more, where a look did not read.
     readings: Mutex<HashMap<ThreadId, Option<String>>>,
+    /// The requests that closed before the control told anybody of them, by their sessions, each with
+    /// whether it named its call, until the listener looked into the log for them ([`Listener`]).
+    unasked: Mutex<BTreeMap<SessionId, Vec<(String, bool)>>>,
+}
+
+impl Shared {
+    /// The id of Hive of the session that the harness names `harness_id` on `node`.
+    fn session_of(&self, harness_id: &ExternalId, node: NodeId) -> SessionId {
+        let declaration = &self.given.declaration;
+        let scope = match declaration.session_ids {
+            IdScope::Node => Some(node),
+            IdScope::Everywhere => None,
+        };
+        SessionId::derived(&declaration.harness, scope, harness_id)
+    }
 }
 
 /// What came of the looks at what is kept of the limits of a session, where it does not read.
@@ -773,6 +799,7 @@ impl Launched {
                 given,
                 running: Mutex::new(None),
                 short: Mutex::default(),
+                unasked: Mutex::default(),
                 limits: Mutex::default(),
                 places: Mutex::default(),
                 unread: Mutex::default(),
@@ -1144,6 +1171,35 @@ impl Answering {
 }
 
 impl Observing for Answering {
+    fn unasked(&self, request: &Unheard, names: bool) {
+        let mut node = None;
+        self.shared
+            .given
+            .observing
+            .with(&mut |cx| node = Some(cx.node));
+        // No daemon observes any more, so none says anything.
+        let Some(node) = node else {
+            return;
+        };
+        let session = self.shared.session_of(&request.session, node);
+        self.shared
+            .unasked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(session)
+            .or_default()
+            .push((request.call.clone(), names));
+        let running = self
+            .shared
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Where no thread hears it the part shuts, and its next start reads the stream again.
+        if let Some(running) = running.as_ref() {
+            let _ = running.unheard.send(());
+        }
+    }
+
     fn unheard(&self) -> bool {
         // A thread of the part reads only the stream of a session with no keeper, which nobody can
         // answer any more.
@@ -1248,12 +1304,7 @@ struct Answered<'a> {
 
 impl Known for Answered<'_> {
     fn session(&self, harness_id: &ExternalId) -> Option<Tree> {
-        let declaration = &self.shared.given.declaration;
-        let scope = match declaration.session_ids {
-            IdScope::Node => Some(self.node),
-            IdScope::Everywhere => None,
-        };
-        let session = SessionId::derived(&declaration.harness, scope, harness_id);
+        let session = self.shared.session_of(harness_id, self.node);
         holding(self.shared, session)
             .map(|holding| Tree::new(holding.kept.run, holding.kept.agent, session))
             .or_else(|| self.known.session(harness_id))
@@ -1384,8 +1435,10 @@ impl Part for Launched {
         let listener = Listener {
             shared: Arc::clone(&self.shared),
             control: Arc::clone(&control),
+            reader: with.log.reader()?,
             clock: Arc::clone(with.clock),
             diagnostics: with.diagnostics.clone(),
+            spawn: Arc::clone(&worker.spawn),
             open: Arc::clone(&open),
         };
         let attacher = Attacher {
@@ -3187,14 +3240,69 @@ fn met_by(error: &ControlError) -> Option<&io::Error> {
     error.downcast_ref::<io::Error>()
 }
 
+/// Hands each event of `session` that reads to `each`, in the order of the log.
+fn each_event(
+    reader: &dyn hive_store::contract::Reader,
+    session: SessionId,
+    each: &mut dyn FnMut(&Event),
+) -> Result<(), hive_store::contract::ReadError> {
+    let scope = Scope::Session(session);
+    let mut after = None;
+    loop {
+        let page = reader.read(&scope, after.as_ref(), EVENTS_PAGE)?;
+        for stored in page.entries.iter().filter_map(Entry::event) {
+            if let ReadEvent::Read(event) = &stored.event {
+                each(event);
+            }
+        }
+        if !page.more || page.until.is_none() || page.until == after {
+            return Ok(());
+        }
+        after = page.until;
+    }
+}
+
+/// The turn of the last event of `agent` in `session`, in the order of the log and not of the times, since a
+/// clock can be set back. An end of a turn, which can come late from the spool, names it only where nothing
+/// else does. `None` where the log names no turn of the agent, as where no hook reached Hive.
+fn last_turn(
+    reader: &dyn hive_store::contract::Reader,
+    session: SessionId,
+    agent: AgentId,
+) -> Result<Option<TurnId>, hive_store::contract::ReadError> {
+    let (mut last, mut ended) = (None, None);
+    each_event(reader, session, &mut |event| {
+        if event.agent == Some(agent) {
+            let named = match event.data {
+                Data::TurnEnded(_) => &mut ended,
+                _ => &mut last,
+            };
+            *named = event.turn.or(*named);
+        }
+    })?;
+    Ok(last.or(ended))
+}
+
+/// What names the turn of a request in a session of which the log names no turn.
+const UNTOLD_TURN: &str = "hive-untold";
+
 /// The thread of the part that looks again at the requests of which nobody is told, since the daemon
 /// did not hold their calls when their lines were read ([`ClaudeControl::look_again`]).
 struct Listener {
     shared: Arc<Shared>,
     control: Arc<ClaudeControl>,
+    reader: Box<dyn hive_store::contract::Reader>,
     clock: Arc<dyn Clock>,
     diagnostics: Diagnostics,
+    /// The spawn that gives the streams, which knows of each whether it came to its end.
+    spawn: Arc<KeeperSpawn>,
     open: Arc<AtomicBool>,
+}
+
+/// The id of a call as the daemon's log names it: of one line, and no longer than an id that reads.
+fn shown(call: &str) -> String {
+    let short = call.chars().take(ExternalId::MAX_LEN);
+    short.flat_map(char::escape_debug).collect()
 }
 
 impl Listener {
@@ -3212,13 +3320,21 @@ impl Listener {
                 }
                 let unheard = self
                     .control
-                    .look_again(&|session| named(&self.shared, &session.reported()).is_some());
+                    .look_again(&|session| self.runs(&session.reported()));
+                self.say_unasked();
                 let before = std::mem::take(&mut waited);
                 for request in unheard {
                     let last = before.get(&request).copied().unwrap_or_default();
                     let now = last.saturating_add(pause);
-                    if last < UNHEARD_MOST && now >= UNHEARD_MOST {
-                        self.say(&request);
+                    // Asked of the log once in each such time, since it reads the whole session.
+                    if last / UNHEARD_MOST < now / UNHEARD_MOST {
+                        let raised = self.raise(&request);
+                        if raised.is_some() || last < UNHEARD_MOST {
+                            self.say(&request, raised);
+                        }
+                        if raised.is_some() {
+                            continue;
+                        }
                     }
                     waited.insert(request, now);
                 }
@@ -3235,13 +3351,95 @@ impl Listener {
         }
     }
 
-    /// Says that nobody was asked for `request`.
-    fn say(&self, request: &Unheard) {
-        if let Some((holding, ..)) = named(&self.shared, &request.session.reported()) {
+    /// Whether the part holds the session that the harness names `session` and its process may still wait
+    /// for an answer: nobody is asked on behalf of one whose stream was given to its end.
+    fn runs(&self, session: &str) -> bool {
+        named(&self.shared, session).is_some_and(|(holding, ..)| {
+            let held = serde_json::from_str::<Held>(&holding.kept.reach);
+            !holding.stopped
+                && held.is_ok_and(|held| self.spawn.given(&held.process) != Some(Gave::Whole))
+        })
+    }
+
+    /// Raises `request` without its call, in the last turn of its session, or in one of its own
+    /// ([`UNTOLD_TURN`]) where the log names none or does not read. `None` where the control does not raise
+    /// it.
+    fn raise(&self, request: &Unheard) -> Option<Raised> {
+        let (holding, ..) = named(&self.shared, &request.session.reported())?;
+        let session = holding.kept.session;
+        let last = last_turn(&*self.reader, session, holding.kept.agent).unwrap_or_else(|error| {
             self.diagnostics.say(format!(
-                "launched: the session {} waits for the permission of its call {}, and nobody was asked: the daemon does not hold that call; the request is looked at again until it does",
-                holding.kept.session, request.call
+                "launched: the turn of the session {session} is not known, since the log does not read: {error}"
             ));
+            None
+        });
+        let turn = last.unwrap_or_else(|| {
+            let untold = ExternalId::from_reported(UNTOLD_TURN).expect("a plain word");
+            TurnId::derived(session, &untold)
+        });
+        self.control.raise(request, turn)
+    }
+
+    /// Says of each request that closed before the control told anybody of it that nobody was asked, where
+    /// the log of its session holds no request of it: a stream that is read again from its start closes
+    /// each of its requests again. One that did not name its call is known in the log by nothing, so where
+    /// the session has any such request there, nothing is said.
+    fn say_unasked(&self) {
+        let unasked = std::mem::take(
+            &mut *self
+                .shared
+                .unasked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for (session, requests) in unasked {
+            let (mut asked, mut unnamed) = (BTreeSet::new(), false);
+            let read = each_event(&*self.reader, session, &mut |event| {
+                if let Data::PermissionRequested(requested) = &event.data {
+                    match &requested.harness_id {
+                        Some(call) => {
+                            asked.insert(call.reported().into_owned());
+                        }
+                        None => unnamed |= event.source == Source::LaunchStream,
+                    }
+                }
+            });
+            if let Err(error) = read {
+                self.diagnostics.say(format!(
+                    "launched: the session {session} closed requests of a permission, and whether anybody was asked is not known, since the log does not read: {error}"
+                ));
+                continue;
+            }
+            for (call, names) in requests {
+                let known = names && asked.contains(&call) || !names && unnamed;
+                if known {
+                    continue;
+                }
+                self.diagnostics.say(format!(
+                    "launched: the session {session} waited for the permission of its call {} and waits no longer; the daemon did not hold the call by then, so nobody was asked",
+                    shown(&call)
+                ));
+            }
+        }
+    }
+
+    /// Says that `request` waited for its call in vain, and as what it is `raised` without it.
+    fn say(&self, request: &Unheard, raised: Option<Raised>) {
+        if let Some((holding, ..)) = named(&self.shared, &request.session.reported()) {
+            let session = holding.kept.session;
+            let call = shown(&request.call);
+            self.diagnostics.say(match raised {
+                Some(Raised::Named) => format!(
+                    "launched: the session {session} waits for the permission of its call {call}, which the daemon does not hold; the person is asked by what the stream of the session says"
+                ),
+                Some(Raised::Unread) => format!(
+                    "launched: the session {session} waits for the permission of a call whose id or tool does not read; the person is told, and no answer of theirs reaches it from here"
+                ),
+                None => format!(
+                    "launched: the session {session} waits for the permission of its call {}, which the daemon does not hold; nobody was asked, and the request is looked at again until the daemon holds the call",
+                    shown(&call)
+                ),
+            });
         }
     }
 }
