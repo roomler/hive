@@ -1,0 +1,543 @@
+//! What the texts of one job of the hub pass on their way into the log, and what the job reads of
+//! an input: the values that the sanitizer of the home knows (B30, `crate::sanitizer`).
+//!
+//! **Every event passes one door.** The ingest gives each event to [`JobDoor`]
+//! (`hive_store::ingest::door::Door`), and a job that appends without the ingest, that of a timer, of
+//! a shadow decision, of a command and of a part, holds no writer but [`Appends`], which gives each
+//! text to the same door. A job looks at the vault once, at its first text.
+//!
+//! **The events are checked by the values of the job, and not by those of the reading of its input.** A
+//! job waits behind others, and a value may come into the vault meanwhile. So the door asks again what is
+//! known, which never waits. What stays of the reading is what it gave away: a name that the adapter cut
+//! in such a value holds a part of it, which nothing finds any more, and so does a line that the daemon
+//! says of that input. Where the sanitizer was closed at the reading, `secret.passed` says so, also where
+//! it is open at the job.
+//!
+//! **An input is masked before its adapter reads it** ([`JobDoor::input`]), since an adapter cuts a
+//! long name, and no matcher finds a value in half of it. That of a hook, and what a part hands of a
+//! transcript, is masked before the hub is asked ([`AsRead`]), with no lock held and off the writer of
+//! the store, which takes one input after the other, so that a large one holds up no other. The events
+//! of an input, what the hub keeps of it and what it says of one that it cannot read come from the
+//! masked input. What decides reads the input as it came: an answer to other words is an answer to
+//! another call. So where a value was masked, the adapter reads the input twice, and
+//! [`JobDoor::as_it_came`] puts together what each reading is for:
+//!
+//! | From the masked input | From the input as it came |
+//! |---|---|
+//! | the events and every id | what the rules are asked about |
+//! | the readings dropped and the warnings | the words of a request for a permission, which pass the gate of the bodies |
+//! | the sessions, each with its folder as the log holds it | the folder that the file system is asked about |
+//!
+//! So a run whose folder holds a value is filed under the project that its real folder declares,
+//! while the log holds the folder with the handle in it.
+//!
+//! **What was withheld is no identity.** A string that cannot be searched to its end gives way to
+//! words that are alike for each such string, so two folders known by them would be one, and in a log
+//! that only grows they would stay one. The same holds for a string in which a pattern masked a part.
+//! The adapter reads an empty string in its place ([`sanitizer::Input::emptied`]), which is no id, no folder and no
+//! name, so what hangs on it is skipped and not taken for something else, and the daemon says what was
+//! left out, in the same words. The rules are asked about the input as it came all the same.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+use hive_adapter::Observed;
+use hive_core::clock::{Clock, Entropy, draw};
+use hive_core::event::secret::{OpenDoor, Unchecked};
+use hive_core::event::{Data, Event, EventFields, EventId, Source};
+use hive_core::id::{NodeId, ProjectId, RunId};
+use hive_core::name::RunName;
+use hive_core::place::{Folder, System};
+use hive_rules::sanitizer::{self, Masked, MaskedEvent, Stay};
+use hive_store::contract::{Appended, Claim, StoreError, Writer};
+use hive_store::ingest::door::{Door, Passed};
+use hive_store::ingest::places::{Disk, Resolution, Resolve};
+
+use super::diagnostics::Diagnostics;
+use crate::sanitizer::{HomeSanitizer, Known, Values};
+
+#[cfg(test)]
+pub(crate) mod tests;
+
+/// The door of one job of the hub. It has no default, so whoever makes one names its sanitizer.
+#[derive(Clone)]
+pub(crate) struct JobDoor {
+    /// The sanitizer of the home, or `None` for a hub without one: every text then passes.
+    sanitizer: Option<HomeSanitizer>,
+    /// What it knew as the input of the job was read.
+    known: OnceLock<Option<Known>>,
+    /// What it knows at the first text of the job.
+    now: OnceLock<Option<Known>>,
+    /// The folders that hold a value, as the log holds each, with the folder as it came.
+    folders: BTreeMap<Folder, Folder>,
+    /// The file system of the node, which is asked about the folders as they came.
+    places: Arc<dyn Resolve>,
+    /// The folder of the file out of which the input comes: a folder that the input names is asked for
+    /// beside it alone. `None` for what a session says that runs on this node.
+    file: Option<Folder>,
+    /// How the door says what stays in an event and what passed unchecked.
+    said: Option<Says>,
+    /// Set once the door gave the event of what passes unchecked, which a job brings once.
+    unchecked: OnceLock<()>,
+}
+
+/// How a door says what it could not do: to the person in the log of the daemon, and in the log of the
+/// events.
+#[derive(Clone)]
+pub(crate) struct Says {
+    person: Diagnostics,
+    node: NodeId,
+    clock: Arc<dyn Clock>,
+    entropy: Arc<dyn Entropy>,
+    /// The time for which the sanitizer is closed. The doors of all jobs share it.
+    unchecked: Arc<Mutex<Unasked>>,
+}
+
+/// A time in which texts pass that the values of now were not asked for.
+#[derive(Default)]
+struct Unasked {
+    /// The event that says so, once a text passed.
+    event: Option<Event>,
+    /// Whether a door found the sanitizer open since. An input that was read before can still come after
+    /// that, and belongs to this time, so the event stays until a door finds the sanitizer closed again.
+    over: bool,
+}
+
+impl Says {
+    pub(crate) fn new(
+        person: &Diagnostics,
+        node: NodeId,
+        clock: &Arc<dyn Clock>,
+        entropy: &Arc<dyn Entropy>,
+    ) -> Self {
+        Self {
+            person: person.clone(),
+            node,
+            clock: Arc::clone(clock),
+            entropy: Arc::clone(entropy),
+            unchecked: Arc::default(),
+        }
+    }
+
+    /// Looks at what `sanitizer` knows, for a door: says what is new of it, and keeps whether a time in
+    /// which it is closed ended or another began. Of two doors at once the later look is said last.
+    fn looks(&self, sanitizer: &HomeSanitizer) -> Known {
+        let mut unasked = (self.unchecked.lock()).unwrap_or_else(PoisonError::into_inner);
+        let known = sanitizer.known();
+        if matches!(known, Known::Now(_)) {
+            unasked.over = true;
+        } else if unasked.over {
+            *unasked = Unasked::default();
+        }
+        if let Some(news) = sanitizer.news(&known) {
+            self.person.say(format!("hive daemon: {news}"));
+        }
+        known
+    }
+
+    /// The event `secret.passed` for a job whose texts pass by older values alone: from it on texts pass
+    /// that the values of now were not asked for.
+    ///
+    /// It is the same event for each job until the sanitizer closes again. The store keeps an id once, so
+    /// the log says it once, and one that went with a batch which failed comes with the next job.
+    fn passed(&self) -> Option<Event> {
+        let mut unasked = (self.unchecked.lock()).unwrap_or_else(PoisonError::into_inner);
+        if unasked.event.is_none() {
+            unasked.event = self.made();
+        }
+        unasked.event.clone()
+    }
+
+    /// A new event `secret.passed`, or `None` where no id is drawn.
+    fn made(&self) -> Option<Event> {
+        let id = draw(&*self.clock, &*self.entropy).ok()?.id(EventId::new);
+        let data = Unchecked {
+            door: OpenDoor::Stored {},
+            secret: None,
+            event: None,
+        };
+        Event::new(EventFields {
+            id,
+            at: self.clock.now(),
+            node: self.node,
+            source: Source::Hive,
+            run: None,
+            agent: None,
+            session: None,
+            turn: None,
+            actor: None,
+            data: Data::SecretPassed(data),
+        })
+        .ok()
+    }
+}
+
+/// An input in which something was found, as the adapter reads it.
+#[derive(Clone)]
+pub(crate) struct AsMasked {
+    /// The input with each value masked, and without what was withheld.
+    pub(crate) text: Arc<[u8]>,
+    /// What was withheld, in the words that say why, for the person.
+    pub(crate) withheld: Option<Arc<str>>,
+}
+
+/// The most different words that a line about what was withheld holds.
+const SAID: usize = 4;
+
+impl JobDoor {
+    /// The door of a job, over what `sanitizer` knows when the job asks first.
+    pub(crate) fn of(sanitizer: Option<&HomeSanitizer>) -> Self {
+        Self {
+            sanitizer: sanitizer.cloned(),
+            known: OnceLock::new(),
+            now: OnceLock::new(),
+            folders: BTreeMap::new(),
+            places: Arc::new(Disk),
+            file: None,
+            said: None,
+            unchecked: OnceLock::new(),
+        }
+    }
+
+    /// This door before its first text, which says by `said` what stays in an event, and that the
+    /// sanitizer closed or opened.
+    pub(crate) fn saying(mut self, said: &Says) -> Self {
+        self.said = Some(said.clone());
+        self
+    }
+
+    /// This door, which asks `places` about the folders, and not the file system of this node.
+    pub(crate) fn resolving(mut self, places: &Arc<dyn Resolve>) -> Self {
+        self.places = Arc::clone(places);
+        self
+    }
+
+    /// This door for an input out of a file in the folder `file`, where it is given.
+    pub(crate) fn beside(mut self, file: Option<Folder>) -> Self {
+        self.file = file;
+        self
+    }
+
+    /// Looks at what the sanitizer knows. It never waits for the vault.
+    fn looks(&self) -> Option<Known> {
+        let sanitizer = self.sanitizer.as_ref()?;
+        Some(match &self.said {
+            Some(said) => said.looks(sanitizer),
+            None => sanitizer.known(),
+        })
+    }
+
+    /// The values by which the input of the job is read.
+    fn of_the_reading(&self) -> Option<&Arc<Values>> {
+        values(self.known.get_or_init(|| self.looks()).as_ref()?)
+    }
+
+    /// The values by which the texts of the job are checked.
+    fn of_the_job(&self) -> Option<&Arc<Values>> {
+        values(self.now.get_or_init(|| self.looks()).as_ref()?)
+    }
+
+    /// The input of a harness with each value masked, or `None` where nothing was found in it: the adapter
+    /// then reads it as it came. It is read line by line, as a transcript is written, and as one where
+    /// its lines together are one JSON value. A line that cannot be searched to its end is never read as
+    /// it came, but without what is held of it ([`sanitizer::Input::emptied`]).
+    pub(crate) fn input(&self, input: &[u8]) -> Option<AsMasked> {
+        masked(input, self.of_the_reading()?)
+    }
+
+    /// `input`, what the home keeps for a time of an input as the adapter read it. Where a value came into
+    /// the vault since it was read, it is searched again, on the thread of the job.
+    pub(crate) fn kept(&self, input: &[u8]) -> Vec<u8> {
+        let (before, now) = (self.of_the_reading(), self.of_the_job());
+        let newer = now.filter(|now| before.is_none_or(|before| !Arc::ptr_eq(before, now)));
+        newer
+            .and_then(|now| masked(input, now))
+            .map_or_else(|| input.to_vec(), |masked| masked.text.to_vec())
+    }
+
+    /// Gives `observed`, what the adapter read of a masked input, what is read from the input as it
+    /// came, of which `came` is what the adapter read.
+    ///
+    /// Where nothing was withheld both hold the same things in the same order, since a value is masked
+    /// inside the string that holds it. Where something was, the masked input can ask nothing, and the
+    /// rules are asked about the input as it came all the same. The words of a request then belong to
+    /// one that is read from both, and where the two do not match, no request is given any.
+    ///
+    /// What is decided is recorded where the log knows the call to be: below an id that was withheld it
+    /// knows nothing, so a call whose worker was withheld is one of its run.
+    pub(crate) fn as_it_came(&mut self, observed: &mut Observed, came: Observed) {
+        match (observed.ask.as_mut(), came.ask) {
+            (Some(ask), Some(real)) => ask.subject = real.subject,
+            (None, Some(real)) => {
+                observed.ask = Some(real);
+                observed.tested = came.tested;
+            }
+            (_, None) => {}
+        }
+        if let Some(ask) = &mut observed.ask {
+            ask.agent = ask.run.and(ask.agent);
+            ask.session = ask.agent.and(ask.session);
+            ask.turn = ask.session.and(ask.turn);
+        }
+        if observed.asked.len() != came.asked.len() {
+            observed.asked.clear();
+        }
+        for (asked, came) in observed.asked.iter_mut().zip(came.asked) {
+            asked.words = came.words;
+        }
+        for (came, _) in came.seen.into_iter().filter_map(|seen| seen.folder) {
+            if let Some(folder) = self.in_the_log(&came) {
+                self.folders.insert(folder, came);
+            }
+        }
+    }
+
+    /// The folder as the log holds it, where it holds a value: masked as the string that it is in an
+    /// input.
+    fn in_the_log(&self, folder: &Folder) -> Option<Folder> {
+        let text = serde_json::to_string(folder.as_str()).ok()?;
+        let Masked::Rewritten(masked) = sanitizer::mask(text.as_bytes(), &**self.of_the_reading()?)
+        else {
+            return None;
+        };
+        let text: String = serde_json::from_slice(masked.text()).ok()?;
+        Folder::new(text).ok()
+    }
+
+    /// The folder that the checkouts are asked about for `folder`, a folder as the log holds it: the one that
+    /// came, and for one that a file names the one to which it leads beside that file, or `None` where it
+    /// may not be asked for or leads to none.
+    pub(crate) fn asked(&self, folder: &Folder) -> Option<Folder> {
+        match self.file {
+            Some(_) => self.resolve(folder).resolved,
+            None => Some(self.real(folder).clone()),
+        }
+    }
+
+    /// The folder as it came of a folder as the log holds it.
+    pub(crate) fn real<'a>(&'a self, folder: &'a Folder) -> &'a Folder {
+        self.folders.get(folder).unwrap_or(folder)
+    }
+}
+
+/// `input` with each of `values` masked ([`JobDoor::input`]), or `None` where none stands in it.
+fn masked(input: &[u8], values: &Values) -> Option<AsMasked> {
+    let mut found = false;
+    let mut text = Vec::new();
+    let (mut count, mut words) = (0_usize, BTreeSet::new());
+    let one = is_one_value(input);
+    for line in input.split_inclusive(|&byte| byte == b'\n' && !one) {
+        let Some(masked) = sanitizer::input(line, values) else {
+            text.extend(line);
+            continue;
+        };
+        found = true;
+        text.extend(masked.emptied());
+        for withheld in masked.withheld() {
+            count += 1;
+            words.insert(withheld.words.clone());
+        }
+    }
+    let more = if words.len() > SAID {
+        ", and others"
+    } else {
+        ""
+    };
+    let words: Vec<String> = words.into_iter().take(SAID).collect();
+    let withheld = (count > 0).then(|| {
+        let words = words.join(", ");
+        format!("{count} of its texts are not in the log: {words}{more}").into()
+    });
+    found.then(|| AsMasked {
+        text: text.into(),
+        withheld,
+    })
+}
+
+/// The values of now, or those of before, of which [`Says::passed`] tells.
+fn values(known: &Known) -> Option<&Arc<Values>> {
+    match known {
+        Known::Now(values) => Some(values),
+        Known::Before { values, .. } => values.as_ref(),
+    }
+}
+
+/// Whether `input` is one JSON value on several lines. The second line of a transcript ends the look.
+fn is_one_value(input: &[u8]) -> bool {
+    input.trim_ascii().contains(&b'\n')
+        && serde_json::from_slice::<serde::de::IgnoredAny>(input).is_ok()
+}
+
+impl Door for JobDoor {
+    fn stored(&self, text: String) -> Passed {
+        let masked = match self.of_the_job() {
+            Some(values) => sanitizer::event(&text, &**values),
+            None => MaskedEvent::Clean,
+        };
+        let text = match masked {
+            MaskedEvent::Clean => text,
+            MaskedEvent::Masked(event) => event.text,
+            // The event is written all the same, since a run without it is told wrong.
+            MaskedEvent::Stays(event, stays) => {
+                if let Some(said) = &self.said {
+                    said.person.say(stays_line(&event.text, &stays));
+                }
+                event.text
+            }
+        };
+        let mut looks = [&self.known, &self.now]
+            .into_iter()
+            .filter_map(|known| known.get()?.as_ref());
+        let closed = looks.any(|known| matches!(known, Known::Before { .. }));
+        let passed = match (&self.said, self.unchecked.get()) {
+            (Some(said), None) if closed => said.passed(),
+            _ => None,
+        };
+        if passed.is_some() {
+            let _ = self.unchecked.set(());
+        }
+        Passed {
+            text,
+            also: passed.into_iter().collect(),
+        }
+    }
+}
+
+/// What the person is told of an event that holds a value where nothing can take its place, as in the
+/// handle of a secret that is the value of another: the event, its kind, the fields and the secrets,
+/// each in words that hold no value.
+fn stays_line(event: &str, stays: &[Stay]) -> String {
+    let event: serde_json::Value = serde_json::from_str(event).unwrap_or_default();
+    let word = |field: &str| event[field].as_str().unwrap_or("unknown").to_owned();
+    let says: BTreeSet<&str> = stays.iter().map(|stay| stay.says.as_str()).collect();
+    format!(
+        "hive daemon: the event {} of the kind {} was written with the value of a secret in it, which is to be rotated: {}",
+        word("id"),
+        word("kind"),
+        says.into_iter().collect::<Vec<_>>().join("; ")
+    )
+}
+
+/// What makes a door off the lock of the hub: the sanitizer of the home, and how a door says something.
+#[derive(Clone)]
+pub struct Doors {
+    sanitizer: Option<HomeSanitizer>,
+    said: Says,
+}
+
+impl Doors {
+    pub(crate) fn new(sanitizer: Option<HomeSanitizer>, said: Says) -> Self {
+        Self { sanitizer, said }
+    }
+
+    /// Has the sanitizer make its matcher, so that the job of a text that comes next finds the values
+    /// known. It may wait for the store of the system, so no lock is held.
+    pub(crate) fn ready(&self) {
+        if let Some(sanitizer) = &self.sanitizer {
+            sanitizer.ready();
+        }
+    }
+
+    /// Reads `input`, that of a hook or of a part, once the values are known. A long one takes its time,
+    /// so no lock is held.
+    pub(crate) fn read(&self, input: &[u8]) -> AsRead {
+        self.ready();
+        let door = JobDoor::of(self.sanitizer.as_ref()).saying(&self.said);
+        AsRead::of(door, input)
+    }
+}
+
+/// The input of a hook or of a part as the sanitizer read it before the hub is asked, with the door of
+/// its job.
+#[derive(Clone)]
+pub struct AsRead {
+    through: JobDoor,
+    /// The input as the adapter reads it, where something was found in it.
+    masked: Option<AsMasked>,
+}
+
+impl AsRead {
+    /// Reads `input` for the door of its job, by what the sanitizer knows now.
+    pub(crate) fn of(through: JobDoor, input: &[u8]) -> Self {
+        let masked = through.input(input);
+        Self { through, masked }
+    }
+
+    /// The door of the job, and the masked input where something was found in the input.
+    pub(crate) fn into_parts(self) -> (JobDoor, Option<AsMasked>) {
+        (self.through, self.masked)
+    }
+}
+
+/// The file system of the node, asked about the folders as they came, and about those that a file names
+/// beside that file alone.
+impl Resolve for JobDoor {
+    fn system(&self) -> System {
+        self.places.system()
+    }
+
+    fn resolve(&self, folder: &Folder) -> Resolution {
+        let folder = self.real(folder);
+        match &self.file {
+            Some(file) => self.places.resolve_named(folder, file),
+            None => self.places.resolve(folder),
+        }
+    }
+}
+
+/// The writer of the store as a job that appends without the ingest holds it: each text passes the
+/// door before it is appended.
+pub struct Appends<'a> {
+    writer: &'a mut dyn Writer,
+    door: &'a dyn Door,
+}
+
+impl<'a> Appends<'a> {
+    /// The writer behind `door`.
+    pub(crate) fn new(writer: &'a mut dyn Writer, door: &'a dyn Door) -> Self {
+        Self { writer, door }
+    }
+
+    /// Appends `texts` as [`Writer::append`] appends a batch, and says of each what became of it,
+    /// in their order. What the door writes of itself goes after them, in the same batch.
+    ///
+    /// # Errors
+    ///
+    /// Why the store does not take the batch.
+    pub fn append(&mut self, texts: Vec<String>) -> Result<Vec<Appended>, StoreError> {
+        let asked = texts.len();
+        let mut also = Vec::new();
+        let mut batch: Vec<String> = texts
+            .into_iter()
+            .map(|text| {
+                let passed = self.door.stored(text);
+                also.extend(passed.also);
+                passed.text
+            })
+            .collect();
+        for event in also {
+            batch.push(serde_json::to_string(&event).map_err(StoreError::new)?);
+        }
+        let mut appended = self.writer.append(batch)?;
+        appended.truncate(asked);
+        Ok(appended)
+    }
+
+    /// Claims `name` for `run` as [`Writer::claim`] does.
+    ///
+    /// The name is stored as it is given, since it holds no text of a person or of a harness: the one
+    /// job that claims here, that of a launch, makes it of letters of two ids that the daemon drew. The
+    /// name of a run that an input names is the ingest's to claim.
+    ///
+    /// # Errors
+    ///
+    /// Why the store does not take the claim.
+    pub fn claim(
+        &mut self,
+        project: ProjectId,
+        name: &RunName,
+        run: RunId,
+    ) -> Result<Claim, StoreError> {
+        self.writer.claim(project, name, run)
+    }
+}

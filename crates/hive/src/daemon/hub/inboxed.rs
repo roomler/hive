@@ -1340,17 +1340,16 @@ fn a_request_in_an_input_that_a_part_hands_raises_its_item_in_the_same_job() {
         let (mut hubbed, _) = hubbed(on, Some(Arc::new(Clean)));
         post(&mut hubbed, 0, 1, "SessionStart", r#","source":"startup""#);
         let input = r#"{"hook_event_name":"PermissionRequest","session_id":"s1","prompt_id":"p1","cwd":"/work/shop","tool_name":"Bash","tool_input":{"command":"ls"}}"#;
-        let (waiting, _) = hubbed
-            .hub
-            .hand(Handing {
-                harness: "claude-code".to_owned(),
-                source: Source::Hook,
-                bytes: input.as_bytes().to_vec(),
-                file: None,
-                resume: None,
-                adding: Box::new(|_| Ok(Vec::new())),
-            })
-            .expect("the input is taken");
+        let handing = Handing {
+            harness: "claude-code".to_owned(),
+            source: Source::Hook,
+            bytes: input.as_bytes().to_vec(),
+            file: None,
+            resume: None,
+            adding: Box::new(|_| Ok(Vec::new())),
+        };
+        let reading = hubbed.hub.doors().read(&handing.bytes);
+        let (waiting, _) = (hubbed.hub.hand(handing, reading)).expect("the input is taken");
         hubbed
             .hub
             .written(waiting.kept_now())
@@ -2376,6 +2375,7 @@ fn post_late(hubbed: &mut Hubbed, ms: u64, seed: u8, point: &str, more: &str, ve
             body: input.as_bytes(),
         },
         since,
+        None,
     );
     let Served::Waits(waiting) = served else {
         panic!("a hook is a job of the hub");
@@ -2405,6 +2405,7 @@ fn spool(hubbed: &mut Hubbed, ms: u64, seed: u8, point: &str, more: &str, note: 
             body: input.as_bytes(),
         },
         note,
+        None,
     );
     let Served::Waits(waiting) = served else {
         panic!("a hook of the spool is a job of the hub");

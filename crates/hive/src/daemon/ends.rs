@@ -120,7 +120,7 @@ pub struct KeptEnd {
 /// of an input). `None` for a harness whose keys the daemon does not know, and for an input that is
 /// no object. What stands in every other key is walked past and not read, as the adapter does, so
 /// that no text of the harness in a key that nobody reads takes the end from the record.
-fn needed(harness: &str, input: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn needed(harness: &str, input: &[u8]) -> Option<Vec<u8>> {
     if harness != HARNESS {
         return None;
     }

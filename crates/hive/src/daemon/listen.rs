@@ -528,10 +528,12 @@ use super::stamp::{SEED_BYTES, STAMP, Stamp};
 use super::starting::{self, Starting, Step};
 use super::taken::Taken;
 use super::telemetry::{GIVES_WAY_MOST, TELEMETRY_MOST};
+use super::through::{AsRead, Doors};
 use super::ui;
 use crate::rules::daemon::Rules;
 use crate::rules::file::Unread;
 use crate::rules::making::{Definitions, HomeProfiles};
+use crate::sanitizer::HomeSanitizer;
 use crate::scheduler::{self, NotJoined, Seams};
 
 mod front;
@@ -932,6 +934,9 @@ fn start_from(
         Some(read) => Some(rules_kept(&config.home, read, door.steer, &diagnostics)?),
         None => beside.rules.clone(),
     };
+    // The vault is read before the first job of the hub, whose texts would pass unchecked without.
+    let guard = HomeSanitizer::of(&config.home, Arc::clone(&clock));
+    guard.ready();
     let given = Given {
         rules,
         token: Some(token.clone()),
@@ -939,6 +944,7 @@ fn start_from(
         hook_keys: Some(hook_keys),
         home: Some(config.home.clone()),
         starting: Some(begun.starting()),
+        guard: Some(guard),
         ..beside
     };
     let started_at = clock.now();
@@ -1442,12 +1448,14 @@ pub fn serve_within(
     };
     let stopping = Arc::new(Stopping::default());
     let of_the_ends = Arc::clone(&stands);
+    let doors = (hub.lock().unwrap_or_else(PoisonError::into_inner)).doors();
     let drain = Arc::new(Drain {
         home: home.clone(),
         hub: Arc::clone(&hub),
         port,
         token,
         diagnostics: diagnostics.clone(),
+        doors,
         stopping: Arc::clone(&stopping),
         flight: Arc::default(),
         sessions: Mutex::default(),
@@ -1712,6 +1720,9 @@ struct Drain {
     port: u16,
     token: Token,
     diagnostics: Diagnostics,
+    /// What reads a hook before the hub is asked, taken from the hub once, so that a pass waits for no
+    /// call on the hub before it hands one.
+    doors: Doors,
     stopping: Arc<Stopping>,
     /// The files of the spool whose hooks are in flight: each from the hand that queued its job
     /// until its file is settled, with what became of its hook once its job ended (the module doc,
@@ -1953,6 +1964,8 @@ impl Drain {
         let path = format!("/hooks/{}", hook.harness);
         #[cfg(test)]
         seam::hands(&self.home);
+        // The sanitizer reads the hook with no lock held (`through.rs`).
+        let reading = self.doors.read(body);
         // The lock of the hub first, and then that of the flight (the order of `Drain`). The hub
         // admits the token of the daemon and hands the hook to its writer, which needs no
         // projections and so not the turn at them (`hub/turn.rs`).
@@ -1984,6 +1997,7 @@ impl Drain {
                 body,
             },
             &hook.note,
+            Some(&reading),
         );
         let_go(hub);
         match served {
@@ -3232,6 +3246,7 @@ async fn transport(
     let ruled = Ruling {
         clock,
         most: bounds.ruled,
+        doors: hub.lock().unwrap_or_else(PoisonError::into_inner).doors(),
     };
     let proof = Arc::new(proof);
     let stop = Arc::new(stop);
@@ -3251,6 +3266,9 @@ async fn transport(
 struct Ruling {
     clock: Arc<dyn Clock>,
     most: Duration,
+    /// What has the sanitizer of the home make its matcher, and read an input, before a request that
+    /// brings a text takes the lock of the hub (`through.rs`).
+    doors: Doors,
 }
 
 /// The one that listens next on the listener of a serving (`listen/front.rs`).
@@ -3356,10 +3374,28 @@ where
     S: Store + Send + 'static,
     T: Send + 'static,
 {
+    on_the_hub_after(hub, || (), needs, move |hub, ()| call(hub)).await
+}
+
+/// [`on_the_hub_where`], with `first` run on the same thread before the hub is asked for anything, whose
+/// answer the call is given.
+async fn on_the_hub_after<S, F, T>(
+    hub: &Arc<Mutex<Hub<S>>>,
+    first: impl FnOnce() -> F + Send + 'static,
+    needs: impl FnOnce(&Hub<S>) -> bool + Send + 'static,
+    call: impl FnOnce(&mut Hub<S>, F) -> T + Send + 'static,
+) -> Option<T>
+where
+    S: Store + Send + 'static,
+    T: Send + 'static,
+{
     let hub = Arc::clone(hub);
-    tokio::task::spawn_blocking(move || with_the_turn(&hub, needs, call))
-        .await
-        .ok()
+    tokio::task::spawn_blocking(move || {
+        let first = first();
+        with_the_turn(&hub, needs, |hub| call(hub, first))
+    })
+    .await
+    .ok()
 }
 
 /// [`on_the_hub`] for a call that needs no projections.
@@ -3702,6 +3738,10 @@ where
             Arc::clone(&hub),
         );
         let (handing, budget) = (ahead.take(), within.take());
+        // A request that brings a text waits for the matcher of the values, which may ask a store of
+        // the system, before it takes the lock, and the sanitizer reads the input of a hook then.
+        let (doors, asking, input) = (ruled.doors.clone(), Arc::clone(&owned), Arc::clone(&body));
+        let first = move || before_the_lock(&doors, &asking, &input);
         let ruled = ruled.clone();
         let asking = Arc::clone(&owned);
         let needs = move |hub: &Hub<S>| {
@@ -3711,7 +3751,7 @@ where
                 headers: &asking.headers(),
             })
         };
-        let served = on_the_hub_where(&hub, needs, move |hub| {
+        let served = on_the_hub_after(&hub, first, needs, move |hub, reading| {
             let headers = owned.headers();
             let request = Request {
                 method: &owned.method,
@@ -3720,7 +3760,7 @@ where
                 headers: &headers,
                 body: &body,
             };
-            let served = match hub.serve_ready(&request, since, read) {
+            let served = match hub.serve_ready(&request, since, reading.as_ref(), read) {
                 Ok(served) => served,
                 Err(wanted) => return Err(Again::Rows(wanted)),
             };
@@ -3783,6 +3823,23 @@ where
             None => return None,
         }
     }
+}
+
+/// The paths below which the inputs of the harnesses are posted, their hooks and their status lines.
+const INPUTS: [&str; 2] = ["/hooks/", "/statusline/"];
+
+/// Has the sanitizer behind `doors` know the values before the lock of the hub is taken for
+/// `asking`, a request with this body that can bring a text, and gives the reading of the body where
+/// it is the input of a harness.
+fn before_the_lock(doors: &Doors, asking: &Owned, body: &[u8]) -> Option<AsRead> {
+    if asking.method == "GET" {
+        return None;
+    }
+    if INPUTS.iter().any(|path| asking.path.starts_with(path)) {
+        return Some(doors.read(body));
+    }
+    doors.ready();
+    None
 }
 
 /// The path below which the commands of the inbox lie.
@@ -5128,6 +5185,102 @@ mod tests {
     /// The wait of each step of a request of a test, a socket timeout: far past what a step takes.
     const WAIT: Duration = Duration::from_secs(30);
 
+    /// The doors of a hub over `sanitizer`, or of one that has none.
+    fn doors(sanitizer: Option<&HomeSanitizer>) -> Doors {
+        let says = crate::daemon::through::tests::says(&Diagnostics::new().0);
+        Doors::new(sanitizer.cloned(), says)
+    }
+
+    /// The first hook after a start waits until the values are known, and is not read without them.
+    #[test]
+    fn a_hook_is_read_once_the_values_are_known() {
+        use crate::sanitizer::tests::{HANDLE, VALUE, guarding};
+        let (sanitizer, ..) = guarding();
+        let input = serde_json::json!({ "prompt": VALUE }).to_string();
+        let (_, masked) = doors(Some(&sanitizer)).read(input.as_bytes()).into_parts();
+        let masked = masked.expect("the value was found").text;
+        let expected = serde_json::json!({ "prompt": HANDLE }).to_string();
+        assert_eq!(&*masked, expected.as_bytes());
+    }
+
+    /// A hook is searched before the hub is asked, as it comes and out of the spool, so a long one holds the
+    /// lock of the hub for no other. The doors of the test know a value that the hub does not: a hook that
+    /// the hub searched itself would stand in the log as it came.
+    #[test]
+    fn a_hook_is_searched_before_the_hub_is_asked() {
+        use crate::sanitizer::tests::{HANDLE, VALUE, guarding};
+        let (sanitizer, ..) = guarding();
+        let hook = |session: &str| {
+            let input = serde_json::json!({
+                "hook_event_name": "SessionStart",
+                "session_id": session,
+                "source": "startup",
+                "cwd": format!("/srv/{VALUE}/{session}"),
+            });
+            input.to_string()
+        };
+        let home = TestHome::new("searched-before").expect("a home of the test");
+        let started = started(&home);
+        let ruled = Ruling {
+            doors: doors(Some(&sanitizer)),
+            ..ruling()
+        };
+        let runtime = runtime_of_the_test();
+        let posted = hook_of(&started, &stamp_at(1), hook("posted"));
+        let (status, body) = ruled_answer(&runtime, &started, &None, ruled, posted)
+            .recv_timeout(WAIT)
+            .expect("the hook is answered");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        spooled_at(&home, &stamp_at(2), &hook("spooled"));
+        let drain = Arc::into_inner(drain_of(&home, &started));
+        let mut drain = drain.expect("nobody else holds the drain");
+        drain.doors = doors(Some(&sanitizer));
+        drain.pass().expect("a pass of the drain");
+        let events = events_of(&started);
+        let folders: Vec<&str> = (events.iter())
+            .filter_map(|event| event["data"]["folder"].as_str())
+            .collect();
+        let known = ["posted", "spooled"].map(|session| format!("/srv/[{HANDLE}]/{session}"));
+        assert_eq!(folders, known);
+    }
+
+    /// A daemon masks by the values that the vault of its home guards, which it read before anything else.
+    #[test]
+    fn a_daemon_has_the_sanitizer_of_its_home() {
+        use crate::sanitizer::tests::{HANDLE, VALUE, guards_the_value};
+        let home = TestHome::new("daemon-guard").expect("a home of the test");
+        let started = started(&home);
+        let guard = (started.hub.lock().unwrap_or_else(PoisonError::into_inner)).guard();
+        let guard = guard.expect("the sanitizer of the home");
+        assert_eq!(guard.closed(), None);
+        guards_the_value(home.folder());
+        guard.ready();
+        assert_eq!(guard.input(VALUE.as_bytes()), Some(HANDLE.into()));
+    }
+
+    /// The first request after a start that can bring a text finds the values known, and one that only
+    /// reads does not wait for them.
+    #[test]
+    fn a_request_that_can_bring_a_text_waits_for_the_values() {
+        use crate::sanitizer::tests::{VALUE, guarding};
+        let asked = |method: &str, path: &str| {
+            let (sanitizer, ..) = guarding();
+            let asking = Owned {
+                method: method.to_owned(),
+                path: path.to_owned(),
+                query: String::new(),
+                headers: Vec::new(),
+            };
+            let input = serde_json::json!({ "prompt": VALUE }).to_string();
+            let read = before_the_lock(&doors(Some(&sanitizer)), &asking, input.as_bytes());
+            (read.is_some(), sanitizer.closed().is_none())
+        };
+        assert_eq!(asked("POST", "/hooks/claude-code"), (true, true));
+        assert_eq!(asked("POST", "/statusline/claude-code"), (true, true));
+        assert_eq!(asked("POST", "/api/v1/runs"), (false, true));
+        assert_eq!(asked("GET", "/api/v1/runs"), (false, false));
+    }
+
     /// A daemon started in a home of a test, on a simulated clock and seeded randomness. What it
     /// says is dropped and counted, as no thread writes it.
     fn started(home: &TestHome) -> Started {
@@ -5541,6 +5694,7 @@ mod tests {
             hook_keys: None,
             home: None,
             sanitizer: None,
+            guard: None,
             starting: None,
             log: None,
             rules: None,
@@ -7656,6 +7810,7 @@ mod tests {
         Ruling {
             clock: Arc::new(SimulatedClock::new(at)),
             most: NEVER,
+            doors: doors(None),
         }
     }
 
@@ -7869,7 +8024,11 @@ mod tests {
                 HeaderValue::from_str(tested).expect("a version"),
             );
             let runtime = runtime_of_the_test();
-            let ruled = Ruling { clock, most: NEVER };
+            let ruled = Ruling {
+                clock,
+                most: NEVER,
+                doors: doors(None),
+            };
             let (status, body) = ruled_answer(&runtime, &started, &before, ruled, end)
                 .recv_timeout(WAIT)
                 .expect("the end is answered while the sync is held");
@@ -9522,12 +9681,14 @@ mod tests {
 
     /// The drain of a started daemon of a test, as `serve_within` makes it.
     fn drain_of(home: &TestHome, started: &Started) -> Arc<Drain> {
+        let doors = (started.hub.lock().unwrap_or_else(PoisonError::into_inner)).doors();
         Arc::new(Drain {
             home: home.folder().to_owned(),
             hub: Arc::clone(&started.hub),
             port: started.port,
             token: started.token.clone(),
             diagnostics: Diagnostics::new().0,
+            doors,
             stopping: Arc::default(),
             flight: Arc::default(),
             sessions: Mutex::default(),

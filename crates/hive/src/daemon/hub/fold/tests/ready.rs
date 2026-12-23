@@ -405,6 +405,7 @@ fn served(
             body: if method == "GET" { b"" } else { b"{}" },
         },
         since,
+        None,
         ready,
     )
 }

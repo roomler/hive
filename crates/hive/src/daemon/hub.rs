@@ -219,7 +219,7 @@ use hive_claude::sessions::Record;
 use hive_core::clock::{Clock, Entropy, draw};
 use hive_core::cost::{PriceTable, PriceTableFields};
 use hive_core::event::{Data, Event, EventFields, EventId, Source};
-use hive_core::id::{ExternalId, NodeId, ProjectId, SessionId, TurnId, WorkspaceId};
+use hive_core::id::{ExternalId, NodeId, PersonId, ProjectId, SessionId, TurnId, WorkspaceId};
 use hive_core::name::HarnessName;
 use hive_core::spine::{EndCause, Project, ProjectFields, SessionEnd};
 use hive_core::time::{Duration, Timestamp};
@@ -233,11 +233,10 @@ use hive_rules::contract::{Answer as RuleAnswer, Ask, Go};
 use hive_rules::list::asker::ASK_MOST;
 use hive_store::contract::{
     Appended, Blobs, NoSanitizer, Position, ReadError, Reader, Sanitizer, Scope, Stale, Store,
-    StoreError, Writer,
+    StoreError,
 };
 use hive_store::ingest::attribute::{Declarations, NoDeclarations};
-use hive_store::ingest::door::Open;
-use hive_store::ingest::places::{self, Disk, Resolve};
+use hive_store::ingest::places::{Disk, Resolve};
 use hive_store::ingest::{Around, Given as Handed, Ingest, NotTaken, Seen as SeenSession};
 use hive_store::log::fold::{FoldedRead, Mark, Row};
 use hive_store::log::follow::{Followers, Mended, Reached as CaughtUp, Twice, catch_up_mended};
@@ -260,7 +259,7 @@ pub use self::turn::with_the_turn;
 use self::turn::{Apart, Turn};
 use super::ahead::{Ahead, Pages};
 use super::diagnostics::Diagnostics;
-use super::ends::{Ends, Gone, KeptEnd};
+use super::ends::{Ends, Gone, KeptEnd, needed};
 use super::findings::{Found as Findings, Recorded};
 use super::holder::Whose;
 use super::hook_key::{self, Ask as KeyAsk, Judged, Keys, NotGiven, gone_on};
@@ -291,6 +290,7 @@ use super::taken::Taken;
 use super::telemetry::{
     self, NotReceived, PART_RECORDS, Received, Receiver, Signal, TELEMETRY_MOST,
 };
+use super::through::{Appends, AsRead, Doors, JobDoor, Says};
 use super::twins::{Door as HookDoor, Name, Twins};
 use super::unseen::{Fate, UNSEEN_FOR_MS, Unended, Unseen, held_past};
 use super::watch::{HARNESS_PROCESS, Held, Lost, Start, Watched, harness_process};
@@ -299,6 +299,7 @@ use crate::cli::hook::Dropped;
 use crate::rules::daemon::Rules;
 use crate::rules::hook as way_back;
 use crate::rules::ids::RuleEntropy;
+use crate::sanitizer::HomeSanitizer;
 use crate::scheduler::{self, Scheduler, Seams};
 
 /// What the daemon says where a fold of the log into the projections failed after one that passed,
@@ -485,8 +486,12 @@ pub struct Hub<S: Store> {
     /// folds: every answer then reads the projections alone.
     rows: Option<Folds>,
     /// The sanitizer that passes the words of the items of the inbox (`inbox.rs`, Words): the one
-    /// that the hub was given, or the sanitizer of phase 1, which passes nothing.
+    /// that the hub was given, that of its home, or the sanitizer of phase 1, which passes nothing.
     sanitizer: Arc<dyn Sanitizer>,
+    /// The sanitizer of the home, which every text passes on its way into the log (`through.rs`).
+    guard: Option<HomeSanitizer>,
+    /// How the doors of the jobs say what they could not check (`through.rs`).
+    says: Says,
     /// The rules that the daemon keeps ([`Given::rules`]), which the job of a hook asks (the module
     /// doc, The rules), and which take their file again after a scan (`listen.rs`).
     rules: Option<Arc<Rules>>,
@@ -575,6 +580,10 @@ pub struct Given {
     /// or `None` for the sanitizer of phase 1, which passes nothing: the words then stay out of
     /// the store (`inbox.rs`, Words).
     pub sanitizer: Option<Arc<dyn Sanitizer>>,
+    /// The sanitizer of the home (B30, `crate::sanitizer`), which every text passes on its way into
+    /// the log (`through.rs`), or `None` to take each as it came. It passes the words of the items
+    /// too, where `sanitizer` names no other.
+    pub guard: Option<HomeSanitizer>,
     /// The word of the start of the daemon (`starting.rs`), to which the read of the whole log says
     /// how far it is, or `None` to say nothing.
     pub starting: Option<Arc<Starting>>,
@@ -983,7 +992,7 @@ fn write_shadow<S: Store>(
     writing: &Mutex<Writing>,
     checkouts: Option<Asks<'_>>,
     node: NodeId,
-    sources: (&dyn Clock, &dyn Entropy),
+    taking: &Taking,
     said: &Diagnostics,
 ) -> Result<Vec<Appended>, StoreError> {
     viewed.catch_up(writer, view)?;
@@ -1000,13 +1009,13 @@ fn write_shadow<S: Store>(
         (&viewed.tree, &mut viewed.asked),
         checkouts,
         node,
-        sources,
+        taking.sources(),
     );
     let (texts, made) = decided?;
     if texts.is_empty() {
         return Ok(Vec::new());
     }
-    writer
+    Appends::new(writer, &taking.through)
         .append(texts)
         .inspect_err(|_| lock(writing).shadow.unwritten(&made))
 }
@@ -1065,9 +1074,18 @@ struct Told {
 #[derive(Clone, Copy)]
 enum Origin<'a> {
     /// Its sender posted it, in a request that came then, and may wait for an answer of the rules.
-    Posted(Since),
+    Posted(Since, Option<&'a AsRead>),
     /// The drain handed it from the spool, with what its frame says of it.
-    Spooled(&'a Note),
+    Spooled(&'a Note, Option<&'a AsRead>),
+}
+
+impl<'a> Origin<'a> {
+    /// Its input as the sanitizer read it, where that was done before the hub was asked.
+    fn reading(self) -> Option<&'a AsRead> {
+        match self {
+            Self::Posted(_, reading) | Self::Spooled(_, reading) => reading,
+        }
+    }
 }
 
 /// What an adapter made of the input of a hook beside its events: the readings that it skipped, and
@@ -1211,15 +1229,21 @@ impl std::fmt::Debug for Took {
 
 /// The clock and the source of randomness of a take, which the job of the keeper owns: those of
 /// the stamp of a hook, the same instance that its observation drew from (`stamp.rs`), or the
-/// daemon's own.
-enum Taking {
+/// daemon's own. With them goes the door that each text of the job passes (`through.rs`).
+struct Taking {
+    drawn: Drawn,
+    through: JobDoor,
+}
+
+/// The clock and the source of randomness of a [`Taking`].
+enum Drawn {
     /// Those of the stamp.
     Stamped(StampClock, StampEntropy),
     /// The daemon's own.
     Daemon(Arc<dyn Clock>, Arc<dyn Entropy>),
 }
 
-impl Taking {
+impl Drawn {
     /// Those of `stamp`, or the daemon's own, `clock` and `entropy`, for a request without one.
     fn of(stamp: Option<Stamp>, clock: &Arc<dyn Clock>, entropy: &Arc<dyn Entropy>) -> Self {
         match Sources::of(stamp, clock.as_ref(), entropy.as_ref()) {
@@ -1235,21 +1259,43 @@ impl Taking {
             Self::Daemon(clock, entropy) => (clock.as_ref(), entropy.as_ref()),
         }
     }
+}
 
-    /// What the ingest reads from outside the log with these: the door that each text passes,
-    /// which is open until block B30, `places`, the file system of this node, and `declarations`, the
-    /// folders that declare a project as they stood when the job was handed off.
-    fn around<'a>(
-        &'a self,
-        places: &'a dyn Resolve,
-        declarations: &'a dyn Declarations,
-    ) -> Around<'a> {
+impl Taking {
+    /// The sources of `stamp`, or the daemon's own, `clock` and `entropy`, for a request without
+    /// one, with the door `through`.
+    fn of(
+        stamp: Option<Stamp>,
+        (clock, entropy): (&Arc<dyn Clock>, &Arc<dyn Entropy>),
+        through: JobDoor,
+    ) -> Self {
+        Self {
+            drawn: Drawn::of(stamp, clock, entropy),
+            through,
+        }
+    }
+
+    /// Draws from the start of the sources of `stamp` again, or from the daemon's own, with the
+    /// same door.
+    fn again(&mut self, stamp: Option<Stamp>, clock: &Arc<dyn Clock>, entropy: &Arc<dyn Entropy>) {
+        self.drawn = Drawn::of(stamp, clock, entropy);
+    }
+
+    /// The clock and the source of randomness.
+    fn sources(&self) -> (&dyn Clock, &dyn Entropy) {
+        self.drawn.sources()
+    }
+
+    /// What the ingest reads from outside the log with these: the door that each text passes, the
+    /// file system of this node, and `declarations`, the folders that declare a project as they
+    /// stood when the job was handed off.
+    fn around<'a>(&'a self, declarations: &'a dyn Declarations) -> Around<'a> {
         let (clock, entropy) = self.sources();
         Around {
             clock,
             entropy,
-            door: &Open,
-            places,
+            door: &self.through,
+            places: &self.through,
             declarations,
         }
     }
@@ -1282,16 +1328,16 @@ pub trait Checkouts: Send + Sync {
 /// those that `checkouts` gives once the checkout of the folder of each session that the log has
 /// not started, a folder of the node `node`, is a root of the registry, the last that it gives;
 /// `None` where no such session starts below a checkout. A session that the log started has its
-/// run filed already. Where `named` is given, the sessions come out of a file: each folder is asked
-/// about as `named` resolves it, and one that does not resolve there is not asked about. The
-/// workspace of each folder is added to `asked`, so that the writer of shadow mode does not ask for
-/// it again (`router.rs`).
+/// run filed already. Each folder is asked about as `through` knows it: as it came, and where the
+/// sessions come out of a file, as it resolves beside that file, and one that does not resolve there is
+/// not asked about. The workspace of each folder is added to `asked`, so that the writer of shadow mode
+/// does not ask for it again (`router.rs`).
 fn declared_below(
     checkouts: &dyn Checkouts,
+    through: &JobDoor,
     seen: &[SeenSession],
     (tree, asked): (&Tree, &mut BTreeSet<WorkspaceId>),
     node: NodeId,
-    named: Option<&dyn Resolve>,
 ) -> Option<Arc<dyn Declarations>> {
     seen.iter()
         .filter(|seen| !tree.started(seen.session))
@@ -1301,10 +1347,7 @@ fn declared_below(
                 return None;
             }
             asked.insert(*workspace);
-            match named {
-                Some(places) => places.resolve(folder).resolved,
-                None => Some(folder.clone()),
-            }
+            through.asked(folder)
         })
         // Every folder is asked about: the snapshot of the last answer holds every checkout added.
         .fold(None, |declared, folder| {
@@ -1337,7 +1380,7 @@ impl<S: Store> super::served::Writing for Decides<'_, S> {
         self.on.view(read);
     }
 
-    fn writer(&mut self) -> &mut dyn Writer {
+    fn writer(&mut self) -> Appends<'_> {
         self.on.writer()
     }
 }
@@ -1771,6 +1814,12 @@ where
         ));
         let back = Arc::new(parts.store.reader());
         let world = homed(given.world, parts.installation.node);
+        let says = Says::new(
+            &parts.diagnostics,
+            parts.installation.node,
+            &parts.clock,
+            &parts.entropy,
+        );
         let priced = given.prices.unwrap_or_else(no_prices);
         let followers = followed(&parts.installation.zone, Some(priced.clone()));
         let taken = Arc::new(Mutex::new(Taken::in_memory(parts.clock.now())));
@@ -1839,7 +1888,13 @@ where
             commands: Arc::default(),
             scheduling: None,
             rows: None,
-            sanitizer: given.sanitizer.unwrap_or_else(|| Arc::new(NoSanitizer)),
+            sanitizer: match (given.sanitizer, &given.guard) {
+                (Some(sanitizer), _) => sanitizer,
+                (None, Some(guard)) => Arc::new(guard.clone()),
+                (None, None) => Arc::new(NoSanitizer),
+            },
+            guard: given.guard,
+            says,
             rules: given.rules,
             launches: given.launches,
             asks_within: ASK_MOST,
@@ -2037,6 +2092,30 @@ where
     #[cfg(test)]
     pub(crate) fn tree(&self) -> TreeNow<'_> {
         TreeNow(self.projections())
+    }
+
+    /// The sources and the door of a job: those of `stamp`, or the daemon's own.
+    fn taking(&self, stamp: Option<Stamp>) -> Taking {
+        Taking::of(stamp, (&self.clock, &self.entropy), self.through())
+    }
+
+    /// What reads an input before the hub is asked. Whoever hands the hub a text has it make its matcher
+    /// first, off the lock of the hub.
+    pub fn doors(&self) -> Doors {
+        Doors::new(self.guard.clone(), self.says.clone())
+    }
+
+    /// The sanitizer of the home.
+    #[cfg(test)]
+    pub(crate) fn guard(&self) -> Option<HomeSanitizer> {
+        self.guard.clone()
+    }
+
+    /// The door of a job (`through.rs`).
+    fn through(&self) -> JobDoor {
+        JobDoor::of(self.guard.as_ref())
+            .saying(&self.says)
+            .resolving(&self.resolve)
     }
 
     /// The position of the log up to which the projections of the hub reflect it.
@@ -2289,7 +2368,7 @@ where
         let since = self.since_now();
         let mut ready = Ready::default();
         let served = loop {
-            match self.serve_ready(request, since, ready) {
+            match self.serve_ready(request, since, None, ready) {
                 Ok(served) => break served,
                 Err(wanted) => ready = wanted.read(),
             }
@@ -2544,7 +2623,7 @@ where
     /// shares with hooks are answered without one: a decision that a crash takes back is made
     /// again by the pass of the next start.
     pub fn decide_shadow(&mut self) -> Option<Waiting> {
-        let taking = Taking::of(None, &self.clock, &self.entropy);
+        let taking = self.taking(None);
         let viewed = Arc::clone(&self.viewed);
         let shadow = Arc::clone(&self.routing.shadow);
         let checkouts = self.checkouts.clone();
@@ -2562,7 +2641,7 @@ where
                     places: places.as_ref(),
                 }),
                 node,
-                taking.sources(),
+                &taking,
                 &said,
             )?;
             Ok(Took::Shadow)
@@ -2792,7 +2871,7 @@ where
     /// Answers one request: every request passes the door first, whatever its path.
     pub fn serve(&mut self, request: &Request<'_>) -> Served {
         let since = self.since_now();
-        self.serve_since(request, since)
+        self.serve_since(request, since, None)
     }
 
     /// A request that comes now.
@@ -2804,9 +2883,16 @@ where
     }
 
     /// Serves `request`, which came at `since`, as [`Hub::serve`] serves one that comes now: the time
-    /// of an answer of the rules counts from then (`ruled.rs`, The time of an answer).
-    pub fn serve_since(&mut self, request: &Request<'_>, since: Since) -> Served {
-        self.serve_from(request, Origin::Posted(since), None)
+    /// of an answer of the rules counts from then (`ruled.rs`, The time of an answer). `reading` is
+    /// the body of a hook as the sanitizer read it with no lock of the hub held (`through.rs`), or
+    /// `None` to read it now.
+    pub fn serve_since(
+        &mut self,
+        request: &Request<'_>,
+        since: Since,
+        reading: Option<&AsRead>,
+    ) -> Served {
+        self.serve_from(request, Origin::Posted(since, reading), None)
     }
 
     /// Serves `request` as [`Hub::serve_since`] does, with the rows of the folded groups that were read
@@ -2816,10 +2902,11 @@ where
         &mut self,
         request: &Request<'_>,
         since: Since,
+        reading: Option<&AsRead>,
         ready: Ready,
     ) -> Result<Served, Box<Wanted>> {
         let mut call = Call::with(ready);
-        let served = self.serve_from(request, Origin::Posted(since), Some(&mut call));
+        let served = self.serve_from(request, Origin::Posted(since, reading), Some(&mut call));
         call.wanted()
             .map_or(Ok(served), |wanted| Err(Box::new(wanted)))
     }
@@ -2847,9 +2934,15 @@ where
 
     /// Serves the hook of the spool in `request`, which its frame says `note` of, as
     /// [`Hub::serve`] serves the hook that the shim posts: but no rule is asked, since the shim
-    /// answered the harness and the harness has gone on (the module doc, The rules).
-    pub fn serve_spooled(&mut self, request: &Request<'_>, note: &Note) -> Served {
-        self.serve_from(request, Origin::Spooled(note), None)
+    /// answered the harness and the harness has gone on (the module doc, The rules). `reading` is as
+    /// in [`Hub::serve_since`].
+    pub fn serve_spooled(
+        &mut self,
+        request: &Request<'_>,
+        note: &Note,
+        reading: Option<&AsRead>,
+    ) -> Served {
+        self.serve_from(request, Origin::Spooled(note, reading), None)
     }
 
     /// Serves `request`, a hook of the spool where `spooled` is what its frame says. What it gives is
@@ -3088,7 +3181,7 @@ where
         let (ledger, settled) = (Arc::clone(&self.commands), Arc::clone(&self.commands));
         let wrote = Arc::new(AtomicBool::new(false));
         let kept_by_this = Arc::clone(&wrote);
-        let viewed = Arc::clone(&self.viewed);
+        let (viewed, through) = (Arc::clone(&self.viewed), self.through());
         let job = move |writer: &mut S, view: Viewing<S>| {
             let found = lock(&ledger).find(id, sent, at);
             let decided = match found {
@@ -3096,7 +3189,11 @@ where
                 Found::Conflict => Decided::Refused(conflict),
                 Found::New => {
                     let decided = job(&mut Decides {
-                        on: On { writer, view },
+                        on: On {
+                            writer,
+                            view,
+                            through: &through,
+                        },
                         viewed: &viewed,
                     })?;
                     lock(&ledger).keep(id, sent, decided.clone(), at);
@@ -3146,8 +3243,13 @@ where
     ///
     /// Why the keeper took no job.
     pub fn write(&mut self, job: PartJob) -> Result<Waiting, NotWritten> {
+        let through = self.through();
         self.hand_off(move |writer: &mut S, view: Viewing<S>| {
-            job(&mut On { writer, view })?;
+            job(&mut On {
+                writer,
+                view,
+                through: &through,
+            })?;
             Ok(Took::Written)
         })
     }
@@ -3173,8 +3275,8 @@ where
 
     /// Hands the input of a part to the adapter of its harness on the writer of the store
     /// (`served.rs`, A part that hands an input), as the job of a hook hands its input: over the
-    /// tree and what stands open as the writer sees them, with the clock and the source of
-    /// randomness of the daemon, and filed by the folders that declare a project as they stand
+    /// tree and what stands open as the writer sees them, by `reading`, which its caller took off the
+    /// lock of the hub ([`Hub::doors`]), with the clock and the source of randomness of the daemon, and filed by the folders that declare a project as they stand
     /// when the job is handed off. What the part adds is appended after the events of the adapter,
     /// in the same batch. It gives the wait for the job, which [`Hub::written`] takes back once it
     /// is kept, and where the job leaves what the adapter gave. The job is not counted among the
@@ -3184,7 +3286,11 @@ where
     /// # Errors
     ///
     /// Why the keeper took no job, or that no adapter of the hub reads the harness.
-    pub fn hand(&mut self, handing: Handing) -> Result<(Waiting, Gave), NotWritten> {
+    pub fn hand(
+        &mut self,
+        handing: Handing,
+        reading: AsRead,
+    ) -> Result<(Waiting, Gave), NotWritten> {
         let Handing {
             harness,
             source,
@@ -3211,12 +3317,16 @@ where
                 "no adapter of the daemon reads the harness {harness}"
             ))));
         };
-        let taking = Taking::of(None, &self.clock, &self.entropy);
+        let (through, masked) = reading.into_parts();
+        if let Some(withheld) = masked.as_ref().and_then(|masked| masked.withheld.as_ref()) {
+            self.diagnostics.say(withheld_line(&harness, withheld));
+        }
+        let through = through.resolving(&self.resolve).beside(file);
+        let taking = Taking::of(None, (&self.clock, &self.entropy), through);
         let declarations = Arc::clone(&self.declarations);
         let checkouts = self.checkouts.clone();
         let (node, person) = (self.installation.node, self.installation.person);
         let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
-        let places = Arc::clone(&self.resolve);
         let inbox = self.inbox();
         let gave: Gave = Arc::default();
         let giving = Arc::clone(&gave);
@@ -3227,8 +3337,13 @@ where
             let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
             viewed.catch_up(writer, view)?;
             let mut taking = taking;
+            let read = masked.as_ref().map_or(&bytes[..], |masked| &masked.text);
+            let input = |bytes| match &resume {
+                Some(resume) => Input::resumed(&source, bytes, resume),
+                None => Input::new(&source, bytes),
+            };
             let mut brought = false;
-            let observed = loop {
+            let mut observed = loop {
                 let (clock, entropy) = taking.sources();
                 let known = KnownSessions {
                     tree: &viewed.tree,
@@ -3238,23 +3353,30 @@ where
                     beside: None,
                 };
                 let cx = Cx::new(node, clock, entropy, &known).with_person(Some(person));
-                let input = match &resume {
-                    Some(resume) => Input::resumed(&source, &bytes, resume),
-                    None => Input::new(&source, &bytes),
-                };
-                let observed = adapter.observe(input, &cx).map_err(StoreError::new)?;
+                let observed = adapter.observe(input(read), &cx).map_err(StoreError::new)?;
                 // A group that folded and that the input names comes back into the writer's tree
                 // before the input is taken, which is then observed again, as for a hook
                 // (`fold.rs`, one door back).
                 if let (Some(back), false) = (&back, brought) {
                     brought = true;
                     if back.door(&mut viewed, writer, view, &observed.events)? {
-                        taking = Taking::of(None, &hub_clock, &hub_entropy);
+                        taking.again(None, &hub_clock, &hub_entropy);
                         continue;
                     }
                 }
                 break observed;
             };
+            if masked.is_some() {
+                let sources = Drawn::of(None, &hub_clock, &hub_entropy);
+                as_it_came(
+                    &mut observed,
+                    &mut taking,
+                    (adapter.as_ref(), input(&bytes)),
+                    &sources,
+                    &viewed,
+                    (node, person),
+                );
+            }
             let (clock, entropy) = taking.sources();
             let mut events = observed.events.clone();
             reported(inbox.as_ref(), &mut events, observed.asked.clone(), writer)?;
@@ -3278,12 +3400,6 @@ where
                 events.push(event);
             }
             let seen: Vec<SeenSession> = observed.seen.iter().cloned().map(seen_of).collect();
-            // What an input out of a file names is asked for beside that file alone.
-            let beside = file.as_ref().map(|file| places::Beside {
-                places: places.as_ref(),
-                file,
-            });
-            let named = beside.as_ref().map(|beside| beside as &dyn Resolve);
             // A session that starts below a checkout has the registry add the checkout before its
             // run is filed, as for a hook (`Checkouts`).
             let declarations = {
@@ -3291,12 +3407,17 @@ where
                 checkouts
                     .as_deref()
                     .and_then(|checkouts| {
-                        let known = (&viewed.tree, &mut viewed.asked);
-                        declared_below(checkouts, &seen, known, node, named)
+                        declared_below(
+                            checkouts,
+                            &taking.through,
+                            &seen,
+                            (&viewed.tree, &mut viewed.asked),
+                            node,
+                        )
                     })
                     .unwrap_or(declarations)
             };
-            let around = taking.around(named.unwrap_or(places.as_ref()), declarations.as_ref());
+            let around = taking.around(declarations.as_ref());
             ingest
                 .take_given_of(
                     Some(&adapter.declaration().harness),
@@ -3527,8 +3648,8 @@ where
         // The socket gives the time at which the hook came whole, however long it then waited for
         // the hub (`listen.rs`, The serving).
         let at = match origin {
-            Origin::Posted(since) => since.at,
-            Origin::Spooled(_) => self.clock.now(),
+            Origin::Posted(since, _) => since.at,
+            Origin::Spooled(..) => self.clock.now(),
         };
         let stamp = draw_32(self.entropy.as_ref()).and_then(|bytes| {
             Some(Stamp {
@@ -3690,12 +3811,22 @@ where
                 "The input of a hook is too large.",
             ));
         }
-        let taking = Taking::of(stamp, &self.clock, &self.entropy);
+        // What the log and the record of the ends take is read from the masked input, and what decides
+        // from the input as it came (`through.rs`).
+        let (through, masked) = match origin.reading() {
+            Some(reading) => reading.clone(),
+            None => AsRead::of(self.through(), request.body),
+        }
+        .into_parts();
+        if let Some(withheld) = masked.as_ref().and_then(|masked| masked.withheld.as_ref()) {
+            self.diagnostics.say(withheld_line(harness, withheld));
+        }
+        let through = through.resolving(&self.resolve);
+        let taking = Taking::of(stamp, (&self.clock, &self.entropy), through);
         // When the harness fired the hook, by which the watch orders the hooks of a session where
         // the system does not (`watch.rs`): the time of its stamp, or now for a hook with none.
         let fired = stamp.map_or_else(|| self.clock.now(), |stamp| stamp.at);
         let declarations = Arc::clone(&self.declarations);
-        let places = Arc::clone(&self.resolve);
         let checkouts = self.checkouts.clone();
         let (source, body) = (source.clone(), request.body.to_vec());
         let (node, person) = (self.installation.node, self.installation.person);
@@ -3736,21 +3867,23 @@ where
         let inbox = self.inbox();
         let watch = Arc::clone(&self.watch);
         let (stated, since) = match origin {
-            Origin::Spooled(note) => (ruled::stated_in(note), None),
-            Origin::Posted(since) => (ruled::stated(request.headers), Some(since)),
+            Origin::Spooled(note, _) => (ruled::stated_in(note), None),
+            Origin::Posted(since, _) => (ruled::stated(request.headers), Some(since)),
         };
         // A hook of the spool was answered by its shim, so no rule is asked of it (the module
         // doc, The rules).
         let rules = self.rules.clone().zip(since);
         let shim = match origin {
-            Origin::Spooled(note) => Some(ruled::Shim::of(note)),
-            Origin::Posted(_) => None,
+            Origin::Spooled(note, _) => Some(ruled::Shim::of(note)),
+            Origin::Posted(..) => None,
         };
         let projections = self.projections_apart();
         let asks_within = self.asks_within;
         let launches = self.launches.clone();
         let job = move |writer: &mut S, view: Viewing<S>| {
             let stated = ruled::known(stated, &harness, &body, launches.as_deref());
+            let mut taking = taking;
+            let read = masked.as_ref().map_or(&body[..], |masked| &masked.text);
             let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
             viewed.catch_up(writer, view)?;
             // An input that the hub took is observed for its answer alone, and so is one whose twin it
@@ -3769,7 +3902,6 @@ where
             let hiding = stamp
                 .filter(|_| !again)
                 .map(|stamp| Hiding::new(&kept_ends, stamp.at));
-            let mut taking = taking;
             let mut brought = false;
             let (observed, late) = loop {
                 let known = KnownSessions {
@@ -3782,7 +3914,7 @@ where
                 let mut observed = {
                     let (clock, entropy) = taking.sources();
                     let cx = Cx::new(node, clock, entropy, &known).with_person(Some(person));
-                    let input = Input::new(&source, &body).with_stated(stated.as_ref());
+                    let input = Input::new(&source, read).with_stated(stated.as_ref());
                     adapter.observe(input, &cx)
                 };
                 let mut late = None;
@@ -3793,14 +3925,14 @@ where
                         // as though it was told every end, under its stamp again, and the ingest
                         // draws on from the sources of this observation, as the take of any input
                         // does.
-                        taking = Taking::of(stamp, &hub_clock, &hub_entropy);
+                        taking.again(stamp, &hub_clock, &hub_entropy);
                         let known = KnownSessions {
                             hiding: None,
                             ..known
                         };
                         let (clock, entropy) = taking.sources();
                         let cx = Cx::new(node, clock, entropy, &known).with_person(Some(person));
-                        let input = Input::new(&source, &body).with_stated(stated.as_ref());
+                        let input = Input::new(&source, read).with_stated(stated.as_ref());
                         observed = adapter.observe(input, &cx);
                     }
                 }
@@ -3809,13 +3941,13 @@ where
                 if let (Some(back), Ok(seen), false) = (&back, &observed, brought) {
                     brought = true;
                     if back.door(&mut viewed, writer, view, &seen.events)? {
-                        taking = Taking::of(stamp, &hub_clock, &hub_entropy);
+                        taking.again(stamp, &hub_clock, &hub_entropy);
                         continue;
                     }
                 }
                 break (observed, late);
             };
-            let observed = match observed {
+            let mut observed = match observed {
                 Ok(observed) => observed,
                 Err(not) => {
                     return Ok(Took::Hook {
@@ -3825,6 +3957,18 @@ where
                     });
                 }
             };
+            if masked.is_some() {
+                let sources = Drawn::of(stamp, &hub_clock, &hub_entropy);
+                let came = Input::new(&source, &body).with_stated(stated.as_ref());
+                as_it_came(
+                    &mut observed,
+                    &mut taking,
+                    (adapter.as_ref(), came),
+                    &sources,
+                    &viewed,
+                    (node, person),
+                );
+            }
             let Observed {
                 mut events,
                 ask,
@@ -3974,7 +4118,7 @@ where
                         seen: Vec::new(),
                     };
                     let named = &adapter.declaration().harness;
-                    let around = taking.around(places.as_ref(), declarations.as_ref());
+                    let around = taking.around(declarations.as_ref());
                     ingest
                         .take_given_of(Some(named), handed, &viewed.tree, writer, &around)
                         .map_err(not_taken)?
@@ -3983,7 +4127,7 @@ where
                 // waits for the person, unless the shim refused it too.
                 if corrected {
                     viewed.settled.take(&events, refusal.is_some());
-                    let around = taking.around(places.as_ref(), declarations.as_ref());
+                    let around = taking.around(declarations.as_ref());
                     decided.extend(inboxed(
                         inbox.as_ref(),
                         &mut viewed,
@@ -4036,16 +4180,17 @@ where
                     .and_then(|checkouts| {
                         declared_below(
                             checkouts,
+                            &taking.through,
                             &seen,
                             (&viewed.tree, &mut viewed.asked),
                             node,
-                            None,
                         )
                     })
                     .unwrap_or(declarations)
             };
-            let around = taking.around(places.as_ref(), declarations.as_ref());
-            let ended = stamp.map(|stamp| ends_of(&events, stamp, &harness, &body));
+            let around = taking.around(declarations.as_ref());
+            let ended =
+                stamp.map(|stamp| ends_of(&events, stamp, &harness, (&taking.through, read)));
             reported(inbox.as_ref(), &mut events, calls, writer)?;
             // The harness of the adapter that read the input, which a session that the batch opens
             // and does not start is met under (`session.met`).
@@ -4057,7 +4202,11 @@ where
             if let Some((session, end, opened)) = late {
                 // The end that the late input came before, taken again after it (the module doc,
                 // The ends taken again).
-                let taking = Taking::of(Some(end.stamp), &hub_clock, &hub_entropy);
+                let taking = Taking::of(
+                    Some(end.stamp),
+                    (&hub_clock, &hub_entropy),
+                    taking.through.clone(),
+                );
                 let (clock, entropy) = taking.sources();
                 let known = KnownSessions {
                     tree: &viewed.tree,
@@ -4075,7 +4224,7 @@ where
                         events: observed.events,
                         seen,
                     };
-                    let around = taking.around(places.as_ref(), declarations.as_ref());
+                    let around = taking.around(declarations.as_ref());
                     // Its changes are of this job: the record of the take holds the newest.
                     appended.extend(
                         ingest
@@ -4085,7 +4234,7 @@ where
                 }
             }
             // What the inbox raises and what falls due, after the events of the input (`inbox.rs`).
-            let around = taking.around(places.as_ref(), declarations.as_ref());
+            let around = taking.around(declarations.as_ref());
             appended.extend(inboxed(
                 inbox.as_ref(),
                 &mut viewed,
@@ -4238,9 +4387,8 @@ where
         // The harness of the receiver that reads the body, which a session that telemetry alone
         // names is met under (`session.met`). A name that is not one of a harness meets nobody.
         let named: Option<HarnessName> = harness.parse().ok();
-        let taking = Taking::of(None, &self.clock, &self.entropy);
+        let taking = self.taking(None);
         let declarations = Arc::clone(&self.declarations);
-        let places = Arc::clone(&self.resolve);
         let checkouts = self.checkouts.clone();
         let (node, person) = (self.installation.node, self.installation.person);
         let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
@@ -4301,10 +4449,10 @@ where
                     .and_then(|checkouts| {
                         declared_below(
                             checkouts,
+                            &taking.through,
                             &seen,
                             (&viewed.tree, &mut viewed.asked),
                             node,
-                            None,
                         )
                     })
                     .unwrap_or(declarations)
@@ -4315,7 +4463,7 @@ where
                     Handed { events, seen },
                     &viewed.tree,
                     writer,
-                    &taking.around(places.as_ref(), declarations.as_ref()),
+                    &taking.around(declarations.as_ref()),
                 )
                 .map_err(not_taken)?;
             Ok(Took::Telemetry {
@@ -4382,19 +4530,14 @@ where
         if tree_of(&self.projections()).to_close(now).is_empty() {
             return None;
         }
-        let taking = Taking::of(None, &self.clock, &self.entropy);
+        let taking = self.taking(None);
         let declarations = Arc::clone(&self.declarations);
-        let places = Arc::clone(&self.resolve);
         let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
         let job = move |writer: &mut S, view: Viewing<S>| {
             let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
             viewed.catch_up(writer, view)?;
             ingest
-                .close_runs(
-                    &viewed.tree,
-                    writer,
-                    &taking.around(places.as_ref(), declarations.as_ref()),
-                )
+                .close_runs(&viewed.tree, writer, &taking.around(declarations.as_ref()))
                 .map_err(not_taken)?;
             Ok(Took::Closed)
         };
@@ -4438,9 +4581,8 @@ where
         if looked.is_empty() {
             return None;
         }
-        let taking = Taking::of(None, &self.clock, &self.entropy);
+        let taking = self.taking(None);
         let declarations = Arc::clone(&self.declarations);
-        let places = Arc::clone(&self.resolve);
         let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
         let (inbox, node) = (self.inbox(), self.installation.node);
         let (watch, settled) = (Arc::clone(&self.watch), Arc::clone(&self.watch));
@@ -4472,7 +4614,7 @@ where
                 }
                 lose
             };
-            let around = taking.around(places.as_ref(), declarations.as_ref());
+            let around = taking.around(declarations.as_ref());
             for session in lose {
                 ingest
                     .lost(session, &viewed.tree, writer, &around)
@@ -4678,14 +4820,13 @@ where
         if lose.is_empty() {
             return None;
         }
-        let taking = Taking::of(None, &self.clock, &self.entropy);
+        let taking = self.taking(None);
         let declarations = Arc::clone(&self.declarations);
-        let places = Arc::clone(&self.resolve);
         let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
         let (inbox, node) = (self.inbox(), self.installation.node);
         let watch = Arc::clone(&self.watch);
         let job = move |writer: &mut S, view: Viewing<S>| {
-            let around = taking.around(places.as_ref(), declarations.as_ref());
+            let around = taking.around(declarations.as_ref());
             let mut spent = Spent::began(around.clock.now());
             let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
             viewed.catch_up(writer, view)?;
@@ -4886,8 +5027,11 @@ where
     /// commit.
     fn hand_timers(&mut self, pending: Pending) -> Option<Waiting> {
         let texts = pending.batch.texts;
+        let through = self.through();
         let handed = self.hand_off(move |writer: &mut S, _view: Viewing<S>| {
-            writer.append(texts).map(Took::Timers)
+            Appends::new(writer, &through)
+                .append(texts)
+                .map(Took::Timers)
         });
         match handed {
             Ok(waiting) => Some(waiting),
@@ -4954,14 +5098,13 @@ where
                 return None;
             }
         }
-        let taking = Taking::of(None, &self.clock, &self.entropy);
+        let taking = self.taking(None);
         let declarations = Arc::clone(&self.declarations);
-        let places = Arc::clone(&self.resolve);
         let (ingest, viewed) = (self.ingest, Arc::clone(&self.viewed));
         let node = self.installation.node;
         let job = move |writer: &mut S, view: Viewing<S>| {
             let mut viewed = viewed.lock().unwrap_or_else(PoisonError::into_inner);
-            let around = taking.around(places.as_ref(), declarations.as_ref());
+            let around = taking.around(declarations.as_ref());
             inboxed(
                 Some(&inbox),
                 &mut viewed,
@@ -5772,6 +5915,12 @@ fn stop(method: &str, query: &str) -> Served {
     })
 }
 
+/// The line that the daemon says for an input of `harness` of which something was withheld
+/// (`through.rs`), in the words that stood for it, which hold no value.
+fn withheld_line(harness: &str, withheld: &str) -> String {
+    format!("hive daemon: an input of {harness} was read in part: {withheld}")
+}
+
 /// The line that the daemon says for a reading that the adapter of `harness` skipped: what it was
 /// and why, in the adapter's words, and no text of the input. A point that the adapter does not read
 /// is said by [`skips::point_line`].
@@ -5903,26 +6052,53 @@ fn closes(events: &[Event], call: &OpenCall) -> bool {
     })
 }
 
+/// Has the adapter read `came`, an input as it came, for what is read from that alone, and gives it
+/// to `observed`, what the adapter read of the masked input, and to the door of `taking`
+/// (`through.rs`).
+fn as_it_came(
+    observed: &mut Observed,
+    taking: &mut Taking,
+    (adapter, came): (&dyn Adapter, Input<'_>),
+    sources: &Drawn,
+    viewed: &Viewed,
+    (node, person): (NodeId, PersonId),
+) {
+    let (clock, entropy) = sources.sources();
+    let known = KnownSessions {
+        tree: &viewed.tree,
+        open: &viewed.open,
+        at: clock.now(),
+        hiding: None,
+        beside: None,
+    };
+    let cx = Cx::new(node, clock, entropy, &known).with_person(Some(person));
+    if let Ok(came) = adapter.observe(came, &cx) {
+        taking.through.as_it_came(observed, came);
+    }
+}
+
 /// The ends of turns that `events` write, each with its session, as the hub keeps them for an
-/// input under `stamp` (`ends.rs`).
+/// input under `stamp` (`ends.rs`). The input is cut to what is kept of it before it passes the door of
+/// the job, which may search it.
 fn ends_of(
     events: &[Event],
     stamp: Stamp,
     harness: &str,
-    input: &[u8],
+    (through, input): (&JobDoor, &[u8]),
 ) -> Vec<(SessionId, KeptEnd)> {
     events
         .iter()
         .filter(|event| matches!(event.data, Data::TurnEnded(_)))
         .filter_map(|event| {
             let (session, turn, agent) = (event.session?, event.turn?, event.agent?);
+            let input = needed(harness, input)?;
             let end = KeptEnd {
                 turn,
                 agent,
                 at: event.at,
                 stamp,
                 harness: harness.to_owned(),
-                input: input.to_vec(),
+                input: through.kept(&input),
             };
             Some((session, end))
         })
@@ -6468,6 +6644,9 @@ mod again;
 
 #[cfg(test)]
 mod late;
+
+#[cfg(test)]
+mod masked;
 
 #[cfg(test)]
 mod timers;
@@ -10551,16 +10730,16 @@ mod tests {
                     r#"{{"type":"user","uuid":"019af463-8f9b-7001-8203-040506070801","parentUuid":null,"isSidechain":false,"sessionId":"019af463-8f9b-7001-8203-040506070802","timestamp":"2029-12-31T00:00:00.000Z","cwd":{cwd},"version":"2.1.0","message":{{"role":"user","content":"go"}}}}"#
                 );
                 let beside = Folder::new(home.folder().display().to_string()).expect("a folder");
-                let (waiting, _) = hub
-                    .hand(crate::daemon::served::Handing {
-                        harness: "claude-code".to_owned(),
-                        source: hive_core::event::Source::TranscriptImport,
-                        bytes: format!("{line}\n").into_bytes(),
-                        file: Some(beside),
-                        resume: None,
-                        adding: Box::new(|_| Ok(Vec::new())),
-                    })
-                    .expect("the part is taken");
+                let handing = crate::daemon::served::Handing {
+                    harness: "claude-code".to_owned(),
+                    source: hive_core::event::Source::TranscriptImport,
+                    bytes: format!("{line}\n").into_bytes(),
+                    file: Some(beside),
+                    resume: None,
+                    adding: Box::new(|_| Ok(Vec::new())),
+                };
+                let reading = hub.doors().read(&handing.bytes);
+                let (waiting, _) = hub.hand(handing, reading).expect("the part is taken");
                 hub.written(waiting.kept_now()).expect("the part is kept");
                 make();
                 let hook = format!(

@@ -129,6 +129,7 @@ use hive_orch::inbox::record::Inbox;
 use hive_store::contract::{
     Blobs, Position, Projection, Reader, Store, StoreError, Writer, catch_up,
 };
+use hive_store::ingest::door::Open;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::watch;
 
@@ -136,6 +137,7 @@ use super::hub::{Hub, NotWritten, with_the_turn};
 use super::inbox::serve::Shown;
 use super::quiet::Look;
 use super::sources::Deadline;
+use super::through::{Appends, JobDoor};
 
 /// What a served resource is given with a request: the state of the daemon as the server of phase 1
 /// is given it, and the actor of the credential that passed the door, which is `None` for the one
@@ -267,8 +269,8 @@ pub trait Writing {
     /// open group wrote. `read` is called once.
     fn view(&self, read: &mut dyn FnMut(&dyn Reader));
 
-    /// The writer, which appends.
-    fn writer(&mut self) -> &mut dyn Writer;
+    /// The writer, which appends what passed the door of the job (`through.rs`).
+    fn writer(&mut self) -> Appends<'_>;
 }
 
 /// The writer of the store as the job of a command of the inbox holds it: beside the writer, its
@@ -295,6 +297,8 @@ pub(crate) struct On<'a, S> {
     pub(crate) writer: &'a mut S,
     /// How the writer's own view is read (`keep.rs`, `Keeper::own_view`).
     pub(crate) view: Viewing<S>,
+    /// The door of the job.
+    pub(crate) through: &'a JobDoor,
 }
 
 impl<S: Store> Writing for On<'_, S> {
@@ -302,15 +306,16 @@ impl<S: Store> Writing for On<'_, S> {
         (self.view)(self.writer, read);
     }
 
-    fn writer(&mut self) -> &mut dyn Writer {
-        self.writer
+    fn writer(&mut self) -> Appends<'_> {
+        Appends::new(self.writer, self.through)
     }
 }
 
 /// A writer and a reader of one store as a job holds them, for a test that runs the jobs of a part
 /// without a hub. A test under `tests/` is built against the crate as it ships, where nothing of
 /// `cfg(test)` stands, so this is a type of the crate. Its parameter keeps it out of a build that
-/// uses it nowhere, and no code of the daemon names it.
+/// uses it nowhere, and no code of the daemon names it, which a test holds (`through/tests.rs`), since
+/// its texts pass the door unchecked.
 pub struct OverStore<'a, R> {
     writer: &'a mut dyn Writer,
     reader: R,
@@ -328,8 +333,8 @@ impl<R: Reader> Writing for OverStore<'_, R> {
         read(&self.reader);
     }
 
-    fn writer(&mut self) -> &mut dyn Writer {
-        self.writer
+    fn writer(&mut self) -> Appends<'_> {
+        Appends::new(self.writer, &Open)
     }
 }
 
@@ -733,7 +738,10 @@ where
     }
 
     fn hand(&self, handing: Handing) -> Result<Observed, NotWritten> {
-        let (waiting, gave) = with_the_turn(&self.0, |_| false, |hub| hub.hand(handing))?;
+        // The sanitizer reads the part with no lock held and off the writer, behind which a hook waits.
+        let doors = with_the_turn(&self.0, |_| false, |hub| hub.doors());
+        let reading = doors.read(&handing.bytes);
+        let (waiting, gave) = with_the_turn(&self.0, |_| false, |hub| hub.hand(handing, reading))?;
         let kept = waiting.kept_now();
         with_the_turn(&self.0, |_| true, |hub| hub.written(kept))?;
         let observed = gave.lock().unwrap_or_else(PoisonError::into_inner).take();

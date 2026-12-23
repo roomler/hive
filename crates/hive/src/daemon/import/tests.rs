@@ -1808,7 +1808,8 @@ impl Write for Landing {
     }
 
     fn hand(&self, handing: Handing) -> Result<Observed, NotWritten> {
-        let (waiting, gave) = lock(&self.hub).hand(handing)?;
+        let reading = lock(&self.hub).doors().read(&handing.bytes);
+        let (waiting, gave) = lock(&self.hub).hand(handing, reading)?;
         let kept = waiting.kept_now();
         if self.armed.swap(false, Ordering::SeqCst) {
             let before = losses(&self.hub).len();
