@@ -5,10 +5,7 @@
 // harness that was interrupted says no end of a call. A list that is read on after a cursor may give an
 // event again, at its last change: a call whose end was read is not begun again by it.
 
-import type { Event, EventItem } from "../../api/generated.ts";
-
-/** The kinds of the events that it reads. */
-export const CALL_KINDS = ["tool.called", "tool.finished", "turn.ended"];
+import type { AgentId, Event, EventItem } from "../../api/generated.ts";
 
 /** A call that runs. */
 export interface Call {
@@ -21,8 +18,9 @@ export class Calls {
   readonly #open = new Map<string, Call & { turn: string | null }>();
   readonly #ended = new Set<string>();
 
-  take(items: readonly EventItem[]): void {
-    for (const item of items) if (item.state === "read") this.#event(item.event);
+  /** Takes the events of the agent, and passes over those of any other. */
+  take(items: readonly EventItem[], agent: AgentId): void {
+    for (const item of items) if (item.state === "read" && item.event.agent === agent) this.#event(item.event);
   }
 
   /** The calls that run, the oldest first. */

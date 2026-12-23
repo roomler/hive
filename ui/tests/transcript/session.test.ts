@@ -26,14 +26,16 @@ class Daemon {
   state = "running";
   /** Whether the worker ended. */
   ended = false;
-  events: { kind: string; id: string; tool: string }[] = [];
+  events: { kind: string; id: string; tool: string; agent?: string }[] = [];
   readonly asked: string[] = [];
+  /** What an answer of the log waits for. */
+  log: Promise<void> | null = null;
   fails: { status: number; error: string } | null = null;
 
   answer(target: string): Response {
     const [path = "", search = ""] = target.split("?");
     const query = new URLSearchParams(search);
-    this.asked.push(path === "/v1/events" ? `events after ${query.get("after")} of ${query.get("agent")} in ${query.get("session") ?? query.get("run")}` : path);
+    this.asked.push(path === "/v1/events" ? `events after ${query.get("after")} in ${[...query].filter(([name]) => !["after", "limit"].includes(name)).join()}` : path);
     if (this.fails !== null) return new Response(JSON.stringify({ error: this.fails.error, message: "no" }), { status: this.fails.status });
     const session = { session: { id: "s1", agent: "a1", generation: 1, started_at: AT, end: null }, run: "r1", state: this.state, since: AT };
     const said = (body: object): Response => new Response(JSON.stringify({ at: AT, cursor: `log.${this.events.length}`, ...body }));
@@ -42,14 +44,18 @@ class Daemon {
       return said({ item: { run: { run: { id: "r1", name: "export" } }, sessions: [session], agents: [{ agent: { id: "a1", name: "lead" } }, { agent: { id: "a2", name: "counter", end: this.ended ? { at: AT } : null } }] } });
     }
     const from = Number(query.get("after")?.split(".")[1] ?? 0);
-    const page = this.events.slice(from, from + 2).map((one, n) => ({ state: "read", cursor: `log.${from + n + 1}`, event: { id: `${one.kind} ${one.id}`, at: AT, kind: one.kind, turn: "t", data: { harness_id: one.id, tool: one.tool } } }));
+    const page = this.events.slice(from, from + 2).map((one, n) => ({ state: "read", cursor: `log.${from + n + 1}`, event: { id: `${one.kind} ${one.id}`, at: AT, agent: one.agent ?? "a1", kind: one.kind, turn: "t", data: { harness_id: one.id, tool: one.tool } } }));
     return said({ items: page, next: from + 2 < this.events.length ? `log.${from + 2}` : null });
   }
 }
 
 function running(daemon: Daemon, whose = { session: "s1", agent: null as string | null }) {
   const clock = new HandClock();
-  const api = new Api(async (target) => daemon.answer(target), { token: () => "t" });
+  const api = new Api(async (target) => {
+    const answer = daemon.answer(target);
+    if (target.startsWith("/v1/events")) await daemon.log;
+    return answer;
+  }, { token: () => "t" });
   const streams: { after: string | null; give: (frame: Frame) => void }[] = [];
   const live = new LiveHub(clock, async (after) => {
     let give: (frame: Frame) => void = () => {};
@@ -69,7 +75,7 @@ function running(daemon: Daemon, whose = { session: "s1", agent: null as string 
     clock.move(ms);
     await settle();
   };
-  return { shell, session, clock, streams, go, tools: () => session.known.value?.running.map((call) => call.tool) };
+  return { shell, session, clock, streams, go, tools: () => session.known.value?.running?.map((call) => call.tool) };
 }
 
 const event = (run: string): Frame => ({ kind: "event", id: "log.9", data: { state: "read", event: { run } } as never });
@@ -80,7 +86,7 @@ test("a session that works is read from the start of its log once, page by page,
   const { session, streams, go, tools } = running(daemon);
   await go(0);
   assert.deepEqual(tools(), ["Bash"]);
-  assert.deepEqual(daemon.asked, ["/v1/sessions/s1", "/v1/runs/r1/tree", "events after null of a1 in s1", "events after log.2 of a1 in s1"]);
+  assert.deepEqual(daemon.asked, ["/v1/sessions/s1", "/v1/runs/r1/tree", "events after null in session,s1", "events after log.2 in session,s1"]);
   assert.equal(session.known.value!.agent!.agent.name, "lead");
   assert.deepEqual(streams.map((one) => one.after), ["log.3"], "the stream of the page follows the load");
   daemon.events.push({ kind: "tool.finished", id: "2", tool: "Bash" });
@@ -90,8 +96,30 @@ test("a session that works is read from the start of its log once, page by page,
   assert.deepEqual(daemon.asked, [], "an event of another run asks nothing");
   streams[0]!.give(event("r1"));
   await go();
-  assert.deepEqual([daemon.asked, tools()], [["/v1/runs/r1/tree", "events after log.3 of a1 in s1"], []]);
+  assert.deepEqual([daemon.asked, tools()], [["/v1/runs/r1/tree", "events after log.3 in session,s1"], []]);
   session.stop();
+});
+
+test("whose conversation it is, is known before the log was read, and what runs is not said until then", async () => {
+  const daemon = new Daemon();
+  daemon.events = [{ kind: "tool.called", id: "1", tool: "Bash" }];
+  let release: () => void = () => {};
+  daemon.log = new Promise((done) => (release = done));
+  const { session, go, streams, tools } = running(daemon);
+  await go(0);
+  assert.equal(session.known.value!.tree.run.run.name, "export");
+  assert.deepEqual([session.known.value!.running, session.now.value, streams.length], [null, Date.parse(AT), 1]);
+  release();
+  await go();
+  assert.deepEqual(tools(), ["Bash"]);
+  // While it is read again, what was known of the calls stays.
+  daemon.log = new Promise((done) => (release = done));
+  streams[0]!.give(event("r1"));
+  await go();
+  assert.deepEqual(tools(), ["Bash"]);
+  session.stop();
+  release();
+  await settle();
 });
 
 test("a session whose turn is done is read from now on", async () => {
@@ -105,17 +133,17 @@ test("a session whose turn is done is read from now on", async () => {
   daemon.events.push({ kind: "tool.called", id: "2", tool: "Bash" });
   streams[0]!.give(event("r1"));
   await go();
-  assert.deepEqual([daemon.asked.at(-1), tools()], ["events after log.1 of a1 in s1", ["Bash"]]);
+  assert.deepEqual([daemon.asked.at(-1), tools()], ["events after log.1 in session,s1", ["Bash"]]);
   session.stop();
 });
 
 test("a worker goes by its own calls and its own end, also while the turn of its host is done", async () => {
   const daemon = new Daemon();
   daemon.state = "idle";
-  daemon.events = [{ kind: "tool.called", id: "1", tool: "Read" }];
+  daemon.events = [{ kind: "tool.called", id: "1", tool: "Read", agent: "a2" }, { kind: "tool.called", id: "2", tool: "Bash" }];
   const { session, streams, go, tools } = running(daemon, { session: "s1", agent: "a2" });
   await go(0);
-  assert.deepEqual([daemon.asked.at(-1), tools()], ["events after null of a2 in r1", ["Read"]]);
+  assert.deepEqual([daemon.asked.at(-1), tools()], ["events after null in run,r1", ["Read"]]);
   const { worker, session: host, running: calls } = session.known.value!;
   assert.equal(worker!.agent.name, "counter");
   assert.equal(nowOf(host, worker, calls).words, "A tool runs");
@@ -139,7 +167,7 @@ test("a load that fails says so and is made again, a log that is another one is 
   daemon.fails = null;
   await go(RETRY_MS);
   assert.equal(session.behind.value, false);
-  assert.equal(daemon.asked.at(-1), "events after null of a1 in s1");
+  assert.equal(daemon.asked.at(-1), "events after null in session,s1");
   const before = session.now.value!;
   await go(30_000);
   assert.equal(session.now.value! - before, 30_000 - ((before - Date.parse(AT)) % 30_000), "the time moves at the whole minute");
@@ -162,7 +190,7 @@ test("a page that is hidden gives the stream of the page back at once, and loads
   shell.live.shown();
   await go();
   assert.deepEqual(streams.map((one) => one.after), ["log.0", "log.1"], "the stream starts after the load");
-  assert.equal(session.known.value!.running.length, 1);
+  assert.equal(session.known.value!.running!.length, 1);
   shell.live.stop(true);
   session.rests();
   assert.equal(shell.live.state.value, "ended", "a credential that ended stays so");

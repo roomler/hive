@@ -1,5 +1,5 @@
-// What the view of a conversation says at its foot where the daemon refuses the stream of new lines, as Vue
-// draws it once the answers came. The rules of the stream are held without a page (`follow.test.ts`), and
+// What the view of a conversation says of whose it is, and at its foot where the daemon refuses the stream of
+// new lines, as Vue draws it once the answers came. The rules of the stream are held without a page (`follow.test.ts`), and
 // what the view does in a browser by its flows (`ends/`).
 
 import assert from "node:assert/strict";
@@ -25,8 +25,9 @@ after(async () => {
   await renderer.close();
 });
 
-/** The view of a conversation of two lines, drawn once `stream` answered the request of its stream. */
-async function drawn(stream: () => Response): Promise<string> {
+/** The view of a conversation of two lines, drawn once `stream` answered the request of its stream. `rest` answers
+ * what is asked beside the conversation, and gives nothing where no answer comes. */
+async function drawn(stream: () => Response, rest: (path: string) => object | null = () => null, agent: string | null = null): Promise<string> {
   const { default: view } = await renderer.module<{ default: Component }>("/src/transcript/Conversation.vue");
   const { SHELL } = await renderer.module<typeof import("../../src/shell/context.ts")>("/src/shell/context.ts");
   const { Api } = await renderer.module<typeof import("../../src/api/client.ts")>("/src/api/client.ts");
@@ -35,13 +36,17 @@ async function drawn(stream: () => Response): Promise<string> {
   const never = new Promise<never>(() => {});
   const api = new Api(async (target) => {
     if (target.startsWith("/v1/transcripts/s1/live")) return stream();
-    return target.startsWith("/v1/transcripts/s1") ? new Response(JSON.stringify(page(lines(1, 2), { newer: "2.a" }))) : never;
+    if (target.startsWith("/v1/transcripts/s1")) return new Response(JSON.stringify(page(lines(1, 2), { newer: "2.a" })));
+    const answer = rest(target.split("?")[0]!);
+    return answer === null ? never : new Response(JSON.stringify({ at: "2030-01-04T22:17:00.000Z", cursor: "c.1", item: answer }));
   }, { token: () => "t" });
   const shell = { api, live: new LiveHub(clock, () => never), clock, installation: ref({ zone: "UTC", serves: [] }), projects: ref([]), chosen: ref(null), within: computed(() => []), goWithin: () => {} };
-  const app = createSSRApp(view, { whose: { session: "s1", agent: null } }).provide(SHELL, shell as never);
+  const app = createSSRApp(view, { whose: { session: "s1", agent } }).provide(SHELL, shell as never);
   // Vue waits for this before it draws a component, and the answers come meanwhile.
   app.mixin({
     async serverPrefetch() {
+      // What the page follows beside the conversation is asked for at the first move of its clock.
+      clock.move(0);
       for (let turn = 0; turn < 20; turn += 1) await new Promise((done) => setImmediate(done));
     },
   });
@@ -61,4 +66,42 @@ test("where the daemon has no place for the stream, the foot says that and no re
   const html = await drawn(() => new Response(JSON.stringify({ error: "busy", message: "No place." }), { status: 503 }));
   assert.ok(html.includes('<p class="stream">Hive serves as many conversations at once as it can.'), html.slice(html.indexOf("<footer")));
   assert.ok(!html.includes("The daemon refused"));
+});
+
+const LIVE = (): Response => new Response(JSON.stringify({ error: "busy", message: "No place." }), { status: 503 });
+
+/** The run of the session, whose log never answers. */
+function run(project: string, name: string, placement: object, state = "running", lead = "lead") {
+  const session = { session: { id: "s1", agent: "a1", generation: 2, started_at: "2030-01-04T21:40:00.000Z", end: null, placement }, run: "r1", state, since: "2030-01-04T22:14:00.000Z" };
+  const tree = { run: { run: { id: "r1", name }, project_path: project }, sessions: [session], agents: [{ agent: { id: "a1", name: lead } }, { agent: { id: "a2", name: "counter", end: null }, started_at: "2030-01-04T22:02:00.000Z" }] };
+  return (path: string): object | null => (path === "/v1/sessions/s1" ? session : path === "/v1/runs/r1/tree" ? tree : null);
+}
+/** The text of the part of the page between two marks, without its tags. */
+const said = (html: string, from: string, to: string): string => {
+  const part = html.slice(html.indexOf(from), html.indexOf(to, html.indexOf(from)));
+  return part.split("<").map((piece) => piece.slice(piece.indexOf(">") + 1)).join("").trim();
+};
+const top = (html: string): string => said(html, '<div class="top">', '<header class="about">');
+const about = (html: string): string => said(html, '<p class="of">', "</p>");
+
+test("the head says whose conversation it is as soon as the run is there, while the log is still read", async () => {
+  const html = await drawn(LIVE, run("shop/backend", "export-214", { kind: "observed", model: "model-a" }));
+  assert.equal(top(html), "shop/backend / export-214 leadin a turn since 22:14");
+  assert.equal(about(html), "session 2 of lead run shop/backend/export-214 started 21:40 with model-a");
+  assert.ok(said(html, '<p class="now">', "</p>").startsWith("The agent works since 22:14, 3m"), html.slice(html.indexOf("<footer")));
+  const other = await drawn(LIVE, run("shop", "export", { kind: "observed", model: null }, "idle"));
+  assert.ok(top(other).endsWith("idle since 22:14") && about(other).endsWith("started 21:40"), "a model that is not known is not said");
+});
+
+test("the head of a worker names the worker and its own start, and no model of its host", async () => {
+  const html = await drawn(LIVE, run("shop", "export", { kind: "observed", model: "model-a" }, "idle"), "a2");
+  assert.ok(top(html).startsWith("shop / export counterworks since 22:02"), top(html));
+  assert.equal(about(html), "in-session worker of lead run shop/export started 22:02");
+});
+
+test("a name in the head is text, and what hides in it is seen", async () => {
+  const html = await drawn(LIVE, run("shop<b>\u{202e}x", "ex\u{200b}port", { kind: "observed", model: "m\u{202e}" }, "running", "le\u{202e}ad"));
+  assert.ok(html.includes("shop&lt;b&gt;\\u{202e}x") && html.includes("ex\\u{200b}port") && html.includes("m\\u{202e}"), top(html));
+  assert.ok(html.includes("session 2 of <bdi>le\\u{202e}ad</bdi>"), about(html));
+  assert.ok(!html.includes("\u{202e}") && !html.includes("\u{200b}") && !html.includes("<b>"));
 });
