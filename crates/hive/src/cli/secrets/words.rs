@@ -75,7 +75,8 @@ usage: hive secrets [list]
 --project <id>, --role <name> and --node <id>, each as often as needed; a kind
 that no word names reaches every one of its kind.
 A value is typed at the prompt, which does not echo it, or given on the
-standard input.
+standard input. The prompt reads one line: a value of several lines is given
+on the standard input, as in hive secrets rotated <handle> < FILE.
 ";
 
 /// Why the words are wrong. It never holds a word that the person typed.
