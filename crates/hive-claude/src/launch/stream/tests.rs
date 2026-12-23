@@ -1,7 +1,7 @@
 //! The tests of the stream of a launched session.
 
 use hive_adapter::{
-    Cx, Declaration, Input, Known, Observed, OpenCall, OpenRequest, Skipped, Standing, Tree,
+    Asked, Cx, Declaration, Input, Known, Observed, OpenCall, OpenRequest, Skipped, Standing, Tree,
     Warning,
 };
 use hive_core::account::Limit;
@@ -643,6 +643,40 @@ fn a_skip_names_what_it_could_not_read() {
             panic!("an unreadable line: {skipped:?}");
         };
         assert!(what.starts_with("a "), "{what}");
+    }
+}
+
+/// The words of a call go with its own request, as the very text that stands on the line: its spaces,
+/// the order of its fields, a field that stands twice and half of a character. A line of a call that no yes could answer
+/// gives none.
+#[test]
+fn the_words_of_a_call_go_with_its_request_as_they_stand_on_the_line() {
+    let known = Launched::holding(vec![(CALL, "Bash")]);
+    let observe_call = |line: &[u8]| observed_with(line, &known, Some(TESTED));
+    let shown = r#"{ "file":"b", "command": "rm \u0061", "command":"ls \ud83d",  "n":1.0 }"#;
+    let whole = String::from_utf8(bytes(&asked("Bash", CALL))).expect("a line of text");
+    let line = whole.replace(r#"{"command":"ls"}"#, shown);
+    assert_ne!(line, whole);
+    let observed = observe_call(line.as_bytes());
+    let request = observed
+        .events
+        .iter()
+        .find(|event| matches!(event.data, Data::PermissionRequested(_)))
+        .expect("the call asks")
+        .id;
+    assert_eq!(observed.asked, [Asked::new(request, shown.into())]);
+    let Some(Waits::Asked(_, waiting)) = waits(line.as_bytes()) else {
+        panic!("the call does not wait");
+    };
+    assert_eq!(
+        waiting.input.get(),
+        shown,
+        "what is shown is not what waits"
+    );
+    let twice = line.replace(r#""input":"#, r#""input":{"command":"pwd"},"input":"#);
+    for odd in [&twice, &whole.replace(r#"{"command":"ls"}"#, "null")] {
+        assert_eq!(waits(odd.as_bytes()), None, "{odd}");
+        assert_eq!(observe_call(odd.as_bytes()).asked, [], "{odd}");
     }
 }
 

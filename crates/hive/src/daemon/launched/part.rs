@@ -154,11 +154,11 @@ use hive_adapter::{
     Launch, Observed, Reach, Sink, Standing, Steer, Tested, Tree,
 };
 use hive_claude::launch::control::{
-    AsksAQuestion, Came, ClaudeControl, Definitions, Logins, Observing, Seams, account, id_of,
+    AsksAQuestion, Came, ClaudeControl, Definitions, Judged, Logins, Observing, Seams, account,
+    id_of,
 };
 use hive_claude::launch::spawn::{Held, Spawn, Untold, WrittenBefore};
 use hive_core::clock::{Clock, Entropy};
-use hive_core::event::permission::PermissionVerdict;
 use hive_core::event::session::Ended;
 use hive_core::event::{Data, Event, EventFields, EventId, Source};
 use hive_core::id::{AgentId, ExternalId, NodeId, RunId, SessionId, TurnId};
@@ -536,6 +536,7 @@ pub enum Outcome {
     /// The call asks the person a question, and a yes gives it no answer. It waits on.
     AsksAQuestion,
     /// The session was not given it, and the call may wait still: the log does not hold its event,
+    /// the call that waits has another input than the person was shown,
     /// the session was stopped first, its keeper took no ask, or the part stopped.
     NotReached,
     /// The session may have it and may not: it went out to the keeper, and nothing told what came of
@@ -552,7 +553,7 @@ pub(super) struct Answer {
     session: SessionId,
     /// The harness's id of the call that waits.
     call: ExternalId,
-    verdict: PermissionVerdict,
+    judged: Judged,
     /// Who is told, until they were.
     told: Mutex<Option<Told>>,
     /// Whether a try went out to the keeper that then did not say what came of it.
@@ -628,9 +629,11 @@ impl fmt::Display for NotHeld {
 impl std::error::Error for NotHeld {}
 
 impl Answers {
-    /// Hands the part the person's `verdict` on the permission that `session` asked for, for the
+    /// Hands the part what the person `judged` of the permission that `session` asked for, for the
     /// call `call`, the harness's id that `permission.requested` names. `record` is the event that
-    /// records the answer.
+    /// records the answer. A yes names the input that the person was shown, and is given only where
+    /// the call that waits has that input, byte for byte: where it has another, the session is given
+    /// nothing, the call waits on, and the answer is told as [`Outcome::NotReached`].
     ///
     /// The job of the store's writer that writes that event may call this once it wrote it, before
     /// its commit, as the commands of the part do: the part waits for the writer to pass the job,
@@ -651,7 +654,7 @@ impl Answers {
         record: EventId,
         session: SessionId,
         call: ExternalId,
-        verdict: PermissionVerdict,
+        judged: Judged,
         told: impl FnOnce(Outcome) + Send + 'static,
     ) -> Result<(), NotHeld> {
         if !self
@@ -679,7 +682,7 @@ impl Answers {
                 Answer {
                     session,
                     call,
-                    verdict,
+                    judged,
                     told: Mutex::new(Some(Box::new(told))),
                     out: AtomicBool::new(false),
                     diagnostics: part.diagnostics.clone(),
@@ -2627,7 +2630,7 @@ impl Worker {
         let error = match self.control.answer_permission(
             &reach,
             &answer.call,
-            answer.verdict,
+            &answer.judged,
             tested,
             &record.to_string(),
         ) {

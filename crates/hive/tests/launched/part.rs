@@ -42,7 +42,7 @@ use hive_api::server::Answer;
 use hive_api::server::read::World;
 use hive_claude::adapter::{declaration, harness};
 use hive_claude::launch::args::Definition;
-use hive_claude::launch::control::{Definitions, Logins, Observing};
+use hive_claude::launch::control::{Definitions, Judged, Logins, Observing};
 use hive_claude::launch::env::Login;
 use hive_claude::launch::spawn::Spawn as _;
 use hive_claude::setup::{Entries, Form, STATUS_WORDS};
@@ -4919,12 +4919,29 @@ fn answer_of(
     call: &str,
     verdict: PermissionVerdict,
 ) -> Result<mpsc::Receiver<Outcome>, NotHeld> {
+    let judged = match verdict {
+        PermissionVerdict::Allow => Judged::Yes {
+            shown: SHOWN.into(),
+        },
+        PermissionVerdict::Deny => Judged::No,
+    };
+    judged_of(record, answers, session, call, judged)
+}
+
+/// [`answer_of`], with what the person was shown of the call.
+fn judged_of(
+    record: EventId,
+    answers: &Answers,
+    session: SessionId,
+    call: &str,
+    judged: Judged,
+) -> Result<mpsc::Receiver<Outcome>, NotHeld> {
     let (told, became) = mpsc::channel();
     answers.answer(
         record,
         session,
         ExternalId::from_reported(call).expect("an id of a call"),
-        verdict,
+        judged,
         move |answered| {
             let _ = told.send(answered);
         },
@@ -4939,6 +4956,9 @@ fn became(handed: Result<mpsc::Receiver<Outcome>, NotHeld>) -> Outcome {
         .recv_timeout(WAIT)
         .expect("the part tells what became of each answer: look at Answer in crates/hive/src/daemon/launched/part.rs")
 }
+
+/// The input of the call of [`asks`], as the fake harness writes it on its stream.
+const SHOWN: &str = r#"{"input":"git push"}"#;
 
 /// The step in which a session asks for the permission of the call `id` of `tool`.
 fn asks(id: &str, tool: &str) -> Step {
@@ -5048,6 +5068,32 @@ fn the_persons_answers_reach_the_launched_session_that_asked_and_no_other() {
         "an answer that nothing waits for is sent"
     );
 
+    // The person was shown another call than the one that waits. The daemon's log quotes neither.
+    let shown = SHOWN.replace("git push", "git pull");
+    let another = Judged::Yes { shown };
+    assert_eq!(
+        became(judged_of(
+            a_record(&daemon),
+            &answers,
+            session,
+            "call-1",
+            another
+        )),
+        Outcome::NotReached,
+        "a yes to another call than the one that was shown is not told as not reached"
+    );
+    daemon.within("the daemon's log says why", || {
+        daemon
+            .diagnosed()
+            .contains("the person was shown another input")
+    });
+    assert!(
+        !daemon.diagnosed().contains("git pu"),
+        "{}",
+        daemon.diagnosed()
+    );
+    assert_eq!(verdicts(&kit), [""; 0], "a yes to another call is sent");
+
     let first = a_record(&daemon);
     assert_eq!(
         became(answer_of(first, &answers, session, "call-1", yes)),
@@ -5088,7 +5134,7 @@ fn the_persons_answers_reach_the_launched_session_that_asked_and_no_other() {
             && kinds[kinds_before.len()..]
                 .iter()
                 .all(|kind| Some(kind) == kinds_before.last())
-            && kinds.len() == kinds_before.len() + 8,
+            && kinds.len() == kinds_before.len() + 9,
         "the part wrote an event of an answer, which the caller records"
     );
     assert_eq!(
@@ -6275,7 +6321,7 @@ fn an_answer_that_the_part_does_not_take_is_told_too() {
             a_record(&daemon),
             session,
             ExternalId::from_reported("call-9").expect("an id"),
-            PermissionVerdict::Allow,
+            Judged::No,
             |_| panic!("the thread of the part ends here, as the test means it to"),
         )
         .expect("the session is held");
