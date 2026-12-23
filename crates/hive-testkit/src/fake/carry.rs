@@ -49,6 +49,7 @@
 //! of the harness can be, so that a reader of the output of the session waited for the command to
 //! its own end. Only the command itself is ended: a process that it started in its turn is not.
 
+use std::ffi::{OsStr, OsString};
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 use std::net::SocketAddr;
@@ -154,6 +155,23 @@ impl Wire {
     /// thread (the module doc, Through a command).
     pub fn commands(&self) -> Commands {
         self.commands.clone()
+    }
+
+    /// Runs a command that waits as the hook of a harness does, as one of the commands that end with
+    /// their session, within `wait_ms` milliseconds or the wait of every hook where it is `None`. A
+    /// command that fails or does not answer in time gives no answer, and the harness goes on.
+    pub fn hook(&self, argv: &[OsString], input: &[u8], wait_ms: Option<u64>) -> Option<Vec<u8>> {
+        let wait = wait_ms.map_or_else(|| self.wait(), |wait| Duration::from_millis(wait.max(1)));
+        self.commands.run(argv, input, wait).unwrap_or_else(|error| {
+            // A message, let go where it cannot be written, as below.
+            let _ = io::stderr().write_all(
+                format!(
+                    "hive-fake-harness: the harness goes on without an answer to a hook of --settings: {error}\n"
+                )
+                .as_bytes(),
+            );
+            None
+        })
     }
 
     /// The wait for the answer to a hook, at least a millisecond.
@@ -309,7 +327,12 @@ impl Commands {
 
     /// Runs a command as [`command`] says, as one of these commands: it starts none once they
     /// ended, and gives no answer where they were ended while it ran.
-    fn run(&self, argv: &[String], input: &[u8], wait: Duration) -> io::Result<Option<Vec<u8>>> {
+    fn run<Word: AsRef<OsStr>>(
+        &self,
+        argv: &[Word],
+        input: &[u8],
+        wait: Duration,
+    ) -> io::Result<Option<Vec<u8>>> {
         let Some((program, args)) = argv.split_first() else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
