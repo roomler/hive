@@ -102,6 +102,18 @@ pub trait Keeper: Clone + Send + Sync + 'static {
         then();
     }
 
+    /// Whether the journal of the store is long, so that what gives way to the hooks waits. A keeper
+    /// whose store has no journal never says so.
+    fn is_long(&self) -> bool {
+        false
+    }
+
+    /// Whether the journal of the store reached its last bound since this was asked last, where a
+    /// job waits for its copy however long it takes.
+    fn reached_last(&self) -> bool {
+        false
+    }
+
     /// Reads the store as a job of this keeper sees it: the writer's own view, which holds what the
     /// jobs before the job in its open group wrote before the group commits. `read` is called once.
     fn own_view(writer: &Self::Writer, read: &mut dyn FnMut(&dyn Reader));
@@ -204,6 +216,14 @@ impl Keeper for Log {
     /// (`hive_store::sqlite::syncer`, What waits for a sync).
     fn once_synced(&self, then: Box<dyn FnOnce() + Send>) {
         self.syncs().once_synced(then);
+    }
+
+    fn is_long(&self) -> bool {
+        self.depth().is_long()
+    }
+
+    fn reached_last(&self) -> bool {
+        self.depth().reached_last()
     }
 
     /// The writer of the store on SQLite is a reader of its own view (`hive_store::sqlite`).

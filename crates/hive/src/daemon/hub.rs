@@ -289,6 +289,10 @@ use crate::scheduler::{self, Scheduler, Seams};
 /// before the error (the module doc, A fold that fails).
 const UNFOLDED: &str = "hive daemon: the projections did not follow the log, as the store failed, so they stand empty until a fold passes, which the next hook or the next tick asks for";
 
+/// What the daemon says where the journal of the store reached its last bound
+/// ([`Hub::say_long_journal`]).
+const LONG_JOURNAL: &str = "hive daemon: the disk of the home is too slow for the store: the journal of the store grew to its last bound, about 320 MiB, so the hooks wait there until the disk has taken a copy of it, however long that takes";
+
 /// What the daemon says where a fold of the log into the projections passed after one that
 /// failed.
 const FOLLOWS_AGAIN: &str = "hive daemon: the projections follow the log again";
@@ -582,6 +586,12 @@ trait Hands<S>: Send + Sync {
 
     /// Calls `then` once the store is synced through every write that was answered before.
     fn once_synced(&self, then: Box<dyn FnOnce() + Send>);
+
+    /// Whether the journal of the store is long ([`Keeper::is_long`]).
+    fn is_long(&self) -> bool;
+
+    /// Whether that journal reached its last bound ([`Keeper::reached_last`]).
+    fn reached_last(&self) -> bool;
 }
 
 impl<K: Keeper> Hands<K::Writer> for K {
@@ -600,6 +610,14 @@ impl<K: Keeper> Hands<K::Writer> for K {
 
     fn once_synced(&self, then: Box<dyn FnOnce() + Send>) {
         Keeper::once_synced(self, then);
+    }
+
+    fn is_long(&self) -> bool {
+        Keeper::is_long(self)
+    }
+
+    fn reached_last(&self) -> bool {
+        Keeper::reached_last(self)
     }
 }
 
@@ -2953,6 +2971,26 @@ where
     /// The jobs of the hub that the keeper holds, to which an input of a part gives way.
     pub fn flight(&self) -> Arc<Flight> {
         Arc::clone(&self.flight)
+    }
+
+    /// What says whether the journal of the store is long, asked with no lock of the hub held: the
+    /// fold gives way to it (`listen.rs`). That of a hub that writes its store itself never is.
+    pub fn long_journal(&self) -> impl Fn() -> bool + Send + Sync + use<S> {
+        let keeper = match &self.writes {
+            Writes::Kept(keeper) => Some(Arc::clone(keeper)),
+            Writes::Own(_) | Writes::Gone => None,
+        };
+        move || keeper.as_ref().is_some_and(|keeper| keeper.is_long())
+    }
+
+    /// Says where the journal of the store reached its last bound since a tick of the ends asked last
+    /// ([`LONG_JOURNAL`]).
+    fn say_long_journal(&self) {
+        if let Writes::Kept(keeper) = &self.writes
+            && keeper.reached_last()
+        {
+            self.diagnostics.say(LONG_JOURNAL.to_owned());
+        }
     }
 
     /// The clock of the daemon, which a part is given at its start (`parts.rs`).
@@ -5890,6 +5928,7 @@ mod tests {
     };
     use crate::cli::tree::render;
     use crate::daemon::diagnostics::Diagnostics;
+    use crate::daemon::keep::{Busy, Keeper};
 
     const PORT: u16 = 4317;
 
@@ -7157,6 +7196,50 @@ mod tests {
         let tree = newest_tree(&mut hub, &bearer);
         assert_eq!(tree.run.run.id, run);
         assert_eq!(tree.agents.len(), 2, "the coordinator and its worker");
+    }
+
+    /// A keeper of a test whose journal reached its last bound where the test says so, and which
+    /// takes no job.
+    #[derive(Clone)]
+    struct AtLast(Arc<core::sync::atomic::AtomicBool>);
+
+    impl Keeper for AtLast {
+        type Writer = MemoryStore;
+
+        fn try_run<R, J, D>(&self, _: J, _: D) -> Result<(), Busy>
+        where
+            R: Send + 'static,
+            J: FnOnce(&mut MemoryStore) -> Result<R, StoreError> + Send + 'static,
+            D: FnOnce(Result<R, StoreError>) + Send + 'static,
+        {
+            Err(Busy::Full)
+        }
+
+        fn reached_last(&self) -> bool {
+            self.0.swap(false, Ordering::SeqCst)
+        }
+
+        fn own_view(writer: &MemoryStore, read: &mut dyn FnMut(&dyn Reader)) {
+            read(&writer.reader());
+        }
+    }
+
+    /// The tick of the ends says that the journal of the store reached its last bound, once each time
+    /// that it did.
+    #[test]
+    fn a_tick_says_once_that_the_journal_reached_its_last_bound() {
+        let clock = Arc::new(SimulatedClock::new(start()));
+        let (mut hub, _) = hub(&clock);
+        let queue = hub.own_queue();
+        let reached = Arc::new(core::sync::atomic::AtomicBool::new(false));
+        hub.hand_over(|_| Ok((AtLast(Arc::clone(&reached)), ())))
+            .expect("the keeper of the test takes the store");
+        hub.tick();
+        assert_eq!(queue.taken(), "", "below the last bound");
+        reached.store(true, Ordering::SeqCst);
+        hub.tick();
+        hub.tick();
+        assert_eq!(queue.taken(), format!("{}\n", super::LONG_JOURNAL));
     }
 
     /// A session starts once. Claude Code reports the start of a session again when it compacts

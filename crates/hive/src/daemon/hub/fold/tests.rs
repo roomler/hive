@@ -8,7 +8,7 @@
 use core::num::{NonZeroU64, NonZeroUsize};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use hive_api::contract::door::{Door, Token};
@@ -58,9 +58,9 @@ use super::{
 };
 use crate::daemon::diagnostics::{Diagnostics, Queue};
 use crate::daemon::harness::Role;
-use crate::daemon::keep::QUEUE_OF_JOBS;
 use crate::daemon::keep::testing::Holding;
-use crate::daemon::listen::{CLOSE_EVERY, tick_of_the_ends};
+use crate::daemon::keep::{Busy, Keeper, QUEUE_OF_JOBS};
+use crate::daemon::listen::{CLOSE_EVERY, tick_of_the_ends, tick_within};
 use crate::daemon::served::Handing;
 use crate::daemon::sources::{Process, Seen, Shown};
 use crate::daemon::stamp::{STAMP, Stamp};
@@ -3041,6 +3041,103 @@ fn the_tick_of_the_daemon_watches_and_forgets_only_where_it_counts() {
     );
     let hub = Arc::into_inner(hub).expect("the test holds the hub alone");
     bench.back(hub.into_inner().expect("the hub"));
+}
+
+/// The writer thread of the store as the keeper of a test, whose journal is long while the test says
+/// so, with how often it was asked.
+#[derive(Clone)]
+struct LongJournal {
+    log: Log,
+    long: Arc<AtomicBool>,
+    asked: Arc<AtomicUsize>,
+}
+
+impl Keeper for LongJournal {
+    type Writer = SqliteStore;
+
+    fn try_run<R, J, D>(&self, job: J, done: D) -> Result<(), Busy>
+    where
+        R: Send + 'static,
+        J: FnOnce(&mut SqliteStore) -> Result<R, StoreError> + Send + 'static,
+        D: FnOnce(Result<R, StoreError>) + Send + 'static,
+    {
+        Keeper::try_run(&self.log, job, done)
+    }
+
+    fn is_long(&self) -> bool {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.long.load(Ordering::SeqCst)
+    }
+
+    fn own_view(writer: &SqliteStore, read: &mut dyn FnMut(&dyn hive_store::contract::Reader)) {
+        <Log as Keeper>::own_view(writer, read);
+    }
+}
+
+/// The tick of the daemon folds nothing while the journal of the store is long, and nothing while the
+/// writer holds a job of the hub, and folds once neither stands. The bounds of both waits are none
+/// that the test reaches.
+#[test]
+fn the_tick_of_the_daemon_folds_nothing_while_a_hook_or_a_long_journal_waits() {
+    const NEVER: core::time::Duration = core::time::Duration::from_secs(3_600);
+    for long_journal in [true, false] {
+        let hooks = session_of_the_week();
+        let (first, _) = hooks[0];
+        let mut bench = Bench::new("fold-gives-way", first.at);
+        let rows = bench.store_reader();
+        let folded = || rows.folded().expect("the rows read").len();
+        let mut hub = bench.hub(true);
+        for (stamp, input) in &hooks {
+            post(&bench, &mut hub, stamp, input);
+        }
+        bench.clock.set(after(bench.clock.now(), 2 * DAY_MS));
+        let long = Arc::new(AtomicBool::new(long_journal));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let running = hub
+            .hand_over(|store| {
+                let (log, running) = Log::start(store, QUEUE_OF_JOBS)?;
+                let (long, asked) = (Arc::clone(&long), Arc::clone(&asked));
+                Ok((LongJournal { log, long, asked }, running))
+            })
+            .expect("the writer takes the store");
+        let flight = hub.flight();
+        let aloft = (!long_journal).then(|| flight.flying(bench.clock.now()));
+        let hub = Arc::new(Mutex::new(hub));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime of the test");
+        let ticking = Arc::clone(&hub);
+        let tick = runtime.spawn(async move { tick_within(&ticking, (NEVER, NEVER)).await });
+        let deadline = Deadline::after(core::time::Duration::from_secs(30));
+        // A step that waits for the journal asks again, and one that waits for a job watches.
+        while !match long_journal {
+            true => asked.load(Ordering::SeqCst) > 2,
+            false => flight.watching() > 0,
+        } {
+            assert!(
+                !deadline.passed(),
+                "the tick gives way (a long journal: {long_journal})"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            folded(),
+            0,
+            "nothing folds (a long journal: {long_journal})"
+        );
+        long.store(false, Ordering::SeqCst);
+        drop(aloft);
+        flight.wake();
+        runtime.block_on(tick).expect("the tick ends");
+        assert!(folded() > 0, "the session folds once nothing waits");
+        drop(hub);
+        running
+            .stop()
+            .expect("the writer stops")
+            .close()
+            .expect("the store closes");
+    }
 }
 
 /// A receiver of telemetry of a test, which reads a body as the texts of events, one a line, as a

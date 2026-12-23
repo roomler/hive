@@ -2595,6 +2595,14 @@ async fn close_on_the_tick(hub: Arc<Mutex<Hub<SqliteStore>>>) {
 /// module doc, The serving). It gives the wait of the timer before the next tick
 /// (`Hub::ticked`).
 pub(super) async fn tick_of_the_ends(hub: &Arc<Mutex<Hub<SqliteStore>>>) -> Duration {
+    tick_within(hub, FOLD_WAITS_MOST).await
+}
+
+/// [`tick_of_the_ends`], each step of whose fold gives way for up to `most` ([`fold_gives_way`]).
+pub(super) async fn tick_within(
+    hub: &Arc<Mutex<Hub<SqliteStore>>>,
+    most: (Duration, Duration),
+) -> Duration {
     // The watch of the harnesses and the forget of the takes count the ticks, and run on a
     // tick of a minute at the soonest, while the ticks that fold come back to back
     // (`hub/fold.rs`, The tick).
@@ -2624,7 +2632,13 @@ pub(super) async fn tick_of_the_ends(hub: &Arc<Mutex<Hub<SqliteStore>>>) -> Dura
     // hub, and the job of each step's rows is waited for outside the lock of the hub, behind
     // the jobs of the hooks handed before it, before the next step (`hub/fold.rs`). Whether
     // another step follows is read once the job is kept, as the job may leave rows to it.
-    while let Some(waiting) = on_the_hub(hub, Hub::fold_ended).await {
+    let gives_way = on_the_hub(hub, |hub| (hub.flight(), hub.long_journal(), hub.ending())).await;
+    while let Some(waiting) = {
+        if let Some((flight, is_long, ending)) = &gives_way {
+            fold_gives_way(flight, (is_long, &|| ending.ended()), most).await;
+        }
+        on_the_hub(hub, Hub::fold_ended).await
+    } {
         if let Some(waiting) = waiting {
             let _ = waiting.kept().await;
         }
@@ -2639,6 +2653,43 @@ pub(super) async fn tick_of_the_ends(hub: &Arc<Mutex<Hub<SqliteStore>>>) -> Dura
     // minute, so that what stands unfolded past the hold is what the hooks ended in a tick and that
     // wait (`hub/fold.rs`, The tick).
     on_the_hub(hub, Hub::ticked).await.unwrap_or(CLOSE_EVERY)
+}
+
+/// The longest that a step of the fold waits for the jobs of the hub that the writer holds, and for
+/// the journal of the store where it is long. A stream of hooks that leaves the writer no moment
+/// would keep the groups that ended in memory for good without a bound, so that memory grew with the
+/// week. A step has an effect on a hook of one job of the writer at most.
+const FOLD_WAITS_MOST: (Duration, Duration) = (Duration::from_millis(250), Duration::from_secs(5));
+
+/// How long a step of the fold waits before it looks at the journal again.
+const FOLD_LOOKS: Duration = Duration::from_millis(50);
+
+/// Gives way before a step of the fold: until no pass of the checkpointer is behind a long journal,
+/// so that the fold does not lengthen what the hooks may come to wait for, and then until the writer
+/// holds no job of the hub, each for its part of `most` at the longest, and until the daemon stops
+/// at the longest ([`stop_begins`]).
+async fn fold_gives_way(
+    flight: &Flight,
+    (is_long, stops): (&(dyn Fn() -> bool + Sync), &(dyn Fn() -> bool + Sync)),
+    most: (Duration, Duration),
+) {
+    let (jobs, journal) = most;
+    let mut journal = Deadline::after(journal);
+    let mut watch = flight.watch();
+    while is_long() && !stops() {
+        tokio::select! {
+            biased;
+            () = &mut journal => break,
+            _ = watch.changed() => (),
+            () = Deadline::after(FOLD_LOOKS) => (),
+        }
+    }
+    let mut jobs = Deadline::after(jobs);
+    tokio::select! {
+        biased;
+        _ = watch.wait_for(|aloft| aloft.jobs == 0 || stops()) => (),
+        () = &mut jobs => (),
+    }
 }
 
 /// The last step of the tick of the ends: the hub forgets the takes that are due under its lock
@@ -12682,6 +12733,61 @@ mod tests {
         assert_eq!(noted(), [b"one".to_vec(), b"two".to_vec()]);
         drop(aloft);
         running.stop().expect("the keeper stops");
+    }
+
+    /// A step of the fold on a task of its own, which gives way while `long` or a job of `flight`
+    /// stands and `stopped` does not: the channel on which it says that it went on.
+    fn a_step_gives_way(
+        runtime: &tokio::runtime::Runtime,
+        (flight, long, stopped): (&Arc<Flight>, &Arc<AtomicBool>, &Arc<AtomicBool>),
+        most: (Duration, Duration),
+    ) -> mpsc::Receiver<()> {
+        let (went, goes) = mpsc::channel();
+        let (flight, long, stopped) = (Arc::clone(flight), Arc::clone(long), Arc::clone(stopped));
+        runtime.spawn(async move {
+            let looks: (&(dyn Fn() -> bool + Sync), &(dyn Fn() -> bool + Sync)) =
+                (&|| long.load(Ordering::SeqCst), &|| {
+                    stopped.load(Ordering::SeqCst)
+                });
+            fold_gives_way(&flight, looks, most).await;
+            let _ = went.send(());
+        });
+        goes
+    }
+
+    /// A step of the fold waits while the journal of the store is long and while the writer holds a
+    /// job of the hub, and goes on once neither stands, once its bound passed, or once the daemon
+    /// stops. The bounds are none that a test reaches, or none at all, so no time decides.
+    #[test]
+    fn a_step_of_the_fold_gives_way_to_a_long_journal_and_to_the_jobs_of_the_hub() {
+        let runtime = runtime_of_parts();
+        let flight = Arc::new(Flight::default());
+        let (long, stopped) = (Arc::new(AtomicBool::new(true)), Arc::default());
+        let on = (&flight, &long, &stopped);
+        let aloft = flight.flying(long_ago());
+        let goes = a_step_gives_way(&runtime, on, (NEVER, NEVER));
+        assert!(comes(|| flight.watching() > 0), "the step gives way");
+        drop(aloft);
+        assert!(goes.try_recv().is_err(), "the journal is long");
+        let aloft = flight.flying(long_ago());
+        long.store(false, Ordering::SeqCst);
+        flight.wake();
+        assert!(goes.try_recv().is_err(), "the writer holds a job");
+        drop(aloft);
+        goes.recv_timeout(WAIT).expect("nothing holds the step");
+
+        let _aloft = flight.flying(long_ago());
+        long.store(true, Ordering::SeqCst);
+        let goes = a_step_gives_way(&runtime, on, (Duration::ZERO, Duration::ZERO));
+        goes.recv_timeout(WAIT)
+            .expect("the bounds of the step passed");
+
+        let goes = a_step_gives_way(&runtime, on, (NEVER, NEVER));
+        assert!(comes(|| flight.watching() > 0), "the step gives way");
+        assert!(goes.try_recv().is_err(), "the journal is long");
+        stopped.store(true, Ordering::SeqCst);
+        flight.wake();
+        goes.recv_timeout(WAIT).expect("the daemon stops");
     }
 
     /// The stop of the serving begins the stop of the parts ([`stop_begins`]), which wakes a body

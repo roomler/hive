@@ -17,7 +17,9 @@
 //!   what its groups hold and not what memory holds: read over the whole of memory it was some 95
 //!   percent of a step at the soak's scale, and a step past [`STEP_MS`] folded one group.
 //!   The tick waits for the job of a step outside the lock of the hub before it
-//!   takes the next, so that the hooks go between two steps. It asks the jobs of
+//!   takes the next, so that the hooks go between two steps. Before each step it gives way, for a
+//!   bounded time, while the journal of the store is long and while the writer holds a job of the
+//!   hub (`fold_gives_way` of `listen.rs`). It asks the jobs of
 //!   the scheduler what they say of each group before the group leaves the projections
 //!   (`Scheduler::folding`), and says each line once, once its group folded. The hub hands the rows
 //!   of a step to the writer of the store as one job, so that the rows have one writer. The job
@@ -1436,8 +1438,10 @@ where
     /// that the waits asked since the last that counted ([`Hub::ticked`]) add to a minute for, by
     /// the waits alone, so that no step of the clock of the hub brings a tick that counts sooner. A
     /// tick that follows a tick that folded no group so counts, as its wait was a minute, and every
-    /// tick of a hub that does not fold counts.
+    /// tick of a hub that does not fold counts. Each tick says where the journal of the store reached
+    /// its last bound since the tick before.
     pub fn tick(&mut self) -> bool {
+        self.say_long_journal();
         let Some(fold) = self.fold.as_mut() else {
             return true;
         };
