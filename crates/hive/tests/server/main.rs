@@ -870,29 +870,34 @@ fn the_store_holds_every_line_of_the_log_of_the_events_of_the_property() {
 
 /// A page token that no page of the server made, on every list that pages, and a project that
 /// names nothing on every route that takes a project: each is `400 bad_parameter`, named. A route
-/// of a resource that this build does not serve is `501 not_built` whatever its query, as the
-/// check expects of such a server. Those resources are every one that is neither served nor
-/// reserved, as the server's list of what it serves gives them, so that a resource that a contract
-/// change adds before the server serves it is held here. The set follows `SERVES` and
-/// holds no floor of what is served: `every_route_answers_the_golden_views_of_each_checkpoint`
-/// asks every resource of `SERVES` for an answer.
+/// of a resource that this build does not serve, a command among them, is `501 not_built` whatever
+/// its query and its body, as the check expects of such a server. Those resources are every one that
+/// is neither served nor reserved, as the server's list of what it serves gives them, so that a
+/// resource that a contract change adds before the server serves it is held here, also one that has
+/// commands alone. The set follows `SERVES` and holds no floor of what is served:
+/// `every_route_answers_the_golden_views_of_each_checkpoint` asks every resource of `SERVES` for an
+/// answer.
 #[test]
 fn a_token_that_no_page_made_and_an_unknown_project_are_refused_on_every_route() {
     let (_mock, mut served, _home) = servers(&hive_testkit::mock_api::seed::folder());
     let unknown = projects_of(&served).pop().expect("an unknown project");
     let mut unserved = BTreeSet::new();
-    for route in ROUTES.iter().filter(|route| route.method.name() == "GET") {
+    for route in ROUTES {
         let takes = |name: &str| route.query.params.iter().any(|param| param.name == name);
-        let path = route.example_path();
+        let (method, path) = (route.method.name(), route.example_path());
         if !SERVES.contains(&route.resource) {
-            let answer = served.ask("GET", &format!("{path}?next=p.1.x&project={unknown}"), b"");
+            // The command has neither the header that names it nor a body: nobody comes to read them.
+            let answer = served.ask(method, &format!("{path}?next=p.1.x&project={unknown}"), b"");
             let problem: Problem = serde_json::from_slice(&answer.body).expect("a problem");
             assert_eq!(
                 (answer.status, problem.error, problem.parameter.as_deref()),
                 (501, ErrorCode::NotBuilt, None),
-                "{path}"
+                "{method} {path}"
             );
             unserved.insert(route.resource.name());
+            continue;
+        }
+        if method != "GET" {
             continue;
         }
         if takes("next") {
