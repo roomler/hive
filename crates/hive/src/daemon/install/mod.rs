@@ -26,8 +26,11 @@
 //!   the command that takes it away ([`Locked`]).
 //! - **It starts, and keeps running.** The task starts on battery and stays on battery, has no
 //!   limit of time (the default limit of a task ends it after three days), starts no second
-//!   instance, and starts again after a failure, three times a minute apart. The agent and the
-//!   unit start again after a failure and not after a clean stop.
+//!   instance, and asks to be started again after a failure, three times a minute apart. Which ends
+//!   of a daemon the Task Scheduler takes for one is not measured. The agent and the unit start
+//!   again after each failure and not after a clean stop: launchd starts a job at most once in ten
+//!   seconds, and the unit waits five seconds, so that it stays below the five starts in ten seconds
+//!   at which systemd gives a unit up.
 //! - **Install starts it now.** `install` starts the daemon at once where none runs, as the next
 //!   logon would, and is done when it answers. Run twice, it writes the same entry and is done.
 //! - **Uninstall leaves no entry.** It stops the daemon, unregisters and removes every file that

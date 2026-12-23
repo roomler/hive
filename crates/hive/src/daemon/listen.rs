@@ -7,7 +7,12 @@
 //! 1. It makes its home, and takes the lock of the home (`lock.rs`). A daemon of the home that runs
 //!    already holds it: the start ends at once with an error that names the home, and the process
 //!    and the port of the first as its `daemon.json` says them, before it opens a store or binds a
-//!    port.
+//!    port. A lock that is held while no daemon of the home answers or says that it starts may be a
+//!    copy that a killed daemon left, or another's look at it (`lock.rs`, A lock that is held and no
+//!    daemon's), and is free in a moment: the start looks again every tenth of a second for two
+//!    seconds, and ends then with an error that says that nobody answered ([`HomeHeld::served`]).
+//!    It asks for an answer at its first look and at its last, which adds up to five seconds each
+//!    where a process hangs that holds the lock.
 //!    Under the lock it says that it starts, and how far it is at each step, in a file of the home
 //!    for the commands that wait for it (`starting.rs`), until it is ready to serve. It removes the
 //!    `api.json` that a killed daemon left, which names no daemon that answers. It removes the files
@@ -476,6 +481,7 @@ use serde_json::value::RawValue;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
+use super::command;
 use super::defined::{Defined, Watching};
 use super::diagnostics::Diagnostics;
 use super::ends::Ends;
@@ -493,16 +499,16 @@ use super::keep::QUEUE_OF_JOBS;
 use super::kept::{self, KEPT_FILE, Kept, Took, read_kept, write_kept};
 use super::live::{self, Feeding, Live, OwnReader, Ran};
 use super::lock::{HomeLock, NotTaken};
-use super::logs::{Rotating, Rotation, Stamped};
+use super::logs::{Rotating, Rotation, Stamped, says};
 use super::parts::{self, Part, With};
 use super::paths::Own;
 use super::readings;
 use super::ruled::Since;
 use super::served::{Beside, Flight, Through, Write};
-use super::sources::{Deadline, pause, proof_bytes, token_bytes};
+use super::sources::{Deadline, created, pause, proof_bytes, token_bytes};
 use super::spool::{self, Cut, Drained, SPOOL, Spooled, UNREAD};
 use super::stamp::{SEED_BYTES, STAMP, Stamp};
-use super::starting::{Starting, Step};
+use super::starting::{self, Starting, Step};
 use super::taken::Taken;
 use super::telemetry::{GIVES_WAY_MOST, TELEMETRY_MOST};
 use super::ui;
@@ -672,10 +678,20 @@ pub fn run(config: &Config, clock: Arc<dyn Clock>, entropy: Arc<dyn Entropy>) ->
     let session_ended: Option<oneshot::Receiver<()>> = None;
     let started = match start(config, Arc::clone(&clock), entropy, diagnostics) {
         Ok(started) => started,
-        Err(error) => {
+        Err(mut error) => {
+            // A service tries again for as long as the home is held, and the log says the same words
+            // once.
+            let text = error.to_string();
+            if config.detached
+                && let Some(held) =
+                    (error.get_mut()).and_then(|inner| inner.downcast_mut::<HomeHeld>())
+            {
+                held.said = says(&config.home, &text);
+            }
             // The thread of the writer may not write before the process ends, and nobody reads the
             // standard error of a daemon that runs detached: its error goes to the logs at once.
             if config.detached
+                && !HomeHeld::of(&error).is_some_and(HomeHeld::said)
                 && let Ok(logs) = Rotating::open(&config.home, Rotation::DAEMON)
             {
                 let _ = writeln!(Stamped::new(logs, clock), "hive daemon: {error}");
@@ -769,7 +785,12 @@ fn start_from(
     opens_after: Duration,
 ) -> io::Result<Started> {
     make_own_folder(&config.home)?;
-    let lock = HomeLock::take(&config.home).map_err(|not| second(&config.home, not))?;
+    let lock = lock_of(
+        &config.home,
+        &mut || starting::word(&config.home).map(|word| word.process.id),
+        &mut || command::answers(&config.home),
+        &mut || pause(LOCK_PAUSE),
+    )?;
     // From here on the start says how far it is, until it writes its api.json or fails
     // (`starting.rs`).
     let begun = Starting::begin(&config.home);
@@ -1124,45 +1145,126 @@ fn opened_lines(opened: &Opened) -> Vec<String> {
     lines
 }
 
-/// The error of a start that finds the lock of its home held: it names the home, and the process
-/// and the port of the daemon that holds it, as its `daemon.json` says them.
-fn second(home: &Path, not_taken: NotTaken) -> io::Error {
-    let NotTaken::Held(_) = &not_taken else {
-        return not_taken.into();
-    };
-    let first = match read_kept(home) {
-        Ok(Some(kept)) => format!(
-            ": the process {} listens on 127.0.0.1:{} since {}",
+/// The pause of a start between two looks at a lock that it finds held.
+const LOCK_PAUSE: Duration = Duration::from_millis(100);
+
+/// How many times a start looks again at a lock that it finds held: two seconds of [`LOCK_PAUSE`].
+const LOCK_LOOKS: u32 = 20;
+
+/// Who holds the lock of a home, as a start that found it held knows it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Holder {
+    /// A daemon of the home, which answers.
+    Answers,
+    /// The process of this id, a daemon of the home that says that it starts.
+    Starts(u32),
+    /// A process that did neither.
+    Unknown,
+}
+
+/// The lock of `home` for a start (the module doc, The start). One that is held is looked at again,
+/// each time after `pauses`, unless a daemon of the home `starts`, by the process of its word, or
+/// `answers`. Where nothing answers, that question may take seconds, so it is asked at the first look
+/// and at the last, and the word is read at each.
+fn lock_of(
+    home: &Path,
+    starts: &mut dyn FnMut() -> Option<u32>,
+    answers: &mut dyn FnMut() -> bool,
+    pauses: &mut dyn FnMut(),
+) -> io::Result<HomeLock> {
+    for look in 0..=LOCK_LOOKS {
+        match HomeLock::take(home) {
+            Ok(lock) => return Ok(lock),
+            Err(NotTaken::Held(_)) => {}
+            Err(not_taken) => return Err(not_taken.into()),
+        }
+        if let Some(process) = starts() {
+            return Err(held(home, Holder::Starts(process)));
+        }
+        if (look == 0 || look == LOCK_LOOKS) && answers() {
+            return Err(held(home, Holder::Answers));
+        }
+        if look < LOCK_LOOKS {
+            pauses();
+        }
+    }
+    Err(held(home, Holder::Unknown))
+}
+
+/// The error of a start that finds the lock of its home held by `holder`: it names the home, and the
+/// process where it is known. That of a daemon that answers is the one of `daemon.json`, with its
+/// port. Where nobody answers, that file may be of a daemon that is gone, and the system may have
+/// given its id to another program: the process is named only where it was made before that daemon
+/// wrote the file.
+fn held(home: &Path, holder: Holder) -> io::Error {
+    let kept = read_kept(home).ok().flatten();
+    let home = home.display();
+    let one = "One daemon serves a home: stop it with hive daemon stop";
+    let text = match (holder, kept) {
+        (Holder::Answers, Some(kept)) => format!(
+            "a daemon of the home {home} runs already: the process {} listens on 127.0.0.1:{} since {}. {one}",
             kept.process, kept.port, kept.started_at
         ),
-        _ => String::new(),
+        (Holder::Answers, None) => {
+            format!("a daemon of the home {home} runs already. {one}")
+        }
+        (Holder::Starts(process), _) => {
+            format!("a daemon of the home {home} starts already, the process {process}. {one}")
+        }
+        (Holder::Unknown, Some(kept))
+            if created(kept.process).is_some_and(|made| made <= kept.started_at) =>
+        {
+            format!(
+                "the daemon of the home {home}, the process {}, holds its lock and does not answer: it is busy, it stops or it hangs. Look again with hive daemon status before you end it",
+                kept.process
+            )
+        }
+        (Holder::Unknown, _) => format!(
+            "a process holds the lock of the home {home}, and no daemon of the home answers. Which process it is is not known"
+        ),
     };
     io::Error::new(
         io::ErrorKind::AddrInUse,
-        HomeHeld(format!(
-            "a daemon of the home {} runs already{first}. One daemon serves a home: stop it with hive daemon stop",
-            home.display()
-        )),
+        HomeHeld {
+            text,
+            served: holder != Holder::Unknown,
+            said: false,
+        },
     )
 }
 
-/// The error of a start that found the lock of its home held by another daemon, which serves the
-/// home.
+/// The error of a start that found the lock of its home held by another process.
 #[derive(Debug)]
-pub struct HomeHeld(String);
+pub struct HomeHeld {
+    text: String,
+    served: bool,
+    said: bool,
+}
 
 impl fmt::Display for HomeHeld {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.text)
     }
 }
 
 impl std::error::Error for HomeHeld {}
 
 impl HomeHeld {
-    /// Whether `error` is one.
-    pub fn of(error: &io::Error) -> bool {
-        error.get_ref().is_some_and(|inner| inner.is::<Self>())
+    /// The one that `error` is, if it is one.
+    pub fn of(error: &io::Error) -> Option<&Self> {
+        error.get_ref()?.downcast_ref()
+    }
+
+    /// Whether a daemon of the home answered, or said that it starts: the home is served, or is about
+    /// to be. Where none did, what holds the lock is unknown.
+    pub fn served(&self) -> bool {
+        self.served
+    }
+
+    /// Whether the last lines of the log of the home hold the same words already, of a start before
+    /// this one.
+    pub fn said(&self) -> bool {
+        self.said
     }
 }
 
@@ -10797,6 +10899,119 @@ mod tests {
                 .push((step, self.home.join(API_FILE).exists()));
             self.at
         }
+    }
+
+    /// What became of a start on a home whose lock is held, and let go of after as many pauses as
+    /// `frees` says: the lock, or whether a daemon served the home. A daemon of the home says that it
+    /// starts, or answers, from the look on that each says. With it the looks, and how often the
+    /// daemon was asked.
+    fn looked(
+        frees: Option<u32>,
+        starts: Option<u32>,
+        answers: Option<u32>,
+    ) -> (Result<(), bool>, u32, u32) {
+        let home = TestHome::new("lock-looks").expect("a home of the test");
+        let mut lock = Some(HomeLock::take(home.folder()).expect("the lock of the home"));
+        let (looks, asked) = (std::cell::Cell::new(1), std::cell::Cell::new(0));
+        let from = |look: Option<u32>| look.is_some_and(|look| looks.get() >= look);
+        let took = lock_of(
+            home.folder(),
+            &mut || from(starts).then_some(41),
+            &mut || {
+                asked.set(asked.get() + 1);
+                from(answers)
+            },
+            &mut || {
+                if frees == Some(looks.get()) {
+                    lock = None;
+                }
+                looks.set(looks.get() + 1);
+            },
+        );
+        let became = took.map(drop).map_err(|error| {
+            HomeHeld::of(&error)
+                .unwrap_or_else(|| panic!("the home is held: {error}"))
+                .served()
+        });
+        (became, looks.get(), asked.get())
+    }
+
+    /// A start that finds the lock of its home held by no daemon looks again, and takes it once it is
+    /// free: a copy that a killed daemon left, or another's look at it, goes by itself.
+    #[test]
+    fn a_start_looks_again_at_a_lock_that_no_daemon_holds() {
+        assert_eq!(looked(Some(1), None, None), (Ok(()), 2, 1));
+        assert_eq!(
+            looked(Some(LOCK_LOOKS), None, None).0,
+            Ok(()),
+            "at the last"
+        );
+    }
+
+    /// A lock that stays held ends the start after its looks, with the word that nobody answered. The
+    /// question that may take seconds is asked twice, and not at each look.
+    #[test]
+    fn a_start_on_a_home_that_stays_held_ends_and_says_that_nobody_answered() {
+        assert_eq!(looked(None, None, None), (Err(false), LOCK_LOOKS + 1, 2));
+    }
+
+    /// A daemon that answers, or says that it starts, serves the home: the start ends at the first
+    /// look, or at the one at which the daemon says so, as one that began at the same moment does.
+    #[test]
+    fn a_start_beside_a_daemon_of_the_home_ends_at_once() {
+        assert_eq!(looked(None, None, Some(1)), (Err(true), 1, 1), "it answers");
+        assert_eq!(looked(None, Some(1), None), (Err(true), 1, 0), "it starts");
+        assert_eq!(looked(None, Some(3), None), (Err(true), 3, 1), "it began");
+        let late = looked(None, None, Some(2));
+        assert_eq!(
+            late,
+            (Err(true), LOCK_LOOKS + 1, 2),
+            "it answers in the end"
+        );
+    }
+
+    /// The error of a start on a held home names a process only where it is known to be the daemon of
+    /// the home: the one that starts by its word, and the one of `daemon.json` where it answers, or
+    /// where it is there since before that file. None is said to hang.
+    #[test]
+    fn a_start_on_a_held_home_names_only_a_process_that_it_knows() {
+        let home = TestHome::new("held-by").expect("a home of the test");
+        let text = |holder| held(home.folder(), holder).to_string();
+        assert!(text(Holder::Unknown).contains("Which process it is is not known"));
+        assert!(text(Holder::Answers).contains("runs already. One daemon"));
+        // This process stands for the daemon of the file, which was made before it wrote the file.
+        let id = std::process::id();
+        let made = created(id).expect("the system says when it made this process");
+        let of = |process, millis: i64| {
+            let at = made.unix_millis() + millis;
+            let started_at = Timestamp::from_unix_millis(at).expect("a time");
+            let kept = Kept {
+                port: 29_250,
+                process,
+                started_at,
+            };
+            write_kept(home.folder(), &kept).expect("the file is written");
+        };
+        let named = format!("the process {id}");
+        of(id, 10);
+        let busy = text(Holder::Unknown);
+        assert!(
+            busy.contains(&named) && busy.contains("it is busy, it stops or it hangs"),
+            "{busy}"
+        );
+        assert!(text(Holder::Answers).contains(&format!("{named} listens on 127.0.0.1:29250")));
+        let starts = text(Holder::Starts(41));
+        assert!(
+            starts.contains("the process 41") && !starts.contains(&named),
+            "{starts}"
+        );
+        // A process that is younger than the file has the id of a daemon that is gone.
+        of(id, -10);
+        let unknown = text(Holder::Unknown);
+        assert!(
+            !unknown.contains(&named) && !unknown.contains("hangs"),
+            "{unknown}"
+        );
     }
 
     /// A start says that it starts, and how far it is, from the lock of its home until it writes

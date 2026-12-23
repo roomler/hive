@@ -8,6 +8,18 @@
 //! when the process ends, however it ends, so a crash, `kill -9` or a loss of power leaves no lock
 //! behind, and the next start takes it.
 //!
+//! # A lock that is held and no daemon's
+//!
+//! The lock is of the open file, and a process that is being started has a copy of each open file of
+//! the one that starts it, on macOS and Linux, until it runs its own program. So a lock whose file was
+//! only closed stays held for as long as such a copy is there: for milliseconds, or for as long as a
+//! program hangs that does not begin, as one on a network folder that does not answer. Hence
+//! [`HomeLock`] unlocks as it goes, which lets go for every copy. A daemon that was killed unlocks
+//! nothing. A look at the lock ([`HomeLock::probe`]) holds it for an instant as well, on every system,
+//! and not only a command looks: so does each client whose connection the port of a daemon refuses.
+//! So a start that finds the lock held looks again for a while before it says that the home is held
+//! (the module doc of `listen.rs`, The start).
+//!
 //! The file holds nothing. Windows lets no other process read a range of a file that is locked, so
 //! what a command line reads of a running daemon is in `daemon.json` ([`super::kept`]), never here.
 //! The file stays in the home after the stop.
@@ -25,8 +37,9 @@ use std::path::{Path, PathBuf};
 /// The name of the file in the home whose lock the daemon of the home holds.
 pub const LOCK_FILE: &str = "daemon.lock";
 
-/// The lock of a home, held while it lives. The system lets go of it at the drop, and when the
-/// process ends.
+/// The lock of a home, held while it lives. It unlocks at its drop, for every copy of its open file
+/// too, and the system lets go of it when the process ends (the module doc, A lock that is held and
+/// no daemon's).
 #[derive(Debug)]
 pub struct HomeLock {
     /// The open file whose lock is held.
@@ -87,8 +100,8 @@ impl HomeLock {
     }
 
     /// Whether a process holds the lock of the home now. It takes the lock and lets go of it at
-    /// once, so a daemon that starts in that instant finds it held: only a command line that waits
-    /// for a stop it asked for calls it, after `api.json` is gone.
+    /// once, so a daemon that starts in that instant finds it held, and looks again (the module doc,
+    /// A lock that is held and no daemon's).
     pub fn probe(home: &Path) -> io::Result<bool> {
         match Self::take(home) {
             Ok(_taken) => Ok(false),
@@ -105,6 +118,14 @@ impl HomeLock {
     /// Lets go of the lock: the last act of a stop.
     pub fn release(self) -> io::Result<()> {
         self.file.unlock()
+    }
+}
+
+impl Drop for HomeLock {
+    /// Unlocks, where the close of the file alone would leave the lock to a copy of it. After
+    /// [`HomeLock::release`] nothing is locked any more, and what the system says is no matter.
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
     }
 }
 
@@ -223,6 +244,27 @@ mod tests {
         let taken = HomeLock::take(home.folder())
             .unwrap_or_else(|why| panic!("the lock of a killed process is taken again: {why}"));
         taken.release().expect("the lock is let go");
+    }
+
+    /// A process that is being started has a copy of the open file, as the clone here is one: the lock
+    /// is free all the same, once it was dropped as once it was released.
+    #[test]
+    fn a_lock_that_goes_is_free_though_a_copy_of_its_file_is_open() {
+        let home = Home::new("lock-copy").expect("a home of the test");
+        for how in ["dropped", "released"] {
+            let lock = HomeLock::take(home.folder()).expect("the lock is taken");
+            let copy = lock.file.try_clone().expect("a copy of the open file");
+            if how == "dropped" {
+                drop(lock);
+            } else {
+                lock.release().expect("the lock is let go");
+            }
+            assert!(
+                !HomeLock::probe(home.folder()).expect("the probe"),
+                "a lock that was {how} is held by the copy of its file"
+            );
+            drop(copy);
+        }
     }
 
     #[test]
