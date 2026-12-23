@@ -268,6 +268,15 @@ test("the key End goes to the end as the button does and the key Home to the top
       await tab.waitFor(() => scrollY > 0 && document.querySelector(".conversation .start button")?.getAttribute("aria-disabled") !== "true", null);
       if (step % 2 === 1) await end("End");
     }
+    // The browser does nothing of its own with a key that the page takes.
+    for (const key of ["Home", "End"]) {
+      const taken = await tab.run<boolean>(`(() => {
+        const press = new KeyboardEvent("keydown", { key: "${key}", bubbles: true, cancelable: true });
+        document.body.dispatchEvent(press);
+        return press.defaultPrevented;
+      })()`);
+      assert.equal(taken, true, key);
+    }
     // In a field and in a dialog the keys are the browser's own.
     await end("End");
     for (const inside of ["<input>", "<dialog open><button>x</button></dialog>"]) {
@@ -284,6 +293,9 @@ test("the key End goes to the end as the button does and the key Home to the top
     }
   });
 });
+
+/** Presses the button at the foot, as a reader of the screen does: a click without a pointer. */
+const TO_END = 'document.querySelector(".conversation .below button").click()';
 
 test("a jump holds against the glide of the key before it, and any move of the person ends that at once", async () => {
   await within(120, async (running, tab) => {
@@ -302,6 +314,11 @@ test("a jump holds against the glide of the key before it, and any move of the p
       assert.ok((await below()) <= 2, `End ${pause} frames after PageUp stays at the end`);
       await tell(running, "append 1");
       await atEnd(tab, await lastOf(running));
+      await tab.press("PageUp");
+      await frames(pause);
+      await tab.run(TO_END);
+      await frames(40);
+      assert.ok((await below()) <= 2, `the button ${pause} frames after PageUp stays at the end`);
       await tab.press("Home");
       await tab.press("PageDown");
       await frames(pause);
@@ -312,10 +329,10 @@ test("a jump holds against the glide of the key before it, and any move of the p
       await atEnd(tab, await lastOf(running));
     }
     // A step that no move of the person began is taken back, and one after any move of theirs stays.
-    const steps = (move: string): Promise<number> =>
+    const steps = (move: string, jump = 'press("End")'): Promise<number> =>
       tab.run(`new Promise((done) => {
         const press = (key) => document.body.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
-        press("End");
+        ${jump};
         requestAnimationFrame(() => {
           ${move}
           window.scrollBy(0, -300);
@@ -323,6 +340,7 @@ test("a jump holds against the glide of the key before it, and any move of the p
         });
       })`);
     assert.ok((await steps("")) <= 2, "the jump holds");
+    assert.ok((await steps("", TO_END)) <= 2, "the click that begins a jump does not end its hold");
     for (const move of ['press("ArrowUp");', ...["wheel", "touchstart", "pointerdown", "click"].map((kind) => `document.body.dispatchEvent(new Event("${kind}", { bubbles: true }));`)]) {
       assert.ok((await steps(move)) > 200, `the page goes with the person after ${move}`);
     }
@@ -700,6 +718,13 @@ test("the head says the run, the agent and where the session stands, and stays i
         const short = agent === "coordinator" ? "export" : "export developer";
         assert.ok(shown.includes(width === 1280 ? `shop-backend / export ${agent}` : ` ${short} `) && / (since|at) \d\d:\d\d/.test(shown), shown);
         assert.equal(shown.includes("shop-backend"), width === 1280);
+        // The title of the session is one line of text under the head, and a worker has none.
+        if (agent === "coordinator") await tab.wait(".conversation .about .titled .text");
+        const titles = await tab.run<{ lines: number; within: boolean; markup: number }[]>(`[...document.querySelectorAll(".conversation .titled")].map((one) => {
+          const text = one.querySelector(".text");
+          return { lines: Math.round(one.getBoundingClientRect().height / Number.parseFloat(getComputedStyle(one).lineHeight)), within: text.getBoundingClientRect().right <= innerWidth, markup: text.children.length };
+        })`);
+        assert.deepEqual(titles, agent === "coordinator" ? [{ lines: 1, within: true, markup: 0 }] : []);
         // The head leaves out names in a narrow window, and the line under it holds each of them.
         const under = await tab.run<string>('document.querySelector(".conversation .about .of").innerText');
         assert.ok(under.replaceAll(/\s+/g, " ").startsWith(`${agent === "coordinator" ? "session 1" : "in-session worker"} of coordinator run shop-backend/export`), under);

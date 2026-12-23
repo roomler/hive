@@ -3,6 +3,7 @@ file, read as it grows (`./read/follow.ts`), and are drawn as text alone (`./lis
 above and below them, outside every box of a text. The line at the top stays in sight, with the way back
 that the view gives it, the run, the agent and where the session stands. In a narrow window it is two lines
 high and leaves out the project, and the agent where it is that of the session: the lines under it name both.
+The first of these is the title of the session, where it has one, in the box of the session's own words.
 
 What is not shown is said where it is missing: the records of the harness's own that are passed over, the
 lines before the first, a line that the harness is still writing, a file that was cut or replaced, and that
@@ -61,6 +62,7 @@ onUnmounted(() => {
 
 const zone = computed(() => zoneOr(shell.installation.value.zone));
 const known = session.known;
+const title = session.title;
 const today = computed(() => (session.now.value === null ? "" : dayOf(session.now.value, zone.value)));
 
 /** Whether the address names a worker that the run does not hold, or not yet: what the page knows is then the
@@ -185,6 +187,7 @@ const start = computed(() => {
     <a v-if="host !== null" class="host" :href="views?.address('transcript', host)" @click="openHost">Its session</a>
   </div>
   <header class="about">
+    <p v-if="title !== null" class="titled"><span>{{ title.by }}</span> <bdi class="text">{{ title.words }}</bdi></p>
     <p v-if="about !== null" class="of">
       <span>{{ about.what }} of <bdi>{{ about.of }}</bdi></span> <span>run <bdi>{{ about.project }}/{{ about.run }}</bdi></span> <span v-if="about.started !== null">started {{ about.started }}<template v-if="about.model !== null">{{ " " }}with <bdi>{{ about.model }}</bdi></template></span>
     </p>
@@ -239,7 +242,9 @@ const start = computed(() => {
 .conversation .top .host { margin-left: auto; }
 .conversation p { margin: 0.25em 0; }
 .conversation .of { display: flex; flex-wrap: wrap; gap: 0 1.5em; }
-.conversation .of, .conversation .said-of, .conversation .start, .conversation .nothing, .conversation .writing, .conversation .stream { color: var(--muted); }
+.conversation .titled { display: flex; align-items: baseline; gap: 0 0.5em; white-space: nowrap; }
+.conversation .titled .text { margin: 0; text-overflow: ellipsis; }
+.conversation .titled > span, .conversation .of, .conversation .said-of, .conversation .start, .conversation .nothing, .conversation .writing, .conversation .stream { color: var(--muted); }
 .conversation .problem { color: var(--alarm-text); }
 
 /* A row: Hive's words, then each text in a box. The room between two rows is inside them, so that their
