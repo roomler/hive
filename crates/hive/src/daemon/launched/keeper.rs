@@ -11,7 +11,9 @@
 //!
 //! - appends each line that the harness writes on its standard output, whole and of any length,
 //!   to the session's stream ([`STREAM`] in the session's folder, for its user alone), and what
-//!   the harness writes on its standard error to [`ERRORS`];
+//!   the harness writes on its standard error to [`ERRORS`], and keeps when each line of the stream
+//!   came in [`ARRIVED`], since the harness states no time on them and a daemon may read them hours
+//!   later;
 //! - answers each connection, which carries one [`Ask`], as [`ask`] sends it: [`Ask::Follow`]
 //!   gives the lines of the stream from the start of a line on, each read from the file, those
 //!   written before and each new one as it is written, and then the end of the session;
@@ -86,6 +88,10 @@ use crate::daemon::home::{append_own, make_own_folder, write_own_file};
 
 /// The session's stream, in its folder: each line that the harness wrote, in its order.
 pub const STREAM: &str = "stream.jsonl";
+
+/// When each line of the stream came, in the session's folder: for each a line with the byte of the
+/// stream at which it begins and the time by the keeper's clock, in milliseconds ([`arrived`]).
+pub const ARRIVED: &str = "arrived.txt";
 
 /// Where the keeper of a session that runs is reached, in its folder ([`Reach`]).
 pub const REACH: &str = "keeper.json";
@@ -574,6 +580,8 @@ fn keep(
     let path = spec.folder.join(STREAM);
     let mut stream = append_own(&path)?;
     let end = whole_lines(&mut stream)?;
+    let mut arrivals = append_own(&spec.folder.join(ARRIVED))?;
+    whole_lines(&mut arrivals)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let token = token()?;
     let proof = proof_key()?;
@@ -623,6 +631,7 @@ fn keep(
         places: Mutex::new(Places::default()),
         state: Mutex::new(State {
             stream,
+            arrivals,
             end,
             ended: None,
             busy: 0,
@@ -674,6 +683,30 @@ fn forget(folder: &Path, ending: &Ending) {
         let _ = fs::remove_file(folder.join(TREE));
     }
     let _ = fs::remove_file(folder.join(REACH));
+}
+
+/// When the line that begins at byte `at` of the stream in the session's `folder` came, by the clock
+/// of the keeper that wrote it; none where no time is kept for it. Of two times kept for one byte
+/// the last one counts, since a keeper that was killed can leave a time whose line it did not write.
+pub fn arrived(folder: &Path, at: u64) -> io::Result<Option<Timestamp>> {
+    let file = match File::open(folder.join(ARRIVED)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut found = None;
+    for line in BufReader::new(file).lines() {
+        let line = line?;
+        if let Some((begins, came)) = line.split_once(' ')
+            && begins.parse() == Ok(at)
+        {
+            found = came
+                .parse()
+                .ok()
+                .and_then(|came| Timestamp::from_unix_millis(came).ok());
+        }
+    }
+    Ok(found)
 }
 
 /// The length of the stream, once a part of a line that a keeper that was killed left at its end
@@ -781,7 +814,9 @@ struct Keep {
 struct State {
     /// The file of the stream, which the keeper appends to.
     stream: File,
-    /// Its length.
+    /// The file of the times at which its lines came ([`ARRIVED`]).
+    arrivals: File,
+    /// The length of the stream.
     end: u64,
     /// How the end of the tree went, once the session ended.
     ended: Option<Ending>,
@@ -818,6 +853,10 @@ impl Keep {
     /// Appends one line to the stream, and wakes each follower, which reads it from the file.
     fn append(&self, line: &[u8]) -> io::Result<()> {
         let mut state = lock(&self.state);
+        // Before the line, so that a line that is read has its time. A time that cannot be kept
+        // ends no session: what reads the line finds none.
+        let came = format!("{} {}\n", state.end, self.clock.now().unix_millis());
+        let _ = state.arrivals.write_all(came.as_bytes());
         state.stream.write_all(line)?;
         state.stream.write_all(b"\n")?;
         state.end += u64::try_from(line.len()).map_err(io::Error::other)? + 1;
@@ -1660,6 +1699,7 @@ mod tests {
         let path = folder.join(STREAM);
         let mut stream = append_own(&path).expect("the stream");
         stream.write_all(b"{\"n\":1}\n").expect("a line");
+        let arrivals = append_own(&folder.join(ARRIVED)).expect("the times");
         let at = Timestamp::from_unix_millis(1_790_000_000_000).expect("a time");
         let keep = Arc::new(Keep {
             token: "ab".repeat(32),
@@ -1675,6 +1715,7 @@ mod tests {
             places: Mutex::new(Places::default()),
             state: Mutex::new(State {
                 stream,
+                arrivals,
                 end: 8,
                 ended: None,
                 busy: 0,
@@ -1692,6 +1733,37 @@ mod tests {
         let served = Arc::clone(&keep);
         std::thread::spawn(move || serve(&listener, &served));
         (keep, reach)
+    }
+
+    /// The time of a line is the one at which the keeper wrote it, whenever it is asked. A line with
+    /// no time has none, and so has one whose time a killed keeper cut; a time without its line gives
+    /// way to that of the line which begins there after all.
+    #[test]
+    fn a_line_has_the_time_at_which_it_came_and_none_where_none_is_kept() {
+        let home = hive_testkit::runner::home::Home::new("keeper-arrived").expect("a folder");
+        let folder = home.folder();
+        assert_eq!(arrived(folder, 0).expect("no file is no error"), None);
+        let (keep, _) = kept(folder, None);
+        keep.append(b"{\"n\":2}").expect("a line");
+        keep.append(b"").expect("an empty line");
+        let came = Timestamp::from_unix_millis(1_790_000_000_000).expect("a time");
+        assert_eq!(
+            arrived(folder, 0).expect("the times"),
+            None,
+            "it was there before"
+        );
+        assert_eq!(arrived(folder, 8).expect("the times"), Some(came));
+        assert_eq!(arrived(folder, 16).expect("the times"), Some(came));
+        assert_eq!(arrived(folder, 17).expect("the times"), None);
+        let later = came.unix_millis() + 5;
+        fs::write(
+            folder.join(ARRIVED),
+            format!("8 {}\n8 {later}\n16 \n17 soon\n18", came.unix_millis()),
+        )
+        .expect("the times");
+        let at = |byte| arrived(folder, byte).expect("the times");
+        assert_eq!(at(8).map(Timestamp::unix_millis), Some(later));
+        assert_eq!([at(16), at(17), at(18)], [None; 3]);
     }
 
     /// What the keeper tells next on `connection`, within five seconds.

@@ -135,7 +135,7 @@
 //! unrecorded. The session is then ended by hand, by the end of its keeper's process, whose id
 //! [`REACH`] holds, and the next start of the part ends what is left of its tree.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
@@ -153,7 +153,7 @@ use hive_adapter::{
     Launch, Observed, Reach, Sink, Standing, Steer, Tested, Tree,
 };
 use hive_claude::launch::control::{
-    AsksAQuestion, ClaudeControl, Definitions, Logins, Observing, Seams, id_of,
+    AsksAQuestion, Came, ClaudeControl, Definitions, Logins, Observing, Seams, account, id_of,
 };
 use hive_claude::launch::spawn::{Held, Spawn, Untold, WrittenBefore};
 use hive_core::clock::{Clock, Entropy};
@@ -163,11 +163,12 @@ use hive_core::event::{Data, Event, EventFields, EventId, Source};
 use hive_core::id::{AgentId, ExternalId, NodeId, RunId, SessionId, TurnId};
 use hive_core::placement::AccountRef;
 use hive_core::spine::EndCause;
+use hive_core::time::Timestamp;
 
 use super::commands::{Commands, LaunchSeams, Recorded};
 #[cfg(target_os = "linux")]
 use super::keeper::boot;
-use super::keeper::{REACH, Record, STREAM, TREE, once, the_prompt};
+use super::keeper::{REACH, Record, STREAM, TREE, arrived, once, the_prompt};
 use super::spawn::{AGAIN_MOST, AGAIN_PACE, Given as Gave, KeeperSpawn};
 use crate::daemon::diagnostics::Diagnostics;
 use crate::daemon::parts::{Part, With};
@@ -294,6 +295,43 @@ pub struct Kept {
     pub reach: String,
 }
 
+/// The file in a session's folder in which the part keeps what it needs for the limits that the
+/// session's stream tells ([`Limits`]).
+pub const LIMITS: &str = "limits.json";
+
+/// What the part keeps for the limits in the stream of a session. A session that an earlier build
+/// launched has none, and its limits are of no known account.
+#[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Limits {
+    /// The account under which Hive placed the session, where the placement names one.
+    account: Option<AccountRef>,
+    /// The place in the stream before which each limit was taken. It is kept once the intake took
+    /// what the line of a limit says, so that a line which it refuses is given again: a daemon
+    /// killed in between gives that one reading a second time, with the time at which it came.
+    taken: u64,
+}
+
+impl Limits {
+    /// What is kept in `folder`: nothing yet where the file is not there.
+    fn of(folder: &Path) -> io::Result<Self> {
+        match fs::read(folder.join(LIMITS)) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
+                // The words name no part of the file.
+                io::Error::other(format!("{LIMITS} does not read"))
+            }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Keeps it in `folder`, as [`keep`] keeps a session.
+    fn keep(&self, folder: &Path) -> io::Result<()> {
+        let bytes = serde_json::to_vec(self).map_err(io::Error::other)?;
+        crate::daemon::home::write_own_file(folder, LIMITS, &bytes).map(|_| ())
+    }
+}
+
 /// The program that runs a keeper, with the words before which it runs one and the variables it
 /// starts with besides the daemon's own.
 #[derive(Clone, Debug)]
@@ -371,6 +409,12 @@ pub(super) struct Shared {
     /// The sessions of which a reading of the stream left a line that the intake did not keep, and
     /// no reading since gave each line: none of them is let go.
     short: Mutex<BTreeSet<SessionId>>,
+    /// Held while the place of the limits of a session is read and kept anew ([`Limits`]), since
+    /// two readings of one stream may go on at once.
+    limits: Mutex<()>,
+    /// The line of a limit that each thread gives to its sink now, which keeps its place once the
+    /// intake took it.
+    places: Mutex<HashMap<ThreadId, Place>>,
 }
 
 /// The part while it runs.
@@ -399,6 +443,8 @@ pub(super) struct Holding {
     pub(super) kept: Kept,
     /// The session's own folder.
     folder: PathBuf,
+    /// The account of its limits ([`Limits`]).
+    account: Option<AccountRef>,
     /// The token of the version that the session started with, where the declaration gives one.
     tested: Option<Tested>,
     /// Whether a stop ended it, and it is held only until its stream was taken to its end.
@@ -438,6 +484,28 @@ pub(super) enum What {
 #[derive(Clone)]
 pub struct Answers {
     shared: Arc<Shared>,
+}
+
+/// The versions of the harness with which the sessions of the part were launched: a handle for
+/// another part of the daemon, as [`Answers`] is. By it a hook that states a version is told from
+/// one that only says so.
+#[derive(Clone)]
+pub struct Versions {
+    shared: Arc<Shared>,
+}
+
+impl Versions {
+    /// The version with which the part launched the session that the harness `harness` names
+    /// `session`, while it holds that session, from before its first line to the end of its stream.
+    /// `None` for every other session, and where the part does not run. It answers from memory.
+    pub fn of(&self, harness: &str, session: &str) -> Option<HarnessVersion> {
+        if harness != self.shared.given.declaration.harness.as_str() {
+            return None;
+        }
+        let (holding, _) = named(&self.shared, session)?;
+        let held: Held = serde_json::from_str(&holding.kept.reach).ok()?;
+        HarnessVersion::from_reported(&held.version).ok()
+    }
 }
 
 /// What became of an answer that the part took ([`Answers::answer`]).
@@ -621,6 +689,8 @@ impl Launched {
                 given,
                 running: Mutex::new(None),
                 short: Mutex::default(),
+                limits: Mutex::default(),
+                places: Mutex::default(),
             }),
         }
     }
@@ -633,6 +703,14 @@ impl Launched {
     /// The person's answers to the sessions, for the part of the daemon that takes them.
     pub fn answers(&self) -> Answers {
         Answers {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    /// The versions with which the sessions were launched, for the part of the daemon that judges what
+    /// a hook states.
+    pub fn versions(&self) -> Versions {
+        Versions {
             shared: Arc::clone(&self.shared),
         }
     }
@@ -755,8 +833,36 @@ impl SessionSink {
     }
 }
 
+impl SessionSink {
+    /// Keeps that the limit of the line at `place` was taken. Where that cannot be kept, the
+    /// reading is given again at the next start, with the time at which it came.
+    fn took(&self, place: &Place) {
+        let _one = self
+            .shared
+            .limits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let kept = Limits::of(&place.folder).and_then(|mut limits| {
+            limits.taken = limits.taken.max(place.at + 1);
+            limits.keep(&place.folder)
+        });
+        if let Err(error) = kept {
+            self.diagnostics.say(format!(
+                "launched: that a limit in the stream of the session {} was taken is not kept: {error}",
+                self.session
+            ));
+        }
+    }
+}
+
 impl Sink for SessionSink {
     fn take(&self, observed: Observed) {
+        let place = self
+            .shared
+            .places
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&std::thread::current().id());
         let asker = std::thread::current().id() == self.asker;
         if asker
             && self
@@ -777,6 +883,9 @@ impl Sink for SessionSink {
                 .intake
                 .take(self.session, observed.clone())
             else {
+                if let Some(place) = place {
+                    self.took(&place);
+                }
                 return;
             };
             if asker {
@@ -825,6 +934,58 @@ impl Observing for Answering {
             observe(&Cx::new(cx.node, cx.clock, cx.entropy, &known).with_person(cx.person));
         });
     }
+
+    fn came(&self, session: &ExternalId, at: u64, now: Timestamp) -> Came {
+        let Some((holding, diagnostics)) = named(&self.shared, &session.reported()) else {
+            return Came::Given;
+        };
+        let folder = holding.folder;
+        let unread = |error: io::Error, instead| {
+            diagnostics.say(format!(
+                "launched: what is kept of a limit in the stream of the session {} does not read: {error}",
+                holding.kept.session
+            ));
+            instead
+        };
+        let came = match Limits::of(&folder) {
+            Ok(limits) if at < limits.taken => Came::Given,
+            // A clock that was set back since gives no reading of a time to come.
+            Ok(_) => arrived(&folder, at)
+                .map(|came| came.map_or(Came::Unknown, |came| Came::At(came.min(now))))
+                .unwrap_or_else(|error| unread(error, Came::Unknown)),
+            // Neither its account nor what was given of it is known, so nothing more is given.
+            Err(error) => unread(error, Came::Given),
+        };
+        if came != Came::Given {
+            self.shared
+                .places
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(std::thread::current().id(), Place { folder, at });
+        }
+        came
+    }
+}
+
+/// The place of the line of a limit that a thread gives to its sink.
+struct Place {
+    /// The folder of the session.
+    folder: PathBuf,
+    /// The byte of the stream at which the line begins.
+    at: u64,
+}
+
+/// The session that the harness names `session`, as the part holds it, with the daemon's log.
+fn named(shared: &Shared, session: &str) -> Option<(Holding, Diagnostics)> {
+    let running = shared
+        .running
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let running = running.as_ref()?;
+    let holding = running.held.values().find(|holding| {
+        serde_json::from_str::<Held>(&holding.kept.reach).is_ok_and(|held| held.session == session)
+    })?;
+    Some((holding.clone(), running.diagnostics.clone()))
 }
 
 /// What Hive knows of the sessions in the context of [`Answering`].
@@ -864,7 +1025,9 @@ impl Known for Answered<'_> {
     }
 
     fn account(&self, session: SessionId) -> Option<AccountRef> {
-        self.known.account(session)
+        holding(self.shared, session)
+            .and_then(|holding| holding.account)
+            .or_else(|| self.known.account(session))
     }
 }
 
@@ -922,11 +1085,13 @@ impl Part for Launched {
             }
             let tested = tested_of(&given.declaration, &kept.reach);
             let stopped = ended_by_a_stop(&folder);
+            let account = Limits::of(&folder).ok().and_then(|limits| limits.account);
             held.insert(
                 kept.session,
                 Holding {
                     kept,
                     folder,
+                    account,
                     tested,
                     stopped,
                 },
@@ -2174,7 +2339,13 @@ impl Worker {
             Ok(reach) => reach,
             Err(error) => return failed(error.to_string()),
         };
-        if let Err(error) = keep(&folder, &kept) {
+        // The account first, so that a session that is kept has it.
+        let account = account(&launch.placement).cloned();
+        let limits = Limits {
+            account: account.clone(),
+            taken: 0,
+        };
+        if let Err(error) = limits.keep(&folder).and_then(|()| keep(&folder, &kept)) {
             return failed(format!("what reaches it is not kept: {error}"));
         }
         // Held from here on, so that the context of observation answers the session's tree from
@@ -2183,6 +2354,7 @@ impl Worker {
         let mut holding = Holding {
             kept,
             folder,
+            account,
             tested: Some(tested.clone()),
             stopped: false,
         };
@@ -2236,7 +2408,7 @@ impl Worker {
     /// kept.
     fn unkeep(&self, session: SessionId, folder: &Path) -> bool {
         if absent(&folder.join(REACH)) && absent(&folder.join(TREE)) {
-            let _ = fs::remove_file(folder.join(KEPT));
+            forget(folder);
             true
         } else {
             self.diagnostics.say(format!(
@@ -2551,7 +2723,7 @@ impl Worker {
         if !self.open.load(Ordering::SeqCst) {
             return Tried::Goes(AGAIN_FIRST);
         }
-        let _ = fs::remove_file(holding.folder.join(KEPT));
+        forget(&holding.folder);
         if let Some(running) = running.as_mut() {
             running.held.remove(&session);
         }
@@ -2824,7 +2996,7 @@ impl Attacher {
         if !self.open.load(Ordering::SeqCst) {
             return true;
         }
-        let _ = fs::remove_file(folder.join(KEPT));
+        forget(folder);
         if let Some(running) = running.as_mut() {
             running.held.remove(&session);
         }
@@ -2867,6 +3039,12 @@ fn holding(shared: &Shared, session: SessionId) -> Option<Holding> {
 fn keep(folder: &Path, kept: &Kept) -> io::Result<()> {
     let bytes = serde_json::to_vec(kept).map_err(io::Error::other)?;
     crate::daemon::home::write_own_file(folder, KEPT, &bytes).map(|_| ())
+}
+
+/// Removes what the part keeps of a session in `folder`, so that no start holds it again.
+fn forget(folder: &Path) {
+    let _ = fs::remove_file(folder.join(KEPT));
+    let _ = fs::remove_file(folder.join(LIMITS));
 }
 
 #[cfg(test)]
