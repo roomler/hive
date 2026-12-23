@@ -2,7 +2,8 @@
 //
 // - only `src/shell/clock.ts` reads the time or sets a timer;
 // - only the control of `src/shell/send/` makes a press of the person, without which the client sends
-//   no command, and only its guard listens to every key, which it takes from no element;
+//   no command, and only its guard listens to every key, which it takes from no element. The list of a
+//   conversation listens as well, and takes the keys that go to the start and the end of the page;
 // - only `src/api/` asks the network, and only `src/shell/door/` and `src/shell/boot.ts` touch web
 //   storage;
 // - no template writes HTML from a value (`v-html`), and no source names an address of the web;
@@ -83,6 +84,10 @@ function allowed(modifiers: string, attributes: string): boolean {
   return keys.length > 0 && keys.every((name) => may.has(name));
 }
 
+/** The list of a conversation, and the file beside it that names the keys that it takes. */
+const JUMPS = "transcript/list/List.vue";
+const JUMP_KEYS = "transcript/list/keys.ts";
+
 test("the page has no shortcut of a single key: Esc acts anywhere, and the keys that move act on a tree alone", () => {
   const keyed = tags().filter((tag) => /(^|\s)(@key|v-on:key)/.test(tag.attributes));
   const shortcuts = keyed.filter((tag) => [...tag.attributes.matchAll(/(?:@|v-on:)(key\w+)((?:\.[\w-]+)*)/g)].some((m) => !allowed(m[2]!, tag.attributes)));
@@ -90,10 +95,24 @@ test("the page has no shortcut of a single key: Esc acts anywhere, and the keys 
   // The guard of the control that sends a command reads when a key went down, and takes none: its
   // listeners are passive, and it knows Tab, which leads the focus, and the two that press a button.
   const listens = /addEventListener\(\s*["']key(down|up|press)["']|\bonkey(down|up|press)\b/;
-  assert.deepEqual(holds(listens, (path) => path === "shell/send/guard.ts"), []);
+  assert.deepEqual(holds(listens, (path) => path === "shell/send/guard.ts" || path === JUMPS), []);
   const guard = files.find((file) => file.path === "shell/send/guard.ts")?.text ?? "";
   assert.ok(listens.test(guard), "the guard listens to the keys");
   assert.doesNotMatch(guard.replace(/event\.key [!=]== "(Tab|Enter| )"/g, ""), /\bevent\.(key|code|which|keyCode)\b|preventDefault|stopPropagation/);
+});
+
+test("the list of a conversation takes the keys that go to the start and the end of the page, and no other", () => {
+  const list = files.find((file) => file.path === JUMPS)?.text ?? "";
+  const keys = files.find((file) => file.path === JUMP_KEYS)?.text;
+  const listens = list.match(/["']key(down|up|press)["']|\bonkey(down|up|press)\b/g) ?? [];
+  // Once to begin and once to end, and the list reads no key itself.
+  assert.deepEqual(listens, keys === undefined ? [] : ['"keydown"', '"keydown"']);
+  assert.doesNotMatch(list, /\bevent\.(key|code|which|keyCode)\b/);
+  if (keys === undefined) return;
+  // The whole table, and the one place that reads a key looks it up there.
+  assert.deepEqual(keys.match(/\["[^"]*", "[^"]*"\]/g), ['["Home", "start"]', '["End", "end"]', '["Meta+ArrowUp", "start"]', '["Meta+ArrowDown", "end"]']);
+  assert.deepEqual(keys.match(/.*\.(key|code|which|keyCode)\b.*/g)?.map((line) => line.trim()), ['return PLACES.get(press.metaKey ? `Meta+${press.key}` : press.key) ?? null;']);
+  assert.match(keys, /if \(taken \|\| press\.defaultPrevented \|\| press\.altKey \|\| press\.ctrlKey \|\| press\.shiftKey\) return null;/);
 });
 
 test("only the control that sends a command makes a press, and every command takes one", () => {
