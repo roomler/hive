@@ -3416,7 +3416,7 @@ impl Listener {
                     continue;
                 }
                 self.diagnostics.say(format!(
-                    "launched: the session {session} waited for the permission of its call {} and waits no longer; the daemon did not hold the call by then, so nobody was asked",
+                    "launched: the session {session} waited for the permission of its call {} and waits no longer, and nobody was asked",
                     shown(&call)
                 ));
             }
