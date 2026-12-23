@@ -132,13 +132,19 @@ const covered = (tab: Tab): Promise<void> =>
     return rows.some((row) => row.top <= top + 1) && rows.some((row) => row.bottom >= bottom - 1);
   }, null);
 
-/** Asks for the lines before, where the page stands at its top. It looks and presses in one step: a page of
- * lines that comes between the two moves the page away from the button. */
-const asksOlder = (tab: Tab): Promise<void> =>
+/** Asks for the lines before, where the page stands at its top, and says whether it did. It looks and presses in
+ * one step: a page of lines that comes between the two moves the page away from the button. */
+const asksOlder = (tab: Tab): Promise<boolean> =>
   tab.run(`(() => {
     const button = document.querySelector(".conversation .start button");
-    if (scrollY === 0 && button?.getAttribute("aria-disabled") === "false") button.click();
+    const asks = scrollY === 0 && button?.getAttribute("aria-disabled") === "false";
+    if (asks) button.click();
+    return asks;
   })()`);
+
+/** Waits until no request for older lines is under way. A way up near the first line that is held makes one, and
+ * lines that come after a key Home leave the page at its top, where the button takes no press until they are there. */
+const asksNoOlder = (tab: Tab): Promise<void> => tab.waitFor(() => document.querySelector(".conversation .start button")?.getAttribute("aria-disabled") === "false", null);
 
 /** Goes up from `first`, the first item that is held, until lines before it are drawn. One press at the top is not
  * enough: rows that are measured there and a header that comes late move the page off its top. */
@@ -222,12 +228,13 @@ test("the key End goes to the end as the button does and the key Home to the top
     await end("End");
     // Up over all that is held, most of which no window has shown, and down again.
     for (let step = 0; step < 4; step += 1) {
+      await asksNoOlder(tab);
       await tab.press("Home");
       await tab.waitFor(() => scrollY === 0, null);
       await covered(tab);
       assert.equal(await tab.run("scrollY"), 0, "the top stays in sight");
       // The lines before come above the row in sight, so the page is off its top once they are there.
-      await asksOlder(tab);
+      assert.ok(await asksOlder(tab), "the button takes the press at the top");
       await tab.waitFor(() => scrollY > 0 && document.querySelector(".conversation .start button")?.getAttribute("aria-disabled") !== "true", null);
       if (step % 2 === 1) await end("End");
     }
@@ -323,7 +330,14 @@ test("older lines that were asked for before the key Home and come after it leav
     })()`);
     await tab.waitFor(() => "cameAt" in window, null);
     assert.equal(await tab.run("cameAt"), 0, "the page is at the start of what is held now");
-    assert.notEqual((await seen(tab)).drawn[0], first, "and older lines came");
+    const came = (await seen(tab)).drawn[0];
+    assert.notEqual(came, first, "and older lines came");
+    // The button brings the lines before those, above the ones in sight.
+    assert.ok(await asksOlder(tab), "the button takes the press again");
+    await tab.waitFor(() => scrollY > 0, null);
+    await asksNoOlder(tab);
+    await tab.press("Home");
+    await tab.waitFor((came) => scrollY === 0 && document.querySelector<HTMLElement>(".conversation [data-item]")?.dataset.item !== came, came!);
   });
 });
 
