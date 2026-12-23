@@ -23,6 +23,7 @@ edit('hive-store/src/sqlite/checkpoint.rs',[
  ['            self.hold_off();\n','            { let _h = crate::probe::doing("w.capwait", ""); self.hold_off(); }\n','any'],
  ['                Err(TryLockError::WouldBlock) => return,\n            };\n            self.copy','                Err(TryLockError::WouldBlock) => { crate::probe::value("w.nocopy", 1); return }\n            };\n            self.copy','any'],
  ['    let after = Journal::copied_by(connection).ok().flatten();\n    #[cfg(test)]','    let after = { let _p = crate::probe::doing("c.pass", ""); Journal::copied_by(connection).ok().flatten() };\n    #[cfg(test)]','any'],
+ ['        let awaited = self.wake().and_then(|next| self.await_pass(next, bound));','        let awaited = { let _h = crate::probe::doing("w.capwait", if bound.is_some() { "bounded" } else { "unbounded" }); self.wake().and_then(|next| self.await_pass(next, bound)) };','any'],
  ['    let apart = flushes.lock().unwrap_or_else(PoisonError::into_inner);','    let apart = { let _l = crate::probe::doing("c.lock", ""); flushes.lock().unwrap_or_else(PoisonError::into_inner) };','any'],
  ['    let synced = file::sync(connection);','    let synced = { let _y = crate::probe::doing("c.filesync", ""); file::sync(connection) };','any'],
 ]);
@@ -39,5 +40,6 @@ edit('hive/src/daemon/hub.rs',[
  ['                // A `done` that the keeper drops without a call settles the job as not kept.\n                let settling','                let label = format!("{}:{}", hive_store::probe::short(core::panic::Location::caller().file()), core::panic::Location::caller().line());\n                // A `done` that the keeper drops without a call settles the job as not kept.\n                let settling'],
 ]);
 edit('hive/src/daemon/listen.rs',[
+ ['            fold_gives_way(flight, (is_long, &|| ending.ended()), most).await;','            { let _g = hive_store::probe::doing("f.gate", ""); fold_gives_way(flight, (is_long, &|| ending.ended()), most).await; }','any'],
  ['        call(&mut hub.lock().unwrap_or_else(PoisonError::into_inner))\n    })\n    .await\n    .ok()\n}','        let mut held = { let _l = hive_store::probe::doing("hub.wait", ""); hub.lock().unwrap_or_else(PoisonError::into_inner) };\n        let _h = hive_store::probe::doing("hub", &hive_store::probe::short(core::any::type_name_of_val(&call)));\n        call(&mut held)\n    })\n    .await\n    .ok()\n}'],
 ]);

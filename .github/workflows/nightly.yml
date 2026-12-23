@@ -152,12 +152,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        of: [before-the-fold, before-the-cap, main]
+        of: [after]
         try: [1, 2]
         include:
-          - { of: before-the-fold, at: d0be5460c }
-          - { of: before-the-cap, at: b69dc70f1 }
-          - { of: main, at: dab21f2a9 }
+          - { of: after, at: 482fe97f60a6eccbaafdc075a553915afd2b157d }
     runs-on: windows-2025
     timeout-minutes: 180
     steps:
@@ -172,8 +170,6 @@ jobs:
           cp -r night-probe "$RUNNER_TEMP/night-probe"
           git checkout -q --detach "$AT"
           node "$RUNNER_TEMP/night-probe/lay.mjs" "$RUNNER_TEMP/night-probe"
-          cp "$RUNNER_TEMP/night-probe/soak-main.rs" crates/hive/tests/soak/main.rs
-          cp "$RUNNER_TEMP/night-probe/usage.rs" crates/hive-testkit/src/nightly/usage.rs
           rustup toolchain install
           cargo test --release --no-run -p hive --test soak
       - name: The week
