@@ -10,16 +10,20 @@ use hive_api::contract::command::Accepted;
 use hive_api::contract::resource::Resource;
 use hive_api::server::{Answer, Asking};
 use hive_core::actor::Actor;
-use hive_core::clock::SimulatedClock;
+use hive_core::clock::{SeededEntropy, SimulatedClock, draw};
 use hive_core::event::EventId;
+use hive_core::strategy::examples;
 use hive_core::time::Timestamp;
 use hive_store::contract::MemoryStore;
-use hive_store::contract::{Appended, Position, Projection, Reads, Store, StoreError, Stored};
+use hive_store::contract::{
+    Appended, Position, Projection, Reads, Scope, Store, StoreError, StoreId, Stored,
+};
 use hive_testkit::mock_api::golden::GoldenLog;
 use sha2::{Digest as _, Sha256};
 
 use super::{
-    Command, Decided, Flight, Found, Ledger, Own, Reply, Sent, Serving, Through, Write, Writing,
+    Command, Decided, Flight, Found, Ledger, OverStore, Own, Reply, Sent, Serving, Through, Write,
+    Writing,
 };
 use crate::daemon::hub::testing::{Cutting, DROPPED, Hubbed, NOT_COMMITTED, hub_with};
 use crate::daemon::hub::{Hub, Request, Served};
@@ -531,4 +535,30 @@ fn a_stop_that_begins_between_the_looks_of_a_part_that_gives_way_ends_its_wait()
         "the part looked at the stop again once the stop woke it, and found it before its bound"
     );
     drop(aloft);
+}
+
+/// What a job writes over the store of a test stands there, and the job sees it.
+#[test]
+fn a_job_over_the_store_of_a_test_writes_there_and_sees_what_it_wrote() {
+    let clock = SimulatedClock::new(Timestamp::from_unix_millis(0).expect("a time"));
+    let id = draw(&clock, &SeededEntropy::new(1)).expect("seeded entropy draws");
+    let mut store = MemoryStore::new(StoreId::new(id));
+    let event = examples().into_iter().next().expect("an example");
+    let text = serde_json::to_string(&event).expect("an event is JSON");
+    let reader = store.reader();
+    let mut writing = OverStore::new(&mut store, reader);
+    let seen = |writing: &dyn Writing| {
+        let mut entries = None;
+        writing.view(&mut |reader| {
+            let page = reader.read(&Scope::All, None, std::num::NonZeroUsize::MAX);
+            entries = Some(page.expect("the store reads").entries.len());
+        });
+        entries
+    };
+    assert_eq!(seen(&writing), Some(0));
+    writing
+        .writer()
+        .append(vec![text])
+        .expect("the store takes the event");
+    assert_eq!(seen(&writing), Some(1));
 }
