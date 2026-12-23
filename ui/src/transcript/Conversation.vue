@@ -227,7 +227,19 @@ const start = computed(() => {
 
 /* A text of the conversation. Nothing in it is drawn outside its box. */
 .conversation .text { overflow: hidden; border-left: 3px solid var(--line); padding: 0 0 0 0.75em; margin: 0.25em 0; max-width: 100%; contain: paint; }
-.conversation .text p { margin: 0; white-space: pre-wrap; tab-size: 4; overflow-wrap: anywhere; unicode-bidi: isolate; }
+.conversation .text p, .conversation .text dt { margin: 0; white-space: pre-wrap; tab-size: 4; overflow-wrap: anywhere; unicode-bidi: isolate; }
+.conversation .text dl, .conversation .text dd { margin: 0; }
+.conversation .field { display: grid; grid-template-columns: 11em minmax(0, 1fr); gap: 0 1em; }
+.conversation .field.nests { display: block; }
+.conversation .field dt { color: var(--muted); font-weight: 600; }
+.conversation .field dd:first-child { grid-column: 1 / -1; }
+.conversation .text dl dl { border-left: 1px solid var(--line); padding-left: 1em; }
+.conversation .hint { color: var(--muted); font-family: var(--font); font-style: italic; }
+@media (max-width: 40rem) {
+  .conversation .field { display: block; }
+  /* Half a step further in than any name of any level. */
+  .conversation .field:not(.nests) > dt + dd { margin-left: 1.5em; }
+}
 .conversation .mono { font-family: var(--mono); font-size: 0.9em; }
 .conversation .person .text { border-left-color: var(--focus); border-left-width: 6px; background: var(--raised); }
 .conversation .caller .text { border-left-style: double; border-left-width: 6px; }
