@@ -229,6 +229,32 @@ impl<S: Store> Writing for On<'_, S> {
     }
 }
 
+/// A writer and a reader of one store as a job holds them, for a test that runs the jobs of a part
+/// without a hub. A test under `tests/` is built against the crate as it ships, where nothing of
+/// `cfg(test)` stands, so this is a type of the crate. Its parameter keeps it out of a build that
+/// uses it nowhere, and no code of the daemon names it.
+pub struct OverStore<'a, R> {
+    writer: &'a mut dyn Writer,
+    reader: R,
+}
+
+impl<'a, R: Reader> OverStore<'a, R> {
+    /// A job writes to `writer`, and sees what `reader` reads: the two are of one store.
+    pub fn new(writer: &'a mut dyn Writer, reader: R) -> Self {
+        Self { writer, reader }
+    }
+}
+
+impl<R: Reader> Writing for OverStore<'_, R> {
+    fn view(&self, read: &mut dyn FnMut(&dyn Reader)) {
+        read(&self.reader);
+    }
+
+    fn writer(&mut self) -> &mut dyn Writer {
+        self.writer
+    }
+}
+
 /// What the job of a command decided.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Decided {
