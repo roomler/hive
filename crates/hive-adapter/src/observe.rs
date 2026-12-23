@@ -85,8 +85,8 @@ pub trait Adapter: Send + Sync {
     /// harness's own form. An answer that goes on with no context is replied there as the answer
     /// that no rule matched: the list did not decide, and the harness asks as it would without
     /// Hive. A yes comes as the answer to the needs-you item that a rule raised, given by the
-    /// person or by a standing rule, and goes back through [`crate::Steer::AnswerPermission`]. A
-    /// refusal is a no.
+    /// person or by a standing rule, and goes back as an answer from outside
+    /// ([`crate::Capability::AnswerPermission`]). A refusal is a no.
     fn reply(&self, point: Point, answer: &Answer, tested: Option<&Tested>) -> Vec<u8>;
 
     /// Launching, steering, carrying over and stopping, where the adapter does them. An adapter
