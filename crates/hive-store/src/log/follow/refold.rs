@@ -314,7 +314,6 @@ impl Followers {
     ) -> Result<Option<Position>, StoreError> {
         self.forget();
         self.marks.insert(*pass.mark);
-        let mut alone = BTreeSet::new();
         let mut at: Option<Position> = None;
         loop {
             let page = match reader.read(&Scope::All, at.as_ref(), self.page) {
@@ -329,7 +328,7 @@ impl Followers {
             for event in page.entries.iter().filter_map(Entry::event) {
                 pass.latest = pass.latest.max(event.stated.at);
                 self.refold_net(reader, pass, event)?;
-                self.give(event, false, &mut alone);
+                self.give(event);
                 pass.due.takes(event);
             }
             self.end_back();
