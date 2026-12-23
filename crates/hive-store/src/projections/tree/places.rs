@@ -32,12 +32,14 @@
 //!
 //! The records are the world, and stay whatever folds. Of the starts, the places keep one for
 //! each workspace, the earliest that the log names there ([`Places::start`]), and keep it as a
-//! group of runs folds (`crate::log::fold`) and comes back. It is the least of a set that only
-//! grows, so it is the same whatever order the starts came in, whatever folded and came back
+//! group of runs folds (`crate::log::fold`) and comes back. It is the least of the starts that the
+//! log holds, so it is the same whatever order they came in, whatever folded and came back
 //! between them, and whether a rebuild read the log in one page or in many: a session that came
 //! back, or whose later start was replaced by an earlier one, leaves nothing that a rebuild would
-//! not hold.
+//! not hold. A start whose event comes again with another text is taken back
+//! ([`Places::take_back`]), so the places keep a few of the earliest with their events.
 
+use core::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 // What the record of a workspace says: the data of the kind `workspace.recorded`, which the tree
@@ -47,6 +49,8 @@ use hive_core::id::{NodeId, SessionId, WorkspaceId};
 use hive_core::place::{Folder, Spelling, System};
 use hive_core::time::Timestamp;
 use uuid::Uuid;
+
+use super::top::Top;
 
 /// A record as the tree takes it: what it says, at which node, and where its event stands among
 /// the events of one fact, by its time and then its id.
@@ -101,7 +105,7 @@ pub struct Places {
     /// The earliest start of a session at each workspace, by its time and then by the id of the
     /// session, among every start that the log names there: of a session that stands or that
     /// folded, and also a start that an earlier start of its session stands before.
-    first: BTreeMap<WorkspaceId, (Timestamp, SessionId)>,
+    first: BTreeMap<WorkspaceId, Top<Reverse<(Timestamp, SessionId)>>>,
 }
 
 impl Places {
@@ -150,14 +154,66 @@ impl Places {
             .collect()
     }
 
-    /// Takes a start of a session at a workspace, every start that the log names, and keeps it
-    /// where it is the earliest there by its time and then by the id of its session. Nothing takes
-    /// a start back: neither a fold, which keeps it as the world, nor an earlier start of its
-    /// session, so the start kept is the least of the starts of the log at the workspace,
-    /// whatever their order and whatever folded and came back between them.
-    pub fn start(&mut self, workspace: WorkspaceId, at: Timestamp, session: SessionId) {
-        let kept = self.first.entry(workspace).or_insert((at, session));
-        *kept = (*kept).min((at, session));
+    /// Takes a record that comes again in place of the earlier one of its event, or takes that one
+    /// back where none is given, and gives the workspaces whose place shows otherwise after it. A
+    /// record taken back may split a place, so every place is looked at: that is the cost of the
+    /// world and not of the log, and the record of a workspace is written once.
+    pub fn take_again(&mut self, id: Uuid, record: Option<Record>) -> Vec<WorkspaceId> {
+        let shown = |places: &Self| -> BTreeMap<WorkspaceId, Place> {
+            let recorded = places.records.keys();
+            (recorded.filter_map(|workspace| Some((*workspace, places.place(*workspace)?))))
+                .collect()
+        };
+        let before = shown(self);
+        for records in self.records.values_mut() {
+            records.retain(|(_, held), _| *held != id);
+        }
+        self.records.retain(|_, records| !records.is_empty());
+        let records: Vec<Record> = (core::mem::take(&mut self.records).into_values())
+            .flat_map(BTreeMap::into_values)
+            .chain(record)
+            .collect();
+        self.linked.clear();
+        for record in records {
+            self.take(record);
+        }
+        let after = shown(self);
+        let named: BTreeSet<WorkspaceId> = before.keys().chain(after.keys()).copied().collect();
+        (named.into_iter())
+            .filter(|workspace| before.get(workspace) != after.get(workspace))
+            .collect()
+    }
+
+    /// Takes a start of a session at a workspace, every start that the log names, with the id of
+    /// its event, and keeps it where it is among the earliest there by its time and then by the id
+    /// of its session. Neither a fold takes a start back, which keeps it as the world, nor an
+    /// earlier start of its session, so the start kept is the least of the starts of the log at
+    /// the workspace, whatever their order and whatever folded and came back between them.
+    pub fn start(&mut self, workspace: WorkspaceId, at: Timestamp, session: SessionId, id: Uuid) {
+        let kept = self.first.entry(workspace).or_default();
+        kept.take(Reverse((at, session)), id);
+    }
+
+    /// The workspaces of which a start that is kept is of one of these events.
+    pub fn started_by(&self, ids: &BTreeSet<Uuid>) -> Vec<WorkspaceId> {
+        (self.first.iter())
+            .filter(|(_, kept)| ids.iter().any(|id| kept.holds(*id)))
+            .map(|(workspace, _)| *workspace)
+            .collect()
+    }
+
+    /// Takes back the starts of these events at a workspace, and says whether the earliest of
+    /// those that are left is known.
+    pub fn take_back(&mut self, workspace: WorkspaceId, ids: &BTreeSet<Uuid>) -> bool {
+        let Some(kept) = self.first.get_mut(&workspace) else {
+            return true;
+        };
+        ids.iter().for_each(|id| kept.take_back(*id));
+        let known = kept.known();
+        if kept.is_empty() {
+            self.first.remove(&workspace);
+        }
+        known
     }
 
     /// How many entries the places hold: each record, each link and the start kept at each
@@ -201,7 +257,7 @@ impl Places {
 
     /// The earliest start at a workspace that the log names.
     fn first(&self, workspace: WorkspaceId) -> Option<(Timestamp, SessionId)> {
-        self.first.get(&workspace).copied()
+        self.first.get(&workspace)?.first().map(|first| first.0)
     }
 
     /// The workspaces of the place of a workspace: every workspace that a chain of links of one
@@ -428,7 +484,20 @@ mod tests {
         for input in inputs {
             match input {
                 Input::Record(record) => places.take(record.clone()),
-                Input::Start(workspace, at, session) => places.start(*workspace, *at, *session),
+                Input::Start(workspace, at, session) => {
+                    // One event for each start of the case.
+                    let of = [
+                        &workspace.to_string(),
+                        &at.to_string(),
+                        &session.to_string(),
+                    ]
+                    .map(String::as_str)
+                    .concat();
+                    let id = of.bytes().fold(7_u128, |id, byte| {
+                        id.wrapping_mul(0x0100_0193).wrapping_add(byte.into())
+                    });
+                    places.start(*workspace, *at, *session, Uuid::from_u128(id));
+                }
             }
         }
         places

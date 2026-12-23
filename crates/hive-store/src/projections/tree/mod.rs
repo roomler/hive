@@ -190,12 +190,18 @@
 //! - **The fold** ([`fold`]): the tree names the groups of runs that ended before a time, and the
 //!   tree, the activity and the decisions forget a group and take it back from the log, so that
 //!   memory holds what stands and the world, never the log.
+//! - **An event that comes again** with another text ([`crate::log::follow`]): the tree takes one
+//!   that is no start, no end and no report in place, since it changes only when its session last
+//!   went on, of which it keeps the few latest with their events ([`top`]), and it takes the
+//!   record of a workspace in place. For any other it steps back from the group of the event and
+//!   takes that group's events again.
 
 pub mod activity;
 pub mod decisions;
 pub mod fold;
 mod numbers;
 pub mod places;
+mod top;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -217,6 +223,7 @@ use self::activity::{Activity, Ends, Idle, Online, State, StateAt};
 use self::fold::Named;
 use self::numbers::{Numbering, Numbers, Start};
 use self::places::{Place, Places};
+use self::top::Top;
 use crate::contract::{Projection, Reader, Reads, StoreError, Stored};
 
 /// The kinds that make the records of the tree, the record of a workspace among them. The
@@ -340,8 +347,9 @@ pub struct Tree {
     placed: Map<SessionId, BTreeMap<Said, Placed>>,
     /// The time of the last resume of each session.
     resumed: Map<SessionId, Timestamp>,
-    /// The time of the last event of each session that went on.
-    went_on: Map<SessionId, Timestamp>,
+    /// The times of the last events of each session that went on, the latest first
+    /// ([`Tree::last_on`]).
+    went_on: Map<SessionId, Top<Timestamp>>,
 
     // What the facts name, so that a fact finds what rests on it.
     /// The agents whose start names each run.
@@ -409,8 +417,9 @@ pub struct Tree {
     places: Places,
     /// The harnesses that a start or a meeting of a session named: the world, kept whatever folds,
     /// so that the lineage of a session whose start memory does not hold names its ids under each
-    /// of them ([`fold`]).
-    harnesses: BTreeSet<HarnessName>,
+    /// of them ([`fold`]). Each is held by a few of the events that named it, so that it goes
+    /// where the text of an event that comes again names it no more.
+    harnesses: BTreeMap<HarnessName, Top<()>>,
     /// What the sessions that folded as parts of their own leave to the agent that they stood
     /// under: how many folded, and the latest life and end among them ([`fold`]).
     folded: Map<AgentId, fold::Left>,
@@ -622,7 +631,7 @@ impl Tree {
     /// tree holds no record of the session.
     pub fn lost_at(&self, session: SessionId) -> Option<Timestamp> {
         let record = self.sessions.get(&session)?;
-        let went_on = self.went_on.get(&session).copied();
+        let went_on = self.last_on(session);
         let last = went_on.map_or(record.started_at, |went_on| went_on.max(record.started_at));
         match self.resumed.get(&session) {
             Some(resumed) if *resumed >= last => {
@@ -841,10 +850,10 @@ impl Tree {
             // An end taken back by an event that moves no state: idle for nothing known since the
             // session last went on, as after a resume.
             (None, Some(last)) if last.state == State::Ended => {
-                if let Some(went_on) = self.went_on.get(&session) {
+                if let Some(went_on) = self.last_on(session) {
                     states.push(StateAt {
                         state: State::Idle(Idle::Unknown),
-                        since: *went_on,
+                        since: went_on,
                     });
                 }
             }
@@ -1045,7 +1054,7 @@ impl Tree {
         // start counts for no place.
         let shown = self.places.place(data.workspace);
         if !met {
-            self.places.start(data.workspace, event.at, id);
+            self.places.start(data.workspace, event.at, id, said.1);
         }
         let moved = self.places.place(data.workspace) != shown;
         let stands = match &before {
@@ -1301,18 +1310,15 @@ impl Tree {
     /// after it ([`Tree::run_end`]), so where the record of the run shows it ([`Tree::stays`]),
     /// an event after it marks nothing for it, and an event of a session that ended nothing
     /// before it marks nothing at all.
-    fn take_going_on(&mut self, event: &Event, dirty: &mut Dirty) {
+    fn take_going_on(&mut self, event: &Event, id: Uuid, dirty: &mut Dirty) {
         let Some(session) = event.session.filter(|_| goes_on(event)) else {
             return;
         };
-        if self
-            .went_on
-            .get(&session)
-            .is_some_and(|last| *last >= event.at)
-        {
+        let last = self.last_on(session);
+        self.went_on.entry(session).or_default().take(event.at, id);
+        if last.is_some_and(|last| last >= event.at) {
             return;
         }
-        self.went_on.insert(session, event.at);
         let before = |end: Option<Timestamp>| end.is_some_and(|end| end < event.at);
         let Some(record) = self.sessions.get(&session) else {
             return;
@@ -1334,6 +1340,78 @@ impl Tree {
         {
             dirty.agents.insert(record.agent);
         }
+    }
+
+    /// The time of the last event of a session that went on.
+    fn last_on(&self, session: SessionId) -> Option<Timestamp> {
+        self.went_on.get(&session)?.first()
+    }
+
+    /// Takes an event that comes again and that makes no record, of one kind and of one session
+    /// and run in every text of its id: it changes when its session last went on, and what that
+    /// takes back or lets stand again. Says whether what the tree then holds is known: it is not
+    /// where the events kept of the session ran out, nor where a part that folded from its group
+    /// left a floor, or its session a generation, that leans on the time before.
+    fn goes_on_again(&mut self, session: SessionId, event: &Event, id: Uuid) -> bool {
+        let before = self.last_on(session);
+        let went_on = self.went_on.entry(session).or_default();
+        went_on.take_back(id);
+        if goes_on(event) {
+            went_on.take(event.at, id);
+        }
+        if !went_on.known() {
+            return false;
+        }
+        if went_on.is_empty() {
+            self.went_on.remove(&session);
+        }
+        if self.last_on(session) == before {
+            return true;
+        }
+        let floor = (self.stands.get(&session))
+            .and_then(|(_, agent)| self.agents.get(agent))
+            .is_some_and(|node| self.floors.contains_key(&node.agent.run));
+        if floor || self.came_back(session) {
+            return false;
+        }
+        let mut dirty = Dirty::default();
+        self.touch(session, &mut dirty);
+        self.settle(dirty);
+        true
+    }
+
+    /// Takes the record of a workspace that comes again in place of the earlier one of its event,
+    /// or takes that one back where this build reads the new one no more, and makes again the
+    /// sessions of each place that shows otherwise.
+    fn recorded_again(&mut self, id: Uuid, record: Option<places::Record>) {
+        let mut dirty = Dirty::default();
+        for workspace in self.places.take_again(id, record) {
+            for session in self.named_at.get(&workspace).into_iter().flatten() {
+                visited(1);
+                dirty.records.insert(*session);
+            }
+        }
+        self.settle(dirty);
+    }
+
+    /// Takes back what the events of some ids gave of the world, which no fold takes back: the
+    /// starts at the workspaces, and the names of the harnesses. The sessions of each place that
+    /// shows otherwise are made again. Says whether what is left is known.
+    fn world_back(&mut self, ids: &BTreeSet<Uuid>, dirty: &mut Dirty) -> bool {
+        let mut known = true;
+        for workspace in self.places.started_by(ids) {
+            let shown = self.places.place(workspace);
+            known &= self.places.take_back(workspace, ids);
+            if self.places.place(workspace) != shown {
+                self.touch_place(workspace, dirty);
+            }
+        }
+        for named in self.harnesses.values_mut() {
+            ids.iter().for_each(|id| named.take_back(*id));
+            known &= named.known();
+        }
+        self.harnesses.retain(|_, named| !named.is_empty());
+        known
     }
 
     /// Whether the end that the record of a run shows stands whatever goes on after it: the latest
@@ -1869,11 +1947,7 @@ impl Tree {
             .into_iter()
             .flatten()
             .inspect(|_| visited(1))
-            .map(|(at, session)| {
-                self.went_on
-                    .get(session)
-                    .map_or(*at, |went_on| (*at).max(*went_on))
-            })
+            .map(|(at, session)| (self.last_on(*session)).map_or(*at, |went_on| (*at).max(went_on)))
             .chain(self.folded.get(&agent).map(|left| left.live))
             .max()
     }
@@ -1887,13 +1961,13 @@ impl Tree {
     /// it ended, or where that is taken back or there is none, the later end `lost`; an end stands
     /// where the session went on at no later time and was not resumed at its time or later.
     fn standing_end(&self, session: SessionId) -> Option<(Said, SessionEnd)> {
-        let went_on = self.went_on.get(&session);
+        let went_on = self.last_on(session);
         let resumed = self.resumed.get(&session);
         [Sort::Known, Sort::Lost]
             .into_iter()
             .filter_map(|sort| self.session_ends.get(&(session, sort)))
             .find(|((at, _), _)| {
-                went_on.is_none_or(|went_on| went_on <= at)
+                went_on.is_none_or(|went_on| went_on <= *at)
                     && resumed.is_none_or(|resumed| resumed < at)
             })
             .map(|(said, end)| (*said, end.clone()))
@@ -2402,16 +2476,20 @@ impl Projection for Tree {
         };
         let said = (event.at, stored.event.id());
         let mut dirty = Dirty::default();
-        self.take_going_on(event, &mut dirty);
+        self.take_going_on(event, said.1, &mut dirty);
         let harness = match &event.data {
             Data::SessionStarted(data) => Some(&data.harness),
             Data::SessionMet(data) => Some(&data.harness),
             _ => None,
         };
-        if let Some(harness) = harness
-            && !self.harnesses.contains(harness)
-        {
-            self.harnesses.insert(harness.clone());
+        if let Some(harness) = harness {
+            match self.harnesses.get_mut(harness) {
+                Some(named) => named.take((), said.1),
+                None => {
+                    let named = self.harnesses.entry(harness.clone()).or_default();
+                    named.take((), said.1);
+                }
+            }
         }
         match &event.data {
             Data::RunStarted(data) => self.run_started(said, event, data, &mut dirty),

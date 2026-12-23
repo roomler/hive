@@ -67,6 +67,7 @@
 //! that the session showed life (`crate::ingest::ends`), and shows as ended, with that end. No clock is read: the time of the
 //! answer is given.
 
+use core::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use hive_core::event::{Data, Event, ReadEvent, Source};
@@ -77,7 +78,9 @@ use hive_core::time::{Duration, Timestamp};
 use uuid::Uuid;
 
 use super::drop_from;
+use super::top::Top;
 use crate::contract::{Projection, Reads, Stored};
+use crate::log::fold::Group;
 
 /// When a node counts as online, which tells a session that is lost from one that is idle.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -189,14 +192,19 @@ fn what(data: &Data) -> Option<What> {
     })
 }
 
+/// How many of the last reports of a node are kept. The end of a turn that the transcript gives
+/// again moves its last events back by some seconds, all at once, and where every report that is
+/// kept went so, only the whole log says which was the last.
+const REPORTS: usize = 64;
+
 /// The activity of every session and node that the log holds.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Activity {
     /// The events of each session that move its state, in their order.
     moves: BTreeMap<SessionId, BTreeSet<Move>>,
     /// The question that each needs-you item asks in a session: the earliest event that raised it
-    /// as one, by its time and its id, and its session.
-    questions: BTreeMap<NeedsYouId, (Timestamp, Uuid, SessionId)>,
+    /// as one, by its time and its id, and its session, with the few after it.
+    questions: BTreeMap<NeedsYouId, Top<Reverse<Raised>>>,
     /// The items of [`Activity::questions`] by the session that each asks in.
     asked: BTreeMap<SessionId, BTreeSet<NeedsYouId>>,
     /// The answers to each needs-you item, kept by the item whether or not its question came, so
@@ -209,12 +217,26 @@ pub struct Activity {
     /// their item. No group holds them, so the end of every fold forgets each whose item no
     /// question in memory asks ([`Activity::forget_loose`]), whether or not a group folds.
     loose: BTreeMap<NeedsYouId, BTreeSet<Move>>,
-    /// The last report of each node.
-    reports: BTreeMap<NodeId, Timestamp>,
+    /// The last reports of each node, the latest first.
+    reports: BTreeMap<NodeId, Top<Timestamp, REPORTS>>,
     /// The sessions that an event names.
     named: BTreeSet<SessionId>,
     /// The sessions whose start the log holds.
     started: BTreeSet<SessionId>,
+}
+
+/// An event that raised an item as a question: its time, its id and its session.
+type Raised = (Timestamp, Uuid, SessionId);
+
+/// What events outside a group say of the questions of the group ([`Activity::others_of`]).
+#[derive(Default)]
+pub(super) struct Others {
+    /// The events of other groups that raised one of its items as a question.
+    raised: Vec<(NeedsYouId, Raised)>,
+    /// The answers to its items whose envelope names no run and no session of the group.
+    answers: Vec<(NeedsYouId, Move)>,
+    /// Those of them whose envelope names neither.
+    loose: Vec<(NeedsYouId, BTreeSet<Move>)>,
 }
 
 /// What the envelope of an answer names, by which the answer folds: its session, or else its run.
@@ -340,7 +362,7 @@ impl Activity {
     /// The last report of a node: the newest time of an event at it from a source other than
     /// `hive` that names a session or no run.
     pub fn last_report(&self, node: NodeId) -> Option<Timestamp> {
-        self.reports.get(&node).copied()
+        self.reports.get(&node)?.first()
     }
 
     /// The sessions that an event names and whose start the log does not hold, in the order of
@@ -376,11 +398,7 @@ impl Activity {
     pub(super) fn forget_session(&mut self, session: SessionId) {
         self.moves.remove(&session);
         for item in self.asked.remove(&session).into_iter().flatten() {
-            if self
-                .questions
-                .get(&item)
-                .is_some_and(|(_, _, asked)| *asked == session)
-            {
+            if self.asked_in(item) == Some(session) {
                 self.questions.remove(&item);
             }
             self.answers.remove(&item);
@@ -442,25 +460,173 @@ impl Activity {
 
     /// Takes the report of a node by one event: the newest time stands. An event from `hive`, and
     /// one that names a run and no session, reports nothing (`counts` is false).
-    fn report(&mut self, node: NodeId, at: Timestamp, source: &Source, counts: bool) {
-        if !counts || *source == Source::Hive {
+    fn report(&mut self, event: &Event, id: Uuid) {
+        let counts = event.session.is_some() || event.run.is_none();
+        if !counts || event.source == Source::Hive {
             return;
         }
-        let last = self.reports.entry(node).or_insert(at);
-        *last = (*last).max(at);
+        self.reports
+            .entry(event.node)
+            .or_default()
+            .take(event.at, id);
+    }
+
+    /// The session that an item asks in as a question.
+    fn asked_in(&self, item: NeedsYouId) -> Option<SessionId> {
+        let Reverse((_, _, session)) = self.questions.get(&item)?.first()?;
+        Some(session)
     }
 
     /// Takes an event that raised an item as a question in a session: the earliest stands.
-    fn ask(&mut self, item: NeedsYouId, raised: (Timestamp, Uuid, SessionId)) {
-        let before = self.questions.get(&item).copied();
-        if before.is_some_and(|before| before <= raised) {
+    fn ask(&mut self, item: NeedsYouId, raised: Raised) {
+        let before = self.asked_in(item);
+        let asks = self.questions.entry(item).or_default();
+        asks.take(Reverse(raised), raised.1);
+        self.asks_in(item, before);
+    }
+
+    /// Keeps an item by the session that it asks in now, in place of the one before.
+    fn asks_in(&mut self, item: NeedsYouId, before: Option<SessionId>) {
+        let now = self.asked_in(item);
+        if now == before {
             return;
         }
-        if let Some((_, _, session)) = before {
-            drop_from(&mut self.asked, session, &item);
+        if let Some(before) = before {
+            drop_from(&mut self.asked, before, &item);
         }
-        self.questions.insert(item, raised);
-        self.asked.entry(raised.2).or_default().insert(item);
+        if let Some(now) = now {
+            self.asked.entry(now).or_default().insert(item);
+        }
+    }
+
+    /// Takes an event that comes again in place of the earlier text of its id, which was of the
+    /// same kind, the same run and the same session, and says whether what it then holds is
+    /// known. It is not where the new text is one that this build does not read, since another
+    /// event may name the session or not, nor where the events kept of a node or a question ran
+    /// out. It walks the moves of the session, the questions and the loose answers in memory.
+    pub(super) fn take_again(&mut self, stored: &Stored) -> bool {
+        let ReadEvent::Read(event) = &stored.event else {
+            return false;
+        };
+        let id = stored.event.id();
+        self.reports_back(&BTreeSet::from([id]));
+        match &event.data {
+            Data::NeedsYouRaised(_) => self.question_back(id),
+            Data::NeedsYouAnswered(_) | Data::NeedsYouExpired(_) => self.answer_back(event, id),
+            _ => {}
+        }
+        // A needs-you item moves the session where its text says a question, so the text before
+        // may have moved it where this one does not.
+        let moves = what(&event.data).is_some() || matches!(event.data, Data::NeedsYouRaised(_));
+        if let Some(session) = event.session.filter(|_| moves)
+            && let Some(moves) = self.moves.get_mut(&session)
+        {
+            moves.retain(|moved| moved.id != id);
+            if moves.is_empty() {
+                self.moves.remove(&session);
+            }
+        }
+        self.apply(stored);
+        self.known()
+    }
+
+    /// Whether the last report of each node and the first raise of each question are known.
+    pub(super) fn known(&self) -> bool {
+        self.reports.values().all(Top::known) && self.questions.values().all(Top::known)
+    }
+
+    /// Takes back the reports that some events made.
+    pub(super) fn reports_back(&mut self, ids: &BTreeSet<Uuid>) {
+        for reports in self.reports.values_mut() {
+            ids.iter().for_each(|id| reports.take_back(*id));
+        }
+        self.reports.retain(|_, reports| !reports.is_empty());
+    }
+
+    /// Takes back the raise of an item that an event made.
+    pub(super) fn question_back(&mut self, id: Uuid) {
+        let raised: Vec<NeedsYouId> = (self.questions.iter())
+            .filter(|(_, asks)| asks.holds(id))
+            .map(|(item, _)| *item)
+            .collect();
+        for item in raised {
+            let before = self.asked_in(item);
+            if let Some(asks) = self.questions.get_mut(&item) {
+                asks.take_back(id);
+                if asks.is_empty() {
+                    self.questions.remove(&item);
+                }
+            }
+            self.asks_in(item, before);
+        }
+    }
+
+    /// Takes back the answer of an event whose envelope names what that of `event` does.
+    fn answer_back(&mut self, event: &Event, id: Uuid) {
+        let part = (event.session.map(Part::Session)).or(event.run.map(Part::Run));
+        let mut back: Vec<(NeedsYouId, Move)> = Vec::new();
+        if let Some(part) = part {
+            let answered = self.answered.get(&part).into_iter().flatten();
+            back.extend(answered.filter(|(_, moved)| moved.id == id).cloned());
+            for answer in &back {
+                drop_from(&mut self.answered, part, answer);
+            }
+        } else {
+            for (item, moves) in &self.loose {
+                let of = moves.iter().filter(|moved| moved.id == id);
+                back.extend(of.map(|moved| (*item, moved.clone())));
+            }
+            for (item, moved) in &back {
+                drop_from(&mut self.loose, *item, moved);
+            }
+        }
+        for (item, moved) in back {
+            drop_from(&mut self.answers, item, &moved);
+        }
+    }
+
+    /// What events outside a group say of the items that the group asks as questions: other
+    /// raises of them, and answers whose envelope names no run and no session of the group. A
+    /// forgotten session takes them with it ([`Activity::forget_session`]).
+    pub(super) fn others_of(&self, group: &Group) -> Others {
+        let sessions = group.sessions.iter().copied().map(Part::Session);
+        let own: BTreeSet<Uuid> = (sessions.chain(group.runs.iter().copied().map(Part::Run)))
+            .filter_map(|part| self.answered.get(&part))
+            .flatten()
+            .map(|(_, moved)| moved.id)
+            .collect();
+        let items = (group.sessions.iter())
+            .filter_map(|session| self.asked.get(session))
+            .flatten();
+        let mut others = Others::default();
+        for item in items {
+            let raised = self.questions.get(item).into_iter().flat_map(Top::held);
+            others.raised.extend(
+                raised
+                    .map(|(Reverse(raised), _)| (*item, raised))
+                    .filter(|(_, (_, _, session))| !group.sessions.contains(session)),
+            );
+            let answers = self.answers.get(item).into_iter().flatten();
+            others.answers.extend(
+                answers
+                    .filter(|moved| !own.contains(&moved.id))
+                    .map(|moved| (*item, moved.clone())),
+            );
+            let loose = self.loose.get(item).cloned();
+            others.loose.extend(loose.map(|loose| (*item, loose)));
+        }
+        others
+    }
+
+    /// Keeps what [`Activity::others_of`] gave again, once the group is forgotten.
+    pub(super) fn give_back(&mut self, others: Others) {
+        for (item, raised) in others.raised {
+            self.ask(item, raised);
+        }
+        for (item, moved) in others.answers {
+            self.answers.entry(item).or_default().insert(moved);
+        }
+        self.loose.extend(others.loose);
     }
 }
 
@@ -481,8 +647,7 @@ impl Projection for Activity {
         let ReadEvent::Read(event) = &stored.event else {
             return;
         };
-        let counts = event.session.is_some() || event.run.is_none();
-        self.report(event.node, event.at, &event.source, counts);
+        self.report(event, stored.event.id());
         if let Some(session) = event.session {
             self.named.insert(session);
             if matches!(event.data, Data::SessionStarted(_)) {

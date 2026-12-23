@@ -156,7 +156,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use hive_core::event::session::ReportOn;
-use hive_core::event::{Data, Event, EventId, ReadEvent};
+use hive_core::event::{Data, Event, EventId, Kind, ReadEvent};
 use hive_core::id::{AgentId, ExternalId, RunId, SessionId, TimerId};
 use hive_core::name::HarnessName;
 use hive_core::needs::NeedsYouId;
@@ -166,9 +166,9 @@ use uuid::Uuid;
 
 use super::activity::{Activity, Part};
 use super::decisions::Decisions;
-use super::{Sort, Tree, drop_from, visited};
+use super::{Dirty, KINDS, Sort, Tree, drop_from, places, session, visited, workspace};
 use crate::contract::{StoreError, Stored};
-use crate::log::fold::{Group, Key, Parted};
+use crate::log::fold::{Before, Group, Key, Parted};
 
 impl Tree {
     /// The group of a run, as the module doc says: `None` where the tree holds nothing of the run.
@@ -292,7 +292,7 @@ impl Tree {
                     .and_then(|session| self.session_starts.get(&session));
                 let harnesses: Vec<&HarnessName> = match own {
                     Some((_, start)) => vec![&start.harness],
-                    None => self.harnesses.iter().collect(),
+                    None => self.harnesses.keys().collect(),
                 };
                 for derivation in derived_from.iter().flatten() {
                     keys.extend(harnesses.iter().map(|harness| {
@@ -521,8 +521,8 @@ impl Tree {
             }
         }
         for session in &group.sessions {
-            if let Some(went_on) = self.went_on.get(session) {
-                latest = latest.max(*went_on);
+            if let Some(went_on) = self.last_on(*session) {
+                latest = latest.max(went_on);
             }
             if self.session_starts.contains_key(session) {
                 let Some((_, end)) = self.standing_end(*session) else {
@@ -915,7 +915,7 @@ impl Tree {
         // the agent, which the sessions that stay and those that folded keep.
         let floor = (self.of_agent.get(&agent).into_iter().flatten())
             .filter(|(_, other)| !part.sessions.contains(other))
-            .map(|(at, other)| self.went_on.get(other).map_or(*at, |on| (*at).max(*on)))
+            .map(|(at, other)| self.last_on(*other).map_or(*at, |on| (*at).max(on)))
             .chain(self.folded.get(&agent).map(|left| left.live))
             .max()?;
         let counted = self
@@ -1037,7 +1037,7 @@ impl Tree {
         let Some(((at, _), _)) = self.session_starts.get(&session) else {
             return;
         };
-        let live = (self.went_on.get(&session)).map_or(*at, |on| (*at).max(*on));
+        let live = (self.last_on(session)).map_or(*at, |on| (*at).max(on));
         let end = self.session_end(session).map_or(live, |end| end.at);
         let counted = u32::from(!self.came_back(session));
         let left = self.folded.entry(agent).or_insert(Left {
@@ -1687,6 +1687,78 @@ impl Parted for Tree {
         }
     }
 
+    /// In place, the record of a workspace, and an event of one kind, one run and one session in
+    /// every text of its id that makes no record of the tree: it says when its session went on and
+    /// that its run and its session are of one group ([`Tree::goes_on_again`]). A start, an end, a
+    /// report, a launch, a resume or a placement is one of several that state a fact, of which the
+    /// tree keeps one, so the tree takes the group of such an event again.
+    fn takes_again(&mut self, stored: &Stored, before: &Before) -> bool {
+        let kind = stored.stated.kind.as_ref().map(|kind| kind.as_str());
+        let (Some(kind), true, true) = (kind, before.same_kind(), before.same_tree()) else {
+            return false;
+        };
+        let id = stored.event.id();
+        if kind == workspace::Recorded::NAME {
+            let record = match &stored.event {
+                ReadEvent::Read(event) => match &event.data {
+                    Data::WorkspaceRecorded(recorded) => Some(places::Record {
+                        said: (event.at, id),
+                        node: event.node,
+                        recorded: recorded.clone(),
+                    }),
+                    _ => None,
+                },
+                ReadEvent::Unread(_) => None,
+            };
+            self.recorded_again(id, record);
+            return true;
+        }
+        if KINDS.contains(&kind) || kind == session::Met::NAME {
+            return false;
+        }
+        // What an earlier text named by its data is not kept by its event, nor whether this build
+        // read that text, so for such an event, and where this build reads the new text no more,
+        // the group says it. An event of no run, no agent and no session names nothing together.
+        let stated = &stored.stated;
+        if stated.run.is_none() && stated.agent.is_none() && stated.session.is_none() {
+            return true;
+        }
+        let ReadEvent::Read(event) = &stored.event else {
+            return false;
+        };
+        if subject(&event.data).is_some() {
+            return false;
+        }
+        self.names_together(&stored.event);
+        let Some(session) = event.session else {
+            return true;
+        };
+        self.goes_on_again(session, event, id)
+    }
+
+    /// The group that the tree links to a run or a session ([`Tree::group`]).
+    fn standing(&self, key: &Key) -> Option<Group> {
+        match key {
+            Key::Run(run) => self.group(*run),
+            Key::Session(session) => (self.holds(key)).then(|| self.closure_of_session(*session)),
+            _ => None,
+        }
+    }
+
+    /// Forgets the group, and takes back what the events of `again` gave of the world. It says
+    /// `false` for a group that parts folded from ([`Parted::record`]): what they left leans on
+    /// what stood as they folded, and the text that came again may have been part of it.
+    fn step_back(&mut self, group: &Group, again: &BTreeSet<Uuid>) -> bool {
+        if self.record(group).is_some() {
+            return false;
+        }
+        let mut dirty = Dirty::default();
+        let known = self.world_back(again, &mut dirty);
+        self.forget(group);
+        self.settle(dirty);
+        known
+    }
+
     /// Takes back what [`Tree::record`] wrote, before the events of the group come back. A floor
     /// waits for the end of the bring-back ([`Parted::back_ended`]). Where every
     /// session that folded as a part of an agent is back in memory, the agent keeps nothing of
@@ -1747,6 +1819,24 @@ fn read_or_none<T: core::str::FromStr>(text: &str) -> Result<Option<T>, ()> {
 }
 
 impl Parted for Activity {
+    /// In place, every event of one kind, one run and one session in every text of its id, where
+    /// this build reads the new one ([`Activity::take_again`]).
+    fn takes_again(&mut self, stored: &Stored, before: &Before) -> bool {
+        before.same_kind() && before.same_tree() && self.take_again(stored)
+    }
+
+    /// Forgets the group, takes back the reports of the nodes and the raises of the questions that
+    /// the events of `again` made, those of other groups too, and keeps what events outside the
+    /// group say of its questions, which the events of the group do not give again.
+    fn step_back(&mut self, group: &Group, again: &BTreeSet<Uuid>) -> bool {
+        self.reports_back(again);
+        again.iter().for_each(|id| self.question_back(*id));
+        let others = self.others_of(group);
+        self.forget(group);
+        self.give_back(others);
+        self.known()
+    }
+
     /// Forgets the moves of each session of the group, the questions asked in it with their
     /// answers, that it was named and started, and each answer whose envelope names a session or
     /// a run of the group. The last report of each node stays.
