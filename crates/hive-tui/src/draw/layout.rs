@@ -288,6 +288,50 @@ pub fn width_of(text: &str) -> u16 {
     sum
 }
 
+/// The most columns that a terminal may draw a grapheme in, which ratatui draws in `wide`. Terminals do
+/// not agree on a character past ASCII, as on a Greek or a Cyrillic letter, so each counts as two, as
+/// in `hive answer`. One that knows no graphemes draws each character by itself.
+fn most_of(letters: &str, wide: u16) -> u16 {
+    let most = |letter: char| match width_of(letter.encode_utf8(&mut [0; 4])) {
+        1 if !letter.is_ascii() => 2,
+        columns => columns,
+    };
+    letters.chars().map(most).sum::<u16>().max(wide)
+}
+
+/// The most columns that a terminal may draw a text in. Whether words are in sight is decided by this
+/// width and not by [`width_of`], so that a row can only seem longer than it is and never shorter.
+pub fn most_width_of(text: &str) -> u16 {
+    if text.is_ascii() {
+        return width_of(text);
+    }
+    let mut sum: u16 = 0;
+    graphemes(text, |_, letters, wide| {
+        sum = sum.saturating_add(most_of(letters, wide));
+        ControlFlow::Continue(())
+    });
+    sum
+}
+
+/// The longest start of `text` that no terminal draws in more than `room` columns
+/// ([`most_width_of`]), never inside a grapheme.
+pub fn most_start_of(text: &str, room: u16) -> &str {
+    if text.is_ascii() {
+        return start_of(text, room);
+    }
+    let mut end = 0;
+    let mut used: u16 = 0;
+    graphemes(text, |at, letters, wide| {
+        used = used.saturating_add(most_of(letters, wide));
+        if used > room {
+            return ControlFlow::Break(());
+        }
+        end = at + letters.len();
+        ControlFlow::Continue(())
+    });
+    &text[..end]
+}
+
 /// The longest start of `text` within `room` columns, never inside a grapheme. It keeps every
 /// letter it has room for, so that two names that differ early read apart as far as they can.
 pub fn start_of(text: &str, room: u16) -> &str {
@@ -332,7 +376,7 @@ pub fn cut(text: &str, width: u16) -> String {
     format!("{}~", start_of(text, room))
 }
 
-/// The words of `text` in lines of at most `room` columns. A line breaks at a blank, and a word that
+/// The words of `text` in lines of at most `room` columns on every terminal ([`most_width_of`]). A line breaks at a blank, and a word that
 /// is wider than the room breaks inside itself. Every control character and every end of a line
 /// reads as a blank, so a text that came over the wire moves nothing on the screen.
 pub fn wrap(text: &str, room: u16) -> Vec<String> {
@@ -342,8 +386,8 @@ pub fn wrap(text: &str, room: u16) -> Vec<String> {
         let mut rest = word;
         while !rest.is_empty() {
             let gap = u16::from(!line.is_empty());
-            let wide = width_of(&line).saturating_add(gap);
-            if wide.saturating_add(width_of(rest)) <= room {
+            let wide = most_width_of(&line).saturating_add(gap);
+            if wide.saturating_add(most_width_of(rest)) <= room {
                 if gap == 1 {
                     line.push(' ');
                 }
@@ -356,7 +400,7 @@ pub fn wrap(text: &str, room: u16) -> Vec<String> {
             }
             // A word wider than a line, of which at least one grapheme goes on each.
             let first = first_of(rest).len();
-            let (start, end) = rest.split_at(start_of(rest, room).len().max(first));
+            let (start, end) = rest.split_at(most_start_of(rest, room).len().max(first));
             lines.push(start.to_owned());
             rest = end;
         }
@@ -388,9 +432,22 @@ pub fn cut_path(path: &str, width: u16) -> String {
 /// The longest end of `text` within `room` columns, never inside a grapheme: a mark that combines
 /// with a character that did not fit goes with it.
 pub fn end_of(text: &str, room: u16) -> &str {
+    end_by(text, room, |_, wide| wide)
+}
+
+/// The longest end of `text` that no terminal draws in more than `room` columns ([`most_width_of`]),
+/// never inside a grapheme. A line of a question that ends with what is typed keeps this much of it:
+/// one that may be cut takes no key.
+pub fn most_end_of(text: &str, room: u16) -> &str {
+    end_by(text, room, most_of)
+}
+
+/// The longest end of `text` within `room` columns, where `measure` gives those of a grapheme from its
+/// letters and the columns that ratatui draws it in.
+fn end_by(text: &str, room: u16, measure: impl Fn(&str, u16) -> u16) -> &str {
     let mut all = Vec::new();
-    graphemes(text, |at, _, wide| {
-        all.push((at, wide));
+    graphemes(text, |at, letters, wide| {
+        all.push((at, measure(letters, wide)));
         ControlFlow::Continue(())
     });
     let mut start = text.len();
@@ -779,10 +836,13 @@ mod tests {
     use ratatui::layout::Rect;
 
     /// Texts that a sum over single characters counts otherwise than they are drawn, among others: a
+    /// letter that some terminals draw in two columns, a
     /// digit and a heart with U+FE0F, a joined family, a skin tone, a flag, a mark that combines,
     /// the parts of a syllable, a sound mark of half a width, and a control character.
-    const DRAWN: [&str; 16] = [
+    const DRAWN: [&str; 18] = [
         "a",
+        "\u{e9}",
+        "\u{416}",
         " ",
         "-",
         "\u{301}",
@@ -913,7 +973,27 @@ mod tests {
             prop_assert!(more == start.len() || width_of(&text[..more]) > room);
             let end = end_of(&text, room);
             prop_assert!(width_of(end) <= room && text.ends_with(end));
+            prop_assert!(most_width_of(&text) >= width_of(&text), "{:?}", &text);
+            let start = most_start_of(&text, room);
+            prop_assert!(most_width_of(start) <= room && text.starts_with(start));
+            let more = start.len() + first_of(&text[start.len()..]).len();
+            prop_assert!(more == start.len() || most_width_of(&text[..more]) > room);
+            let end = most_end_of(&text, room);
+            prop_assert!(most_width_of(end) <= room && text.ends_with(end));
+            // One grapheme more, with what takes no column before it, has no room.
+            let before = &text[..text.len() - end.len()];
+            let mut last = None;
+            graphemes(before, |at, letters, wide| {
+                if most_of(letters, wide) > 0 {
+                    last = Some(at);
+                }
+                ControlFlow::Continue(())
+            });
+            prop_assert!(last.is_none_or(|at| most_width_of(&text[at..]) > room), "{:?} in {}", &text, room);
             for line in wrap(&text, room.max(3)) {
+                // One grapheme alone may take more than so narrow a room.
+                let alone = first_of(&line).len() == line.len();
+                prop_assert!(alone || most_width_of(&line) <= room.max(3), "{:?} in {}", line, room);
                 prop_assert_eq!(drawn(&line, room.max(3)), drawn(&line, 64), "{:?} in {}", line, room);
             }
         }

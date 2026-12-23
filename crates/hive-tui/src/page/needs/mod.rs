@@ -39,7 +39,7 @@ use hive_core::time::Timestamp;
 
 use super::zone::Zone;
 use super::{Names, node_of, words};
-use crate::draw::layout::{self, first_of, graphemes, start_of, width_of};
+use crate::draw::layout::{self, first_of, graphemes, most_start_of, width_of};
 use crate::load::{Inbox, Listed, UnreadItem};
 
 /// What a row says that is answered in its terminal alone.
@@ -745,11 +745,12 @@ pub(crate) fn set_in(
     false
 }
 
-/// Where the first row of `line` ends in `room` columns. It breaks before the blanks between two
+/// Where the first row of `line` ends in `room` columns, whatever terminal draws it: a row whose end
+/// one pushed out of sight would count as read ([`most_start_of`]). It breaks before the blanks between two
 /// words, which then lead the next row, where each of them is seen. So a row that ends before its
 /// last column never hides one. A word that is wider than the room breaks inside itself.
 fn row_end(line: &str, room: u16) -> usize {
-    let fits = start_of(line, room);
+    let fits = most_start_of(line, room);
     let next = &line[fits.len()..];
     if next.is_empty() || (next.starts_with(' ') && !fits.ends_with(' ')) {
         return fits.len();

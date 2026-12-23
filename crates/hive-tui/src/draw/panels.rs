@@ -1487,8 +1487,13 @@ fn draw_overlay(
         None => left_out(lines.len(), room),
         Some(_) => (room, 0),
     };
+    // A panel may ask, so a line of it is in sight where every terminal has the room for it.
+    let measure = match overlay {
+        Overlay::Panel(_) => layout::most_width_of,
+        _ => layout::width_of,
+    };
     let wide = |line: &Vec<Piece>| {
-        let width: u16 = line.iter().map(|(text, _)| layout::width_of(text)).sum();
+        let width: u16 = line.iter().map(|(text, _)| measure(text)).sum();
         width > inner.saturating_sub(2)
     };
     // What became of a call stands over the last lines until the next key, so that frame says
@@ -1656,9 +1661,9 @@ mod tests {
         }
     }
 
-    /// A panel that moves its three lines, the second of so many columns, and keeps what each frame
+    /// A panel that moves its three lines, the second of which is this one, and keeps what each frame
     /// showed of them.
-    struct Moved(usize, std::sync::Arc<std::sync::Mutex<Vec<Sight>>>);
+    struct Moved(String, std::sync::Arc<std::sync::Mutex<Vec<Sight>>>);
 
     impl Panel for Moved {
         fn title(&self) -> String {
@@ -1666,7 +1671,7 @@ mod tests {
         }
 
         fn lines(&self, _: u16) -> Vec<String> {
-            vec!["a line".to_owned(), "x".repeat(self.0), "a line".to_owned()]
+            vec!["a line".to_owned(), self.0.clone(), "a line".to_owned()]
         }
 
         fn moves(&self) -> bool {
@@ -1686,10 +1691,25 @@ mod tests {
     #[test]
     fn a_panel_that_moves_its_lines_takes_no_key_while_one_of_them_is_cut() {
         let page = sample_page();
-        for (columns, open) in [(70, true), (71, false)] {
+        // A terminal may draw a letter past ASCII in two columns, so a line of them has the room for that.
+        let rows = |letter: &str, wide: usize| {
+            [70, 71].map(|columns| {
+                let line = "x".repeat(columns - 3 * wide) + &letter.repeat(3);
+                (line, columns == 70)
+            })
+        };
+        let lines = [
+            ("x", 1),
+            ("\u{3b1}", 2),
+            ("\u{416}", 2),
+            ("\u{b0}", 2),
+            ("\u{6f22}", 2),
+        ]
+        .map(|(letter, wide)| rows(letter, wide));
+        for (columns, open) in lines.into_iter().flatten() {
             let heard = std::sync::Arc::default();
             let mut view = View::new();
-            let panel = Moved(columns, std::sync::Arc::clone(&heard));
+            let panel = Moved(columns.clone(), std::sync::Arc::clone(&heard));
             view.overlay = Some(Overlay::Panel(Box::new(panel)));
             let shown = Shown {
                 page: Some(&page),
@@ -1700,10 +1720,10 @@ mod tests {
             };
             let mut screen = crate::draw::TextScreen::new(80, 24);
             let drawn = crate::draw::Screen::draw(&mut screen, &shown).unwrap();
-            assert_eq!(drawn.open, open, "a line of {columns} columns");
+            assert_eq!(drawn.open, open, "{columns}");
             // A line that is cut was not in sight, and what stands under it does not count.
             let shown = heard.lock().unwrap().pop().unwrap().shown;
-            assert_eq!(shown, if open { 3 } else { 1 }, "{columns} columns");
+            assert_eq!(shown, if open { 3 } else { 1 }, "{columns}");
         }
     }
 
