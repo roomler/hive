@@ -193,8 +193,30 @@ pub const BARE: &str = "[masked]";
 
 /// Masks each value that `finder` finds in `text`.
 pub fn mask(text: &[u8], finder: &dyn Finder) -> Masked {
+    let share = Share {
+        least: WORK_LEAST,
+        layers: usize::MAX,
+        left: &mut usize::MAX.clone(),
+    };
+    mask_within(text, finder, share)
+}
+
+/// What the reading of one text may take, where it shares its work with others.
+pub(super) struct Share<'a> {
+    /// The bytes that a shorter text counts as, for its [`WORK`].
+    pub(super) least: usize,
+    /// The most layers that are read of a part of the text.
+    pub(super) layers: usize,
+    /// The bytes that the layers of all the texts may hold together.
+    pub(super) left: &'a mut usize,
+}
+
+/// Masks as [`mask()`] does a text that shares its work with others. Where what they may take is used
+/// up, a text that has an escape is held, and one without is read all the same, so that many short
+/// strings take no more together than one text of their length.
+pub(super) fn mask_within(text: &[u8], finder: &dyn Finder, mut share: Share<'_>) -> Masked {
     let mut found = Vec::new();
-    match rewritten(text, finder, &mut found) {
+    match rewritten(text, finder, &mut found, &mut share) {
         Ok(None) => Masked::Clean,
         Ok(Some(rewritten)) => Masked::Rewritten(rewritten),
         Err(why) => Masked::Held(Held { why, found }),
@@ -207,13 +229,14 @@ fn rewritten(
     text: &[u8],
     finder: &dyn Finder,
     found: &mut Vec<SecretRef>,
+    share: &mut Share<'_>,
 ) -> Result<Option<Rewritten>, Why> {
     if u32::try_from(text.len()).is_err() {
         return Err(Why::Size);
     }
     let mut look = |text: &[u8]| {
         let mut hits = Vec::new();
-        let read = search(text, finder, &mut hits);
+        let read = search(text, finder, &mut hits, share);
         for hit in &hits {
             if !found.contains(&hit.secret) {
                 found.push(hit.secret.clone());
@@ -242,19 +265,31 @@ fn rewritten(
 }
 
 /// Adds to `hits` what `finder` finds in any layer of `text`, each hit as the bytes of the text
-/// itself that it takes, also where the text cannot be read to its end.
-fn search(text: &[u8], finder: &dyn Finder, hits: &mut Vec<Hit>) -> Result<(), Why> {
+/// itself that it takes, also where the text cannot be read to its end. What its layers hold is
+/// taken off what is left of `share`.
+fn search(
+    text: &[u8],
+    finder: &dyn Finder,
+    hits: &mut Vec<Hit>,
+    share: &mut Share<'_>,
+) -> Result<(), Why> {
     let longest = finder.longest();
     if longest == 0 {
         return Ok(());
     }
+    let bound = WORK.saturating_mul(text.len().max(share.least));
+    let most = bound.min(share.left.saturating_add(text.len()));
     let mut layers = Layers {
         finder,
         longest,
-        left: WORK.saturating_mul(text.len().max(WORK_LEAST)),
+        left: most,
+        most: share.layers,
         key: RandomState::new(),
     };
-    layers.read(text, hits)?;
+    let read = layers.read(text, hits);
+    let took = (most - layers.left).saturating_sub(text.len());
+    *share.left = share.left.saturating_sub(took);
+    read?;
     for hit in hits {
         (hit.start, hit.end) = whole_characters(text, hit.start, hit.end);
     }
@@ -267,6 +302,8 @@ struct Layers<'a> {
     longest: usize,
     /// The bytes that further layers may hold, and that may be searched again beside a hit.
     left: usize,
+    /// The most layers under one part.
+    most: usize,
     /// What the layers are known again by: nobody can write two that it takes for the same.
     key: RandomState,
 }
@@ -310,6 +347,9 @@ impl Layers<'_> {
                     }
                     if !read.insert(self.key.hash_one(&view.text)) {
                         continue;
+                    }
+                    if layers.len() == self.most {
+                        return Err(Why::Layers);
                     }
                     self.count(&view.text)?;
                     for (start, end) in view.beside(self.reach()) {
@@ -367,10 +407,11 @@ impl Layers<'_> {
         self.longest.saturating_mul(2)
     }
 
-    /// Counts the bytes of a layer.
+    /// Counts the bytes of a layer. One that is more than what is left uses it up.
     fn count(&mut self, layer: &[u8]) -> Result<(), Why> {
-        self.left = self.left.checked_sub(layer.len()).ok_or(Why::Layers)?;
-        Ok(())
+        let left = self.left.checked_sub(layer.len());
+        self.left = left.unwrap_or_default();
+        left.map(|_| ()).ok_or(Why::Layers)
     }
 }
 
@@ -597,11 +638,18 @@ impl Cover {
         }
         let pattern = self.secrets.iter().find(|secret| !known(secret));
         match pattern.or(self.secrets.first()) {
-            Some(SecretRef::Handle { handle }) => handle.as_str().to_owned(),
-            Some(SecretRef::Pattern { pattern, .. }) => {
-                format!("[masked: looks like {}]", pattern.as_str())
-            }
+            Some(secret) => words_of(secret),
             None => BARE.to_owned(),
+        }
+    }
+}
+
+/// What a text says in the place of a value of `secret`.
+pub(super) fn words_of(secret: &SecretRef) -> String {
+    match secret {
+        SecretRef::Handle { handle } => handle.as_str().to_owned(),
+        SecretRef::Pattern { pattern, .. } => {
+            format!("[masked: looks like {}]", pattern.as_str())
         }
     }
 }

@@ -4,17 +4,24 @@
 //! [`mask()`] is the one function that masks a text, whatever the door at which it stands: the
 //! daemon, the gate of the store and the keeper of a launched session are to call it, and none has
 //! another. It is code, reads no file and no clock, and holds no value: it asks a [`Finder`], behind
-//! which the matcher of the vault stands.
+//! which the matcher of the vault stands. [`event()`] masks the text of an event with it, which has
+//! to read as its kind afterwards, and [`input()`] a line that a harness gave, of which as much as can
+//! be read has to be.
 
+pub mod event;
+pub mod input;
 pub mod mask;
 
 mod margin;
 mod places;
 #[cfg(test)]
 mod steps;
+mod strings;
 mod views;
 
 #[cfg(test)]
 mod tests;
 
+pub use event::{EventText, MaskedEvent, Stay, event};
+pub use input::{Input, Withheld, input};
 pub use mask::{Finder, Held, Hit, Masked, Place, Rewritten, Why, mask};

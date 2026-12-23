@@ -89,14 +89,19 @@ fn decided(value: &[u8], offset: usize) -> Vec<u8> {
 
 /// Finds planted values, and counts the bytes that it was asked about.
 #[derive(Default)]
-struct Planted {
+pub(super) struct Planted {
     /// The bytes that are found, how far a hit reaches beside them, and the secret.
     forms: Vec<(Vec<u8>, usize, SecretRef)>,
     asked: AtomicUsize,
 }
 
 impl Planted {
-    fn new(values: &[(&str, &str)]) -> Self {
+    /// How many bytes it was asked about until now.
+    pub(super) fn asked(&self) -> usize {
+        self.asked.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn new(values: &[(&str, &str)]) -> Self {
         values
             .iter()
             .fold(Self::default(), |planted, (value, name)| {
@@ -116,7 +121,7 @@ impl Planted {
             })
     }
 
-    fn one(value: &str) -> Self {
+    pub(super) fn one(value: &str) -> Self {
         Self::new(&[(value, HANDLE)])
     }
 
