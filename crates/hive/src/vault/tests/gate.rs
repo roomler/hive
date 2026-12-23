@@ -13,7 +13,7 @@ use hive_vault::folder::Files;
 use hive_vault::scope::{Line, Step, Tree, UseOf};
 use hive_vault::vault::VaultError;
 
-use super::{Folder, Joined, added, everywhere, handle, refusal_of, store_body};
+use super::{Folder, Joined, added, everywhere, handle, let_others_read, refusal_of, store_body};
 use crate::daemon::hub::Hub;
 use crate::daemon::hub::testing::hub_with;
 use crate::vault::files::HomeFiles;
@@ -571,6 +571,68 @@ fn each_field_of_a_change_is_held_to_the_book() {
 
 /// What the files of a test of a read hold, which no words of a refusal may hold.
 const PLANTED: &[u8] = b"gate-planted-key-material-0000";
+
+/// The command that the words of a refusal end with, run as a person pastes it, in `folder`.
+fn paste(words: &str, folder: &Path) {
+    let (_, command) = words.rsplit_once(" with ").expect("the words end with it");
+    let shell: &[&str] = if cfg!(windows) {
+        &["powershell", "-NoProfile", "-NonInteractive", "-Command"]
+    } else {
+        &["sh", "-c"]
+    };
+    let ran = std::process::Command::new(shell[0])
+        .args(&shell[1..])
+        .arg(command)
+        .current_dir(folder)
+        .output()
+        .expect("the shell runs");
+    assert!(ran.status.success(), "{command}: {ran:?}");
+}
+
+/// A home whose path holds a command is a name to the shell in the command that a refusal gives:
+/// pasted, it makes the file its owner's alone and runs nothing that the name says. Where no line
+/// can hold the path, the words name no command, and hold no sign that moves the text of a
+/// terminal.
+#[test]
+fn the_command_of_a_refusal_runs_nothing_that_the_path_says() {
+    let folder = Folder::new("gate-quoted");
+    let files = HomeFiles;
+    files.folder(&folder.0).unwrap();
+    let run = if cfg!(windows) { "ni ran" } else { "touch ran" };
+    let refused = |name: &str| {
+        let home = folder.0.join(name);
+        files.folder(&home).unwrap();
+        let path = home.join("key.txt");
+        files.write(&path, PLANTED).unwrap();
+        let_others_read(&path);
+        let words = refusal_of(&path, name).to_string();
+        assert!(!holds(words.as_bytes(), PLANTED), "{name}: the words");
+        (path, words)
+    };
+    for name in [
+        "a plain (one)".to_owned(),
+        format!("a$({run})b"),
+        format!("a'; {run}; 'b"),
+        format!("a`{run}`b"),
+    ] {
+        let (path, words) = refused(&name);
+        let plain = name.starts_with("a plain");
+        assert_eq!(
+            words.contains(" in PowerShell with "),
+            cfg!(windows) && !plain,
+            "{words}"
+        );
+        paste(&words, &folder.0);
+        assert!(!folder.0.join("ran").exists(), "{words}");
+        assert_eq!(files.read(&path).expect(&name), PLANTED, "{name}");
+    }
+    let (_, words) = refused("a\u{202e}b");
+    assert!(words.contains("a\\u{202e}b"), "{words}");
+    assert!(words.contains("by hand"), "{words}");
+    for sign in ["\u{202e}", "chmod", "icacls"] {
+        assert!(!words.contains(sign), "{words}");
+    }
+}
 
 /// Runs the command of `icacls` that the words of a refusal of `path` give, as given.
 #[cfg(windows)]
