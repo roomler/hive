@@ -31,6 +31,7 @@ use hive_core::event::{Data, Event, EventFields, EventId, Source, agent, placeme
 use hive_core::id::{
     AgentId, NodeId, PersonId, ProjectId, RANDOM_BYTES, RunId, SessionId, WorkspaceId,
 };
+use hive_core::place::links::Stands;
 use hive_core::place::{Folder, Spelling, System};
 use hive_core::placement::{DialSetting, Reason, Tier, TierSource};
 use hive_core::spine::{Hosting, Shape, Trigger};
@@ -812,7 +813,23 @@ fn the_spellings_that_this_system_can_make_resolve_to_the_key_of_the_place() {
                     }
                 }
             } else {
-                Disk.resolve(&reported)
+                let said = Disk.resolve(&reported);
+                // A file of this node that names the folder has it read one link at a time, and learns
+                // the same of it. No file may name one through the folder of a process, which the
+                // kernel reads in a way of its own.
+                let named = if reported.as_str().starts_with("/proc/") {
+                    Resolution::default()
+                } else {
+                    said.clone()
+                };
+                assert_eq!(
+                    Disk.resolve_named(&reported, &folder(text_of(home.folder()))),
+                    named,
+                    "{} ({}) as a file names it: Resolve::resolve_named in crates/hive-store/src/ingest/places/mod.rs",
+                    spelt.kind,
+                    spelt.folder
+                );
+                said
             };
             let resolved = said.resolved.clone().unwrap_or_else(|| {
                 panic!("{} ({}) resolves: {RESOLVER}", spelt.kind, spelt.folder)
@@ -868,6 +885,180 @@ fn the_spellings_that_this_system_can_make_resolve_to_the_key_of_the_place() {
         assert!(group.left().is_empty(), "{:?}", group.left());
     }
     case(memory);
+}
+
+/// Makes a link to a folder: a link of the system on Unix, and on Windows a junction, which needs no
+/// right.
+fn link_folder(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("a link");
+    #[cfg(windows)]
+    {
+        let made = Command::new("cmd")
+            .args(["/D", "/C", "mklink", "/J"])
+            .args([link, target])
+            .output()
+            .expect("mklink runs");
+        assert!(made.status.success(), "a junction is made: {made:?}");
+    }
+}
+
+/// Where a failure of the search for a checkout is mended.
+#[cfg(windows)]
+const SEARCH: &str = "checkout_of in crates/hive-store/src/ingest/places/disk.rs";
+
+/// Where a failure of the question what stands at a path is mended.
+const STANDS: &str = "Disk::stands in crates/hive-store/src/ingest/places/disk.rs";
+
+/// What stands at a path is said of the path itself: a link gives its text, also one that leads to
+/// nothing, and what it leads to is not asked for.
+#[test]
+fn a_link_on_the_disk_is_said_as_a_link_and_not_as_what_it_leads_to() {
+    let home = Home::new("links").expect("a home of the test");
+    let root = canonical(home.folder()).expect("the home resolves");
+    let (near, gone) = (root.join("near"), root.join("gone"));
+    for made in [near.join("app"), gone.clone()] {
+        std::fs::create_dir_all(made).expect("the folder is made");
+    }
+    std::fs::write(root.join("file"), "text").expect("written");
+    link_folder(&near, &root.join("link"));
+    link_folder(&gone, &root.join("dangling"));
+    std::fs::remove_dir(&gone).expect("the folder is taken away");
+
+    let stands = |name: &str| Disk.stands(text_of(&root.join(name)));
+    for (name, leads) in [("link", &near), ("dangling", &gone)] {
+        let said = stands(name);
+        let Stands::Link(text) = &said else {
+            panic!("{name} is said as {said:?} and not as a link: {STANDS}");
+        };
+        let key = |text: &str| Spelling::of(System::here(), &folder(text)).key().to_owned();
+        assert_eq!(key(text), key(text_of(leads)), "{name}: {STANDS}");
+    }
+    assert_eq!(stands("near"), Stands::Folder, "{STANDS}");
+    assert_eq!(stands("file"), Stands::File, "{STANDS}");
+    assert_eq!(stands("gone"), Stands::Nothing, "{STANDS}");
+
+    // A checkout whose files of git lead through the link.
+    std::fs::create_dir_all(root.join("wt")).expect("the folder is made");
+    std::fs::write(root.join("wt/.git"), "gitdir: ../link/app\n").expect("written");
+    std::fs::write(near.join("app/commondir"), "../../link\n").expect("written");
+    let said = Disk.resolve(&folder(text_of(&root.join("wt"))));
+    let key = |folder: &Folder| Spelling::of(System::here(), folder).key().to_owned();
+    assert_eq!(
+        (
+            said.checkout.as_ref().map(key),
+            said.repository.as_ref().map(key)
+        ),
+        (
+            Some(key(&folder(text_of(&root.join("wt"))))),
+            Some(key(&folder(text_of(&near))))
+        ),
+        "the files of git lead through a link on this node: checkout_of in crates/hive-store/src/ingest/places/disk.rs"
+    );
+
+    let named = Disk.resolve_named(
+        &folder(text_of(&root.join("link").join("app"))),
+        &folder(text_of(&root)),
+    );
+    assert_eq!(
+        named,
+        Disk.resolve(&folder(text_of(&near.join("app")))),
+        "a link on this node is followed"
+    );
+}
+
+/// Windows leaves out the blanks and dots at the end of a path, and not those of a name in its middle.
+/// So a link of such a name is asked for as the folder beside it, and what lies below it through the
+/// link. Nothing of such a path is asked for where a file names it. The link leads to a folder of this
+/// node here.
+#[cfg(windows)]
+#[test]
+fn a_link_whose_name_windows_reads_in_two_ways_is_not_gone_through() {
+    let home = Home::new("twofold").expect("a home of the test");
+    let root = canonical(home.folder()).expect("the home resolves");
+    let exact = |name: &str| format!(r"\\?\{}\{name}", root.display());
+    for made in ["plain", "plain/app", "away/app", "wt"] {
+        std::fs::create_dir_all(root.join(made)).expect("the folder is made");
+    }
+    std::fs::write(root.join("away/app/commondir"), ".\n").expect("written");
+    let beside = folder(text_of(&root));
+    let resolves = |path: &str| canonical(&root.join(path));
+    for name in ["plain ", "plain..", "plain. ", "plain  "] {
+        link_folder(&root.join("away"), &root.join("made"));
+        std::fs::rename(exact("made"), exact(name)).expect("the junction is renamed");
+
+        // The system reads the name in both ways, or this test holds nothing.
+        assert_eq!(resolves(name), resolves("plain"), "{name:?} at the end");
+        let below = format!(r"{name}\app");
+        assert_eq!(
+            resolves(&below),
+            resolves(r"away\app"),
+            "{name:?} in the middle"
+        );
+
+        for path in [name, &below] {
+            let named = folder(text_of(&root.join(path)));
+            let said = Disk.resolve_named(&named, &beside);
+            assert_eq!(said, Resolution::default(), "{path:?}: {STANDS}");
+        }
+        std::fs::write(root.join("wt/.git"), format!("gitdir: ../{name}/app\n")).expect("written");
+        let said = Disk.resolve(&folder(text_of(&root.join("wt"))));
+        assert_eq!(
+            (said.checkout, said.repository),
+            (None, None),
+            "{name:?}: {STANDS}"
+        );
+        std::fs::remove_dir(exact(name)).expect("the junction is taken away");
+    }
+    // One dot at the end is left out everywhere, so both ways lead to one folder.
+    let named = |name: &str| folder(text_of(&root.join(name)));
+    let said = Disk.resolve_named(&named(r"plain.\app"), &beside);
+    assert_eq!(
+        said,
+        Disk.resolve(&named(r"plain\app")),
+        "one dot at the end"
+    );
+}
+
+/// A session may work in a folder below such a name. It has no checkout then, and never the one of a
+/// folder above, though git finds the checkout that lies there itself.
+#[cfg(windows)]
+#[test]
+fn a_folder_below_a_name_that_windows_reads_in_two_ways_has_no_checkout() {
+    let home = Home::new("below-twofold").expect("a home of the test");
+    let root = canonical(home.folder()).expect("the home resolves");
+    let exact = |name: &str| format!(r"\\?\{}\{name}", root.display());
+    for made in [".git", r"plain\shop\.git", r"plain\shop\app", r"plain\bare"] {
+        std::fs::create_dir_all(root.join(made)).expect("the folder is made");
+    }
+    let resolve = |path: &str| Disk.resolve(&folder(path));
+    let key = |folder: &Folder| Spelling::of(System::here(), folder).key().to_owned();
+    let whole = |path: &str| key(&folder(text_of(&root.join(path))));
+    for (below, checkout) in [
+        ("shop", r"plain\shop"),
+        (r"shop\app", r"plain\shop"),
+        ("bare", ""),
+    ] {
+        let said = resolve(text_of(&root.join("plain").join(below)));
+        let found = said.checkout.as_ref().map(key);
+        assert_eq!(found, Some(whole(checkout)), "{below}: {SEARCH}");
+    }
+    for name in ["foo ", "foo.."] {
+        std::fs::rename(exact("plain"), exact(name)).expect("the folder is renamed");
+        for below in ["shop", r"shop\app", "bare"] {
+            let below = format!(r"{name}\{below}");
+            for path in [text_of(&root.join(&below)), &exact(&below)] {
+                let said = resolve(path);
+                assert!(said.resolved.is_some(), "{path:?} resolves");
+                assert_eq!(
+                    (said.checkout, said.repository),
+                    (None, None),
+                    "{path:?}: {SEARCH}"
+                );
+            }
+        }
+        std::fs::rename(exact(name), exact("plain")).expect("the folder is renamed back");
+    }
 }
 
 /// Two worktrees of one repository are two places, each its own checkout, with one repository.
@@ -958,6 +1149,40 @@ fn the_worktrees_of_one_repository_are_two_places_of_one_repository() {
         );
     }
     case(memory);
+}
+
+/// A pipe in the place of the `.git` file of a worktree, or of its `commondir`, is not read, and nobody
+/// waits for a writer of it: the folder then lies in no checkout.
+#[cfg(unix)]
+#[test]
+fn a_pipe_in_the_place_of_a_file_of_git_is_not_waited_for() {
+    let mut group = Group::new();
+    let home = Home::new("places-pipe").expect("a home of the test");
+    let root = canonical(home.folder()).expect("it resolves");
+    let (feature, admin) = (
+        root.join("feature"),
+        root.join("main/.git/worktrees/feature"),
+    );
+    std::fs::create_dir_all(&feature).expect("made");
+    std::fs::create_dir_all(&admin).expect("made");
+    let mut pipe = |at: &Path| {
+        let mut command = Command::new("mkfifo");
+        command.arg(at);
+        let (ended, _) = run(&mut group, "mkfifo", command).expect("it ran");
+        assert!(at.symlink_metadata().is_ok(), "no pipe was made: {ended:?}");
+    };
+    let named = "gitdir: ../main/.git/worktrees/feature\n";
+    std::fs::write(feature.join(".git"), named).expect("written");
+    let in_feature = folder(text_of(&feature));
+    assert!(Disk.resolve(&in_feature).checkout.is_some());
+    pipe(&admin.join("commondir"));
+    let stands = Disk.stands(text_of(&admin.join("commondir")));
+    assert_eq!(stands, hive_core::place::links::Stands::Other);
+    assert_eq!(Disk.resolve(&in_feature).checkout, None, "{RESOLVER}");
+    std::fs::remove_file(feature.join(".git")).expect("removed");
+    pipe(&feature.join(".git"));
+    assert_eq!(Disk.resolve(&in_feature).checkout, None, "{RESOLVER}");
+    assert!(group.left().is_empty(), "{:?}", group.left());
 }
 
 /// On Windows a folder of a drive and the same folder seen through WSL are one folder only where

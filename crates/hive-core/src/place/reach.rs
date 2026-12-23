@@ -16,6 +16,7 @@
 //! |---|---|---|
 //! | Windows | a drive, in every form that is spelled as one | a share, `\\server\share`, in every form that is spelled as one. A share is known by its server and its name, both whole |
 //! | Windows | a distribution of WSL, `\\wsl.localhost\<distro>`, by the whole name of the server | every other path of a device, `\\?\...`, `\\.\...` and `\??\...`, and a path of a drive whose last name Windows reads as a device, as `NUL` or `COM1` |
+//! | Windows | | a path with a name that Windows may read in two ways: one that ends in a blank or in two dots, whose end it leaves out at the end of a path and not in the middle, and one with a `:` |
 //! | macOS, Linux, and below a distribution of WSL | every path that is not named beside | a folder below one of [`AUTOMOUNTED`], whose first name there is a machine that the system contacts when the folder is asked for |
 //! | macOS, Linux, and below a distribution of WSL | | a path below one of the few folders that the kernel reads in a way of its own ([`OF_THE_KERNEL`]), as it may lead anywhere |
 //!
@@ -42,7 +43,7 @@
 //!   network for a machine of that name.
 //!
 //! So a caller that asks for a path as it stands follows its links. One that is to follow none to
-//! another machine reads them one at a time, and judges each step.
+//! another machine reads them one at a time and judges each step, as [`Spelling::way`] does.
 
 use super::{DATA_VOLUME, Folder, Parts, Spelling, Start, System, WSL, clean, lower, unc};
 
@@ -96,7 +97,8 @@ impl Spelling {
     /// Whether the path leads to another machine than the one on which `beside` lies, or to a device,
     /// as far as its text tells (the module doc of [`reach`](self)). `beside` is the folder of the
     /// file that names the path, as the system resolves it. A path that is not absolute leads nowhere,
-    /// and so not elsewhere.
+    /// and so not elsewhere, but for one with a name that Windows reads in two ways and one that starts
+    /// as the path of a device, `\??\`: these are elsewhere wherever they stand.
     pub fn is_elsewhere(&self, beside: &Spelling) -> bool {
         let own = beside.lies().pop().unwrap_or(Lies::Here);
         let same = self.system == beside.system && own != Lies::Unknown;
@@ -173,6 +175,9 @@ impl Spelling {
     fn lies(&self) -> Vec<Lies> {
         let parts = Parts::read(self.system, &self.text);
         let reader = |system, any_case| Reader { system, any_case };
+        if self.system == System::Windows && parts.names.iter().any(|name| is_twofold(name)) {
+            return vec![Lies::Unknown];
+        }
         match (self.system, &parts.start) {
             (
                 System::Windows,
@@ -206,7 +211,8 @@ fn windows(parts: &Parts) -> Lies {
             server: Some(server),
             share,
         } => match share {
-            Some(share) if is_name(share) && is_name(server) && server != "?" && server != WSL => {
+            // A distribution of WSL with a name is read before (`Spelling::lies`).
+            Some(share) if is_name(share) && is_name(server) && server != "?" => {
                 Lies::Share(server.clone(), share.clone())
             }
             _ => Lies::Unknown,
@@ -218,6 +224,15 @@ fn windows(parts: &Parts) -> Lies {
 /// Whether a text names a server or a share: more than dots and blanks, which climb or are dropped.
 fn is_name(text: &str) -> bool {
     !text.chars().all(|sign| matches!(sign, '.' | ' '))
+}
+
+/// Whether Windows may read a name of a path in two ways. It takes every blank and dot from the end of the
+/// last name of a path, and from the end of a name before it one dot alone: so `shop ` is asked for as
+/// the folder `shop`, and what lies below it is asked for in the folder `shop `, which may be a link. And a
+/// name with a `:` is none of a file, but of a stream of one.
+fn is_twofold(name: &str) -> bool {
+    name != ".."
+        && (name.contains(':') || name.strip_suffix('.').unwrap_or(name).ends_with(['.', ' ']))
 }
 
 /// Whether Windows reads the last name of a path of a drive as a device, whatever ending it bears.
@@ -457,6 +472,14 @@ mod tests {
                 );
             }
         }
+        // What climbs names no machine and no share, so nothing lies there, the path itself neither.
+        for path in [
+            r"\\cedar\..\birch\work",
+            r"\\..\cedar\work",
+            r"\\wsl.localhost\..\cedar\work",
+        ] {
+            assert!(!asked(System::Windows, path, path), "{path}: {RULE}");
+        }
     }
 
     #[test]
@@ -497,6 +520,45 @@ mod tests {
                     path.is_elsewhere(&spelt(System::Windows, beside)),
                     "{path:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn a_path_with_a_name_that_windows_reads_in_two_ways_may_not_be_asked() {
+        for beside in [DRIVE, SHARE, DISTRO] {
+            for name in [
+                "src ",
+                "src..",
+                "src. ",
+                "src  ",
+                "src .",
+                "...",
+                ". ",
+                ".. ",
+                " ",
+                "src:x",
+                "src::$DATA",
+            ] {
+                for path in [format!(r"{beside}\{name}"), format!(r"{beside}\{name}\app")] {
+                    assert!(!asked(System::Windows, beside, &path), "{path}: {RULE}");
+                    let path = spelt(System::Windows, &path);
+                    assert!(
+                        path.is_elsewhere(&spelt(System::Windows, beside)),
+                        "{path:?}"
+                    );
+                }
+            }
+            // One dot at the end is left out wherever the name stands.
+            for name in ["src.", "a b", " src", ".src", "a..b", "src"] {
+                for path in [format!(r"{beside}\{name}"), format!(r"{beside}\{name}\app")] {
+                    assert!(asked(System::Windows, beside, &path), "{path}: {RULE}");
+                }
+            }
+        }
+        for system in [System::Linux, System::MacOs] {
+            for path in ["/srv/src /app", "/srv/src..", "/srv/a:b/app"] {
+                assert!(asked(system, "/srv/shop", path), "{path}: {RULE}");
             }
         }
     }

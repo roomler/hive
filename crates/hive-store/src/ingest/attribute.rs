@@ -35,6 +35,7 @@ use std::sync::{Mutex, PoisonError};
 
 use hive_core::event::run;
 use hive_core::id::{NodeId, ProjectId};
+use hive_core::place::links::Stands;
 use hive_core::place::{Folder, Spelling, System};
 
 use super::places::{Resolution, Resolve};
@@ -138,5 +139,9 @@ impl Resolve for Remembered<'_> {
             .entry(folder.clone())
             .or_insert_with(|| self.places.resolve(folder))
             .clone()
+    }
+
+    fn stands(&self, path: &str) -> Stands {
+        self.places.stands(path)
     }
 }

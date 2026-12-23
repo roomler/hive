@@ -70,6 +70,9 @@ pub struct Place {
     pub key: String,
     /// The folder that shows it.
     pub folder: Folder,
+    /// Whether that folder resolved when it was recorded. One that did not was gone, or a file named it
+    /// that may not have it asked for (`ingest::places`), so nothing asks for it on the word of the log.
+    pub resolved: bool,
     /// The workspace that shows it.
     pub workspace: WorkspaceId,
     /// The top of its checkout, where a record says it.
@@ -260,6 +263,7 @@ impl Places {
             node: first.node,
             key: spelling.key().to_owned(),
             folder: spelling.folder().unwrap_or_else(|_| folder.clone()),
+            resolved: recorded.resolved.is_some(),
             workspace: recorded.workspace,
             checkout: checked_out.and_then(|record| record.recorded.checkout.clone()),
             repository: checked_out.and_then(|record| record.recorded.repository.clone()),
@@ -567,6 +571,7 @@ mod tests {
                     node: held[0].node,
                     key: spelling.key().to_owned(),
                     folder: spelling.folder().expect("each folder of the tests spells as a folder"),
+                    resolved: first.resolved.is_some(),
                     workspace: first.workspace,
                     checkout: checked_out.and_then(|record| record.recorded.checkout.clone()),
                     repository: checked_out.and_then(|record| record.recorded.repository.clone()),
