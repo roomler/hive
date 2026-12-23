@@ -134,8 +134,8 @@ pub fn start<E: fmt::Display>(
 }
 
 /// The list that holds what a refused file would decide at `points`: the sanitizer's rules, the
-/// rules built into Hive that are on whatever the file says and, where there is a point, the rule
-/// [`HELD`].
+/// rules built into Hive that are on whatever the file says, where there is a point the rule
+/// [`HELD`], and the rule at the end of every list ([`order::at_the_end`]).
 ///
 /// # Errors
 ///
@@ -145,7 +145,8 @@ pub fn held(sanitizer: SanitizerRules, points: &[Point], handles: &Handles) -> i
     if !points.is_empty() {
         built_in.push(Arc::new(Held::at(points)));
     }
-    Ordered::of(sanitizer, built_in, Vec::new())
+    let last = order::at_the_end(&[&built_in], handles);
+    Ordered::ending(sanitizer, built_in, Vec::new(), last)
         .map_err(|error| io::Error::other(error.to_string()))
 }
 

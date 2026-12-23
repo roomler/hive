@@ -5,7 +5,7 @@ use hive_core::name::TemplateName;
 use hive_core::time::Duration;
 use hive_registry::file::{Files, Memory};
 use hive_registry::kinds::rules::{
-    ANSWERS_NAME, GUARD_NAME, POINTS, ROUTER_NAME, Wait as KindWait,
+    ANSWERS_NAME, GUARD_NAME, POINTS, ROUTER_NAME, UNREAD_NAME, Wait as KindWait,
 };
 use hive_rules::contract::{Point, Runner, Wait};
 use hive_rules::list::Origin;
@@ -63,6 +63,11 @@ fn the_registry_knows_the_points_as_the_rules_do() {
         ROUTER_NAME,
         crate::enforce::NAME,
         "the copy of the name of the router's rule"
+    );
+    assert_eq!(
+        UNREAD_NAME,
+        hive_rules::guard::unread::NAME,
+        "the copy of the name of the rule of an unread part"
     );
     // What a template may run where is the same on both sides.
     for (point, _) in NAMES {
@@ -254,6 +259,7 @@ limit = "90s"
             ("let-results-pass", &Origin::File),
             ("say-the-branch", &Origin::File),
             ("lint-when-waiting", &Origin::File),
+            ("unread-part", &Origin::BuiltIn),
         ]
     );
 }

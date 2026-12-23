@@ -39,8 +39,9 @@
 //!
 //! - Every rule has a `name`, unique in its file: `duplicate_name` at the second. Where
 //!   `[cache_guard]` stands, the name of the guard, [`GUARD_NAME`], is taken too, and the name of
-//!   the rule that keeps the answers to the inbox with the person, [`ANSWERS_NAME`], is taken in
-//!   every file, since the daemon switches that rule on and no line of the file does:
+//!   the rule that keeps the answers to the inbox with the person, [`ANSWERS_NAME`], and that of the
+//!   rule that holds a call of which a part could not be read, [`UNREAD_NAME`], are taken in every
+//!   file, since the daemon switches those rules on and no line of the file does:
 //!   `duplicate_name` at the rule that has it. So is the name of the router's rule,
 //!   [`ROUTER_NAME`], where `[router]` stands.
 //! - `at` names one point at least, and each point is one of [`POINTS`]: `wrong_value` at the
@@ -111,6 +112,10 @@ pub const ANSWERS_NAME: &str = "answers-are-the-persons";
 /// The name of the router's rule among the rules of the list. A copy of the one of `hive`,
 /// `enforce::NAME`.
 pub const ROUTER_NAME: &str = "router";
+
+/// The name of the rule built into Hive that holds a call of which a part could not be read. A copy
+/// of the rules' `guard::unread::NAME`.
+pub const UNREAD_NAME: &str = "unread-part";
 
 /// How long a point waits for its answer, as the rules' `Wait` says it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -210,6 +215,14 @@ impl Kind for RulesKind {
                     Code::DuplicateName,
                     format!(
                         "each rule has a name of its own, and the rule built into Hive that keeps the answers to the inbox with the person has `{ANSWERS_NAME}`"
+                    ),
+                ));
+            } else if entry.name.as_str() == UNREAD_NAME {
+                problems.push(file.problem(
+                    &Places::key(&at, "name"),
+                    Code::DuplicateName,
+                    format!(
+                        "each rule has a name of its own, and the rule built into Hive that holds a call of which a part could not be read has `{UNREAD_NAME}`"
                     ),
                 ));
             } else if fields.router.is_some() && entry.name.as_str() == ROUTER_NAME {

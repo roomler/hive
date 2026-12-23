@@ -11,6 +11,7 @@ use hive_rules::contract::{
     Action, Answered, Ask, Done, Rule, RuleList as _, Runner, SanitizerRules, Subject, Unreachable,
     Verdict,
 };
+use hive_rules::guard::unread;
 use hive_rules::list::Ordered;
 use serde_json::value::{RawValue, to_raw_value};
 
@@ -489,6 +490,51 @@ impl Rule for SetsTheModel {
     }
 }
 
+/// What the hook `hook` of a tested version asks.
+fn asked_by(hook: &str) -> Ask {
+    let (clock, entropy) = (SimulatedClock::new(Timestamp::MIN), SeededEntropy::new(7));
+    let node = NodeId::new(Timestamp::MIN, [3; RANDOM_BYTES]);
+    let cx = Cx::new(node, &clock, &entropy, &Nothing);
+    let version = crate::versions::reported(Some(crate::versions::TESTED[0].0));
+    ClaudeCode::observing()
+        .observe(
+            Input::new(&Source::Hook, hook.as_bytes()).with_stated(version.as_ref()),
+            &cx,
+        )
+        .expect("the adapter reads a hook")
+        .ask
+        .unwrap_or_else(|| panic!("the call asks: {hook}"))
+}
+
+/// A call with half of a character in its input or in the name of its tool has the harness ask the
+/// person, from the bytes of the hook over the list to the bytes of the reply. One whose folder holds
+/// the half goes on, since a rule judges the call and not its folder.
+#[test]
+fn a_call_with_half_a_character_is_asked_of_the_person() {
+    let last = unread::UnreadPart::at(|_| true).expect("a rule");
+    let (sanitizer, last) = (SanitizerRules::of_this_build(), Arc::new(last));
+    let list = Ordered::ending(sanitizer, Vec::new(), Vec::new(), Some(last)).expect("a list");
+    for (tool, folder, command, held) in [
+        ("Bash", "/work", "ls", false),
+        ("Bash", "/work", r"ls \ud83d", true),
+        (r"mcp__one__\ud83d", "/work", "ls", true),
+        ("Bash", r"/work/\ud83d", "ls", false),
+    ] {
+        let hook = format!(
+            r#"{{"hook_event_name":"PreToolUse","session_id":"s","cwd":"{folder}","tool_name":"{tool}","tool_use_id":"toolu_01","tool_input":{{"command":"{command}"}}}}"#
+        );
+        let ask = asked_by(&hook);
+        let reply = reply(ask.point, &list.answer(&ask), Some(&token()));
+        let reply = String::from_utf8(reply).expect("UTF-8");
+        let asks = reply.contains(r#""permissionDecision":"ask""#);
+        assert_eq!(
+            (asks, reply.contains(unread::REASON)),
+            (held, held),
+            "{hook}: {reply}"
+        );
+    }
+}
+
 /// What a rule rewrites reaches the harness as the rule gave it, from the bytes of the hook over the
 /// list to the bytes of the reply, also where this build could not read it into a value: half of a
 /// surrogate pair, a number past any double, a number of more digits than a double holds, and a
@@ -507,18 +553,7 @@ fn a_rewrite_reaches_the_harness_byte_for_byte() {
         let hook = format!(
             r#"{{"hook_event_name":"PreToolUse","session_id":"s","cwd":"/work/shop","tool_name":"Agent","tool_use_id":"toolu_01","tool_input":{{"model":"opus","prompt":{value}}}}}"#
         );
-        let (clock, entropy) = (SimulatedClock::new(Timestamp::MIN), SeededEntropy::new(7));
-        let node = NodeId::new(Timestamp::MIN, [3; RANDOM_BYTES]);
-        let cx = Cx::new(node, &clock, &entropy, &Nothing);
-        let version = crate::versions::reported(Some(crate::versions::TESTED[0].0));
-        let ask = ClaudeCode::observing()
-            .observe(
-                Input::new(&Source::Hook, hook.as_bytes()).with_stated(version.as_ref()),
-                &cx,
-            )
-            .expect("the adapter reads a hook")
-            .ask
-            .unwrap_or_else(|| panic!("the call asks: {value}"));
+        let ask = asked_by(&hook);
         let rules: Vec<Arc<dyn Rule>> = vec![Arc::new(SetsTheModel(rule()))];
         let list = Ordered::new(SanitizerRules::of_this_build(), rules).expect("a list");
         let answer = list.answer(&ask);
