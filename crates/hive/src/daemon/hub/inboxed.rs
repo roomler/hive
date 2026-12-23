@@ -1651,36 +1651,49 @@ fn the_item_of_a_request_that_the_shim_refused_is_withdrawn() {
 /// What the shim refused is withdrawn before anything falls due: an item about the request whose
 /// deadline passed meanwhile does not expire. The standing rules come after what falls due
 /// ([`an_item_whose_deadline_passed_expires_and_no_rule_takes_it`]), and none of them answers a
-/// permission.
+/// permission. One that a tick let expire before waits no more, and is not withdrawn after it.
 #[test]
 fn an_item_of_a_request_that_the_shim_refused_is_withdrawn_before_it_expires() {
-    let (tested, _) = hive_claude::versions::TESTED[0];
-    let (mut hubbed, clock) = hubbed_of(Arc::new(ClaudeCode::observing()), true, None);
-    hubbed.hub.launched_by(Launched::with("s1", tested));
-    let start = r#","source":"startup""#;
-    post_stating(&mut hubbed, 0, 1, "SessionStart", start, tested);
-    let more = r#","tool_name":"Bash","tool_input":{}"#;
-    post_stating(&mut hubbed, 20, 3, "PermissionRequest", more, tested);
-    let requested = of_kind(&hubbed, "permission.requested");
-    let request = requested[0]["id"].as_str().expect("an id");
-    let kind = NeedsYouKind::Permission {
-        request: request.parse().expect("an id"),
-    };
-    let deadline = Some(ms(40 * 60_000));
-    let (text, item) = recommending_as(kind, &hubbed, &clock, None, deadline);
-    hubbed.hub.grow(vec![text]).expect("the log grows");
-    clock.advance(ms(50 * 60_000));
-    let note = Note {
-        closed: Some("closes".to_owned()),
-        stated: Some(tested.to_owned()),
-        ..Note::default()
-    };
-    spool(&mut hubbed, 20, 3, "PermissionRequest", more, &note);
-    let withdrawn = of_kind(&hubbed, "needs_you.withdrawn");
-    let item = serde_json::to_value(item).expect("an id");
-    assert_eq!(withdrawn.len(), 2, "that of the daemon and this one");
-    assert!(withdrawn.iter().any(|event| event["data"]["item"] == item));
-    assert!(of_kind(&hubbed, "needs_you.expired").is_empty());
+    for has_expired in [false, true] {
+        let (tested, _) = hive_claude::versions::TESTED[0];
+        let (mut hubbed, clock) = hubbed_of(Arc::new(ClaudeCode::observing()), true, None);
+        hubbed.hub.launched_by(Launched::with("s1", tested));
+        let start = r#","source":"startup""#;
+        post_stating(&mut hubbed, 0, 1, "SessionStart", start, tested);
+        let more = r#","tool_name":"Bash","tool_input":{}"#;
+        post_stating(&mut hubbed, 20, 3, "PermissionRequest", more, tested);
+        let requested = of_kind(&hubbed, "permission.requested");
+        let request = requested[0]["id"].as_str().expect("an id");
+        let kind = NeedsYouKind::Permission {
+            request: request.parse().expect("an id"),
+        };
+        let deadline = Some(ms(40 * 60_000));
+        let (text, item) = recommending_as(kind, &hubbed, &clock, None, deadline);
+        hubbed.hub.grow(vec![text]).expect("the log grows");
+        clock.advance(ms(50 * 60_000));
+        if has_expired {
+            ticks(&mut hubbed);
+        }
+        let note = Note {
+            closed: Some("closes".to_owned()),
+            stated: Some(tested.to_owned()),
+            ..Note::default()
+        };
+        spool(&mut hubbed, 20, 3, "PermissionRequest", more, &note);
+        let withdrawn = of_kind(&hubbed, "needs_you.withdrawn");
+        let item = serde_json::to_value(item).expect("an id");
+        let of_this = withdrawn.iter().any(|event| event["data"]["item"] == item);
+        assert_eq!(of_this, !has_expired, "{withdrawn:?}");
+        assert_eq!(
+            withdrawn.len(),
+            if has_expired { 1 } else { 2 },
+            "that of the daemon as well"
+        );
+        assert_eq!(
+            of_kind(&hubbed, "needs_you.expired").len(),
+            usize::from(has_expired)
+        );
+    }
 }
 
 /// With the setting off no item is raised while the refusal of a late daemon is taken back. Once
