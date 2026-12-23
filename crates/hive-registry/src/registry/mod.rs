@@ -56,6 +56,15 @@
 //! `Arc` until it ends, so that it reads the versions it started with, whatever changes on disk.
 //! An unchanged file is shared between two snapshots.
 //!
+//! # A worktree
+//!
+//! A snapshot holds where each checkout lies in git (`crate::file`), so that the project file of a
+//! worktree gives way to that of its main checkout (`crate::kinds::project`). It is read when the
+//! checkout is first read, and again whenever every file is. What was known stays for as long as the
+//! registry runs: a worktree is one still where its file `.git` goes or names another repository since,
+//! as a session can write that file. A registry that starts anew remembers nothing of this, so a
+//! worktree whose `.git` went before is none to it.
+//!
 //! # A scan in two phases
 //!
 //! The daemon keeps its registry behind a lock, which a run takes to read the snapshot that stands
@@ -96,6 +105,7 @@
 mod load;
 mod scan;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -104,7 +114,7 @@ use hive_core::time::{Duration, Timestamp};
 
 use crate::version::{SCAN_EVERY_MS, VERIFY_EVERY};
 
-use crate::file::{FilePath, Files, Root, Stamp};
+use crate::file::{FilePath, Files, Lies, Root, Stamp};
 use crate::kind::{Kind, Kinds, Loaded};
 use crate::place::{Place, Places};
 use crate::problem::{Code, Problem};
@@ -124,6 +134,8 @@ pub struct Snapshot {
     files: Vec<Arc<FileState>>,
     problems: Vec<Problem>,
     roots: Vec<Root>,
+    /// Where each checkout lies in git.
+    checkouts: BTreeMap<Root, Lies>,
     /// What was said of the files that no kind read, of the folders and of the shipped files whose
     /// path is none, which `problems` holds too: a checkout that is added takes it over for the
     /// other roots (A checkout added in two phases).
@@ -220,6 +232,14 @@ impl Snapshot {
     /// The roots that were loaded: the ones asked for, with the kept projects of the home.
     pub fn roots(&self) -> &[Root] {
         &self.roots
+    }
+
+    /// Where the checkout of an origin lies in git: `None` where the origin is no checkout.
+    pub(crate) fn lies(&self, origin: &Origin) -> Option<&Lies> {
+        match origin {
+            Origin::Root(root) => self.checkouts.get(root),
+            Origin::Shipped => None,
+        }
     }
 
     /// How many files were read, shipped ones among them.
@@ -515,8 +535,8 @@ struct Scanned {
 enum Found {
     /// Nothing: the snapshot stands as it is.
     Nothing,
-    /// Nothing that a snapshot says, but stamps that moved: the new snapshot keeps them, and
-    /// nothing is said.
+    /// Nothing that a snapshot says, but stamps that moved, or a checkout that is a worktree since: the
+    /// new snapshot keeps them, and nothing is said.
     Stamps,
     /// A version that changed, appeared or went, or a problem or a root that did, with each file
     /// whose version did.
@@ -542,6 +562,7 @@ impl Scan {
         let found = if !same {
             Found::Changes(changed)
         } else if after.files.len() != self.before.files.len()
+            || after.checkouts != self.before.checkouts
             || after
                 .files
                 .iter()

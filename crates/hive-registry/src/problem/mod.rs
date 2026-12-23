@@ -64,7 +64,8 @@ pub enum Code {
     UnknownTier,
     /// A value stands where a handle belongs. The value is not repeated.
     NotAHandle,
-    /// A name written in the file differs from the name that its place gives it.
+    /// A name written in the file differs from the name that its place gives it. As a warning: a
+    /// project file names another project than the one for which the home lists its folder.
     NameDiffers,
     /// Two definitions of one kind share a name where it has to be unique, or a value stands twice
     /// where it stands once: a tag of an account, or the folder of a profile of a harness in the

@@ -55,25 +55,69 @@
 //!   says so. Each checkout declares it, and so does each `[[workspace]]` of each, an equal one
 //!   once. What a run reads of the files of its project is what its own checkout holds, since a
 //!   file belongs to its root.
-//! - Any other two project files of one id are `duplicate_id` at the later one in the order of the
-//!   snapshot, naming the first of that id: a folder of the home and a repository, two folders of
-//!   the home, or two repositories whose files give two paths, where the message says that the
-//!   checkouts of one project agree on its name and its parent. Every file of that id is left out
-//!   of the tree.
-//! - Two project files of one path and two ids are `duplicate_name` at the later one, naming the
-//!   first, and both are left out of the tree. The checkouts of one project are never this.
-//! - A parent path that no project has is `unknown_parent`. Such a project is left out of the
-//!   tree, and so is everything below it: it is never placed at the top, where it would inherit
+//! - Any other two project files of one id disagree, and so do two of one path and two ids: one of
+//!   them stands, or neither does (Files that disagree). A project is kept in one folder of the home
+//!   or in its repositories, never in both, so a file of the home and one of a repository disagree also
+//!   where they say the same. The checkouts of one project never do.
+//! - A parent path that no project has is `unknown_parent`, also where a file gives it that does not
+//!   stand. Such a project is left out of the tree, and so is everything below it: it is never placed at the top, where it would inherit
 //!   across a seal it should be inside.
 //! - A circle of parents cannot be written. A parent is named by its whole path, which is shorter
 //!   than its child's, so the files of a circle name paths that no project has, and each is
 //!   `unknown_parent`. The code `cycle` is left for a later way of naming a parent.
 //!
+//! # Files that disagree
+//!
+//! A branch that renames its project disagrees with every other checkout of it, and a session can
+//! write any id and any name into the file of its own checkout. That is no reason to lose the project
+//! everywhere. Of two files that disagree, one goes before the other by the first of these that tells
+//! the two apart:
+//!
+//! 1. the file that the home keeps;
+//! 2. the file of a main checkout, before those of its own worktrees. A worktree is known by the file
+//!    `.git` at or above it (`crate::file`, `Lies`), and a worktree that was known stays one for as long
+//!    as the registry runs (`crate::registry`, A worktree);
+//! 3. the file of a folder that the person listed, before one of a folder that was only found, as the
+//!    folder in which a session started. The person lists a folder with a `[[workspace]]` that names no
+//!    node, in a project file that the home keeps. That counts for the project of that file and those
+//!    below it: a file that gives a project elsewhere is one of a folder that was only found. A folder is
+//!    listed by its own path, since nobody asks here where a link leads. A `[[workspace]]` in a file of
+//!    a repository counts for nothing here, since a session could list its own folder.
+//!
+//! The same listing files the runs of that folder: under the project of the home's file, whatever the
+//! file in the folder says, since the home is the word of the person ([`declarations`]). Where that is
+//! another project than the one of the file in the folder, the file has a `name_differs` warning that
+//! says so.
+//!
+//! A file stands where no other goes before it, and makes the project what it says. The other one is a
+//! problem and nothing else: it gives the tree no project, no seal and no `[[workspace]]`, and its own
+//! folder declares the project of the file that stands at the end of those that go before it. So a run
+//! there is filed under that project. The problem is `duplicate_id`, or `duplicate_name` where the two
+//! give one path two ids. It names the file that goes before this one, says why that one does, and says
+//! whether this one gives another name, another parent or another id, without the value. It says as well
+//! under which file's project a run is filed, but where a listing of the home files it elsewhere.
+//!
+//! The file of a main checkout goes before those of its worktrees also where it does not stand itself,
+//! since another file goes before it or nothing decides about it. A worktree never has the say about a
+//! project of its main checkout. So it is a problem also where it says the same as the file that stands,
+//! and where no file stands, its folder declares nothing.
+//!
+//! Where nothing decides, as between two clones, no file stands and every project between which it is
+//! open is left out of the tree. The problem is at the later file in the order of the snapshot, names
+//! the first one, and has the same codes. The files of one id are chosen between first. Then the
+//! projects that stand are, where two have one path.
+//!
+//! A file that does not stand still says otherwise. [`Tree::agreed`] gives the projects with which no
+//! file that loads disagrees, nor with a project above them. What needs the word of every file, as an
+//! answer in the name of the person does, has to ask for these and not for [`Tree::projects`].
+//!
 //! The tree's defaults, limits and seals are B27's (`crate::tree`). This module gives B27 the
 //! projects with their parents found, and gives the daemon the records of `hive-core` and the
 //! folders that declare each project.
 
-use std::collections::BTreeMap;
+mod stands;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use hive_core::account::{AccountName, Tag};
@@ -89,12 +133,14 @@ use hive_core::spine::{Project, ProjectFields};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use self::stands::{Claim, Claims, Stands};
+
 use crate::file::{FilePath, Root, Scope};
 use crate::format::Format;
 use crate::kind::{FileOf, Kind, Layout, Pattern};
 use crate::kinds::router::{TIERS, tier_of};
 use crate::place::Places;
-use crate::problem::{Code, Problem};
+use crate::problem::{Code, Problem, Severity};
 use crate::registry::{Origin, Snapshot};
 use crate::value::{Amount, PlainName};
 
@@ -181,7 +227,9 @@ impl Kind for ProjectKind {
     }
 
     fn check(&self, snapshot: &Snapshot, problems: &mut Vec<Problem>) {
-        problems.extend(tree(snapshot).problems);
+        let (tree, _, listed) = tree_of(snapshot);
+        problems.extend(tree.problems);
+        problems.extend(listed);
     }
 }
 
@@ -653,149 +701,187 @@ pub struct LimitsDefinition {
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Tree {
     /// The records of `hive-core`, which `check_projects` holds: what the daemon gives the server
-    /// of the API (B14's `World::projects`).
+    /// of the API (B14's `World::projects`), and what a run is filed under. A file may disagree with
+    /// one of them ([`Tree::agreed`]).
     pub projects: Vec<Project>,
-    /// The problems of the tree: `duplicate_id`, `duplicate_name` and `unknown_parent`.
+    /// The problems of the tree: `duplicate_id`, `duplicate_name` and `unknown_parent`. The warning at a
+    /// file whose folder the home lists for another project is no problem of the tree, and the check of
+    /// the kind alone says it.
     pub problems: Vec<Problem>,
+    /// The projects of the tree with which a file disagrees, and those below them.
+    disputed: BTreeSet<ProjectId>,
+}
+
+impl Tree {
+    /// The projects of the tree with which no file that loads disagrees, nor with one above them (the
+    /// module doc, Files that disagree). What needs the word of every file has to ask for these:
+    /// [`Tree::projects`] holds the others as well.
+    pub fn agreed(&self) -> impl Iterator<Item = &Project> {
+        let is_agreed = |project: &&Project| !self.disputed.contains(&project.id);
+        self.projects.iter().filter(is_agreed)
+    }
 }
 
 /// The tree of a snapshot's projects, by the rules across files of the module doc.
 pub fn tree(snapshot: &Snapshot) -> Tree {
+    tree_of(snapshot).0
+}
+
+/// The tree of a snapshot's projects, with what came of each of its project files, and a warning at each
+/// file whose folder the home lists for another project than its own.
+fn tree_of(snapshot: &Snapshot) -> (Tree, Stands, Vec<Problem>) {
     let loaded = snapshot.all::<ProjectKind>();
-    let count = loaded.len();
-    // The path of each project: a kept one's from the path of its root below the home.
-    let paths: Vec<ProjectPath> = loaded
-        .iter()
-        .map(|one| one.definition.path.clone())
-        .collect();
-    let shown = |index: usize| {
-        snapshot
-            .shown(&loaded[index].origin, &loaded[index].path)
-            .unwrap_or_default()
-            .to_owned()
-    };
-    let in_repository =
-        |index: usize| matches!(loaded[index].origin, Origin::Root(Root::Repository(_)));
+    let claims = Claims::of(snapshot);
+    let stands = stands::of(&claims);
+    let mut tree = Tree::default();
     let mut problems: Vec<(usize, Problem)> = Vec::new();
-    let mut out = vec![false; count];
-    // The first file of each file's project: itself, or the first file of its id where both are
-    // checkouts of one project. The first file stands for the project, and its `out` holds for all.
-    let mut first_of: Vec<usize> = (0..count).collect();
-    for (index, one) in loaded.iter().enumerate() {
-        let first = loaded[..index]
-            .iter()
-            .position(|other| other.definition.id == one.definition.id);
-        if let Some(first) = first {
-            let checkouts = in_repository(first) && in_repository(index);
-            if checkouts && paths[first] == paths[index] {
-                first_of[index] = first;
-                continue;
-            }
-            let why = if checkouts {
-                "declares this id with another name or parent, and the checkouts of one project agree on its name and its parent"
-            } else {
-                "declares this id too, and a project is kept in one folder of the home or in its repositories, never in both"
-            };
-            problems.push((
-                index,
-                snapshot.problem(
-                    &one.origin,
-                    &one.path,
-                    "id",
-                    Code::DuplicateId,
-                    format!("the project file {} {why}", shown(first)),
-                ),
-            ));
-            out[index] = true;
-            out[first] = true;
-        }
-    }
-    let out_by_id = out.clone();
-    let stands = |index: usize| first_of[index] == index;
-    for index in (0..count).filter(|index| stands(*index)) {
-        let first = (0..index)
-            .find(|other| stands(*other) && !out_by_id[*other] && paths[*other] == paths[index]);
-        if let (false, Some(first)) = (out_by_id[index], first) {
-            problems.push((
-                index,
-                snapshot.problem(
-                    &loaded[index].origin,
-                    &loaded[index].path,
-                    "name",
-                    Code::DuplicateName,
-                    format!(
-                        "the project file {} declares a project of this path too, and a path names one project",
-                        shown(first)
-                    ),
-                ),
-            ));
-            out[index] = true;
-            out[first] = true;
-        }
-    }
     // A parent is placed before its children, since its path is shorter.
-    let mut order: Vec<usize> = (0..count).collect();
-    order.sort_by_key(|index| paths[*index].names().len());
-    let mut placed: Vec<Option<ProjectId>> = vec![None; count];
+    let mut order: Vec<&Vec<usize>> = stands.projects.iter().collect();
+    order.sort_by_key(|files| claims.files[files[0]].path.names().len());
+    let mut placed: BTreeMap<&ProjectPath, ProjectId> = BTreeMap::new();
     let mut projects: Vec<(usize, Project)> = Vec::new();
-    for index in order {
-        if !stands(index) || out[index] {
+    for files in order {
+        let own = &claims.files[files[0]];
+        let above = own.path.parent();
+        let parent = above.as_ref().and_then(|above| placed.get(above).copied());
+        if let (Some(above), None) = (&above, parent) {
+            // A parent in error leaves its children out, and its problem is said already.
+            let is_said = |file: &usize| stands.under[*file].is_none();
+            if !claims.at_path(above).iter().any(is_said) {
+                problems.extend(files.iter().map(|file| {
+                    let one = loaded[*file];
+                    let problem = snapshot.problem(
+                        &one.origin,
+                        &one.path,
+                        "parent",
+                        Code::UnknownParent,
+                        "no project file that loads and stands declares the parent of this project, so it is left out of the tree with everything below it",
+                    );
+                    (*file, problem)
+                }));
+            }
             continue;
         }
-        let one = loaded[index];
-        // The file itself and the other checkouts of its project.
-        let checkouts: Vec<usize> = (index..count)
-            .filter(|other| first_of[*other] == index)
-            .collect();
-        let parent = match paths[index].parent() {
-            None => None,
-            Some(above) => {
-                if !(0..count).any(|other| paths[other] == above) {
-                    for &checkout in &checkouts {
-                        problems.push((
-                            checkout,
-                            snapshot.problem(
-                                &loaded[checkout].origin,
-                                &loaded[checkout].path,
-                                "parent",
-                                Code::UnknownParent,
-                                "no project file that loads declares the parent of this project, so it is left out of the tree with everything below it",
-                            ),
-                        ));
-                    }
-                    out[index] = true;
-                    continue;
-                }
-                // A parent in error leaves its children out, and its problem is said already.
-                let Some(parent) = (0..count)
-                    .filter(|other| paths[*other] == above)
-                    .find_map(|other| placed[other])
-                else {
-                    out[index] = true;
-                    continue;
-                };
-                Some(parent)
-            }
-        };
         let record = Project::new(ProjectFields {
-            id: one.definition.id,
-            name: paths[index].name().clone(),
+            id: own.id,
+            name: own.path.name().clone(),
             parent,
-            sealed: checkouts
-                .iter()
-                .any(|checkout| loaded[*checkout].definition.sealed),
+            sealed: files.iter().any(|file| loaded[*file].definition.sealed),
         });
-        if let Ok(record) = record {
-            placed[index] = Some(one.definition.id);
-            projects.push((index, record));
+        let Ok(record) = record else {
+            continue;
+        };
+        placed.insert(own.path, own.id);
+        projects.push((files[0], record));
+        if parent.is_some_and(|parent| tree.disputed.contains(&parent))
+            || claims.is_disputed(files[0])
+        {
+            tree.disputed.insert(own.id);
         }
     }
-    projects.sort_by_key(|(index, _)| *index);
-    problems.sort_by_key(|(index, _)| *index);
-    Tree {
-        projects: projects.into_iter().map(|(_, project)| project).collect(),
-        problems: problems.into_iter().map(|(_, problem)| problem).collect(),
+    let shown = |file: usize| {
+        let one = loaded[file];
+        snapshot.shown(&one.origin, &one.path).unwrap_or_default()
+    };
+    let is_placed = |file: &usize| {
+        let file = &claims.files[*file];
+        placed.get(file.path) == Some(&file.id)
+    };
+    // The file of the home whose listing says where a run in the folder of a file is filed: the first,
+    // as in [`declarations`].
+    let listed_by = |file: usize| claims.listings(file).iter().copied().find(is_placed);
+    let mut listed: Vec<Problem> = Vec::new();
+    for (file, one) in loaded.iter().enumerate() {
+        let own = &claims.files[file];
+        let by = listed_by(file);
+        if let Some(by) = by.filter(|by| claims.files[*by].id != own.id) {
+            let message = format!(
+                "the home lists this folder for another project, in {}, so a run in this folder is filed under that one and not under the project of this file",
+                shown(by)
+            );
+            let problem =
+                snapshot.problem(&one.origin, &one.path, "name", Code::NameDiffers, message);
+            listed.push(Problem {
+                severity: Severity::Warning,
+                ..problem
+            });
+        }
+        let (other, message) = match (stands.under[file], stands.beside[file]) {
+            (Some(over), _) => {
+                let end = stands.over(file).filter(is_placed);
+                let id = |file: usize| claims.files[file].id;
+                let filed = match (end, by) {
+                    // The warning at this file says where the listing of the home files a run.
+                    (end, Some(by)) if end.map(id) != Some(id(by)) => String::new(),
+                    (Some(end), _) if end == over => {
+                        ": a run in this folder is filed under the project of that file".to_owned()
+                    }
+                    (Some(end), _) => format!(
+                        ": that file gives way too, and a run in this folder is filed under the project of {}",
+                        shown(end)
+                    ),
+                    (None, _) => {
+                        ": that file makes no project of the tree either, so a run in this folder is filed under neither"
+                            .to_owned()
+                    }
+                };
+                let gives_way = gives_way(own, &claims.files[over], shown(over));
+                (over, format!("{gives_way}{filed}"))
+            }
+            (None, Some(first)) => (first, undecided(own, &claims.files[first], shown(first))),
+            (None, None) => continue,
+        };
+        let (at, code) = if own.id == claims.files[other].id {
+            ("id", Code::DuplicateId)
+        } else {
+            ("name", Code::DuplicateName)
+        };
+        problems.push((
+            file,
+            snapshot.problem(&one.origin, &one.path, at, code, message),
+        ));
     }
+    projects.sort_by_key(|(file, _)| *file);
+    problems.sort_by_key(|(file, _)| *file);
+    tree.projects = projects.into_iter().map(|(_, project)| project).collect();
+    tree.problems = problems.into_iter().map(|(_, problem)| problem).collect();
+    (tree, stands, listed)
+}
+
+/// What is said at a file before which another goes, which is shown as `shown`.
+fn gives_way(own: &Claim<'_>, over: &Claim<'_>, shown: &str) -> String {
+    let why = if over.kept {
+        "is kept in the home"
+    } else if own.gives_way_to(over) {
+        "is one of the main checkout of this worktree"
+    } else {
+        "lies in a folder that the home lists for this project or one above it"
+    };
+    let name = own.path.name() != over.path.name();
+    let parent = own.path.parent() != over.path.parent();
+    let otherwise = match (own.id == over.id, name, parent) {
+        (false, _, _) => "gives the path of that project another id",
+        (true, true, true) => "gives the project another name and another parent",
+        (true, true, false) => "gives the project another name",
+        (true, false, true) => "gives the project another parent",
+        (true, false, false) => {
+            "declares the project too, and a project is kept in one folder of the home or in its repositories, never in both"
+        }
+    };
+    format!("the project file {shown} {why} and goes before this one, which {otherwise}")
+}
+
+/// What is said at a file that disagrees with an earlier one, which is shown as `shown`, where nothing
+/// decides between the two.
+fn undecided(own: &Claim<'_>, first: &Claim<'_>, shown: &str) -> String {
+    let why = if own.id != first.id {
+        "declares a project of this path too, and a path names one project"
+    } else if own.kept || first.kept {
+        "declares this id too, and a project is kept in one folder of the home or in its repositories, never in both"
+    } else {
+        "declares this id with another name or parent, and the checkouts of one project agree on its name and its parent"
+    };
+    format!("the project file {shown} {why}")
 }
 
 /// A folder that declares a project, for the attribution of a run that the ingest opens (B09).
@@ -810,26 +896,30 @@ pub struct Declaration {
     pub folder: Folder,
 }
 
-/// Every folder that declares a project of the tree, in the order of the snapshot, each equal one
-/// once: each checkout of its repository and each `[[workspace]]` of each checkout's file. The
-/// daemon resolves and spells each with the node's rules (B09's `place`) and compares the keys.
+/// Every folder that declares a project of the tree, each equal one once: first each `[[workspace]]` of
+/// the files that the home keeps, and then each checkout of a repository with each `[[workspace]]` of
+/// its file, both in the order of the snapshot. So the first that names a folder is the word of the
+/// person where the home lists it, whatever the file in it says and wherever the home lies. A file that
+/// does not stand declares its own folder alone, for the project of the file that stands at the end of
+/// those that go before it (the module doc, Files that disagree). The daemon resolves and spells each
+/// with the node's rules (B09's `place`) and compares the keys.
 pub fn declarations(snapshot: &Snapshot) -> Vec<Declaration> {
-    let placed: Vec<ProjectId> = tree(snapshot)
-        .projects
-        .iter()
-        .map(|project| project.id)
-        .collect();
+    let (tree, stands, _) = tree_of(snapshot);
+    let placed: BTreeSet<ProjectId> = tree.projects.iter().map(|project| project.id).collect();
+    let loaded = snapshot.all::<ProjectKind>();
     let mut declarations: Vec<Declaration> = Vec::new();
     let mut declare = |declaration: Declaration| {
         if !declarations.contains(&declaration) {
             declarations.push(declaration);
         }
     };
-    for one in snapshot.all::<ProjectKind>() {
-        let project = one.definition.id;
-        if !placed.contains(&project) {
+    let (home, rest): (Vec<_>, Vec<_>) = (loaded.iter().enumerate())
+        .partition(|(_, one)| matches!(one.origin, Origin::Root(Root::Kept { .. })));
+    for (file, one) in home.into_iter().chain(rest) {
+        let project = stands.over(file).map(|over| loaded[over].definition.id);
+        let Some(project) = project.filter(|project| placed.contains(project)) else {
             continue;
-        }
+        };
         if let Origin::Root(Root::Repository(checkout)) = &one.origin
             && let Ok(folder) = Folder::new(checkout.display().to_string())
         {
@@ -838,6 +928,9 @@ pub fn declarations(snapshot: &Snapshot) -> Vec<Declaration> {
                 node: None,
                 folder,
             });
+        }
+        if stands.under[file].is_some() {
+            continue;
         }
         for workspace in &one.definition.workspaces {
             declare(Declaration {
@@ -851,7 +944,8 @@ pub fn declarations(snapshot: &Snapshot) -> Vec<Declaration> {
 }
 
 /// The project whose folder a file comes from: the project that the `project.toml` of the same
-/// root declares, where it loaded. A file of the home or a shipped file has none. The router (B19)
+/// root declares, where it loaded, also where that file does not stand and names a project that the
+/// tree does not hold. A file of the home or a shipped file has none. The router (B19)
 /// names a rule with this project, and B27 places the definitions of a folder in the tree by it.
 pub fn project_of(snapshot: &Snapshot, origin: &crate::registry::Origin) -> Option<ProjectId> {
     match origin {
@@ -1276,7 +1370,7 @@ mod tests {
     }
 
     #[test]
-    fn two_files_of_one_id_are_duplicate_id_and_left_out_of_the_tree() {
+    fn the_file_of_the_home_stands_over_one_of_a_repository_with_its_id() {
         let snapshot = loaded(
             &[
                 (
@@ -1304,14 +1398,57 @@ mod tests {
             problem.message.contains("web"),
             "the first file is named: {problem}"
         );
+        assert!(problem.message.contains("is kept in the home"), "{problem}");
+        assert!(
+            problem.message.contains("gives the project another parent"),
+            "what it says otherwise: {problem}"
+        );
         assert_eq!(
             placed(&tree(&snapshot)),
-            [(id(A), "tools".to_owned(), None)]
+            [
+                (id(A), "tools".to_owned(), None),
+                (id(B), "web".to_owned(), Some(id(A)))
+            ]
         );
+        assert_eq!(declared(&snapshot), [(id(B), None, "web".to_owned())]);
+        // One that gives the same path does not stand beside it either.
+        let snapshot = loaded(
+            &[
+                ("home/projects/web/project.toml", &format!("id = \"{B}\"\n")),
+                (
+                    "web/.hive/project.toml",
+                    &format!("id = \"{B}\"\nname = \"web\"\n"),
+                ),
+            ],
+            &[home(), repository("web")],
+        );
+        assert_eq!(said(&snapshot), [(1, 1, Code::DuplicateId)]);
+        let words = &snapshot.problems()[0].message;
+        assert!(words.contains("never in both"), "{words}");
+        assert_eq!(placed(&tree(&snapshot)), [(id(B), "web".to_owned(), None)]);
+        assert_eq!(tree(&snapshot).agreed().count(), 0);
+        // Two folders of the home with one id: neither stands.
+        let snapshot = loaded(
+            &[
+                ("home/projects/app/project.toml", &format!("id = \"{A}\"\n")),
+                ("home/projects/web/project.toml", &format!("id = \"{A}\"\n")),
+                (
+                    "web/.hive/project.toml",
+                    &format!("id = \"{A}\"\nname = \"app\"\n"),
+                ),
+            ],
+            &[home(), repository("web")],
+        );
+        assert_eq!(
+            said(&snapshot),
+            [(1, 1, Code::DuplicateId), (1, 1, Code::DuplicateId)]
+        );
+        assert_eq!(placed(&tree(&snapshot)), []);
+        assert_eq!(declared(&snapshot), []);
     }
 
     #[test]
-    fn two_files_of_one_path_are_duplicate_name() {
+    fn the_file_of_the_home_stands_over_one_of_a_repository_with_its_path() {
         let snapshot = loaded(
             &[
                 ("home/projects/web/project.toml", &format!("id = \"{A}\"\n")),
@@ -1323,7 +1460,8 @@ mod tests {
             &[home(), repository("web")],
         );
         assert_eq!(said(&snapshot), [(2, 1, Code::DuplicateName)]);
-        assert_eq!(placed(&tree(&snapshot)), []);
+        assert_eq!(placed(&tree(&snapshot)), [(id(A), "web".to_owned(), None)]);
+        assert_eq!(declared(&snapshot), [(id(A), None, "web".to_owned())]);
     }
 
     /// The folder and the node of each declaration, with its project.

@@ -4,15 +4,15 @@
 //! one root ([`read_root`]), and the snapshot of what was read, with the checks across files
 //! ([`assemble`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::{FileState, Origin, Snapshot};
 use crate::file::{
-    self, Checkout, FilePath, Files, MOST_BYTES, MOST_DEPTH, MOST_FILES, MOST_LINKS, Root, Stamp,
-    Stop, Unheld,
+    self, Checkout, FilePath, Files, Lies, MOST_BYTES, MOST_DEPTH, MOST_FILES, MOST_LINKS, Root,
+    Stamp, Stop, Unheld,
 };
 use crate::kind::{Erased, Kinds, Shipped, Source};
 use crate::place::{Place, Places};
@@ -36,7 +36,17 @@ pub(super) fn load(kinds: &Kinds, roots: &[Root], files: &dyn Files) -> Snapshot
         said.extend(said_of_root);
         read_files.extend(of_root);
     }
-    assemble(kinds, roots, read_files, said)
+    let lying = roots.iter().filter_map(|root| lies(root, files));
+    let checkouts = lying.collect();
+    assemble(kinds, roots, checkouts, read_files, said)
+}
+
+/// Where the checkout of a repository lies in git, by its root. The other roots lie in none.
+pub(crate) fn lies(root: &Root, files: &dyn Files) -> Option<(Root, Lies)> {
+    match root {
+        Root::Repository(checkout) => Some((root.clone(), Lies::of(files, checkout)?)),
+        Root::Home(_) | Root::Kept { .. } => None,
+    }
 }
 
 /// The files of one root that kinds read, each read, and what is said of the others and of the
@@ -696,6 +706,7 @@ pub(crate) fn read(
 pub(crate) fn assemble(
     kinds: &Kinds,
     roots: Vec<Root>,
+    checkouts: BTreeMap<Root, Lies>,
     mut read_files: Vec<Arc<FileState>>,
     said: Vec<Said>,
 ) -> Snapshot {
@@ -721,6 +732,7 @@ pub(crate) fn assemble(
         files: read_files,
         problems: problems.into_iter().map(|(_, problem)| problem).collect(),
         roots,
+        checkouts,
         said,
     };
     let mut across = Vec::new();

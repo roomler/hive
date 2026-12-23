@@ -11,7 +11,7 @@ use hive_core::plan::DefinitionVersion;
 
 use super::load::{self, Said};
 use super::{FileChange, FileState, Origin, Snapshot};
-use crate::file::{FilePath, Files, Root};
+use crate::file::{FilePath, Files, Lies, Root};
 use crate::kind::Kinds;
 use crate::problem::Code;
 
@@ -101,21 +101,41 @@ pub(super) fn refresh(
             read_files.push(kept(old, fresh));
         }
     }
-    load::assemble(kinds, roots, read_files, said)
+    let checkouts = roots
+        .iter()
+        .filter_map(|root| lies(root, before, files, every))
+        .collect();
+    load::assemble(kinds, roots, checkouts, read_files, said)
+}
+
+/// Where a checkout lies in git. What the snapshot before knew of it stays, whatever its file `.git`
+/// says since (the module doc of `crate::registry`, A worktree), and is added to where `every` file is
+/// read.
+fn lies(root: &Root, before: &Snapshot, files: &dyn Files, every: bool) -> Option<(Root, Lies)> {
+    let Some(known) = before.checkouts.get(root) else {
+        return load::lies(root, files);
+    };
+    let mut known = known.clone();
+    if every && let Some((_, now)) = load::lies(root, files) {
+        known.learn(now);
+    }
+    Some((root.clone(), known))
 }
 
 /// The files of a root that no snapshot holds yet, listed and read, and what is said of the rest:
 /// what a checkout that is added brings (the module doc of `crate::registry`, A checkout added in
 /// two phases).
 pub(super) struct Alone {
+    lies: Option<(Root, Lies)>,
     files: Vec<Arc<FileState>>,
     said: Vec<Said>,
 }
 
 /// The files of `root` alone, listed and read, and nothing of another root.
 pub(super) fn alone(kinds: &Kinds, root: &Root, files: &dyn Files) -> Alone {
+    let lies = load::lies(root, files);
     let (files, said) = load::read_root(kinds, root, files);
-    Alone { files, said }
+    Alone { lies, files, said }
 }
 
 /// The snapshot `before` with the root `root` and its files: the roots, the files and what was
@@ -124,11 +144,13 @@ pub(super) fn alone(kinds: &Kinds, root: &Root, files: &dyn Files) -> Alone {
 pub(super) fn with_root(kinds: &Kinds, before: &Snapshot, root: Root, alone: Alone) -> Snapshot {
     let mut roots: BTreeSet<Root> = before.roots.iter().cloned().collect();
     roots.insert(root);
+    let mut checkouts = before.checkouts.clone();
+    checkouts.extend(alone.lies);
     let mut read_files = before.files.clone();
     read_files.extend(alone.files);
     let mut said = before.said.clone();
     said.extend(alone.said);
-    load::assemble(kinds, load::in_order(roots), read_files, said)
+    load::assemble(kinds, load::in_order(roots), checkouts, read_files, said)
 }
 
 /// A file that was read again, against what the snapshot before held of it. Where it loads with
