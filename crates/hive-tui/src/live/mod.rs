@@ -5,7 +5,8 @@
 //! the connection ([`wire`]), splits it into frames at the line ends of the contract
 //! (`hive_api::contract::live::LineEnds`), and reads each with `Frame::read` ([`Got`]). A frame of
 //! a later revision is passed over, but where it carries an `id`: an id says that the log changed,
-//! so such a frame makes every list stale ([`Got::Later`]).
+//! so such a frame makes every list stale ([`Got::Later`]). A stream of another resource has frames
+//! of its own, and the same reader takes them ([`Given`]).
 //!
 //! The stream is a signal of change, and the cockpit keeps no events: an event marks what it
 //! changed as stale ([`crate::load::Stale`]), and a load asks the API again. So the rules are few:
@@ -28,6 +29,8 @@
 //! once, and a sign of life, `: alive`, folds to nothing and wakes nobody.
 
 pub mod wire;
+
+use core::marker::PhantomData;
 
 use hive_api::contract::cursor::Cursor;
 use hive_api::contract::door::Token;
@@ -58,22 +61,39 @@ pub fn target(narrowing: &ProjectSet, after: Option<&Cursor>) -> String {
     crate::load::target(PATH, &params, narrowing)
 }
 
-/// The request of the stream on the port of `api.json`: the token, a nonce that the answer proves,
+/// What the frames of a stream of the API give: the reader of a connection ([`Reader`]) takes every
+/// stream alike and leaves to this what a frame means, how long one may be, and what names a place in
+/// the stream.
+pub trait Given: Sized {
+    /// The most bytes of one frame.
+    const MOST: usize;
+
+    /// The cursor of a place in the stream, which a connection again sends as `Last-Event-ID`.
+    type Place;
+
+    /// The text of a place, as it goes on the wire.
+    fn place(place: &Self::Place) -> &str;
+
+    /// What the text of one frame gives, or `None` for a frame that is passed over.
+    fn read(text: &str) -> Result<Option<Self>, BadFrame>;
+}
+
+/// The request of a stream on the port of `api.json`: the token, a nonce that the answer proves,
 /// and the cursor of the last frame taken where there is one. The connection stays open.
-pub fn request(
+pub fn request<G: Given>(
     port: u16,
     target: &str,
     token: &Token,
     nonce: &Nonce,
-    last_id: Option<&Cursor>,
+    last_id: Option<&G::Place>,
 ) -> Vec<u8> {
     let mut head = format!(
         "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\n{NONCE}: {}\r\nAccept: text/event-stream\r\n",
         token.as_str(),
         nonce.text()
     );
-    if let Some(cursor) = last_id {
-        head.push_str(&format!("{LAST_EVENT_ID}: {}\r\n", cursor.as_str()));
+    if let Some(place) = last_id {
+        head.push_str(&format!("{LAST_EVENT_ID}: {}\r\n", G::place(place)));
     }
     head.push_str("\r\n");
     head.into_bytes()
@@ -95,6 +115,24 @@ impl From<Frame> for Got {
     }
 }
 
+impl Given for Got {
+    const MOST: usize = wire::FRAME_MOST;
+
+    type Place = Cursor;
+
+    fn place(place: &Cursor) -> &str {
+        place.as_str()
+    }
+
+    /// A frame of a later revision is passed over, or gives [`Got::Later`] where it carries an `id`.
+    fn read(text: &str) -> Result<Option<Self>, BadFrame> {
+        Ok(match Frame::read(text)? {
+            Some(frame) => Some(Self::Frame(frame)),
+            None => carries_id(text).then_some(Self::Later),
+        })
+    }
+}
+
 /// Why a connection of the stream is given up. The cockpit connects again after `RETRY_MS`, and
 /// finds the daemon again first where the answer was refused.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -110,14 +148,15 @@ pub enum Broken {
     Coding(String),
     /// A chunk of the body is malformed.
     Chunk(String),
-    /// A frame is longer than [`wire::FRAME_MOST`].
+    /// A frame is longer than [`Given::MOST`].
     TooLong,
     /// A frame does not read as the contract says.
     Frame(BadFrame),
 }
 
-/// Reads one connection of the stream: its head, then its frames.
-pub struct Reader {
+/// Reads one connection of a stream: its head, then its frames, those of the events where nothing
+/// else is named.
+pub struct Reader<G = Got> {
     nonce: Nonce,
     proof: ProofKey,
     state: wire::State,
@@ -125,9 +164,10 @@ pub struct Reader {
     pending: Vec<u8>,
     /// The frame so far.
     frames: Frames,
+    gives: PhantomData<fn() -> G>,
 }
 
-impl Reader {
+impl<G: Given> Reader<G> {
     /// A reader for the answer to a request that carried `nonce`, proven by the key `proof` of
     /// `api.json`.
     pub fn new(nonce: Nonce, proof: ProofKey) -> Self {
@@ -137,12 +177,13 @@ impl Reader {
             state: wire::State::default(),
             pending: Vec::new(),
             frames: Frames::default(),
+            gives: PhantomData,
         }
     }
 
     /// What the frames that these bytes end give, in order. Bytes that end no frame are kept for
     /// the next.
-    pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<Got>, Broken> {
+    pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<G>, Broken> {
         let mut frames = Vec::new();
         let body: Vec<u8>;
         let rest: &[u8] = if self.state == wire::State::Head {
@@ -211,18 +252,17 @@ struct Frames {
 }
 
 impl Frames {
-    /// Splits `data` and adds what each frame that it ends gives to `out`. A frame of a later
-    /// revision is passed over, or gives [`Got::Later`] where it carries an `id`.
-    fn split(&mut self, data: &[u8], out: &mut Vec<Got>) -> Result<(), Broken> {
+    /// Splits `data` and adds what each frame that it ends gives to `out`.
+    fn split<G: Given>(&mut self, data: &[u8], out: &mut Vec<G>) -> Result<(), Broken> {
         for &byte in data {
             match self.ends.step(byte) {
                 LineStep::Passed => {}
                 LineStep::Byte => {
-                    self.push(byte)?;
+                    self.push(byte, G::MOST)?;
                     self.line += 1;
                 }
                 LineStep::End if self.line > 0 => {
-                    self.push(b'\n')?;
+                    self.push(b'\n', G::MOST)?;
                     self.line = 0;
                 }
                 LineStep::End => {
@@ -231,19 +271,15 @@ impl Frames {
                     }
                     let text = String::from_utf8(core::mem::take(&mut self.frame))
                         .map_err(|_| Broken::Frame(BadFrame("it is no text".to_owned())))?;
-                    match Frame::read(&text).map_err(Broken::Frame)? {
-                        Some(frame) => out.push(Got::Frame(frame)),
-                        None if carries_id(&text) => out.push(Got::Later),
-                        None => {}
-                    }
+                    out.extend(G::read(&text).map_err(Broken::Frame)?);
                 }
             }
         }
         Ok(())
     }
 
-    fn push(&mut self, byte: u8) -> Result<(), Broken> {
-        if self.frame.len() >= wire::FRAME_MOST {
+    fn push(&mut self, byte: u8, most: usize) -> Result<(), Broken> {
+        if self.frame.len() >= most {
             return Err(Broken::TooLong);
         }
         self.frame.push(byte);
@@ -446,7 +482,7 @@ mod tests {
 
     /// What a reader gives for `bytes` fed in pieces cut at `cuts`.
     fn read(bytes: &[u8], cuts: &[usize]) -> Result<Vec<Got>, Broken> {
-        let mut reader = Reader::new(nonce(), key());
+        let mut reader = Reader::<Got>::new(nonce(), key());
         let mut frames = Vec::new();
         let mut at = 0;
         let mut cuts: Vec<usize> = cuts.iter().map(|cut| cut % (bytes.len() + 1)).collect();
@@ -623,10 +659,53 @@ mod tests {
         assert_eq!(read(&bytes, &[]), Err(Broken::TooLong));
     }
 
+    /// The frames of an invented stream: the words of each, but of those that are a comment.
+    #[derive(PartialEq, Eq, Debug)]
+    struct Words(String);
+
+    impl Given for Words {
+        const MOST: usize = 16;
+
+        type Place = u8;
+
+        fn place(place: &u8) -> &str {
+            if *place == 1 { "one" } else { "another" }
+        }
+
+        fn read(text: &str) -> Result<Option<Self>, BadFrame> {
+            let words = text.strip_prefix("data: ").map(str::trim_end);
+            match words {
+                Some("bad") => Err(BadFrame("bad words".to_owned())),
+                words => Ok(words.map(|words| Self(words.to_owned()))),
+            }
+        }
+    }
+
+    #[test]
+    fn a_stream_of_another_resource_is_read_by_its_own_frames_and_bound() {
+        let feed = |body: &str| {
+            let mut reader = Reader::<Words>::new(nonce(), key());
+            reader.feed(format!("{}{body}", head(&key(), false)).as_bytes())
+        };
+        assert_eq!(
+            feed("data: a\n\n: alive\n\ndata: b\n\n"),
+            Ok(vec![Words("a".to_owned()), Words("b".to_owned())])
+        );
+        assert_eq!(
+            feed("data: bad\n\n"),
+            Err(Broken::Frame(BadFrame("bad words".to_owned())))
+        );
+        assert_eq!(feed("data: seventeen bytes\n\n"), Err(Broken::TooLong));
+        let token = Token::from_bytes([7; 32]);
+        let request = request::<Words>(4000, "/v1/words/live", &token, &nonce(), Some(&1));
+        let request = String::from_utf8(request).expect("text");
+        assert!(request.contains(&format!("{LAST_EVENT_ID}: one\r\n")));
+    }
+
     #[test]
     fn the_request_names_the_token_the_nonce_and_the_last_cursor() {
         let token = Token::from_bytes([7; 32]);
-        let first = String::from_utf8(request(
+        let first = String::from_utf8(request::<Got>(
             4000,
             "/v1/events/live?after=a.1",
             &token,
@@ -639,7 +718,7 @@ mod tests {
         assert!(first.contains(&format!("{NONCE}: {}\r\n", nonce().text())));
         assert!(!first.contains(LAST_EVENT_ID));
         assert!(first.ends_with("\r\n\r\n"));
-        let again = String::from_utf8(request(
+        let again = String::from_utf8(request::<Got>(
             4000,
             "/v1/events/live?after=a.1",
             &token,

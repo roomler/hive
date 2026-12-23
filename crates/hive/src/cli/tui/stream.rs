@@ -24,11 +24,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use hive_api::contract::cursor::Cursor;
 use hive_api::contract::proof::Nonce;
 use hive_tui::cockpit::inputs::{Gone, Post};
 use hive_tui::cockpit::{Connection, Ended};
-use hive_tui::live::{self, Got, Reader, SILENT_MOST_MS};
+use hive_tui::live::{self, Given, Got, Reader, SILENT_MOST_MS};
 use hive_tui::load::Asked;
 
 use super::api;
@@ -40,10 +39,11 @@ use crate::daemon::sources::nonce_bytes;
 const READ_MOST: usize = 64 * 1024;
 
 /// Where the thread of a connection hands what came: the post of the cockpit, which folds it into
-/// the news that waits ([`Post`]), or a test that keeps every frame.
-pub trait Sink: Send + 'static {
+/// the news that waits ([`Post`]), or a test that keeps every frame. The frames are those of the
+/// stream of events where nothing else is named.
+pub trait Sink<G = Got>: Send + 'static {
     /// What the frames of one read of the connection gave, in their order.
-    fn frames(&self, connection: Connection, frames: Vec<Got>) -> Result<(), Gone>;
+    fn frames(&self, connection: Connection, frames: Vec<G>) -> Result<(), Gone>;
     /// How the connection ended, after its last frames.
     fn ended(&self, connection: Connection, how: Ended) -> Result<(), Gone>;
 }
@@ -67,7 +67,11 @@ pub struct Stream {
 impl Stream {
     /// Connects to the daemon of `home`, as `api.json` names it, and asks for the stream at
     /// `target` after `last` where it is given. The reader takes the answer to this request.
-    pub fn open(home: &Path, target: &str, last: Option<&Cursor>) -> Result<(Self, Reader), Asked> {
+    pub fn open<G: Given>(
+        home: &Path,
+        target: &str,
+        last: Option<&G::Place>,
+    ) -> Result<(Self, Reader<G>), Asked> {
         let file = read_api_file(home).map_err(|error| api::not_found(&error))?;
         let nonce = Nonce::from_bytes(
             nonce_bytes().map_err(|why| Asked::Broken(format!("no nonce: {why}")))?,
@@ -83,7 +87,13 @@ impl Stream {
             .set_write_timeout(Some(api::WAIT))
             .map_err(broken)?;
         (&connection)
-            .write_all(&live::request(file.port, target, &file.token, &nonce, last))
+            .write_all(&live::request::<G>(
+                file.port,
+                target,
+                &file.token,
+                &nonce,
+                last,
+            ))
             .map_err(broken)?;
         let stream = Self {
             connection: Arc::new(connection),
@@ -94,11 +104,11 @@ impl Stream {
 
     /// Reads the connection, numbered `number`, on a thread of its own, and posts the frames of
     /// each read, then how it ended, each with the number.
-    pub fn follow(
+    pub fn follow<G: Given + 'static>(
         &self,
-        mut reader: Reader,
+        mut reader: Reader<G>,
         number: Connection,
-        post: impl Sink,
+        post: impl Sink<G>,
     ) -> JoinHandle<()> {
         let connection = Arc::clone(&self.connection);
         let ended = Arc::clone(&self.ended);

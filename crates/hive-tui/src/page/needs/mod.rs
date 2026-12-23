@@ -657,7 +657,13 @@ fn wrap(lines: &mut Vec<String>, lead: &str, follow: &str, text: &str, room: u16
 /// Adds the words of an agent to `lines` in `room` columns, each line of them behind `lead`, or
 /// blanks as wide after the first, and [`MARK`], and each row that goes on with a line behind [`ON`].
 /// The rows after the first `most` are left out. Gives whether some were.
-fn set_in(lines: &mut Vec<String>, lead: &str, words: &str, room: u16, most: usize) -> bool {
+pub(crate) fn set_in(
+    lines: &mut Vec<String>,
+    lead: &str,
+    words: &str,
+    room: u16,
+    most: usize,
+) -> bool {
     let blanks = " ".repeat(lead.len());
     let within = room.saturating_sub(width_of(lead) + width_of(MARK)).max(1);
     let (mut before, mut made) = (lead, 0);
