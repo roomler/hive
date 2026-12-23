@@ -4333,7 +4333,11 @@ fn a_time_that_does_not_read_for_a_moment_is_looked_at_again() {
         std::fs::rename(&times, &aside).expect("the times");
         // A folder in its place does not read on any system.
         std::fs::create_dir(&times).expect("a folder");
-        let daemon = Daemon::new(home.folder());
+        let mut daemon = Daemon::new(home.folder());
+        // The clock stands until the times are in their place again, so that no look comes between: one
+        // that finds no file at all takes the line for one of which no time was kept.
+        let clock = Arc::new(SimulatedClock::new(at()));
+        daemon.clock = Arc::clone(&clock) as Arc<dyn Clock>;
         let taken = Arc::new(Taken::default());
         let mut launched = part(LaunchSeams::default(), home.folder(), &taken);
         daemon.start(&mut launched);
@@ -4344,7 +4348,10 @@ fn a_time_that_does_not_read_for_a_moment_is_looked_at_again() {
             std::fs::remove_dir(&times).expect("the folder");
             std::fs::rename(&aside, &times).expect("the times");
         }
-        daemon.within("the stream is given", || launched.held().is_empty());
+        daemon.within("the stream is given", || {
+            clock.advance(hive_core::time::Duration::from_millis(1_000).expect("a duration"));
+            launched.held().is_empty()
+        });
         drop(launched);
         let time = Timestamp::from_unix_millis(came).expect("a time");
         let expected = vec![(placed_account(), time); if mends { 2 } else { 0 }];
