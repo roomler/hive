@@ -8,8 +8,9 @@
 //! [`serves`] is empty until a block adds its line. The hub answers a route of a resource that the
 //! server of phase 1 does not serve (`hive_api::server::SERVES`) through the `Serve` that names it,
 //! and a route that no `Serve` names `501 not_built`, as before. A
-//! `Serve` is given the state of the daemon and the actor of the request, and answers whole or
-//! with a command that runs on the writer of the store and is answered `202` once it is kept
+//! `Serve` is given the state of the daemon and the actor of the request, and answers whole, with
+//! a command that runs on the writer of the store and is answered `202` once it is kept, or with
+//! work that runs beside the lock of the hub
 //! (`served.rs`). A part is given at its start the writer of the store, the clock of the daemon,
 //! the port of the daemon and its log ([`With`]). `GET /v1/installation` names the resource of
 //! every `Serve` of [`serves`] beside those of the server of phase 1 (`hub.rs`), so a block that
@@ -99,9 +100,19 @@ pub trait Serve: Send + Sync {
     fn resources(&self) -> &'static [Resource];
 
     /// The answer to a request that passed the door to a route of one of its resources, given
-    /// the state of the daemon and the actor of the request: an answer whole, or a command
-    /// (`served.rs`). It is called under the lock of the hub, so it never waits for a write.
+    /// the state of the daemon and the actor of the request: an answer whole, a command, or work
+    /// that runs once the lock of the hub is free (`served.rs`). It is called under that lock, so it
+    /// never waits for a write, and leaves the reading of files to the work.
     fn answer(&self, asking: Asking<'_>, serving: &Serving<'_>) -> Reply;
+
+    /// Whether the route of the id `route`, one of its resources, gives what the person alone reads,
+    /// as the conversation of a session. A request for it that a process of a session sent is refused
+    /// `403 origin_refused` before [`Serve::answer`] is called, with the setting steer and without it
+    /// (`inbox/sender.rs`, A conversation).
+    fn the_persons(&self, route: &str) -> bool {
+        let _ = route;
+        false
+    }
 }
 
 /// The parts of the daemon, in the order of their starts.

@@ -237,7 +237,10 @@
 //! fails). The page of a list of the events is read on the reader apart of the hub with no lock
 //! held, on a thread that may block, with the views lent under the lock for each judgement alone
 //! ([`Served::List`]), as a stream reads. A live stream takes its place and its watch under the
-//! lock and waits for its reader outside it (`Hub::open_reader`).
+//! lock and waits for its reader outside it (`Hub::open_reader`). Nor does a resource that reads
+//! files hold that lock: its work runs once the lock is free, two calls at once at the most
+//! ([`Served::Aside`], `live.rs`, Beside the lock). Those that wait for them are bounded in their
+//! number and in their time, so that they leave the hooks their connections.
 //!
 //! On the tick of the ends, a minute ([`CLOSE_EVERY`]) on the timer of the daemon after the tick
 //! before it, or sooner after a tick that folded (below), the hub closes the runs that the ingest
@@ -448,7 +451,7 @@ use axum::response::Response;
 use axum::serve::{IncomingStream, Listener};
 use hive_api::contract::MAJOR;
 use hive_api::contract::door::{API_FILE, ApiFile, Asked, BODY_MOST, Door, Reached, Token, admit};
-use hive_api::contract::error::ErrorCode;
+use hive_api::contract::error::{ErrorCode, Problem};
 use hive_api::contract::proof::{ProofKey, proof_header};
 use hive_api::server::events::Listing;
 use hive_api::server::{self, Answer, InstallationFacts};
@@ -484,14 +487,14 @@ use super::hub::{
 use super::ids;
 use super::keep::QUEUE_OF_JOBS;
 use super::kept::{self, KEPT_FILE, Kept, Took, read_kept, write_kept};
-use super::live::{self, Feeding, Live, OwnReader};
+use super::live::{self, Feeding, Live, OwnReader, Ran};
 use super::lock::{HomeLock, NotTaken};
 use super::logs::{Rotating, Rotation, Stamped};
 use super::parts::{self, Part, With};
 use super::paths::Own;
 use super::readings;
 use super::ruled::Since;
-use super::served::{Flight, Through, Write};
+use super::served::{Beside, Flight, Through, Write};
 use super::sources::{Deadline, pause, proof_bytes, token_bytes};
 use super::spool::{self, Cut, Drained, SPOOL, Spooled, UNREAD};
 use super::stamp::{SEED_BYTES, STAMP, Stamp};
@@ -1818,10 +1821,14 @@ impl Drain {
                 _ => Ok(Hand::Given(Box::new(Served::Whole(answer)))),
             },
             // A hook is answered whole or through its job, and never with a file, a stream, a
-            // list or telemetry.
-            Served::Asset(_) | Served::Stream(_) | Served::List(_) | Served::Telemetry(_) => Err(
-                io::Error::other("the hub answered a hook with neither a job nor an answer"),
-            ),
+            // list, work beside the lock or telemetry.
+            Served::Asset(_)
+            | Served::Stream(_)
+            | Served::List(_)
+            | Served::Aside(..)
+            | Served::Telemetry(_) => Err(io::Error::other(
+                "the hub answered a hook with neither a job nor an answer",
+            )),
         }
     }
 
@@ -1843,9 +1850,11 @@ impl Drain {
             Hand::Given(served) => match *served {
                 Served::Waits(waiting) => return (spool::Taking::Later(waiting), flying),
                 Served::Whole(answer) | Served::Stop(answer) => answer,
-                Served::Asset(_) | Served::Stream(_) | Served::List(_) | Served::Telemetry(_) => {
-                    server::refuse(ErrorCode::Internal)
-                }
+                Served::Asset(_)
+                | Served::Stream(_)
+                | Served::List(_)
+                | Served::Aside(..)
+                | Served::Telemetry(_) => server::refuse(ErrorCode::Internal),
             },
             // A queue of the keeper with no room for the hook: the batch handed before makes room.
             Hand::Busy(answer) => {
@@ -2136,9 +2145,11 @@ impl Ahead {
             became.push(match given {
                 Served::Waits(waiting) => Became::Kept(waiting.kept().await),
                 Served::Whole(answer) | Served::Stop(answer) => Became::Answered(answer),
-                Served::Asset(_) | Served::Stream(_) | Served::List(_) | Served::Telemetry(_) => {
-                    Became::Answered(server::refuse(ErrorCode::Internal))
-                }
+                Served::Asset(_)
+                | Served::Stream(_)
+                | Served::List(_)
+                | Served::Aside(..)
+                | Served::Telemetry(_) => Became::Answered(server::refuse(ErrorCode::Internal)),
             });
         }
         let taken = on_the_hub(hub, move |hub| {
@@ -3514,6 +3525,22 @@ where
     {
         return None;
     }
+    asked_whose(hub, owned, body, accepted).await
+}
+
+/// The refusal of a request for what only the person does or reads that does not come from the
+/// person, as [`not_the_persons`] gives it of a request that it knows by its path, and the door of
+/// one for a conversation, which it knows by its route (`Hub::is_the_persons`).
+async fn asked_whose<S>(
+    hub: &Arc<Mutex<Hub<S>>>,
+    owned: &Arc<Owned>,
+    body: &[u8],
+    accepted: Option<Accepted>,
+) -> Option<Answer>
+where
+    S: Store + Send + 'static,
+    S::Reader: Reader + Send + Sync,
+{
     let (asking, given) = (Arc::clone(owned), body.to_vec());
     let asked = on_the_hub(hub, move |hub| {
         hub.asks_whose(
@@ -3614,6 +3641,15 @@ async fn read_body(headers: &HeaderMap, body: Body, most: usize) -> Vec<u8> {
         .map_or_else(|_| over(), |read| read.to_vec())
 }
 
+/// What the door says of a request that it lets pass.
+#[derive(Clone, Copy, Default)]
+struct Admitted {
+    /// Whether its connection is closed after its answer.
+    closes: bool,
+    /// Whether it reads what no process of a session may (`Hub::is_the_persons`).
+    the_persons: bool,
+}
+
 /// The answer to one request without its proof, which [`answer`] adds: the refusal of the door, or
 /// the answer of the hub to the request with its body, once the jobs of the hooks of the spool that
 /// `before` hands ahead of it ended where the request is a hook that ends a turn or a session (the
@@ -3702,28 +3738,38 @@ where
         // The route that takes a code passed the door with no credential, and keeps its connection
         // no more than a refusal does (the module doc, The serving). A hook that the key of the
         // hooks admits after the door keeps it, as one with a credential (`hook_key.rs`).
+        let kept = Admitted::default();
         match admit(hub.door(), &asked) {
-            Ok(passed) => Ok(matches!(passed.reach(), Reached::Code { .. })),
+            Ok(passed) => {
+                let reached = passed.reach();
+                Ok(Admitted {
+                    closes: matches!(reached, Reached::Code { .. }),
+                    the_persons: hub.is_the_persons(&reached),
+                })
+            }
             Err(ErrorCode::TokenRefused)
                 if hub
                     .admits_by_key(asked.method, asked.path, asked.headers)
                     .is_some() =>
             {
-                Ok(false)
+                Ok(kept)
             }
-            Err(code) if page && ui::served_after(code, &asked) => Ok(false),
+            Err(code) if page && ui::served_after(code, &asked) => Ok(kept),
             Err(code) => Err(code),
         }
     });
     // The door of the stop passed it as the door of the hub passes a stop: it keeps its connection
     // until its answer, which closes it.
     let admitted = if stopped.is_some() {
-        Some(Ok(false))
+        Some(Ok(Admitted::default()))
     } else {
         door.await
     };
-    let closes = match admitted {
-        Some(Ok(closes)) => closes,
+    let Admitted {
+        closes,
+        the_persons,
+    } = match admitted {
+        Some(Ok(admitted)) => admitted,
         Some(Err(code)) => {
             pace.begin(Phase::Answer);
             return response(server::refuse(code), true);
@@ -3749,8 +3795,13 @@ where
     }
     // An answer to an item of the inbox is the person's, and so is a page, and never that of the
     // processes of a session, which the system is asked of outside the lock of the hub
-    // (`inbox/sender.rs`).
-    if let Some(refused) = not_the_persons(hub, &owned, &body, accepted).await {
+    // (`inbox/sender.rs`). So is a conversation, whose route the door told.
+    let refused = if the_persons {
+        asked_whose(hub, &owned, &body, accepted).await
+    } else {
+        not_the_persons(hub, &owned, &body, accepted).await
+    };
+    if let Some(refused) = refused {
         return response(refused, closes);
     }
     // A hook that ends a turn or a session, or takes one up again, comes after the hooks of the
@@ -3801,6 +3852,22 @@ where
             Served::List(listing) => match listed(hub, listing).await {
                 Some(answer) => response(answer, closes),
                 None => response(server::refuse(ErrorCode::Internal), true),
+            },
+            // The work of a served resource runs with no lock held, and a stream that it gives takes
+            // a place of its own, or is busy (`live.rs`, Beside the lock).
+            Served::Aside(aside, room) => match room.run(aside).await {
+                Ran::Gave(Beside::Whole(answer)) => response(answer, closes),
+                Ran::Gave(Beside::Stream(frames)) => match room.view(frames) {
+                    Some(relay) => return live::response(relay),
+                    None => response(server::refuse(ErrorCode::Busy), closes),
+                },
+                Ran::Busy => {
+                    let says =
+                        "The daemon takes no more work of this kind now. Ask again in a moment.";
+                    let problem = Problem::new(ErrorCode::Busy, says);
+                    response(server::problem(&problem, &[]), closes)
+                }
+                Ran::Panicked => response(server::refuse(ErrorCode::Internal), true),
             },
             Served::Stream(stream) => {
                 // A stream takes a place of its own, or is busy, and then a reader of its own
@@ -4701,6 +4768,8 @@ mod tests {
     use crate::daemon::sources::Hand;
     use crate::daemon::stamp::{SEED_BYTES, Stamp};
     use crate::daemon::telemetry::{NotReceived, Received, Receiver, Signal};
+
+    mod aside;
 
     /// The wait of each step of a request of a test, a socket timeout: far past what a step takes.
     const WAIT: Duration = Duration::from_secs(30);

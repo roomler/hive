@@ -354,6 +354,7 @@ mod tests {
             HubServed::Asset(asset) => panic!("a file was served: {}", asset.path),
             HubServed::Stream(_) => panic!("a stream was served"),
             HubServed::List(_) => panic!("a list of the events was served"),
+            HubServed::Aside(..) => panic!("work beside the lock of the hub was served"),
             HubServed::Stop(_) => panic!("the stop was served"),
             HubServed::Waits(_) => panic!("a job was handed to the writer of the store"),
             HubServed::Telemetry(_) => panic!("a body of telemetry was served"),
