@@ -61,7 +61,7 @@ Hive therefore treats it in a specific way:
 
 ### The conversation, read live
 
-The person reads what was said in a session of this node in the web UI and in the terminal, while the session runs and for as long as the harness keeps the file after it ended. An in-session worker has a transcript of its own, which is read by the worker.
+The person reads what was said in a session of this node in the web UI, in the terminal UI and with `hive transcript`, while the session runs and for as long as the harness keeps the file after it ended. An in-session worker has a transcript of its own, which is read by the worker. That of a worker whose host has gone on to another session since is not found: the web UI and the terminal UI say so, and `hive transcript` ends with the refusal of the daemon, as for a worker that nobody knows.
 
 - **Nothing is kept.** The daemon reads the harness's own file while somebody looks. The text enters no event, no row of the store, no log file and no trace.
 - **Which file.** The file is the one that the importer bound to the session, judged by the rules below before each read and after it. No path that a request or a hook names is opened. What another account could write is not shown, and where only the end of a file is trusted, the page before it says that the lines before are held back.

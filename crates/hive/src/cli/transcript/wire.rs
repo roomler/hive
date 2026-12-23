@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use hive_api::contract::cursor::TranscriptCursor;
-use hive_api::contract::live::EventPage;
+use hive_api::contract::live::{EventPage, RETRY_MS};
 use hive_api::contract::query::TranscriptQuery;
 use hive_api::contract::transcripts::TranscriptResetReason;
 use hive_api::contract::views::{One, SessionState, SessionView};
@@ -26,7 +26,7 @@ use super::super::code::Code;
 use super::super::look::{Fault, Look};
 use super::super::tui::stream::Stream;
 use super::follow::{BACK, Follower, Given, Shows, follow, looked};
-use super::{Wanted, read};
+use super::{BUSY_MOST, Wanted, read};
 
 /// What the view says of a worker that its host's session of now does not know. The API names no session
 /// of a worker, so the view asks for the one that its host has now.
@@ -137,7 +137,7 @@ impl Wire {
             follow(&home, &wanted, Follower::owing(), &mut follows, &pause)
         });
         let home = self.home.clone();
-        std::thread::spawn(move || answers(&home, whose, &asked, &to));
+        std::thread::spawn(move || answers(&home, whose, &asked, &to, pause));
         self.open = Some(Open { held, asks });
     }
 }
@@ -221,7 +221,7 @@ impl Shows for To {
 }
 
 /// Answers what the view asks beside the following, one after the other, until it is closed.
-fn answers(home: &Path, whose: Whose, asked: &Receiver<Talk>, to: &To) {
+fn answers(home: &Path, whose: Whose, asked: &Receiver<Talk>, to: &To, pause: fn(Duration)) {
     let mut running = Running::default();
     while let Ok(mut talk) = asked.recv() {
         // Many events ask for the state many times: one answer does for those that wait.
@@ -235,7 +235,18 @@ fn answers(home: &Path, whose: Whose, asked: &Receiver<Talk>, to: &To) {
             Talk::Older(place) => {
                 let limit = u32::try_from(PIECE).unwrap_or(TranscriptQuery::MOST);
                 let wanted = Wanted { whose, limit };
-                let read = looked(home, |look| read(look, &wanted, Some(place.clone())));
+                let mut left = BUSY_MOST;
+                let mut again = |_: &Fault| {
+                    let more = left > 0 && !to.held.is_closed();
+                    if more {
+                        left -= 1;
+                        pause(Duration::from_millis(RETRY_MS));
+                    }
+                    more
+                };
+                let read = looked(home, |look| {
+                    read(look, &wanted, Some(place.clone()), &mut again)
+                });
                 Some(Came::Older {
                     before: place,
                     read: read.map_err(|fault| fault.sentence()),
@@ -451,6 +462,29 @@ mod tests {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(why) => panic!("a thread of the closed view goes on: {why}"),
             }
+        }
+    }
+
+    #[test]
+    fn a_view_waits_a_busy_daemon_out_and_does_not_say_that_it_went() {
+        let (home, mock, whose) = with("tui-talks-busy", 112);
+        let mut cockpit = Cockpit::over(home.folder());
+        mock.busy(3);
+        cockpit.wire.does(Talk::Open(Number(1), whose));
+        assert!(matches!(cockpit.next(Number(1)), Came::Gone(says) if says.contains("503 busy")));
+        let Came::End(end) = cockpit.next(Number(1)) else {
+            panic!("it is said once, and then the end comes");
+        };
+        assert!(matches!(cockpit.next(Number(1)), Came::Back));
+        let place = end.older.expect("lines stand before them");
+        for (busy, reads) in [(BUSY_MOST, true), (BUSY_MOST + 1, false)] {
+            mock.busy(busy);
+            cockpit.wire.does(Talk::Older(place.clone()));
+            let Came::Older { read, .. } = cockpit.next(Number(1)) else {
+                panic!("the lines before come, or why they do not");
+            };
+            assert_eq!(read.is_ok(), reads, "after {busy} refusals");
+            assert!(read.err().is_none_or(|says| says.contains("503 busy")));
         }
     }
 
