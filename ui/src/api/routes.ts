@@ -2,7 +2,8 @@
 // check to what the document says of that id. A route that the document gains needs no line here
 // until a tab of the page asks it. `agents.uses`, `events.list` and `findings.list` stand here for the
 // graph of B18 before it asks them, and `sessions.get`, `inbox.get` and the four commands for the actions
-// of the Cockpit, B38, before it sends them. The two of `transcripts` are for the view of a conversation.
+// of the Cockpit, B38, before it sends them, as do the two of `inbox.rules`. The two of `transcripts`
+// are for the view of a conversation.
 
 import type { Accepted, Operations } from "./generated.ts";
 
@@ -29,6 +30,7 @@ export const ROUTES = {
   "sessions.get": { method: "GET", path: "/v1/sessions/{session}" },
   "inbox.list": { method: "GET", path: "/v1/inbox" },
   "inbox.get": { method: "GET", path: "/v1/inbox/{item}" },
+  "inbox.rules.declared": { method: "GET", path: "/v1/inbox/rules/declared" },
   "accounts.list": { method: "GET", path: "/v1/accounts" },
   "cost.get": { method: "GET", path: "/v1/cost" },
   "events.live": { method: "GET", path: "/v1/events/live" },
@@ -39,6 +41,7 @@ export const ROUTES = {
   "sessions.interrupt": { method: "POST", path: "/v1/sessions/{session}/interrupt" },
   "inbox.answer": { method: "POST", path: "/v1/inbox/{item}/answer" },
   "inbox.defer": { method: "POST", path: "/v1/inbox/{item}/defer" },
+  "inbox.rules.confirm": { method: "POST", path: "/v1/inbox/rules/confirm" },
 } as const satisfies { [K in OperationId]?: Route<K> };
 
 /** The id of a route that the page asks. */
