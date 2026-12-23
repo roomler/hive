@@ -1174,6 +1174,7 @@ mod tests {
                     store,
                     fails: Arc::default(),
                     appends_fail: Arc::clone(&appends_fail),
+                    rows: hive_store::log::fold::MemoryFolds::default(),
                 },
                 ingest: Ingest::new(Home {
                     node,

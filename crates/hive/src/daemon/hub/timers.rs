@@ -93,7 +93,7 @@ fn the_hub_does_not_look_while_its_projections_do_not_follow_the_log() {
         "no look over an empty book"
     );
     // The fold passes again, and the timer fires once.
-    hub.catch_up();
+    hub.catch_up_under_the_lock();
     assert!(hub.unfolded.is_none());
     tick(&mut hub, as_given);
     tick(&mut hub, as_given);

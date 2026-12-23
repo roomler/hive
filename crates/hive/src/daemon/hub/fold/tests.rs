@@ -1375,7 +1375,7 @@ fn a_late_event_brings_a_group_back_with_its_parts() {
     store
         .append(vec![late])
         .expect("the store takes the late event");
-    hub.catch_up();
+    hub.catch_up_under_the_lock();
     let back = sessions_of(tree_of(&hub.projections()));
     assert!(
         sessions.iter().all(|session| back.contains(session)),
@@ -3412,7 +3412,7 @@ fn what_the_world_says_after_a_fold_is_read_as_memory_reads_it() {
     store
         .append(later)
         .expect("the store takes the later start");
-    hub.catch_up();
+    hub.catch_up_under_the_lock();
     same(
         &answered(&mut hub, &targets),
         &want,
@@ -4175,7 +4175,7 @@ fn a_bring_back_ends_once_after_its_parts_in_each_place() {
     (hub.projections())
         .add_parted(Ends(Arc::clone(&notes)))
         .expect("the stand-in is added once");
-    hub.catch_up();
+    hub.catch_up_under_the_lock();
     let sessions = sessions_of(tree_of(&hub.projections()));
     assert!(sessions.len() > 1, "{name}: the run has parts");
     let heard = || core::mem::take(&mut *notes.lock().expect("the notes"));
@@ -4195,7 +4195,7 @@ fn a_bring_back_ends_once_after_its_parts_in_each_place() {
         .append(vec![late])
         .expect("the store takes the late event");
     let _ = heard();
-    hub.catch_up();
+    hub.catch_up_under_the_lock();
     ends_after(&heard(), &sessions, "the catch up");
     folds(&mut hub);
     let _ = heard();
