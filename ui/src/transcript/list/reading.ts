@@ -1,7 +1,7 @@
 // Where the person reads in a conversation, and which of its rows are drawn for it.
 //
-// The page itself scrolls, so its own keys and the wheel move through the conversation, and nothing here
-// takes a key. Only the rows within a window's height of the window are drawn, and the room of the others
+// The page itself scrolls, so its own keys and the wheel move through the conversation, but for the two that go
+// to its start and its end (`./keys.ts`). Only the rows within a window's height of the window are drawn, and the room of the others
 // is kept by their heights (`./heights.ts`).
 //
 // - **At the end it follows.** While the end of the page is in sight, a line that comes moves the page on to

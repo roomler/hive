@@ -10,6 +10,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowR
 
 import type { Conversation } from "../read/follow.ts";
 import Item from "./Item.vue";
+import { goesTo, TAKES } from "./keys.ts";
 import { type Port, Reading } from "./reading.ts";
 
 /** `over`: how much of the window, from its top, the line that stays in sight covers. */
@@ -201,6 +202,15 @@ function toEnd(): void {
 }
 defineExpose({ toEnd });
 
+/** Goes to the start of the page or to its end, where the key says so. */
+function pressed(event: KeyboardEvent): void {
+  const place = goesTo(event, event.target instanceof Element && event.target.closest(TAKES) !== null);
+  if (place === null || list.value === null) return;
+  event.preventDefault();
+  if (place === "end") toEnd();
+  else port.to(0);
+}
+
 takes();
 drawn.value = Array.from({ length: Math.min(FIRST, held.end - held.first) }, (_, n) => Math.max(held.first, held.end - FIRST) + n);
 
@@ -214,12 +224,14 @@ onMounted(() => {
   observer.observe(document.body);
   window.addEventListener("scroll", scrolled, { passive: true });
   window.addEventListener("resize", resized);
+  window.addEventListener("keydown", pressed);
   void settle();
 });
 onBeforeUnmount(() => {
   window.history.scrollRestoration = restoration;
   window.removeEventListener("scroll", scrolled);
   window.removeEventListener("resize", resized);
+  window.removeEventListener("keydown", pressed);
   observer?.disconnect();
 });
 </script>

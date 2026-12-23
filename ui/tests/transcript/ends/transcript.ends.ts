@@ -201,6 +201,39 @@ test("a person who scrolled up is not pulled down, is told of what came, and goe
   });
 });
 
+test("the key End goes to the end as the button does and the key Home to the top, over rows of many heights that were never drawn", async () => {
+  await within(400, async (running, tab) => {
+    await open(running, tab);
+    await atEnd(tab, await lastOf(running));
+    await tab.wait(".conversation .about .of");
+    /** The key brings the end into sight, the count below is gone, and the page follows from there. */
+    const end = async (key: string): Promise<void> => {
+      await tab.press(key);
+      await atEnd(tab, await lastOf(running));
+      await covered(tab);
+      assert.deepEqual(await tab.texts(".conversation .below [role=status]"), [""], key);
+      await tell(running, "append 1");
+      await atEnd(tab, await lastOf(running));
+    };
+    await scrollBy(tab, -900);
+    await scrollBy(tab, -900);
+    await tell(running, "append 30");
+    await tab.waitFor(() => /^\d+ new items? below\.$/.test(document.querySelector(".conversation .below [role=status]")!.textContent!), null);
+    await end("End");
+    // Up over all that is held, most of which no window has shown, and down again.
+    for (let step = 0; step < 4; step += 1) {
+      await tab.press("Home");
+      await tab.waitFor(() => scrollY === 0, null);
+      await covered(tab);
+      assert.equal(await tab.run("scrollY"), 0, "the top stays in sight");
+      // The lines before come above the row in sight, so the page is off its top once they are there.
+      await asksOlder(tab);
+      await tab.waitFor(() => scrollY > 0 && document.querySelector(".conversation .start button")?.getAttribute("aria-disabled") !== "true", null);
+      if (step % 2 === 1) await end("End");
+    }
+  });
+});
+
 test("older lines come above without moving what is read, up to the first line", async () => {
   await within(180, async (running, tab) => {
     await open(running, tab);
