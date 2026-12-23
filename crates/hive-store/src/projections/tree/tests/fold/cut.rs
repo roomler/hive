@@ -23,7 +23,6 @@ use std::collections::btree_map::Entry;
 
 use super::*;
 use crate::contract::{Reader, StoreError};
-use crate::log::fold::{RECORDS, record_key};
 use crate::log::follow::{Differs, Unequal};
 
 /// The plays of the fold tests, by name, and three of this test, each beside a play that goes on.
@@ -72,12 +71,12 @@ fn a_chain_that_ends_beside_daily(log: &mut Log, day: u8, before: Option<u8>, se
     daily(log, day, before, second + 7200);
 }
 
-/// The worker of [`a_hosted_worker`], hosted in the second of three sessions of its lead, which
+/// The worker of [`a_worker_of`], started in the second of three sessions of its lead, which
 /// finishes with its run on the third day, beside a conversation resumed by hand on the fourth and
 /// the fifth day: the worker folds a day after its end, while its lead stands, and the lead's
 /// group folds at the next event, so a fold comes between the two.
 fn a_worker_between_beside_a_chain(log: &mut Log, day: u8, before: Option<u8>, second: u64) {
-    a_hosted_worker(log, day, second, 3, 1, Some(2));
+    a_worker_of(log, day, second, Hosting::OwnSession, 3, Some(2));
     if (3..5).contains(&day) {
         chain(log, day, before.filter(|before| *before >= 3), second + 7);
     }
@@ -85,8 +84,7 @@ fn a_worker_between_beside_a_chain(log: &mut Log, day: u8, before: Option<u8>, s
 
 /// [`a_worker_between_of_a_lead_that_ended`] beside the conversation of
 /// [`a_worker_between_beside_a_chain`]: the worker and its lead's group fold in two folds, and the
-/// end of the worker's run on the eighth day brings back the worker, then its lead's group, then
-/// the session that hosts it.
+/// end of the worker's run on the eighth day brings back the worker, and then its lead's group.
 fn a_worker_back_beside_a_chain(log: &mut Log, day: u8, before: Option<u8>, second: u64) {
     a_worker_between_of_a_lead_that_ended(log, day, before, second);
     if (3..5).contains(&day) {
@@ -462,22 +460,6 @@ fn an_agent_whose_parts_are_all_back_keeps_nothing_of_them() {
     }
 }
 
-/// A worker in a run of its own folds while its lead stands, and comes back by its run. The
-/// session of the lead that hosts it stands in memory, where [`Tree::host`] reads it, so the tree
-/// keeps no host for it, as a start that never folded it holds none.
-#[test]
-fn a_worker_that_comes_back_keeps_no_host_that_memory_holds() {
-    let case = case("a_worker_back_by_its_run every 1 days");
-    for batch in CUTS {
-        assert_eq!(
-            cut(&case.texts, batch, Parts::Whole),
-            None,
-            "{} in batches of {batch}: {FOLD}",
-            case.name
-        );
-    }
-}
-
 /// A conversation resumed by hand every third day, whose run the ingest closes an hour after each
 /// end: its group folds with its part, and the next start brings the rest back before the daemon
 /// brings the part. The floor that the record of the rest holds waits for the end of the
@@ -520,60 +502,21 @@ fn a_late_close_of_the_run_of_a_part_brings_back_the_group_that_it_is_of() {
     assert_eq!(at_every_cut(name, Parts::Whole), [], "{name}: {FOLD}");
 }
 
-/// A worker in a run of its own, hosted in a session of its lead between the lead's first and its
-/// latest, ends a day before its lead. Kept up, the worker folds before the lead has ended, and the
-/// session that hosted it folds as a part with the lead's group a fold later. Rebuilt, the worker
-/// and the lead's group fold in one fold, the worker first, and the session folds as a part beside
-/// them (`Tree::parts`), so the groups folded are the same, and memory holds the same.
+/// A worker in a run of its own ends a day before its lead. Kept up, the worker folds before the
+/// lead has ended, and the session in which the lead started it folds as a part with the lead's
+/// group a fold later. Rebuilt, the worker, that session and the lead's group fold in one fold, so
+/// the groups folded are the same, and memory holds the same.
 #[test]
-fn a_session_that_hosts_a_worker_folds_as_a_part_whether_or_not_a_fold_came_between_their_ends() {
+fn a_worker_folds_before_its_lead_or_with_it_and_memory_holds_the_same() {
     let name = "a_worker_between_beside_a_chain every 1 days";
     assert_eq!(at_every_cut(name, Parts::Whole), [], "{name}: {FOLD}");
 }
 
-/// A worker that folds in one fold with the session of its lead that hosts it folds first, so its
-/// record names that session as its host, as where the worker folded in an earlier fold: a later
-/// event that brings the worker back alone brings that session back with it.
-#[test]
-fn a_worker_that_folds_with_the_session_that_hosts_it_names_that_session_in_its_record() {
-    let case = case("a_worker_between_beside_a_chain every 1 days");
-    let mut log = store();
-    let reader = log.reader();
-    let mut rows = MemoryFolds::default();
-    let mut followed = followers(true);
-    log.append(case.texts.clone())
-        .expect("the store in memory appends");
-    let now = (case.texts.iter().filter_map(|text| event_of(text)))
-        .map(|event| event.at)
-        .fold(Timestamp::MIN, Timestamp::max);
-    followed
-        .catch_up_folded(&reader, &rows)
-        .expect("the store in memory reads");
-    tick(&mut followed, now, &reader, &mut rows, Parts::Whole);
-    let (worker, host) = (run_id(50), session_id(101));
-    let folded: Vec<RunId> = (rows.folded().expect("the rows in memory read").iter())
-        .map(|at| at.group)
-        .collect();
-    assert!(
-        folded.contains(&worker) && folded.contains(&RunId::derived(host)),
-        "the worker and the session that hosts it fold in one fold: {folded:?}: {FOLD}"
-    );
-    let record = (rows.row(&mark(), RECORDS, &record_key("tree", worker)))
-        .expect("the rows in memory read")
-        .and_then(|row| row.data);
-    assert_eq!(
-        record,
-        Some(format!("host {} {host}", agent_id(50))),
-        "{FOLD}"
-    );
-}
-
 /// A worker and its lead's group fold in two folds, and the end of the worker's run on the eighth
-/// day brings back the worker, whose record names the session that hosts it, then the lead's
-/// group, then that session. Once the session is back, the tree keeps no host for the worker
-/// (`Parted::back_ended`), as a start that never folded them keeps none.
+/// day brings back the worker, and then the lead's group: memory holds what a start that never
+/// folded them holds.
 #[test]
-fn a_host_that_comes_back_after_its_worker_is_kept_no_more() {
+fn a_worker_that_comes_back_after_its_leads_group_folded_leaves_nothing_behind() {
     let name = "a_worker_back_beside_a_chain every 1 days";
     assert_eq!(at_every_cut(name, Parts::Whole), [], "{name}: {FOLD}");
 }
