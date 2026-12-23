@@ -475,6 +475,9 @@ pub(in crate::event) const NAMED: &[(&str, &str, What)] = &[
     ),
     ("secret.exposed", "/secret(pattern)/pattern", PATTERN),
     ("secret.exposed", "/tool", CALL_TOOL),
+    ("secret.passed", "/secret(handle)/handle", SECRET),
+    ("secret.passed", "/secret(pattern)/pattern", PATTERN),
+    ("secret.allowed", "/pattern", PATTERN),
     ("rule.decided", "/call/harness_id", CALL),
     ("rule.decided", "/call/tool", CALL_TOOL),
     ("rule.decided", "/point", POINT),
@@ -503,12 +506,18 @@ pub(in crate::event) const NAMED: &[(&str, &str, What)] = &[
     (
         "needs_you.raised",
         "/kind(secret)/secret(handle)/handle",
-        Join(&[("secret.exposed", "/secret(handle)/handle")]),
+        Join(&[
+            ("secret.exposed", "/secret(handle)/handle"),
+            ("secret.passed", "/secret(handle)/handle"),
+        ]),
     ),
     (
         "needs_you.raised",
         "/kind(secret)/secret(pattern)/pattern",
-        Join(&[("secret.exposed", "/secret(pattern)/pattern")]),
+        Join(&[
+            ("secret.exposed", "/secret(pattern)/pattern"),
+            ("secret.passed", "/secret(pattern)/pattern"),
+        ]),
     ),
     ("needs_you.raised", "/options/#/text", Label),
     ("needs_you.raised", "/options/#/then", Label),

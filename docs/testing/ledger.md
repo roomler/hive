@@ -54,9 +54,11 @@ Row `kind`. The current version of each kind of the ledger of kinds, by its gold
 | `run.ended` | run, version 1 | [crates/hive-core/golden/run.ended/v1.jsonl](../../crates/hive-core/golden/run.ended/v1.jsonl) | tested |
 | `run.started` | run, version 1 | [crates/hive-core/golden/run.started/v1.jsonl](../../crates/hive-core/golden/run.started/v1.jsonl) | tested |
 | `schedule.fired` | schedule, version 1 | [crates/hive-core/golden/schedule.fired/v1.jsonl](../../crates/hive-core/golden/schedule.fired/v1.jsonl) | tested |
+| `secret.allowed` | secret, version 1 | [crates/hive-core/golden/secret.allowed/v1.jsonl](../../crates/hive-core/golden/secret.allowed/v1.jsonl) | tested |
 | `secret.caught` | secret, version 1 | [crates/hive-core/golden/secret.caught/v1.jsonl](../../crates/hive-core/golden/secret.caught/v1.jsonl) | tested |
 | `secret.denied` | secret, version 2 | [crates/hive-core/golden/secret.denied/v2.jsonl](../../crates/hive-core/golden/secret.denied/v2.jsonl) | tested |
 | `secret.exposed` | secret, version 1 | [crates/hive-core/golden/secret.exposed/v1.jsonl](../../crates/hive-core/golden/secret.exposed/v1.jsonl) | tested |
+| `secret.passed` | secret, version 1 | [crates/hive-core/golden/secret.passed/v1.jsonl](../../crates/hive-core/golden/secret.passed/v1.jsonl) | tested |
 | `secret.removed` | secret, version 1 | [crates/hive-core/golden/secret.removed/v1.jsonl](../../crates/hive-core/golden/secret.removed/v1.jsonl) | tested |
 | `secret.rotated` | secret, version 1 | [crates/hive-core/golden/secret.rotated/v1.jsonl](../../crates/hive-core/golden/secret.rotated/v1.jsonl) | tested |
 | `secret.scoped` | secret, version 1 | [crates/hive-core/golden/secret.scoped/v1.jsonl](../../crates/hive-core/golden/secret.scoped/v1.jsonl) | tested |

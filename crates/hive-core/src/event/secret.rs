@@ -1,5 +1,6 @@
-//! The secret family: a secret was used, a secret's value was caught at a door, a secret's value
-//! was exposed (`docs/concepts/vault.md`, `docs/concepts/sanitizer.md`).
+//! The secret family: a secret was used, a secret's value was caught at a door, exposed, or passed a
+//! door that did not check it, and the person allowed what a pattern finds
+//! (`docs/concepts/vault.md`, `docs/concepts/sanitizer.md`).
 //!
 //! An event names a secret by its handle, or by the name of the pattern that found a value no
 //! handle covers, and never holds the value. A handle is no free text, so a value that does not
@@ -11,10 +12,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use super::kind::{read_kind, sealed};
-use super::{Depth, EventError, EventFields, Keying, Kind, Version, Who};
+use super::{Depth, EventError, EventFields, EventId, Keying, Kind, Version, Who};
 use crate::actor::Actor;
-use crate::handle::{Backend, Handle, Scope, SecretRef};
-use crate::id::ExternalId;
+use crate::handle::{Backend, Handle, PatternName, Scope, SecretRef};
+use crate::id::{ExternalId, ProjectId};
 use crate::needs::NeedsYouId;
 
 /// `secret.used`: the vault delivered a secret for a use (`docs/concepts/vault.md`, scope).
@@ -340,6 +341,92 @@ impl Kind for Exposed {
     const DEPTH: (Depth, Depth) = (Depth::Installation, Depth::Turn);
     const WHO: Who = Who::Absent;
     const KEYING: Keying = Keying::Unkeyed;
+}
+
+/// `secret.passed`: a text passed a door that did not check it for the values of the vault, or a
+/// value was found afterwards in what had passed (`docs/concepts/sanitizer.md`, the rules).
+///
+/// An event without a secret says that nothing was looked for: from it on, texts passed that door
+/// unchecked, at the depth of the envelope. An event with a secret says what a later look found, and
+/// names the event of the log that holds the value where one does. The value that it found has to be
+/// rotated, as an exposed one. The sanitizer is code and names no actor. Serialised as `{"door":{"kind":"stored"},"secret":null,"event":null}` or
+/// `{"door":{"kind":"stored"},"secret":{"kind":"handle","handle":"vault:client/reports-db"},
+/// "event":"01890a5d-ac96-774b-bcce-b302099a8057"}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Unchecked {
+    /// The door.
+    pub door: OpenDoor,
+    /// What was found in what passed, by its handle or by the pattern that found it, or `None` where
+    /// nothing was looked for yet.
+    pub secret: Option<SecretRef>,
+    /// The event of the log that holds what was found, where one does.
+    pub event: Option<EventId>,
+}
+
+impl Kind for Unchecked {
+    const NAME: &'static str = "secret.passed";
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = (Depth::Installation, Depth::Turn);
+    const WHO: Who = Who::Absent;
+    const KEYING: Keying = Keying::Unkeyed;
+
+    /// An event of the log is named only with what was found in it.
+    fn check(&self, _: &EventFields) -> Result<(), EventError> {
+        if self.secret.is_none() && self.event.is_some() {
+            return Err(EventError::Match);
+        }
+        Ok(())
+    }
+}
+
+/// The two doors of the sanitizer that let a text pass unchecked. Every other of the six ([`Door`])
+/// holds, refuses or withholds what it cannot check. Serialised as [`Door`] is:
+/// `{"kind":"typed_prompt"}` or `{"kind":"stored"}`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OpenDoor {
+    /// A prompt the person types into a harness, where its hook could not ask.
+    TypedPrompt {},
+    /// What Hive stores, whose events stay though the matcher cannot be asked.
+    Stored {},
+}
+
+/// `secret.allowed`: the person said that what a pattern finds in one place is no secret
+/// (`docs/concepts/sanitizer.md`, the rules).
+///
+/// It is for a hash or the data of a test, which a pattern takes for a secret. A handle is never
+/// allowed, so the event names a pattern alone, with the project whose files add it, as
+/// [`SecretRef`] does. The allowance itself is a line in a file, of the installation or of a project,
+/// and the file is what counts. The event says who decided it and when, and holds neither the text
+/// nor a hash of it. The actor is a person. Serialised as
+/// `{"pattern":"aws-access-key","project":null,"within":null}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Allowed {
+    /// The pattern.
+    pub pattern: PatternName,
+    /// The project whose files add the pattern, or `None` for a pattern of the installation's own.
+    /// It scopes the pattern's name.
+    pub project: Option<ProjectId>,
+    /// The project whose file holds the allowance, or `None` for that of the installation.
+    pub within: Option<ProjectId>,
+}
+
+impl Kind for Allowed {
+    const NAME: &'static str = "secret.allowed";
+    const VERSION: Version = Version::FIRST;
+    const DEPTH: (Depth, Depth) = (Depth::Installation, Depth::Installation);
+    const WHO: Who = Who::Needed;
+    const KEYING: Keying = Keying::Unkeyed;
+
+    /// The actor is a person.
+    fn check(&self, event: &EventFields) -> Result<(), EventError> {
+        match event.actor {
+            Some(Actor::Person { .. }) => Ok(()),
+            _ => Err(EventError::Actor),
+        }
+    }
 }
 
 /// The six doors of the sanitizer (`docs/concepts/sanitizer.md`).
@@ -820,6 +907,53 @@ mod tests {
             caught(HANDLE, "tool_call", "replaced").unwrap_err(),
             EventError::Door
         );
+    }
+
+    #[test]
+    fn what_passed_unchecked_names_a_door_that_lets_it_pass() {
+        let passed = |door: &str, secret: &str, event: &str| {
+            let door = door_text(door);
+            let data = format!(r#"{{"door":{door},"secret":{secret},"event":{event}}}"#);
+            text(EVENT, "secret.passed", &data, "null", Depth::Turn)
+        };
+        let event = format!(r#""{OTHER}""#);
+        for door in ["typed_prompt", "stored"] {
+            round_trip(&passed(door, "null", "null"));
+            round_trip(&passed(door, HANDLE, "null"));
+            round_trip(&passed(door, PATTERN, &event));
+        }
+        for door in [
+            "composed",
+            "tool_call",
+            "connector_result",
+            "harness_result",
+        ] {
+            assert!(read(&passed(door, HANDLE, "null")).is_err(), "{door}");
+        }
+        let nothing_found = read(&passed("stored", "null", &event));
+        assert_eq!(nothing_found.unwrap_err(), EventError::Match);
+    }
+
+    #[test]
+    fn a_person_alone_allows_what_a_pattern_finds() {
+        let allowed = |data: &str, actor: &str| {
+            text(EVENT, "secret.allowed", data, actor, Depth::Installation)
+        };
+        let data = r#"{"pattern":"aws-access-key","project":null,"within":null}"#;
+        round_trip(&allowed(data, PERSON));
+        let named = data.replace("null", &format!(r#""{OTHER}""#));
+        round_trip(&allowed(&named, PERSON));
+        let agent = format!(r#"{{"kind":"agent","agent":"{AGENT}"}}"#);
+        assert_eq!(read(&allowed(data, &agent)).unwrap_err(), EventError::Actor);
+        assert_eq!(
+            read(&allowed(data, "null")).unwrap_err(),
+            EventError::NoActor
+        );
+        // A handle is never allowed, and nor is a text.
+        let handle = data.replace("aws-access-key", "vault:client/reports-db");
+        assert!(read(&allowed(&handle, PERSON)).is_err());
+        let told = data.replace("}", r#","text":"an invented one"}"#);
+        assert!(read(&allowed(&told, PERSON)).is_err());
     }
 
     #[test]

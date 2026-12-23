@@ -2643,6 +2643,61 @@
         "version",
         "data"
       ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "type": "null"
+        },
+        "data": {
+          "$ref": "#/$defs/secret.passed"
+        },
+        "kind": {
+          "const": "secret.passed"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data"
+      ]
+    },
+    {
+      "properties": {
+        "actor": {
+          "$ref": "#/$defs/Actor"
+        },
+        "agent": {
+          "type": "null"
+        },
+        "data": {
+          "$ref": "#/$defs/secret.allowed"
+        },
+        "kind": {
+          "const": "secret.allowed"
+        },
+        "run": {
+          "type": "null"
+        },
+        "session": {
+          "type": "null"
+        },
+        "turn": {
+          "type": "null"
+        },
+        "version": {
+          "const": 1
+        }
+      },
+      "required": [
+        "kind",
+        "version",
+        "data",
+        "actor"
+      ]
     }
   ],
   "required": [
@@ -6665,6 +6720,39 @@
         "value"
       ]
     },
+    "OpenDoor": {
+      "description": "The two doors of the sanitizer that let a text pass unchecked. Every other of the six ([`Door`])\nholds, refuses or withholds what it cannot check. Serialised as [`Door`] is:\n`{\"kind\":\"typed_prompt\"}` or `{\"kind\":\"stored\"}`.",
+      "oneOf": [
+        {
+          "description": "A prompt the person types into a harness, where its hook could not ask.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "typed_prompt"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "description": "What Hive stores, whose events stay though the matcher cannot be asked.",
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "stored"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        }
+      ]
+    },
     "Origin": {
       "description": "Where a line of a brief or an input came from. Serialised as `\"request\"`, `\"file\"`,\n`\"knowledge_base\"`, `\"answer\"` or `\"assumption\"`.",
       "oneOf": [
@@ -10481,6 +10569,42 @@
         "unmet"
       ]
     },
+    "secret.allowed": {
+      "description": "`secret.allowed`: the person said that what a pattern finds in one place is no secret\n(`docs/concepts/sanitizer.md`, the rules).\n\nIt is for a hash or the data of a test, which a pattern takes for a secret. A handle is never\nallowed, so the event names a pattern alone, with the project whose files add it, as\n[`SecretRef`] does. The allowance itself is a line in a file, of the installation or of a project,\nand the file is what counts. The event says who decided it and when, and holds neither the text\nnor a hash of it. The actor is a person. Serialised as\n`{\"pattern\":\"aws-access-key\",\"project\":null,\"within\":null}`.",
+      "type": "object",
+      "properties": {
+        "pattern": {
+          "description": "The pattern.",
+          "$ref": "#/$defs/PatternName"
+        },
+        "project": {
+          "description": "The project whose files add the pattern, or `None` for a pattern of the installation's own.\nIt scopes the pattern's name.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "within": {
+          "description": "The project whose file holds the allowance, or `None` for that of the installation.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "pattern"
+      ]
+    },
     "secret.caught": {
       "description": "`secret.caught`: the sanitizer found a secret's value at a door, and acted.\n\nIt is for a value that a handle or a pattern found. A call that a rule on paths or commands\nrefused is an event of the kind `rule.decided`, which names the call by\nthe harness's id and the tool. What the sanitizer may do differs from door to door\n(`docs/concepts/sanitizer.md`, the doors): a typed prompt is held, a tool call is refused, and\nthe other doors rewrite the text. A rewrite replaces a known value by its handle and masks a\nvalue that a pattern found. A door of a call names the call, so that a refused call joins its\n`tool.finished`, whose outcome `refused` is the fact while this event says why. The sanitizer\nis code and names no actor. The agent and the run are the envelope's. Serialised as\n`{\"secret\":{\"kind\":\"pattern\",\"pattern\":\"aws-access-key\",\"project\":null},\n\"door\":{\"kind\":\"tool_call\",\"harness_id\":\"toolu_01\",\"tool\":\"Bash\"},\"action\":\"refused\"}`.",
       "type": "object",
@@ -10571,6 +10695,42 @@
       "required": [
         "secret",
         "tool"
+      ]
+    },
+    "secret.passed": {
+      "description": "`secret.passed`: a text passed a door that did not check it for the values of the vault, or a\nvalue was found afterwards in what had passed (`docs/concepts/sanitizer.md`, the rules).\n\nAn event without a secret says that nothing was looked for: from it on, texts passed that door\nunchecked, at the depth of the envelope. An event with a secret says what a later look found, and\nnames the event of the log that holds the value where one does. The value that it found has to be\nrotated, as an exposed one. The sanitizer is code and names no actor. Serialised as `{\"door\":{\"kind\":\"stored\"},\"secret\":null,\"event\":null}` or\n`{\"door\":{\"kind\":\"stored\"},\"secret\":{\"kind\":\"handle\",\"handle\":\"vault:client/reports-db\"},\n\"event\":\"01890a5d-ac96-774b-bcce-b302099a8057\"}`.",
+      "type": "object",
+      "properties": {
+        "door": {
+          "description": "The door.",
+          "$ref": "#/$defs/OpenDoor"
+        },
+        "event": {
+          "description": "The event of the log that holds what was found, where one does.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EventId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "secret": {
+          "description": "What was found in what passed, by its handle or by the pattern that found it, or `None` where\nnothing was looked for yet.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SecretRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "door"
       ]
     },
     "secret.removed": {

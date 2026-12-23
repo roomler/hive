@@ -1147,10 +1147,25 @@ const LISTS: &[List] = &[
     List {
         page: "docs/concepts/event.md",
         place: "the row of secret, column Carries",
-        form: Form::Text("the `secret` (in caught and exposed): a handle or the name of a pattern"),
+        form: Form::Text(
+            "the `secret` (in caught, exposed and passed): a handle or the name of a pattern",
+        ),
         words: &[("a handle", "handle"), ("the name of a pattern", "pattern")],
         of: "SecretRef",
         values: values::<crate::handle::SecretRef>,
+    },
+    List {
+        page: "docs/concepts/event.md",
+        place: "the row of secret, column Carries",
+        form: Form::Text(
+            "which only the door of a typed prompt and that of what Hive stores allow",
+        ),
+        words: &[
+            ("a typed prompt", "typed_prompt"),
+            ("what Hive stores", "stored"),
+        ],
+        of: "OpenDoor",
+        values: values::<crate::event::secret::OpenDoor>,
     },
     List {
         page: "docs/concepts/event.md",
@@ -1404,16 +1419,6 @@ const NOT_YET_SAID: &[NotYetSaid] = &[
         thing: "A hook script that the harness ran",
         page: "docs/concepts/run.md",
         words: "a hook script that the harness ran",
-    },
-    NotYetSaid {
-        thing: "The allowance of a false alarm",
-        page: "docs/concepts/sanitizer.md",
-        words: "The allowance is an event",
-    },
-    NotYetSaid {
-        thing: "A prompt that the person typed and that passed unchecked",
-        page: "docs/concepts/sanitizer.md",
-        words: "A prompt the person typed passes, and is recorded as unchecked",
     },
     NotYetSaid {
         thing: "The plan that a harness reports",

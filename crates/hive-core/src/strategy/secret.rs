@@ -5,8 +5,9 @@ use proptest::prelude::*;
 
 use super::event::{Generator, kind};
 use super::{every, external_id, handle, id, name, secret_ref};
-use crate::event::secret::{self, DenyReason, Door};
-use crate::handle::{Reach, Scope};
+use crate::event::EventId;
+use crate::event::secret::{self, DenyReason, Door, OpenDoor};
+use crate::handle::{PatternName, Reach, Scope, SecretRef};
 use crate::id::{NodeId, ProjectId};
 use crate::name::RoleName;
 use crate::needs::NeedsYouId;
@@ -112,6 +113,25 @@ pub(super) fn secret_kinds() -> Vec<Generator> {
     let rotated = (handle(), every()).prop_map(|(handle, guard)| secret::Rotated { handle, guard });
     let scoped = (handle(), scope()).prop_map(|(handle, scope)| secret::Scoped { handle, scope });
     let removed = handle().prop_map(|handle| secret::Removed { handle });
+    let passed = (
+        secret_ref_or_none(),
+        prop_oneof![Just(OpenDoor::TypedPrompt {}), Just(OpenDoor::Stored {})],
+    )
+        .prop_map(|((secret, event), door)| secret::Unchecked {
+            door,
+            secret,
+            event,
+        });
+    let allowed = (
+        name::<PatternName>(),
+        of(id(ProjectId::new)),
+        of(id(ProjectId::new)),
+    )
+        .prop_map(|(pattern, project, within)| secret::Allowed {
+            pattern,
+            project,
+            within,
+        });
     vec![
         kind(used),
         kind(denied),
@@ -121,5 +141,16 @@ pub(super) fn secret_kinds() -> Vec<Generator> {
         kind(rotated),
         kind(scoped),
         kind(removed),
+        kind(passed),
+        kind(allowed),
+    ]
+}
+
+/// What was found in a text that had passed, with the event that holds it where one does, or
+/// nothing where nothing was looked for.
+fn secret_ref_or_none() -> impl Strategy<Value = (Option<SecretRef>, Option<EventId>)> {
+    prop_oneof![
+        Just((None, None)),
+        (secret_ref(), of(id(EventId::new))).prop_map(|(secret, event)| (Some(secret), event)),
     ]
 }
