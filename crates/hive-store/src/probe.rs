@@ -204,7 +204,12 @@ pub mod layer {
     static EVERY: OnceLock<u64> = OnceLock::new();
     /// After how many copied pages a pass syncs the file, 0 for only at its end.
     fn every() -> u64 {
-        *EVERY.get_or_init(|| switch("HIVE_PROBE_SYNC_EVERY").unwrap_or(0))
+        let every = *EVERY.get_or_init(|| switch("HIVE_PROBE_SYNC_EVERY").unwrap_or(0));
+        // Both ways in turn on one machine, by the clock of the wall, which the test reads as well:
+        // the even turns sync at the end of a pass alone.
+        static TURNS: OnceLock<u64> = OnceLock::new();
+        let turns = *TURNS.get_or_init(|| switch("HIVE_PROBE_TURNS").unwrap_or(0));
+        if turns > 0 && (super::wall() / 60 / turns) % 2 == 0 { 0 } else { every }
     }
 
     pub fn role(of: usize) {
@@ -611,6 +616,7 @@ pub mod layer {
                 let layer = Box::leak(Box::new(layer));
                 let gave = ffi::sqlite3_vfs_register(layer, 1);
                 line(&format!("LAYER {gave} rate {:?}", rate()));
+                line(&format!("WALL {}", super::wall()));
             }
         });
     }
@@ -619,6 +625,11 @@ pub mod layer {
 static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Says a line of its own in the log of the probe, with the time.
+/// The seconds of the clock of the wall.
+pub fn wall() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs())
+}
+
 pub fn line(said: &str) {
     if on() {
         let at = BEGAN.get().and_then(|began| *began).map_or(0.0, |began| began.elapsed().as_secs_f64());

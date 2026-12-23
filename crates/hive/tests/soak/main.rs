@@ -2695,11 +2695,14 @@ mod waits {
     /// The hooks a second now, 0 where the posting is as fast as it goes.
     fn rate() -> u64 {
         let Some(since) = since() else { return 0 };
+        if switch("HIVE_PROBE_PLAN") == Some(2) {
+            return if since < 2_880 { 50 } else { 10 };
+        }
         RATES.iter().rev().find(|(from, _)| *from <= since).map_or(0, |(_, rate)| *rate)
     }
     /// Whether the next hook goes into the spool, as where the daemon is down.
     pub fn spools() -> bool {
-        let due = since().is_some_and(|since| since >= RATES[2].0);
+        let due = switch("HIVE_PROBE_PLAN") != Some(2) && since().is_some_and(|since| since >= RATES[2].0);
         if !due {
             return false;
         }
@@ -2730,7 +2733,10 @@ mod waits {
         std::thread::spawn(move || {
             let mut minute = 0;
             loop {
-                std::thread::sleep(Duration::from_secs(60));
+                // Up to the next minute of the wall, by which the daemon changes its way too.
+                let wall = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+                let ended = wall().as_secs() / 60;
+                std::thread::sleep(Duration::from_secs((ended + 1) * 60).saturating_sub(wall()));
                 minute += 1;
                 let mut took = std::mem::take(&mut *TOOK.lock().unwrap());
                 took.sort_unstable();
@@ -2739,7 +2745,7 @@ mod waits {
                 let left = (SPOOL.load(Ordering::SeqCst) >= 0)
                     .then(|| super::spool::waiting(&home).map_or(-1, |hooks| hooks.len() as i64));
                 println!(
-                    "WAITS minute={minute} step={} rate={} n={} p50={} p99={} p999={} max={} over1s={} over5s={} spool={left:?}",
+                    "WAITS wall={ended} minute={minute} step={} rate={} n={} p50={} p99={} p999={} max={} over1s={} over5s={} spool={left:?}",
                     STEP.load(Ordering::Relaxed), rate(), took.len(), at(0.5), at(0.99), at(0.999), at(1.0), over(1_000), over(5_000)
                 );
             }
