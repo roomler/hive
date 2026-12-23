@@ -2044,3 +2044,101 @@ fn setup_does_not_say_that_a_status_line_which_it_replaces_stays() {
     assert_eq!(code, ExitCode::SUCCESS, "{errors}");
     assert_eq!(read(&place.settings()), theirs.as_bytes());
 }
+
+/// The person's own status line is in the record alone once setup ran. Where they took Hive's entries
+/// out by hand, another setup says it before its own record takes the place of that one, whether the
+/// file holds another line now or none; and where the file holds the same line again, it says nothing.
+#[test]
+fn setup_says_the_line_that_only_an_earlier_record_holds() {
+    let mine = "bash ~/.claude/line.sh";
+    for (now, says) in [
+        ("{}", Some("the file holds none now")),
+        (
+            r#"{"statusLine": {"type": "command", "command": "another"}}"#,
+            Some("the file holds another now"),
+        ),
+        (std::str::from_utf8(SETTINGS).unwrap(), None),
+    ] {
+        let place = Place::new("setup-kept-line");
+        std::fs::write(place.settings(), SETTINGS).unwrap();
+        let (code, _, errors) = place.run(&named_words(&place, &[]), &OsFiles);
+        assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+        std::fs::write(place.settings(), now).unwrap();
+        for more in [&["--dry-run"][..], &[]] {
+            let (code, output, errors) = place.run(&named_words(&place, more), &OsFiles);
+            assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+            let kept = format!("before an earlier setup was {mine}\n");
+            assert_eq!(output.contains(&kept), says.is_some(), "{more:?}: {output}");
+            assert!(says.is_none_or(|says| output.contains(says)), "{output}");
+        }
+        let (code, _, errors) = place.run(&named_words(&place, &["--undo"]), &OsFiles);
+        assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+        assert_eq!(read(&place.settings()), now.as_bytes());
+    }
+}
+
+/// Where undo does not put the person's own status line back, it says the line and the reason before
+/// the record goes; where it puts it back, it says neither.
+#[test]
+fn undo_says_the_line_that_it_does_not_put_back() {
+    for (line, says) in [
+        (Some("another"), Some("another command stands there now")),
+        (None, Some("is not there any more")),
+        (Some("Hive's"), None),
+    ] {
+        let place = Place::new("setup-line-not-back");
+        std::fs::write(place.settings(), SETTINGS).unwrap();
+        let (code, _, errors) = place.run(&named_words(&place, &[]), &OsFiles);
+        assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+        let mut now: serde_json::Value = serde_json::from_slice(&read(&place.settings())).unwrap();
+        match line {
+            Some("another") => now["statusLine"]["command"] = serde_json::json!("another"),
+            Some(_) => {}
+            None => {
+                now.as_object_mut().unwrap().remove("statusLine");
+            }
+        }
+        std::fs::write(place.settings(), now.to_string()).unwrap();
+        for more in [&["--undo", "--dry-run"][..], &["--undo"]] {
+            let (code, output, errors) = place.run(&named_words(&place, more), &OsFiles);
+            assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+            let own = "your own status line command before setup was bash ~/.claude/line.sh\n";
+            assert_eq!(output.contains(own), says.is_some(), "{more:?}: {output}");
+            assert!(says.is_none_or(|says| output.contains(says)), "{output}");
+        }
+    }
+}
+
+/// Setup writes a profile of the form over HTTP again where the key moved, and its record with it:
+/// where Hive's status line is not there any more, it says the line that the record before held.
+#[test]
+fn a_profile_that_is_written_again_has_its_line_of_before_said() {
+    for (another, says) in [
+        (Some("another"), "the file holds another now"),
+        (None, "the file holds none now"),
+    ] {
+        let place = Place::new("setup-line-again");
+        std::fs::write(place.settings(), SETTINGS).unwrap();
+        let daemon = FakeDaemon::new();
+        let (code, _, errors) =
+            place.run_with(&named_words(&place, &["--http"]), &OsFiles, &daemon);
+        assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+        let mut now: serde_json::Value = serde_json::from_slice(&read(&place.settings())).unwrap();
+        match another {
+            Some(another) => now["statusLine"]["command"] = serde_json::json!(another),
+            None => {
+                now.as_object_mut().unwrap().remove("statusLine");
+            }
+        }
+        std::fs::write(place.settings(), now.to_string()).unwrap();
+        *daemon.key.borrow_mut() = Some("another-invented-key-0000000000000000000000".to_owned());
+        let other = place.root.join("another profile");
+        std::fs::create_dir_all(&other).unwrap();
+        let words = ["--config-dir", other.to_str().unwrap(), "--http"];
+        let (code, output, errors) = place.run_with(&words, &OsFiles, &daemon);
+        assert_eq!(code, ExitCode::SUCCESS, "{errors}");
+        assert!(output.contains("written again with the key"), "{output}");
+        let kept = "before an earlier setup was bash ~/.claude/line.sh\n";
+        assert!(output.contains(kept) && output.contains(says), "{output}");
+    }
+}
