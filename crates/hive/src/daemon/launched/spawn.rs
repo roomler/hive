@@ -45,7 +45,9 @@
 //! keeper that closes an ask of a follower unanswered, as it does where its places are all taken,
 //! still runs: the follower asks again after a pause of [`AGAIN_PACE`] by the daemon's clock, and
 //! gives up once [`AGAIN_MOST`] have passed by that clock, or once it asked as many times as that
-//! many paces hold, whichever comes first, so that a clock set back does not stretch it. A follower
+//! many paces hold, whichever comes first, so that a clock set back does not stretch it. One that proves
+//! itself and closes the follow without a word is followed again after pauses that grow, and given up once
+//! they reach the same bound. A follower
 //! that ends for any reason but the end of the session says so in the daemon's log, naming the
 //! session's folder and no part of the keeper's token. It never takes a close for the end of the
 //! session. A follower whose follow broke, and whose keeper is then gone by the rule of a take-up
@@ -398,8 +400,12 @@ fn follow(
         };
         let mut next = from;
         let mut no_place = 0;
+        // The next pause after a follow that was closed without a word, and those in a row before it.
+        let (mut pause, mut waited) = (MUTE_FIRST, 0);
         loop {
+            let (mut told, since) = (false, clock.now());
             while let Ok(Some((tell, line))) = read_tell(&mut connection) {
+                told = true;
                 match tell {
                     Tell::Line { at, len } => {
                         no_place = 0;
@@ -431,6 +437,23 @@ fn follow(
                         ));
                     }
                 }
+            }
+            // A keeper that proves itself and closes the follow without a word would else be asked for ever,
+            // as fast as it answers. One that held a quiet follow for a while is none of those.
+            let held = clock.now().since(since).map_or(0, Duration::as_millis);
+            if told || held >= MUTE_MOST {
+                (pause, waited) = (MUTE_FIRST, 0);
+            } else {
+                if waited >= most {
+                    return gave_up(format!(
+                        "its keeper closed each follow without a word for {} seconds by the daemon's clock",
+                        most / 1000
+                    ));
+                }
+                let now = pause.min(most - waited);
+                paused(&*clock, now);
+                waited += now;
+                pause = (pause * 2).min(MUTE_MOST);
             }
             match asked_again(&*clock, most, &reach, &Ask::Follow { from: next }) {
                 Ok(again) => connection = again,
@@ -566,6 +589,14 @@ fn replay(process: &str, from: u64, lines: &dyn Lines) -> io::Result<()> {
 /// How long a follower waits, in milliseconds by the daemon's clock, before it asks again a keeper
 /// that closed its ask unanswered.
 pub const AGAIN_PACE: u64 = 200;
+
+/// How long, in milliseconds by the daemon's clock, a follower waits before it follows again a keeper that
+/// proved itself and closed the follow without a word. Each further pause in a row is twice as long, up to
+/// [`MUTE_MOST`].
+const MUTE_FIRST: u64 = 100;
+
+/// The longest pause of those, in milliseconds. A follow that lasted as long is no longer one of the row.
+const MUTE_MOST: u64 = 5_000;
 
 /// How long, in milliseconds by the daemon's clock, a follower asks again a keeper that closes its
 /// asks unanswered, before it gives up.
