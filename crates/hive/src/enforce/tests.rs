@@ -1,8 +1,10 @@
 use std::sync::Mutex;
 
 use hive_core::id::{ExternalId, NodeId, RANDOM_BYTES};
-use hive_rules::contract::{Can, RuleList, SanitizerRules, Through};
+use hive_core::placement::DialSetting;
+use hive_rules::contract::{Can, Go, RuleList, SaidBy, SanitizerRules, Through};
 use hive_rules::list::Ordered;
+use hive_rules::list::defined::{Act, Defined, Definition, When};
 
 use serde_json::Value;
 
@@ -384,8 +386,9 @@ fn what_nobody_could_ask_is_said_beside_the_call_as_it_was_rewritten() {
     assert_eq!(evaluate(None, &ask("Agent", NAMED)).0, None);
     let other = ask("Bash", r#"{"command":"ls","model":"opus"}"#);
     assert_eq!(evaluate(Some("x"), &other), (None, Vec::new()));
-    // A daemon that knows of no such words says none.
+    // A daemon that knows of no such words says none, and of no model that nobody knows it.
     assert_eq!(NoSpawns.unasked(spawn), None);
+    assert_eq!(NoSpawns.starts_on(spawn), StartsOn::NotKnown);
 }
 
 /// A daemon that runs each worker on `haiku`, and could not ask all: it says so of that call alone.
@@ -426,6 +429,73 @@ fn a_list_of_both_rules_gives_the_call_and_the_words_in_one_answer() {
     ask.can = Can::new(true, true, false, true);
     let answer = list.answer(&ask);
     assert!(answer.rewritten.is_none() && answer.context.is_empty());
+}
+
+/// A daemon that runs each worker by a definition of Hive's, which names the model that it says, where
+/// it can say one.
+struct ByDefinition(Option<DialSetting>);
+
+impl Spawns for ByDefinition {
+    fn becomes(&self, _: &Spawn) -> Option<Becomes> {
+        Some(Becomes::Defined)
+    }
+
+    fn starts_on(&self, _: &Spawn) -> StartsOn {
+        match self.0.clone() {
+            Some(model) => StartsOn::Model {
+                model,
+                by: SaidBy::Definition,
+            },
+            None => StartsOn::NotKnown,
+        }
+    }
+}
+
+/// A rewrite that takes the model out of the call leaves nothing of it for a rule of the person to read.
+/// What such a rule reads is what the worker starts on then, and never what the call said before.
+#[test]
+fn a_rule_of_the_person_reads_the_model_that_a_definition_gives_after_the_rewrite() {
+    let model = |name: &str| {
+        DialSetting::from_reported(name).unwrap_or_else(|error| panic!("{name}: {error:?}"))
+    };
+    let refused = |of_the_definition: Option<&str>, denied: &str| {
+        let spawns = Arc::new(ByDefinition(of_the_definition.map(model)));
+        let denies = Defined::new(Definition {
+            name: "denied"
+                .parse()
+                .unwrap_or_else(|error| panic!("a name: {error:?}")),
+            at: vec![Point::ToolAboutToRun],
+            when: When {
+                input: vec![denied.to_owned()],
+                ..When::default()
+            },
+            act: Act::Deny {
+                reason: "not on that model".to_owned(),
+            },
+            unreachable: Unreachable::Open,
+            reports: false,
+        });
+        let denies = denies.unwrap_or_else(|error| panic!("a rule of the file: {error:?}"));
+        let list = Ordered::of(
+            SanitizerRules::of_this_build(),
+            vec![Arc::new(SpawnRule::new(Level::Enforce, spawns))],
+            vec![Arc::new(denies)],
+        )
+        .unwrap_or_else(|error| panic!("a list of the two rules: {error}"));
+        let mut ask = ask("Agent", NAMED);
+        ask.can = Can::new(true, true, true, true);
+        ask.starts_on = Some(StartsOn::Model {
+            model: model("claude-opus-5-6"),
+            by: SaidBy::Call,
+        });
+        let answer = list.answer(&ask);
+        assert!(answer.rewritten.is_some(), "{answer:?}");
+        matches!(answer.go, Go::Refused { .. })
+    };
+    let sonnet = Some("claude-sonnet-5-6");
+    assert!(refused(sonnet, "sonnet"), "the model of the definition");
+    assert!(!refused(sonnet, "opus"), "the model that the call named");
+    assert!(!refused(None, "opus"), "nobody knows the model now");
 }
 
 #[test]

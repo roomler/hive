@@ -26,6 +26,12 @@
 //! about the call as the first rule left it, and says nothing where the call does not say what the
 //! router answered, as where that answer came too late.
 //!
+//! **What the worker starts on after a rewrite.** A rule of the person may look for a model, and stands
+//! after this one. A rewrite may take the model out of the call and leave it to the definition of the
+//! type, so the call alone does not say it. The rule says it beside each rewrite
+//! ([`Spawns::starts_on`]), and where the daemon cannot say it, that nobody knows it: what was known
+//! of the call before the rewrite is true no longer.
+//!
 //! It fails open: where Hive cannot be reached the worker starts as the coordinator asked, as the
 //! page of the interceptor says of a rule that saves money.
 //!
@@ -52,7 +58,7 @@ use hive_core::id::{AgentId, SessionId};
 use hive_core::name::RuleName;
 use hive_core::time::Timestamp;
 use hive_rules::contract::{
-    Action, Answered, Ask, Point, Rule, Runner, Subject, Unreachable, Verdict,
+    Action, Answered, Ask, Point, Rule, Runner, StartsOn, Subject, Unreachable, Verdict,
 };
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::value::{RawValue, to_raw_value};
@@ -166,6 +172,12 @@ pub trait Spawns: Send + Sync {
     fn unasked(&self, _spawn: &Spawn) -> Option<String> {
         None
     }
+
+    /// What the worker of `spawn` starts on, whose call was rewritten to what [`Self::becomes`]
+    /// answered for this spawn.
+    fn starts_on(&self, _spawn: &Spawn) -> StartsOn {
+        StartsOn::NotKnown
+    }
 }
 
 /// The router where no session is placed, as for a command that reads the list of the rules: it
@@ -237,6 +249,11 @@ impl Rule for SpawnRule {
         };
         Some(Verdict::Act(action))
     }
+
+    fn starts_on(&self, ask: &Ask) -> Option<StartsOn> {
+        let (_, spawn) = spawn_of(ask, self.level)?;
+        Some(self.spawns.starts_on(&spawn))
+    }
 }
 
 /// The rule that says what the router could not ask about a worker whose call it rewrote.
@@ -290,6 +307,12 @@ impl Rule for NoteRule {
         let text = self.spawns.unasked(&spawn)?;
         Some(Verdict::Act(Action::AddContext { text }))
     }
+}
+
+/// The spawn that an ask is of, for a list at `level`, or `None` where the ask is of no call that starts
+/// a worker, or Hive does not know the session.
+pub fn spawned(ask: &Ask, level: Level) -> Option<Spawn> {
+    spawn_of(ask, level).map(|(_, spawn)| spawn)
 }
 
 /// The spawn that an ask is of, with its call, or `None` where the ask is of no call that starts a
