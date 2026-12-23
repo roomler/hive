@@ -10,13 +10,15 @@ use std::sync::mpsc;
 
 use hive_adapter::{HarnessVersion, Tree as SessionTree};
 use hive_claude::adapter::{HARNESS, declaration};
+use hive_core::body::BodyRef;
 use hive_core::clock::SimulatedClock;
 use hive_core::cost::Money;
-use hive_core::event::ReadEvent;
 use hive_core::event::placement::Level;
 use hive_core::event::rule::Done;
 use hive_core::event::tool::ToolOutcome;
+use hive_core::event::{EventId, ReadEvent};
 use hive_core::id::{AgentId, ExternalId, ProjectId, RANDOM_BYTES, RunId};
+use hive_core::needs::NeedsYouKind;
 use hive_core::place::{Folder, Spelling};
 use hive_core::time::Duration;
 use hive_registry::file::Disk;
@@ -25,7 +27,8 @@ use hive_registry::registry::{Origin, Registry};
 use hive_rules::contract::{Point, StartsOn, Unreachable};
 use hive_rules::list::defined::{Act, Definition, When};
 use hive_rules::points;
-use hive_store::contract::{Appended, MemoryStore, Writer};
+use hive_store::blobs::clean::Clean;
+use hive_store::contract::{Appended, Blobs, MemoryStore, Writer};
 use hive_store::ingest::attribute::Declarations;
 use hive_store::projections::tree::places::Place;
 use hive_testkit::mock_api::golden::GoldenLog;
@@ -35,8 +38,8 @@ use serde_json::{Value, json};
 use super::super::asked::{Launched, WITHIN};
 use super::super::testing::{Hubbed, PORT, ReadsFail, hub_over};
 use super::super::{
-    Hub, Kept, Parts, PriceTable, PriceTableFields, Ready, Request, Served, SessionId, Since,
-    UNASKED, Viewed, Writes, first_world, read_own,
+    Given, Hub, Kept, Parts, PriceTable, PriceTableFields, Ready, Request, Served, SessionId,
+    Since, UNASKED, Viewed, Writes, first_world, read_own,
 };
 use super::*;
 use crate::cli::hook::HARNESS_VERSION;
@@ -190,12 +193,13 @@ struct Played {
 /// A hub over the home `home` whose file of rules sets the router to `level`, with the start of the
 /// session taken.
 fn played(home: Homely, level: Option<Level>) -> Played {
-    played_in(VERSION, home, level)
+    played_in(VERSION, home, level, false)
 }
 
 /// [`played`], with a session in the version `version` of its harness.
-fn played_in(version: &'static str, home: Homely, level: Option<Level>) -> Played {
-    played_beside(version, home, level, Vec::new())
+/// Where `steer` says so, the setting of the inbox is on, and words pass.
+fn played_in(version: &'static str, home: Homely, level: Option<Level>, steer: bool) -> Played {
+    played_beside(version, home, level, steer, Vec::new())
 }
 
 /// [`played_in`], with these rules of the person in the file.
@@ -203,10 +207,11 @@ fn played_beside(
     version: &'static str,
     home: Homely,
     level: Option<Level>,
+    steer: bool,
     rules: Vec<Definition>,
 ) -> Played {
     let itself = |desk: &Arc<Desk>, _: &Arc<SimulatedClock>| Arc::clone(desk) as Arc<dyn Spawns>;
-    played_asking(version, home, (level, rules), itself)
+    played_asking(version, home, (level, steer, rules), itself)
 }
 
 /// [`played_beside`], where the rule of the router asks what `asks` makes of the desk and of the clock of
@@ -214,17 +219,17 @@ fn played_beside(
 fn played_asking(
     version: &'static str,
     home: Homely,
-    (level, rules): (Option<Level>, Vec<Definition>),
+    (level, steer, rules): (Option<Level>, bool, Vec<Definition>),
     asks: impl FnOnce(&Arc<Desk>, &Arc<SimulatedClock>) -> Arc<dyn Spawns>,
 ) -> Played {
-    played_over(version, home, (level, rules), asks, &[])
+    played_over(version, home, (level, steer, rules), asks, &[])
 }
 
 /// [`played_asking`] in a daemon that starts over a log which holds the events `kept`.
 fn played_over(
     version: &'static str,
     home: Homely,
-    (level, rules): (Option<Level>, Vec<Definition>),
+    (level, steer, rules): (Option<Level>, bool, Vec<Definition>),
     asks: impl FnOnce(&Arc<Desk>, &Arc<SimulatedClock>) -> Arc<dyn Spawns>,
     kept: &[Value],
 ) -> Played {
@@ -248,9 +253,15 @@ fn played_over(
             rows: hive_store::log::fold::MemoryFolds::default(),
         }
     };
-    let mut hubbed = hub_over(7, over, |parts, _| {
+    let mut hubbed = hub_over(7, over, |mut parts, token| {
+        parts.door.steer = steer;
+        let given = Given {
+            token: Some(token),
+            sanitizer: Some(Arc::new(Clean)),
+            ..Given::default()
+        };
         let clock = Arc::clone(&clock) as Arc<dyn Clock>;
-        Hub::new(Parts { clock, ..parts })
+        Hub::with(Parts { clock, ..parts }, given)
     });
     let desk = Arc::new(Desk::default());
     let settings = Settings {
@@ -464,11 +475,21 @@ impl Played {
     /// million tokens of output of a deep model, as its transcript would tell it. The projections of the hub
     /// take it with the next hook.
     fn requested(&mut self, worker: &str) {
-        self.requested_by(worker, None, 1);
+        self.requested_as(worker, None, 1, model("opus").as_str());
     }
 
     /// [`Self::requested`], as the request `n`, in the session that made the call `call` where one is named.
     fn requested_by(&mut self, worker: &str, call: Option<&str>, n: u8) {
+        self.requested_as(worker, call, n, model("opus").as_str());
+    }
+
+    /// [`Self::requested`], of the model `ran`.
+    fn requested_of(&mut self, worker: &str, ran: &str) {
+        self.requested_as(worker, None, 1, ran);
+    }
+
+    /// [`Self::requested_by`], of the model `ran`.
+    fn requested_as(&mut self, worker: &str, call: Option<&str>, n: u8, ran: &str) {
         let seed = GoldenLog::read(&hive_testkit::mock_api::seed::folder());
         let seed = seed.unwrap_or_else(|why| panic!("{why}"));
         let read = |text: &String| -> Value { serde_json::from_str(text).expect("a line of JSON") };
@@ -489,7 +510,7 @@ impl Played {
         request["agent"] = json!(AgentId::worker(session, &worker));
         request["id"] = json!(format!("01a24aff-0000-700e-80ff-{n:012x}"));
         request["data"]["harness_id"] = Value::Null;
-        request["data"]["model"] = json!(model("opus"));
+        request["data"]["model"] = json!(ran);
         request["data"]["tokens"]["output"] = json!(10_000_000);
         self.keeps(&request);
     }
@@ -518,6 +539,26 @@ impl Played {
             }
         };
         self.hubbed.texts().iter().map(read).collect()
+    }
+
+    /// The items of the inbox that a reached budget raised, in the order of the log, each by the event that it
+    /// names and its words.
+    fn items(&self) -> Vec<(EventId, String)> {
+        let Writes::Own(store) = &self.hubbed.hub.writes else {
+            panic!("the hub of the test writes its store itself");
+        };
+        let words = |question: &BodyRef| {
+            let words = store.get(question).expect("the words of the item");
+            String::from_utf8(words).expect("the words are text")
+        };
+        let of_budget = |event: &Event| match &event.data {
+            Data::NeedsYouRaised(item) => match &item.kind {
+                NeedsYouKind::Budget { reached } => Some((*reached, words(&item.question))),
+                _ => None,
+            },
+            _ => None,
+        };
+        self.events().iter().filter_map(of_budget).collect()
     }
 
     /// The names of the events of the enforcement in the log, in its order.
@@ -666,7 +707,9 @@ fn a_reached_budget_alone_refuses_a_worker_whose_routes_nobody_knows() {
             let home = for_one("hub-unread");
             home.defines("reviewer", "model: opus\n");
             home.writes("projects/shop/router.toml", "this is no file of routes");
-            let mut played = played(home, Some(level));
+            // The setting of the inbox is on in a part of the cases.
+            let steers = tool != "Task";
+            let mut played = played_in(VERSION, home, Some(level), steers);
             let looks = |call: &str| {
                 json!({
                     "hook_event_name": "PreToolUse",
@@ -698,6 +741,9 @@ fn a_reached_budget_alone_refuses_a_worker_whose_routes_nobody_knows() {
                 assert_eq!(played.desk.stands(), (0, 0), "{case}");
             }
             assert_eq!(played.enforced(), ["reached"], "of both calls, {case}");
+            let raised = |event: &&Event| matches!(event.data, Data::NeedsYouRaised(_));
+            let items = played.events().iter().filter(raised).count();
+            assert_eq!(items, usize::from(steers), "one item of both, {case}");
         }
     }
 }
@@ -868,7 +914,7 @@ fn a_rule_of_the_person_reads_the_model_that_the_worker_starts_on_with_the_route
         let home = Homely::new("hub-denied");
         home.defines("reviewer", &format!("model: {definition}\n"));
         let rules = vec![denies("no-such-model", of_the_model(denied))];
-        let mut played = played_beside(VERSION, home, level, rules);
+        let mut played = played_beside(VERSION, home, level, false, rules);
         let told = played.spawns("toolu_1");
         assert_eq!(
             told["permissionDecision"] == "deny",
@@ -889,7 +935,7 @@ fn a_rule_of_the_person_reads_the_model_that_the_worker_starts_on_with_the_route
         denies("no-such-model", of_the_model(&opus)),
         denies("no-worker", When::default()),
     ];
-    let mut played = played_beside(VERSION, home, None, rules);
+    let mut played = played_beside(VERSION, home, None, false, rules);
     let told = played.spawns("toolu_1");
     assert_eq!(told["permissionDecision"], "deny", "{RULES}: {told}");
     let said = played.said.taken();
@@ -957,7 +1003,7 @@ fn a_call_that_a_rule_refused_since_nobody_heard_the_list_holds_nothing() {
                     panics,
                 }) as Arc<dyn Spawns>
             };
-            let list = (Some(level), vec![rule]);
+            let list = (Some(level), false, vec![rule]);
             let mut played = played_asking(VERSION, home, list, asks);
             let (_, told) = played.posted(9, true, reviewer("toolu_1"));
             assert_eq!(played.desk.stands(), (held, held), "{case}: {told}");
@@ -986,6 +1032,193 @@ fn a_worker_whose_host_is_done_keeps_what_is_held_for_its_own_calls() {
     assert_eq!(played.desk.stands(), (1, 1), "the worker goes on: {RULES}");
     played.posts(of_worker(json!({ "hook_event_name": "SubagentStop" })));
     assert_eq!(played.desk.stands(), (0, 0), "the worker is done: {RULES}");
+}
+
+/// The item of a reached budget is raised once, in the job that writes that it was reached, and only
+/// where the setting of the inbox is on. Its words say what of the spend is an estimate, where a worker
+/// ran on a model that has no price.
+#[test]
+fn a_reached_budget_raises_one_item_that_goes_with_its_day() {
+    let opus = model("opus");
+    let new = "claude-opus-99";
+    for (steer, ran) in [(false, opus.as_str()), (true, opus.as_str()), (true, new)] {
+        let home = for_one("hub-item");
+        let mut played = played_in(VERSION, home, Some(Level::Enforce), steer);
+        played.spawns("toolu_1");
+        played.requested_of("a1", ran);
+        played.posts(result("toolu_1", "a1", model("opus").as_str()));
+        for call in ["toolu_2", "toolu_3"] {
+            played.spawns(call);
+        }
+        let written = ["decided", "reached", "refused", "refused"];
+        assert_eq!(played.enforced(), written, "{RULES}");
+        let events = played.events();
+        let mut reached = events.iter().filter_map(|event| match &event.data {
+            Data::BudgetReached(reached) => Some((event.id, reached.day.as_ref()?.until)),
+            _ => None,
+        });
+        let (reached, until) = reached.next().expect("the budget of a day is reached");
+        let raised: Vec<_> = (events.iter())
+            .filter_map(|event| match &event.data {
+                Data::NeedsYouRaised(item) => Some(item),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(raised.len(), usize::from(steer), "{RULES}");
+        for item in raised {
+            assert_eq!(item.kind, NeedsYouKind::Budget { reached }, "{RULES}");
+            assert_eq!(item.deadline, Some(until), "it goes with its day: {RULES}");
+            assert_eq!(item.options, Vec::new(), "{RULES}");
+            let Writes::Own(store) = &played.hubbed.hub.writes else {
+                panic!("the hub of the test writes its store itself");
+            };
+            let words = store.get(&item.question).expect("the words of the item");
+            let words = String::from_utf8(words).expect("the words are text");
+            let price = format!("{new} has a price that takes the place of the estimate");
+            assert_eq!(
+                words.contains(" spent, and an estimated $"),
+                ran == new,
+                "{words}"
+            );
+            assert_eq!(words.contains(&price), ran == new, "{words}");
+        }
+    }
+}
+
+/// The item names the sessions whose workers nothing holds as long as they go on. No hook says the end of one that is
+/// lost, or that was stopped from outside.
+#[test]
+fn the_item_of_a_reached_budget_names_no_session_that_is_over() {
+    struct Two;
+    impl crate::daemon::ruled::Launches for Two {
+        fn version(&self, _: &str, session: &str) -> Option<HarnessVersion> {
+            let version = if session == "s1" { "9.9.9" } else { VERSION };
+            Some(HarnessVersion::from_reported(version).expect("a version"))
+        }
+    }
+    for is_lost in [false, true] {
+        let mut played = played_in(
+            "9.9.9",
+            for_one("hub-item-lost"),
+            Some(Level::Enforce),
+            true,
+        );
+        played.hubbed.hub.launched_by(Arc::new(Two));
+        played.spawns("toolu_1");
+        let texts = played.hubbed.texts();
+        let mut events = (texts.iter())
+            .map(|text| -> Value { serde_json::from_str(text).expect("a line of JSON") });
+        let mut end = events
+            .find(|event| event["kind"] == "session.started")
+            .expect("the start of the first session");
+        let first = end["session"].as_str().expect("an id").to_owned();
+        if is_lost {
+            let after = Timestamp::from_unix_millis(played.stamped + 100_000);
+            end["id"] = json!("01a24aff-0000-700e-80ff-000000000002");
+            end["at"] = json!(after.expect("a time"));
+            end["kind"] = json!("session.ended");
+            end["source"] = json!("hive");
+            end["data"] = json!({ "cause": { "kind": "lost" }, "harness_id": null });
+            played.keeps(&end);
+        }
+        played.session = "s2";
+        played.version = VERSION;
+        played.posts(json!({
+            "hook_event_name": "SessionStart",
+            "cwd": "/work/shop",
+            "source": "startup",
+            "model": model("opus").as_str(),
+        }));
+        played.spawns("toolu_2");
+        played.requested("a1");
+        played.posts(result("toolu_2", "a1", model("opus").as_str()));
+        played.spawns("toolu_3");
+        let events = played.events();
+        let item = events.iter().find_map(|event| match &event.data {
+            Data::NeedsYouRaised(item) => Some(&item.question),
+            _ => None,
+        });
+        let Writes::Own(store) = &played.hubbed.hub.writes else {
+            panic!("the hub of the test writes its store itself");
+        };
+        let words = store.get(item.expect("the budget raises an item"));
+        let words = String::from_utf8(words.expect("the words of the item")).expect("text");
+        assert_eq!(words.contains(&first), !is_lost, "{RULES}: {words}");
+    }
+}
+
+/// A session that Hive was not tested with may end without a hook that says so, and go on in a version that Hive
+/// was tested with. Its workers are held from then on, so the item does not name it.
+#[test]
+fn the_item_of_a_reached_budget_names_no_session_that_goes_on_in_a_tested_version() {
+    for goes_on_in in ["9.9.9", VERSION] {
+        let home = for_one("hub-item-tested");
+        let mut played = played_in("9.9.9", home, Some(Level::Enforce), true);
+        played.spawns("toolu_1");
+        let start = |source: &str| {
+            json!({
+                "hook_event_name": "SessionStart",
+                "cwd": "/work/shop",
+                "source": source,
+                "model": model("opus").as_str(),
+            })
+        };
+        // Another session, which Hive was tested with, reaches the budget.
+        let versions = [("s1", goes_on_in), ("s2", VERSION)];
+        played.hubbed.hub.launched_by(Arc::new(In(versions)));
+        played.version = goes_on_in;
+        played.posts(start("resume"));
+        let first = played.events().iter().find_map(|event| event.session);
+        let first = first.expect("the first session").to_string();
+        (played.session, played.version) = ("s2", VERSION);
+        played.posts(start("startup"));
+        played.spawns("toolu_2");
+        played.requested("a1");
+        played.posts(result("toolu_2", "a1", model("opus").as_str()));
+        played.spawns("toolu_3");
+        let items = played.items();
+        let [(_, words)] = &items[..] else {
+            panic!("the budget raises one item: {items:?}");
+        };
+        let is_named = words.contains(&first);
+        assert_eq!(is_named, goes_on_in != VERSION, "{RULES}: {words}");
+    }
+}
+
+/// The sessions of a test, each in the version in which Hive launched it.
+struct In([(&'static str, &'static str); 2]);
+
+impl crate::daemon::ruled::Launches for In {
+    fn version(&self, _: &str, session: &str) -> Option<HarnessVersion> {
+        let (_, version) = self.0.iter().find(|(of, _)| *of == session)?;
+        Some(HarnessVersion::from_reported(version).expect("a version"))
+    }
+}
+
+/// The daemon may have forgotten what it answered to a hook that comes again under its stamp, as after a
+/// restart, and asks the list anew. It writes nothing of that, so no item names an event that is not in the log.
+#[test]
+fn a_hook_that_comes_again_raises_no_item_of_a_budget_that_is_not_written_as_reached() {
+    let home = for_one("hub-item-again");
+    let mut played = played_in(VERSION, home, Some(Level::Enforce), true);
+    played.spawns("toolu_1");
+    let n = played.next;
+    played.requested("a1");
+    played.posts(result("toolu_1", "a1", model("opus").as_str()));
+    *lock(&played.hubbed.hub.ruled) = Default::default();
+    let (_, told) = played.posted(n, true, reviewer("toolu_1"));
+    let told = &told["hookSpecificOutput"];
+    assert_eq!(told["permissionDecision"], "deny", "it is asked: {told}");
+    assert_eq!(played.items(), [], "nothing is written: {RULES}");
+    played.spawns("toolu_2");
+    let events = played.events();
+    let mut reached = (events.iter())
+        .filter(|event| matches!(event.data, Data::BudgetReached(_)))
+        .map(|event| event.id);
+    let items = played.items();
+    let named: Vec<EventId> = items.iter().map(|(of, _)| *of).collect();
+    assert_eq!(named, [reached.next().expect("it is reached")], "{RULES}");
+    assert_eq!(reached.next(), None, "{RULES}");
 }
 
 #[test]
@@ -1219,6 +1452,7 @@ fn the_words_of_a_rule_of_the_person_go_out_while_the_vault_cannot_be_asked() {
             VERSION,
             Homely::new("hub-of-the-person"),
             Some(Level::Advise),
+            false,
             vec![says],
         );
         let (sanitizer, told, _) = crate::sanitizer::tests::guarding();
@@ -1233,8 +1467,9 @@ fn the_words_of_a_rule_of_the_person_go_out_while_the_vault_cannot_be_asked() {
 }
 
 /// Of the two hooks of one firing the first may come before the hub knows of the launch of their session, so it
-/// is asked nothing (`twins.rs`). The second is asked, and what came of the worker is written with it, once.
-/// Where both are asked they get one answer, for one worker.
+/// is asked nothing (`twins.rs`). The second is asked, and what came of the worker is written with it, once, and
+/// the item of the budget that it reached is raised with it. Where both are asked they get one answer, for one
+/// worker.
 #[test]
 fn the_two_hooks_of_one_firing_hold_and_write_one_worker() {
     for first_is_asked in [false, true] {
@@ -1243,7 +1478,7 @@ fn the_two_hooks_of_one_firing_hold_and_write_one_worker() {
 }
 
 fn twins(first_is_asked: bool) {
-    let mut played = played(for_one("hub-twins"), Some(Level::Enforce));
+    let mut played = played_in(VERSION, for_one("hub-twins"), Some(Level::Enforce), true);
     let ran = model("opus");
     let hooks = [
         (reviewer("toolu_1"), "a call"),
@@ -1284,6 +1519,9 @@ fn twins(first_is_asked: bool) {
         "{RULES}"
     );
     assert_eq!(played.desk.stands(), (0, 0), "{RULES}");
+    let events = played.events();
+    let raised = (events.iter()).filter(|event| matches!(event.data, Data::NeedsYouRaised(_)));
+    assert_eq!(raised.count(), 1, "one item of the budget: {RULES}");
 }
 
 #[test]
@@ -1477,7 +1715,7 @@ fn a_cap_that_the_person_set_holds_the_first_worker_after_a_start() {
         (&kept[..], &["reached", "refused"][..]),
     ] {
         let home = Homely::new("hub-cap-kept");
-        let list = (Some(Level::Enforce), Vec::new());
+        let list = (Some(Level::Enforce), false, Vec::new());
         let itself =
             |desk: &Arc<Desk>, _: &Arc<SimulatedClock>| Arc::clone(desk) as Arc<dyn Spawns>;
         let mut played = played_over(VERSION, home, list, itself, kept);
@@ -2055,7 +2293,7 @@ fn no_file_is_read_for_a_session_about_which_no_list_is_asked() {
     ] {
         let case = format!("{version}, {session}: {RULES}");
         let home = Homely::new("hub-no-list");
-        let mut played = played_in(version, home, Some(Level::Enforce));
+        let mut played = played_in(version, home, Some(Level::Enforce), false);
         if session != played.session {
             played.session = session;
             played.posts(json!({
@@ -2266,7 +2504,7 @@ fn awaited(home: Homely, level: Level) -> (Played, mpsc::Sender<()>) {
         let (desk, goes) = (Arc::clone(desk), Mutex::new(goes));
         Arc::new(Awaited { desk, goes }) as Arc<dyn Spawns>
     };
-    let mut played = played_asking(VERSION, home, (Some(level), Vec::new()), asks);
+    let mut played = played_asking(VERSION, home, (Some(level), false, Vec::new()), asks);
     played.waits(core::time::Duration::from_millis(1));
     (played, go)
 }
@@ -2434,7 +2672,7 @@ fn a_call_whose_files_are_read_too_late_is_answered_by_the_rules_of_the_person()
         };
         let home = for_one("hub-late");
         home.defines("reviewer", "model: opus\n");
-        let mut played = played_beside(VERSION, home, level, vec![denies]);
+        let mut played = played_beside(VERSION, home, level, false, vec![denies]);
         let mut call = reviewer("toolu_1");
         call["tool_name"] = json!(input);
         call["tool_input"] = json!({ "subagent_type": "reviewer", "prompt": "read it" });
@@ -2613,7 +2851,7 @@ fn a_session_in_a_version_that_hive_was_not_tested_with_is_said_once_and_held_by
         (Some(Level::Advise), 1),
         (Some(Level::Enforce), 1),
     ] {
-        let mut played = played_in("9.9.9", for_one("hub-untested"), level);
+        let mut played = played_in("9.9.9", for_one("hub-untested"), level, false);
         for call in ["toolu_1", "toolu_2", "toolu_3"] {
             assert_eq!(played.spawns(call), Value::Null, "it goes on: {RULES}");
         }
@@ -2872,7 +3110,12 @@ fn a_call_that_nobody_could_judge_goes_by_its_own_level_and_not_by_that_of_anoth
         Arc::new(Between(Arc::clone(desk))) as Arc<dyn Spawns>
     };
     let home = for_one("hub-between");
-    let mut played = played_asking(VERSION, home, (Some(Level::Enforce), Vec::new()), asks);
+    let mut played = played_asking(
+        VERSION,
+        home,
+        (Some(Level::Enforce), false, Vec::new()),
+        asks,
+    );
     played.behind = 700;
     let told = played.spawns("toolu_1");
     assert_eq!(told["permissionDecision"], "deny", "{RULES}: {told}");

@@ -51,6 +51,9 @@
 //! ([`Door::steer`]) and which no daemon of this build turns on. While it is off, nothing is raised
 //! and nothing falls due. The projection follows the log all the same, as it decides nothing.
 //!
+//! A budget that is reached raises an item in the job that writes `budget.reached` ([`of_budget`]). One
+//! that was reached while the switch was off raises none later.
+//!
 //! A request for a permission that a rule refused raises nothing: the harness has its answer
 //! ([`refused`]). Where a daemon took the hook of the request too late and raised an item, and the
 //! shim of the hook had refused it, the job that takes the hook from the spool withdraws the item
@@ -976,6 +979,34 @@ fn raised(
         None,
         Data::NeedsYouRaised(item),
     )
+}
+
+/// The event that raises the item of a budget that `reached`, an event `budget.reached`, says was
+/// reached, with `words` as its question. It has no options, since the person changes the cap by a
+/// command or in a file, and that of a day goes with its day.
+pub fn of_budget(
+    reached: &Event,
+    words: &str,
+    blobs: &mut dyn Blobs,
+    around: &Around<'_>,
+) -> Result<Option<Event>, Unwritten> {
+    let Data::BudgetReached(budget) = &reached.data else {
+        return Ok(None);
+    };
+    let item = RaisedItem::new(RaisedItemFields {
+        id: made(around)?.id(NeedsYouId::new),
+        kind: NeedsYouKind::Budget {
+            reached: reached.id,
+        },
+        question: Words::of(around.sanitizer, words).body(blobs, around.entropy)?,
+        options: Vec::new(),
+        recommended: None,
+        deadline: budget.day.as_ref().map(|day| day.until),
+    })
+    .map_err(Unwritten::Item)?;
+    let raised = Data::NeedsYouRaised(item);
+    let place = (reached.run, None, None, None);
+    event(around, around.clock.now(), place, None, raised).map(Some)
 }
 
 /// The refusal of requests for a permission by the shim of their hook, which no daemon answered in

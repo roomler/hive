@@ -22,7 +22,8 @@
 //!   ([`Unplaced::weighed`], [`Unplaced::unread`]). The log has no field for either.
 //! - **A session in a version of its harness that Hive was not tested with** is asked nothing, so no rule
 //!   and no budget holds a worker there, also one that is reached. The daemon says so of each session that
-//!   Hive launched, at its first hook that finds the rule in the list ([`Untested`]).
+//!   Hive launched, at its first hook that finds the rule in the list ([`Untested`]), until a hook of it states
+//!   a version that Hive was tested with.
 //! - **A call to which the list gave no answer** ([`unanswered`]) is closed by the router at `enforce`, as a
 //!   rule that fails closed closes its point, and is refused with words that ask for it again. The rule itself
 //!   fails open, since it stands on the point of every tool and closes the calls of these alone. At `advise`
@@ -253,7 +254,7 @@ pub fn of_refusal(
 }
 
 /// The event of the budget that `alone` refused work of which nobody knows the tier, on `node`, or `None`
-/// where `told` holds one that stands. The log has no kind for that refusal.
+/// where the log holds one that stands. The log has no kind for that refusal.
 ///
 /// # Errors
 ///
@@ -268,7 +269,7 @@ pub fn of_reached(
 }
 
 /// The id of the event that says that a budget is `reached`, which stands in `run` where it is one of a run,
-/// and the event itself where `told` holds none that stands.
+/// and the event itself where the log holds none that stands.
 fn said(
     (reached, run): (&Reached, Option<RunId>),
     node: NodeId,
@@ -299,7 +300,7 @@ fn said(
 }
 
 /// The budget that is `reached`, at its place, where the event of it names one.
-fn stands(reached: &Reached, run: Option<RunId>) -> Option<Budget> {
+pub(super) fn stands(reached: &Reached, run: Option<RunId>) -> Option<Budget> {
     let place = match &reached.budget {
         BudgetPlace::Run {} => Place::Run(run?),
         BudgetPlace::Project { project } => Place::Project(*project),
@@ -384,7 +385,7 @@ pub fn failed(event: &Event) -> Option<(SessionId, &ExternalId)> {
 }
 
 /// The sessions that Hive launched in a version of their harness that it was not tested with, with that
-/// version, as the hooks of each state it while the router holds workers.
+/// version, as the last hook of each states it while the router holds workers.
 #[derive(Clone, Default, Debug)]
 pub struct Untested(BTreeMap<SessionId, HarnessVersion>);
 
@@ -407,8 +408,8 @@ impl Untested {
         ))
     }
 
-    /// The session ended.
-    pub fn ended(&mut self, session: SessionId) {
+    /// The session ended, or goes on in a version that Hive was tested with.
+    pub fn gone(&mut self, session: SessionId) {
         self.0.remove(&session);
     }
 
