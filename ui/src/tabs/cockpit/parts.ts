@@ -17,7 +17,7 @@ export interface CockpitPart {
   panel: PanelName;
   /** Beside each row, given the row's `id`, and in Needs you the `id` of the session that waits and
    * the `item` of the inbox, each `null` where the row has none, and the `id` also where the session
-   * of an item ended, with the `name` of the agent, the `run` and the `node` as below; in Runs beside each agent that has
+   * of an item ended, the `worker` where an in-session worker asked in that session, with the `name` of the agent, the `run` and the `node` as below; in Runs beside each agent that has
    * a live session of its own, and beside no other agent, so that what a part does reaches no other
    * agent's session; or once at the foot of the panel. A part beside an agent is given the `id` of that session, and the
    * `number` and the `name` of the agent as the page shows them, which its buttons say in their
