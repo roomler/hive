@@ -563,6 +563,7 @@ fn installation(facts: &InstallationFacts, beside: &[Resource]) -> Installation 
             .into_iter()
             .filter(|resource| resource.reserved())
             .collect(),
+        sanitizer: None,
     }
 }
 

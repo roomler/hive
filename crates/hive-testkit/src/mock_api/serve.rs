@@ -1148,6 +1148,7 @@ impl Shared {
                             .into_iter()
                             .filter(|resource| resource.reserved())
                             .collect(),
+                        sanitizer: None,
                     },
                 )
             }

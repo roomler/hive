@@ -508,6 +508,33 @@ fn installation_holds_no_closed_record_or_list_at_any_depth() {
     }
 }
 
+/// An open sanitizer is left out, a closed one says since when and why, and a state of a later revision
+/// reads as one of which this client can say nothing.
+#[test]
+fn an_installation_says_what_its_sanitizer_cannot_do() {
+    let with = |sanitizer: &str| {
+        let text = format!(
+            r#"{{"api":{{"major":1,"revision":20}},"build":"0.1.0","node":"019af463-8f9b-7005-8203-040506070809","person":"019af463-8f9b-7003-8203-040506070809","zone":"UTC","serves":[],"reserved":[]{sanitizer}}}"#
+        );
+        let read: Installation =
+            serde_json::from_str(&text).expect("the JSON of the test reads as its type");
+        (
+            serde_json::to_string(&read).expect("an answer is JSON"),
+            text,
+            read.sanitizer,
+        )
+    };
+    let (written, text, open) = with("");
+    assert_eq!((written, open), (text, None));
+    let shut = r#","sanitizer":{"closed":{"since":"2026-12-23T17:00:00.000Z","why":"the key is out of reach"}}"#;
+    let (written, text, state) = with(shut);
+    assert_eq!(written, text);
+    let closed = state.and_then(|state| state.closed).expect("it is closed");
+    assert_eq!(closed.why, "the key is out of reach");
+    let (_, _, later) = with(r#","sanitizer":{"later":{"n":1}}"#);
+    assert_eq!(later.map(|state| state.closed), Some(None));
+}
+
 #[test]
 fn an_answer_reads_a_field_and_a_value_of_a_later_revision() {
     let text = r#"{"api":{"major":1,"revision":9,"later":true},"build":"0.9.0","node":"019af463-8f9b-7005-8203-040506070809","person":"019af463-8f9b-7003-8203-040506070809","zone":"UTC","serves":["runs","timelines"],"reserved":["search"],"later":[1,2]}"#;
