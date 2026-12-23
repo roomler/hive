@@ -34,6 +34,10 @@ fn main() {
     let (dir, mib, dirty, rounds) = (&a[1], a[2].parse::<u64>().unwrap(), a[3].parse::<u64>().unwrap(), a[4].parse::<u32>().unwrap());
     let kinds: Vec<&str> = if a.len() > 5 { a[5].split(',').collect() } else { vec!["none", "read-warm", "read-cold", "map-warm", "map-cold", "write-warm", "size", "other-warm", "other-cold"] };
     let flushes: Vec<u32> = if a.len() > 6 { a[6].split(',').map(|x| x.parse().unwrap()).collect() } else { vec![0, 4, 1] };
+    // The pause between two calls beside the flush: calls without one filled the cache faster than the disk of a hosted machine empties it.
+    let pause = Duration::from_micros(a.get(8).map_or(200, |x| x.parse().unwrap()));
+    // A run that hangs ends by itself, with what it printed.
+    std::thread::spawn(|| { std::thread::sleep(Duration::from_secs(40 * 60)); println!("ended after 40 minutes"); std::process::exit(3); });
     let grow: u64 = a.get(7).map_or(0, |x| x.parse().unwrap());
     let (db, other) = (format!("{dir}/probe-hold.db"), format!("{dir}/probe-hold.other"));
     make(&db, mib); make(&other, mib);
@@ -56,7 +60,7 @@ fn main() {
             let done = Arc::new(AtomicBool::new(false)); let went = Arc::new(AtomicBool::new(false));
             let folder = dir.to_string(); let (d, g, k, seed) = (done.clone(), went.clone(), kind.to_string(), rng.next(u64::MAX) | 1);
             let t = std::thread::spawn(move || {
-                let mut rng = Rng(seed); let mut b = vec![2u8; PAGE]; let mut took: Vec<f64> = vec![]; let map = map;
+                let mut rng = Rng(seed); let mut b = vec![2u8; PAGE]; let mut took: Vec<f64> = vec![]; let map = map; let mut end = o.metadata().unwrap().len();
                 while !g.load(Ordering::Acquire) { std::hint::spin_loop(); }
                 if k == "none" { return took; }
                 while !d.load(Ordering::Acquire) {
@@ -71,20 +75,21 @@ fn main() {
                         // What a job may do beside the flush of the database: write the journal, grow it, and
                         // write and sync the file of a body.
                         "other-write" => { o.seek_write(&b, at).unwrap(); }
-                        "other-append" => { let end = o.metadata().unwrap().len(); o.seek_write(&b, end).unwrap(); }
+                        "other-append" => { o.seek_write(&b, end).unwrap(); end += 4096; }
+                        "other-size" => { std::hint::black_box(o.metadata().unwrap().len()); }
                         "body-sync" => { let p = format!("{folder}/body-{}", took.len()); let mut f = File::create(&p).unwrap(); f.write_all(&b).unwrap(); f.sync_all().unwrap(); drop(f); let _ = std::fs::remove_file(p); }
                         "body-write" => { let p = format!("{folder}/body-{}", took.len()); let mut f = File::create(&p).unwrap(); f.write_all(&b).unwrap(); drop(f); let _ = std::fs::remove_file(p); }
                         "size" => { std::hint::black_box(w.metadata().unwrap().len()); }
                         x => panic!("{x}"),
                     }
                     took.push(t.elapsed().as_secs_f64() * 1e3);
-                    std::thread::sleep(Duration::from_micros(200));
+                    std::thread::sleep(pause);
                 }
                 took
             });
             let t0 = Instant::now(); went.store(true, Ordering::Release);
             flush(&c, *how); let f = t0.elapsed().as_secs_f64() * 1e3; done.store(true, Ordering::Release);
-            let took = t.join().unwrap(); let m = took.iter().cloned().fold(0.0, f64::max); share = share.max(m / f); fl.push(f); ops.extend(took);
+            let took = t.join().unwrap(); let m = took.iter().cloned().fold(0.0, f64::max); share = share.max(m / f); fl.push(f); println!("  {kind}: flush {f:.0} ms, {} calls, longest {m:.1} ms", took.len()); ops.extend(took);
             c.sync_data().unwrap();
         }
         fl.sort_by(f64::total_cmp); ops.sort_by(f64::total_cmp); let q = |v: &Vec<f64>, p: f64| if v.is_empty() { 0.0 } else { v[((v.len() - 1) as f64 * p) as usize] };

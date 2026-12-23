@@ -199,6 +199,7 @@ pub mod layer {
         })
     }
 
+    /// The pages that the checkpointer wrote to the database file since its last sync began.
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static EVERY: OnceLock<u64> = OnceLock::new();
     /// After how many copied pages a pass syncs the file, 0 for only at its end.
@@ -435,24 +436,42 @@ pub mod layer {
         });
         // A pass syncs the file after every so many pages that it copied, so that no sync is long.
         // It only adds syncs: SQLite still syncs the file before the journal starts again.
-        if F == 0 && gave == ffi::SQLITE_OK && ROLE.with(Cell::get) == 1 && every() > 0 {
+        if F == 0 && gave == ffi::SQLITE_OK && ROLE.with(Cell::get) == 1 {
             let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
-            if copied % every() == 0 {
-                return timed!(F, 2, 0, unsafe {
-                    system::<F>().xSync.unwrap()(f, ffi::SQLITE_SYNC_NORMAL)
+            if every() > 0 && copied >= every() {
+                return carried(|| {
+                    timed!(F, 2, 0, unsafe {
+                        system::<F>().xSync.unwrap()(f, ffi::SQLITE_SYNC_NORMAL)
+                    })
                 });
             }
         }
         gave
     }
     unsafe extern "C" fn sync<const F: usize>(f: File, flags: c_int) -> c_int {
-        timed!(F, 2, 0, {
-            disk(F, || match switch("HIVE_PROBE_FLUSH") {
-                #[cfg(windows)]
-                Some(how) if F == 0 => flushed(f, how as u32),
-                _ => unsafe { system::<F>().xSync.unwrap()(f, flags) },
+        let run = || {
+            timed!(F, 2, 0, {
+                disk(F, || match switch("HIVE_PROBE_FLUSH") {
+                    #[cfg(windows)]
+                    Some(how) if F == 0 => flushed(f, how as u32),
+                    _ => unsafe { system::<F>().xSync.unwrap()(f, flags) },
+                })
             })
-        })
+        };
+        if F == 0 && ROLE.with(Cell::get) == 1 {
+            carried(run)
+        } else {
+            run()
+        }
+    }
+    /// Runs a sync of the database file on the checkpointer, and says how many pages it carried:
+    /// those written since the last one began.
+    fn carried(run: impl FnOnce() -> c_int) -> c_int {
+        let pages = COPIED.swap(0, Ordering::Relaxed);
+        let since = Instant::now();
+        let gave = run();
+        line(&format!("SYNC {pages} pages {} ms", since.elapsed().as_millis()));
+        gave
     }
     unsafe extern "C" fn trunc<const F: usize>(f: File, to: i64) -> c_int {
         timed!(F, 3, to, unsafe { system::<F>().xTruncate.unwrap()(f, to) })
